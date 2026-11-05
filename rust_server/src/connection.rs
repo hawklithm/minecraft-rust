@@ -797,6 +797,22 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
             Ok(Ok(Some((3, _)))) if !game_entered => {
                 // ServerboundFinishConfigurationPacket → game phase.
                 let _ = conn.write_packet_plain(3, &[]).await;
+                // E45: the vanilla game-phase login first batch, sent before the
+                // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
+                // player_info_update (CB 66). Bounded-but-structurally-correct
+                // overworld values; see game_login.rs + ledger E45.
+                let _ = conn.write_packet_plain(46, &crate::game_login::encode_login(1, 42)).await;
+                let _ = conn
+                    .write_packet_plain(88, &crate::game_login::encode_set_default_spawn_position())
+                    .await;
+                {
+                    use crate::player_sync::{encode_player_info_update, PlayerEntryData, PlayerProfile};
+                    let profile = PlayerProfile { name: "Player".to_string(), properties: Vec::new() };
+                    let data = PlayerEntryData { game_mode: 0, listed: true, latency: 0, list_order: 0, show_hat: false };
+                    let payload =
+                        encode_player_info_update(&[(0x0102_0304u64, 0x0506_0708u64, &profile, data, None)]);
+                    let _ = conn.write_packet_plain(66, &payload).await;
+                }
                 let _ = send_chunk_batch(conn).await;
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);

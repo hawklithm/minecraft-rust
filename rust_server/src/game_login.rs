@@ -1,0 +1,167 @@
+//! Game-phase login first-batch packets (E45), replicated from the decompiled
+//! server-26.3.jar clientbound `login` / `set_default_spawn_position` /
+//! `player_info_update` StreamCodecs.
+//!
+//! Evidence (work/FINDINGS_LEDGER.md E45):
+//!  - `ClientboundLoginPacket` (CB id 46): `[int playerId][bool hardcore]
+//!    [set<ResourceKey<DIMENSION>>][varint maxPlayers][varint chunkRadius]
+//!    [varint simulationDistance][bool reducedDebugInfo][bool showDeathScreen]
+//!    [bool doLimitedCrafting][CommonPlayerSpawnInfo][bool onlineMode]
+//!    [bool enforcesSecureChat]`.
+//!  - `CommonPlayerSpawnInfo`: `[DimensionType holder (varint id+1)]
+//!    [ResourceKey<DIMENSION> identifier][long seed][GameType varint]
+//!    [Optional<GameType> varint, -1 empty][bool isDebug][bool isFlat]
+//!    [Optional<GlobalPos>][int portalCooldown][int seaLevel]`.
+//!  - `set_default_spawn_position` (CB id 88) carries a `LevelData.RespawnData`:
+//!    `[GlobalPos][float yaw BE][float pitch BE]`.
+//!  - `player_info_update` (CB id 66) reuses the L5-504 entry codec
+//!    (`player_sync::encode_player_info_update`).
+//!
+//! Holder encoding (`ByteBufCodecs.holderRegistry`): a REFERENCE holder writes
+//! `registryId + 1` as a varint (overworld `minecraft:overworld` dimension type
+//! is id 0 → writes 1). `ResourceKey` is a length-prefixed identifier.
+//! `BlockPos.STREAM_CODEC` = `FriendlyByteBuf.writeBlockPos`, a 64-bit packed
+//! varint64; `Optional<T>` is a 0/1 presence flag then the value.
+
+use crate::protocol as p;
+
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn write_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn write_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn write_bool(out: &mut Vec<u8>, b: bool) {
+    out.push(b as u8);
+}
+/// ResourceKey: a length-prefixed UTF-8 identifier.
+fn write_identifier(out: &mut Vec<u8>, s: &str) {
+    p::write_string(out, s);
+}
+/// FriendlyByteBuf.writeBlockPos: the 26.3 packed long (x 26 | y 12 | z 26),
+/// emitted as a varint64. For (0,0,0) this is a single zero byte.
+fn write_block_pos(out: &mut Vec<u8>, x: i32, y: i32, z: i32) {
+    let packed = ((x as u64 & 0x3FFFFFF) << 38) | ((y as u64 & 0x3FFFF) << 14) | (z as u64 & 0x3FFFFFF);
+    let mut v = packed;
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+/// GlobalPos: [dimension ResourceKey][BlockPos packed].
+fn write_global_pos(out: &mut Vec<u8>, dim: &str, x: i32, y: i32, z: i32) {
+    write_identifier(out, dim);
+    write_block_pos(out, x, y, z);
+}
+
+/// `CommonPlayerSpawnInfo` with a bounded-but-structurally-correct overworld
+/// payload (id 0 dimension type, survival, sea level 64).
+fn common_player_spawn_info(seed: i64) -> Vec<u8> {
+    let mut c = Vec::new();
+    // DimensionType.STREAM_CODEC = holderRegistry(DIMENSION_TYPE): overworld
+    // holder id 0 → write 1.
+    p::write_varint(&mut c, 1);
+    // ResourceKey<DIMENSION> = "minecraft:overworld".
+    write_identifier(&mut c, "minecraft:overworld");
+    write_i64(&mut c, seed);
+    // GameType.SURVIVAL ordinal 0.
+    p::write_varint(&mut c, 0);
+    // Optional<GameType> = empty → varint -1.
+    p::write_varint(&mut c, u32::MAX); // -1 varint
+    write_bool(&mut c, false); // isDebug
+    write_bool(&mut c, false); // isFlat
+    // Optional<GlobalPos> = empty (last death location unset).
+    write_bool(&mut c, false);
+    write_i32(&mut c, 0); // portalCooldown
+    write_i32(&mut c, 64); // seaLevel
+    c
+}
+
+/// `login` first batch (CB id 46).
+pub fn encode_login(player_id: i32, seed: i64) -> Vec<u8> {
+    let mut b = Vec::new();
+    write_i32(&mut b, player_id);
+    write_bool(&mut b, false); // hardcore
+    // set<ResourceKey<DIMENSION>>: overworld only.
+    p::write_varint(&mut b, 1);
+    write_identifier(&mut b, "minecraft:overworld");
+    p::write_varint(&mut b, 20); // maxPlayers
+    p::write_varint(&mut b, 5); // chunkRadius
+    p::write_varint(&mut b, 10); // simulationDistance
+    write_bool(&mut b, false); // reducedDebugInfo
+    write_bool(&mut b, true); // showDeathScreen
+    write_bool(&mut b, false); // doLimitedCrafting
+    b.extend_from_slice(&common_player_spawn_info(seed));
+    write_bool(&mut b, false); // onlineMode (offline server)
+    write_bool(&mut b, false); // enforcesSecureChat
+    b
+}
+
+/// `set_default_spawn_position` first batch (CB id 88): a `LevelData.RespawnData`.
+pub fn encode_set_default_spawn_position() -> Vec<u8> {
+    let mut b = Vec::new();
+    // GlobalPos: overworld at BlockPos(0,64,0).
+    write_global_pos(&mut b, "minecraft:overworld", 0, 64, 0);
+    write_f32(&mut b, 0.0); // yaw
+    write_f32(&mut b, 0.0); // pitch
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_packet_layout_is_structurally_correct() {
+        let b = encode_login(1, 42);
+        let mut off = 0usize;
+        // int playerId
+        let pid = i32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+        off += 4;
+        assert_eq!(pid, 1);
+        // bool hardcore
+        assert_eq!(b[off], 0);
+        off += 1;
+        // levels set count
+        let n = p::read_varint(&b, &mut off);
+        assert_eq!(n, 1);
+        let dim = p::read_string(&b, &mut off);
+        assert_eq!(dim, "minecraft:overworld");
+        // maxPlayers / chunkRadius / simulationDistance
+        assert_eq!(p::read_varint(&b, &mut off), 20);
+        assert_eq!(p::read_varint(&b, &mut off), 5);
+        assert_eq!(p::read_varint(&b, &mut off), 10);
+    }
+
+    #[test]
+    fn spawn_position_is_globalpos_plus_two_floats() {
+        let b = encode_set_default_spawn_position();
+        let mut off = 0usize;
+        let dim = p::read_string(&b, &mut off);
+        assert_eq!(dim, "minecraft:overworld");
+        // BlockPos (0,64,0) packed → varint64( (64 & 0x3FFFF) << 14 ) = 0x400000.
+        let pos = p::read_varint64(&b, &mut off);
+        assert_eq!(pos, ((64u64 & 0x3FFFF) << 14));
+        // two f32 BE floats
+        let yaw = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+        off += 4;
+        let pitch = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+        assert_eq!(yaw, 0.0);
+        assert_eq!(pitch, 0.0);
+    }
+
+    #[test]
+    fn block_pos_zero_is_a_single_zero_byte() {
+        let mut out = Vec::new();
+        write_block_pos(&mut out, 0, 0, 0);
+        assert_eq!(out, vec![0]);
+    }
+}
