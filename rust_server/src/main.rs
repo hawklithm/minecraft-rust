@@ -68,6 +68,7 @@ mod chat_session;
 mod configuration_packets;
 mod player_sync;
 mod movement_packets;
+mod simulation;
 mod management;
 mod mojang_session;
 mod nbt;

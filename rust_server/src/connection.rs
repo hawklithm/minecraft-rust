@@ -13,6 +13,7 @@
 //!    in position alignment across the whole connection (CFB8 keystream is
 //!    stateful; splitting decrypt calls mid-connection would desync it).
 
+use crate::core::Vec3;
 use crate::crypt;
 use crate::protocol as p;
 use crate::server::{ServerState, OUTDATED_CLIENT_THRESHOLD, PROTOCOL_VERSION, VERSION_NAME};
@@ -736,35 +737,115 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
     // in ConfigurationProtocols.SERVERBOUND (id 3). On receipt the vanilla
     // server answers with clientbound `finish_configuration` (id 3, unit)
     // and switches to the game phase. We then stream one generated chunk.
+    // L6 hook: `ServerboundFinishConfigurationPacket` is the 4th declaration
+    // in ConfigurationProtocols.SERVERBOUND (id 3). On receipt the vanilla
+    // server answers with clientbound `finish_configuration` (id 3, unit)
+    // and switches to the game phase. We then stream one generated chunk.
     // This path is opt-in: the frozen L1 protocol tests never send id 3 in
     // the configuration phase, so their byte surface is unchanged.
+    //
+    // T4 (E44): the game phase is a real 20 TPS loop driving a simulation
+    // entity (a walking zombie) + a closed-loop player. The chunk batch is
+    // sent first (L6), then the entity appears and walks at 20 ticks/sec;
+    // incoming `move_player_*` packets are decoded, integrated, and fed back
+    // as a `teleport_entity` self-correction when the integrated position
+    // drifts past the 0.05 tolerance (the server's canonical self-correction).
     let mut keepalive_id: u64 = 0;
-    let mut last = std::time::Instant::now();
+    let mut last_ka = std::time::Instant::now();
+    let mut game_entered = false;
+    let mut sim_entity: Option<crate::simulation::SimEntity> = None;
+    let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
-        if last.elapsed().as_secs() >= 15 {
-            last = std::time::Instant::now();
-            conn.write_packet_plain(4, &keepalive_id.to_le_bytes()).await?;
+        if game_entered {
+            // 20 TPS tick clock.
+            if last_ka.elapsed().as_millis() >= 50 {
+                last_ka = std::time::Instant::now();
+                if let Some(e) = &mut sim_entity {
+                    let d = crate::simulation::tick_entity(e);
+                    let payload =
+                        crate::movement_packets::encode_move_entity_pos(e.id, e.on_ground, &d);
+                    let _ = conn.write_packet_plain(50, &payload).await;
+                }
+                if let Some(p) = &mut sim_player {
+                    let corrected = p.tick();
+                    if let Some(rep) = p.reported {
+                        if crate::simulation::needs_correction(&rep, &corrected) {
+                            let pos = corrected;
+                            let delta = Vec3::new(0.0, 0.0, 0.0);
+                            let payload = crate::entity_sync::encode_teleport_entity(1, &pos, &delta, 0.0, 0.0, 0, p.on_ground);
+                            let _ = conn.write_packet_plain(115, &payload).await;
+                        }
+                    }
+                }
+            }
+        } else if last_ka.elapsed().as_secs() >= 15 {
+            last_ka = std::time::Instant::now();
+            let _ = conn.write_packet_plain(4, &keepalive_id.to_le_bytes()).await;
             keepalive_id += 1;
         }
-        // wait for a client packet with a short timeout to keep looping
+        // wait for a client packet with a short timeout to keep the tick loop
+        // advancing even when the client is idle.
         match tokio::time::timeout(
-            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(20),
             read_one(conn),
         )
         .await
         {
-            Ok(Ok(Some((3, _)))) => {
+            Ok(Ok(Some((3, _)))) if !game_entered => {
                 // ServerboundFinishConfigurationPacket → game phase.
-                conn.write_packet_plain(3, &[]).await?;
-                send_chunk_batch(conn).await?;
+                let _ = conn.write_packet_plain(3, &[]).await;
+                let _ = send_chunk_batch(conn).await;
+                // Spawn the simulation zombie + a grounded player at the surface.
+                let pos = Vec3::new(8.0, 62.0, 8.0);
+                sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
+                sim_entity = Some(crate::simulation::SimEntity {
+                    id: 1000,
+                    uuid: [1u8; 16],
+                    entity_type_id: 154,
+                    pos: pos.clone(),
+                    vel: Vec3::new(0.0, 0.0, 0.0),
+                    on_ground: true,
+                    stride: 0.0625,
+                });
+                if let Some(e) = &sim_entity {
+                    let mut buf = Vec::new();
+                    crate::entity_packets::AddEntityPacket {
+                        id: e.id,
+                        uuid: e.uuid,
+                        entity_type_id: e.entity_type_id,
+                        x: e.pos.x,
+                        y: e.pos.y,
+                        z: e.pos.z,
+                        movement: (e.vel.x, e.vel.y, e.vel.z),
+                        x_rot: 0,
+                        y_rot: 0,
+                        y_head_rot: 0,
+                        data: 0,
+                    }
+                    .encode(&mut buf);
+                    let _ = conn.write_packet_plain(2, &buf).await;
+                }
+                game_entered = true;
             }
-            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(Some((pid, payload)))) if game_entered && (26..=29).contains(&pid) => {
+                // Serverbound move_player_* (L5-504). Integrate the reported
+                // position and let the next tick emit a teleport_entity
+                // self-correction if it drifts past tolerance.
+                let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
+                let (pos, on_ground) = decode_move_player(pid, &payload);
+                if let Some(p) = pos {
+                    player.report(p, on_ground);
+                } else {
+                    player.on_ground = on_ground;
+                }
+            }
+            Ok(Ok(Some(_))) => {}
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
-            Err(_) => continue, // timeout -> keepalive
+            Err(_) => {} // tick timeout -> advance the 20 TPS clock
         }
     }
     Ok(())
@@ -791,6 +872,32 @@ async fn send_chunk_batch(conn: &mut GameConnection) -> Result<(), std::io::Erro
     p::write_varint(&mut finished, 1); // one chunk in this batch
     conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
     Ok(())
+}
+
+/// Dispatch a serverbound `move_player_*` packet (serverbound ids 26–29) to
+/// the L5 decoders. Returns the reported position (absent for rot-only /
+/// status-only variants) and the on-ground flag.
+fn decode_move_player(id: u32, payload: &[u8]) -> (Option<Vec3>, bool) {
+    let mut off = 0;
+    match id {
+        26 => {
+            let (p, og, _) = crate::movement_packets::decode_move_player_pos(payload, &mut off);
+            (Some(p), og)
+        }
+        27 => {
+            let (p, _, _, og, _) = crate::movement_packets::decode_move_player_pos_rot(payload, &mut off);
+            (Some(p), og)
+        }
+        28 => {
+            let (_, _, og, _) = crate::movement_packets::decode_move_player_rot(payload, &mut off);
+            (None, og)
+        }
+        29 => {
+            let (og, _) = crate::movement_packets::decode_move_player_status_only(payload, &mut off);
+            (None, og)
+        }
+        _ => (None, false),
+    }
 }
 
 async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
