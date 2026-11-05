@@ -533,7 +533,135 @@ impl DistanceMetric {
 // World
 // ---------------------------------------------------------------------------
 
-type Memo = HashMap<(usize, i32, i32, i32), f32>;
+// ---------------------------------------------------------------------------
+// Volume sampling — 26.3 `DensitySampler.sampleVolume` (E41)
+// ---------------------------------------------------------------------------
+
+/// `DensityVolume.java`: a strided 3D grid. `indexUnchecked` is
+/// `y + (x + z * sizeX) * sizeY` (Y is the fastest axis), matching
+/// `DensitySampler.sampleVolumeNaive`'s z→x→y traversal order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DensityVolume {
+    pub size_x: i32,
+    pub size_y: i32,
+    pub size_z: i32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub step_x: i32,
+    pub step_y: i32,
+    pub step_z: i32,
+}
+
+impl DensityVolume {
+    pub fn new(
+        size_x: i32, size_y: i32, size_z: i32,
+        min_x: i32, min_y: i32, min_z: i32,
+        step_x: i32, step_y: i32, step_z: i32,
+    ) -> Result<Self, String> {
+        if size_x <= 0 || size_y <= 0 || size_z <= 0 {
+            return Err(format!("Size must be positive, was: {size_x}x{size_y}x{size_z}"));
+        }
+        if step_x <= 0 || step_y <= 0 || step_z <= 0 {
+            return Err(format!("Step must be positive, was: {step_x}; {step_y}; {step_z}"));
+        }
+        Ok(DensityVolume { size_x, size_y, size_z, min_x, min_y, min_z, step_x, step_y, step_z })
+    }
+
+    /// Block-step (1,1,1) volume, the shape used by `NoiseBasedChunkGenerator`.
+    pub fn blocks(
+        size_x: i32, size_y: i32, size_z: i32,
+        min_x: i32, min_y: i32, min_z: i32,
+    ) -> Result<Self, String> {
+        Self::new(size_x, size_y, size_z, min_x, min_y, min_z, 1, 1, 1)
+    }
+
+    pub fn size(&self) -> usize {
+        (self.size_x as usize) * (self.size_y as usize) * (self.size_z as usize)
+    }
+
+    pub fn index_unchecked(&self, x: i32, y: i32, z: i32) -> usize {
+        (y + ((x + (z * self.size_x)) * self.size_y)) as usize
+    }
+
+    pub fn block_x(&self, x: i32) -> i32 { self.min_x + (x * self.step_x) }
+    pub fn block_y(&self, y: i32) -> i32 { self.min_y + (y * self.step_y) }
+    pub fn block_z(&self, z: i32) -> i32 { self.min_z + (z * self.step_z) }
+
+    pub fn max_block_x(&self) -> i32 { self.min_x + (self.size_x * self.step_x) - 1 }
+    pub fn max_block_y(&self) -> i32 { self.min_y + (self.size_y * self.step_y) - 1 }
+    pub fn max_block_z(&self) -> i32 { self.min_z + (self.size_z * self.step_z) - 1 }
+
+    /// `DensityVolume.indexOfBlock`: -1 (None) when the block is off-grid.
+    pub fn index_of_block(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        let rx = x - self.min_x;
+        let ry = y - self.min_y;
+        let rz = z - self.min_z;
+        if rx < 0 || ry < 0 || rz < 0
+            || rx >= self.size_x * self.step_x
+            || ry >= self.size_y * self.step_y
+            || rz >= self.size_z * self.step_z
+            || Mth::floor_mod(rx, self.step_x) != 0
+            || Mth::floor_mod(ry, self.step_y) != 0
+            || Mth::floor_mod(rz, self.step_z) != 0
+        {
+            return None;
+        }
+        Some(self.index_unchecked(
+            Mth::floor_div(rx, self.step_x),
+            Mth::floor_div(ry, self.step_y),
+            Mth::floor_div(rz, self.step_z),
+        ))
+    }
+}
+
+/// Counters used to prove the volume path really collapses the DAG instead of
+/// naively evaluating every block (see the E41 acceptance test).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeStats {
+    /// number of (node, volume) blocks computed
+    pub node_volumes: usize,
+    /// number of times a previously computed block was reused
+    pub cache_hits: usize,
+    /// block points evaluated by ordinary (non-interpolated) nodes
+    pub naive_points: usize,
+    /// cell-corner points handed to an `interpolated` input
+    pub cell_points: usize,
+    /// number of `interpolated` volume expansions
+    pub interpolated_expansions: usize,
+}
+
+#[derive(Default)]
+struct VolumeCache {
+    blocks: HashMap<(usize, DensityVolume), Vec<f32>>,
+    visiting: HashSet<(usize, DensityVolume)>,
+    stats: VolumeStats,
+}
+
+/// Point memo extended with pre-computed child volume layers. `eval` returns
+/// the layer value whenever the requested block is on that layer's grid; this
+/// is what makes the structural `sampleVolume` recursion possible without
+/// duplicating every operator formula.
+struct Memo {
+    points: HashMap<(usize, i32, i32, i32), f32>,
+    layers: HashMap<usize, (DensityVolume, Vec<f32>)>,
+}
+
+impl Memo {
+    fn new() -> Self {
+        Memo { points: HashMap::new(), layers: HashMap::new() }
+    }
+    fn get(&self, key: &(usize, i32, i32, i32)) -> Option<&f32> { self.points.get(key) }
+    fn insert(&mut self, key: (usize, i32, i32, i32), value: f32) { self.points.insert(key, value); }
+    fn set_layer(&mut self, node: usize, volume: DensityVolume, values: Vec<f32>) {
+        self.layers.insert(node, (volume, values));
+    }
+    fn layer_value(&self, node: usize, x: i32, y: i32, z: i32) -> Option<f32> {
+        let (volume, values) = self.layers.get(&node)?;
+        let index = volume.index_of_block(x, y, z)?;
+        values.get(index).copied()
+    }
+}
 
 pub struct DagWorld {
     pub nodes: Vec<Node>,
@@ -661,7 +789,9 @@ impl DagWorld {
                         stack.push(*s);
                     }
                 }
-                Node::ShiftA(i) | Node::ShiftB(i) | Node::Cache(i) | Node::BlendDensity(i)
+                // ShiftA/ShiftB hold a noise-stack index, not a node index.
+                Node::ShiftA(_) | Node::ShiftB(_) => {}
+                Node::Cache(i) | Node::BlendDensity(i)
                 | Node::Unary { input: i, .. } | Node::Interpolated { input: i, .. }
                 | Node::Clamp { input: i, .. } => stack.push(*i),
                 Node::Binary { left, right, .. } => {
@@ -717,7 +847,315 @@ impl DagWorld {
         self.sample(idx, x, y, z)
     }
 
+    /// `DensitySampler.Bound.sampleVolume(outputBuffer, volume)`.
+    ///
+    /// Vanilla's compiled samplers recurse structurally: every operator pulls
+    /// a whole volume from its inputs and applies the operator element-wise;
+    /// `InterpolatedFunction$Sampler` (L150-272) is the one that collapses the
+    /// work — it samples its input on a coarse `cellSizeXz × cellSizeY × …`
+    /// grid and tri-linearly fills the block grid. Calling `sampleValue` once
+    /// per block instead would evaluate the full DAG ~98k times per chunk.
+    pub fn sample_volume(&self, root: usize, volume: &DensityVolume) -> Result<Vec<f32>, String> {
+        self.sample_volume_with_stats(root, volume).map(|(values, _)| values)
+    }
+
+    pub fn sample_volume_router(
+        &self,
+        name: &str,
+        volume: &DensityVolume,
+    ) -> Result<Vec<f32>, String> {
+        let raw = self.router.get(name).ok_or_else(|| format!("no router root {name}"))?;
+        let key = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        let idx = self.root(key).ok_or_else(|| format!("no function {key}"))?;
+        self.sample_volume(idx, volume)
+    }
+
+    pub fn sample_volume_with_stats(
+        &self,
+        root: usize,
+        volume: &DensityVolume,
+    ) -> Result<(Vec<f32>, VolumeStats), String> {
+        let mut cache = VolumeCache::default();
+        let values = self.sample_volume_node(root, volume, &mut cache)?;
+        Ok((values, cache.stats))
+    }
+
+    /// Direct children of a node — the edges a compiled sampler traverses.
+    fn children(&self, idx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        match &self.nodes[idx] {
+            Node::Ref(i) => out.push(*i),
+            Node::Noise { shift_x, shift_y, shift_z, .. } => {
+                for s in [shift_x, shift_y, shift_z].into_iter().flatten() {
+                    out.push(*s);
+                }
+            }
+            // ShiftA/ShiftB carry a *noise stack* index, not a node index —
+            // they are leaves (see `Node::ShiftA` in eval).
+            Node::ShiftA(_) | Node::ShiftB(_) => {}
+            Node::Cache(i) | Node::BlendDensity(i)
+            | Node::Unary { input: i, .. } | Node::Interpolated { input: i, .. }
+            | Node::Clamp { input: i, .. } | Node::Slice { input: i, .. } => out.push(*i),
+            Node::Binary { left, right, .. } => { out.push(*left); out.push(*right); }
+            Node::Lerp { alpha, first, second } => {
+                out.push(*alpha); out.push(*first); out.push(*second);
+            }
+            Node::RangeChoice { input, when_in_range, when_out_of_range, .. } => {
+                out.push(*input); out.push(*when_in_range); out.push(*when_out_of_range);
+            }
+            Node::IntervalSelect { input, functions, .. } => {
+                out.push(*input);
+                out.extend(functions.iter().copied());
+            }
+            Node::Spline(s) => self.collect_spline_nodes(s, &mut out),
+            Node::FindTopSurface { density, upper_bound, .. } => {
+                out.push(*density); out.push(*upper_bound);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn sample_volume_node(
+        &self,
+        idx: usize,
+        volume: &DensityVolume,
+        cache: &mut VolumeCache,
+    ) -> Result<Vec<f32>, String> {
+        let key = (idx, *volume);
+        if let Some(values) = cache.blocks.get(&key) {
+            cache.stats.cache_hits += 1;
+            return Ok(values.clone());
+        }
+        if !cache.visiting.insert(key) {
+            return Err(format!("cyclic density volume request at node {idx}"));
+        }
+        let result = self.sample_volume_node_inner(idx, volume, cache);
+        cache.visiting.remove(&key);
+        if let Ok(values) = &result {
+            cache.blocks.insert(key, values.clone());
+        }
+        result
+    }
+
+    fn sample_volume_node_inner(
+        &self,
+        idx: usize,
+        volume: &DensityVolume,
+        cache: &mut VolumeCache,
+    ) -> Result<Vec<f32>, String> {
+        cache.stats.node_volumes += 1;
+        let node = self.nodes.get(idx).ok_or("node index out of range")?;
+        let values = match node {
+            // `DfRewriteRule.INLINE_REFERENCE` removes reference wrappers.
+            Node::Ref(i) => self.sample_volume_node(*i, volume, cache)?,
+            Node::Interpolated { input, cell_xz, cell_y } => {
+                self.sample_volume_interpolated(*input, *cell_xz, *cell_y, volume, cache)?
+            }
+            _ => {
+                cache.stats.naive_points += volume.size();
+                let mut memo = Memo::new();
+                for child in self.children(idx) {
+                    if child == idx {
+                        continue;
+                    }
+                    let values = self.sample_volume_node(child, volume, cache)?;
+                    memo.set_layer(child, *volume, values);
+                }
+                let mut out = vec![0f32; volume.size()];
+                for z in 0..volume.size_z {
+                    let bz = volume.block_z(z);
+                    for x in 0..volume.size_x {
+                        let bx = volume.block_x(x);
+                        for y in 0..volume.size_y {
+                            let by = volume.block_y(y);
+                            let i = volume.index_unchecked(x, y, z);
+                            out[i] = self.eval(idx, bx, by, bz, &mut memo)?;
+                        }
+                    }
+                }
+                out
+            }
+        };
+        Ok(values)
+    }
+
+    /// `InterpolatedFunction$Sampler.sampleVolume` (L150-157): three branches.
+    fn sample_volume_interpolated(
+        &self,
+        input: usize,
+        cell_xz: i32,
+        cell_y: i32,
+        volume: &DensityVolume,
+        cache: &mut VolumeCache,
+    ) -> Result<Vec<f32>, String> {
+        let aligned = (volume.step_x == cell_xz || volume.size_x == 1)
+            && (volume.step_y == cell_y || volume.size_y == 1)
+            && (volume.step_z == cell_xz || volume.size_z == 1)
+            && Mth::floor_mod(volume.min_x, cell_xz) == 0
+            && Mth::floor_mod(volume.min_y, cell_y) == 0
+            && Mth::floor_mod(volume.min_z, cell_xz) == 0;
+        if aligned {
+            // The requested grid already sits on this node's cell corners.
+            return self.sample_volume_node(input, volume, cache);
+        }
+        if volume.step_x != 1 || volume.step_y != 1 || volume.step_z != 1 {
+            // `sampleWithNonBlockStep` (L159-178): expand to block resolution,
+            // interpolate, then pick every step-th value back out.
+            let block_volume = DensityVolume::blocks(
+                volume.size_x * volume.step_x,
+                volume.size_y * volume.step_y,
+                volume.size_z * volume.step_z,
+                volume.min_x,
+                volume.min_y,
+                volume.min_z,
+            )?;
+            let block_buffer =
+                self.sample_with_block_step(input, cell_xz, cell_y, &block_volume, cache)?;
+            let mut out = vec![0f32; volume.size()];
+            for z in 0..volume.size_z {
+                for x in 0..volume.size_x {
+                    for y in 0..volume.size_y {
+                        let i = block_volume.index_unchecked(
+                            x * volume.step_x,
+                            y * volume.step_y,
+                            z * volume.step_z,
+                        );
+                        out[volume.index_unchecked(x, y, z)] = block_buffer[i];
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        self.sample_with_block_step(input, cell_xz, cell_y, volume, cache)
+    }
+
+    /// `InterpolatedFunction$Sampler.sampleWithBlockStep` (L188-239).
+    fn sample_with_block_step(
+        &self,
+        input: usize,
+        cell_xz: i32,
+        cell_y: i32,
+        volume: &DensityVolume,
+        cache: &mut VolumeCache,
+    ) -> Result<Vec<f32>, String> {
+        let min_cell_x = Mth::floor_div(volume.min_x, cell_xz);
+        let min_cell_y = Mth::floor_div(volume.min_y, cell_y);
+        let min_cell_z = Mth::floor_div(volume.min_z, cell_xz);
+        let max_cell_x = Mth::floor_div(volume.max_block_x(), cell_xz);
+        let max_cell_y = Mth::floor_div(volume.max_block_y(), cell_y);
+        let max_cell_z = Mth::floor_div(volume.max_block_z(), cell_xz);
+        let count_x = max_cell_x - min_cell_x + 1;
+        let count_y = max_cell_y - min_cell_y + 1;
+        let count_z = max_cell_z - min_cell_z + 1;
+        let size_x = if Mth::floor_mod(volume.max_block_x(), cell_xz) == 0 { count_x } else { count_x + 1 };
+        let size_y = if Mth::floor_mod(volume.max_block_y(), cell_y) == 0 { count_y } else { count_y + 1 };
+        let size_z = if Mth::floor_mod(volume.max_block_z(), cell_xz) == 0 { count_z } else { count_z + 1 };
+        let cell_volume = DensityVolume::new(
+            size_x, size_y, size_z,
+            min_cell_x * cell_xz, min_cell_y * cell_y, min_cell_z * cell_xz,
+            cell_xz, cell_y, cell_xz,
+        )?;
+        cache.stats.cell_points += cell_volume.size();
+        cache.stats.interpolated_expansions += 1;
+        let cell = self.sample_volume_node(input, &cell_volume, cache)?;
+        let mut out = vec![0f32; volume.size()];
+        let inv_xz = 1.0f32 / cell_xz as f32;
+        let inv_y = 1.0f32 / cell_y as f32;
+        for cell_z in 0..count_z {
+            let next_cell_z = (cell_z + 1).min(cell_volume.size_z - 1);
+            for cell_x in 0..count_x {
+                let next_cell_x = (cell_x + 1).min(cell_volume.size_x - 1);
+                let mut v000 = cell[cell_volume.index_unchecked(cell_x, 0, cell_z)];
+                let mut v100 = cell[cell_volume.index_unchecked(next_cell_x, 0, cell_z)];
+                let mut v001 = cell[cell_volume.index_unchecked(cell_x, 0, next_cell_z)];
+                let mut v101 = cell[cell_volume.index_unchecked(next_cell_x, 0, next_cell_z)];
+                for cell_y_idx in 0..count_y {
+                    let next_cell_y = (cell_y_idx + 1).min(cell_volume.size_y - 1);
+                    let v010 = cell[cell_volume.index_unchecked(cell_x, next_cell_y, cell_z)];
+                    let v110 = cell[cell_volume.index_unchecked(next_cell_x, next_cell_y, cell_z)];
+                    let v011 = cell[cell_volume.index_unchecked(cell_x, next_cell_y, next_cell_z)];
+                    let v111 = cell[cell_volume.index_unchecked(next_cell_x, next_cell_y, next_cell_z)];
+                    self.fill_cell(
+                        &mut out, volume, &cell_volume, cell_x, cell_y_idx, cell_z,
+                        v000, v100, v010, v110, v001, v101, v011, v111,
+                        cell_xz, cell_y, inv_xz, inv_y,
+                    );
+                    v000 = v010;
+                    v100 = v110;
+                    v001 = v011;
+                    v101 = v111;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `InterpolatedFunction$Sampler.fillCell` (L241-272), verbatim arithmetic
+    /// including the incremental `value += valueStep` along Y.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_cell(
+        &self,
+        out: &mut [f32],
+        output_volume: &DensityVolume,
+        cell_volume: &DensityVolume,
+        cell_x: i32,
+        cell_y: i32,
+        cell_z: i32,
+        v000: f32,
+        v100: f32,
+        v010: f32,
+        v110: f32,
+        v001: f32,
+        v101: f32,
+        v011: f32,
+        v111: f32,
+        cell_xz: i32,
+        cell_y_size: i32,
+        inv_xz: f32,
+        inv_y: f32,
+    ) {
+        let cell_output_x = cell_volume.block_x(cell_x) - output_volume.min_x;
+        let cell_output_y = cell_volume.block_y(cell_y) - output_volume.min_y;
+        let cell_output_z = cell_volume.block_z(cell_z) - output_volume.min_z;
+        let x0 = 0.max(-cell_output_x);
+        let y0 = 0.max(-cell_output_y);
+        let z0 = 0.max(-cell_output_z);
+        let x1 = cell_xz.min(output_volume.size_x - cell_output_x) - 1;
+        let y1 = cell_y_size.min(output_volume.size_y - cell_output_y) - 1;
+        let z1 = cell_xz.min(output_volume.size_z - cell_output_z) - 1;
+        for z in z0..=z1 {
+            let output_z = cell_output_z + z;
+            let alpha_z = (z as f32) * inv_xz;
+            let v00 = Mth::lerp_f32(alpha_z, v000, v001);
+            let v01 = Mth::lerp_f32(alpha_z, v010, v011);
+            let v10 = Mth::lerp_f32(alpha_z, v100, v101);
+            let v11 = Mth::lerp_f32(alpha_z, v110, v111);
+            for x in x0..=x1 {
+                let output_x = cell_output_x + x;
+                let alpha_x = (x as f32) * inv_xz;
+                let v_0 = Mth::lerp_f32(alpha_x, v00, v10);
+                let v_1 = Mth::lerp_f32(alpha_x, v01, v11);
+                let value_step = (v_1 - v_0) * inv_y;
+                let mut value = v_0 + (value_step * y0 as f32);
+                let mut output_index =
+                    output_volume.index_unchecked(output_x, cell_output_y + y0, output_z);
+                for _y in y0..=y1 {
+                    out[output_index] = value;
+                    value += value_step;
+                    output_index += 1;
+                }
+            }
+        }
+    }
+
     fn eval(&self, idx: usize, x: i32, y: i32, z: i32, memo: &mut Memo) -> Result<f32, String> {
+        // Volume layers short-circuit child subtrees. Off-grid coordinates
+        // (Slice / FindTopSurface rewrite one axis) fall through to the normal
+        // recursive evaluation, preserving `sampleValue` semantics.
+        if let Some(v) = memo.layer_value(idx, x, y, z) {
+            return Ok(v);
+        }
         let node = self.nodes.get(idx).ok_or("node index out of range")?;
         match node {
             Node::Pending => Err("unresolved pending node".to_string()),
@@ -1325,7 +1763,9 @@ mod tests {
             assert!(!matches!(w.nodes[idx], Node::Unsupported(_)), "unsupported node {idx}");
         }
         let fd = w.root("overworld/final_density").unwrap();
-        assert_eq!(w.reachable(fd).len(), 262);
+        // 251 after E41: `ShiftA/ShiftB` store a noise-stack index, not a node
+        // index; the old traversal wrongly counted 11 of them as graph nodes.
+        assert_eq!(w.reachable(fd).len(), 251);
     }
 
     /// 27 noise values pinned against work/density_dag_reference.py, an
@@ -1531,5 +1971,157 @@ mod tests {
             let v = w.sample(end, x, 0, z).unwrap();
             assert!(v.is_finite() && (-0.84375..=0.5625).contains(&v), "end island {v}");
         }
+    }
+
+    // ---- E41: volume sampling -------------------------------------------
+
+    /// `DensityVolume.java` indexing / striding / floorMod rules.
+    #[test]
+    fn density_volume_matches_java_indexing() {
+        let v = DensityVolume::blocks(16, 384, 16, -8, -64, 8).unwrap();
+        assert_eq!(v.size(), 16 * 384 * 16);
+        assert_eq!(v.index_unchecked(0, 0, 0), 0);
+        assert_eq!(v.index_unchecked(0, 1, 0), 1);
+        assert_eq!(v.index_unchecked(1, 0, 0), 384);
+        assert_eq!(v.index_unchecked(0, 0, 1), 16 * 384);
+        assert_eq!(v.max_block_x(), 7);
+        assert_eq!(v.max_block_y(), 319);
+        assert_eq!(v.block_x(3), -5);
+        assert_eq!(v.index_of_block(-8, -64, 8), Some(0));
+        assert_eq!(v.index_of_block(-7, -64, 8), Some(384));
+        assert_eq!(v.index_of_block(-9, -64, 8), None);
+
+        let cells = DensityVolume::new(5, 49, 5, -4, -64, 0, 4, 8, 4).unwrap();
+        assert_eq!(cells.block_x(1), 0);
+        assert_eq!(cells.block_y(1), -56);
+        assert_eq!(cells.max_block_x(), 15);
+        assert_eq!(cells.index_of_block(-4, -64, 0), Some(0));
+        assert_eq!(cells.index_of_block(0, -56, 4), Some(cells.index_unchecked(1, 1, 1)));
+        // (1,-64,0) is off the 4-block grid.
+        assert_eq!(cells.index_of_block(-3, -64, 0), None);
+        // Negative minima: floorDiv(-5,4) = -2, floorMod(-5,4) = 3.
+        assert_eq!(Mth::floor_div(-5, 4), -2);
+        assert_eq!(Mth::floor_mod(-5, 4), 3);
+        assert!(DensityVolume::blocks(0, 1, 1, 0, 0, 0).is_err());
+        assert!(DensityVolume::new(1, 1, 1, 0, 0, 0, 0, 1, 1).is_err());
+    }
+
+    /// Builds a small, exactly-linear interpolated node (cell 4×8×4) so the
+    /// `fillCell` trilinear arithmetic can be pinned without any noise.
+    fn linear_interpolated_world() -> (DagWorld, usize) {
+        let mut w = DagWorld::new(42).unwrap();
+        let gradient = w.nodes.len();
+        w.nodes.push(Node::Gradient {
+            axis: Axis::X,
+            tiling: Tiling::ClampToEdge,
+            from_coordinate: 0,
+            to_coordinate: 32,
+            from_value: 0.0,
+            to_value: 32.0,
+        });
+        let interpolated = w.nodes.len();
+        w.nodes.push(Node::Interpolated { input: gradient, cell_xz: 4, cell_y: 8 });
+        (w, interpolated)
+    }
+
+    /// `InterpolatedFunction$Sampler.sampleWithBlockStep` + `fillCell`.
+    #[test]
+    fn volume_interpolated_linear_field_is_exact() {
+        let (w, root) = linear_interpolated_world();
+        let v = DensityVolume::blocks(16, 24, 16, 0, 0, 0).unwrap();
+        let (values, stats) = w.sample_volume_with_stats(root, &v).unwrap();
+        assert_eq!(values.len(), v.size());
+        assert_eq!(stats.interpolated_expansions, 1);
+        for z in 0..v.size_z {
+            for x in 0..v.size_x {
+                for y in 0..v.size_y {
+                    let got = values[v.index_unchecked(x, y, z)];
+                    assert!((got - x as f32).abs() < 1e-5, "({x},{y},{z}) = {got}");
+                }
+            }
+        }
+    }
+
+    /// Branch 1 of `InterpolatedFunction$Sampler.sampleVolume` (L150-153):
+    /// a grid already aligned to the cell corners passes straight through.
+    #[test]
+    fn volume_aligned_cell_grid_passes_through() {
+        let (w, root) = linear_interpolated_world();
+        let v = DensityVolume::new(4, 3, 4, 0, 0, 0, 4, 8, 4).unwrap();
+        let (values, stats) = w.sample_volume_with_stats(root, &v).unwrap();
+        assert_eq!(stats.interpolated_expansions, 0);
+        for x in 0..v.size_x {
+            for y in 0..v.size_y {
+                for z in 0..v.size_z {
+                    let got = values[v.index_unchecked(x, y, z)];
+                    assert!((got - (x * 4) as f32).abs() < 1e-6, "({x},{y},{z}) = {got}");
+                }
+            }
+        }
+    }
+
+    /// Branch 2 (`sampleWithNonBlockStep`, L159-178): expand to block
+    /// resolution, interpolate, then pick every step-th value back out.
+    #[test]
+    fn volume_non_block_step_expands_then_strides() {
+        let (w, root) = linear_interpolated_world();
+        let v = DensityVolume::new(8, 12, 8, 0, 0, 0, 2, 2, 2).unwrap();
+        let (values, stats) = w.sample_volume_with_stats(root, &v).unwrap();
+        assert_eq!(values.len(), v.size());
+        assert_eq!(stats.interpolated_expansions, 1);
+        for x in 0..v.size_x {
+            for y in 0..v.size_y {
+                for z in 0..v.size_z {
+                    let got = values[v.index_unchecked(x, y, z)];
+                    assert!((got - (x * 2) as f32).abs() < 1e-5, "({x},{y},{z}) = {got}");
+                }
+            }
+        }
+    }
+
+    /// The volume result must equal `sampleValue` at every block, including
+    /// negative coordinates and non-cell-aligned minima.
+    #[test]
+    fn volume_matches_point_sampling() {
+        let w = world();
+        let root = w.root("overworld/final_density").unwrap();
+        for (sx, sy, sz, minx, miny, minz) in [(4, 8, 4, 1, 3, -5), (2, 2, 2, -8, -64, 8)] {
+            let v = DensityVolume::blocks(sx, sy, sz, minx, miny, minz).unwrap();
+            let values = w.sample_volume(root, &v).unwrap();
+            for z in 0..v.size_z {
+                for x in 0..v.size_x {
+                    for y in 0..v.size_y {
+                        let got = values[v.index_unchecked(x, y, z)];
+                        let (bx, by, bz) = (v.block_x(x), v.block_y(y), v.block_z(z));
+                        let want = w.sample(root, bx, by, bz).unwrap();
+                        assert!((got - want).abs() < 1e-6, "({bx},{by},{bz}): {got} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Proof that the DAG is actually collapsed: a full chunk (98,304 blocks)
+    /// evaluates its expensive inputs on only ~6k cell corners instead of
+    /// running the whole tree 98k times. Selected values are pinned against
+    /// the point sampler.
+    #[test]
+    fn full_chunk_volume_collapses_the_dag() {
+        let w = world();
+        let root = w.root("overworld/final_density").unwrap();
+        let v = DensityVolume::blocks(16, 384, 16, 0, -64, 0).unwrap();
+        let (values, stats) = w.sample_volume_with_stats(root, &v).unwrap();
+        assert_eq!(values.len(), 98_304);
+        assert_eq!(stats.interpolated_expansions, 5);
+        assert!(stats.cell_points < 10_000, "cell corners: {}", stats.cell_points);
+        assert!(stats.cell_points * 10 < v.size());
+        assert!(stats.cache_hits > 0, "shared subgraphs should be reused");
+        assert!((values[0] - 0.037482418).abs() < 1e-6, "first = {}", values[0]);
+        for (x, y, z) in [(0, 0, 0), (7, 12, 9), (15, 319, 15), (3, 127, 4)] {
+            let got = values[v.index_unchecked(x, y, z)];
+            let want = w.sample(root, v.block_x(x), v.block_y(y), v.block_z(z)).unwrap();
+            assert!((got - want).abs() < 1e-6, "({x},{y},{z}): {got} vs {want}");
+        }
+        assert!(values.iter().all(|v| v.is_finite()));
     }
 }
