@@ -40,22 +40,22 @@
 //!    is wrapped by `ClientboundLevelChunkWithLightPacket` = [x:i32][z:i32]
 //!    [chunkData][lightData], clientbound id 42 (GamePacketTypes.java).
 //!
-//! **Bounded approximation (documented, not silently implied)**: the L6
-//! *default* pipeline does not evaluate the full 26.3 `final_density` DAG as
-//! its terrain source. It uses the vanilla `depth` gradient + vanilla offset
-//! constant + two Perlin octaves at the vanilla scales, composed with L3
-//! `density.rs` operators. A Java/Python cross-checked density value set pins
-//! the arithmetic. Likewise biome selection uses a compact climate lookup and
-//! surface rules use the vanilla block ids with bounded depth/biome variants.
+//! **Default terrain source (T2 / E42)**: `generate_chunk` now evaluates the
+//! complete 26.3 `final_density` DAG through
+//! `density_dag::DagWorld::sample_volume_router` (E41's structural
+//! `DensitySampler.sampleVolume` port). One volume call collapses the whole
+//! 16×384×16 grid to a few thousand cell corners; the result feeds the same
+//! `doFill` → `buildSurface` placement passes as before. Biome climate uses
+//! the datapack's `overworld/temperature` on a 16×1×16 plane.
 //!
-//! L7-701 (`density_dag.rs`) now implements the **complete** data-driven DAG
-//! (all 39 codecs used by the 55 datapack files, the normalized 26.3
-//! `NoiseStack`, squeeze / interpolated / cache / blend_density / 53KB spline
-//! JSON) and `VanillaDensity` below exposes it to this runtime. It is not yet
-//! the default terrain source because switching requires the vanilla
-//! volume-sampling path (per-cell evaluation with shared density buffers),
-//! otherwise a 16×384×16 chunk would need ~98k full DAG evaluations. The L6
-//! chunk bytes — and therefore `test_client.py`'s SHA-256 pin — stay unchanged.
+//! The former bounded model (vanilla `depth` gradient + `offset` constant +
+//! two Perlin octaves, cross-checked against a Python reference) is still
+//! available as `generate_chunk_bounded` for regression comparison; it is no
+//! longer what the server sends. Remaining bounded surfaces are the biome
+//! *classification* (a compact climate lookup instead of the full biome
+//! sampler), block entities / features, and the global biome registry id —
+//! see `ACCEPTANCE_REPORT.md`. Changing the terrain source changed the chunk
+//! bytes, so `test_client.py`'s SHA-256 pin was re-pinned in this round.
 
 use crate::blocks_data::BLOCK_DATA;
 use crate::chunk_nbt::{self, DataLayer, PaletteData};
@@ -329,8 +329,64 @@ pub struct WorldChunk {
 /// Pass 1 = `doFill` (density → stone / lava / water / air), pass 2 =
 /// `buildSurface` (bedrock floor, deepslate, grass/dirt/sand top layers),
 /// then biome containers, sky light and heightmaps.
+/// Default terrain source: the **complete 26.3 `final_density` DAG**, sampled
+/// in one volume pass (`density_dag::sample_volume_router`) instead of once per
+/// block. Climate for biome classification comes from the datapack's
+/// `overworld/temperature` on a single 16×1×16 plane (its `y_scale` is 0).
+/// Material rules, aquifer, heightmaps and serializers are unchanged.
 pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    let vanilla = VanillaDensity::new(seed as i64).expect("density datapack must compile");
+    let volume = crate::density_dag::DensityVolume::blocks(
+        16, HEIGHT, 16, chunk_x * 16, MIN_Y, chunk_z * 16,
+    ).expect("valid chunk volume");
+    let densities = vanilla.world
+        .sample_volume_router("final_density", &volume)
+        .expect("final_density volume must evaluate");
+    let climate_volume = crate::density_dag::DensityVolume::blocks(
+        16, 1, 16, chunk_x * 16, 0, chunk_z * 16,
+    ).expect("valid climate volume");
+    let temperature_root = vanilla.world.root("overworld/temperature")
+        .expect("overworld/temperature must be in the datapack");
+    let temperatures: Vec<f64> = vanilla.world
+        .sample_volume(temperature_root, &climate_volume)
+        .expect("temperature volume must evaluate")
+        .into_iter().map(f64::from).collect();
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures)
+}
+
+/// The former bounded L6 terrain source, kept as a regression reference and a
+/// fallback. It is **not** what the server sends any more.
+pub fn generate_chunk_bounded(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
     let model = DensityModel::new(seed);
+    let mut densities = vec![0f32; 16 * HEIGHT as usize * 16];
+    let mut temperatures = vec![0f64; 256];
+    for lz in 0..16i32 {
+        for lx in 0..16i32 {
+            let (wx, wz) = (chunk_x * 16 + lx, chunk_z * 16 + lz);
+            let surf = model.surface_sample(wx, wz);
+            temperatures[(lx + lz * 16) as usize] = model.temperature(wx, wz);
+            for yi in 0..HEIGHT {
+                let i = (yi + ((lx + (lz * 16)) * HEIGHT)) as usize;
+                densities[i] = model.density_with_surface(wx, MIN_Y + yi, wz, surf) as f32;
+            }
+        }
+    }
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures)
+}
+
+/// Shared two-pass placement: density → substance (doFill) → material rules
+/// (bedrock / deepslate / surface) → biomes / sky light / heightmaps.
+fn generate_chunk_from_densities(
+    chunk_x: i32,
+    chunk_z: i32,
+    seed: u64,
+    densities: &[f32],
+    temperatures: &[f64],
+) -> WorldChunk {
+    let volume = crate::density_dag::DensityVolume::blocks(16, HEIGHT, 16, 0, 0, 0)
+        .expect("valid chunk volume");
+    assert_eq!(densities.len(), volume.size(), "density volume must cover the chunk");
+    assert_eq!(temperatures.len(), 256, "climate plane must cover 256 columns");
     let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
         .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
         .collect();
@@ -341,14 +397,13 @@ pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
         for lx in 0..16usize {
             let wx = chunk_x * 16 + lx as i32;
             let wz = chunk_z * 16 + lz as i32;
-            let surf = model.surface_sample(wx, wz);
             let mut column = vec![AIR; HEIGHT as usize];
 
             // ---- Pass 1: NoiseBasedChunkGenerator.doFill (L446-470) ----
             for yi in 0..HEIGHT as usize {
                 let by = MIN_Y + yi as i32;
-                let density = model.density_with_surface(wx, by, wz, surf);
-                column[yi] = if is_solid_density(density as f32) {
+                let density = densities[volume.index_unchecked(lx as i32, yi as i32, lz as i32)];
+                column[yi] = if is_solid_density(density) {
                     STONE // null substance → settings.defaultBlock()
                 } else {
                     // Aquifer.createDisabled → FluidPicker.computeFluid().at(y)
@@ -392,7 +447,7 @@ pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
             let underwater = top_y.map_or(false, |y| y < SEA_LEVEL)
                 || (top_y.map_or(false, |y| y < SEA_LEVEL - 1)
                     && top.map_or(false, |t| t + 1 < HEIGHT as usize && column[t + 1] == WATER));
-            let biome = classify_biome(model.temperature(wx, wz), top_y, underwater);
+            let biome = classify_biome(temperatures[lx + lz * 16], top_y, underwater);
             biome_map[lx][lz] = biome;
             top_solid[lx][lz] = top_y.unwrap_or(MIN_Y - 1);
 
@@ -662,8 +717,9 @@ impl VanillaDensity {
 
 /// Vanilla-datapack preliminary surface heights for the 256 columns of a
 /// chunk, in `index = x + z*16` order (the same order as Heightmap).
-/// This is a *query* API: L6's emitted chunk bytes still come from the bounded
-/// `DensityModel`, so the protocol regression SHA-256 pin is unchanged.
+/// Query API for the material system's *preliminary* surface estimate. Since
+/// E42 the emitted chunk bytes come from the same DAG (via `generate_chunk`),
+/// but this level is still not the final terrain height — see acceptance A2.
 pub fn vanilla_surface_heights(
     seed: i64,
     chunk_x: i32,
@@ -948,4 +1004,68 @@ mod tests {
         assert_eq!(h, vanilla_surface_heights(42, 0, 0).unwrap());
         assert_ne!(h, vanilla_surface_heights(43, 0, 0).unwrap());
     }
+
+    /// E42: the emitted chunk's solid/air decisions come from the complete
+    /// `final_density` volume (E41), not from `DensityModel`.
+    #[test]
+    fn default_terrain_matches_final_density_volume() {
+        use crate::density_dag::DensityVolume;
+        let c = chunk();
+        let vanilla = VanillaDensity::new(42).unwrap();
+        let v = DensityVolume::blocks(16, HEIGHT, 16, 0, MIN_Y, 0).unwrap();
+        let densities = vanilla.world.sample_volume_router("final_density", &v).unwrap();
+        assert_eq!(densities.len(), 16 * HEIGHT as usize * 16);
+        for (lx, lz, yi) in [(0, 0, 0), (0, 0, 64), (7, 9, 127), (15, 15, 383), (3, 11, 200)] {
+            let density = densities[v.index_unchecked(lx, yi, lz)];
+            let id = c.block_at(lx as usize, MIN_Y + yi, lz as usize);
+            // Material rules may replace stone with grass/dirt/bedrock/deepslate,
+            // but they never change solidity.
+            assert_eq!(
+                is_solid(id), is_solid_density(density),
+                "({lx},{},{lz}) block={id} density={density}", MIN_Y + yi,
+            );
+        }
+    }
+
+    /// The switch really happened, and both terrain sources stay deterministic.
+    #[test]
+    fn dag_default_differs_from_bounded_model_and_is_deterministic() {
+        let c = chunk();
+        let bounded = generate_chunk_bounded(0, 0, 42);
+        assert_ne!(c.sections[8].blocks, bounded.sections[8].blocks,
+                   "default terrain must no longer be the bounded model");
+        assert_eq!(c.chunk_data_buffer(), generate_chunk(0, 0, 42).chunk_data_buffer());
+        assert_ne!(c.chunk_data_buffer(), generate_chunk(0, 0, 43).chunk_data_buffer());
+        assert_eq!(bounded.sections[8].blocks,
+                   generate_chunk_bounded(0, 0, 42).sections[8].blocks);
+    }
+
+    /// seed 42 / chunk(0,0) is a fully submerged ocean chunk in the vanilla
+    /// DAG: the water surface is flat at sea level (y=62), but the solid floor
+    /// underneath must still have real relief (29..59 measured).
+    #[test]
+    fn dag_terrain_has_solid_relief_under_flat_water() {
+        let c = chunk();
+        let mut solid = Vec::new();
+        let mut non_air = Vec::new();
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let (mut s, mut a) = (None, None);
+                for y in (MIN_Y..MAX_Y).rev() {
+                    let id = c.block_at(x, y, z);
+                    if a.is_none() && id != AIR { a = Some(y); }
+                    if s.is_none() && is_solid(id) { s = Some(y); }
+                    if a.is_some() && s.is_some() { break; }
+                }
+                solid.push(s.unwrap());
+                non_air.push(a.unwrap());
+            }
+        }
+        assert_eq!(solid.len(), 256);
+        let (min, max) = (*solid.iter().min().unwrap(), *solid.iter().max().unwrap());
+        assert!(max - min >= 10, "solid relief {min}..{max}");
+        assert_eq!((min, max), (29, 59), "seed 42 chunk(0,0) solid top range");
+        assert!(non_air.iter().all(|y| *y == SEA_LEVEL - 1), "flat sea surface at 62");
+    }
 }
+
