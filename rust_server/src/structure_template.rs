@@ -30,7 +30,10 @@ pub struct BlockStateData {
 impl BlockStateData {
     pub fn to_tag(&self) -> Compound {
         let mut c = Compound::new();
-        c.put_string("Name", &self.name);
+        // 26.3 structure NBT encodes palette states as `id` + properties
+        // (verified byte-wise in data/minecraft/structure/igloo/bottom.nbt);
+        // older versions used `Name`.
+        c.put_string("id", &self.name);
         for (k, v) in &self.props {
             c.put_string(k, v);
         }
@@ -38,10 +41,10 @@ impl BlockStateData {
     }
 
     pub fn from_tag(c: &Compound) -> Option<BlockStateData> {
-        let name = c.get_string("Name")?.to_string();
+        let name = c.get_string("id").or_else(|| c.get_string("Name"))?.to_string();
         let mut props = Vec::new();
         for (k, v) in c.iter() {
-            if k == "Name" {
+            if k == "id" || k == "Name" {
                 continue;
             }
             if let Tag::String(s) = v {
@@ -79,6 +82,28 @@ pub struct StructureTemplate {
 
 fn int_list(x: i32, y: i32, z: i32) -> Tag {
     Tag::List(vec![Tag::Int(x), Tag::Int(y), Tag::Int(z)])
+}
+
+/// 26.3 stores `entities[].pos` as a list of **doubles** (world-space entity
+/// position) while `blockPos` and `blocks[].pos` use int lists. Accept both so
+/// real jar templates load; the entity fractional part is truncated (the Rust
+/// template holder keeps integer positions, see acceptance A3).
+fn read_number_list(tag: &Tag) -> Option<(i32, i32, i32)> {
+    if let Tag::List(l) = tag {
+        if l.len() == 3 {
+            let mut v = [0i32; 3];
+            for (i, t) in l.iter().enumerate() {
+                v[i] = match t {
+                    Tag::Int(x) => *x,
+                    Tag::Double(x) => *x as i32,
+                    Tag::Float(x) => *x as i32,
+                    _ => return None,
+                };
+            }
+            return Some((v[0], v[1], v[2]));
+        }
+    }
+    None
 }
 
 fn read_int_list(tag: &Tag) -> Option<(i32, i32, i32)> {
@@ -197,7 +222,7 @@ impl StructureTemplate {
         if let Some(Tag::List(el)) = tag.get("entities") {
             for t in el {
                 if let Tag::Compound(c) = t {
-                    let pos = c.get("pos").and_then(read_int_list)?;
+                    let pos = c.get("pos").and_then(read_number_list)?;
                     let block_pos = c.get("blockPos").and_then(read_int_list)?;
                     let nbt = match c.get("nbt") {
                         Some(Tag::Compound(n)) => n.clone(),
@@ -274,7 +299,7 @@ mod tests {
             props: vec![("facing".into(), "north".into())],
         };
         let c = rotated.to_tag();
-        assert_eq!(c.get_string("Name"), Some("minecraft:torch"));
+        assert_eq!(c.get_string("id"), Some("minecraft:torch"));
         let back = BlockStateData::from_tag(&c).unwrap();
         assert_eq!(back, rotated);
     }

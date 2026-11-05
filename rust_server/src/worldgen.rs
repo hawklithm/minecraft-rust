@@ -322,6 +322,10 @@ pub struct WorldChunk {
     pub sections: Vec<WorldSection>,
     /// All six vanilla heightmaps, packed with SimpleBitStorage(9, 256).
     pub heightmaps: Vec<(HeightmapType, Vec<i64>)>,
+    /// Block entities produced by the structure pass (E43). Persisted in
+    /// Anvil NBT; the wire `ClientboundLevelChunkPacketData` still sends a
+    /// zero-length block-entity array (documented boundary, acceptance A3).
+    pub block_entities: Vec<crate::feature_placement::BlockEntity>,
 }
 
 /// Build a full chunk at `(chunk_x, chunk_z)` with the given seed.
@@ -494,8 +498,14 @@ fn generate_chunk_from_densities(
         }
     }
 
+    // ---- E43: ChunkStatus FEATURES / STRUCTURE_STARTS passes ----
+    // Structures start before decoration; ores (step 6) and vegetation
+    // (step 9) then mutate the sections. Heightmaps are recomputed last,
+    // exactly as `Heightmap.primeHeightmaps` does after generation.
+    let block_entities =
+        crate::feature_placement::apply_passes(&mut sections, chunk_x, chunk_z, seed);
     let heightmaps = compute_heightmaps(&sections);
-    WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps }
+    WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities }
 }
 
 pub fn send_to_client(h: HeightmapType) -> bool {
@@ -620,7 +630,7 @@ impl WorldChunk {
 
     /// SerializableChunkData (26.3 flat compound, E22).
     pub fn to_full_chunk_nbt(&self) -> Compound {
-        chunk_nbt::full_chunk_to_nbt(
+        let mut c = chunk_nbt::full_chunk_to_nbt(
             self.x,
             self.z,
             "full",
@@ -628,7 +638,10 @@ impl WorldChunk {
             0,
             &self.to_nbt_sections(),
             &self.heightmap_nbt(),
-        )
+        );
+        c.put("block_entities",
+              crate::feature_placement::block_entities_nbt(&self.block_entities));
+        c
     }
 
     /// Only the three CLIENT-usage heightmaps are sent on the wire.
