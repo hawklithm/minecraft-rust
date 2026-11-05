@@ -15,5 +15,6 @@
 pub mod cfb8;
 pub mod client;
 pub mod protocol;
+pub mod world;
 
 pub use client::MinecraftClient;
