@@ -1,0 +1,160 @@
+L139	LAVA	state -> {
+        return 15;
+    }).pushReaction(PushReaction.POPPED).noLootTable().liquid().sound(SoundType.EMPTY));
+L362	BROWN_MUSHROOM	state -> {
+        return 1;
+    }).postProcess(Blocks::postProcessSelf).pushReaction(PushReaction.POPPED));
+L391	TORCH	state -> {
+        return 14;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L396	WALL_TORCH	state -> {
+        return 14;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L399	FIRE	state -> {
+        return 15;
+    }).sound(SoundType.WOOL).pushReaction(PushReaction.POPPED));
+L402	SOUL_FIRE	state -> {
+        return 10;
+    }).sound(SoundType.WOOL).pushReaction(PushReaction.POPPED));
+L428	FURNACE	litBlockEmission(13)));
+L619	REDSTONE_ORE	litBlockEmission(9)).strength(3.0f, 3.0f));
+L621	REDSTONE_TORCH	litBlockEmission(7)).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L622	REDSTONE_WALL_TORCH	litBlockEmission(7)).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L646	SOUL_TORCH	state -> {
+        return 10;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L651	SOUL_WALL_TORCH	state -> {
+        return 10;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L656	COPPER_TORCH	state -> {
+        return 14;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L661	COPPER_WALL_TORCH	state -> {
+        return 14;
+    }).sound(SoundType.WOOD).pushReaction(PushReaction.POPPED));
+L664	GLOWSTONE	state -> {
+        return 15;
+    }).isRedstoneConductor(Blocks::never));
+L667	NETHER_PORTAL	state -> {
+        return 11;
+    }).pushReaction(PushReaction.IMMOVEABLE));
+L671	JACK_O_LANTERN	state -> {
+        return 15;
+    }).isValidSpawn(Blocks::always).pushReaction(PushReaction.POPPED));
+L767	GLOW_LICHEN	GlowLichenBlock.emission(7)).ignitedByLava().pushReaction(PushReaction.POPPED));
+L787	ENCHANTING_TABLE	state -> {
+        return 7;
+    }).strength(5.0f, 1200.0f));
+L790	BREWING_STAND	state -> {
+        return 1;
+    }).noOcclusion());
+L797	LAVA_CAULDRON	state -> {
+        return 15;
+    }));
+L803	END_PORTAL	state -> {
+        return 15;
+    }).strength(-1.0f, 3600000.0f).noLootTable().pushReaction(PushReaction.IMMOVEABLE));
+L806	END_PORTAL_FRAME	state -> {
+        return 1;
+    }).strength(-1.0f, 3600000.0f).noLootTable());
+L810	DRAGON_EGG	state -> {
+        return 1;
+    }).noOcclusion().pushReaction(PushReaction.POPPED));
+L813	REDSTONE_LAMP	litBlockEmission(15)).strength(0.3f).sound(SoundType.GLASS).isValidSpawn(Blocks::always));
+L823	ENDER_CHEST	state -> {
+        return 7;
+    }));
+L837	BEACON	state -> {
+        return 15;
+    }).noOcclusion().isRedstoneConductor(Blocks::never));
+L1043	LIGHT	LightBlock.LIGHT_EMISSION));
+L1056	SEA_LANTERN	state -> {
+        return 15;
+    }).isRedstoneConductor(Blocks::never));
+L1181	END_ROD	state -> {
+        return 14;
+    }).sound(SoundType.WOOD).noOcclusion());
+L1200	END_GATEWAY	state -> {
+        return 15;
+    }).strength(-1.0f, 3600000.0f).noLootTable().pushReaction(PushReaction.IMMOVEABLE));
+L1212	MAGMA_BLOCK	state -> {
+        return 3;
+    }).strength(0.5f).isValidSpawn((state2, blockGetter, blockPos, entityType) -> {
+        return entityType.fireImmune();
+    }).postProcess(Blocks::postProcessAbove).emissiveRendering(blockState -> {
+        return true;
+    }));
+L1337	SEA_PICKLE	state -> {
+        if (SeaPickleBlock.isDead(state)) {
+            return 0;
+        }
+        return 3 + (3 * ((Integer) state.getValue(SeaPickleBlock.PICKLES)).intValue());
+    }).sound(SoundType.SLIME_BLOCK).noOcclusion().pushReaction(PushReaction.POPPED));
+L1344	CONDUIT	state -> {
+        return 15;
+    }).noOcclusion());
+L1398	SMOKER	litBlockEmission(13)));
+L1399	BLAST_FURNACE	litBlockEmission(13)));
+L1407	LANTERN	state -> {
+        return 15;
+    }).noOcclusion().pushReaction(PushReaction.POPPED));
+L1410	SOUL_LANTERN	state -> {
+        return 10;
+    }).noOcclusion().pushReaction(PushReaction.POPPED));
+L1416	?	state -> {
+            return 15;
+        }).noOcclusion().pushReaction(PushReaction.POPPED);
+L1422	CAMPFIRE	litBlockEmission(15)).noOcclusion().ignitedByLava());
+L1425	SOUL_CAMPFIRE	litBlockEmission(10)).noOcclusion().ignitedByLava());
+L1448	SHROOMLIGHT	state -> {
+        return 15;
+    }));
+L1520	CRYING_OBSIDIAN	state -> {
+        return 10;
+    }).pushReaction(PushReaction.IMMOVEABLE));
+L1523	RESPAWN_ANCHOR	state -> {
+        return RespawnAnchorBlock.getScaledChargeLevel(state, 15);
+    }).pushReaction(PushReaction.IMMOVEABLE));
+L1571	CANDLE_CAKE	litBlockEmission(3)));
+L1581	AMETHYST_CLUSTER	state -> {
+        return 5;
+    }).pushReaction(PushReaction.POPPED));
+L1586	LARGE_AMETHYST_BUD	state -> {
+        return 4;
+    }));
+L1591	MEDIUM_AMETHYST_BUD	state -> {
+        return 2;
+    }));
+L1596	SMALL_AMETHYST_BUD	state -> {
+        return 1;
+    }));
+L1643	SCULK_SENSOR	state -> {
+        return 1;
+    }).emissiveRendering(state2 -> {
+        return SculkSensorBlock.getPhase(state2) == SculkSensorPhase.ACTIVE;
+    }));
+L1651	SCULK_CATALYST	state -> {
+        return 6;
+    }));
+L1772	?	litBlockEmission(i));
+L1802	CAVE_VINES	CaveVines.emission(14)).instabreak().sound(SoundType.CAVE_VINES).pushReaction(PushReaction.POPPED));
+L1803	CAVE_VINES_PLANT	CaveVines.emission(14)).instabreak().sound(SoundType.CAVE_VINES).pushReaction(PushReaction.POPPED));
+L1857	OCHRE_FROGLIGHT	state -> {
+        return 15;
+    }).sound(SoundType.FROGLIGHT));
+L1860	VERDANT_FROGLIGHT	state -> {
+        return 15;
+    }).sound(SoundType.FROGLIGHT));
+L1863	PEARLESCENT_FROGLIGHT	state -> {
+        return 15;
+    }).sound(SoundType.FROGLIGHT));
+L1870	TRIAL_SPAWNER	state -> {
+        return ((TrialSpawnerState) state.getValue(TrialSpawnerBlock.STATE)).lightLevel();
+    }).strength(50.0f).sound(SoundType.TRIAL_SPAWNER).noOcclusion());
+L1873	VAULT	state -> {
+        return ((VaultState) state.getValue(VaultBlock.STATE)).lightLevel();
+    }).strength(50.0f));
+L1894	FIREFLY_BUSH	state -> {
+        return 2;
+    }).noCollision().instabreak().sound(SoundType.SWEET_BERRY_BUSH).pushReaction(PushReaction.POPPED));
+L1989	?	CandleBlock.LIGHT_EMISSION).pushReaction(PushReaction.POPPED);
