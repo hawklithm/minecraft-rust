@@ -14,11 +14,12 @@
 //!    heightmap tester (opaque for WORLD_SURFACE, non-air for
 //!    OCEAN_FLOOR/MOTION_BLOCKING...) wins → heightmap = blockY + 1; if no
 //!    block matches → the dimension minY.
-//!  - Substance rule (Aquifer.computeSubstance via the same loop):
-//!    density > 0 → AIR, density ≤ 0 → the dimension default block (stone in
-//!    the overworld); liquid filling (sea-level water) is the Aquifer's job
-//!    and needs RandomState liquid parameters — L3-304 pipeline, boundary
-//!    documented here.
+//!  - Substance rule (Aquifer.createDisabled L118-133 + NoiseBasedAquifer
+//!    L257-262, consumed by NoiseBasedChunkGenerator.doFill L455-458):
+//!    **density > 0 → `null` → the dimension default block (stone)**;
+//!    density ≤ 0 → `FluidPicker.computeFluid(...).at(blockY)`, i.e. lava
+//!    below -54, water below sea level 63, air above. The early L3-304
+//!    reading had the sign inverted; corrected in L6 (see ledger E39).
 //!  - Feature placement (57 types, see feature_types.rs) and the full
 //!    DensityVolume/DensitySampler context pipeline belong to the generation
 //!    pipeline (this module fixes only the rules surface).
@@ -79,9 +80,17 @@ pub fn heightmap_scan(min_y: i32, densities: &[f32], matches: &[bool]) -> i32 {
     min_y
 }
 
-/// Aquifer substance rule (density threshold): > 0 → air, ≤ 0 → solid.
+/// Aquifer substance rule (26.3, corrected): density > 0 → solid default
+/// block; density ≤ 0 → air/fluid (hence "non-solid"). See E39.
 #[inline]
 pub fn is_air_density(density: f32) -> bool {
+    density <= 0.0
+}
+
+/// Convenience inverse: `doFill` sets the default block when the aquifer
+/// returns null, i.e. exactly when density > 0.
+#[inline]
+pub fn is_solid_density(density: f32) -> bool {
     density > 0.0
 }
 
@@ -118,9 +127,13 @@ mod tests {
 
     #[test]
     fn density_threshold() {
-        assert!(is_air_density(0.1));
-        assert!(is_air_density(1.0));
-        assert!(!is_air_density(0.0));
-        assert!(!is_air_density(-0.5));
+        // Aquifer.createDisabled: density > 0 → null → stone; ≤ 0 → air/fluid.
+        assert!(is_solid_density(0.1));
+        assert!(is_solid_density(1.0));
+        assert!(!is_solid_density(0.0));
+        assert!(!is_solid_density(-0.5));
+        assert!(is_air_density(0.0));
+        assert!(is_air_density(-0.5));
+        assert!(!is_air_density(0.1));
     }
 }

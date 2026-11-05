@@ -183,6 +183,15 @@ impl GameConnection {
                 // small packet: raw, no zlib
                 buf[off..].to_vec()
             };
+            if decompressed.is_empty() {
+                // Malformed/truncated compressed frame (e.g. a client that
+                // omits the uncompressed-length prefix). Vanilla drops the
+                // connection here; never index an empty varint buffer.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "empty compressed payload",
+                ));
+            }
             let mut off2 = 0usize;
             let pid = p::read_varint(&decompressed, &mut off2);
             Ok((pid, decompressed[off2..].to_vec()))
@@ -722,6 +731,13 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
     // Keepalive loop over the encrypted/plain channel until the client
     // disconnects or the server stops (documented boundary: full registry sync
     // requires the vanilla datapack, see FINDINGS_LEDGER.md E9).
+    //
+    // L6 hook: `ServerboundFinishConfigurationPacket` is the 4th declaration
+    // in ConfigurationProtocols.SERVERBOUND (id 3). On receipt the vanilla
+    // server answers with clientbound `finish_configuration` (id 3, unit)
+    // and switches to the game phase. We then stream one generated chunk.
+    // This path is opt-in: the frozen L1 protocol tests never send id 3 in
+    // the configuration phase, so their byte surface is unchanged.
     let mut keepalive_id: u64 = 0;
     let mut last = std::time::Instant::now();
     loop {
@@ -740,12 +756,40 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
         )
         .await
         {
+            Ok(Ok(Some((3, _)))) => {
+                // ServerboundFinishConfigurationPacket → game phase.
+                conn.write_packet_plain(3, &[]).await?;
+                send_chunk_batch(conn).await?;
+            }
             Ok(Ok(Some(_))) => continue,
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
             Err(_) => continue, // timeout -> keepalive
         }
     }
+    Ok(())
+}
+
+/// L6 minimal playable chain: generate one chunk with a fixed seed/position,
+/// encode it with the L3 NBT + L5 wire formats and stream it as a vanilla
+/// 26.3 chunk batch (`chunk_batch_start` / `level_chunk_with_light` /
+/// `chunk_batch_finished`). Packet ids come from GamePacketTypes.java
+/// declaration order (see game_packets_data.rs).
+async fn send_chunk_batch(conn: &mut GameConnection) -> Result<(), std::io::Error> {
+    use crate::worldgen::{
+        generate_chunk, ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
+        ID_LEVEL_CHUNK_WITH_LIGHT,
+    };
+    conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
+    let chunk = generate_chunk(0, 0, 42);
+    // Also exercise the Anvil/chunk-NBT side of the pipeline: encoding the
+    // same in-memory chunk as a full LevelChunk compound must not fail.
+    let _nbt = chunk.to_full_chunk_nbt();
+    let payload = chunk.level_chunk_payload();
+    conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &payload).await?;
+    let mut finished = Vec::new();
+    p::write_varint(&mut finished, 1); // one chunk in this batch
+    conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
     Ok(())
 }
 

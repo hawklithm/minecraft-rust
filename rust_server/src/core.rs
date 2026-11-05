@@ -354,6 +354,36 @@ impl Xoroshiro128PlusPlus {
         let (lo, hi) = upgrade_seed_to_128(seed);
         Xoroshiro128PlusPlus { lo: lo as u64, hi: hi as u64 }
     }
+
+    /// `new XoroshiroRandomSource(Seed128bit)` / `new Xoroshiro128PlusPlus(lo, hi)`
+    /// (Xoroshiro128PlusPlus.java L19-27): the pair is used *as-is* (no mixing),
+    /// with the (0,0) degenerate pair replaced by the two golden-ratio constants.
+    pub fn from_seed_pair(lo: i64, hi: i64) -> Self {
+        let (lo, hi) = if (lo | hi) == 0 {
+            (-7046029254386353131i64, 7640891576956012809i64)
+        } else {
+            (lo, hi)
+        };
+        Xoroshiro128PlusPlus { lo: lo as u64, hi: hi as u64 }
+    }
+
+    /// `RandomSource.forkPositional()` (XoroshiroRandomSource.java L52-55):
+    /// consumes two longs which become the (seedLo, seedHi) of the factory.
+    pub fn fork_positional(&mut self) -> (i64, i64) {
+        (self.next_long(), self.next_long())
+    }
+
+    /// `PositionalRandomFactory.fromHashOf(String)` (L131-134):
+    /// MD5(name) big-endian halves XOR the factory seeds. MD5 lives here so
+    /// callers only need to supply the raw bytes.
+    pub fn from_hash_of(name: &str, seed_lo: i64, seed_hi: i64) -> Self {
+        use md5::{Digest, Md5};
+        let digest = Md5::digest(name.as_bytes());
+        let lo = i64::from_be_bytes(digest[0..8].try_into().unwrap());
+        let hi = i64::from_be_bytes(digest[8..16].try_into().unwrap());
+        Self::from_seed_pair(lo ^ seed_lo, hi ^ seed_hi)
+    }
+
     /// Exact vanilla `nextLong`.
     pub fn next_long(&mut self) -> i64 {
         let s0 = self.lo as i64;

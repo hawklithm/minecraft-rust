@@ -12,6 +12,8 @@
 
 mod blocks;
 mod blocks_data;
+mod worldgen;
+mod density_dag;
 mod bundler;
 mod connection;
 mod crypt;

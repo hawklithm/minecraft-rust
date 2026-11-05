@@ -34,19 +34,23 @@ use crate::chunk_nbt::palette_bits;
 use crate::protocol::{read_varint, write_varint};
 
 /// Bit pack used by both the NBT palette (L3-301) and this wire format.
+///
+/// 26.3 `SimpleBitStorage` (SimpleBitStorage.java L67-79, L100-127) uses a
+/// **per-long cell layout**: `valuesPerLong = 64 / bits` values per long, no
+/// value ever straddles a long, tail bits unused. Long count =
+/// ceil(entry_count / valuesPerLong). This is NOT a continuous bit stream —
+/// for bits 3/5/6/7 the two layouts differ (and the old one lost data).
 pub fn pack_palette_bits(values: &[u32], bits: u32) -> Vec<u64> {
     if bits == 0 {
         return Vec::new();
     }
-    let total = bits * values.len() as u32;
-    let longs = ((total + 63) / 64) as usize;
-    let mut data = vec![0u64; longs];
-    for (slot, v) in values.iter().enumerate() {
-        let bit = slot * bits as usize;
-        let word = bit / 64;
-        let off = (bit % 64) as u64;
-        let mask = (1u64 << bits) - 1;
-        data[word] |= (*v as u64 & mask) << off;
+    let values_per_long = (64 / bits) as usize;
+    let mut data = vec![0u64; crate::chunk_nbt::bit_storage_long_count(bits, values.len())];
+    let mask = (1u64 << bits) - 1;
+    for (i, v) in values.iter().enumerate() {
+        let cell = i / values_per_long;
+        let off = ((i - cell * values_per_long) * bits as usize) as u64;
+        data[cell] |= (*v as u64 & mask) << off;
     }
     data
 }
@@ -55,11 +59,13 @@ pub fn unpack_palette_bits(data: &[u64], bits: u32, count: usize) -> Vec<u32> {
     if bits == 0 {
         return vec![0; count];
     }
+    let values_per_long = (64 / bits) as usize;
     let mask = (1u64 << bits) - 1;
     (0..count)
-        .map(|slot| {
-            let bit = slot * bits as usize;
-            (((data[bit / 64] >> (bit % 64)) & mask) as u32)
+        .map(|i| {
+            let cell = i / values_per_long;
+            let off = ((i - cell * values_per_long) * bits as usize) as u64;
+            ((data.get(cell).copied().unwrap_or(0) >> off) & mask) as u32
         })
         .collect()
 }
@@ -99,7 +105,7 @@ pub fn read_section_palette(buf: &[u8], off: &mut usize, entry_count: usize) -> 
     for _ in 0..count {
         ids.push(read_varint(buf, off));
     }
-    let longs = (bits * entry_count as u32 + 63) / 64;
+    let longs = crate::chunk_nbt::bit_storage_long_count(bits, entry_count) as u32;
     let mut raw = Vec::with_capacity(longs as usize * 8);
     for _ in 0..longs {
         let mut b = [0u8; 8];
@@ -314,5 +320,49 @@ mod tests {
         write_section_palette(&mut buf, &air);
         // 1 (bits) + 1 (varint count=1) + 1 (varint id=0), no longs
         assert_eq!(buf, vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn vanilla_cell_layout_odd_bit_widths() {
+        // SimpleBitStorage cell layout: bits 3/5/6/7 must not lose values.
+        for bits in [3u32, 5, 6, 7] {
+            let max = 1u32 << bits;
+            let values: Vec<u32> = (0..4096).map(|i| (i * 13) % max).collect();
+            let longs = pack_palette_bits(&values, bits);
+            assert_eq!(longs.len(), crate::chunk_nbt::bit_storage_long_count(bits, 4096));
+            assert_eq!(unpack_palette_bits(&longs, bits, 4096), values);
+        }
+        assert_eq!(pack_palette_bits(&(0..4096).map(|i| i % 32).collect::<Vec<u32>>(), 5).len(), 342);
+        assert_eq!(pack_palette_bits(&(0..4096).map(|i| i % 8).collect::<Vec<u32>>(), 3).len(), 196);
+    }
+
+    #[test]
+    fn section_wire_vanilla_four_bit_blocks_and_three_bit_biomes() {
+        // 5 block states → 4 bits (min for block containers); 5 biomes → 3 bits.
+        let values: Vec<u32> = (0..4096).map(|i| (i * 7) % 5).collect();
+        let blocks = SectionPalette {
+            bits: crate::chunk_nbt::block_state_palette_bits(5),
+            entry_ids: vec![0, 1, 8, 9, 37],
+            values: values.clone(),
+            entry_count: 4096,
+        };
+        let biomes = SectionPalette {
+            bits: crate::chunk_nbt::biome_palette_bits(5),
+            entry_ids: vec![0, 1, 2, 3, 4],
+            values: (0..64u32).map(|i| i % 5).collect(),
+            entry_count: 64,
+        };
+        let mut buf = Vec::new();
+        write_section(&mut buf, 1200, 30, &blocks, &biomes);
+        // 4 (counts) + (1+1+5+256*8) blocks + (1+1+5+4*8) biomes
+        assert_eq!(buf.len(), 4 + 1 + 1 + 5 + 256 * 8 + 1 + 1 + 5 + 4 * 8);
+        let mut off = 0;
+        let (nb, nf, b2, bio2) = read_section(&buf, &mut off);
+        assert_eq!((nb, nf), (1200, 30));
+        assert_eq!(b2.bits, 4);
+        assert_eq!(b2.values, values);
+        assert_eq!(bio2.bits, 3);
+        assert_eq!(bio2.values, (0..64u32).map(|i| i % 5).collect::<Vec<u32>>());
+        assert_eq!(off, buf.len());
     }
 }

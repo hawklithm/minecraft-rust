@@ -1,0 +1,951 @@
+//! L6 runtime: the minimal playable world-generation pipeline.
+//!
+//! This module connects the L3 pure functions (noise / density / terrain
+//! rules) to the L3/L5 serializers (`chunk_nbt` / `chunk_packet`), producing a
+//! real in-memory 16×384×16 chunk that can be written to Anvil NBT **and**
+//! sent as a `level_chunk_with_light` packet.
+//!
+//! Evidence (work/FINDINGS_LEDGER.md E39, decompiled server-26.3.jar):
+//!  - `NoiseBasedChunkGenerator.buildTerrain` (L344-410) = `doFill` →
+//!    `buildSurface` → `generateCarvers`. `doFill` (L438-485) walks
+//!    z→x→y(top-down), queries `finalDensity`, then
+//!    `Aquifer.computeSubstance`; a null substance becomes the settings'
+//!    default block (`minecraft:stone`).
+//!  - `Aquifer.createDisabled` (L118-133) / `NoiseBasedAquifer` (L257-262):
+//!    `density > 0` → solid, `density <= 0` → `FluidPicker...at(blockY)`.
+//!    `NoiseBasedChunkGenerator.createFluidPicker` (L84-98): lava status
+//!    (-54, lava), sea status (63, water); `FluidStatus.at` (L604-606)
+//!    = `blockY < fluidLevel ? fluidType : air`.
+//!  - `data/minecraft/worldgen/noise_settings/overworld.json`: minY -64,
+//!    height 384, sea_level 63, default_block stone, default_fluid water,
+//!    noise_router.final_density = "minecraft:overworld/final_density".
+//!  - `data/minecraft/worldgen/density_function/overworld/depth.json`:
+//!    gradient y -64→320 with values 1.5→-1.5 (factor -3/384 = -0.0078125).
+//!    `overworld/offset.json` starts with the constant **-0.50375**.
+//!    `overworld/temperature.json`: noise xz_scale 0.25, y_scale 0.
+//!    `overworld/base_3d_noise.json`: xz_scale 0.25, y_scale 0.125.
+//!  - `data/minecraft/worldgen/material_rule/overworld.json` sequence:
+//!    bedrock_floor → ore veins → above_preliminary_surface → surface →
+//!    underground. `bedrock_floor.json`: bottom..bottom+5 → bedrock;
+//!    `overworld/underground.json`: y<=0..8 gradient → deepslate;
+//!    `overworld/biome_surface/default.json`: not underwater → grass_block,
+//!    otherwise dirt.
+//!  - `Heightmap` (levelgen/Heightmap.java L47-93, L120-170): 6 types,
+//!    ids 0..5, `sendToClient()` = Usage.CLIENT → WORLD_SURFACE(1),
+//!    MOTION_BLOCKING(4), MOTION_BLOCKING_NO_LEAVES(5). Storage is
+//!    `SimpleBitStorage(ceillog2(384+1)=9, 256)`; value = height − minY;
+//!    index = x + z*16. `SimpleBitStorage` cell layout → 37 longs.
+//!  - `ClientboundLevelChunkPacketData` (L27-58): [heightmaps map]
+//!    [varint len + section buffer] [varint block-entity count]; the packet
+//!    is wrapped by `ClientboundLevelChunkWithLightPacket` = [x:i32][z:i32]
+//!    [chunkData][lightData], clientbound id 42 (GamePacketTypes.java).
+//!
+//! **Bounded approximation (documented, not silently implied)**: the L6
+//! *default* pipeline does not evaluate the full 26.3 `final_density` DAG as
+//! its terrain source. It uses the vanilla `depth` gradient + vanilla offset
+//! constant + two Perlin octaves at the vanilla scales, composed with L3
+//! `density.rs` operators. A Java/Python cross-checked density value set pins
+//! the arithmetic. Likewise biome selection uses a compact climate lookup and
+//! surface rules use the vanilla block ids with bounded depth/biome variants.
+//!
+//! L7-701 (`density_dag.rs`) now implements the **complete** data-driven DAG
+//! (all 39 codecs used by the 55 datapack files, the normalized 26.3
+//! `NoiseStack`, squeeze / interpolated / cache / blend_density / 53KB spline
+//! JSON) and `VanillaDensity` below exposes it to this runtime. It is not yet
+//! the default terrain source because switching requires the vanilla
+//! volume-sampling path (per-cell evaluation with shared density buffers),
+//! otherwise a 16×384×16 chunk would need ~98k full DAG evaluations. The L6
+//! chunk bytes — and therefore `test_client.py`'s SHA-256 pin — stay unchanged.
+
+use crate::blocks_data::BLOCK_DATA;
+use crate::chunk_nbt::{self, DataLayer, PaletteData};
+use crate::nbt::Compound;
+use crate::chunk_packet::{self, LightUpdateData, SectionPalette};
+use crate::chunk_status::HeightmapType;
+use crate::core::Xoroshiro128PlusPlus as RandomSource;
+use crate::density::{BinaryOp, DensityFunction, GradientVariant};
+use crate::noise::{NormalNoise, PerlinNoise};
+use crate::protocol as p;
+use crate::terrain::{heightmap_scan, is_solid_density, DimensionProfile};
+
+// ---- Vanilla overworld geometry (dimension + noise_settings JSON) ----------
+
+pub const MIN_Y: i32 = -64;
+pub const HEIGHT: i32 = 384;
+pub const MAX_Y: i32 = MIN_Y + HEIGHT; // 320, exclusive
+pub const SECTION_COUNT: usize = 24;
+pub const SEA_LEVEL: i32 = 63;
+pub const LAVA_LEVEL: i32 = -54;
+
+// ---- Vanilla density constants (density_function/overworld/*.json) --------
+
+pub const DEPTH_FROM_Y: i32 = -64;
+pub const DEPTH_FROM_VALUE: f64 = 1.5;
+pub const DEPTH_TO_Y: i32 = 320;
+pub const DEPTH_TO_VALUE: f64 = -1.5;
+pub const DEPTH_FACTOR: f64 = -3.0 / 384.0; // -0.0078125
+pub const OFFSET_CONST: f64 = -0.50375;
+pub const SURFACE_XZ_SCALE: f64 = 0.25;
+pub const SURFACE_AMPLITUDE: f64 = 0.25;
+pub const DETAIL_Y_SCALE: f64 = 0.125;
+pub const DETAIL_AMPLITUDE: f64 = 0.1;
+
+// ---- Vanilla block registry ids (blocks_data.rs, registration order) ------
+
+pub const AIR: u32 = 0;
+pub const STONE: u32 = 1;
+pub const GRASS_BLOCK: u32 = 8;
+pub const DIRT: u32 = 9;
+pub const BEDROCK: u32 = 36;
+pub const WATER: u32 = 37;
+pub const LAVA: u32 = 38;
+pub const SAND: u32 = 39;
+pub const DEEPSLATE: u32 = 1241;
+
+// Compact biome palette. Full biome registry sync (configuration 0x07)
+// remains the documented datapack boundary; ids here are local palette ids.
+pub const BIOME_PLAINS: u32 = 0;
+pub const BIOME_FOREST: u32 = 1;
+pub const BIOME_DESERT: u32 = 2;
+pub const BIOME_SNOWY_PLAINS: u32 = 3;
+pub const BIOME_OCEAN: u32 = 4;
+pub const BIOME_WINDSWEPT_HILLS: u32 = 5;
+
+pub const BIOME_NAMES: [&str; 6] = [
+    "minecraft:plains",
+    "minecraft:forest",
+    "minecraft:desert",
+    "minecraft:snowy_plains",
+    "minecraft:ocean",
+    "minecraft:windswept_hills",
+];
+
+/// Game-phase packet ids (GamePacketTypes.java declaration order; see
+/// game_packets_data.rs). `chunk_batch_start` is a unit packet.
+pub const ID_CHUNK_BATCH_FINISHED: u32 = 12;
+pub const ID_CHUNK_BATCH_START: u32 = 13;
+pub const ID_LEVEL_CHUNK_WITH_LIGHT: u32 = 42;
+
+pub fn is_solid(id: u32) -> bool {
+    id != AIR && id != WATER && id != LAVA
+}
+
+pub fn is_fluid(id: u32) -> bool {
+    id == WATER || id == LAVA
+}
+
+pub fn block_name(id: u32) -> String {
+    format!("minecraft:{}", BLOCK_DATA.get(id as usize).map(|e| e.0).unwrap_or("air"))
+}
+
+// ---- Density model ---------------------------------------------------------
+
+/// Terrain density evaluator. Holds pre-built Perlin samplers so a chunk
+/// (98 304 samples) does not rebuild the 256-entry permutation table per
+/// sample — the L3 `NormalNoise::get` holder rebuilds it on every call.
+#[derive(Debug, Clone)]
+pub struct DensityModel {
+    pub seed: u64,
+    surface: PerlinNoise,
+    detail: PerlinNoise,
+    temperature: PerlinNoise,
+}
+
+impl DensityModel {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            surface: PerlinNoise::new(&mut RandomSource::new(seed as i64)),
+            detail: PerlinNoise::new(&mut RandomSource::new(seed.wrapping_add(1) as i64)),
+            temperature: PerlinNoise::new(&mut RandomSource::new(seed.wrapping_add(2) as i64)),
+        }
+    }
+
+    /// `overworld/depth.json` gradient ramp (DensityFunction.Gradient).
+    pub fn depth(y: i32) -> f64 {
+        DEPTH_FROM_VALUE + (y - DEPTH_FROM_Y) as f64 * DEPTH_FACTOR
+    }
+
+    pub fn surface_sample(&self, x: i32, z: i32) -> f64 {
+        self.surface.get(x as f64 * SURFACE_XZ_SCALE, 0.0, z as f64 * SURFACE_XZ_SCALE) as f64
+    }
+
+    pub fn detail_sample(&self, x: i32, y: i32, z: i32) -> f64 {
+        self.detail.get(
+            x as f64 * SURFACE_XZ_SCALE,
+            y as f64 * DETAIL_Y_SCALE,
+            z as f64 * SURFACE_XZ_SCALE,
+        ) as f64
+    }
+
+    /// Final density = depth + offset + surface octave + detail octave.
+    pub fn density_with_surface(&self, x: i32, y: i32, z: i32, surface_sample: f64) -> f64 {
+        Self::depth(y) + OFFSET_CONST
+            + surface_sample * SURFACE_AMPLITUDE
+            + self.detail_sample(x, y, z) * DETAIL_AMPLITUDE
+    }
+
+    pub fn density(&self, x: i32, y: i32, z: i32) -> f64 {
+        self.density_with_surface(x, y, z, self.surface_sample(x, z))
+    }
+
+    /// Vanilla climate noise (`overworld/temperature.json`).
+    pub fn temperature(&self, x: i32, z: i32) -> f64 {
+        self.temperature.get(x as f64 * SURFACE_XZ_SCALE, 0.0, z as f64 * SURFACE_XZ_SCALE) as f64
+    }
+
+    /// The same model expressed with **L3 `density.rs` pure operators**.
+    /// Used by tests to prove the fast evaluator did not re-invent the math.
+    pub fn specification_tree(&self) -> DensityFunction {
+        let c = |v: f64| Box::new(DensityFunction::Constant(v as f32));
+        let gradient = Box::new(DensityFunction::Gradient {
+            axis: 1,
+            from_coordinate: DEPTH_FROM_Y,
+            from_value: DEPTH_FROM_VALUE as f32,
+            coordinate_factor: DEPTH_FACTOR as f32,
+            variant: GradientVariant::Plain,
+        });
+        let surface = Box::new(DensityFunction::Noise {
+            noise: NormalNoise::perlin(self.seed),
+            xz_scale: SURFACE_XZ_SCALE,
+            y_scale: 0.0,
+        });
+        let detail = Box::new(DensityFunction::Noise {
+            noise: NormalNoise::perlin(self.seed.wrapping_add(1)),
+            xz_scale: SURFACE_XZ_SCALE,
+            y_scale: DETAIL_Y_SCALE,
+        });
+        let surface_term = Box::new(DensityFunction::Binary(BinaryOp::Mul, surface, c(SURFACE_AMPLITUDE)));
+        let detail_term = Box::new(DensityFunction::Binary(BinaryOp::Mul, detail, c(DETAIL_AMPLITUDE)));
+        let base = Box::new(DensityFunction::Binary(BinaryOp::Add, gradient, c(OFFSET_CONST)));
+        let noise = Box::new(DensityFunction::Binary(BinaryOp::Add, surface_term, detail_term));
+        DensityFunction::Binary(BinaryOp::Add, base, noise)
+    }
+}
+
+/// Deterministic positional hash (bounded stand-in for vanilla's
+/// `WorldgenRandom`/`vertical_gradient` random name).
+fn hash3(x: i32, y: i32, z: i32, seed: u64) -> u32 {
+    let mut h = (seed as u32)
+        ^ (x as u32).wrapping_mul(0x9E37_79B1)
+        ^ (y as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (z as u32).wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h
+}
+
+fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool) -> u32 {
+    let top = top_y.unwrap_or(MIN_Y);
+    if underwater || top < SEA_LEVEL - 2 {
+        BIOME_OCEAN
+    } else if temperature > 0.45 {
+        BIOME_DESERT
+    } else if temperature < -0.45 {
+        BIOME_SNOWY_PLAINS
+    } else if top > 110 {
+        BIOME_WINDSWEPT_HILLS
+    } else if (0.0..0.3).contains(&temperature) {
+        BIOME_FOREST
+    } else {
+        BIOME_PLAINS
+    }
+}
+
+// ---- In-memory chunk -------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WorldSection {
+    pub y: i8,
+    /// 4096 block-state registry ids, indexed `(y<<4|z)<<4|x` (Strategy,
+    /// bitsPerAxis=4).
+    pub blocks: Vec<u32>,
+    /// 64 biome palette ids, indexed `(yq<<2|zq)<<2|xq` (bitsPerAxis=2,
+    /// one entry per 4×4×4 cell).
+    pub biomes: Vec<u32>,
+    pub block_light: DataLayer,
+    pub sky_light: DataLayer,
+}
+
+impl WorldSection {
+    pub fn empty(y: i8) -> Self {
+        Self {
+            y,
+            blocks: vec![AIR; 4096],
+            biomes: vec![BIOME_PLAINS; 64],
+            block_light: DataLayer::empty(),
+            sky_light: DataLayer::empty(),
+        }
+    }
+
+    #[inline]
+    pub fn index(x: usize, y: usize, z: usize) -> usize {
+        ((y << 4) | z) << 4 | x
+    }
+
+    #[inline]
+    pub fn biome_index(x: usize, y: usize, z: usize) -> usize {
+        (((y >> 2) << 2) | (z >> 2)) << 2 | (x >> 2)
+    }
+
+    pub fn get(&self, x: usize, y: usize, z: usize) -> u32 {
+        self.blocks[Self::index(x, y, z)]
+    }
+
+    pub fn set(&mut self, x: usize, y: usize, z: usize, id: u32) {
+        let i = Self::index(x, y, z);
+        self.blocks[i] = id;
+    }
+
+    /// Non-air block count and fluid count (`LevelChunkSection.write`).
+    pub fn counts(&self) -> (u16, u16) {
+        let mut non_empty = 0u16;
+        let mut fluids = 0u16;
+        for id in &self.blocks {
+            if *id != AIR {
+                non_empty += 1;
+            }
+            if is_fluid(*id) {
+                fluids += 1;
+            }
+        }
+        (non_empty, fluids)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldChunk {
+    pub x: i32,
+    pub z: i32,
+    pub seed: u64,
+    pub sections: Vec<WorldSection>,
+    /// All six vanilla heightmaps, packed with SimpleBitStorage(9, 256).
+    pub heightmaps: Vec<(HeightmapType, Vec<i64>)>,
+}
+
+/// Build a full chunk at `(chunk_x, chunk_z)` with the given seed.
+///
+/// Pass 1 = `doFill` (density → stone / lava / water / air), pass 2 =
+/// `buildSurface` (bedrock floor, deepslate, grass/dirt/sand top layers),
+/// then biome containers, sky light and heightmaps.
+pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    let model = DensityModel::new(seed);
+    let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
+        .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
+        .collect();
+    let mut biome_map = [[BIOME_PLAINS; 16]; 16];
+    let mut top_solid = [[MIN_Y - 1; 16]; 16];
+
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            let wx = chunk_x * 16 + lx as i32;
+            let wz = chunk_z * 16 + lz as i32;
+            let surf = model.surface_sample(wx, wz);
+            let mut column = vec![AIR; HEIGHT as usize];
+
+            // ---- Pass 1: NoiseBasedChunkGenerator.doFill (L446-470) ----
+            for yi in 0..HEIGHT as usize {
+                let by = MIN_Y + yi as i32;
+                let density = model.density_with_surface(wx, by, wz, surf);
+                column[yi] = if is_solid_density(density as f32) {
+                    STONE // null substance → settings.defaultBlock()
+                } else {
+                    // Aquifer.createDisabled → FluidPicker.computeFluid().at(y)
+                    if by < LAVA_LEVEL {
+                        LAVA
+                    } else if by < SEA_LEVEL {
+                        WATER
+                    } else {
+                        AIR
+                    }
+                };
+            }
+
+            // ---- Pass 2a: underground / bedrock_floor material rules ----
+            for yi in 0..HEIGHT as usize {
+                let by = MIN_Y + yi as i32;
+                if column[yi] == STONE {
+                    if by <= 0 {
+                        column[yi] = DEEPSLATE;
+                    } else if by < 8 && hash3(wx, by, wz, seed) % 8 < (8 - by) as u32 {
+                        column[yi] = DEEPSLATE;
+                    }
+                }
+            }
+            column[0] = BEDROCK; // true_at_and_below bottom
+            for yi in 1..=5usize {
+                if hash3(wx, MIN_Y + yi as i32, wz, seed) % 5 < (5 - yi) as u32 {
+                    column[yi] = BEDROCK;
+                }
+            }
+
+            // ---- Pass 2b: surface rules (default biome surface) ----
+            let mut top: Option<usize> = None;
+            for yi in (0..HEIGHT as usize).rev() {
+                if is_solid(column[yi]) {
+                    top = Some(yi);
+                    break;
+                }
+            }
+            let top_y = top.map(|t| MIN_Y + t as i32);
+            let underwater = top_y.map_or(false, |y| y < SEA_LEVEL)
+                || (top_y.map_or(false, |y| y < SEA_LEVEL - 1)
+                    && top.map_or(false, |t| t + 1 < HEIGHT as usize && column[t + 1] == WATER));
+            let biome = classify_biome(model.temperature(wx, wz), top_y, underwater);
+            biome_map[lx][lz] = biome;
+            top_solid[lx][lz] = top_y.unwrap_or(MIN_Y - 1);
+
+            if let Some(t) = top {
+                let surface_id = match biome {
+                    BIOME_DESERT => SAND,
+                    BIOME_OCEAN => DIRT,
+                    _ if underwater => DIRT,
+                    _ => GRASS_BLOCK,
+                };
+                let sub_id = if biome == BIOME_DESERT { SAND } else { DIRT };
+                column[t] = surface_id;
+                for k in 1..=3 {
+                    if t >= k && is_solid(column[t - k]) {
+                        column[t - k] = sub_id;
+                    }
+                }
+            }
+
+            // ---- Write column into sections (+ bounded sky light) ----
+            for yi in 0..HEIGHT as usize {
+                let by = MIN_Y + yi as i32;
+                let si = yi / 16;
+                let ly = yi % 16;
+                let id = column[yi];
+                sections[si].set(lx, ly, lz, id);
+                let sky = if by > top_solid[lx][lz] && !is_solid(id) { 15u8 } else { 0u8 };
+                sections[si].sky_light.set(lx as u8, ly as u8, lz as u8, sky);
+            }
+        }
+    }
+
+    // Biome containers: one id per 4×4×4 cell, sampled at the cell centre.
+    for section in &mut sections {
+        for yq in 0..4usize {
+            for zq in 0..4usize {
+                for xq in 0..4usize {
+                    let lx = xq * 4 + 2;
+                    let lz = zq * 4 + 2;
+                    let idx = ((yq << 2) | zq) << 2 | xq;
+                    section.biomes[idx] = biome_map[lx][lz];
+                }
+            }
+        }
+    }
+
+    let heightmaps = compute_heightmaps(&sections);
+    WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps }
+}
+
+pub fn send_to_client(h: HeightmapType) -> bool {
+    matches!(
+        h,
+        HeightmapType::WorldSurface
+            | HeightmapType::MotionBlocking
+            | HeightmapType::MotionBlockingNoLeaves
+    )
+}
+
+/// `Heightmap.primeHeightmaps` (L103-140) + `SimpleBitStorage(9, 256)`.
+pub fn compute_heightmaps(sections: &[WorldSection]) -> Vec<(HeightmapType, Vec<i64>)> {
+    let mut raws: Vec<Vec<i64>> = HeightmapType::ALL
+        .iter()
+        .map(|_| vec![0i64; chunk_nbt::bit_storage_long_count(9, 256)])
+        .collect();
+    let densities = vec![0f32; HEIGHT as usize];
+    let values_per_long = 64usize / 9; // 7
+
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            let column: Vec<u32> = (0..HEIGHT as usize)
+                .map(|yi| sections[yi / 16].get(lx, yi % 16, lz))
+                .collect();
+            let not_air: Vec<bool> = column.iter().map(|id| *id != AIR).collect();
+            let solid: Vec<bool> = column.iter().map(|id| is_solid(*id)).collect();
+            // WORLD_SURFACE / MOTION_BLOCKING / MOTION_BLOCKING_NO_LEAVES all
+            // match non-air (fluids count for motion blocking).
+            let matches: [&Vec<bool>; 6] = [
+                &not_air, &not_air, &solid, &solid, &not_air, &not_air,
+            ];
+            for i in 0..HeightmapType::ALL.len() {
+                let height = heightmap_scan(MIN_Y, &densities, matches[i]);
+                let stored = (height - MIN_Y) as i64;
+                let idx = lx + lz * 16;
+                let cell = idx / values_per_long;
+                let off = ((idx - cell * values_per_long) * 9) as u32;
+                raws[i][cell] |= (stored & 511) << off;
+            }
+        }
+    }
+    HeightmapType::ALL.iter().copied().zip(raws).collect()
+}
+
+fn unique_ids(values: &[u32]) -> Vec<u32> {
+    let mut ids: Vec<u32> = values.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn make_palettes<F>(values: &[u32], ids: &[u32], name: F, is_biome: bool) -> (PaletteData, SectionPalette)
+where
+    F: Fn(u32) -> String,
+{
+    let indices: Vec<u32> = values
+        .iter()
+        .map(|v| ids.binary_search(v).expect("palette id missing") as u32)
+        .collect();
+    let bits = if is_biome {
+        chunk_nbt::biome_palette_bits(ids.len())
+    } else {
+        chunk_nbt::block_state_palette_bits(ids.len())
+    };
+    let data = PaletteData {
+        entries: ids.iter().map(|id| name(*id)).collect(),
+        values: indices.clone(),
+    };
+    let wire = SectionPalette {
+        bits,
+        entry_ids: ids.to_vec(),
+        values: indices,
+        entry_count: values.len(),
+    };
+    (data, wire)
+}
+
+impl WorldChunk {
+    pub fn block_at(&self, lx: usize, block_y: i32, lz: usize) -> u32 {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16].get(lx, yi % 16, lz)
+    }
+
+    /// Palettes + counts for one section (NBT and wire share the values).
+    pub fn section_palettes(&self, si: usize) -> (u16, u16, PaletteData, PaletteData, SectionPalette, SectionPalette) {
+        let section = &self.sections[si];
+        let block_ids = unique_ids(&section.blocks);
+        let biome_ids = unique_ids(&section.biomes);
+        let (block_nbt, block_wire) = make_palettes(&section.blocks, &block_ids, block_name, false);
+        let (biome_nbt, biome_wire) = make_palettes(&section.biomes, &biome_ids, |id| BIOME_NAMES[id as usize].to_string(), true);
+        let (non_empty, fluids) = section.counts();
+        (non_empty, fluids, block_nbt, biome_nbt, block_wire, biome_wire)
+    }
+
+    pub fn to_nbt_sections(&self) -> Vec<(i8, Compound)> {
+        self.sections
+            .iter()
+            .enumerate()
+            .map(|(si, section)| {
+                let (_, _, blocks, biomes, _, _) = self.section_palettes(si);
+                (
+                    section.y,
+                    chunk_nbt::section_to_nbt_typed(
+                        section.y,
+                        &blocks,
+                        &biomes,
+                        &section.block_light,
+                        &section.sky_light,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    pub fn heightmap_nbt(&self) -> Vec<(String, Vec<i64>)> {
+        self.heightmaps
+            .iter()
+            .map(|(h, data)| (h.serialization_key().to_string(), data.clone()))
+            .collect()
+    }
+
+    /// SerializableChunkData (26.3 flat compound, E22).
+    pub fn to_full_chunk_nbt(&self) -> Compound {
+        chunk_nbt::full_chunk_to_nbt(
+            self.x,
+            self.z,
+            "full",
+            0,
+            0,
+            &self.to_nbt_sections(),
+            &self.heightmap_nbt(),
+        )
+    }
+
+    /// Only the three CLIENT-usage heightmaps are sent on the wire.
+    pub fn heightmaps_for_client(&self) -> Vec<(u32, Vec<i64>)> {
+        self.heightmaps
+            .iter()
+            .filter(|(h, _)| send_to_client(*h))
+            .map(|(h, data)| (*h as u32, data.clone()))
+            .collect()
+    }
+
+    /// `extractChunkData` buffer = concatenation of every `section.write`.
+    pub fn chunk_data_buffer(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for si in 0..self.sections.len() {
+            let (non_empty, fluids, _, _, blocks, biomes) = self.section_palettes(si);
+            chunk_packet::write_section(&mut buf, non_empty, fluids, &blocks, &biomes);
+        }
+        buf
+    }
+
+    /// `ClientboundLightUpdatePacketData`: 24 sky layers, no block layers.
+    pub fn light_data(&self) -> LightUpdateData {
+        let section_mask: u64 = (1u64 << SECTION_COUNT) - 1;
+        LightUpdateData {
+            sky_y_mask: section_mask,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: section_mask,
+            sky_updates: self.sections.iter().map(|s| s.sky_light.data.clone()).collect(),
+            block_updates: Vec::new(),
+        }
+    }
+
+    /// Full `level_chunk_with_light` payload (without the varint packet id):
+    /// [x:i32][z:i32][chunkData][lightData].
+    pub fn level_chunk_payload(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.z.to_be_bytes());
+        chunk_packet::write_heightmaps(&mut out, &self.heightmaps_for_client());
+        let buffer = self.chunk_data_buffer();
+        p::write_varint(&mut out, buffer.len() as u32);
+        out.extend_from_slice(&buffer);
+        p::write_varint(&mut out, 0); // no block entities
+        chunk_packet::write_light_data(&mut out, &self.light_data());
+        out
+    }
+}
+
+// ---- L7-701: full datapack density DAG ------------------------------------
+
+/// Handle for the complete 26.3 data-driven density graph (`density_dag.rs`).
+/// Compiling a `DagWorld` instantiates 55 density functions and 64 normalized
+/// noise stacks (~40 ms), so keep one handle per world seed.
+pub struct VanillaDensity {
+    pub world: crate::density_dag::DagWorld,
+}
+
+impl VanillaDensity {
+    pub fn new(seed: i64) -> Result<Self, String> {
+        Ok(VanillaDensity { world: crate::density_dag::DagWorld::new(seed)? })
+    }
+
+    /// `noise_router.final_density` at integer block coordinates.
+    pub fn final_density(&self, x: i32, y: i32, z: i32) -> Result<f32, String> {
+        self.world.sample_router("final_density", x, y, z)
+    }
+
+    /// Any of the 8 `noise_router` roots.
+    pub fn router(&self, root: &str, x: i32, y: i32, z: i32) -> Result<f32, String> {
+        self.world.sample_router(root, x, y, z)
+    }
+
+    /// `noise_router.chunk_surface_level` = interpolated(16×1) of
+    /// `find_top_surface`, i.e. the absolute preliminary surface y.
+    pub fn surface_level(&self, x: i32, z: i32) -> Result<f32, String> {
+        self.world.sample_router("chunk_surface_level", x, 0, z)
+    }
+
+    pub fn surface_height(&self, x: i32, z: i32) -> Result<i32, String> {
+        let level = self.surface_level(x, z)?;
+        Ok((level.round() as i32).clamp(MIN_Y, MAX_Y - 1))
+    }
+}
+
+/// Vanilla-datapack preliminary surface heights for the 256 columns of a
+/// chunk, in `index = x + z*16` order (the same order as Heightmap).
+/// This is a *query* API: L6's emitted chunk bytes still come from the bounded
+/// `DensityModel`, so the protocol regression SHA-256 pin is unchanged.
+pub fn vanilla_surface_heights(
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Result<Vec<i32>, String> {
+    let d = VanillaDensity::new(seed)?;
+    let mut out = Vec::with_capacity(256);
+    for z in 0..16 {
+        for x in 0..16 {
+            out.push(d.surface_height(chunk_x * 16 + x, chunk_z * 16 + z)?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::BlockRegistry;
+    use crate::game_packets::{packet_id, PacketDirection};
+    use crate::nbt::Tag;
+
+    #[test]
+    fn vanilla_constants_and_block_ids() {
+        assert_eq!(DimensionProfile::OVERWORLD.min_y, MIN_Y);
+        assert_eq!(DimensionProfile::OVERWORLD.height, HEIGHT);
+        assert_eq!(DimensionProfile::OVERWORLD.sections(), SECTION_COUNT as i32);
+        assert_eq!(DimensionProfile::OVERWORLD.sea_level, SEA_LEVEL);
+        assert_eq!(DEPTH_FACTOR, -0.0078125);
+        assert_eq!(DensityModel::depth(-64), 1.5);
+        assert_eq!(DensityModel::depth(320), -1.5);
+        assert_eq!(DensityModel::depth(64), 0.5);
+        assert_eq!(ID_LEVEL_CHUNK_WITH_LIGHT, 42);
+        let reg = BlockRegistry::builtin();
+        for (id, name) in [
+            (AIR, "air"), (STONE, "stone"), (GRASS_BLOCK, "grass_block"),
+            (DIRT, "dirt"), (BEDROCK, "bedrock"), (WATER, "water"),
+            (LAVA, "lava"), (SAND, "sand"), (DEEPSLATE, "deepslate"),
+        ] {
+            assert_eq!(reg.id_of(name), Some(id as usize), "block {name}");
+        }
+    }
+
+    #[test]
+    fn density_matches_python_reference() {
+        // Values produced by work/noise_reference.py (independent Java-math
+        // mirror), seed 42. 1e-6 covers the float32-vs-double rounding
+        // differences between the Python and Rust Perlin implementations
+        // (same tolerance as the L3 noise value-level cross-check, E23).
+        let m = DensityModel::new(42);
+        for (x, y, z, want) in [
+            (0, 64, 0, -0.0018703690171242085),
+            (0, 0, 0, 0.5220593893527984),
+            (8, 63, 8, 0.03651191830635068),
+            (-16, 100, 32, -0.3265942966938019),
+            (100, 320, 100, -1.9518506264686586),
+        ] {
+            let got = m.density(x, y, z);
+            assert!((got - want).abs() < 1e-6, "density({x},{y},{z}) = {got}, want {want}");
+        }
+        for (x, z, want) in [(0, 0, 0.20337998867034912), (8, 8, 0.560067892074585), (-16, 32, 0.4040847420692444)] {
+            assert!((m.temperature(x, z) - want).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn fast_evaluator_matches_l3_density_tree() {
+        let m = DensityModel::new(42);
+        let tree = m.specification_tree();
+        assert_eq!(tree.id_name(), "add");
+        for (x, y, z) in [(0, 64, 0), (8, 63, 8), (-16, 100, 32), (5, -20, 7)] {
+            let got = tree.sample(x, y, z).expect("pure tree must evaluate") as f64;
+            let want = m.density(x, y, z);
+            assert!((got - want).abs() < 2e-4, "tree({x},{y},{z}) = {got}, fast = {want}");
+        }
+    }
+
+    fn chunk() -> WorldChunk {
+        generate_chunk(0, 0, 42)
+    }
+
+    #[test]
+    fn generation_is_deterministic_and_seed_sensitive() {
+        let a = chunk();
+        let b = generate_chunk(0, 0, 42);
+        let c = generate_chunk(0, 0, 43);
+        assert_eq!(a.sections.len(), SECTION_COUNT);
+        assert_eq!(a.sections[0].y, -4);
+        assert_eq!(a.sections[23].y, 19);
+        assert_eq!(a.sections[0].blocks.len(), 4096);
+        assert_eq!(a.sections[0].biomes.len(), 64);
+        assert_eq!(a.sections[0].blocks, b.sections[0].blocks);
+        assert_ne!(a.sections[8].blocks, c.sections[8].blocks);
+        assert_eq!(a.block_at(0, MIN_Y, 0), BEDROCK);
+        assert_eq!(a.block_at(0, MAX_Y - 1, 0), AIR);
+    }
+
+    #[test]
+    fn surface_and_sea_level_rules() {
+        let c = chunk();
+        // Bedrock floor, deepslate underground, sea-level water and a real
+        // non-flat surface all come out of the two-pass pipeline.
+        assert_eq!(c.block_at(0, -64, 0), BEDROCK);
+        assert_eq!(c.block_at(0, -40, 0), DEEPSLATE);
+        let mut tops = Vec::new();
+        let mut water_cells = 0;
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut top = None;
+                for y in (MIN_Y..MAX_Y).rev() {
+                    if is_solid(c.block_at(x, y, z)) {
+                        top = Some(y);
+                        break;
+                    }
+                }
+                if let Some(t) = top {
+                    tops.push(t);
+                    let id = c.block_at(x, t, z);
+                    assert!(matches!(id, GRASS_BLOCK | DIRT | SAND), "surface block {id} at {x},{t},{z}");
+                    for y in (t + 1)..SEA_LEVEL {
+                        if c.block_at(x, y, z) == WATER {
+                            water_cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let min = *tops.iter().min().unwrap();
+        let max = *tops.iter().max().unwrap();
+        assert!(max > min, "terrain must not be flat: {min}..{max}");
+        assert!(min >= MIN_Y && max < MAX_Y);
+        assert!(water_cells > 0, "sea level 63 must produce water columns");
+    }
+
+    #[test]
+    fn heightmaps_use_vanilla_9bit_cell_layout() {
+        let c = chunk();
+        assert_eq!(c.heightmaps.len(), 6);
+        for (_, raw) in &c.heightmaps {
+            assert_eq!(raw.len(), 37); // ceil(256 / (64/9)) = 37
+        }
+        let client = c.heightmaps_for_client();
+        assert_eq!(client.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![1, 4, 5]);
+        // Recompute WORLD_SURFACE from the blocks and compare to the packed map.
+        let raw = &c.heightmaps[1].1; // WORLD_SURFACE (id 1)
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let idx = x + z * 16;
+                let cell = idx / 7;
+                let off = (idx - cell * 7) * 9;
+                let stored = ((raw[cell] >> off) & 511) as i32;
+                let expected = (MIN_Y..MAX_Y)
+                    .rev()
+                    .find(|y| c.block_at(x, *y, z) != AIR)
+                    .map(|y| y + 1 - MIN_Y)
+                    .unwrap_or(0);
+                assert_eq!(stored, expected, "heightmap at {x},{z}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_nbt_round_trip_vanilla_palette_strategies() {
+        let c = chunk();
+        let sections = c.to_nbt_sections();
+        assert_eq!(sections.len(), SECTION_COUNT);
+        let (y, blocks, biomes, bl, sl) = chunk_nbt::section_from_nbt_typed(&sections[8].1).unwrap();
+        assert_eq!(y, 4);
+        let src = &c.sections[8];
+        let unique_blocks = unique_ids(&src.blocks);
+        assert_eq!(blocks.entries.len(), unique_blocks.len());
+        assert_eq!(blocks.values.len(), 4096);
+        assert_eq!(biomes.values.len(), 64);
+        for (i, v) in blocks.values.iter().enumerate() {
+            assert_eq!(unique_blocks[*v as usize], src.blocks[i], "block slot {i}");
+        }
+        assert_eq!(bl.data.len(), 2048);
+        assert_eq!(sl.data.len(), 2048);
+        // Full chunk NBT -> bytes -> compound -> parsed fields.
+        let compound = c.to_full_chunk_nbt();
+        let bytes = chunk_nbt::chunk_bytes(&compound);
+        let parsed = chunk_nbt::full_chunk_from_nbt(&chunk_nbt::chunk_from_bytes(&bytes).unwrap()).unwrap();
+        assert_eq!(parsed.x, 0);
+        assert_eq!(parsed.z, 0);
+        assert_eq!(parsed.status, "full");
+        assert_eq!(parsed.data_version, Some(5023));
+        assert_eq!(parsed.heightmaps.len(), 6);
+        assert_eq!(parsed.sections.len(), SECTION_COUNT);
+        if let Some(Tag::LongArray(hm)) = compound.get("Heightmaps").and_then(|t| match t {
+            Tag::Compound(cc) => cc.get("WORLD_SURFACE"),
+            _ => None,
+        }) {
+            assert_eq!(hm.len(), 37);
+        } else {
+            panic!("missing WORLD_SURFACE heightmap");
+        }
+    }
+
+    #[test]
+    fn chunk_packet_bytes_round_trip() {
+        let c = chunk();
+        let buffer = c.chunk_data_buffer();
+        let mut off = 0;
+        for si in 0..SECTION_COUNT {
+            let (non_empty, fluids, b, bio) = chunk_packet::read_section(&buffer, &mut off);
+            let (_, _, _, _, src_blocks, src_biomes) = c.section_palettes(si);
+            assert_eq!((non_empty, fluids), c.sections[si].counts());
+            // blocks: >= 4 bits (Strategy.createForBlockStates); biomes: 0..3.
+            assert!(b.bits == 0 || b.bits >= 4, "block bits {}", b.bits);
+            assert!(bio.bits <= 3, "biome bits {}", bio.bits);
+            assert_eq!(b.entry_ids, src_blocks.entry_ids);
+            assert_eq!(b.values, src_blocks.values);
+            assert_eq!(bio.entry_ids, src_biomes.entry_ids);
+            assert_eq!(bio.values, src_biomes.values);
+        }
+        assert_eq!(off, buffer.len());
+        // Re-encode and compare byte-for-byte.
+        let mut again = Vec::new();
+        for si in 0..SECTION_COUNT {
+            let (non_empty, fluids, _, _, blocks, biomes) = c.section_palettes(si);
+            chunk_packet::write_section(&mut again, non_empty, fluids, &blocks, &biomes);
+        }
+        assert_eq!(again, buffer);
+    }
+
+    #[test]
+    fn level_chunk_payload_is_self_consistent() {
+        let c = chunk();
+        let payload = c.level_chunk_payload();
+        assert_eq!(i32::from_be_bytes(payload[0..4].try_into().unwrap()), 0);
+        assert_eq!(i32::from_be_bytes(payload[4..8].try_into().unwrap()), 0);
+        let mut off = 8usize;
+        let maps = chunk_packet::read_heightmaps(&payload, &mut off);
+        assert_eq!(maps, c.heightmaps_for_client());
+        let len = p::read_varint(&payload, &mut off) as usize;
+        assert_eq!(payload[off..off + len], c.chunk_data_buffer());
+        off += len;
+        assert_eq!(p::read_varint(&payload, &mut off), 0); // block entities
+        let light = chunk_packet::read_light_data(&payload, &mut off);
+        assert_eq!(light.sky_updates.len(), SECTION_COUNT);
+        assert!(light.block_updates.is_empty());
+        assert_eq!(light.sky_y_mask, (1u64 << SECTION_COUNT) - 1);
+        assert_eq!(off, payload.len());
+        // Re-encode + compare (byte-level end-to-end).
+        assert_eq!(c.level_chunk_payload(), payload);
+        assert_eq!(packet_id(PacketDirection::Clientbound, "level_chunk_with_light"), Some(42));
+        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_start"), Some(13));
+        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_finished"), Some(12));
+    }
+
+    #[test]
+    fn vanilla_dag_query_matches_pinned_final_density() {
+        let d = VanillaDensity::new(42).unwrap();
+        for (x, y, z, want) in [
+            (0, 64, 0, -0.1689277f32),
+            (0, 0, 0, 0.05925376),
+            (8, 63, 8, -0.14361641),
+            (16, 100, -32, -0.45833334),
+        ] {
+            let got = d.final_density(x, y, z).unwrap();
+            assert!((got - want).abs() < 1e-6, "final_density({x},{y},{z}) = {got}");
+        }
+        // The full DAG and the L6 bounded model are genuinely different
+        // density sources (this is why L6 is still labelled an approximation).
+        let bounded = DensityModel::new(42);
+        let a = d.final_density(0, 64, 0).unwrap() as f64;
+        let b = bounded.density(0, 64, 0);
+        assert!((a - b).abs() > 1e-3, "DAG {a} unexpectedly equals bounded model {b}");
+    }
+
+    #[test]
+    fn vanilla_dag_surface_heights_are_consistent_and_in_range() {
+        let t = std::time::Instant::now();
+        let h = vanilla_surface_heights(42, 0, 0).unwrap();
+        eprintln!("vanilla surface heights: {}..{}, 256 cols in {:?}",
+                  h.iter().min().unwrap(), h.iter().max().unwrap(), t.elapsed());
+        assert_eq!(h.len(), 256);
+        for v in &h {
+            assert!((MIN_Y..MAX_Y).contains(v), "surface height {v} out of range");
+        }
+        // Same seed → identical column set; a different seed changes terrain.
+        assert_eq!(h, vanilla_surface_heights(42, 0, 0).unwrap());
+        assert_ne!(h, vanilla_surface_heights(43, 0, 0).unwrap());
+    }
+}

@@ -84,7 +84,9 @@ impl DataLayer {
     }
 }
 
-/// Configuration table (Strategy.java L21-28): palette size → bits per entry.
+/// Legacy/general bit-width table (palette size → bits). Kept for the
+/// original L3-301 round-trip tests; 26.3 vanilla uses **per-container**
+/// strategies (see `block_state_palette_bits` / `biome_palette_bits`).
 pub fn palette_bits(palette_size: usize) -> u32 {
     match palette_size {
         0 | 1 => 0,
@@ -97,6 +99,78 @@ pub fn palette_bits(palette_size: usize) -> u32 {
         128 => 7,
         _ => 8, // 256+ → 8-bit hashmap config
     }
+}
+
+/// `Strategy.createForBlockStates` (Strategy.java L39-58): 0/1 entries →
+/// ZERO_BITS; 2..=16 → FOUR_BITS_LINEAR; 17..=32 → 5; 33..=64 → 6;
+/// 65..=128 → 7; 129..=256 → 8; above that the global palette bits.
+/// `globalPaletteBitsInMemory = ceillog2(1286) = 11` (blocks_data.rs).
+pub fn block_state_palette_bits(palette_size: usize) -> u32 {
+    match palette_size {
+        0 | 1 => 0,
+        2..=16 => 4,
+        17..=32 => 5,
+        33..=64 => 6,
+        65..=128 => 7,
+        129..=256 => 8,
+        _ => 11,
+    }
+}
+
+/// `Strategy.createForBiomes` (Strategy.java L62-77): 0/1 → 0, 2 → 1,
+/// 3..=4 → 2, 5..=8 → 3, otherwise global (small biome registry).
+pub fn biome_palette_bits(palette_size: usize) -> u32 {
+    match palette_size {
+        0 | 1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
+/// `SimpleBitStorage` 26.3 layout (SimpleBitStorage.java L67-79, L100-127):
+/// each long holds `valuesPerLong = 64 / bits` values (integer division);
+/// a value NEVER straddles a long boundary, and the tail bits of each long
+/// are unused. Long count = ceil(entry_count / valuesPerLong).
+pub fn bit_storage_long_count(bits: u32, entry_count: usize) -> usize {
+    if bits == 0 {
+        return 0;
+    }
+    let values_per_long = (64 / bits) as usize;
+    (entry_count + values_per_long - 1) / values_per_long
+}
+
+/// BitStorage → long[] (cell layout, NOT a continuous bit stream).
+pub fn pack_values_to_longs(values: &[u32], bits: u32) -> Vec<i64> {
+    if bits == 0 {
+        return Vec::new();
+    }
+    let values_per_long = (64 / bits) as usize;
+    let mut data = vec![0i64; bit_storage_long_count(bits, values.len())];
+    let mask = (1i64 << bits) - 1;
+    for (i, v) in values.iter().enumerate() {
+        let cell = i / values_per_long;
+        let off = ((i - cell * values_per_long) * bits as usize) as u32;
+        data[cell] |= ((*v as i64) & mask) << off;
+    }
+    data
+}
+
+/// long[] → BitStorage values (cell layout).
+pub fn unpack_values_from_longs(data: &[i64], bits: u32, entry_count: usize) -> Vec<u32> {
+    if bits == 0 {
+        return vec![0; entry_count];
+    }
+    let values_per_long = (64 / bits) as usize;
+    let mask = (1i64 << bits) - 1;
+    (0..entry_count)
+        .map(|i| {
+            let cell = i / values_per_long;
+            let off = ((i - cell * values_per_long) * bits as usize) as u32;
+            ((data.get(cell).copied().unwrap_or(0) >> off) & mask) as u32
+        })
+        .collect()
 }
 
 pub const BLOCK_STATE_ENTRY_COUNT: usize = 4096;
@@ -120,41 +194,50 @@ impl PaletteData {
     }
 }
 
-/// PalettedContainer.pack (L241ff): {palette: [entries], data?: long[]}.
-/// bits == 0 → no data tag (ZeroBitStorage).
-pub fn palette_to_nbt(p: &PaletteData) -> Compound {
+/// PalettedContainer.pack (L239-259): {palette: [entries], data?: long[]}.
+/// bits == 0 → no data tag (ZeroBitStorage). `is_biome` selects the vanilla
+/// 26.3 container strategy (blocks ≥4 bits, biomes 0..3 bits).
+pub fn palette_to_nbt_typed(p: &PaletteData, is_biome: bool) -> Compound {
+    let bits = if is_biome {
+        biome_palette_bits(p.entries.len())
+    } else {
+        block_state_palette_bits(p.entries.len())
+    };
+    palette_to_nbt_with_bits(p, bits)
+}
+
+fn palette_to_nbt_with_bits(p: &PaletteData, bits: u32) -> Compound {
     let mut c = Compound::new();
     let mut list = Vec::with_capacity(p.entries.len());
     for e in &p.entries {
         list.push(Tag::String(e.clone()));
     }
     c.put("palette", Tag::List(list));
-    let bits = palette_bits(p.entries.len());
     if bits > 0 {
-        let total = bits * p.values.len() as u32;
-        let longs = (total + 63) / 64;
-        let mut data = vec![0i64; longs as usize];
-        for (slot, v) in p.values.iter().enumerate() {
-            let bit = slot * bits as usize;
-            let word = bit / 64;
-            let off = bit % 64;
-            let low_mask = (1i64 << bits) - 1;
-            data[word] |= ((*v as i64 & low_mask) << off);
-        }
-        c.put("data", Tag::LongArray(data));
+        c.put("data", Tag::LongArray(pack_values_to_longs(&p.values, bits)));
     }
     c
 }
 
-/// PalettedContainer.unpack (L194-240): recompute bits from palette size;
-/// bits 0 → all values default (index 0); else read the long stream.
+/// Legacy wrapper (palette_bits table) — kept for the L3-301 tests.
+pub fn palette_to_nbt(p: &PaletteData) -> Compound {
+    palette_to_nbt_with_bits(p, palette_bits(p.entries.len()))
+}
+
+/// PalettedContainer.unpack (L194-208): recompute bits from palette size;
+/// bits 0 → all values default (index 0); else read the long[] storage.
 /// `entry_count` is the strategy container size (4096 blocks / 64 biomes).
-pub fn palette_from_nbt(c: &Compound, entry_count: usize) -> Result<PaletteData, String> {
+pub fn palette_from_nbt_typed(c: &Compound, entry_count: usize, is_biome: bool) -> Result<PaletteData, String> {
+    let bits_fn: fn(usize) -> u32 = if is_biome { biome_palette_bits } else { block_state_palette_bits };
+    palette_from_nbt_with_bits(c, entry_count, bits_fn)
+}
+
+fn palette_from_nbt_with_bits(c: &Compound, entry_count: usize, bits_fn: fn(usize) -> u32) -> Result<PaletteData, String> {
     let entries: Vec<String> = match c.get("palette") {
         Some(Tag::List(l)) => l.iter().filter_map(|t| if let Tag::String(s) = t { Some(s.clone()) } else { None }).collect(),
         _ => return Err("missing palette list".to_string()),
     };
-    let bits = palette_bits(entries.len());
+    let bits = bits_fn(entries.len());
     if bits == 0 {
         return Ok(PaletteData { entries, values: vec![0; entry_count] });
     }
@@ -162,19 +245,45 @@ pub fn palette_from_nbt(c: &Compound, entry_count: usize) -> Result<PaletteData,
         Some(Tag::LongArray(d)) => d.clone(),
         _ => return Err("missing values for non-zero storage".to_string()),
     };
-    let low_mask = (1i64 << bits) - 1;
-    let mut values = Vec::with_capacity(entry_count);
-    for slot in 0..entry_count {
-        let bit = slot * bits as usize;
-        if bit / 64 >= data.len() {
-            break;
-        }
-        let word = bit / 64;
-        let off = bit % 64;
-        values.push(((data[word] >> off) & low_mask) as u32);
-    }
-    values.resize(entry_count, 0);
-    Ok(PaletteData { entries, values })
+    Ok(PaletteData { entries, values: unpack_values_from_longs(&data, bits, entry_count) })
+}
+
+/// Legacy wrapper (palette_bits table) — kept for the L3-301 tests.
+pub fn palette_from_nbt(c: &Compound, entry_count: usize) -> Result<PaletteData, String> {
+    palette_from_nbt_with_bits(c, entry_count, palette_bits)
+}
+
+/// Section compound using the vanilla 26.3 per-container strategies.
+pub fn section_to_nbt_typed(y: i8, blocks: &PaletteData, biomes: &PaletteData, block_light: &DataLayer, sky_light: &DataLayer) -> Compound {
+    let mut c = Compound::new();
+    c.put_byte("Y", y);
+    c.put("block_states", Tag::Compound(palette_to_nbt_typed(blocks, false)));
+    c.put("biomes", Tag::Compound(palette_to_nbt_typed(biomes, true)));
+    c.put_byte_array("BlockLight", block_light.data.clone());
+    c.put_byte_array("SkyLight", sky_light.data.clone());
+    c
+}
+
+/// Inverse of `section_to_nbt_typed`.
+pub fn section_from_nbt_typed(c: &Compound) -> Result<(i8, PaletteData, PaletteData, DataLayer, DataLayer), String> {
+    let y = match c.get("Y") { Some(Tag::Byte(b)) => *b, _ => 0 };
+    let blocks = match c.get("block_states") {
+        Some(Tag::Compound(cc)) => palette_from_nbt_typed(cc, BLOCK_STATE_ENTRY_COUNT, false)?,
+        _ => return Err("missing block_states".to_string()),
+    };
+    let biomes = match c.get("biomes") {
+        Some(Tag::Compound(cc)) => palette_from_nbt_typed(cc, BIOME_ENTRY_COUNT, true)?,
+        _ => return Err("missing biomes".to_string()),
+    };
+    let block_light = match c.get("BlockLight") {
+        Some(Tag::ByteArray(b)) => DataLayer::with_bytes(b.clone())?,
+        _ => DataLayer::empty(),
+    };
+    let sky_light = match c.get("SkyLight") {
+        Some(Tag::ByteArray(b)) => DataLayer::with_bytes(b.clone())?,
+        _ => DataLayer::empty(),
+    };
+    Ok((y, blocks, biomes, block_light, sky_light))
 }
 
 /// Section compound (SerializableChunkData L330-339).
@@ -281,7 +390,8 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
     if let Some(Tag::List(secs)) = c.get("sections") {
         for t in secs {
             if let Tag::Compound(sc) = t {
-                sections.push(section_from_nbt(sc)?);
+                // Vanilla 26.3 uses per-container strategies (blocks ≥4 bits).
+                sections.push(section_from_nbt_typed(sc)?);
             }
         }
     }
@@ -490,5 +600,60 @@ mod tests {
         assert_eq!(readback, nbt_bytes);
         let parsed = full_chunk_from_nbt(&chunk_from_bytes(&readback).unwrap()).unwrap();
         assert_eq!(parsed.status, "full");
+    }
+
+    #[test]
+    fn vanilla_26_3_strategy_bit_widths() {
+        // Strategy.createForBlockStates (Strategy.java L39-58)
+        assert_eq!(block_state_palette_bits(1), 0);
+        assert_eq!(block_state_palette_bits(2), 4);
+        assert_eq!(block_state_palette_bits(5), 4);
+        assert_eq!(block_state_palette_bits(16), 4);
+        assert_eq!(block_state_palette_bits(17), 5);
+        assert_eq!(block_state_palette_bits(32), 5);
+        assert_eq!(block_state_palette_bits(33), 6);
+        assert_eq!(block_state_palette_bits(256), 8);
+        // Strategy.createForBiomes (L62-77)
+        assert_eq!(biome_palette_bits(1), 0);
+        assert_eq!(biome_palette_bits(2), 1);
+        assert_eq!(biome_palette_bits(4), 2);
+        assert_eq!(biome_palette_bits(8), 3);
+    }
+
+    #[test]
+    fn simple_bit_storage_cell_layout() {
+        // SimpleBitStorage: valuesPerLong = 64/bits, long count = ceil(size/vpl).
+        assert_eq!(bit_storage_long_count(4, 4096), 256); // 16 per long
+        assert_eq!(bit_storage_long_count(5, 4096), 342); // 12 per long (not 320)
+        assert_eq!(bit_storage_long_count(3, 4096), 196); // 21 per long (not 192)
+        assert_eq!(bit_storage_long_count(9, 256), 37); // heightmap (not 36)
+        assert_eq!(bit_storage_long_count(0, 4096), 0);
+        // A 3-bit value at index 20 sits at bit 60 of cell 0; index 21 starts
+        // a NEW long (old continuous-stream layout would have straddled it).
+        let values: Vec<u32> = (0..64).map(|i| (i % 8) as u32).collect();
+        let longs = pack_values_to_longs(&values, 3);
+        assert_eq!(longs.len(), 4);
+        assert_eq!((longs[0] >> 60) & 7, (20 % 8) as i64);
+        assert_eq!(longs[1] & 7, (21 % 8) as i64);
+        assert_eq!(unpack_values_from_longs(&longs, 3, 64), values);
+    }
+
+    #[test]
+    fn typed_palette_round_trip_vanilla_widths() {
+        // 20 block entries → 5-bit hashmap → 342 longs; values must survive.
+        let entries: Vec<String> = (0..20).map(|i| format!("minecraft:blk{i}")).collect();
+        let values: Vec<u32> = (0..4096u32).map(|i| (i * 7) % 20).collect();
+        let p = PaletteData { entries: entries.clone(), values: values.clone() };
+        let c = palette_to_nbt_typed(&p, false);
+        let data = match c.get("data") { Some(Tag::LongArray(d)) => d, _ => panic!("missing data") };
+        assert_eq!(data.len(), 342);
+        let back = palette_from_nbt_typed(&c, 4096, false).unwrap();
+        assert_eq!(back.entries, entries);
+        assert_eq!(back.values, values);
+        // biome: 5 entries → 3 bits → ceil(64/21)=4 longs
+        let b = PaletteData { entries: (0..5).map(|i| format!("minecraft:bio{i}")).collect(), values: (0..64u32).map(|i| i % 5).collect() };
+        let bc = palette_to_nbt_typed(&b, true);
+        assert_eq!(match bc.get("data") { Some(Tag::LongArray(d)) => d.len(), _ => 0 }, 4);
+        assert_eq!(palette_from_nbt_typed(&bc, 64, true).unwrap().values, b.values);
     }
 }

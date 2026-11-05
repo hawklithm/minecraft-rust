@@ -36,8 +36,27 @@
 //!    sampler evaluates `noise.get(x, y, z)`; octaves are no longer built-in,
 //!    they are composed in the density JSON DAG.
 
-use crate::core::{mth as Mth, Xoroshiro128PlusPlus};
+use crate::core::{mth as Mth, LegacyRandom, Xoroshiro128PlusPlus};
 type RandomSource = Xoroshiro128PlusPlus;
+
+/// Minimal RandomSource surface used to seed a GradientNoise. 26.3 uses
+/// Xoroshiro for terrain noise but a `LegacyRandomSource` for the end-island
+/// SimplexNoise (EndIslandFunction.compileSampler L63-66), so the noise
+/// constructors must accept either generator.
+pub trait NoiseRandom {
+    fn next_double(&mut self) -> f64;
+    fn next_int_bounded(&mut self, bound: i32) -> i32;
+}
+
+impl NoiseRandom for Xoroshiro128PlusPlus {
+    fn next_double(&mut self) -> f64 { Xoroshiro128PlusPlus::next_double(self) }
+    fn next_int_bounded(&mut self, bound: i32) -> i32 { Xoroshiro128PlusPlus::next_int_bounded(self, bound) }
+}
+
+impl NoiseRandom for LegacyRandom {
+    fn next_double(&mut self) -> f64 { LegacyRandom::next_double(self) }
+    fn next_int_bounded(&mut self, bound: i32) -> i32 { LegacyRandom::next_int_bounded(self, bound) }
+}
 
 pub const ROUND_OFF: i64 = 33_554_432; // 2^25
 const HALF_ROUND_OFF: f64 = f64::from_bits(0x417FFFFF_FFFFFFDD); // Math.nextDown(2^24)
@@ -60,7 +79,7 @@ pub struct GradientNoise {
 }
 
 impl GradientNoise {
-    pub fn new(random: &mut RandomSource, offset_scale: f64) -> Self {
+    pub fn new<R: NoiseRandom>(random: &mut R, offset_scale: f64) -> Self {
         let (ox, oy, oz) = (random.next_double() * offset_scale, random.next_double() * offset_scale, random.next_double() * offset_scale);
         let mut perms: [i8; 256] = core::array::from_fn(|i| i as i8);
         for i in 0..256u32 {
@@ -99,7 +118,7 @@ pub const PERLIN_STANDARD_DEVIATION: f64 = 0.2702247831245211;
 pub struct PerlinNoise(GradientNoise);
 
 impl PerlinNoise {
-    pub fn new(random: &mut RandomSource) -> Self {
+    pub fn new<R: NoiseRandom>(random: &mut R) -> Self {
         PerlinNoise(GradientNoise::new(random, 256.0))
     }
 
@@ -114,6 +133,28 @@ impl PerlinNoise {
     /// get(x, y) 2D → get(wrap(x), 0, wrap(y)) (L33-35).
     pub fn get2(&self, x: f64, y: f64) -> f32 {
         self.get(GradientNoise::wrap(x), 0.0, GradientNoise::wrap(y))
+    }
+
+    /// `SmearedPerlinNoise.get` (SmearedPerlinNoise.java L30-52): the classic
+    /// "old blended noise" y-smear. `fudge_y_scale` is the layer's smear scale;
+    /// the y interpolation weight uses the *original* relative y.
+    pub fn get_smeared(&self, x: f64, y: f64, z: f64, fudge_y_scale: f64) -> f32 {
+        let (gx, gy, gz) = (
+            GradientNoise::wrap(x) + self.0.offset_x,
+            GradientNoise::wrap(y) + self.0.offset_y,
+            GradientNoise::wrap(z) + self.0.offset_z,
+        );
+        let (fx, fy, fz) = (Mth::floor(gx), Mth::floor(gy), Mth::floor(gz));
+        let (rx, ry, rz) = (
+            (gx - fx as f64) as f32,
+            (gy - fy as f64) as f32,
+            (gz - fz as f64) as f32,
+        );
+        let relative_y = gy - fy as f64;
+        let fudge_limit = if y >= 0.0 && y < relative_y { y } else { relative_y };
+        let fudge = ((fudge_limit / fudge_y_scale + 1.0000000116860974E-7).floor()) * fudge_y_scale;
+        let fudged_ry = (relative_y - fudge) as f32;
+        self.sample_and_lerp(fx, fy, fz, rx, fudged_ry, rz, ry)
     }
 
     fn sample_and_lerp(&self, x: i32, y: i32, z: i32, rx: f32, ry: f32, rz: f32, original_ry: f32) -> f32 {
@@ -148,12 +189,12 @@ const G2: f64 = (3.0 - SQRT_3) / 6.0;
 pub struct SimplexNoise(GradientNoise);
 
 impl SimplexNoise {
-    pub fn new(random: &mut RandomSource) -> Self {
+    pub fn new<R: NoiseRandom>(random: &mut R) -> Self {
         SimplexNoise(GradientNoise::new(random, 256.0))
     }
 
     /// SimplexNoise(random, discardNoiseOffset) — offset scale 0 when discarded.
-    pub fn new_with_discard(random: &mut RandomSource, discard: bool) -> Self {
+    pub fn new_with_discard<R: NoiseRandom>(random: &mut R, discard: bool) -> Self {
         SimplexNoise(GradientNoise::new(random, if discard { 0.0 } else { 256.0 }))
     }
 
