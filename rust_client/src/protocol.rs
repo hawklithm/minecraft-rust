@@ -1,84 +1,54 @@
-//! Minecraft 1.7.10 wire primitives, replicated from `MessageSerializer*`,
-//! `Packet`, and `PacketBuffer` (see work/CLIENT_FINDINGS.md):
-//!  - frame: 3-byte big-endian length (covers packet-id + payload, max 0x1FFFFF)
-//!    + 1-byte packet id + payload.
-//!  - old-style string: 2-byte big-endian length + ISO-8859-1 bytes.
-//!  - blob: varint length + raw bytes.
-//!  - varint: 7 bits per byte, little-endian group order (same as modern).
-//!  - floats are 4-byte big-endian IEEE-754 (readFloat/writeFloat).
+//! Minecraft 26.3 (protocol 777) wire primitives, replicated from
+//! `net.minecraft.network.Connection` / `FriendlyByteBuf` and **mirrored from the
+//! rust_server codec** (rust_server/src/protocol.rs + connection.rs, see
+//! work/FINDINGS_LEDGER.md E47). The A1 decision (CLIENT_SERVER_TASKLIST.md §1)
+//! makes this client speak the same 26.3 line format as rust_server, so the
+//! client can read what the server writes.
+//!
+//!  - Uncompressed frame: `[varint total_len][varint packet_id][payload...]`.
+//!  - Compressed frame (threshold >= 0, set by a login compression packet id 0x03):
+//!    `[varint data_len][varint uncompressed_len][data]` where `data` is
+//!    `zlib(varint id + payload)` only when `uncompressed_len > threshold`, else
+//!    the raw `[varint id + payload]`. When `uncompressed_len == 0` there is no
+//!    `data` at all (the outer `data_len` covers just the uncompressed_len varint).
+//!  - `write_string`/`read_string` = varint byte length + UTF-8 bytes.
+//!  - `write_byte_array`/`read_byte_array` = varint byte length + raw bytes.
+//!  - floats are 4-byte big-endian IEEE-754 (unchanged from 1.7.10).
+//!
+//! The old 1.7.10 surface (3-byte big-endian frame length, 1-byte packet id,
+//! ISO-8859-1 old-string) is fully replaced — a 1.7.10 client cannot parse 26.3.
 
-/// Encode a 1.7.10 frame: 3-byte BE length + id + payload.
-pub fn frame(id: u8, payload: &[u8]) -> Vec<u8> {
-    let total = 1 + payload.len();
-    assert!(total <= 0x1FFFFF, "frame too large");
-    let mut out = Vec::with_capacity(3 + total);
-    out.push((total >> 16) as u8);
-    out.push((total >> 8) as u8);
-    out.push(total as u8);
-    out.push(id);
-    out.extend_from_slice(payload);
+/// Encode a 26.3 uncompressed frame: `[varint data_len][varint id][payload]`.
+/// `data_len` covers the packet-id varint + payload (mirrors rust_server
+/// `write_packet_plain`, the uncompressed branch).
+pub fn frame(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(1 + payload.len());
+    write_varint(&mut inner, id);
+    inner.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(inner.len() + 5);
+    write_varint(&mut out, inner.len() as u32);
+    out.extend_from_slice(&inner);
     out
 }
 
-/// Decode a 1.7.10 frame from the start of `buf`; returns (id, payload, bytes_used).
-/// Expects uncompressed content `[id][payload]`.
-pub fn unframe(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
-    if buf.len() < 4 {
+/// Decode a 26.3 uncompressed frame from the start of `buf`; returns
+/// `(id, payload, bytes_used)`. Expects `[varint data_len][varint id][payload]`.
+/// `data_len` covers the id varint + payload (the whole inner).
+pub fn unframe(buf: &[u8]) -> Option<(u32, &[u8], usize)> {
+    let mut off = 0usize;
+    let data_len = read_varint(buf, &mut off) as usize;
+    if data_len == 0 || buf.len() < off + data_len {
         return None;
     }
-    let total = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
-    if buf.len() < 3 + total {
-        return None;
-    }
-    let id = buf[3];
-    let payload = &buf[4..3 + total];
-    Some((id, payload, 3 + total))
+    let inner = &buf[off..off + data_len];
+    let mut ioff = 0usize;
+    let id = read_varint(inner, &mut ioff);
+    let payload = &inner[ioff..];
+    Some((id, payload, off + data_len))
 }
 
-/// Prepend the 3-byte big-endian length to arbitrary frame content.
-pub fn prepend_len(content: &[u8]) -> Vec<u8> {
-    let total = content.len();
-    assert!(total <= 0x1FFFFF, "frame too large");
-    let mut out = Vec::with_capacity(3 + total);
-    out.push((total >> 16) as u8);
-    out.push((total >> 8) as u8);
-    out.push(total as u8);
-    out.extend_from_slice(content);
-    out
-}
-
-/// Old-style string: 2-byte BE length + ISO-8859-1.
-pub fn write_old_string(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    assert!(b.len() <= 0xFFFF);
-    out.push((b.len() >> 8) as u8);
-    out.push(b.len() as u8);
-    out.extend_from_slice(b);
-}
-
-/// Read an old-style string at `off`; returns (string, new_off).
-pub fn read_old_string(buf: &[u8], off: usize) -> (String, usize) {
-    let mut off = off;
-    let len = ((buf[off] as usize) << 8) | buf[off + 1] as usize;
-    off += 2;
-    let s = String::from_utf8_lossy(&buf[off..off + len]).into_owned();
-    (s, off + len)
-}
-
-/// blob: varint length + raw bytes.
-pub fn write_blob(out: &mut Vec<u8>, data: &[u8]) {
-    write_varint(out, data.len() as u32);
-    out.extend_from_slice(data);
-}
-
-pub fn read_blob(buf: &[u8], off: &mut usize) -> Vec<u8> {
-    let len = read_varint(buf, off) as usize;
-    let v = buf[*off..*off + len].to_vec();
-    *off += len;
-    v
-}
-
-/// Varint (7 bits per byte, little-endian group order).
+/// Varint (7 bits per byte, little-endian group order), identical to 1.7.10 and
+/// to rust_server. Up to 5 bytes.
 pub fn write_varint(out: &mut Vec<u8>, mut value: u32) {
     loop {
         let b = (value & 0x7F) as u8;
@@ -96,7 +66,7 @@ pub fn read_varint(buf: &[u8], off: &mut usize) -> u32 {
     let mut result: u32 = 0;
     let mut shift = 0;
     loop {
-        let b = buf[*off];
+        let b = *buf.get(*off).expect("varint out of bounds");
         *off += 1;
         result |= ((b & 0x7F) as u32) << shift;
         if b & 0x80 == 0 {
@@ -110,12 +80,68 @@ pub fn read_varint(buf: &[u8], off: &mut usize) -> u32 {
     result
 }
 
-/// Write a float (4-byte big-endian IEEE-754).
-pub fn write_float(out: &mut Vec<u8>, f: f32) {
-    out.extend_from_slice(&f.to_bits().to_be_bytes());
+pub fn write_varint64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let b = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            out.push(b | 0x80);
+        } else {
+            out.push(b);
+            return;
+        }
+    }
 }
 
-/// Read a float (4-byte big-endian).
+pub fn read_varint64(buf: &[u8], off: &mut usize) -> u64 {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let b = *buf.get(*off).expect("varint64 out of bounds");
+        *off += 1;
+        result |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 70 {
+            panic!("varint64 too big");
+        }
+    }
+    result
+}
+
+/// writeUtf: varint length + UTF-8 bytes (FriendlyByteBuf.writeString).
+pub fn write_string(out: &mut Vec<u8>, s: &str) {
+    write_varint(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub fn read_string(buf: &[u8], off: &mut usize) -> String {
+    let len = read_varint(buf, off) as usize;
+    let s = std::str::from_utf8(&buf[*off..*off + len]).expect("bad utf8");
+    *off += len;
+    s.to_string()
+}
+
+pub fn write_byte_array(out: &mut Vec<u8>, data: &[u8]) {
+    write_varint(out, data.len() as u32);
+    out.extend_from_slice(data);
+}
+
+pub fn read_byte_array(buf: &[u8], off: &mut usize) -> Vec<u8> {
+    let len = read_varint(buf, off) as usize;
+    let v = buf[*off..*off + len].to_vec();
+    *off += len;
+    v
+}
+
+/// Write a float (4-byte big-endian IEEE-754). Unchanged from 1.7.10.
+pub fn write_float(out: &mut Vec<u8>, f: f32) {
+    out.extend_from_slice(&f.to_be_bytes());
+}
+
+/// Read a float (4-byte big-endian). Unchanged from 1.7.10.
 pub fn read_float(buf: &[u8], off: &mut usize) -> f32 {
     let b = [buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]];
     *off += 4;
@@ -131,7 +157,7 @@ pub fn zlib_inflate(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// zlib deflate of the whole payload.
+/// zlib deflate of the whole payload (used when uncompressed_len > threshold).
 pub fn zlib_deflate(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -139,39 +165,145 @@ pub fn zlib_deflate(data: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_default()
 }
 
+/// Split a frame (already outer-length-stripped) into (packet_id, data), applying
+/// 26.3 decompression. Mirrors rust_server `GameConnection::unpack_frame`:
+///  - uncompressed: frame = `[varint id][data]`.
+///  - compressed:   frame = `[varint uncompressed_len][data]` where `data` is
+///    `zlib([varint id][data])` only when `uncompressed_len > threshold`, else
+///    the raw `[varint id][data]`. `uncompressed_len == 0` → empty packet (None).
+pub fn unpack_frame(buf: &[u8], compressed: bool, threshold: i32) -> Option<(u32, Vec<u8>)> {
+    if compressed {
+        let mut off = 0usize;
+        let uncompressed_len = read_varint(buf, &mut off) as usize;
+        if uncompressed_len == 0 {
+            return None;
+        }
+        let decompressed = if uncompressed_len > threshold as usize {
+            zlib_inflate(&buf[off..]).ok()?
+        } else {
+            buf[off..].to_vec()
+        };
+        let mut off2 = 0usize;
+        let id = read_varint(&decompressed, &mut off2);
+        Some((id, decompressed[off2..].to_vec()))
+    } else {
+        let mut off = 0usize;
+        let id = read_varint(buf, &mut off);
+        Some((id, buf[off..].to_vec()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn frame_roundtrip() {
-        let payload = b"hello";
-        let f = frame(0x01, payload);
-        // 3-byte BE length = 1 + 5 = 6 -> 0x00 0x00 0x06, then id 0x01, then payload
-        assert_eq!(f, vec![0x00, 0x00, 0x06, 0x01, b'h', b'e', b'l', b'l', b'o']);
-        let (id, pl, used) = unframe(&f).unwrap();
-        assert_eq!(id, 0x01);
-        assert_eq!(pl, payload);
-        assert_eq!(used, f.len());
-    }
-
-    #[test]
-    fn old_string_roundtrip() {
-        let mut out = Vec::new();
-        write_old_string(&mut out, "Notch");
-        assert_eq!(out, vec![0x00, 0x05, b'N', b'o', b't', b'c', b'h']);
-        let (s, off) = read_old_string(&out, 0);
-        assert_eq!(s, "Notch");
-        assert_eq!(off, out.len());
-    }
-
-    #[test]
     fn varint_roundtrip() {
-        for v in [0u32, 1, 127, 128, 300, 4, 0x1FFFFF] {
+        for v in [0u32, 1, 127, 128, 300, 25565, 777, 1 << 21, 0xFFFFFFFF] {
             let mut out = Vec::new();
             write_varint(&mut out, v);
             let mut off = 0;
             assert_eq!(read_varint(&out, &mut off), v);
+            assert_eq!(off, out.len());
         }
+    }
+
+    #[test]
+    fn frame_uncompressed_layout() {
+        // id 0, empty payload → [varint 1][varint 0] = [1, 0]
+        let f = frame(0, b"");
+        assert_eq!(f, vec![1, 0]);
+        let (id, pl, used) = unframe(&f).unwrap();
+        assert_eq!(id, 0);
+        assert!(pl.is_empty());
+        assert_eq!(used, f.len());
+        // id 46, payload 5 bytes → total_len = 1 + 5 = 6
+        let f2 = frame(46, b"hello");
+        assert_eq!(f2, vec![6, 46, b'h', b'e', b'l', b'l', b'o']);
+        let (id2, pl2, _) = unframe(&f2).unwrap();
+        assert_eq!(id2, 46);
+        assert_eq!(pl2, b"hello");
+    }
+
+    #[test]
+    fn string_varint_utf8_roundtrip() {
+        let mut out = Vec::new();
+        write_string(&mut out, "TestPlayer");
+        // varint(10) + 10 bytes = 11 bytes
+        assert_eq!(out.len(), 11);
+        let mut off = 0;
+        assert_eq!(read_string(&out, &mut off), "TestPlayer");
+        assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn byte_array_roundtrip() {
+        let data: Vec<u8> = (0..20).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        write_byte_array(&mut out, &data);
+        let mut off = 0;
+        assert_eq!(read_byte_array(&out, &mut off), data);
+        assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn unpack_frame_uncompressed() {
+        let f = frame(12, b"abc"); // [3][12][a][b][c]
+        let (id, payload) = unpack_frame(&f[1..], false, -1).unwrap();
+        assert_eq!(id, 12);
+        assert_eq!(payload, b"abc");
+    }
+
+    #[test]
+    fn unpack_frame_compressed_raw_small() {
+        // small packet: inner = [varint id][payload], uncompressed_len = inner.len()
+        // < threshold -> raw, no zlib. content = [varint ulen][inner].
+        let inner: Vec<u8> = {
+            let mut v = Vec::new();
+            write_varint(&mut v, 3);
+            v // id 3, empty payload
+        };
+        let mut content = Vec::new();
+        write_varint(&mut content, inner.len() as u32);
+        content.extend_from_slice(&inner);
+        let (id, payload) = unpack_frame(&content, true, 256).unwrap();
+        assert_eq!(id, 3);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn unpack_frame_compressed_zlib_large() {
+        // large payload -> zlib branch. inner = [varint 42][payload 4096].
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let inner: Vec<u8> = {
+            let mut v = Vec::new();
+            write_varint(&mut v, 42);
+            v.extend_from_slice(&payload);
+            v
+        };
+        let mut content = Vec::new();
+        write_varint(&mut content, inner.len() as u32);
+        content.extend_from_slice(&zlib_deflate(&inner));
+        let (id, decoded) = unpack_frame(&content, true, 256).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn varint64_roundtrip() {
+        for v in [0u64, 1, 64u64, 1 << 62, u64::MAX] {
+            let mut out = Vec::new();
+            write_varint64(&mut out, v);
+            let mut off = 0;
+            assert_eq!(read_varint64(&out, &mut off), v);
+        }
+    }
+
+    #[test]
+    fn float_roundtrip() {
+        let mut out = Vec::new();
+        write_float(&mut out, 128.5);
+        let mut off = 0;
+        assert_eq!(read_float(&out, &mut off), 128.5);
     }
 }

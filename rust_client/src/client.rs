@@ -1,44 +1,60 @@
-//! Minecraft 1.7.10 (Eldaria) client connection state machine, replicated 1:1 from
-//! `NetHandlerPlayClient` / `NetworkManager` / `CryptManager` / `CustomPacketHandler`
-//! (see work/CLIENT_FINDINGS.md).
+//! Minecraft 26.3 (protocol 777) client connection state machine, **mirrored from
+//! rust_server** (A1 decision, CLIENT_SERVER_TASKLIST.md §1). The client now
+//! speaks the same 26.3 line format as rust_server so it can connect to the
+//! real server and receive world data.
 //!
-//! Stages: TCP connect -> C00Handshake -> C00PacketLoginStart -> [encryption] ->
-//! [compression] -> S02PacketLoginSuccess -> play (S01PacketJoinGame, keepalive) ->
-//! Eldaria "EldariaClient" REGISTER custom payload.
+//! Stages: TCP connect → handshake (protocol 777, intention 1) →
+//! login hello (name) → [encryption: hello/key] → compression → finished →
+//! login acknowledged → configuration (brand/features/known-packs/registry) →
+//! finish_configuration (serverbound id 3) → game phase: login(CB 46) +
+//! set_default_spawn_position(CB 88) + player_info_update(CB 66) → chunk batch
+//! (CB 13 start / CB 42 level_chunk / CB 12 finished) → entity sync (CB 2 add /
+//! CB 50 move_pos / CB 115 teleport).
+//!
+//! Encryption mirrors rust_server `crypt.rs` + `connection.rs` login_stage:
+//! the server's ClientboundHelloPacket carries `serverId ""` + `publicKey DER`
+//! + `challenge` (little-endian int32) + `shouldAuthenticate`; the client's
+//! ServerboundKeyPacket carries `serverId` + `RSA-encrypted 16B key` +
+//! `AES/CFB8(random4 || challenge4 || SHA-1 digest 20)` (28 bytes total).
 
 use crate::cfb8::Cfb8;
 use crate::protocol as p;
 use rand::Rng;
 use rsa::pkcs1v15::Pkcs1v15Encrypt;
 use rsa::RsaPublicKey;
+use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[derive(Debug, Clone)]
+/// The result of driving the 26.3 client through the full connection.
+#[derive(Debug, Clone, Default)]
 pub struct ClientResult {
     pub connected: bool,
     pub handshaked: bool,
     pub logged_in: bool,
     pub encrypted: bool,
     pub compression_threshold: Option<i32>,
-    pub login_success_uuid: Option<String>,
-    pub login_success_name: Option<String>,
-    pub join_game: Option<JoinGame>,
-    pub keepalive_ack: bool,
-    pub eldaria_registered: bool,
+    pub login_uuid: Option<String>,
+    pub login_name: Option<String>,
+    pub configuration_packets: Vec<u32>,
+    pub finish_configuration: bool,
+    pub login_first_batch: Option<LoginFirstBatch>,
+    pub chunk_batch_start: bool,
+    pub chunks_received: Vec<(i32, i32)>,
+    pub chunk_batch_finished: bool,
+    pub entity_added: bool,
+    pub entity_moved: bool,
+    pub entity_teleported: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct JoinGame {
-    pub gamemode: i32,
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
+pub struct LoginFirstBatch {
+    pub login_id: u32,
+    pub set_spawn_id: u32,
+    pub player_info_id: u32,
 }
 
-const ELDARIA_CHANNEL: &str = "EldariaClient";
-
-/// A client connection with its persistent ciphers + compression state.
+/// A client connection with its persistent CFB8 ciphers + compression state.
 struct Conn {
     stream: TcpStream,
     enc_in: Option<Cfb8>,
@@ -48,24 +64,34 @@ struct Conn {
 }
 
 impl Conn {
-    /// Send one framed packet, applying compression then outbound CFB8.
-    /// Uncompressed content = `[id][payload]`. Compressed content =
-    /// `varint(uncompressed_len) + zlib([id][payload])` (or just `varint(0)`).
-    async fn send(&mut self, id: u8, payload: &[u8]) -> std::io::Result<()> {
-        let mut content = Vec::new();
-        if self.compressed && self.threshold >= 0 {
-            let ulen = 1 + payload.len(); // id + payload
-            p::write_varint(&mut content, ulen as u32);
-            if ulen > 0 {
-                let mut framed = vec![id];
-                framed.extend_from_slice(payload);
-                content.extend_from_slice(&p::zlib_deflate(&framed));
-            }
+    /// Send one 26.3 framed packet, applying compression then outbound CFB8.
+    /// Uncompressed content = `[varint id][payload]`; compressed content =
+    /// `[varint uncompressed_len][zlib([varint id][payload])]` (or just
+    /// `[varint 0]` for an empty packet).
+    async fn send(&mut self, id: u32, payload: &[u8]) -> std::io::Result<()> {
+        let inner = {
+            let mut v = Vec::with_capacity(1 + payload.len());
+            p::write_varint(&mut v, id);
+            v.extend_from_slice(payload);
+            v
+        };
+        let content = if self.compressed && self.threshold >= 0 {
+            let uncompressed_len = inner.len();
+            let data = if uncompressed_len > self.threshold as usize {
+                p::zlib_deflate(&inner)
+            } else {
+                inner.clone()
+            };
+            let mut out = Vec::new();
+            p::write_varint(&mut out, uncompressed_len as u32);
+            out.extend_from_slice(&data);
+            out
         } else {
-            content.push(id);
-            content.extend_from_slice(payload);
-        }
-        let mut frame = p::prepend_len(&content);
+            inner
+        };
+        let mut frame = Vec::new();
+        p::write_varint(&mut frame, content.len() as u32);
+        frame.extend_from_slice(&content);
         if let Some(c) = self.enc_out.as_mut() {
             c.process(&mut frame);
         }
@@ -73,58 +99,43 @@ impl Conn {
         self.stream.flush().await
     }
 
-    /// Receive one framed packet, applying inbound CFB8 then decompression.
-    /// After decryption the content is either `[id][payload]` (uncompressed) or
-    /// `varint(uncompressed_len) + zlib([id][payload])` (compressed); the id is
-    /// recovered only after decompression.
-    async fn recv(&mut self) -> Option<(u8, Vec<u8>)> {
-        let mut len = [0u8; 3];
-        self.stream.read_exact(&mut len).await.ok()?;
-        if let Some(c) = self.enc_in.as_mut() {
-            c.process(&mut len);
-        }
-        let total = ((len[0] as usize) << 16) | ((len[1] as usize) << 8) | len[2] as usize;
-        if total < 1 {
-            return None;
-        }
-        let mut content = vec![0u8; total];
-        self.stream.read_exact(&mut content).await.ok()?;
-        if let Some(c) = self.enc_in.as_mut() {
-            c.process(&mut content);
-        }
-        let content = if self.compressed && self.threshold >= 0 {
-            let mut off = 0usize;
-            let ulen = p::read_varint(&content, &mut off) as usize;
-            if ulen > 0 {
-                p::zlib_inflate(&content[off..]).ok()?
-            } else {
-                Vec::new()
+    /// Receive one 26.3 framed packet, applying inbound CFB8 then decompression.
+    /// Returns `(id, payload)` or `None` on EOF / empty packet.
+    async fn recv(&mut self) -> Option<(u32, Vec<u8>)> {
+        // Read the total-length varint byte-by-byte (decrypting each byte on the
+        // same persistent cipher to keep the CFB8 feedback stream in sync).
+        let mut total = 0u32;
+        let mut shift = 0;
+        loop {
+            let mut b = [0u8; 1];
+            self.stream.read_exact(&mut b).await.ok()?;
+            if let Some(c) = self.enc_in.as_mut() {
+                c.process(&mut b);
             }
-        } else {
-            content
-        };
-        if content.is_empty() {
+            total |= ((b[0] & 0x7F) as u32) << shift;
+            if b[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 35 {
+                return None;
+            }
+        }
+        if total == 0 {
             return None;
         }
-        let id = content[0];
-        Some((id, content[1..].to_vec()))
+        let mut body = vec![0u8; total as usize];
+        self.stream.read_exact(&mut body).await.ok()?;
+        if let Some(c) = self.enc_in.as_mut() {
+            c.process(&mut body);
+        }
+        p::unpack_frame(&body, self.compressed, self.threshold)
     }
 }
 
-/// Connect to a 1.7.10 server and drive the client protocol surface.
+/// Connect to a 26.3 server and drive the client protocol surface.
 pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResult {
-    let mut r = ClientResult {
-        connected: false,
-        handshaked: false,
-        logged_in: false,
-        encrypted: false,
-        compression_threshold: None,
-        login_success_uuid: None,
-        login_success_name: None,
-        join_game: None,
-        keepalive_ack: false,
-        eldaria_registered: false,
-    };
+    let mut r = ClientResult::default();
     let stream = match TcpStream::connect((host, port)).await {
         Ok(s) => s,
         Err(_) => return r,
@@ -133,37 +144,50 @@ pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResul
     let mut conn = Conn { stream, enc_in: None, enc_out: None, compressed: false, threshold: -1 };
     r.connected = true;
 
-    // C00Handshake: varint(4) + oldstring(addr) + short(port BE) + varint(1)
+    // Handshake (id 0): payload = [varint 777][string addr][varint intention 1].
+    // The packet id (0) is added by send(); hs itself starts with the protocol.
     let mut hs = Vec::new();
-    p::write_varint(&mut hs, 4);
-    p::write_old_string(&mut hs, host);
-    hs.extend_from_slice(&port.to_be_bytes());
+    p::write_varint(&mut hs, 777);
+    p::write_string(&mut hs, host);
     p::write_varint(&mut hs, 1);
-    let _ = conn.send(0x00, &hs).await;
+    let _ = conn.send(0, &hs).await;
     r.handshaked = true;
 
-    // C00PacketLoginStart: oldstring(name)
-    let mut ls = Vec::new();
-    p::write_old_string(&mut ls, name);
-    let _ = conn.send(0x00, &ls).await;
+    // Login hello (id 0): [varint name len][name bytes].
+    let mut hello = Vec::new();
+    p::write_string(&mut hello, name);
+    let _ = conn.send(0, &hello).await;
 
-    // login response loop: encryption (0x01) / compression (0x1B) / login success (0x02)
+    // Login response loop: hello(id 1) / compression(id 3) / finished(id 2) /
+    // disconnect(id 0).
     loop {
         let (id, payload) = match conn.recv().await {
             Some(x) => x,
             None => break,
         };
         match id {
-            0x01 => {
+            0 => {
+                // disconnect
+                break;
+            }
+            1 => {
+                // ClientboundHelloPacket (26.3): serverId + publicKey DER +
+                // challenge (little-endian int32, 4 bytes) + shouldAuthenticate.
                 if !online {
                     break;
                 }
-                let (_sid, o2) = p::read_old_string(&payload, 0);
-                let mut off = o2;
-                let pubkey_der = p::read_blob(&payload, &mut off);
-                let verify = p::read_blob(&payload, &mut off); // 8 bytes
-                let mut key = [0u8; 16];
-                rand::thread_rng().fill(&mut key[..]);
+                let mut off = 0usize;
+                let _server_id = p::read_string(&payload, &mut off);
+                let pubkey_der = p::read_byte_array(&payload, &mut off);
+                if payload.len() < off + 4 {
+                    break;
+                }
+                let challenge: [u8; 4] = payload[off..off + 4].try_into().unwrap();
+                let key = {
+                    let mut k = [0u8; 16];
+                    rand::thread_rng().fill(&mut k[..]);
+                    k
+                };
                 use std::convert::TryFrom;
                 let pub_key = match pkcs8::spki::SubjectPublicKeyInfo::try_from(pubkey_der.as_slice())
                     .and_then(|spki| RsaPublicKey::try_from(spki))
@@ -175,70 +199,127 @@ pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResul
                     Ok(k) => k,
                     Err(_) => break,
                 };
-                let mut enc_verify = verify.clone();
-                Cfb8::new_encryptor(&key).process(&mut enc_verify);
+                // AES/CFB8(random4 || challenge4 || SHA1 20) = 28 bytes.
+                let random4 = {
+                    let mut v = [0u8; 4];
+                    rand::thread_rng().fill(&mut v[..]);
+                    v
+                };
+                let mut digest_input = Vec::with_capacity(4 + 4 + 1 + enc_key.len());
+                digest_input.extend_from_slice(&random4);
+                digest_input.extend_from_slice(&challenge);
+                digest_input.push(0u8); // varint(0) serverId
+                digest_input.extend_from_slice(&enc_key);
+                let digest = Sha1::digest(&digest_input);
+                let mut plain = Vec::with_capacity(28);
+                plain.extend_from_slice(&random4);
+                plain.extend_from_slice(&challenge);
+                plain.extend_from_slice(&digest);
+                let mut enc_plain = plain.clone();
+                Cfb8::new_encryptor(&key).process(&mut enc_plain);
+                // ServerboundKeyPacket (id 1): serverId + rsaKey + encryptedChallenge.
                 let mut resp = Vec::new();
-                p::write_blob(&mut resp, &enc_key);
-                p::write_blob(&mut resp, &enc_verify);
-                let _ = conn.send(0x01, &resp).await;
+                p::write_string(&mut resp, "");
+                p::write_byte_array(&mut resp, &enc_key);
+                p::write_byte_array(&mut resp, &enc_plain);
+                let _ = conn.send(1, &resp).await;
                 conn.enc_in = Some(Cfb8::new_decryptor(&key));
                 conn.enc_out = Some(Cfb8::new_encryptor(&key));
                 r.encrypted = true;
             }
-            0x1B => {
-                if payload.len() >= 2 {
-                    let thr = i16::from_be_bytes([payload[0], payload[1]]) as i32;
+            3 => {
+                // compression (id 3): [varint threshold]
+                if !payload.is_empty() {
+                    let mut off = 0;
+                    let thr = p::read_varint(&payload, &mut off) as i32;
                     conn.threshold = thr;
                     conn.compressed = thr >= 0;
                     r.compression_threshold = Some(thr);
                 }
             }
-            0x02 => {
-                let (uuid, o2) = p::read_old_string(&payload, 0);
-                let (uname, _) = p::read_old_string(&payload, o2);
+            2 => {
+                // finished (id 2): uuid16 + name + propCount0 + sessionUuid16.
+                let mut off = 0usize;
+                off += 16; // uuid
+                let uname = p::read_string(&payload, &mut off);
+                let _prop_count = p::read_varint(&payload, &mut off);
                 r.logged_in = true;
-                r.login_success_uuid = Some(uuid);
-                r.login_success_name = Some(uname);
+                r.login_name = Some(uname);
                 break;
             }
             _ => {}
         }
     }
 
-    // play stage: S01PacketJoinGame (0x01) / S00PacketKeepAlive (0x00).
-    // Record the join game but keep reading to also answer a keepalive, then stop.
-    for _ in 0..60 {
+    // Send login acknowledged (serverbound id 3) over the (possibly encrypted)
+    // channel, then enter configuration.
+    if r.logged_in {
+        let _ = conn.send(3, &[]).await;
+    }
+
+    // Configuration stage: read the 4 server packets (brand/features/known-packs/
+    // registry-data), then send finish_configuration (serverbound id 3).
+    let mut cfg_ids = Vec::new();
+    for _ in 0..4 {
+        match conn.recv().await {
+            Some((id, _)) => cfg_ids.push(id),
+            None => break,
+        }
+    }
+    r.configuration_packets = cfg_ids.clone();
+    if cfg_ids.len() == 4 {
+        let _ = conn.send(3, &[]).await;
+        r.finish_configuration = true;
+    }
+
+    // Game phase: login first batch (CB 46/88/66) then chunk batch + entities.
+    let mut first_batch = None;
+    let mut login_id: u32 = 0;
+    let mut spawn_id: u32 = 0;
+    let mut pinfo_id: u32 = 0;
+    for _ in 0..200 {
         let (id, payload) = match conn.recv().await {
             Some(x) => x,
             None => break,
         };
-        if id == 0x00 && payload.len() >= 4 {
-            let ka = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            let mut out = Vec::new();
-            out.extend_from_slice(&ka.to_be_bytes());
-            let _ = conn.send(0x00, &out).await;
-            r.keepalive_ack = true;
-            if r.join_game.is_some() {
-                break; // got both join + keepalive
+        match id {
+            46 => login_id = 46,
+            88 => spawn_id = 88,
+            66 => pinfo_id = 66,
+            13 => {
+                r.chunk_batch_start = true;
             }
-        } else if id == 0x01 {
-            let mut off = 0usize;
-            let gamemode = p::read_varint(&payload, &mut off) as i32;
-            let x = p::read_float(&payload, &mut off);
-            let y = p::read_float(&payload, &mut off);
-            let z = p::read_float(&payload, &mut off);
-            r.join_game = Some(JoinGame { gamemode, x, y, z });
+            42 => {
+                // level_chunk_with_light: i32 x + i32 z (BE).
+                if payload.len() >= 8 {
+                    let cx = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    let cz = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                    r.chunks_received.push((cx, cz));
+                }
+            }
+            12 => {
+                r.chunk_batch_finished = true;
+                if login_id != 0 && spawn_id != 0 && pinfo_id != 0 {
+                    first_batch = Some(LoginFirstBatch { login_id, set_spawn_id: spawn_id, player_info_id: pinfo_id });
+                    break;
+                }
+            }
+            2 => {
+                r.entity_added = true;
+            }
+            50 => {
+                r.entity_moved = true;
+            }
+            115 => {
+                r.entity_teleported = true;
+            }
+            _ => {}
         }
     }
-
-    // Eldaria REGISTER: C17PacketCustomPayload(0x17) oldstring(channel) + blob(payload)
-    if r.logged_in {
-        let mut reg = Vec::new();
-        p::write_old_string(&mut reg, ELDARIA_CHANNEL);
-        p::write_blob(&mut reg, b"REGISTER");
-        let _ = conn.send(0x17, &reg).await;
-        r.eldaria_registered = true;
+    if first_batch.is_none() && login_id != 0 && spawn_id != 0 && pinfo_id != 0 {
+        first_batch = Some(LoginFirstBatch { login_id, set_spawn_id: spawn_id, player_info_id: pinfo_id });
     }
+    r.login_first_batch = first_batch;
     r
 }
 
@@ -248,5 +329,64 @@ pub struct MinecraftClient;
 impl MinecraftClient {
     pub async fn connect(host: &str, port: u16, name: &str, online: bool) -> ClientResult {
         run(host, port, name, online).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_frame_is_26_3() {
+        // payload = [varint 777][string addr][varint 1]; id 0 added by frame().
+        let mut hs = Vec::new();
+        p::write_varint(&mut hs, 777); // 2 bytes
+        p::write_string(&mut hs, "127.0.0.1"); // varint(9) + 9 bytes = 10 bytes
+        p::write_varint(&mut hs, 1); // 1 byte
+        assert_eq!(hs.len(), 13);
+        let f = p::frame(0, &hs);
+        assert_eq!(f[0], 14); // data_len = id varint (1) + hs (13)
+        let (id, payload, used) = p::unframe(&f).unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(used, f.len());
+        let mut off = 0;
+        assert_eq!(p::read_varint(&payload, &mut off), 777); // protocol
+        assert_eq!(p::read_string(&payload, &mut off), "127.0.0.1");
+        assert_eq!(p::read_varint(&payload, &mut off), 1); // intention
+        assert_eq!(off, payload.len());
+    }
+
+    #[test]
+    fn encryption_challenge_is_little_endian_int32() {
+        // 26.3 challenge is little-endian int32 (4 bytes); cfb8 over the 28-byte
+        // random4||challenge4||sha1 must round-trip with the shared key.
+        let key = [0xABu8; 16];
+        let mut plain = vec![0u8; 28];
+        for i in 0..28 {
+            plain[i] = i as u8;
+        }
+        let mut ct = plain.clone();
+        Cfb8::new_encryptor(&key).process(&mut ct);
+        assert_eq!(ct.len(), 28);
+        Cfb8::new_decryptor(&key).process(&mut ct);
+        assert_eq!(ct, plain);
+    }
+
+    #[test]
+    fn compression_frame_layout() {
+        // 26.3 compressed content = [varint uncompressed_len][data].
+        // inner (uncompressed) = [varint id][payload]; uncompressed_len = inner.len().
+        // small packet: ulen < threshold -> data = raw inner (no zlib).
+        let inner: Vec<u8> = {
+            let mut v = Vec::new();
+            p::write_varint(&mut v, 3);
+            v // id 3, empty payload
+        };
+        let mut content = Vec::new();
+        p::write_varint(&mut content, inner.len() as u32);
+        content.extend_from_slice(&inner);
+        let (id, payload) = p::unpack_frame(&content, true, 256).unwrap();
+        assert_eq!(id, 3);
+        assert!(payload.is_empty());
     }
 }

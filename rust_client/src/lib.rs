@@ -1,10 +1,16 @@
-//! Minecraft 1.7.10 (Eldaria) client protocol/network surface, replicated 1:1 from
-//! the decompiled source at D:/workspace/client (see work/CLIENT_FINDINGS.md).
+//! Minecraft 26.3 (protocol 777) client protocol/network surface, replicated 1:1
+//! from the rust_server codec (A1 decision, CLIENT_SERVER_TASKLIST.md §1). The
+//! client now speaks the same 26.3 line format as rust_server so it can connect
+//! to the real 26.3 server and receive world data.
 //!
 //! Modules:
-//!  - `protocol`: 3-byte frame, old-style string, blob, varint, persistent CFB8.
-//!  - `client`:   connection state machine (handshake -> login -> encryption ->
-//!                compression -> login-success -> play + Eldaria custom channel).
+//!  - `protocol`: 26.3 varint-framed packets, varint-UTF8 strings, byte arrays,
+//!    varint/varint64, persistent CFB8, zlib compression.
+//!  - `client`:   26.3 connection state machine (handshake -> login ->
+//!                encryption -> compression -> finished -> acknowledged ->
+//!                configuration -> finish_configuration -> game phase first
+//!                batch + chunk batch + entity sync).
+//!  - `mock_server`: a 26.3 mock server that verifies the client byte-for-byte.
 
 pub mod cfb8;
 pub mod client;
