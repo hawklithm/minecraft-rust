@@ -14,6 +14,7 @@
 
 pub mod cfb8;
 pub mod client;
+pub mod physics;
 pub mod protocol;
 pub mod world;
 
