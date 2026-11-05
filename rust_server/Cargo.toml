@@ -1,0 +1,40 @@
+[package]
+name = "rust_server"
+version = "26.3.0"
+edition = "2021"
+description = "Rust re-implementation of the Minecraft Java Edition dedicated server 26.3 network/management surface, replicated from decompiled evidence (JADX) of server-26.3.jar."
+license = "MIT"
+
+[[bin]]
+name = "rust_server"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+md-5 = "0.10"
+rsa = { version = "0.9", features = ["pem"] }
+aes = "0.8"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+tokio-tungstenite = { version = "0.24", features = ["handshake"] }
+futures-util = "0.3"
+http = "1"
+bytes = "1"
+flate2 = "1"
+lz4_flex = "0.13"
+reqwest = { version = "0.11", default-features = false, features = ["rustls-tls", "json"] }
+generic-array = "0.14"
+typenum = "1"
+zip = "2"
+time = { version = "0.3", features = ["formatting", "macros"] }
+pkcs8 = "0.10"
+der = "0.7"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[profile.release]
+opt-level = 3

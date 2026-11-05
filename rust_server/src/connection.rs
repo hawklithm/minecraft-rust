@@ -1,0 +1,818 @@
+//! Game-port connection pipeline replicated from:
+//!  - `ServerConnectionListener` (TCP_NODELAY, ReadTimeoutHandler(30),
+//!    LegacyQueryHandler when enable-status, optional RateKickingConnection);
+//!  - `ServerHandshakePacketListenerImpl.handleIntention` (stage routing);
+//!  - `ServerStatusPacketListenerImpl` (status JSON + ping/pong, one-shot);
+//!  - `ServerLoginPacketListenerImpl` (hello/key/finished/compression/ack);
+//!  - `LegacyQueryHandler` (0xFE ping on the game port).
+//!
+//! Design notes (documented approximation, see FINDINGS_LEDGER.md):
+//!  - The connection reads into an explicit pending buffer so the 0xFE probe can
+//!    push bytes back for the handshake, exactly as Netty's resetReaderIndex does.
+//!  - Post-encryption frames are decrypted with a single CFB8 stream cipher kept
+//!    in position alignment across the whole connection (CFB8 keystream is
+//!    stateful; splitting decrypt calls mid-connection would desync it).
+
+use crate::crypt;
+use crate::protocol as p;
+use crate::server::{ServerState, OUTDATED_CLIENT_THRESHOLD, PROTOCOL_VERSION, VERSION_NAME};
+use crate::crypt::Cfb8;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+pub struct GameConnection {
+    stream: TcpStream,
+    pending: Vec<u8>,
+    read_pos: usize,
+    enc: Option<Cfb8>,
+    dec: Option<Cfb8>,
+    compressed: bool,
+    threshold: i32,
+    rate_limit: u32,
+    pkts_this_second: u32,
+    second_started: std::time::Instant,
+}
+
+impl GameConnection {
+    pub fn new(stream: TcpStream, rate_limit: u32) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+            read_pos: 0,
+            enc: None,
+            dec: None,
+            compressed: false,
+            threshold: -1,
+            rate_limit,
+            pkts_this_second: 0,
+            second_started: std::time::Instant::now(),
+        }
+    }
+
+    /// Fill the pending buffer up to `need` bytes; returns the number available.
+    async fn ensure(&mut self, need: usize) -> Result<usize, std::io::Error> {
+        loop {
+            if self.pending.len() - self.read_pos >= need {
+                break;
+            }
+            let chunk = &mut self.pending;
+            let before = chunk.len();
+            let mut buf = [0u8; 4096];
+            let n = self.stream.read(&mut buf).await?;
+            if n == 0 {
+                // EOF
+                self.read_pos = chunk.len();
+                return Ok(0);
+            }
+            chunk.extend_from_slice(&buf[..n]);
+            if self.read_pos == before {
+                // no unread data yet
+            }
+        }
+        Ok(self.pending.len() - self.read_pos)
+    }
+
+    /// Read `n` raw bytes from the pending buffer (advancing read_pos).
+    fn take(&mut self, n: usize) -> &[u8] {
+        let end = (self.read_pos + n).min(self.pending.len());
+        let s = &self.pending[self.read_pos..end];
+        self.read_pos = end;
+        s
+    }
+
+    /// Peek the first pending byte without consuming.
+    fn peek(&self) -> Option<u8> {
+        self.pending.get(self.read_pos).copied()
+    }
+
+    /// Consume the read window (drop already-consumed bytes).
+    fn compact(&mut self) {
+        if self.read_pos > 4096 || self.read_pos * 2 >= self.pending.len() {
+            self.pending.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    async fn read_exact_n(&mut self, n: usize) -> Result<Vec<u8>, std::io::Error> {
+        loop {
+            let avail = self.pending.len() - self.read_pos;
+            if avail >= n {
+                let s = self.take(n).to_vec();
+                self.compact();
+                return Ok(s);
+            }
+            if avail == 0 && self.pending.is_empty() {
+                // stream closed
+                let mut b = [0u8; 1];
+                let r = self.stream.read(&mut b).await?;
+                if r == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "eof",
+                    ));
+                }
+                self.pending.extend_from_slice(&b[..r]);
+            } else {
+                let mut b = [0u8; 4096];
+                let r = self.stream.read(&mut b).await?;
+                if r == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "eof",
+                    ));
+                }
+                self.pending.extend_from_slice(&b[..r]);
+            }
+        }
+    }
+
+    /// Read one plain (unencrypted) framed packet.
+    async fn read_packet_plain(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
+        let mut shift = 0u32;
+        let mut total = 0u32;
+        loop {
+            let b = self.read_exact_n(1).await?;
+            total |= ((b[0] & 0x7F) as u32) << shift;
+            if b[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Ok(None);
+            }
+        }
+        if total == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "zero-len"));
+        }
+        // rate limit (RateKickingConnection): drop + kick when exceeded
+        if self.rate_limit > 0 {
+            let now = std::time::Instant::now();
+            if now.duration_since(self.second_started) >= std::time::Duration::from_secs(1) {
+                self.second_started = now;
+                self.pkts_this_second = 0;
+            }
+            self.pkts_this_second += 1;
+            if self.pkts_this_second > self.rate_limit {
+                self.kick("multiplayer.disconnect.packet_flood").await?;
+                return Ok(None);
+            }
+        }
+        let rest = self.read_exact_n(total as usize).await?;
+        // `rest` is the frame with the outer length varint already stripped.
+        let (pid, payload) = self.unpack_frame(&rest)?;
+        self.compact();
+        Ok(Some((pid, payload)))
+    }
+
+    /// Split a frame (already outer-length-stripped) into (packet_id, data).
+    ///  - uncompressed: frame = `[varint id][data]`.
+    ///  - compressed:   frame = `[varint uncompressed_len][data]` where data is
+    ///    zlib(varint id + data) only when uncompressed_len > threshold, else the
+    ///    raw `[varint id + data]`. When uncompressed_len == 0 there is no payload.
+    fn unpack_frame(&mut self, buf: &[u8]) -> Result<(u32, Vec<u8>), std::io::Error> {
+        if self.compressed {
+            let mut off = 0usize;
+            let uncompressed_len = p::read_varint(buf, &mut off) as usize;
+            let decompressed = if uncompressed_len == 0 {
+                Vec::new()
+            } else if uncompressed_len > self.threshold as usize {
+                p::zlib_inflate(&buf[off..])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            } else {
+                // small packet: raw, no zlib
+                buf[off..].to_vec()
+            };
+            let mut off2 = 0usize;
+            let pid = p::read_varint(&decompressed, &mut off2);
+            Ok((pid, decompressed[off2..].to_vec()))
+        } else {
+            let mut off = 0usize;
+            let pid = p::read_varint(buf, &mut off);
+            Ok((pid, buf[off..].to_vec()))
+        }
+    }
+
+    /// Read one encrypted framed packet (post-login). In vanilla the whole stream
+    /// (length varint included) is encrypted with a single persistent CFB8 cipher,
+    /// so we decrypt byte-by-byte on the same instance to keep feedback state.
+    async fn read_packet_encrypted(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
+        let dec = self.dec.as_mut().expect("no dec");
+        let mut shift = 0u32;
+        let mut total = 0u32;
+        loop {
+            let mut b = [0u8; 1];
+            self.stream.read_exact(&mut b).await?;
+            dec.process(&mut b);
+            total |= ((b[0] & 0x7F) as u32) << shift;
+            if b[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Ok(None);
+            }
+        }
+        let mut body = vec![0u8; total as usize];
+        self.stream.read_exact(&mut body).await?;
+        dec.process(&mut body);
+        let (pid, payload) = self.unpack_frame(&body)?;
+        Ok(Some((pid, payload)))
+    }
+
+    async fn kick(&mut self, reason_key: &str) -> Result<(), std::io::Error> {
+        let mut body = Vec::new();
+        p::write_string(&mut body, reason_key);
+        self.write_packet_plain(0, &body).await
+    }
+
+    async fn write_packet_plain(&mut self, id: u32, payload: &[u8]) -> Result<(), std::io::Error> {
+        let mut inner = Vec::new();
+        p::write_varint(&mut inner, id);
+        inner.extend_from_slice(payload);
+        let out = if self.compressed && self.threshold >= 0 {
+            // Vanilla compression: [varint data_len][varint uncompressed_len][data]
+            // where data = zlib(inner) if inner.len() > threshold else inner.
+            // (uncompressed_len == 0 would mean an empty packet, never the case here.)
+            let uncompressed_len = inner.len();
+            let data = if (uncompressed_len as i32) > self.threshold {
+                p::zlib_deflate(&inner)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+            } else {
+                inner.clone()
+            };
+            let mut ulen = Vec::new();
+            p::write_varint(&mut ulen, uncompressed_len as u32);
+            let data_len = ulen.len() + data.len();
+            let mut v = Vec::new();
+            p::write_varint(&mut v, data_len as u32);
+            v.extend_from_slice(&ulen);
+            v.extend_from_slice(&data);
+            v
+        } else {
+            // Uncompressed: [varint data_len][varint id][payload]
+            let mut v = Vec::new();
+            p::write_varint(&mut v, inner.len() as u32);
+            v.extend_from_slice(&inner);
+            v
+        };
+        let mut out = out;
+        if let Some(enc) = self.enc.as_mut() {
+            enc.process(&mut out);
+        }
+        self.stream.write_all(&out).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+}
+
+/// Legacy 0xFE ping probe + handshake + stages.
+pub async fn handle_connection(mut conn: GameConnection, state: Arc<ServerState>) {
+    if let Err(e) = connection_flow(&mut conn, state).await {
+        // vanilla logs "Failed to handle packet for {addr}" then disconnects;
+        // we close silently on client disconnect.
+        let _ = e;
+    }
+}
+
+async fn connection_flow(
+    conn: &mut GameConnection,
+    state: Arc<ServerState>,
+) -> Result<(), std::io::Error> {
+    // Probe for a legacy ping (0xFE) before consuming anything else.
+    let first = conn.read_exact_n(1).await?;
+    if first[0] == 0xFE {
+        return legacy_ping_flow(conn, state).await;
+    }
+    // Not a legacy ping: push the byte back for the handshake reader. compact()
+    // already drained the consumed byte (read_pos == 0), so re-inserting at 0 puts
+    // it back in front of the read position without any index arithmetic.
+    conn.pending.insert(0, first[0]);
+    // Handshake stage.
+    handshake_flow(conn, state).await
+}
+
+/// LegacyQueryHandler.channelRead (L23-91).
+async fn legacy_ping_flow(
+    conn: &mut GameConnection,
+    state: Arc<ServerState>,
+) -> Result<(), std::io::Error> {
+    // Try to read one more byte to distinguish 0xFE-alone vs 0xFE 0x01 ...
+    // Vanilla marks the reader index and reads the rest of the datagram; over
+    // TCP the legacy ping arrives in one segment. Read whatever else is pending.
+    let mut extra = Vec::new();
+    if let Ok(b) = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        async {
+            let mut buf = [0u8; 64];
+            let n = conn.stream.read(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf[..n].to_vec())
+        },
+    )
+    .await
+    {
+        extra = b.unwrap_or_default();
+    }
+    if extra.is_empty() {
+        // version 0: {motd}§{online}§{max}
+        let body = format!(
+            "{}§{}§{}",
+            state.motd(),
+            state.player_count(),
+            state.max_players
+        );
+        let mut out = vec![0xFFu8];
+        p::legacy_write_string(&mut out, &body);
+        conn.stream.write_all(&out).await?;
+        conn.stream.flush().await?;
+    } else {
+        let rest = &extra[0..];
+        if rest[0] == 0x01 {
+            if rest.len() == 1 {
+                let body = version1_response(state);
+                let mut out = vec![0xFFu8];
+                p::legacy_write_string(&mut out, &body);
+                conn.stream.write_all(&out).await?;
+                conn.stream.flush().await?;
+            } else if let Some(valid) = parse_16_ping(&rest[1..]) {
+                if valid {
+                    let body = version1_response(state);
+                    let mut out = vec![0xFFu8];
+                    p::legacy_write_string(&mut out, &body);
+                    conn.stream.write_all(&out).await?;
+                    conn.stream.flush().await?;
+                    return Ok(());
+                }
+                // 0xFE 0x01 0xFA but invalid 1.6 ping -> not legacy; fall through
+                // to normal handshake with all buffered bytes.
+                conn.pending.insert(0, 0xFE);
+                conn.pending.insert(1, rest[0]);
+                conn.read_pos = 0;
+                return handshake_flow(conn, state).await;
+            } else {
+                // 0xFE 0x01 with unparseable payload -> vanilla treats it as a
+                // normal connection (re-injects bytes).
+                conn.pending.insert(0, 0xFE);
+                conn.pending.insert(1, rest[0]);
+                for b in &rest[1..] {
+                    conn.pending.push(*b);
+                }
+                conn.read_pos = 0;
+                return handshake_flow(conn, state).await;
+            }
+        } else {
+            // 0xFE followed by something else -> normal handshake.
+            conn.pending.insert(0, 0xFE);
+            for b in rest {
+                conn.pending.push(*b);
+            }
+            conn.read_pos = 0;
+            return handshake_flow(conn, state).await;
+        }
+    }
+    Ok(())
+}
+
+fn version1_response(state: Arc<ServerState>) -> String {
+    // LegacyQueryHandler L122-124
+    format!(
+        "§1\x00{}\x00{}\x00{}\x00{}\x00{}",
+        127,
+        VERSION_NAME,
+        state.motd(),
+        state.player_count(),
+        state.max_players
+    )
+}
+
+/// LegacyQueryHandler.readCustomPayloadPacket (L93-116).
+fn parse_16_ping(data: &[u8]) -> Option<bool> {
+    if data.len() < 4 || data[0] != 0xFA {
+        return Some(false);
+    }
+    let mut off = 1;
+    let channel = p::legacy_read_string(data, &mut off);
+    if channel != "MC|Ping" {
+        return Some(false);
+    }
+    if data.len() < off + 2 {
+        return Some(false);
+    }
+    let payload_size = u16::from_be_bytes([data[off], data[off + 1]]) as usize;
+    off += 2;
+    if data.len() - off != payload_size {
+        return Some(false);
+    }
+    if payload_size < 5 {
+        return Some(false);
+    }
+    let protocol_version = data[off] as i32;
+    if protocol_version < 73 {
+        return Some(false);
+    }
+    off += 1;
+    let mut soff = off;
+    let _server = p::legacy_read_string(data, &mut soff);
+    let port_off = soff;
+    if port_off + 4 > data.len() {
+        return Some(false);
+    }
+    let port = i32::from_be_bytes([
+        data[port_off],
+        data[port_off + 1],
+        data[port_off + 2],
+        data[port_off + 3],
+    ]);
+    Some(port <= 65535)
+}
+
+/// ServerHandshakePacketListenerImpl.handleIntention (L27-55).
+async fn handshake_flow(
+    conn: &mut GameConnection,
+    state: Arc<ServerState>,
+) -> Result<(), std::io::Error> {
+    let packet = match conn.read_packet_plain().await? {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    if packet.0 != 0 {
+        return Ok(());
+    }
+    let mut off = 0usize;
+    let protocol = p::read_varint(&packet.1, &mut off) as i32;
+    let _server_name = p::read_string(&packet.1, &mut off);
+    let intention = p::read_varint(&packet.1, &mut off) as u32;
+    match intention {
+        0 => {
+            // STATUS
+            if state.replies_to_status() {
+                status_stage(conn, state).await?;
+            } else {
+                // disconnect with "disconnect.ignoring_status_request"
+                let mut reason = Vec::new();
+                p::write_string(&mut reason, "disconnect.ignoring_status_request");
+                conn.write_packet_plain(0, &reason).await?;
+            }
+            Ok(())
+        }
+        1 | 2 => {
+            // LOGIN / TRANSFER
+            if intention == 2 && !state.accepts_transfers() {
+                let mut body = Vec::new();
+                p::write_string(&mut body, "multiplayer.disconnect.transfers_disabled");
+                conn.write_packet_plain(0, &body).await?;
+                return Ok(());
+            }
+            if protocol != PROTOCOL_VERSION {
+                let reason = if protocol < OUTDATED_CLIENT_THRESHOLD {
+                    format!("multiplayer.disconnect.outdated_client,{}", VERSION_NAME)
+                } else {
+                    format!("multiplayer.disconnect.incompatible,{}", VERSION_NAME)
+                };
+                let mut body = Vec::new();
+                p::write_string(&mut body, &reason);
+                conn.write_packet_plain(0, &body).await?;
+                return Ok(());
+            }
+            login_stage(conn, state).await
+        }
+        _ => {
+            // invalid intention -> vanilla throws UnsupportedOperationException
+            Ok(())
+        }
+    }
+}
+
+/// ServerStatusPacketListenerImpl (L35-48).
+async fn status_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Result<(), std::io::Error> {
+    let packet = match conn.read_packet_plain().await? {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    match packet.0 {
+        0 => {
+            // status request -> JSON response (one-shot)
+            let favicon = load_favicon();
+            let json = state.status_json(favicon.as_deref());
+            let mut body = Vec::new();
+            p::write_string(&mut body, &json);
+            conn.write_packet_plain(0, &body).await?;
+            // wait for the follow-up ping (or a second status request)
+            if let Some(next) = conn.read_packet_plain().await? {
+                match next.0 {
+                    0 => {
+                        // second status request -> "multiplayer.status.request_handled"
+                        let mut reason = Vec::new();
+                        p::write_string(&mut reason, "multiplayer.status.request_handled");
+                        conn.write_packet_plain(0, &reason).await?;
+                    }
+                    1 => {
+                        // ping time is a raw int64 (8 bytes), not a varint
+                        let t = i64::from_le_bytes(next.1[..8].try_into().unwrap());
+                        conn.write_packet_plain(1, &t.to_le_bytes()).await?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        1 => {
+            // ping without prior status request -> pong then disconnect
+            // ping time is a raw int64 (8 bytes), not a varint
+            let t = i64::from_le_bytes(packet.1[..8].try_into().unwrap());
+            conn.write_packet_plain(1, &t.to_le_bytes()).await?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn load_favicon() -> Option<String> {
+    let path = std::path::Path::new("server-icon.png");
+    if !path.is_file() {
+        return None;
+    }
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    if bytes.len() < 24 {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w != 64 || h != 64 {
+        return None;
+    }
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:image/png;base64,{}", b64))
+}
+
+/// ServerLoginPacketListenerImpl (L130-256).
+async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Result<(), std::io::Error> {
+    let packet = match conn.read_packet_plain().await? {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    if packet.0 != 0 {
+        return Ok(());
+    }
+    let mut off = 0usize;
+    let name = p::read_string(&packet.1, &mut off);
+    // StringUtil.isValidPlayerName: [A-Za-z0-9_]{3,16}
+    if name.len() < 3 || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Ok(());
+    }
+    let threshold = state.compression_threshold();
+    let profile_uuid;
+
+    if state.online_mode() {
+        // encryption handshake: ClientboundHelloPacket id 0x01
+        let challenge = crypt::random_int32_le();
+        let mut body = Vec::new();
+        p::write_string(&mut body, "");
+        p::write_byte_array(&mut body, &crypt::public_key_der(&state.rsa_public));
+        body.extend_from_slice(&challenge);
+        body.push(1); // shouldAuthenticate=true
+        conn.write_packet_plain(1, &body).await?;
+
+        // ServerboundKeyPacket id 0x01
+        let packet = match conn.read_packet_plain().await? {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if packet.0 != 1 {
+            return Ok(());
+        }
+        let mut off2 = 0usize;
+        let _server_id = p::read_string(&packet.1, &mut off2);
+        let rsa_key = p::read_byte_array(&packet.1, &mut off2);
+        let encrypted_challenge = p::read_byte_array(&packet.1, &mut off2);
+        if encrypted_challenge.len() != 28 {
+            return Ok(());
+        }
+        let shared = match crypt::rsa_decrypt(&state.rsa_private, &rsa_key) {
+            Some(k) => k,
+            None => return Ok(()),
+        };
+        let shared: [u8; 16] = shared[..16].try_into().unwrap();
+        let mut plain = encrypted_challenge.clone();
+        Cfb8::new_decryptor(&shared).process(&mut plain);
+        let challenge4: [u8; 4] = plain[4..8].try_into().unwrap();
+        if challenge4 != challenge {
+            return Ok(());
+        }
+        // switch the connection to encrypted mode (keystream-aligned ciphers)
+        let enc = Cfb8::new_encryptor(&shared);
+        let dec = Cfb8::new_decryptor(&shared);
+        conn.enc = Some(enc);
+        conn.dec = Some(dec);
+        // Mojang session check (ServerLoginPacketListenerImpl.handleKey):
+        // digest = hex(SHA1(random4||challenge4||varint(0)||rsaKey))
+        let random4: [u8; 4] = plain[0..4].try_into().unwrap();
+        let digest_hex = crypt::hasJoined_digest(random4, challenge, &rsa_key);
+        let ip = if state
+            .properties
+            .get("prevent-proxy-connections")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+        {
+            Some("")
+        } else {
+            None
+        };
+        let verified = match crate::mojang_session::session_check(&name, &digest_hex, ip).await {
+            Ok(p) => Some(p),
+            Err(crate::mojang_session::SessionError::Unverified) => {
+                eprintln!("Username '{}' tried to join with an invalid session", name);
+                disconnect_encrypted(conn, "multiplayer.disconnect.unverified_username").await?;
+                return Ok(());
+            }
+            Err(crate::mojang_session::SessionError::Unavailable) => {
+                if std::env::var("MC_SESSION_OFFLINE_FALLBACK").is_ok() {
+                    eprintln!("Auth servers unavailable; falling back to offline UUID (test mode)");
+                    None
+                } else {
+                    eprintln!("Couldn't verify username because servers are unavailable");
+                    disconnect_encrypted(conn, "multiplayer.disconnect.authservers_down").await?;
+                    return Ok(());
+                }
+            }
+        };
+        // Use the verified Mojang UUID when available, else the offline UUID.
+        profile_uuid = match &verified {
+            Some(p) => parse_uuid(&p.uuid).unwrap_or_else(|| crypt::offline_player_uuid(&name)),
+            None => crypt::offline_player_uuid(&name),
+        };
+        // compression (id 0x03) then finished (id 0x02), both encrypted
+        if threshold >= 0 {
+            let mut comp = Vec::new();
+            p::write_varint(&mut comp, threshold as u32);
+            conn.write_packet_plain(3, &comp).await?;
+            conn.threshold = threshold;
+            conn.compressed = true;
+        }
+        let mut finished = Vec::new();
+        finished.extend_from_slice(&profile_uuid);
+        p::write_string(&mut finished, &name);
+        p::write_varint(&mut finished, 0);
+        finished.extend_from_slice(&state.session_id);
+        conn.write_packet_plain(2, &finished).await?;
+        // wait for login acknowledged (id 0x03) over the encrypted channel
+        let _ = conn.read_packet_encrypted().await?;
+    } else {
+        // offline: compression (0x03) then finished (0x02)
+        profile_uuid = crypt::offline_player_uuid(&name);
+        if threshold >= 0 {
+            let mut comp = Vec::new();
+            p::write_varint(&mut comp, threshold as u32);
+            conn.write_packet_plain(3, &comp).await?;
+            conn.threshold = threshold;
+            conn.compressed = true;
+        }
+        let mut finished = Vec::new();
+        finished.extend_from_slice(&profile_uuid);
+        p::write_string(&mut finished, &name);
+        p::write_varint(&mut finished, 0);
+        finished.extend_from_slice(&state.session_id);
+        conn.write_packet_plain(2, &finished).await?;
+        let _ = conn.read_packet_plain().await?; // acknowledged
+    }
+    // PlayerList.addPlayer: register the profile for the online count/sample.
+    state.register_player(&crate::server::GameProfile {
+        uuid: profile_uuid,
+        name: name.clone(),
+    });
+    // Configuration stage (documented approximation: brand + features + known
+    // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
+    configuration_stage(conn, state.clone()).await?;
+    // Connection dropped: PlayerList.disconnect.
+    state.remove_player(&name);
+    Ok(())
+}
+
+/// ServerConfigurationPacketListenerImpl.startConfiguration (L65-78) approximation.
+async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Result<(), std::io::Error> {
+    // BrandPayload "minecraft:brand" = "vanilla" (custom payload, config id 0x01).
+    // Format: channel (varint string) + payload (varint string).
+    let mut cp = Vec::new();
+    p::write_string(&mut cp, "minecraft:brand");
+    p::write_string(&mut cp, "vanilla");
+    conn.write_packet_plain(1, &cp).await?;
+    // UpdateEnabledFeatures (config id 0x0D): empty list for a vanilla-flag world
+    let mut feats = Vec::new();
+    p::write_varint(&mut feats, 0);
+    conn.write_packet_plain(0x0D, &feats).await?;
+    // SelectKnownPacks (config id 0x0F): the vanilla pack entry
+    let mut packs = Vec::new();
+    p::write_varint(&mut packs, 1);
+    p::write_string(&mut packs, "vanilla");
+    p::write_string(&mut packs, VERSION_NAME);
+    p::write_string(&mut packs, "1");
+    conn.write_packet_plain(0x0F, &packs).await?;
+    // RegistryData kickoff (config id 0x07): ClientboundRegistryDataPacket =
+    // [Identifier registry key (varint string)] + [list<PackedRegistryEntry>].
+    // A structurally valid opening with an empty entry list; full registry content
+    // requires the vanilla datapack (documented boundary, FINDINGS_LEDGER.md E9).
+    let mut reg = Vec::new();
+    p::write_string(&mut reg, "minecraft:worldgen/biome");
+    p::write_varint(&mut reg, 0); // empty entry list
+    conn.write_packet_plain(0x07, &reg).await?;
+    // Keepalive loop over the encrypted/plain channel until the client
+    // disconnects or the server stops (documented boundary: full registry sync
+    // requires the vanilla datapack, see FINDINGS_LEDGER.md E9).
+    let mut keepalive_id: u64 = 0;
+    let mut last = std::time::Instant::now();
+    loop {
+        if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if last.elapsed().as_secs() >= 15 {
+            last = std::time::Instant::now();
+            conn.write_packet_plain(4, &keepalive_id.to_le_bytes()).await?;
+            keepalive_id += 1;
+        }
+        // wait for a client packet with a short timeout to keep looping
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            read_one(conn),
+        )
+        .await
+        {
+            Ok(Ok(Some(_))) => continue,
+            Ok(Ok(None)) => break, // closed
+            Ok(Err(_)) => break,
+            Err(_) => continue, // timeout -> keepalive
+        }
+    }
+    Ok(())
+}
+
+async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
+    if conn.enc.is_some() {
+        conn.read_packet_encrypted().await
+    } else {
+        conn.read_packet_plain().await
+    }
+}
+
+
+/// Parse a 36-char "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" UUID into 16 bytes.
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let hex = s.replace('-', "");
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Send an encrypted login-disconnect (id 0x00) with a translatable reason key.
+async fn disconnect_encrypted(
+    conn: &mut GameConnection,
+    reason: &str,
+) -> Result<(), std::io::Error> {
+    let mut body = Vec::new();
+    p::write_string(&mut body, reason);
+    conn.write_packet_plain(0, &body).await
+}
+
+/// Dispatch a console command (replicates the RCON/management/console command
+/// surface for the most observable commands).
+pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
+    let mut parts: Vec<&str> = cmd.trim().split_whitespace().collect();
+    let head = parts.first().copied().unwrap_or("");
+    match head {
+        "list" => {
+            let players = state.players_mutex.lock().unwrap();
+            let names: Vec<String> = players.iter().map(|p| p.name.clone()).collect();
+            let count = players.len();
+            if parts.len() > 1 && parts[1] == "players" {
+                format!(
+                    "There are {} of a max of {} players online: {}",
+                    count,
+                    state.max_players,
+                    names.join(", ")
+                )
+            } else {
+                format!("{} player(s) online", count)
+            }
+        }
+        "say" => {
+            let msg = parts[1..].join(" ");
+            format!("[Server] {}", msg)
+        }
+        "stop" => {
+            state
+                .stop_requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            "Stopping the server".into()
+        }
+        "help" => "Available commands: list, say, stop, help".into(),
+        _ => format!("Unknown command: {}", head),
+    }
+}

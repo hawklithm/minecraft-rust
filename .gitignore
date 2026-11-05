@@ -1,0 +1,16 @@
+# Rust build artifacts
+rust_server/target/
+rust_client/target/
+
+# Session data (do NOT commit — workbuddy memory layer)
+.workbuddy/
+
+# Root target artifact (62MB fat-jar; SHA-1 recorded in work/FINDINGS_LEDGER.md E1)
+/server.jar
+
+# Regenerable / test-run resources under work/
+work/jadx-out/          # decompiled source, reproducible via E:/tools/jadx
+work/server-26.3.jar    # extracted inner jar, reproducible from server.jar
+work/test-run/          # local server run: logs, world, properties
+work/authlib.jar        # dependency jar
+bundler-test/           # bundler self-test cache

@@ -1,0 +1,231 @@
+//! Server core replicated from `net.minecraft.server.MinecraftServer` /
+//! `net.minecraft.server.dedicated.DedicatedServer`:
+//!  - status construction (`buildServerStatus`, MinecraftServer.java L1087-1090);
+//!  - player sample selection (max 12, random offset, shuffle - `buildPlayerStatus`);
+//!  - 20 TPS tick loop (`TICKS_PER_SECOND`, SharedConstants);
+//!  - "Starting minecraft server version 26.3", "Loading properties",
+//!    "Preparing level \"world\"", "Done (X.XXXs)! For help, type \"help\""
+//!    (DedicatedServer.java L180/184/222/226).
+
+use crate::crypt;
+use rand::seq::SliceRandom;
+use rand::Rng;
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+pub const VERSION_NAME: &str = "26.3";
+pub const PROTOCOL_VERSION: i32 = 777;
+pub const WORLD_VERSION: u32 = 5023;
+pub const OUTDATED_CLIENT_THRESHOLD: i32 = 754; // below this -> "outdated_client"
+
+#[derive(Clone)]
+pub struct GameProfile {
+    pub uuid: [u8; 16],
+    pub name: String,
+}
+
+/// Mutable server state shared by the console loop and the network listeners.
+pub struct ServerState {
+    pub properties: BTreeMap<String, String>,
+    pub players_mutex: Mutex<Vec<GameProfile>>,
+    pub max_players: u32,
+    pub session_id: [u8; 16],
+    pub rsa_public: RsaPublicKey,
+    pub rsa_private: RsaPrivateKey,
+    /// console command queue drained by the 20 TPS loop (RCON/management inject here)
+    pub console_commands: Mutex<VecDeque<String>>,
+    pub stop_requested: std::sync::atomic::AtomicBool,
+    pub status_heartbeat_interval: u64, // status-heartbeat-interval (seconds, 0=off)
+}
+
+impl ServerState {
+    pub fn new(properties: BTreeMap<String, String>) -> Arc<Self> {
+        let (pub_key, priv_key) = crypt::generate_rsa512();
+        let max_players = properties
+            .get("max-players")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20) as u32;
+        let heartbeat = properties
+            .get("status-heartbeat-interval")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        Arc::new(Self {
+            properties,
+            players_mutex: Mutex::new(Vec::new()),
+            max_players,
+            session_id: crypt::random_session_uuid(),
+            rsa_public: pub_key,
+            rsa_private: priv_key,
+            console_commands: Mutex::new(VecDeque::new()),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            status_heartbeat_interval: heartbeat,
+        })
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.players_mutex.lock().map(|v| v.len()).unwrap_or(0)
+    }
+
+    pub fn is_full(&self) -> bool {
+        (self.player_count() as u32) >= self.max_players
+    }
+
+    /// PlayerList.addPlayer (simplified): append the profile to the online list.
+    pub fn register_player(&self, profile: &GameProfile) {
+        // the online list lives behind the same Arc state; mutations go through
+        // a Mutex guard stored next to the profile vector.
+        if let Ok(mut guard) = self.players_mutex.lock() {
+            guard.push(profile.clone());
+        }
+    }
+
+    /// PlayerList.disconnect (simplified): drop the player by name.
+    pub fn remove_player(&self, name: &str) {
+        if let Ok(mut guard) = self.players_mutex.lock() {
+            guard.retain(|p| p.name != name);
+        }
+    }
+
+    /// buildPlayerStatus (MinecraftServer.java L1080+): sample up to 12 names from a
+    /// random offset, then shuffle. `hide-online-players` empties the sample.
+    pub fn player_sample(&self) -> Vec<GameProfile> {
+        let hide = self
+            .properties
+            .get("hide-online-players")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let online = self.players_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if hide || online.is_empty() {
+            return Vec::new();
+        }
+        let n = online.len();
+        let sample_size = std::cmp::min(n, 12);
+        let offset: usize = if n > sample_size {
+            rand::thread_rng().gen_range(0..n - sample_size + 1)
+        } else {
+            0
+        };
+        let mut sample: Vec<GameProfile> = online[offset..offset + sample_size]
+            .iter()
+            .cloned()
+            .collect();
+        sample.shuffle(&mut rand::thread_rng());
+        sample
+    }
+
+    pub fn motd(&self) -> String {
+        self.properties
+            .get("motd")
+            .cloned()
+            .unwrap_or_else(|| "A Minecraft Server".to_string())
+    }
+
+    pub fn level_name(&self) -> String {
+        self.properties
+            .get("level-name")
+            .cloned()
+            .unwrap_or_else(|| "world".to_string())
+    }
+
+    pub fn online_mode(&self) -> bool {
+        self.properties
+            .get("online-mode")
+            .map(|v| v == "true")
+            .unwrap_or(true)
+    }
+
+    pub fn compression_threshold(&self) -> i32 {
+        self.properties
+            .get("network-compression-threshold")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+    }
+
+    pub fn enforce_secure_profile(&self) -> bool {
+        self.properties
+            .get("enforce-secure-profile")
+            .map(|v| v == "true")
+            .unwrap_or(true)
+    }
+
+    pub fn replies_to_status(&self) -> bool {
+        self.properties
+            .get("enable-status")
+            .map(|v| v == "true")
+            .unwrap_or(true)
+    }
+
+    pub fn accepts_transfers(&self) -> bool {
+        self.properties
+            .get("accepts-transfers")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+    }
+
+    /// Status JSON replicated from the ServerStatus codec (ServerStatus.java L29-42):
+    /// description (motd as a plain string), players, version, favicon (optional),
+    /// enforcesSecureChat.
+    pub fn status_json(&self, favicon_b64: Option<&str>) -> String {
+        let sample = self.player_sample();
+        let sample_json: Vec<String> = sample
+            .iter()
+            .map(|p| format!("[\"{}\",\"{}\"]", p.name, uuid_hex(&p.uuid)))
+            .collect();
+        let sample_str = if sample_json.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", sample_json.join(","))
+        };
+        let mut parts = Vec::new();
+        parts.push(format!("\"description\":{}", serde_json::to_string(&self.motd()).unwrap()));
+        parts.push(format!(
+            "\"players\":{{\"max\":{},\"online\":{},\"sample\":{}}}",
+            self.max_players,
+            self.player_count(),
+            sample_str
+        ));
+        parts.push(format!(
+            "\"version\":{{\"name\":\"{}\",\"protocol\":{}}}",
+            VERSION_NAME, PROTOCOL_VERSION
+        ));
+        if let Some(fav) = favicon_b64 {
+            parts.push(format!("\"favicon\":\"{}\"", fav));
+        }
+        parts.push(format!("\"enforcesSecureChat\":{}", self.enforce_secure_profile()));
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+pub fn uuid_hex(uuid: &[u8; 16]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        u32::from_be_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]),
+        u16::from_be_bytes([uuid[4], uuid[5]]),
+        u16::from_be_bytes([uuid[6], uuid[7]]),
+        u16::from_be_bytes([uuid[8], uuid[9]]),
+        u64::from_be_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&uuid[10..16]);
+            b
+        })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn status_json_shape() {
+        let props: std::collections::BTreeMap<String, String> =
+            crate::properties::default_properties("s");
+        let s = ServerState::new(props);
+        let json = s.status_json(None);
+        assert!(json.contains(r#""name":"26.3""#));
+        assert!(json.contains(r#""protocol":777"#));
+        assert!(json.contains(r#""max":20"#));
+        assert!(json.contains(r#""enforcesSecureChat":true"#));
+    }
+}
