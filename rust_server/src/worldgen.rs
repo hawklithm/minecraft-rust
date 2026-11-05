@@ -355,7 +355,45 @@ pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
         .sample_volume(temperature_root, &climate_volume)
         .expect("temperature volume must evaluate")
         .into_iter().map(f64::from).collect();
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures)
+    // E46: resolve each 4×4×4 cell's biome from the vanilla 6-root climate
+    // lookup (Climate.Sampler.sample at block coords, quart = cell corner).
+    // The climate volume is 4×96×4 cells (step 4), one value per cell.
+    let climate_grid = resolve_biomes(&vanilla, chunk_x, chunk_z);
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures, &climate_grid)
+}
+
+/// Sample the six climate roots over the 4×96×4 cell grid and resolve each
+/// cell to a vanilla biome name via `climate::BiomeClimate`. Returns 1536
+/// names indexed `((yq << 2) | zq) << 2 | xq` per section (4×4×4 cells).
+fn resolve_biomes(vanilla: &VanillaDensity, chunk_x: i32, chunk_z: i32) -> Vec<String> {
+    use crate::climate::BiomeClimate;
+    let climate = BiomeClimate::new();
+    let cell_volume = crate::density_dag::DensityVolume::new(
+        4, HEIGHT / 4, 4, chunk_x * 16, MIN_Y, chunk_z * 16, 4, 4, 4,
+    ).expect("valid climate cell volume");
+    let temperature = vanilla.world.sample_volume_router("temperature", &cell_volume)
+        .expect("temperature volume must evaluate");
+    let humidity = vanilla.world.sample_volume_router("vegetation", &cell_volume)
+        .expect("vegetation volume must evaluate");
+    let continentalness = vanilla.world.sample_volume_router("continents", &cell_volume)
+        .expect("continents volume must evaluate");
+    let erosion = vanilla.world.sample_volume_router("erosion", &cell_volume)
+        .expect("erosion volume must evaluate");
+    let depth = vanilla.world.sample_volume_router("depth", &cell_volume)
+        .expect("depth volume must evaluate");
+    let weirdness = vanilla.world.sample_volume_router("ridges", &cell_volume)
+        .expect("ridges volume must evaluate");
+    let mut out = Vec::with_capacity(cell_volume.size());
+    for i in 0..cell_volume.size() {
+        let t = temperature[i];
+        let h = humidity[i];
+        let c = continentalness[i];
+        let e = erosion[i];
+        let d = depth[i];
+        let w = weirdness[i];
+        out.push(climate.biome(t, h, c, e, d, w).to_string());
+    }
+    out
 }
 
 /// The former bounded L6 terrain source, kept as a regression reference and a
@@ -375,7 +413,12 @@ pub fn generate_chunk_bounded(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChu
             }
         }
     }
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures)
+    // The bounded path keeps its compact local biome classification for
+    // regression comparison (no vanilla density sampler available here), so it
+    // passes an all-plains climate grid — the wire biome palette is not part of
+    // the bounded-vs-DAG block regression (see ledger E42/E46).
+    let climate_grid = vec!["plains".to_string(); SECTION_COUNT * 64];
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures, &climate_grid)
 }
 
 /// Shared two-pass placement: density → substance (doFill) → material rules
@@ -386,11 +429,13 @@ fn generate_chunk_from_densities(
     seed: u64,
     densities: &[f32],
     temperatures: &[f64],
+    climate_grid: &[String],
 ) -> WorldChunk {
     let volume = crate::density_dag::DensityVolume::blocks(16, HEIGHT, 16, 0, 0, 0)
         .expect("valid chunk volume");
     assert_eq!(densities.len(), volume.size(), "density volume must cover the chunk");
     assert_eq!(temperatures.len(), 256, "climate plane must cover 256 columns");
+    assert_eq!(climate_grid.len(), SECTION_COUNT * 64, "climate grid must cover 1536 cells");
     let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
         .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
         .collect();
@@ -484,15 +529,20 @@ fn generate_chunk_from_densities(
         }
     }
 
-    // Biome containers: one id per 4×4×4 cell, sampled at the cell centre.
-    for section in &mut sections {
+    // Biome containers (E46): one global registry id per 4×4×4 cell, from the
+    // vanilla 6-root climate lookup. The cell grid is 4×96×4 (one cell per
+    // 4-block cube); cell_volume indexing is y + (x + z*4)*96. Surface material
+    // selection (Pass 2b) still uses the compact `biome_map` — a documented
+    // bounded approximation — but the wire biome palette now carries the real
+    // global registry id (see biome_registry.rs / ledger E46).
+    for (si, section) in sections.iter_mut().enumerate() {
         for yq in 0..4usize {
             for zq in 0..4usize {
                 for xq in 0..4usize {
-                    let lx = xq * 4 + 2;
-                    let lz = zq * 4 + 2;
+                    let global_y = si * 4 + yq;
+                    let cell_idx = global_y + (xq + zq * 4) * 96;
                     let idx = ((yq << 2) | zq) << 2 | xq;
-                    section.biomes[idx] = biome_map[lx][lz];
+                    section.biomes[idx] = crate::biome_registry::id(&climate_grid[cell_idx]);
                 }
             }
         }
@@ -596,7 +646,7 @@ impl WorldChunk {
         let block_ids = unique_ids(&section.blocks);
         let biome_ids = unique_ids(&section.biomes);
         let (block_nbt, block_wire) = make_palettes(&section.blocks, &block_ids, block_name, false);
-        let (biome_nbt, biome_wire) = make_palettes(&section.biomes, &biome_ids, |id| BIOME_NAMES[id as usize].to_string(), true);
+        let (biome_nbt, biome_wire) = make_palettes(&section.biomes, &biome_ids, |id| crate::biome_registry::name(id).to_string(), true);
         let (non_empty, fluids) = section.counts();
         (non_empty, fluids, block_nbt, biome_nbt, block_wire, biome_wire)
     }
