@@ -1,0 +1,565 @@
+//! C3-2 rendering pipeline: graphics pipeline + SPIR-V shaders.
+//! Ported from Pomme's `renderer/pipelines/chunk.rs` + `shaders/chunk.vert/frag`,
+//! but simplified: a single vertex shader (position + UV + light) + fragment
+//! shader (texture sample + light tint). Shaders are written in WGSL and
+//! compiled to SPIR-V at runtime via `naga` (pure-Rust WGSL→SPIR-V, no external
+//! glslangValidator binary needed, no CMake).
+//!
+//! The block face vertex layout mirrors Pomme's `chunk.vert` (locations 0-5),
+//! with the packing taken from Pomme `renderer/chunk/packing_consts.rs`:
+//!   location 0: vec2  pos_xy     (section-local x,z, unorm (local+4)/24)
+//!   location 1: f32   pos_z      (section-local y, unorm (local+4)/24)
+//!   location 2: u32   uv         (sprite-local UV, 12+12 bits; sky light in bits 24..31)
+//!   location 3: u32   sprite     (low 13 bits sprite id, top 3 bits face code)
+//!   location 4: vec4  light_tint (RGB light tint + AO/face shade)
+//!   location 5: ivec3 origin     (section block origin; per-vertex here, C3-4 may instance it)
+//!
+//! Camera is a UBO at group(0) binding(2) — naga's WGSL front-end does not
+//! support `@push_constant`, unlike Pomme's GLSL push-constant path:
+//!   camera_block : ivec3  (block origin of the camera's section)
+//!   camera_pos   : vec4   (camera eye offset in block units, w = far)
+//!   view_proj    : mat4   (view-projection matrix)
+//!
+//! The atlas is a fixed 16x16 grid of sprites (C3-3 generates it). The vertex
+//! shader resolves sprite id -> atlas cell, so the fragment shader needs no
+//! sprite-rect SSBO (a bounded simplification of Pomme's `atlas_sprite.glsl`).
+//!
+//! Acceptance: a headless test compiles the WGSL to SPIR-V (CPU), and a second
+//! test creates the shader modules + pipeline on a real Vulkan device (RTX 2060
+//! SUPER). C3-4 wires the present loop + draw calls to actually render chunk
+//! world data to the screen.
+
+use naga::back::spv::{Options, PipelineOptions};
+use naga::valid::Validator;
+use pyronyx::vk;
+
+/// Block-face vertex data (packed per Pomme's `chunk.vert`).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct BlockVertex {
+    pub pos_xy: [f32; 2],
+    pub pos_z: f32,
+    pub uv: u32,
+    pub sprite: u32,
+    pub light_tint: [f32; 4],
+    pub origin: [i32; 3],
+}
+
+// ── Vertex packing: single source of truth for C3-3's mesher ───────────────
+// Evidence: Pomme `renderer/chunk/packing_consts.rs` (included by mesher.rs
+// and by build.rs, which generates packing.glsl for the vertex shaders).
+// The WGSL constants above must stay in sync with these.
+/// Section-local coords (block 0..16 plus model overhang) map into
+/// `[-POS_BIAS, POS_RANGE - POS_BIAS]`. 16/24*65535 = 43690 is an exact
+/// integer number of u16 steps, so the same world position encodes
+/// identically in adjacent sections (no seams).
+pub const POS_RANGE: f32 = 24.0;
+pub const POS_BIAS: f32 = 4.0;
+/// Sprite-local terrain UV: one sprite spans 0..=4095, 12 bits per axis.
+pub const TERRAIN_UV_FIXED_SCALE: f32 = 4095.0;
+pub const TERRAIN_UV_BITS: u32 = 12;
+/// Low 13 bits of `sprite` hold the sprite id; the 3 above hold the face code.
+pub const SPRITE_BITS: u32 = 13;
+/// C3-3's procedural atlas is a fixed 16x16 grid of sprites.
+pub const ATLAS_GRID: u32 = 16;
+
+/// Pomme `quantize_coord`: encode a section-local coordinate as unorm.
+pub fn quantize_coord(local: f32) -> f32 {
+    ((local + POS_BIAS) / POS_RANGE).clamp(0.0, 1.0)
+}
+
+/// Pomme `pack_sprite_uv`: 12-bit fixed-point sprite-local UV axis.
+pub fn pack_sprite_uv(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0) * TERRAIN_UV_FIXED_SCALE + 0.5) as u32
+}
+
+/// Pack the two UV axes into the vertex `uv` field (u low, v at bit 12).
+pub fn pack_uv(u: f32, v: f32) -> u32 {
+    pack_sprite_uv(u) | (pack_sprite_uv(v) << TERRAIN_UV_BITS)
+}
+
+const VERTEX_SRC: &str = r#"
+struct Camera {
+    camera_block: vec3<i32>,
+    camera_pos: vec4<f32>,
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(2) var<uniform> camera: Camera;
+
+// Pomme renderer/chunk/packing_consts.rs (single source of truth for the
+// mesher + shader): POS_RANGE=24.0, POS_BIAS=4.0, TERRAIN_UV_BITS=12,
+// SPRITE_BITS=13. C3-3's mesher must emit vertices with exactly this encoding.
+const POS_RANGE: f32 = 24.0;
+const POS_BIAS: f32 = 4.0;
+const ATLAS_GRID: f32 = 16.0;
+
+struct VertexIn {
+    @location(0) pos_xy: vec2<f32>,
+    @location(1) pos_z: f32,
+    @location(2) uv: u32,
+    @location(3) sprite: u32,
+    @location(4) light_tint: vec4<f32>,
+    @location(5) origin: vec3<i32>,
+};
+
+struct VertexOut {
+    @location(0) atlas_uv: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs(input: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    let local = vec3<f32>(input.pos_xy.x, input.pos_z, input.pos_xy.y) * POS_RANGE - POS_BIAS;
+    // Pomme chunk.vert: rel = (origin - camera_block) - camera_pos + local
+    let rel = vec3<f32>(input.origin) - vec3<f32>(camera.camera_block)
+            - vec3<f32>(camera.camera_pos.x, camera.camera_pos.y, camera.camera_pos.z) + local;
+    out.clip = camera.view_proj * vec4<f32>(rel, 1.0);
+    // 12 bits per axis (0..4095); bits 24..31 hold sky light in Pomme, which
+    // we carry separately in light_tint instead.
+    let sprite_uv = vec2<f32>(f32((input.uv >> 12u) & 4095u), f32(input.uv & 4095u)) / 4095.0;
+    let sprite = input.sprite & 8191u;
+    let cell = vec2<f32>(f32(sprite % 16u), f32(sprite / 16u));
+    out.atlas_uv = (cell + sprite_uv) / ATLAS_GRID;
+    out.color = input.light_tint.xyz;
+    return out;
+}
+"#;
+
+const FRAGMENT_SRC: &str = r#"
+struct VertexOut {
+    @location(0) atlas_uv: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @builtin(position) clip: vec4<f32>,
+};
+
+@group(0) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(1) var atlas_sampler: sampler;
+
+@fragment
+fn fs(input: VertexOut) -> @location(0) vec4<f32> {
+    let color = textureSample(atlas_tex, atlas_sampler, input.atlas_uv);
+    if (color.a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(color.rgb * input.color, color.a);
+}
+"#;
+
+/// Compiled SPIR-V shader modules + graphics pipeline for block faces.
+pub struct BlockPipeline {
+    pub vertex_module: vk::ShaderModule,
+    pub fragment_module: vk::ShaderModule,
+    pub pipeline: vk::Pipeline,
+    pub pipeline_layout: vk::PipelineLayout,
+    pub render_pass: vk::RenderPass,
+}
+
+impl BlockPipeline {
+    /// Create the block rendering pipeline on `device` for `render_pass` at
+    /// `width × height` (the swapchain extent). Mirrors Pomme's chunk-pipeline
+    /// creation path (shader modules + vertex-input + input-assembly +
+    /// viewport + rasterization + multisample + depth-stencil + color-blend +
+    /// pipeline-layout).
+    pub fn new(
+        device: &vk::Device,
+        render_pass: vk::RenderPass,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, vk::Error> {
+        let vert = compile_wgsl_to_spv(VERTEX_SRC, naga::ShaderStage::Vertex, "vs")?;
+        let frag = compile_wgsl_to_spv(FRAGMENT_SRC, naga::ShaderStage::Fragment, "fs")?;
+
+        let vert_module = create_shader_module(device, &vert)?;
+        let frag_module = create_shader_module(device, &frag)?;
+
+        let vert_stage = vk::PipelineShaderStageCreateInfo {
+            stage: vk::ShaderStageFlags::Vertex,
+            module: vert_module,
+            name: b"vs\0".as_ptr().cast(),
+            ..Default::default()
+        };
+        let frag_stage = vk::PipelineShaderStageCreateInfo {
+            stage: vk::ShaderStageFlags::Fragment,
+            module: frag_module,
+            name: b"fs\0".as_ptr().cast(),
+            ..Default::default()
+        };
+        let stages = [vert_stage, frag_stage];
+
+        let bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<BlockVertex>() as u32,
+            input_rate: vk::VertexInputRate::Vertex,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32Sfloat,
+                offset: 0,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32Sfloat,
+                offset: 8,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R32Uint,
+                offset: 12,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 3,
+                binding: 0,
+                format: vk::Format::R32Uint,
+                offset: 16,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 4,
+                binding: 0,
+                format: vk::Format::R32G32B32A32Sfloat,
+                offset: 20,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 5,
+                binding: 0,
+                format: vk::Format::R32G32B32Sint,
+                offset: 36,
+                ..Default::default()
+            },
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo {
+            vertex_binding_description_count: bindings.len() as u32,
+            vertex_binding_descriptions: bindings.as_ptr(),
+            vertex_attribute_description_count: attrs.len() as u32,
+            vertex_attribute_descriptions: attrs.as_ptr(),
+            ..Default::default()
+        };
+
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo {
+            topology: vk::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        };
+
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        };
+        let viewport_state = vk::PipelineViewportStateCreateInfo {
+            viewport_count: 1,
+            viewports: &viewport,
+            scissor_count: 1,
+            scissors: &scissor,
+            ..Default::default()
+        };
+
+        let rasterization = vk::PipelineRasterizationStateCreateInfo {
+            depth_clamp_enable: vk::FALSE,
+            rasterizer_discard_enable: vk::FALSE,
+            polygon_mode: vk::PolygonMode::Fill,
+            line_width: 1.0,
+            cull_mode: vk::CullModeFlags::Back,
+            front_face: vk::FrontFace::CounterClockwise,
+            ..Default::default()
+        };
+
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            rasterization_samples: vk::SampleCountFlags::Type1,
+            ..Default::default()
+        };
+
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo {
+            depth_test_enable: vk::TRUE,
+            depth_write_enable: vk::TRUE,
+            depth_compare_op: vk::CompareOp::Less,
+            depth_bounds_test_enable: vk::FALSE,
+            stencil_test_enable: vk::FALSE,
+            ..Default::default()
+        };
+
+        let color_blend = vk::PipelineColorBlendAttachmentState::default();
+        let attachments = [color_blend];
+        let color_blend_state = vk::PipelineColorBlendStateCreateInfo {
+            logic_op: vk::LogicOp::Copy,
+            attachment_count: attachments.len() as u32,
+            attachments: attachments.as_ptr(),
+            ..Default::default()
+        };
+
+        let pipeline_layout = create_pipeline_layout(device)?;
+        let create_info = vk::GraphicsPipelineCreateInfo {
+            stage_count: stages.len() as u32,
+            stages: stages.as_ptr(),
+            vertex_input_state: &vertex_input,
+            input_assembly_state: &input_assembly,
+            viewport_state: &viewport_state,
+            rasterization_state: &rasterization,
+            multisample_state: &multisample,
+            depth_stencil_state: &depth_stencil,
+            color_blend_state: &color_blend_state,
+            layout: pipeline_layout,
+            render_pass,
+            subpass: 0,
+            base_pipeline_index: -1,
+            base_pipeline_handle: vk::Pipeline::null(),
+            ..Default::default()
+        };
+        let mut pipelines = [vk::Pipeline::null()];
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[create_info],
+            None,
+            &mut pipelines,
+        )?;
+        let pipeline = pipelines[0];
+
+        Ok(BlockPipeline {
+            vertex_module: vert_module,
+            fragment_module: frag_module,
+            pipeline,
+            pipeline_layout,
+            render_pass,
+        })
+    }
+}
+
+/// Create a shader module from SPIR-V words (u32 array).
+fn create_shader_module(device: &vk::Device, code: &[u32]) -> Result<vk::ShaderModule, vk::Error> {
+    device.create_shader_module(
+        &vk::ShaderModuleCreateInfo {
+            code_size: code.len() * 4,
+            code: code.as_ptr(),
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+/// Pipeline layout: one descriptor set (atlas texture + sampler + camera
+/// uniform buffer) — camera is a UBO at group(0) binding(2), no push
+/// constants (naga's WGSL front-end does not support @push_constant).
+fn create_pipeline_layout(device: &vk::Device) -> Result<vk::PipelineLayout, vk::Error> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: vk::DescriptorType::SampledImage,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::Fragment,
+            immutable_samplers: std::ptr::null(),
+            ..Default::default()
+        },
+        vk::DescriptorSetLayoutBinding {
+            binding: 1,
+            descriptor_type: vk::DescriptorType::Sampler,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::Fragment,
+            immutable_samplers: std::ptr::null(),
+            ..Default::default()
+        },
+        vk::DescriptorSetLayoutBinding {
+            binding: 2,
+            descriptor_type: vk::DescriptorType::UniformBuffer,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::Vertex,
+            immutable_samplers: std::ptr::null(),
+            ..Default::default()
+        },
+    ];
+    let set_layout = device.create_descriptor_set_layout(
+        &vk::DescriptorSetLayoutCreateInfo {
+            binding_count: bindings.len() as u32,
+            bindings: bindings.as_ptr(),
+            ..Default::default()
+        },
+        None,
+    )?;
+    let set_layouts = [set_layout];
+    device.create_pipeline_layout(
+        &vk::PipelineLayoutCreateInfo {
+            set_layout_count: 1,
+            set_layouts: set_layouts.as_ptr(),
+            push_constant_range_count: 0,
+            push_constant_ranges: std::ptr::null(),
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+/// Compile a WGSL source to SPIR-V words using `naga` (pure-Rust WGSL→SPIR-V,
+/// no external glslangValidator binary, no CMake).
+fn compile_wgsl_to_spv(
+    source: &str,
+    stage: naga::ShaderStage,
+    entry_point: &str,
+) -> Result<Vec<u32>, vk::Error> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| {
+        eprintln!("WGSL parse error: {e}");
+        vk::Error::Incomplete
+    })?;
+    let info = Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| {
+            eprintln!("WGSL validate error: {e}");
+            vk::Error::Incomplete
+        })?;
+    let options = Options::default();
+    let pipeline_options = PipelineOptions {
+        shader_stage: stage,
+        entry_point: entry_point.to_string(),
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options)).map_err(|e| {
+        eprintln!("SPIR-V write error: {e}");
+        vk::Error::Incomplete
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::rhi;
+
+    /// Evidence pin: the Rust-side packing constants (consumed by C3-3's
+    /// mesher) and the WGSL constants must not drift apart. Values come from
+    /// Pomme `renderer/chunk/packing_consts.rs` / `chunk.vert`.
+    #[test]
+    fn wgsl_packing_constants_match_pomme_evidence() {
+        assert_eq!(POS_RANGE, 24.0);
+        assert_eq!(POS_BIAS, 4.0);
+        assert_eq!(TERRAIN_UV_BITS, 12);
+        assert_eq!(SPRITE_BITS, 13);
+        assert_eq!(ATLAS_GRID, 16);
+        for (name, value) in [
+            ("POS_RANGE", "24.0"),
+            ("POS_BIAS", "4.0"),
+            ("ATLAS_GRID", "16.0"),
+        ] {
+            assert!(
+                VERTEX_SRC.contains(&format!("const {name}: f32 = {value};")),
+                "WGSL constant {name} drifted from the Rust side"
+            );
+        }
+        assert!(VERTEX_SRC.contains(">> 12u) & 4095u"));
+        assert!(VERTEX_SRC.contains("input.sprite & 8191u"));
+        // Pomme's seam-free property: a 16-block shift is an exact integer
+        // number of u16 steps (16/24 * 65535 = 43690).
+        assert_eq!((16.0 / POS_RANGE * 65535.0) as u32, 43690);
+        assert!((quantize_coord(0.0) - 4.0 / 24.0).abs() < 1e-6);
+        assert!((quantize_coord(16.0) - 20.0 / 24.0).abs() < 1e-6);
+        assert_eq!(pack_uv(0.0, 0.0), 0);
+        assert_eq!(pack_uv(1.0, 1.0), 4095 | (4095 << 12));
+    }
+
+    /// Evidence pin: the vertex attribute table must cover every WGSL
+    /// @location, and `BlockVertex`'s C layout must match the offsets in
+    /// `BlockPipeline::new`.
+    #[test]
+    fn block_vertex_layout_matches_wgsl_locations() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<BlockVertex>(), 48);
+        assert_eq!(offset_of!(BlockVertex, pos_xy), 0);
+        assert_eq!(offset_of!(BlockVertex, pos_z), 8);
+        assert_eq!(offset_of!(BlockVertex, uv), 12);
+        assert_eq!(offset_of!(BlockVertex, sprite), 16);
+        assert_eq!(offset_of!(BlockVertex, light_tint), 20);
+        assert_eq!(offset_of!(BlockVertex, origin), 36);
+    }
+
+    /// Headless probe: naga compiles the WGSL vertex + fragment sources to
+    /// SPIR-V without a Vulkan device (pure CPU compile).
+    #[test]
+    fn wgsl_compiles_block_shaders_to_spirv() {
+        let vert =
+            compile_wgsl_to_spv(VERTEX_SRC, naga::ShaderStage::Vertex, "vs").expect("vertex WGSL");
+        let frag = compile_wgsl_to_spv(FRAGMENT_SRC, naga::ShaderStage::Fragment, "fs")
+            .expect("fragment WGSL");
+        // SPIR-V magic number 0x07230203 (little-endian first word = 0x07230203,
+        // stored as u32 words [0x03, 0x02, 0x23, 0x07] in little-endian bytes).
+        assert_eq!(vert[0], 0x07230203, "vertex SPIR-V magic");
+        assert_eq!(frag[0], 0x07230203, "fragment SPIR-V magic");
+        assert!(vert.len() > 16, "vertex SPIR-V too small");
+        assert!(frag.len() > 16, "fragment SPIR-V too small");
+    }
+
+    /// Device-side probe: create the block pipeline on a real Vulkan device
+    /// (RTX 2060 SUPER). Mirrors Pomme's pipeline-create path.
+    #[test]
+    fn block_pipeline_creates_on_real_device() {
+        let app_info = vk::ApplicationInfo {
+            application_name: b"test\0".as_ptr().cast(),
+            engine_name: b"test\0".as_ptr().cast(),
+            api_version: vk::API_VERSION_1_2,
+            ..Default::default()
+        };
+        let instance = unsafe {
+            vk::Instance::create(
+                &vk::InstanceCreateInfo {
+                    application_info: &app_info,
+                    ..Default::default()
+                },
+                None,
+            )
+        }
+        .expect("instance");
+        let devices = unsafe { instance.enumerate_physical_devices() }.expect("enumerate");
+        let physical = devices
+            .iter()
+            .find(|d| {
+                d.get_queue_family_properties()
+                    .iter()
+                    .any(|f| f.queue_flags.contains(vk::QueueFlags::Graphics))
+            })
+            .expect("no graphics device");
+        let family = physical
+            .get_queue_family_properties()
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.queue_flags.contains(vk::QueueFlags::Graphics))
+            .expect("no graphics family")
+            .0 as u32;
+        let priorities: &[f32] = &[1.0];
+        let qi = vk::DeviceQueueCreateInfo {
+            queue_family_index: family,
+            queue_priorities: priorities.as_ptr(),
+            queue_count: 1,
+            ..Default::default()
+        };
+        let di = vk::DeviceCreateInfo {
+            queue_create_info_count: 1,
+            queue_create_infos: &qi,
+            enabled_features: &vk::PhysicalDeviceFeatures::default(),
+            ..Default::default()
+        };
+        let device = unsafe { physical.create_device(&di, None, &instance) }.expect("device");
+        let render_pass = rhi::create_render_pass(&device).expect("render pass");
+
+        let _pipeline =
+            BlockPipeline::new(&device, render_pass, 1024, 768).expect("pipeline created");
+
+        unsafe {
+            device.destroy_pipeline(_pipeline.pipeline, None);
+            device.destroy_pipeline_layout(_pipeline.pipeline_layout, None);
+            device.destroy_shader_module(_pipeline.vertex_module, None);
+            device.destroy_shader_module(_pipeline.fragment_module, None);
+            device.destroy_render_pass(render_pass, None);
+            device.destroy(None);
+        }
+    }
+}

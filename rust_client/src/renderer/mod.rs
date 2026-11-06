@@ -4,3 +4,4 @@
 //! screenshot to work/). See work/FINDINGS_LEDGER.md E50.
 
 pub mod rhi;
+pub mod pipeline;

@@ -19,3 +19,11 @@ work/test-run/
 work/authlib.jar
 # bundler self-test cache
 bundler-test/
+
+# third-party reference clone (local, ~28MB; PommeMC/Pomme-Client GPL-3.0)
+work/pomme/
+# regenerable client-side test/build artifacts
+work/chunk_wire.bin
+work/c3_2_*.log
+rust_client/*.log
+work/tools/vulkan-sdk-stub/Lib/*.exp
