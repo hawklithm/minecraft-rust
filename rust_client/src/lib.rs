@@ -17,5 +17,6 @@ pub mod client;
 pub mod physics;
 pub mod protocol;
 pub mod world;
+pub mod renderer;
 
 pub use client::MinecraftClient;
