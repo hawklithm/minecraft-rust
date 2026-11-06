@@ -63,10 +63,18 @@ pub struct ChunkData {
     /// Heightmaps (id, values) — id 1=WORLD_SURFACE, 4=MOTION_BLOCKING,
     /// 5=MOTION_BLOCKING_NO_LEAVES. Values are per-column (256 columns).
     pub heightmaps: Vec<(u32, Vec<i64>)>,
-    /// Sky light layers (2048-byte DataLayer each, one per non-empty section).
+    /// Sky light layers (2048-byte DataLayer each). Layer k belongs to the
+    /// section whose index is the k-th set bit of `sky_y_mask`.
     pub sky_light: Vec<Vec<i8>>,
-    /// Block light layers.
+    /// Block light layers (same mask ordering via `block_y_mask`).
     pub block_light: Vec<Vec<i8>>,
+    /// `ClientboundLightUpdatePacketData` masks (bit k = section index k).
+    /// C1 originally discarded these; C3-3 needs them to map a light layer
+    /// back to its section without guessing.
+    pub sky_y_mask: u64,
+    pub block_y_mask: u64,
+    pub empty_sky_y_mask: u64,
+    pub empty_block_y_mask: u64,
 }
 
 impl ChunkData {
@@ -189,11 +197,17 @@ fn read_section(buf: &[u8], off: &mut usize) -> SectionData {
 }
 
 /// Read a BitSet (varint numBytes + BE bytes) and return the bytes.
-fn read_bit_set(buf: &[u8], off: &mut usize) -> Vec<u8> {
+fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
     let n = p::read_varint(buf, off) as usize;
-    let bytes = buf[*off..*off + n].to_vec();
-    *off += n;
-    bytes
+    // Vanilla wires light masks as one 64-bit word (8 BE bytes). Mirror
+    // rust_server `chunk_packet::read_bit_set`; anything else is ignored.
+    if n != 8 {
+        *off += n;
+        return 0;
+    }
+    let v = u64::from_be_bytes(buf[*off..*off + 8].try_into().unwrap());
+    *off += 8;
+    v
 }
 
 /// Decode a full `level_chunk_with_light` payload into a `ChunkData`.
@@ -237,9 +251,10 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
     let _block_entities = p::read_varint(payload, &mut off) as usize;
 
     // Light data: 4 bitsets + sky layers + block layers.
-    for _ in 0..4 {
-        read_bit_set(payload, &mut off);
-    }
+    let sky_y_mask = read_bit_set(payload, &mut off);
+    let block_y_mask = read_bit_set(payload, &mut off);
+    let empty_sky_y_mask = read_bit_set(payload, &mut off);
+    let empty_block_y_mask = read_bit_set(payload, &mut off);
     let n_sky = p::read_varint(payload, &mut off) as usize;
     let mut sky_light = Vec::with_capacity(n_sky);
     for _ in 0..n_sky {
@@ -253,7 +268,10 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
         off += 2048;
     }
 
-    ChunkData { x, z, sections, heightmaps, sky_light, block_light }
+    ChunkData {
+        x, z, sections, heightmaps, sky_light, block_light,
+        sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask,
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +485,14 @@ mod tests {
                 assert_eq!(chunk.x, 0);
                 assert_eq!(chunk.z, 0);
                 assert_eq!(chunk.sections.len(), 24);
+                // C3-3: light masks, mirrored from rust_server
+                // worldgen.rs::light_data (24 sky layers, no block layers).
+                assert_eq!(chunk.sky_y_mask, (1u64 << 24) - 1);
+                assert_eq!(chunk.block_y_mask, 0);
+                assert_eq!(chunk.empty_sky_y_mask, 0);
+                assert_eq!(chunk.empty_block_y_mask, (1u64 << 24) - 1);
+                assert_eq!(chunk.sky_light.len(), 24);
+                assert_eq!(chunk.block_light.len(), 0);
                 // Every biome palette entry must be a valid global registry id
                 // (67 biomes in BiomeData.bootstrap, see ledger E46).
                 for sec in &chunk.sections {

@@ -1,7 +1,10 @@
 //! C3 rendering surface. C3-1 Vulkan RHI (instance + device + swapchain +
 //! render pass); C3-2 pipeline + shaders; C3-3 greedy meshing + lighting +
 //! textures; C3-4 integration (connect to rust_server, render chunk,
-//! screenshot to work/). See work/FINDINGS_LEDGER.md E50.
+//! screenshot to work/). See work/FINDINGS_LEDGER.md E50/E51/E52.
 
 pub mod rhi;
 pub mod pipeline;
+pub mod atlas;
+pub mod lighter;
+pub mod mesher;

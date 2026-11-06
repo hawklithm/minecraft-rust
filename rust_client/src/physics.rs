@@ -653,6 +653,10 @@ mod tests {
             heightmaps: Vec::new(),
             sky_light: Vec::new(),
             block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
         });
         world
     }
