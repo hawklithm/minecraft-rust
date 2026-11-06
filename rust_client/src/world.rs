@@ -115,6 +115,12 @@ impl World {
         self.chunks.get(&(x, z))
     }
 
+    /// Iterate every loaded chunk (C3-4 view-distance / frustum culling).
+    /// Order is unspecified (HashMap); callers must not depend on it.
+    pub fn chunks(&self) -> impl Iterator<Item = &ChunkData> {
+        self.chunks.values()
+    }
+
     /// Block-state id at absolute block coords, if the chunk is loaded.
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let chunk_x = (x as i32) >> 4;

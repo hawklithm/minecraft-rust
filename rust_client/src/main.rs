@@ -3,21 +3,32 @@
 //! The client mirrors rust_server's codec so it can connect to the real 26.3
 //! server and receive login first-batch + chunk batch + entity sync packets.
 //!
-//! Usage: mc_client [--online] <host> <port> <name>
+//! Usage:
+//!   mc_client [--online] <host> <port> <name>           # protocol surface
+//!   mc_client --render [--online] <host> <port> <name>  # + decode chunks,
+//!                                                      #   render offscreen
+//!                                                      #   and save a PNG
+//!
+//! `--render` is C3-4's end-to-end acceptance: it decodes every CB 42 payload
+//! into `World`, meshes it (greedy meshing + sky light + procedural atlas) and
+//! draws it with Vulkan, then writes `work/c3_render.png`.
+
+use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut online = false;
+    let mut render = false;
     let mut pos: Vec<String> = Vec::new();
     for a in &args {
-        if a == "--online" {
-            online = true;
-        } else {
-            pos.push(a.clone());
+        match a.as_str() {
+            "--online" => online = true,
+            "--render" => render = true,
+            _ => pos.push(a.clone()),
         }
     }
     if pos.len() < 3 {
-        eprintln!("Usage: mc_client [--online] <host> <port> <name>");
+        eprintln!("Usage: mc_client [--render] [--online] <host> <port> <name>");
         std::process::exit(2);
     }
     let host = pos[0].clone();
@@ -46,4 +57,38 @@ fn main() {
     println!("entity_added           : {}", result.entity_added);
     println!("entity_moved           : {}", result.entity_moved);
     println!("entity_teleported      : {}", result.entity_teleported);
+
+    if render {
+        let mut world = mc_client::world::World::new();
+        for payload in &result.chunk_payloads {
+            let chunk = mc_client::world::decode_level_chunk_with_light(payload);
+            println!("decoded chunk          : ({}, {})", chunk.x, chunk.z);
+            world.insert_chunk(chunk);
+        }
+        if world.is_empty() {
+            eprintln!("render: no chunk payloads received; is the server running?");
+            std::process::exit(1);
+        }
+        let out = Path::new("work/c3_render.png");
+        match mc_client::renderer::frame::render_world_and_save(&world, out) {
+            Ok(frame) => {
+                println!("render gpu             : {}", frame.gpu_name);
+                println!("render                 : {}x{}", frame.width, frame.height);
+                println!(
+                    "chunks / quads         : {} / {}",
+                    frame.chunks, frame.quads
+                );
+                println!(
+                    "vertices / indices     : {} / {}",
+                    frame.vertices, frame.indices
+                );
+                println!("painted pixels         : {}", frame.painted_pixels);
+                println!("screenshot             : {}", out.display());
+            }
+            Err(e) => {
+                eprintln!("render failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 }

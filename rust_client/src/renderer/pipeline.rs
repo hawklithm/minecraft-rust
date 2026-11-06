@@ -153,6 +153,9 @@ pub struct BlockPipeline {
     pub fragment_module: vk::ShaderModule,
     pub pipeline: vk::Pipeline,
     pub pipeline_layout: vk::PipelineLayout,
+    /// Set layout for the single descriptor set (binding 0 atlas image,
+    /// 1 sampler, 2 camera UBO). C3-4 needs it to allocate a descriptor set.
+    pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub render_pass: vk::RenderPass,
 }
 
@@ -294,7 +297,17 @@ impl BlockPipeline {
             ..Default::default()
         };
 
-        let color_blend = vk::PipelineColorBlendAttachmentState::default();
+        // `Default` leaves color_write_mask EMPTY (0) — nothing would ever be
+        // written to the color attachment. Found while wiring C3-4's first
+        // real draw: the pipeline was created fine but every frame stayed at
+        // the clear colour. Vanilla/Pomme write all four channels.
+        let color_blend = vk::PipelineColorBlendAttachmentState {
+            color_write_mask: vk::ColorComponentFlags::R
+                | vk::ColorComponentFlags::G
+                | vk::ColorComponentFlags::B
+                | vk::ColorComponentFlags::A,
+            ..Default::default()
+        };
         let attachments = [color_blend];
         let color_blend_state = vk::PipelineColorBlendStateCreateInfo {
             logic_op: vk::LogicOp::Copy,
@@ -303,7 +316,7 @@ impl BlockPipeline {
             ..Default::default()
         };
 
-        let pipeline_layout = create_pipeline_layout(device)?;
+        let (pipeline_layout, descriptor_set_layout) = create_pipeline_layout(device)?;
         let create_info = vk::GraphicsPipelineCreateInfo {
             stage_count: stages.len() as u32,
             stages: stages.as_ptr(),
@@ -335,6 +348,7 @@ impl BlockPipeline {
             fragment_module: frag_module,
             pipeline,
             pipeline_layout,
+            descriptor_set_layout,
             render_pass,
         })
     }
@@ -355,7 +369,9 @@ fn create_shader_module(device: &vk::Device, code: &[u32]) -> Result<vk::ShaderM
 /// Pipeline layout: one descriptor set (atlas texture + sampler + camera
 /// uniform buffer) — camera is a UBO at group(0) binding(2), no push
 /// constants (naga's WGSL front-end does not support @push_constant).
-fn create_pipeline_layout(device: &vk::Device) -> Result<vk::PipelineLayout, vk::Error> {
+fn create_pipeline_layout(
+    device: &vk::Device,
+) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout), vk::Error> {
     let bindings = [
         vk::DescriptorSetLayoutBinding {
             binding: 0,
@@ -391,7 +407,7 @@ fn create_pipeline_layout(device: &vk::Device) -> Result<vk::PipelineLayout, vk:
         None,
     )?;
     let set_layouts = [set_layout];
-    device.create_pipeline_layout(
+    let layout = device.create_pipeline_layout(
         &vk::PipelineLayoutCreateInfo {
             set_layout_count: 1,
             set_layouts: set_layouts.as_ptr(),
@@ -400,7 +416,8 @@ fn create_pipeline_layout(device: &vk::Device) -> Result<vk::PipelineLayout, vk:
             ..Default::default()
         },
         None,
-    )
+    )?;
+    Ok((layout, set_layout))
 }
 
 /// Compile a WGSL source to SPIR-V words using `naga` (pure-Rust WGSL→SPIR-V,

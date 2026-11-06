@@ -113,10 +113,64 @@ pub fn smooth_light(chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize) 
     sum / n
 }
 
+/// Face normal for `Face::code()` (1..6). Vanilla samples the light of the
+/// **air cell just outside the face**, not the solid block's own cell.
+fn face_normal(code: u32) -> [i32; 3] {
+    match code {
+        1 => [-1, 0, 0], // -X
+        2 => [1, 0, 0],  // +X
+        3 => [0, -1, 0], // -Y
+        4 => [0, 1, 0],  // +Y
+        5 => [0, 0, -1], // -Z
+        6 => [0, 0, 1],  // +Z
+        _ => [0, 0, 0],
+    }
+}
+
+/// `None` = the outside cell lies in a **neighbouring (unloaded) chunk**.
+/// The mesher already treats unloaded neighbours as air when it emits a face;
+/// the light sampler must agree, otherwise every exposed chunk-border cliff
+/// is rendered black. `Some` = an in-chunk cell (possibly a different section).
+fn outside_cell(
+    si: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+    n: [i32; 3],
+) -> Option<(usize, usize, usize, usize)> {
+    const MIN_Y: i32 = -64;
+    const MAX_Y: i32 = 320;
+    let abs_y = MIN_Y + si as i32 * 16 + y as i32 + n[1];
+    let nx = x as i32 + n[0];
+    let nz = z as i32 + n[2];
+    if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+        return None; // border of this chunk → sky-exposed in our world model
+    }
+    if abs_y < MIN_Y || abs_y >= MAX_Y {
+        return Some((si, x, y, z)); // outside the world vertically: keep own cell
+    }
+    let rel = abs_y - MIN_Y;
+    Some((rel as usize / 16, nx as usize, rel as usize % 16, nz as usize))
+}
+
 /// The `light_tint` vertex attribute (RGB brightness + alpha 1).
 /// The C3-2 fragment shader multiplies the sampled atlas colour by this.
+///
+/// C3-4 evidence fix: rust_server's `worldgen` writes sky light 15 **only into
+/// air cells above the terrain surface** (`by > top_solid && !is_solid(id)`);
+/// every solid block's own cell is 0. Sampling the block's own cell therefore
+/// renders the entire world almost black. Vanilla `LightEngine` uses the
+/// outside neighbour, so `face_light` now shifts one block along the face
+/// normal before smoothing. Side faces of buried blocks stay dark (correct),
+/// while top faces see daylight.
 pub fn face_light(chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize, face_code: u32) -> [f32; 4] {
-    let l = smooth_light(chunk, si, x, y, z);
+    let n = face_normal(face_code);
+    let l = match outside_cell(si, x, y, z, n) {
+        // Border face: the neighbour chunk is unloaded, so the mesher emitted
+        // this face as exposed to air → full daylight.
+        None => 1.0,
+        Some((os, ox, oy, oz)) => smooth_light(chunk, os, ox, oy, oz),
+    };
     // Small ambient floor so a fully unlit face is not pure black; the rest
     // is the vanilla per-face shade.
     let bright = (0.05 + 0.95 * l) * face_shade(face_code);
@@ -204,6 +258,66 @@ mod tests {
     fn light_defaults_when_no_layers() {
         let c = chunk_with_light(0, 0, Vec::new(), Vec::new());
         assert_eq!(light_at(&c, 4, 0, 0, 0), (15, 0));
+    }
+
+    /// C3-4 evidence: server sky light lives in AIR cells, never in the solid
+    /// block cell. A top face must therefore read the cell above it (bright),
+    /// while a side face at the same height stays dark.
+    #[test]
+    fn face_light_samples_the_outside_air_cell() {
+        let mut layers = vec![vec![0i8; 2048]; 24];
+        layers[5] = vec![-1i8; 2048]; // section 5 (y 16..31): full daylight
+        let c = chunk_with_light((1u64 << 24) - 1, 0, layers, Vec::new());
+        // Block at section 4 / y=15, i.e. absolute y=15. Its UP neighbour is
+        // absolute y=16 → section 5 (daylight). Side neighbour stays in 4.
+        let top = face_light(&c, 4, 5, 15, 5, 4);
+        let side = face_light(&c, 4, 5, 15, 5, 1);
+        assert!(top[0] > 0.9, "top face should see daylight, got {}", top[0]);
+        assert!(side[0] < 0.1, "buried side face should stay dark, got {}", side[0]);
+    }
+
+    /// A face on the chunk border is emitted by the mesher as "exposed to
+    /// air" (unloaded neighbour). Lighting must agree, or the entire visible
+    /// cliff of a single-chunk world renders black.
+    #[test]
+    fn chunk_border_face_is_sky_exposed() {
+        let layers = vec![vec![0i8; 2048]; 24]; // no light anywhere in-chunk
+        let c = chunk_with_light((1u64 << 24) - 1, 0, layers, Vec::new());
+        let border_west = face_light(&c, 4, 0, 5, 5, 1); // -X, outside x = -1
+        let border_north = face_light(&c, 4, 5, 5, 0, 5); // -Z, outside z = -1
+        let interior = face_light(&c, 4, 5, 5, 5, 1); // -X, outside x = 4
+        assert!(border_west[0] > 0.5, "border face must see daylight");
+        assert!(border_north[0] > 0.7, "border face must see daylight");
+        assert!(interior[0] < 0.1, "buried interior face stays dark");
+    }
+
+    /// Real-wire acceptance: the genuine 67717-byte chunk from rust_server
+    /// must produce daylight-lit top faces once outside-cell sampling is used.
+    #[test]
+    fn real_server_chunk_top_faces_are_daylit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("work")
+            .join("chunk_wire.bin");
+        if !path.is_file() {
+            return;
+        }
+        let payload = std::fs::read(path).expect("read chunk_wire.bin");
+        let chunk = crate::world::decode_level_chunk_with_light(&payload);
+        let world = crate::world::World::new();
+        let mut w = world;
+        w.insert_chunk(chunk.clone());
+        let mesh = crate::renderer::mesher::mesh_chunk(&chunk, &w);
+        let up: Vec<f32> = mesh
+            .face_codes
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == 4)
+            .map(|(q, _)| mesh.vertices[q * 4].light_tint[0])
+            .collect();
+        assert!(!up.is_empty(), "real chunk has top faces");
+        let lit = up.iter().filter(|&&v| v > 0.8).count();
+        assert!(lit > 0, "no daylit top face among {} UP quads", up.len());
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub struct ClientResult {
     pub login_first_batch: Option<LoginFirstBatch>,
     pub chunk_batch_start: bool,
     pub chunks_received: Vec<(i32, i32)>,
+    /// Raw CB 42 payloads. C3-4 decodes these into the render world; C0 only
+    /// recorded the coordinates. Keeping the bytes does not change the wire
+    /// surface or any existing assertion.
+    pub chunk_payloads: Vec<Vec<u8>>,
     pub chunk_batch_finished: bool,
     pub entity_added: bool,
     pub entity_moved: bool,
@@ -295,6 +299,7 @@ pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResul
                     let cx = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                     let cz = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                     r.chunks_received.push((cx, cz));
+                    r.chunk_payloads.push(payload.clone());
                 }
             }
             12 => {
