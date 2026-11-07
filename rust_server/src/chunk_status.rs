@@ -74,6 +74,11 @@ impl HeightmapType {
         Self::MotionBlockingNoLeaves,
     ];
 
+    /// Inverse of `serialization_key` (E65: restoring stored chunks).
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|h| h.serialization_key() == key)
+    }
+
     pub fn from_id(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::WorldSurfaceWg),

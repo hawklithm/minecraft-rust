@@ -876,6 +876,14 @@ async fn configuration_stage(
                     &mut view_center,
                 )
                 .await;
+                // E65: `saveEverything` — autosave dirty chunks every 5 min of
+                // wall clock (vanilla autosavePeriod = 6000 ticks).
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if world.maybe_autosave(std::time::Instant::now()) {
+                        println!("[world] autosaved");
+                    }
+                }
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -1325,10 +1333,66 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             format!("[Server] {}", msg)
         }
         "stop" => {
+            // E65: `MinecraftServer.stopServer` saves everything before the
+            // shutdown, so a restart keeps every dug block.
+            let saved = {
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.save_world()
+            };
+            match saved {
+                Ok(()) => println!("[world] saved before shutdown"),
+                Err(e) => println!("[world] save failed: {e}"),
+            }
             state
                 .stop_requested
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             "Stopping the server".into()
+        }
+        // E65: `setblock <x> <y> <z> <block>` / `getblock <x> <y> <z>` —
+        // the vanilla `SetBlockCommand` / `DataCommands.getBlock` surface,
+        // reduced to what a probe needs. `setblock` goes through
+        // `Level#setBlockAndUpdate` (S2 neighbour notifications included) and
+        // marks the chunk dirty for the Anvil save.
+        "setblock" | "getblock" => {
+            let num = |i: usize| parts.get(i).and_then(|s| s.parse::<i32>().ok());
+            let pos = match (num(1), num(2), num(3)) {
+                (Some(x), Some(y), Some(z)) => (x, y, z),
+                _ => return "Usage: setblock <x> <y> <z> [block] | getblock <x> <y> <z>".into(),
+            };
+            if head == "getblock" {
+                // `Level#getBlock` loads the chunk on demand, so this also
+                // exercises the E65 read path from the region file.
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.get_or_generate(pos.0 >> 4, pos.2 >> 4);
+                return match w.block(pos) {
+                    Some(id) => crate::worldgen::block_name(id),
+                    None => "outside the world".into(),
+                };
+            }
+            let name = parts.get(4).copied().unwrap_or("air");
+            let Some(id) = crate::worldgen::block_id(name) else {
+                return format!("Unknown block: {name}");
+            };
+            let ok = {
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.set_block(pos, id)
+            };
+            if ok {
+                format!("Changed the block at {}, {}, {} to {}", pos.0, pos.1, pos.2, name)
+            } else {
+                format!("Cannot place block outside of the world at {}, {}, {}", pos.0, pos.1, pos.2)
+            }
+        }
+        // E65: `save-all` (vanilla `SaveAllCommand`).
+        "save-all" => {
+            let out = {
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.save_world()
+            };
+            match out {
+                Ok(()) => "Saved the game".into(),
+                Err(e) => format!("Save failed: {e}"),
+            }
         }
         // S5/S6 (E59/E60): the world-simulation debug surface used by
         // `work/test_s4_s7_runtime.py`. It installs a small circuit in chunk

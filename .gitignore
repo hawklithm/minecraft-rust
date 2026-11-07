@@ -37,3 +37,6 @@ work/tools/vulkan-sdk-stub/Lib/*.exp
 work/e6*.log
 work/c4_*.log
 work/*.log
+
+# Default world directory when the server binary runs from the crate dir
+rust_server/world/

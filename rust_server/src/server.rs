@@ -63,7 +63,13 @@ impl ServerState {
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             status_heartbeat_interval: heartbeat,
-            world: Mutex::new(crate::block_interaction::BlockWorld::new(42)),
+            // E65: the world is persisted under `world/` (Anvil region files +
+            // level.dat). `MC_WORLD_DIR` overrides the directory, which the
+            // probes use to keep a throwaway world per run.
+            world: Mutex::new(crate::block_interaction::BlockWorld::with_storage(
+                42,
+                world_directory(),
+            )),
         })
     }
 
@@ -232,4 +238,10 @@ mod tests {
         assert!(json.contains(r#""max":20"#));
         assert!(json.contains(r#""enforcesSecureChat":true"#));
     }
+}
+
+/// E65: world directory (`MC_WORLD_DIR`, default `world`), matching vanilla's
+/// `--world`/`level-name` behaviour of resolving against the server directory.
+pub fn world_directory() -> std::path::PathBuf {
+    std::env::var("MC_WORLD_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| "world".into())
 }

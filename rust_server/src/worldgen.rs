@@ -138,6 +138,16 @@ pub fn block_name(id: u32) -> String {
     format!("minecraft:{}", BLOCK_DATA.get(id as usize).map(|e| e.0).unwrap_or("air"))
 }
 
+/// Inverse of `block_name` (E65): `minecraft:<name>` → `BLOCK_DATA` index, which
+/// is exactly the id the wire/`WorldSection` uses. Unknown names (states we do
+/// not model, e.g. `minecraft:oak_stairs[facing=east]`) fall back to air so a
+/// region file written by another implementation still loads.
+pub fn block_id(name: &str) -> Option<u32> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let bare = bare.split('[').next().unwrap_or(bare);
+    BLOCK_DATA.iter().position(|e| e.0 == bare).map(|i| i as u32)
+}
+
 // ---- Density model ---------------------------------------------------------
 
 /// Terrain density evaluator. Holds pre-built Perlin samplers so a chunk
@@ -748,9 +758,87 @@ impl WorldChunk {
         c
     }
 
+    /// Restore a chunk from stored Anvil NBT (E65) — the inverse of
+    /// `to_full_chunk_nbt`, used by `storage::WorldStorage::load_chunk`.
+    ///
+    /// Block/biome palette entries are names, so they are mapped back through
+    /// `block_id` / `biome_registry::id`. Heightmaps are taken from the file
+    /// (vanilla stores all six) but re-derived only when the tag is missing, so
+    /// a chunk written by the vanilla server keeps its own heightmaps.
+    pub fn from_full_chunk_nbt(c: &Compound, seed: u64) -> Result<WorldChunk, String> {
+        use crate::chunk_status::HeightmapType;
+        let nbt = crate::chunk_nbt::full_chunk_from_nbt(c)?;
+        let mut sections: Vec<Option<WorldSection>> = vec![None; SECTION_COUNT];
+        for (y, blocks, biomes, block_light, sky_light) in nbt.sections {
+            let si = (y as i32) - MIN_Y / 16;
+            if si < 0 || si as usize >= SECTION_COUNT {
+                // A section outside this world's height range (e.g. a chunk
+                // written by another data pack) is dropped rather than
+                // panicking, so a foreign region file still loads.
+                continue;
+            }
+            let block_ids: Vec<u32> = blocks
+                .entries
+                .iter()
+                .map(|n| block_id(n).ok_or_else(|| format!("unknown block {n}")))
+                .collect::<Result<_, _>>()?;
+            let biome_ids: Vec<u32> = biomes
+                .entries
+                .iter()
+                .map(|n| crate::biome_registry::id(n))
+                .collect();
+            let mapped = blocks
+                .values
+                .iter()
+                .map(|&i| block_ids.get(i as usize).copied().unwrap_or(AIR))
+                .collect::<Vec<u32>>();
+            let mapped_biomes = biomes
+                .values
+                .iter()
+                .map(|&i| biome_ids.get(i as usize).copied().unwrap_or(BIOME_PLAINS))
+                .collect::<Vec<u32>>();
+            sections[si as usize] = Some(WorldSection {
+                y: (si as i32 + MIN_Y / 16) as i8,
+                blocks: mapped,
+                biomes: mapped_biomes,
+                block_light,
+                sky_light,
+            });
+        }
+        let sections: Vec<WorldSection> = sections
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s.unwrap_or_else(|| WorldSection::empty((i as i32 + MIN_Y / 16) as i8)))
+            .collect();
+        // Canonical order matters: `heightmaps_for_client` walks this vec, and
+        // the NBT compound iterates in key order, so a loaded chunk would emit
+        // the three client heightmaps in a different order than a generated one
+        // (and the wire bytes would stop matching the pinned SHA).
+        let heightmaps: Vec<(HeightmapType, Vec<i64>)> = if nbt.heightmaps.is_empty() {
+            compute_heightmaps(&sections)
+        } else {
+            HeightmapType::ALL
+                .into_iter()
+                .filter_map(|h| {
+                    nbt.heightmaps
+                        .iter()
+                        .find(|(k, _)| k == h.serialization_key())
+                        .map(|(_, v)| (h, v.clone()))
+                })
+                .collect()
+        };
+        Ok(WorldChunk {
+            x: nbt.x,
+            z: nbt.z,
+            seed,
+            sections,
+            heightmaps,
+            block_entities: Vec::new(),
+        })
+    }
+
     /// Only the three CLIENT-usage heightmaps are sent on the wire.
-    pub fn heightmaps_for_client(&self) -> Vec<(u32, Vec<i64>)> {
-        self.heightmaps
+    pub fn heightmaps_for_client(&self) -> Vec<(u32, Vec<i64>)> {        self.heightmaps
             .iter()
             .filter(|(h, _)| send_to_client(*h))
             .map(|(h, data)| (*h as u32, data.clone()))

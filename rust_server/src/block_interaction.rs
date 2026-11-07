@@ -397,6 +397,13 @@ pub struct BlockWorld {
     pub block_entities: crate::block_entities::BlockEntityRuntime,
     /// S6 (E60): wall clock of the last global block-entity tick.
     last_block_entity_tick: Option<std::time::Instant>,
+    /// E65: Anvil persistence. `None` keeps the world purely in memory (the
+    /// unit tests and any caller that does not want disk I/O).
+    pub storage: Option<crate::storage::WorldStorage>,
+    /// E65: chunks whose blocks changed since the last `save_world`.
+    dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
+    /// E65: wall clock of the last autosave (vanilla: every 6000 ticks).
+    last_save: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
@@ -418,11 +425,75 @@ impl BlockWorld {
             last_redstone_tick: None,
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
+            storage: None,
+            dirty_chunks: std::collections::BTreeSet::new(),
+            last_save: None,
         }
     }
 
+    /// E65: a world backed by an Anvil directory. The stored `level.dat` seed
+    /// wins over the argument so a restarted server regenerates the same world.
+    pub fn with_storage(seed: u64, dir: impl AsRef<std::path::Path>) -> Self {
+        let mut world = BlockWorld::new(seed);
+        let storage = crate::storage::WorldStorage::open(dir);
+        world.seed = storage.level.seed as u64;
+        world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
+        world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
+        world.redstone = crate::redstone_runtime::RedstoneRuntime::new(world.seed);
+        world.storage = Some(storage);
+        world
+    }
+
+    /// E65: `ChunkMap`/`ChunkStorage` read path — a stored chunk is used as-is,
+    /// only a miss falls through to generation (and is queued for saving so the
+    /// first generation is persisted exactly like vanilla's
+    /// `ChunkStatus.LIGHT` → `save`).
     pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
-        self.chunks.entry((cx, cz)).or_insert_with(|| generate_chunk(cx, cz, self.seed))
+        if !self.chunks.contains_key(&(cx, cz)) {
+            let stored = self.storage.as_mut().and_then(|s| s.load_chunk(cx, cz));
+            let chunk = stored.unwrap_or_else(|| generate_chunk(cx, cz, self.seed));
+            self.chunks.insert((cx, cz), chunk);
+            self.dirty_chunks.insert((cx, cz));
+        }
+        self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted")
+    }
+
+    /// E65: how many chunks actually came back from disk (probe diagnostic).
+    pub fn chunks_loaded_from_storage(&self) -> u64 {
+        self.storage.as_ref().map_or(0, |s| s.chunks_loaded)
+    }
+
+    /// E65: write every dirty chunk + `level.dat`, then flush region images.
+    pub fn save_world(&mut self) -> Result<(), String> {
+        let Some(storage) = self.storage.as_mut() else { return Ok(()) };
+        let keys: Vec<(i32, i32)> = self.dirty_chunks.iter().copied().collect();
+        for (cx, cz) in keys {
+            if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+                storage.save_chunk(chunk)?;
+            }
+        }
+        storage.level.seed = self.seed as i64;
+        storage.flush()?;
+        storage.save_level()?;
+        self.dirty_chunks.clear();
+        self.last_save = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    /// E65: `MinecraftServer.saveEverything` — autosave every `AUTOSAVE_TICKS`
+    /// (6000 ticks = 5 min of wall clock, since our ticks are wall-clocked).
+    pub fn maybe_autosave(&mut self, now: std::time::Instant) -> bool {
+        if self.storage.is_none() || self.dirty_chunks.is_empty() {
+            return false;
+        }
+        let due = match self.last_save {
+            Some(last) => now.duration_since(last).as_secs() >= 300,
+            None => true,
+        };
+        if !due {
+            return false;
+        }
+        self.save_world().is_ok()
     }
 
     /// Current block id at (x,y,z): None when the chunk is not loaded or y is
@@ -465,6 +536,8 @@ impl BlockWorld {
         chunk.set_block_in_section(lx, y, lz, id);
         // A block write resets the fluid state: a fluid block becomes a source.
         self.fluid_levels.remove(&pos);
+        // E65: queue the chunk for the next Anvil save.
+        self.dirty_chunks.insert((cx, cz));
         true
     }
 

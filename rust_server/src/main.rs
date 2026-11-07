@@ -50,6 +50,7 @@ mod tags_data;
 mod chunk_status;
 mod anvil;
 mod chunk_nbt;
+mod storage;
 mod noise;
 mod density;
 mod structure_types;
