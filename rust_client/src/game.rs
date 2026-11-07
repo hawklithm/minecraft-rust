@@ -80,9 +80,11 @@ pub struct NetSnapshot {
 }
 
 /// Position/rotation state the session publishes for the net thread
-/// (opaque: read through `snapshot`, written only by `GameSession`).
+/// (opaque: read through `snapshot`, written only by `GameSession`), plus the
+/// E68 serverbound outbox (hotbar selection / container clicks).
 pub struct NetState {
     snapshot: Option<NetSnapshot>,
+    outbox: std::collections::VecDeque<(u32, Vec<u8>)>,
 }
 
 /// The live game session: player physics + look angles + input + shared world.
@@ -101,6 +103,8 @@ pub struct GameSession {
     /// C4-3: entity positions changed -> append the entity geometry on the
     /// next throttled remesh (the block geometry itself is unchanged).
     pub entities_dirty: Arc<AtomicBool>,
+    /// E68: inventory + open container window, fed by CB 19/21/96/56/18.
+    pub inventory: Arc<Mutex<crate::inventory::InventoryState>>,
     pub ticks: u64,
 }
 
@@ -112,7 +116,7 @@ pub const TICK_MS: u64 = 1000 / SESSION_TPS;
 
 impl Default for NetState {
     fn default() -> Self {
-        NetState { snapshot: None }
+        NetState { snapshot: None, outbox: std::collections::VecDeque::new() }
     }
 }
 
@@ -120,6 +124,24 @@ impl NetState {
     /// The latest published snapshot, if any.
     pub fn snapshot(&self) -> Option<NetSnapshot> {
         self.snapshot
+    }
+
+    /// Publish the latest position/rotation without dropping the outbox.
+    pub fn publish(&mut self, snap: NetSnapshot) {
+        self.snapshot = Some(snap);
+    }
+
+    /// Queue one serverbound game packet for the net thread.
+    pub fn queue(&mut self, id: u32, payload: Vec<u8>) {
+        // A dead connection must not grow the queue without bound.
+        if self.outbox.len() < 64 {
+            self.outbox.push_back((id, payload));
+        }
+    }
+
+    /// Drain queued packets (called by the net thread once per report tick).
+    pub fn drain_outbox(&mut self) -> Vec<(u32, Vec<u8>)> {
+        self.outbox.drain(..).collect()
     }
 }
 
@@ -144,12 +166,20 @@ impl GameSession {
             world_dirty: dirty,
             entities: Arc::new(Mutex::new(EntityTable::default())),
             entities_dirty: Arc::new(AtomicBool::new(false)),
+            inventory: Arc::new(Mutex::new(crate::inventory::InventoryState::default())),
             ticks: 0,
         }
     }
 
     pub fn net_state(&self) -> Arc<Mutex<NetState>> {
         self.net.clone()
+    }
+
+    /// Queue one serverbound game packet (E68: SB 47 / SB 17 / SB 18).
+    pub fn queue_packet(&self, id: u32, payload: Vec<u8>) {
+        if let Ok(mut net) = self.net.lock() {
+            net.queue(id, payload);
+        }
     }
 
     /// Apply mouse motion (pixels) to yaw/pitch. Called per render frame,
@@ -195,7 +225,7 @@ impl GameSession {
             pitch: self.pitch,
             on_ground: self.player.on_ground,
         };
-        *self.net.lock().unwrap() = NetState { snapshot: Some(snap) };
+        self.net.lock().unwrap().publish(snap);
         self.ticks += 1;
     }
 
@@ -225,6 +255,7 @@ pub fn spawn_net_thread(
     dirty: Arc<AtomicBool>,
     entities: Arc<Mutex<EntityTable>>,
     entities_dirty: Arc<AtomicBool>,
+    inventory: Arc<Mutex<crate::inventory::InventoryState>>,
     stop: Arc<AtomicBool>,
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
@@ -241,6 +272,14 @@ pub fn spawn_net_thread(
                 // vanilla position report cadence: one per server tick (50 ms).
                 if last_report.elapsed().as_millis() >= 50 {
                     last_report = Instant::now();
+                    // E68: flush queued serverbound packets first.
+                    let queued = net.lock().unwrap().drain_outbox();
+                    for (id, payload) in queued {
+                        if live.send_game_packet(id, &payload).await.is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                     let snap = net.lock().unwrap().snapshot;
                     if let Some(s) = snap {
                         if live
@@ -307,6 +346,44 @@ pub fn spawn_net_thread(
                                     if world.lock().unwrap().remove_chunk(cx, cz) {
                                         dirty.store(true, Ordering::Relaxed);
                                     }
+                                }
+                            }
+                            // E68: inventory + container window.
+                            19 => {
+                                if let Some((cid, state, slots, carried)) =
+                                    crate::inventory::decode_set_content(&payload)
+                                {
+                                    inventory
+                                        .lock()
+                                        .unwrap()
+                                        .apply_content(cid, state, slots, carried);
+                                }
+                            }
+                            21 => {
+                                if let Some((cid, state, slot, stack)) =
+                                    crate::inventory::decode_set_slot(&payload)
+                                {
+                                    inventory
+                                        .lock()
+                                        .unwrap()
+                                        .apply_slot(cid, state, slot, stack);
+                                }
+                            }
+                            96 => {
+                                if let Some(slot) = crate::inventory::decode_held_slot(&payload) {
+                                    inventory.lock().unwrap().set_held_slot(slot);
+                                }
+                            }
+                            56 => {
+                                if let Some((cid, menu, title)) =
+                                    crate::inventory::decode_open_screen(&payload)
+                                {
+                                    inventory.lock().unwrap().open_window(cid, menu, title);
+                                }
+                            }
+                            18 => {
+                                if let Some(cid) = crate::inventory::decode_close(&payload) {
+                                    inventory.lock().unwrap().close_window(cid);
                                 }
                             }
                             // `set_chunk_cache_center` (86) is informational:

@@ -384,6 +384,12 @@ impl LiveClient {
         self.conn.send(27, &p).await
     }
 
+    /// Send one arbitrary game-phase serverbound packet (E68: SB 47 hotbar
+    /// selection, SB 17 container click, SB 18 container close).
+    pub async fn send_game_packet(&mut self, id: u32, payload: &[u8]) -> std::io::Result<()> {
+        self.conn.send(id, payload).await
+    }
+
     /// Poll clientbound game packets until `idle` elapses without traffic
     /// (capped at 64 packets per call so a chatty server cannot starve the
     /// caller). CB 42 payloads surface as [`GameEvent::Chunk`].

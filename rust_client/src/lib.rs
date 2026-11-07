@@ -15,6 +15,7 @@
 pub mod cfb8;
 pub mod client;
 pub mod game;
+pub mod inventory;
 pub mod physics;
 pub mod protocol;
 pub mod world;

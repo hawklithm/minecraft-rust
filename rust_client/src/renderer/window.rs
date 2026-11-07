@@ -31,7 +31,7 @@ use crate::renderer::frame::{
     camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities, make_buffer, make_image,
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
-use crate::renderer::hud::{build_hud_ex, HudPipeline, HudState, HudVertex, MENU_ITEMS};
+use crate::renderer::hud::{build_hud_ex, HudPipeline, HudState, HudVertex, WindowPanel, MENU_ITEMS};
 use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -628,11 +628,165 @@ struct PlayApp {
     stats: RunStats,
     /// C4-2 (E61): in-frame HUD state (F3 / chat / menus / bars).
     hud: HudState,
+    /// E68: cursor position in physical pixels (container window hit-testing).
+    cursor: (f32, f32),
+    /// E68: shift held (quick-move clicks).
+    shift_held: bool,
+    /// SB 59 sequence counter (`ServerboundUseItemOnPacket.sequence`).
+    next_action_seq: u32,
+    /// E68 debug hook: `MC_E68_CLICK=x,y,z[,face]` sends one `use_item_on`
+    /// after the world has streamed in (the window harness has no mouse).
+    debug_click: Option<((i32, i32, i32), u8)>,
+    debug_click_frame: u64,
+    /// E68 debug hook: `MC_E68_WINDOW_CLICK=<menu slot>[,button][,shift]`
+    /// performs one real window click through `handle_window_click`.
+    debug_window_click: Option<(i16, u8, bool)>,
+    debug_window_click_frame: u64,
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PlayApp {
+    /// `Entity#getViewVector` → the first block within vanilla reach (4.5).
+    /// `Level#clip`: walk the ray in 0.05 steps and return the block that was
+    /// entered plus the face it was entered through.
+    fn raycast_block(&self, max_dist: f32) -> Option<((i32, i32, i32), u8)> {
+        let dir = self.session.view_dir();
+        let origin = (
+            self.session.player.position.x as f32,
+            self.session.player.position.y as f32 + 1.62,
+            self.session.player.position.z as f32,
+        );
+        let world = self.session.world.lock().ok()?;
+        let mut last: Option<(i32, i32, i32)> = None;
+        let mut t = 0.0f32;
+        while t <= max_dist {
+            let x = (origin.0 + dir[0] * t).floor() as i32;
+            let y = (origin.1 + dir[1] * t).floor() as i32;
+            let z = (origin.2 + dir[2] * t).floor() as i32;
+            let cur = (x, y, z);
+            if last != Some(cur) {
+                if let Some(id) = world.block(x, y, z) {
+                    if id != 0 {
+                        // Face = the axis we crossed most recently.
+                        let face = match last {
+                            Some((px, py, pz)) => {
+                                if px != x {
+                                    if x > px { 4 } else { 5 } // WEST / EAST
+                                } else if py != y {
+                                    if y > py { 0 } else { 1 } // DOWN / UP
+                                } else if z > pz {
+                                    2
+                                } else {
+                                    3
+                                }
+                            }
+                            None => 1,
+                        };
+                        return Some((cur, face));
+                    }
+                }
+                last = Some(cur);
+            }
+            t += 0.05;
+        }
+        None
+    }
+
+    /// SB 59 `use_item_on`: `[hand][BlockPos 8B][direction][3×f32][inside]
+    /// [worldBorderHit][sequence]`.
+    fn send_use_item_on(&mut self, pos: (i32, i32, i32), face: u8) {
+        let (x, y, z) = pos;
+        // 26.3 BlockPos.asLong = Y12@0 | Z26@12 | X26@38, raw 8-byte BE long.
+        let packed = ((x as i64 as u64 & 0x3FF_FFFF) << 38)
+            | ((y as i64 as u64 & 0xFFF) << 0)
+            | ((z as i64 as u64 & 0x3FF_FFFF) << 12);
+        let mut p = Vec::with_capacity(24);
+        p.push(0); // hand = MAIN_HAND
+        p.extend_from_slice(&packed.to_be_bytes());
+        p.push(face);
+        for v in [0.5f32, 0.5, 0.5] {
+            p.extend_from_slice(&v.to_be_bytes());
+        }
+        p.push(1); // inside
+        p.push(0); // world border hit
+        crate::protocol::write_varint(&mut p, self.next_action_seq);
+        self.next_action_seq += 1;
+        self.session.queue_packet(59, p);
+    }
+
+    /// E68: route a mouse click inside the container window to SB 17.
+    ///
+    /// Left = PICKUP (button 0), right = PICKUP (button 1, one item), shift =
+    /// QUICK_MOVE. Vanilla's SWAP (number key while hovering) is left out —
+    /// see ledger E68 boundaries. The carried stack the client sends is its own
+    /// copy; the server re-syncs with CB 19 right after the click.
+    fn handle_window_click(&mut self, button: winit::event::MouseButton) {
+        let Some((extent_w, extent_h)) = self
+            .state
+            .as_ref()
+            .map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height))
+        else {
+            return;
+        };
+        let (cid, state_id, target, carried) = {
+            let inv = match self.session.inventory.lock() {
+                Ok(inv) => inv,
+                Err(_) => return,
+            };
+            let Some(w) = inv.window.as_ref() else { return };
+            let layout = crate::inventory::WindowLayout::new(w, (extent_w, extent_h));
+            let Some(slot) = layout.slot_at(self.cursor.0, self.cursor.1) else {
+                return;
+            };
+            (w.container_id, w.state_id, slot, w.carried)
+        };
+        let (input, button_num) = match button {
+            winit::event::MouseButton::Left if self.shift_held => {
+                (crate::inventory::INPUT_QUICK_MOVE, 0i8)
+            }
+            winit::event::MouseButton::Left => (crate::inventory::INPUT_PICKUP, 0i8),
+            winit::event::MouseButton::Right => (crate::inventory::INPUT_PICKUP, 1i8),
+            _ => return,
+        };
+        let payload = crate::inventory::encode_click(
+            cid,
+            state_id,
+            target,
+            button_num,
+            input,
+            carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count }),
+        );
+        self.session.queue_packet(17, payload);
+    }
+
+    /// E68: copy the shared inventory state into the HUD snapshot.
+    /// Called before `self.state.as_mut()` so the borrows stay disjoint.
+    fn sync_inventory_hud(&mut self) {
+        let (hotbar, selected, panel) = {
+            let inv = match self.session.inventory.lock() {
+                Ok(inv) => inv,
+                Err(_) => return,
+            };
+            let hotbar: Vec<Option<(u32, u32)>> =
+                (0..9).map(|i| inv.hotbar(i).map(|s| (s.item, s.count))).collect();
+            let panel = inv.window.as_ref().map(|w| WindowPanel {
+                title: w.title.clone(),
+                container_slots: w.container_slots(),
+                slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count))).collect(),
+                carried: w.carried.map(|s| (s.item, s.count)),
+            });
+            (hotbar, inv.selected, panel)
+        };
+        self.hud.hotbar = hotbar;
+        self.hud.selected_slot = selected;
+        self.session.selected_slot = selected;
+        // The cursor only matters while a window is open; keeping it constant
+        // otherwise avoids a HUD re-upload on every mouse move.
+        self.hud.cursor = if panel.is_some() { self.cursor } else { (0.0, 0.0) };
+        self.hud.window = panel;
+    }
+
     fn toggle_grab(&mut self) {
         if let Some(ws) = &self.state {
             if self.mouse_grabbed {
@@ -1060,8 +1214,29 @@ impl ApplicationHandler for PlayApp {
                     self.toggle_grab();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+            }
             WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed
+                let has_window = self
+                    .session
+                    .inventory
+                    .lock()
+                    .map(|i| i.window.is_some())
+                    .unwrap_or(false);
+                if state == ElementState::Pressed && has_window {
+                    // E68: a click inside an open container window is a slot
+                    // click, not a mouse-grab toggle.
+                    self.handle_window_click(button);
+                } else if state == ElementState::Pressed
+                    && matches!(button, winit::event::MouseButton::Right)
+                    && self.mouse_grabbed
+                {
+                    // E68: right click = `use_item_on` (opens chests/hoppers).
+                    if let Some((pos, face)) = self.raycast_block(4.5) {
+                        self.send_use_item_on(pos, face);
+                    }
+                } else if state == ElementState::Pressed
                     && matches!(button, winit::event::MouseButton::Left)
                     && !self.mouse_grabbed
                 {
@@ -1148,6 +1323,25 @@ impl ApplicationHandler for PlayApp {
                 if pressed {
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::Escape) => {
+                            // E68: Esc closes an open container window first
+                            // (SB 18), exactly like vanilla; only the second
+                            // press opens the pause menu.
+                            let open_cid = self
+                                .session
+                                .inventory
+                                .lock()
+                                .ok()
+                                .and_then(|inv| inv.window.as_ref().map(|w| w.container_id));
+                            if let Some(cid) = open_cid {
+                                self.session.queue_packet(
+                                    18,
+                                    crate::inventory::encode_close(cid),
+                                );
+                                if let Ok(mut inv) = self.session.inventory.lock() {
+                                    inv.close_window(cid);
+                                }
+                                return;
+                            }
                             self.hud.paused = true;
                             self.hud.menu_page = 0;
                             self.hud.menu_index = 0;
@@ -1184,32 +1378,54 @@ impl ApplicationHandler for PlayApp {
                     | PhysicalKey::Code(KeyCode::ControlRight) => {
                         inp.sprint = event.state == ElementState::Pressed
                     }
+                    PhysicalKey::Code(KeyCode::ShiftLeft)
+                    | PhysicalKey::Code(KeyCode::ShiftRight) => {
+                        self.shift_held = event.state == ElementState::Pressed
+                    }
                     PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 0
+                        self.session.selected_slot = 0;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(0));
                     }
                     PhysicalKey::Code(KeyCode::Digit2) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 1
+                        self.session.selected_slot = 1;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(1));
                     }
                     PhysicalKey::Code(KeyCode::Digit3) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 2
+                        self.session.selected_slot = 2;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(2));
                     }
                     PhysicalKey::Code(KeyCode::Digit4) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 3
+                        self.session.selected_slot = 3;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(3));
                     }
                     PhysicalKey::Code(KeyCode::Digit5) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 4
+                        self.session.selected_slot = 4;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(4));
                     }
                     PhysicalKey::Code(KeyCode::Digit6) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 5
+                        self.session.selected_slot = 5;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(5));
                     }
                     PhysicalKey::Code(KeyCode::Digit7) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 6
+                        self.session.selected_slot = 6;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(6));
                     }
                     PhysicalKey::Code(KeyCode::Digit8) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 7
+                        self.session.selected_slot = 7;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(7));
                     }
                     PhysicalKey::Code(KeyCode::Digit9) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 8
+                        self.session.selected_slot = 8;
+                        self.session
+                            .queue_packet(47, crate::inventory::encode_set_carried_item(8));
                     }
                     _ if event.state == ElementState::Pressed => {
                         // Escape / F3 handled on press only.
@@ -1247,6 +1463,48 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        self.sync_inventory_hud();
+        // E68 debug hook: one `use_item_on` once the world has streamed in.
+        if let Some((pos, face)) = self.debug_click {
+            if self.frames_done == self.debug_click_frame {
+                self.send_use_item_on(pos, face);
+            }
+        }
+        // E68 debug hook: one real window click (hit-testing included).
+        if let Some((slot, button, shift)) = self.debug_window_click {
+            if self.frames_done == self.debug_window_click_frame {
+                let extent = self
+                    .state
+                    .as_ref()
+                    .map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height));
+                if let Some((w, h)) = extent {
+                    let centre = self
+                        .session
+                        .inventory
+                        .lock()
+                        .ok()
+                        .and_then(|inv| inv.window.as_ref().map(|win| {
+                            let layout = crate::inventory::WindowLayout::new(win, (w, h));
+                            layout
+                                .slots
+                                .iter()
+                                .find(|(s, _)| *s == slot)
+                                .map(|(_, r)| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+                        }))
+                        .flatten();
+                    if let Some(centre) = centre {
+                        self.cursor = centre;
+                        self.shift_held = shift;
+                        let btn = if button == 1 {
+                            winit::event::MouseButton::Right
+                        } else {
+                            winit::event::MouseButton::Left
+                        };
+                        self.handle_window_click(btn);
+                    }
+                }
+            }
+        }
         let Some(ws) = self.state.as_mut() else { return };
 
         // fixed 20 TPS physics ticks (look applied per frame, before ticks)
@@ -1452,6 +1710,29 @@ pub fn run_windowed(
         cfg,
         state: None,
         mouse_grabbed: false,
+        cursor: (0.0, 0.0),
+        shift_held: false,
+        next_action_seq: 1,
+        debug_click: std::env::var("MC_E68_CLICK").ok().and_then(|v| {
+            let parts: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            if parts.len() >= 3 {
+                Some(((parts[0], parts[1], parts[2]), *parts.get(3).unwrap_or(&1) as u8))
+            } else {
+                None
+            }
+        }),
+        debug_click_frame: 40,
+        debug_window_click: std::env::var("MC_E68_WINDOW_CLICK").ok().and_then(|v| {
+            let parts: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            parts.first().map(|slot| {
+                (
+                    *slot as i16,
+                    *parts.get(1).unwrap_or(&0) as u8,
+                    *parts.get(2).unwrap_or(&0) != 0,
+                )
+            })
+        }),
+        debug_window_click_frame: 70,
         debug_title: false,
         last_tick: Instant::now(),
         tick_accum_ms: 0.0,

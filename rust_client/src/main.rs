@@ -166,6 +166,7 @@ fn run_play(
         session.world_dirty.clone(),
         session.entities.clone(),
         session.entities_dirty.clone(),
+        session.inventory.clone(),
         stop.clone(),
         net_packets.clone(),
         chunks_streamed.clone(),
@@ -176,7 +177,13 @@ fn run_play(
         width: 1024,
         height: 768,
         frames,
-        screenshot_path: Some(Path::new("work/c4_render.png").to_path_buf()),
+        // E68: `MC_SHOT` overrides the screenshot path so each acceptance run
+        // keeps its own image instead of overwriting the C4 evidence.
+        screenshot_path: Some(
+            std::env::var("MC_SHOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| Path::new("work/c4_render.png").to_path_buf()),
+        ),
     };
     match mc_client::renderer::window::run_windowed(session, cfg, stop.clone(), net_packets.clone()) {
         Ok(stats) => {

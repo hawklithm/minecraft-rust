@@ -1,0 +1,639 @@
+//! Client-side inventory + container window state (E68).
+//!
+//! Consumes the packets the server has been sending since E66/E67:
+//!  - CB 19 `container_set_content` → the whole menu (container 0 = player
+//!    inventory in `InventoryMenu` order, or an open chest window);
+//!  - CB 21 `container_set_slot`   → one slot;
+//!  - CB 96 `set_held_slot`        → the selected hotbar slot;
+//!  - CB 56 `open_screen` / CB 18 `container_close` → window lifecycle.
+//!
+//! Wire formats are the ones verified in ledger E66/E67 (`ItemStack
+//! OPTIONAL_STREAM_CODEC` = `[count]` or `[count][holder id+1][0][0]`).
+//!
+//! Scope (ledger E68): the client keeps the raw numeric item id — it has no
+//! item registry, so the HUD paints a colour derived from the id instead of an
+//! item icon (documented boundary). Slot *clicking* is supported for the chest
+//! window only (left/right/shift/number keys), which is what a mouse can do
+//! without a full drag state machine.
+
+use crate::protocol as p;
+
+/// `InventoryMenu` slot count for container 0.
+pub const PLAYER_MENU_SLOTS: usize = 46;
+/// Hotbar menu slots inside container 0 (`InventoryMenu` puts the hotbar last).
+pub const PLAYER_HOTBAR_FIRST: usize = 36;
+/// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
+pub const SLOT_OUTSIDE: i16 = -999;
+/// `ContainerInput` ids.
+pub const INPUT_PICKUP: u32 = 0;
+pub const INPUT_QUICK_MOVE: u32 = 1;
+pub const INPUT_SWAP: u32 = 2;
+
+/// One `ItemStack` as far as the client cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stack {
+    pub item: u32,
+    pub count: u32,
+}
+
+impl Stack {
+    /// A colour for the item swatch. The client has no item textures (or even
+    /// an item registry), so the icon is a deterministic hue per item id.
+    pub fn color(&self) -> [f32; 4] {
+        let h = (self.item.wrapping_mul(2_654_435_761) >> 8) & 0xFF;
+        let hue = (h as f32 / 255.0) * 6.0;
+        let (s, v) = (0.55, 0.95);
+        let c = v * s;
+        let x = c * (1.0 - ((hue % 2.0) - 1.0).abs());
+        let (r, g, b) = match hue as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = v - c;
+        [r + m, g + m, b + m, 0.95]
+    }
+}
+
+/// An open container window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub container_id: u32,
+    pub menu_type: u32,
+    pub title: String,
+    /// Menu slots in wire order (`container…` then the 36 player slots).
+    pub slots: Vec<Option<Stack>>,
+    /// `AbstractContainerMenu.getCarried()` (the stack on the cursor).
+    pub carried: Option<Stack>,
+    pub state_id: i32,
+}
+
+impl Window {
+    /// `container slots` at the front of the menu (27 for a chest, 5 hopper).
+    pub fn container_slots(&self) -> usize {
+        // `generic_9x3` = 27 slots; `hopper` = 5. Anything else falls back to
+        // `len - 36` so a future menu still lays out sanely.
+        match self.menu_type {
+            2 => 27,
+            16 => 5,
+            _ => self.slots.len().saturating_sub(36),
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.container_slots().div_ceil(9)
+    }
+}
+
+/// Everything the HUD needs: the 46-slot player menu, the held slot and the
+/// optional open window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InventoryState {
+    pub player: Vec<Option<Stack>>,
+    pub selected: usize,
+    pub window: Option<Window>,
+    /// Diagnostics for F3 / tests.
+    pub content_packets: u32,
+    pub slot_packets: u32,
+}
+
+impl Default for InventoryState {
+    fn default() -> Self {
+        InventoryState {
+            player: vec![None; PLAYER_MENU_SLOTS],
+            selected: 0,
+            window: None,
+            content_packets: 0,
+            slot_packets: 0,
+        }
+    }
+}
+
+impl InventoryState {
+    /// Hotbar slot `i` (0..8) as shown in the HUD.
+    pub fn hotbar(&self, i: usize) -> Option<Stack> {
+        self.player.get(PLAYER_HOTBAR_FIRST + i).copied().flatten()
+    }
+
+    /// The stack in the player's hand.
+    pub fn held(&self) -> Option<Stack> {
+        self.hotbar(self.selected)
+    }
+
+    pub fn apply_content(
+        &mut self,
+        container_id: u32,
+        state_id: i32,
+        stacks: Vec<Option<Stack>>,
+        carried: Option<Stack>,
+    ) {
+        self.content_packets += 1;
+        if container_id == 0 {
+            self.player = stacks;
+            self.player.resize(PLAYER_MENU_SLOTS, None);
+            if let Some(w) = self.window.as_mut() {
+                // The server re-sends container 0 after a click too; the
+                // window keeps its own copy of the player half.
+                for (i, slot) in self.player.iter().enumerate() {
+                    if let Some(wslot) = window_player_slot(i, w) {
+                        if let Some(s) = w.slots.get_mut(wslot) {
+                            *s = *slot;
+                        }
+                    }
+                }
+            }
+        } else if let Some(w) = self.window.as_mut() {
+            if w.container_id == container_id {
+                w.slots = stacks;
+                w.carried = carried;
+                w.state_id = state_id;
+            }
+        }
+    }
+
+    pub fn apply_slot(&mut self, container_id: u32, state_id: i32, slot: i16, stack: Option<Stack>) {
+        self.slot_packets += 1;
+        if container_id == 0 {
+            if let Some(s) = self.player.get_mut(slot.max(0) as usize) {
+                *s = stack;
+            }
+        } else if let Some(w) = self.window.as_mut() {
+            if w.container_id == container_id {
+                if let Some(s) = w.slots.get_mut(slot.max(0) as usize) {
+                    *s = stack;
+                }
+                w.state_id = state_id;
+            }
+        }
+    }
+
+    pub fn set_held_slot(&mut self, slot: usize) {
+        if slot < 9 {
+            self.selected = slot;
+        }
+    }
+
+    pub fn open_window(&mut self, container_id: u32, menu_type: u32, title: String) {
+        let slots = match menu_type {
+            2 => 27 + 36,
+            16 => 5 + 36,
+            _ => 36,
+        };
+        self.window = Some(Window {
+            container_id,
+            menu_type,
+            title,
+            slots: vec![None; slots],
+            carried: None,
+            state_id: 0,
+        });
+    }
+
+    pub fn close_window(&mut self, container_id: u32) {
+        if self.window.as_ref().map(|w| w.container_id) == Some(container_id) {
+            self.window = None;
+        }
+    }
+}
+
+/// `InventoryMenu` slot → menu slot inside an open window.
+///
+/// `InventoryMenu` orders the player half as `9..=35` (main inventory) then
+/// `36..=44` (hotbar); a container window orders it as `container + 0..=26`
+/// (main) then `container + 27..=35` (hotbar).
+fn window_player_slot(player_menu_slot: usize, w: &Window) -> Option<usize> {
+    let base = w.container_slots();
+    match player_menu_slot {
+        9..=35 => Some(base + (player_menu_slot - 9)),
+        36..=44 => Some(base + 27 + (player_menu_slot - 36)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire decoders
+// ---------------------------------------------------------------------------
+
+fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
+    if *off >= buf.len() {
+        return None;
+    }
+    let count = p::read_varint(buf, off);
+    if count == 0 {
+        return Some(Stack { item: 0, count: 0 });
+    }
+    let holder = p::read_varint(buf, off);
+    let added = p::read_varint(buf, off);
+    for _ in 0..added {
+        let _ty = p::read_varint(buf, off);
+        // Component payloads are not modelled; the hash form used by clicks is
+        // the only place they appear and we never decode those.
+        return None;
+    }
+    let _removed = p::read_varint(buf, off);
+    Some(Stack { item: holder.wrapping_sub(1), count })
+}
+
+fn opt(stack: Stack) -> Option<Stack> {
+    if stack.count == 0 {
+        None
+    } else {
+        Some(stack)
+    }
+}
+
+/// CB 19 body → (container_id, state_id, slots, carried).
+pub fn decode_set_content(payload: &[u8]) -> Option<(u32, i32, Vec<Option<Stack>>, Option<Stack>)> {
+    let mut off = 0usize;
+    let container_id = p::read_varint(payload, &mut off);
+    let state_id = p::read_varint(payload, &mut off) as i32;
+    let n = p::read_varint(payload, &mut off);
+    let mut slots = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        slots.push(opt(read_stack(payload, &mut off)?));
+    }
+    let carried = opt(read_stack(payload, &mut off)?);
+    Some((container_id, state_id, slots, carried))
+}
+
+/// CB 21 body → (container_id, state_id, slot, stack).
+pub fn decode_set_slot(payload: &[u8]) -> Option<(u32, i32, i16, Option<Stack>)> {
+    let mut off = 0usize;
+    let container_id = p::read_varint(payload, &mut off);
+    let state_id = p::read_varint(payload, &mut off) as i32;
+    let slot = i16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?);
+    off += 2;
+    let stack = opt(read_stack(payload, &mut off)?);
+    Some((container_id, state_id, slot, stack))
+}
+
+/// CB 96 body → slot.
+pub fn decode_held_slot(payload: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    let slot = p::read_varint(payload, &mut off) as usize;
+    if slot < 9 { Some(slot) } else { None }
+}
+
+/// CB 56 body → (container_id, menu_type, title).
+pub fn decode_open_screen(payload: &[u8]) -> Option<(u32, u32, String)> {
+    let mut off = 0usize;
+    let container_id = p::read_varint(payload, &mut off);
+    let menu_type = p::read_varint(payload, &mut off);
+    // ComponentSerialization.TRUSTED_STREAM_CODEC: TAG_String is a literal.
+    let tag = *payload.get(off)?;
+    off += 1;
+    let title = if tag == 8 {
+        let len = u16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?) as usize;
+        off += 2;
+        String::from_utf8_lossy(payload.get(off..off + len)?).to_string()
+    } else {
+        String::new()
+    };
+    Some((container_id, menu_type, title))
+}
+
+/// CB 18 body → container id.
+pub fn decode_close(payload: &[u8]) -> Option<u32> {
+    if payload.is_empty() {
+        return Some(0);
+    }
+    let mut off = 0usize;
+    Some(p::read_varint(payload, &mut off))
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoders (serverbound)
+// ---------------------------------------------------------------------------
+
+fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(b);
+}
+
+fn write_hashed_stack(out: &mut Vec<u8>, stack: Option<Stack>) {
+    match stack {
+        None => out.push(0),
+        Some(s) => {
+            out.push(1);
+            p::write_varint(out, s.item.wrapping_add(1));
+            p::write_varint(out, s.count);
+            p::write_varint(out, 0); // no hashed component patch
+            p::write_varint(out, 0);
+        }
+    }
+}
+
+/// SB 17 `container_click`. `changed` stays empty: the server re-syncs with
+/// CB 19 after every click (ledger E67 boundary — HashedStack is not
+/// validated server-side either).
+pub fn encode_click(
+    container_id: u32,
+    state_id: i32,
+    slot: i16,
+    button: i8,
+    input: u32,
+    carried: Option<Stack>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, container_id);
+    p::write_varint(&mut out, state_id as u32);
+    write_bytes(&mut out, &slot.to_be_bytes());
+    out.push(button as u8);
+    p::write_varint(&mut out, input);
+    p::write_varint(&mut out, 0); // changedSlots
+    write_hashed_stack(&mut out, carried);
+    out
+}
+
+/// SB 47 `set_carried_item` = `[short slot]`.
+pub fn encode_set_carried_item(slot: usize) -> Vec<u8> {
+    (slot as i16).to_be_bytes().to_vec()
+}
+
+/// SB 18 `container_close` = `[CONTAINER_ID]`.
+pub fn encode_close(container_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, container_id);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Window layout (screen pixels, top-left origin)
+// ---------------------------------------------------------------------------
+
+/// A rectangle on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Screen layout of an open window: the container grid on top, then the player
+/// main inventory (3 rows) and the hotbar (1 row), matching vanilla's
+/// `AbstractContainerScreen` proportions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowLayout {
+    pub panel: Rect,
+    pub slots: Vec<(i16, Rect)>,
+    pub title: Rect,
+}
+
+/// Slot pitch used by the window (the HUD uses 40 px; the panel uses the same
+/// so the swatches line up with the hotbar).
+pub const WINDOW_SLOT_PX: f32 = 40.0;
+pub const WINDOW_SLOT_GAP: f32 = 2.0;
+pub const WINDOW_HOTBAR_GAP: f32 = 12.0;
+
+impl WindowLayout {
+    pub fn new(window: &Window, screen: (u32, u32)) -> Self {
+        Self::for_panel(window.container_slots(), screen)
+    }
+
+    /// Layout from just the container slot count (the HUD keeps its own
+    /// snapshot and must produce pixel-identical geometry).
+    pub fn for_panel(container: usize, screen: (u32, u32)) -> Self {
+        let pitch = WINDOW_SLOT_PX + WINDOW_SLOT_GAP;
+        let rows = container.div_ceil(9);
+        let cols = 9usize;
+        let grid_w = cols as f32 * WINDOW_SLOT_PX + (cols as f32 - 1.0) * WINDOW_SLOT_GAP;
+        let grid_h = rows as f32 * WINDOW_SLOT_PX + (rows.saturating_sub(1)) as f32 * WINDOW_SLOT_GAP;
+        let player_h = 3.0 * WINDOW_SLOT_PX + 2.0 * WINDOW_SLOT_GAP;
+        let hotbar_h = WINDOW_SLOT_PX;
+        let pad = 10.0;
+        let title_h = 20.0;
+        let panel_w = grid_w + pad * 2.0;
+        let panel_h = title_h + grid_h + WINDOW_HOTBAR_GAP + player_h + WINDOW_SLOT_GAP
+            + hotbar_h + pad * 2.0;
+        let panel = Rect {
+            x: (screen.0 as f32 - panel_w) / 2.0,
+            y: (screen.1 as f32 - panel_h) / 2.0,
+            w: panel_w,
+            h: panel_h,
+        };
+        let mut slots = Vec::with_capacity(container + 36);
+        let grid_x = panel.x + pad;
+        let grid_y = panel.y + pad + title_h;
+        // Container grid: 9 per row (a hopper's 5 slots stay on the left).
+        for i in 0..container {
+            let r = i / cols;
+            let c = i % cols;
+            slots.push((
+                i as i16,
+                Rect {
+                    x: grid_x + c as f32 * pitch,
+                    y: grid_y + r as f32 * pitch,
+                    w: WINDOW_SLOT_PX,
+                    h: WINDOW_SLOT_PX,
+                },
+            ));
+        }
+        // Player main inventory (3×9) then the hotbar.
+        let player_y = grid_y + grid_h + WINDOW_HOTBAR_GAP;
+        for k in 0..27usize {
+            let r = k / cols;
+            let c = k % cols;
+            slots.push((
+                (container + k) as i16,
+                Rect {
+                    x: grid_x + c as f32 * pitch,
+                    y: player_y + r as f32 * pitch,
+                    w: WINDOW_SLOT_PX,
+                    h: WINDOW_SLOT_PX,
+                },
+            ));
+        }
+        let hotbar_y = player_y + player_h + WINDOW_SLOT_GAP;
+        for k in 0..9usize {
+            slots.push((
+                (container + 27 + k) as i16,
+                Rect {
+                    x: grid_x + k as f32 * pitch,
+                    y: hotbar_y,
+                    w: WINDOW_SLOT_PX,
+                    h: WINDOW_SLOT_PX,
+                },
+            ));
+        }
+        WindowLayout {
+            panel,
+            slots,
+            title: Rect { x: grid_x, y: panel.y + pad, w: grid_w, h: title_h },
+        }
+    }
+
+    /// Menu slot under the cursor.
+    pub fn slot_at(&self, x: f32, y: f32) -> Option<i16> {
+        self.slots.iter().find(|(_, r)| r.contains(x, y)).map(|(s, _)| *s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stack(item: u32, count: u32) -> Stack {
+        Stack { item, count }
+    }
+
+    /// The exact bytes the server writes for a plain stack (ledger E66).
+    fn stack_bytes(item: u32, count: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        p::write_varint(&mut out, count);
+        if count > 0 {
+            p::write_varint(&mut out, item + 1);
+            p::write_varint(&mut out, 0);
+            p::write_varint(&mut out, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_a_container_set_content_packet() {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 0);
+        p::write_varint(&mut payload, 3);
+        p::write_varint(&mut payload, 46);
+        for i in 0..46u32 {
+            if i == 36 {
+                payload.extend(stack_bytes(55, 5));
+            } else {
+                payload.extend(stack_bytes(0, 0));
+            }
+        }
+        payload.extend(stack_bytes(0, 0)); // carried
+        let (cid, state, slots, carried) = decode_set_content(&payload).expect("decode");
+        assert_eq!((cid, state), (0, 3));
+        assert_eq!(slots.len(), PLAYER_MENU_SLOTS);
+        assert_eq!(slots[36], Some(stack(55, 5)));
+        assert_eq!(carried, None);
+
+        let mut inv = InventoryState::default();
+        inv.apply_content(cid, state, slots, carried);
+        assert_eq!(inv.hotbar(0), Some(stack(55, 5)));
+        assert_eq!(inv.held(), Some(stack(55, 5)));
+    }
+
+    #[test]
+    fn decodes_a_set_slot_and_held_slot() {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 1);
+        p::write_varint(&mut payload, 9);
+        payload.extend_from_slice(&36i16.to_be_bytes());
+        payload.extend(stack_bytes(7, 2));
+        let (cid, state, slot, st) = decode_set_slot(&payload).expect("decode");
+        assert_eq!((cid, state, slot), (1, 9, 36));
+        assert_eq!(st, Some(stack(7, 2)));
+
+        assert_eq!(decode_held_slot(&[3]), Some(3));
+        assert_eq!(decode_held_slot(&[9]), None, "out of range");
+    }
+
+    #[test]
+    fn decodes_open_screen_and_close() {
+        // [container 1][menu type 2][TAG_String][len]["Chest"]
+        let mut payload = vec![1, 2, 8, 0, 5];
+        payload.extend_from_slice(b"Chest");
+        let (cid, menu, title) = decode_open_screen(&payload).expect("decode");
+        assert_eq!((cid, menu, title.as_str()), (1, 2, "Chest"));
+        assert_eq!(decode_close(&[1]), Some(1));
+        assert_eq!(decode_close(&[]), Some(0));
+    }
+
+    #[test]
+    fn window_lifecycle_and_player_half_mirroring() {
+        let mut inv = InventoryState::default();
+        inv.open_window(1, 2, "Chest".into());
+        assert_eq!(inv.window.as_ref().unwrap().slots.len(), 63);
+        assert_eq!(inv.window.as_ref().unwrap().container_slots(), 27);
+
+        // Container 0 arriving later fills the window's player half: InventoryMenu
+        // slot 36 (hotbar 0) is window slot 27 + 27 = 54 for a chest.
+        let mut slots = vec![None; PLAYER_MENU_SLOTS];
+        slots[36] = Some(stack(3, 4));
+        slots[9] = Some(stack(5, 1));
+        inv.apply_content(0, 4, slots, None);
+        let w = inv.window.as_ref().unwrap();
+        assert_eq!(w.slots[54], Some(stack(3, 4)), "hotbar 0");
+        assert_eq!(w.slots[27], Some(stack(5, 1)), "main inventory 9");
+
+        // A chest slot update only touches the window.
+        inv.apply_slot(1, 5, 0, Some(stack(9, 2)));
+        assert_eq!(inv.window.as_ref().unwrap().slots[0], Some(stack(9, 2)));
+        assert_eq!(inv.hotbar(0), Some(stack(3, 4)));
+
+        inv.close_window(1);
+        assert!(inv.window.is_none());
+        inv.close_window(7); // unknown id: nothing happens
+        assert!(inv.window.is_none());
+    }
+
+    #[test]
+    fn click_encoding_matches_the_servers_decoder_layout() {
+        let bytes = encode_click(1, 7, 54, 0, INPUT_QUICK_MOVE, None);
+        // [cid 1][state 7][short 54][button 0][input 1][changed 0][carried 0]
+        assert_eq!(&bytes[..2], &[1, 7]);
+        assert_eq!(&bytes[2..4], &54i16.to_be_bytes());
+        assert_eq!(bytes[4], 0);
+        assert_eq!(bytes[5], INPUT_QUICK_MOVE as u8);
+        assert_eq!(&bytes[6..], &[0, 0]);
+
+        let carried = encode_click(2, 1, 0, 0, INPUT_PICKUP, Some(stack(55, 16)));
+        // present + holder 56 + count 16 + two zero patch counts
+        // [cid][state][short][button][input][changed 0][present 1][holder][count][0][0]
+        assert_eq!(&carried[7..], &[1, 56, 16, 0, 0]);
+        assert_eq!(encode_set_carried_item(3), vec![0, 3]);
+        assert_eq!(encode_close(1), vec![1]);
+    }
+
+    #[test]
+    fn window_layout_hit_tests_every_slot() {
+        let mut inv = InventoryState::default();
+        inv.open_window(1, 2, "Chest".into());
+        let w = inv.window.as_ref().unwrap();
+        let layout = WindowLayout::new(w, (1280, 720));
+        assert_eq!(layout.slots.len(), 63);
+        for (slot, rect) in &layout.slots {
+            let cx = rect.x + rect.w / 2.0;
+            let cy = rect.y + rect.h / 2.0;
+            assert_eq!(layout.slot_at(cx, cy), Some(*slot), "slot {slot}");
+        }
+        // Outside the panel.
+        assert_eq!(layout.slot_at(2.0, 2.0), None);
+        // The panel is centred.
+        assert!((layout.panel.x + layout.panel.w / 2.0 - 640.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn hopper_windows_lay_out_five_container_slots() {
+        let mut inv = InventoryState::default();
+        inv.open_window(2, 16, "Item Hopper".into());
+        let w = inv.window.as_ref().unwrap();
+        assert_eq!(w.container_slots(), 5);
+        assert_eq!(w.slots.len(), 41);
+        let layout = WindowLayout::new(w, (1280, 720));
+        assert_eq!(layout.slots.len(), 41);
+        assert_eq!(layout.slots[5].0, 5, "first player slot follows the container");
+    }
+
+    #[test]
+    fn item_colours_are_stable_and_distinct() {
+        let a = stack(55, 1).color();
+        let b = stack(55, 2).color();
+        assert_eq!(a, b, "colour depends on the item id only");
+        let c = stack(3, 1).color();
+        assert_ne!(a, c);
+        for c in [a, c] {
+            assert!(c[0] <= 1.0 && c[1] <= 1.0 && c[2] <= 1.0 && c[3] > 0.0);
+        }
+    }
+}

@@ -369,6 +369,24 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
+    /// E68: the nine hotbar stacks (`(item id, count)`), drawn as colour
+    /// swatches because the client has no item textures.
+    pub hotbar: Vec<Option<(u32, u32)>>,
+    /// E68: an open container window (chest / hopper), `None` when closed.
+    pub window: Option<WindowPanel>,
+    /// Cursor position in screen pixels (for the hover highlight + carried item).
+    pub cursor: (f32, f32),
+}
+
+/// E68: HUD-side snapshot of an open container window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPanel {
+    pub title: String,
+    /// Container slots (27 for a chest, 5 for a hopper).
+    pub container_slots: usize,
+    /// Menu slots in wire order (container… then the 36 player slots).
+    pub slots: Vec<Option<(u32, u32)>>,
+    pub carried: Option<(u32, u32)>,
 }
 
 impl Default for HudState {
@@ -389,6 +407,9 @@ impl Default for HudState {
             paused: false,
             menu_page: 0,
             menu_index: 0,
+            hotbar: vec![None; 9],
+            window: None,
+            cursor: (0.0, 0.0),
         }
     }
 }
@@ -545,6 +566,12 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
               &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
               1.5, white, w, h);
 
+    // E68: hotbar items (colour swatch + stack count) and the open window.
+    draw_hotbar_items(&mut out, width, height, state);
+    if let Some(panel) = state.window.as_ref() {
+        draw_window(&mut out, width, height, panel, state.cursor);
+    }
+
     // F3 debug overlay (in-frame, replacing the old window-title version).
     if state.show_f3 {
         let lines = &state.f3_lines;
@@ -609,6 +636,106 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                   "UP DOWN ENTER  ESC BACK", 1.5, [0.75, 0.75, 0.75, 0.9], w, h);
     }
     out
+}
+
+
+// ── E68: inventory + container window drawing ──────────────────────────────
+
+/// Colour of an item swatch (see `inventory::Stack::color` — the client has no
+/// item textures, so the icon is a deterministic hue per item id).
+fn item_color(item: u32) -> [f32; 4] {
+    crate::inventory::Stack { item, count: 1 }.color()
+}
+
+/// One slot: background, optional swatch, optional count, optional highlight.
+fn draw_slot(
+    out: &mut (Vec<HudVertex>, Vec<u32>),
+    rect: (f32, f32, f32, f32),
+    stack: Option<(u32, u32)>,
+    bg: [f32; 4],
+    highlight: bool,
+    w: u32,
+    h: u32,
+) {
+    let (x0, y0, x1, y1) = rect;
+    push_quad(out, x0, y0, x1, y1, bg, w, h);
+    if let Some((item, count)) = stack {
+        if count > 0 {
+            let pad = 6.0;
+            push_quad(out, x0 + pad, y0 + pad, x1 - pad, y1 - pad, item_color(item), w, h);
+            if count > 1 {
+                let label = format!("{}", count);
+                let tw = text_width(label.len(), 1.5);
+                push_quad(out, x1 - tw - 4.0, y1 - 14.0, x1 - 1.0, y1 - 1.0,
+                          [0.0, 0.0, 0.0, 0.6], w, h);
+                push_text(out, x1 - tw - 3.0, y1 - 13.0, &label, 1.5,
+                          [1.0, 1.0, 1.0, 0.98], w, h);
+            }
+        }
+    }
+    if highlight {
+        let t = 2.0;
+        let c = [1.0, 1.0, 1.0, 0.85];
+        push_quad(out, x0, y0, x1, y0 + t, c, w, h);
+        push_quad(out, x0, y1 - t, x1, y1, c, w, h);
+        push_quad(out, x0, y0, x0 + t, y1, c, w, h);
+        push_quad(out, x1 - t, y0, x1, y1, c, w, h);
+    }
+}
+
+fn draw_hotbar_items(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32, state: &HudState) {
+    let slot_pitch = SLOT_PX + SLOT_GAP_PX;
+    let bar_w = HOTBAR_SLOTS as f32 * SLOT_PX + (HOTBAR_SLOTS as f32 - 1.0) * SLOT_GAP_PX;
+    let bar_x = w as f32 / 2.0 - bar_w / 2.0;
+    let bar_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX;
+    for i in 0..HOTBAR_SLOTS {
+        let stack = state.hotbar.get(i).copied().flatten();
+        if stack.is_none() {
+            continue;
+        }
+        let x = bar_x + i as f32 * slot_pitch;
+        draw_slot(out, (x, bar_y, x + SLOT_PX, bar_y + SLOT_PX), stack,
+                  [0.0, 0.0, 0.0, 0.0], false, w, h);
+    }
+}
+
+fn draw_window(
+    out: &mut (Vec<HudVertex>, Vec<u32>),
+    w: u32,
+    h: u32,
+    panel: &WindowPanel,
+    cursor: (f32, f32),
+) {
+    let layout = crate::inventory::WindowLayout::for_panel(panel.container_slots, (w, h));
+    let p = layout.panel;
+    push_quad(out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.20], w, h);
+    push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
+    push_text(out, layout.title.x + 2.0, layout.title.y, &panel.title, 2.0,
+              [1.0, 1.0, 1.0, 0.96], w, h);
+    let hover = layout.slot_at(cursor.0, cursor.1);
+    for (slot, r) in &layout.slots {
+        let stack = panel.slots.get(*slot as usize).copied().flatten();
+        draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
+                  [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), w, h);
+        // Separator row between the container grid and the player inventory.
+        if *slot as usize == panel.container_slots - 1 {
+            push_quad(out, p.x + 10.0, r.y + r.h + 5.0, p.x + p.w - 10.0, r.y + r.h + 7.0,
+                      [0.35, 0.35, 0.38, 0.9], w, h);
+        }
+    }
+    if let Some((item, count)) = panel.carried {
+        let s = 32.0;
+        let (cx, cy) = cursor;
+        push_quad(out, cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0,
+                  item_color(item), w, h);
+        if count > 1 {
+            push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
+                      1.5, [1.0, 1.0, 1.0, 0.98], w, h);
+        }
+    }
+    push_text(out, p.x + 10.0, p.y + p.h + 4.0,
+              "LEFT PICK  RIGHT ONE  SHIFT MOVE  ESC CLOSE", 1.5,
+              [0.85, 0.85, 0.9, 0.9], w, h);
 }
 
 #[cfg(test)]
