@@ -6,26 +6,47 @@
 //! Usage:
 //!   mc_client [--online] <host> <port> <name>           # protocol surface
 //!   mc_client --render [--online] <host> <port> <name>  # + decode chunks,
-//!                                                      #   render offscreen
-//!                                                      #   and save a PNG
+//!                                                       #   render offscreen
+//!                                                       #   and save a PNG
+//!   mc_client --play [--frames N] <host> <port> <name>  # C4 windowed session
 //!
 //! `--render` is C3-4's end-to-end acceptance: it decodes every CB 42 payload
 //! into `World`, meshes it (greedy meshing + sky light + procedural atlas) and
 //! draws it with Vulkan, then writes `work/c3_render.png`.
+//! `--play` is C4's: a winit window + swapchain present loop, mouse-look +
+//! WASD physics at 20 TPS, HUD overlay, and `move_player_pos_rot` reports
+//! back to the server. `--frames N` auto-exits after N presented frames and
+//! saves the last presented swapchain image to work/c4_render.png.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut online = false;
     let mut render = false;
+    let mut play = false;
+    let mut frames: Option<u64> = None;
     let mut pos: Vec<String> = Vec::new();
-    for a in &args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--online" => online = true,
             "--render" => render = true,
-            _ => pos.push(a.clone()),
+            "--play" => play = true,
+            "--frames" => {
+                i += 1;
+                frames = args.get(i).and_then(|v| v.parse().ok());
+                if frames.is_none() {
+                    eprintln!("--frames requires a number");
+                    std::process::exit(2);
+                }
+            }
+            _ => pos.push(args[i].clone()),
         }
+        i += 1;
     }
     if pos.len() < 3 {
         eprintln!("Usage: mc_client [--render] [--online] <host> <port> <name>");
@@ -35,6 +56,10 @@ fn main() {
     let port: u16 = pos[1].parse().unwrap_or(25765); // default to rust_server's port
     let name = pos[2].clone();
     let rt = tokio::runtime::Runtime::new().unwrap();
+    if play {
+        run_play(&host, port, &name, online, &rt, frames);
+        return;
+    }
     let result = rt.block_on(mc_client::MinecraftClient::connect(&host, port, &name, online));
     println!("connected              : {}", result.connected);
     println!("handshaked             : {}", result.handshaked);
@@ -85,10 +110,85 @@ fn main() {
                 println!("painted pixels         : {}", frame.painted_pixels);
                 println!("screenshot             : {}", out.display());
             }
-            Err(e) => {
-                eprintln!("render failed: {e}");
-                std::process::exit(1);
-            }
+        Err(e) => {
+            eprintln!("render failed: {e}");
+            std::process::exit(1);
         }
     }
+}
+
+// ── C4 windowed session (--play) ────────────────────────────────────────────
+
+fn run_play(
+    host: &str,
+    port: u16,
+    name: &str,
+    online: bool,
+    rt: &tokio::runtime::Runtime,
+    frames: Option<u64>,
+) {
+    // 1. live connect (same handshake as `run`, socket stays open)
+    let (result, live) = rt.block_on(mc_client::client::LiveClient::connect(host, port, name, online));
+    println!("connected              : {}", result.connected);
+    println!("logged_in              : {}", result.logged_in);
+    println!("encrypted              : {}", result.encrypted);
+    println!("finish_configuration   : {}", result.finish_configuration);
+    println!("chunk_batch_finished   : {}", result.chunk_batch_finished);
+    let Some(live) = live else {
+        eprintln!("play: connection did not reach the game phase");
+        std::process::exit(1);
+    };
+
+    // 2. decode the initial chunk batch into the shared world
+    let mut world = mc_client::world::World::new();
+    for payload in &result.chunk_payloads {
+        let chunk = mc_client::world::decode_level_chunk_with_light(payload);
+        println!("decoded chunk          : ({}, {})", chunk.x, chunk.z);
+        world.insert_chunk(chunk);
+    }
+    if world.is_empty() {
+        eprintln!("play: no chunk payloads received; is the server running?");
+        std::process::exit(1);
+    }
+
+    // 3. session + net thread
+    let session = mc_client::game::GameSession::new(
+        world,
+        mc_client::physics::Vec3::new(8.5, 88.0, 8.5), // falls onto the surface
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let net_packets = Arc::new(AtomicU64::new(0));
+    let chunks_streamed = Arc::new(AtomicU64::new(0));
+    mc_client::game::spawn_net_thread(
+        live,
+        session.net_state(),
+        session.world.clone(),
+        session.world_dirty.clone(),
+        stop.clone(),
+        net_packets.clone(),
+        chunks_streamed.clone(),
+    );
+
+    // 4. windowed present loop (blocks until window close or --frames N)
+    let cfg = mc_client::renderer::window::PlayConfig {
+        width: 1024,
+        height: 768,
+        frames,
+        screenshot_path: Some(Path::new("work/c4_render.png").to_path_buf()),
+    };
+    match mc_client::renderer::window::run_windowed(session, cfg, stop.clone(), net_packets.clone()) {
+        Ok(stats) => {
+            println!("gpu                    : {}", stats.gpu_name);
+            println!("frames presented       : {}", stats.frames_presented);
+            println!("session ticks          : {}", stats.session_ticks);
+            println!("swapchain recreations  : {}", stats.swapchain_recreations);
+            println!("net packets received   : {}", net_packets.load(std::sync::atomic::Ordering::Relaxed));
+            println!("chunks streamed        : {}", chunks_streamed.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        Err(e) => {
+            eprintln!("play failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 }

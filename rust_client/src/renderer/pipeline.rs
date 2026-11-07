@@ -355,7 +355,7 @@ impl BlockPipeline {
 }
 
 /// Create a shader module from SPIR-V words (u32 array).
-fn create_shader_module(device: &vk::Device, code: &[u32]) -> Result<vk::ShaderModule, vk::Error> {
+pub(crate) fn create_shader_module(device: &vk::Device, code: &[u32]) -> Result<vk::ShaderModule, vk::Error> {
     device.create_shader_module(
         &vk::ShaderModuleCreateInfo {
             code_size: code.len() * 4,
@@ -422,7 +422,7 @@ fn create_pipeline_layout(
 
 /// Compile a WGSL source to SPIR-V words using `naga` (pure-Rust WGSL→SPIR-V,
 /// no external glslangValidator binary, no CMake).
-fn compile_wgsl_to_spv(
+pub(crate) fn compile_wgsl_to_spv(
     source: &str,
     stage: naga::ShaderStage,
     entry_point: &str,

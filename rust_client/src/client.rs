@@ -23,6 +23,7 @@ use rand::Rng;
 use rsa::pkcs1v15::Pkcs1v15Encrypt;
 use rsa::RsaPublicKey;
 use sha1::{Digest, Sha1};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -137,12 +138,21 @@ impl Conn {
     }
 }
 
-/// Connect to a 26.3 server and drive the client protocol surface.
+/// Connect to a 26.3 server and drive the client protocol surface, then
+/// close the socket (the C0–C3 acceptance path).
 pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResult {
+    let (r, _conn) = establish(host, port, name, online).await;
+    r
+}
+
+/// Drive the connection up through the game-phase first batch (login 46/88/66
+/// + chunk batch + entity sync) and **keep the socket open** for C4's live
+/// windowed session (`--play`). `run` is exactly this plus a drop.
+async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<Conn>) {
     let mut r = ClientResult::default();
     let stream = match TcpStream::connect((host, port)).await {
         Ok(s) => s,
-        Err(_) => return r,
+        Err(_) => return (r, None),
     };
     let _ = stream.set_nodelay(true);
     let mut conn = Conn { stream, enc_in: None, enc_out: None, compressed: false, threshold: -1 };
@@ -325,7 +335,74 @@ pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResul
         first_batch = Some(LoginFirstBatch { login_id, set_spawn_id: spawn_id, player_info_id: pinfo_id });
     }
     r.login_first_batch = first_batch;
-    r
+    let keep = r.logged_in && r.finish_configuration && r.chunk_batch_finished;
+    (r, if keep { Some(conn) } else { None })
+}
+
+/// A game-phase event surfaced to the C4 live session by [`LiveClient::poll_game_events`].
+#[derive(Debug, Clone)]
+pub enum GameEvent {
+    /// CB 42 `level_chunk_with_light`: chunk coords + the raw payload.
+    Chunk { cx: i32, cz: i32, payload: Vec<u8> },
+    /// Any other clientbound game packet (id recorded, payload dropped).
+    Packet(u32),
+}
+
+/// A **live** game-phase connection: the socket stays open after `establish`
+/// so the windowed session can stream `move_player_*` reports back to the
+/// server (SB 27 `move_player_pos_rot`, mirrored byte-for-byte from
+/// rust_server `movement_packets::encode_move_player_pos_rot`) and pick up
+/// late-arriving clientbound packets (keepalive / extra chunks / entity sync).
+pub struct LiveClient {
+    conn: Conn,
+}
+
+impl LiveClient {
+    pub async fn connect(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<LiveClient>) {
+        let (r, conn) = establish(host, port, name, online).await;
+        (r, conn.map(|conn| LiveClient { conn }))
+    }
+
+    /// SB 27 `move_player_pos_rot`:
+    /// `[double x][double y][double z][float yRot][float xRot][byte flags]`,
+    /// all BE; flags bit 0 = on_ground, bit 1 = horizontal collision.
+    pub async fn send_move_player_pos_rot(
+        &mut self,
+        pos: (f64, f64, f64),
+        y_rot: f32,
+        x_rot: f32,
+        on_ground: bool,
+    ) -> std::io::Result<()> {
+        let mut p = Vec::with_capacity(27);
+        p.extend_from_slice(&pos.0.to_be_bytes());
+        p.extend_from_slice(&pos.1.to_be_bytes());
+        p.extend_from_slice(&pos.2.to_be_bytes());
+        p.extend_from_slice(&y_rot.to_be_bytes());
+        p.extend_from_slice(&x_rot.to_be_bytes());
+        p.push(on_ground as u8);
+        self.conn.send(27, &p).await
+    }
+
+    /// Poll clientbound game packets until `idle` elapses without traffic
+    /// (capped at 64 packets per call so a chatty server cannot starve the
+    /// caller). CB 42 payloads surface as [`GameEvent::Chunk`].
+    pub async fn poll_game_events(&mut self, idle: Duration) -> Vec<GameEvent> {
+        let mut out = Vec::new();
+        for _ in 0..64 {
+            match tokio::time::timeout(idle, self.conn.recv()).await {
+                Ok(Some((42, payload))) => {
+                    if payload.len() >= 8 {
+                        let cx = i32::from_be_bytes(payload[0..4].try_into().unwrap());
+                        let cz = i32::from_be_bytes(payload[4..8].try_into().unwrap());
+                        out.push(GameEvent::Chunk { cx, cz, payload });
+                    }
+                }
+                Ok(Some((id, _))) => out.push(GameEvent::Packet(id)),
+                _ => break,
+            }
+        }
+        out
+    }
 }
 
 /// Facade matching the lib re-export.
@@ -340,6 +417,40 @@ impl MinecraftClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SB 27 `move_player_pos_rot` wire format, mirrored from rust_server
+    /// `movement_packets::encode_move_player_pos_rot`: doubles, floats, flags
+    /// byte, all BE; flags bit 0 = on_ground.
+    #[test]
+    fn move_player_pos_rot_wire_is_33_bytes_big_endian() {
+        let mut p = Vec::with_capacity(33);
+        let pos: (f64, f64, f64) = (1.5, 64.0, -2.25);
+        p.extend_from_slice(&pos.0.to_be_bytes());
+        p.extend_from_slice(&pos.1.to_be_bytes());
+        p.extend_from_slice(&pos.2.to_be_bytes());
+        p.extend_from_slice(&90.5f32.to_be_bytes());
+        p.extend_from_slice(&(-30.25f32).to_be_bytes());
+        p.push(1);
+        assert_eq!(p.len(), 33); // 3 doubles + 2 floats + flags byte
+        let mut off = 0;
+        let rd_f64 = |b: &[u8], o: &mut usize| {
+            let v = f64::from_be_bytes(b[*o..*o + 8].try_into().unwrap());
+            *o += 8;
+            v
+        };
+        let rd_f32 = |b: &[u8], o: &mut usize| {
+            let v = f32::from_be_bytes(b[*o..*o + 4].try_into().unwrap());
+            *o += 4;
+            v
+        };
+        assert_eq!(rd_f64(&p, &mut off), 1.5);
+        assert_eq!(rd_f64(&p, &mut off), 64.0);
+        assert_eq!(rd_f64(&p, &mut off), -2.25);
+        assert_eq!(rd_f32(&p, &mut off), 90.5);
+        assert_eq!(rd_f32(&p, &mut off), -30.25);
+        assert_eq!(off, 32);
+        assert_eq!(p[32], 1);
+    }
 
     #[test]
     fn handshake_frame_is_26_3() {

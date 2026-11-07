@@ -1,0 +1,1322 @@
+//! C4 windowed session (E54): the first **real-time** surface. C3-4 rendered
+//! offscreen into a PNG; this module swaps the readback path for a winit
+//! window + `rhi::Swapchain` present loop (`acquire_next_image` → record →
+//! `queue.submit` → `queue_present`), reusing the exact C3 interfaces the
+//! handoff froze: 48-byte `BlockVertex` + 96-byte camera UBO + three-binding
+//! descriptor set (`pipeline.rs`), the C3-3 mesher/lighter/atlas, and
+//! `frame.rs`'s `collect_world_mesh` (view distance + frustum culling) and
+//! camera math. On top: a second HUD pipeline (`hud.rs`) drawn in the same
+//! render pass, C2 physics driven from keyboard/mouse at a fixed 20 TPS
+//! (`game.rs`), and `game.rs`'s net thread reporting `move_player_pos_rot`
+//! back to the server.
+//!
+//! Frame model: **one frame in flight** (image_available / render_finished /
+//! fence / command buffer / camera UBO as a single slot). FIFO present mode
+//! throttles to the display refresh anyway, and a single slot removes the
+//! per-image in-flight tracking entirely — the correctness/simplicity trade
+//! is bounded and deliberate. Resize / Suboptimal / OutOfDate → swapchain +
+//! framebuffers + pipelines recreation (the block/HUD pipelines bake a
+//! static viewport; enabling dynamic viewport would change the frozen
+//! `pipeline.rs` interface, so we recreate instead).
+//!
+//! Auto-quit acceptance: `--frames N` exits after N presented frames and
+//! copies the last presented swapchain image to a PNG (`work/c4_render.png`
+//! via the `TransferSrc` usage rhi.rs requests on swapchain images), giving
+//! an end-to-end "windowed present actually drew the world" artifact without
+//! needing a human at the keyboard.
+
+use crate::game::{GameSession, TICK_MS};
+use crate::renderer::atlas::{Atlas, ATLAS_PX};
+use crate::renderer::frame::{
+    camera_ubo_bytes, collect_world_mesh, make_buffer, make_image, make_image_view, upload_host,
+    vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
+};
+use crate::renderer::hud::{build_hud, HudPipeline, HudVertex};
+use crate::renderer::pipeline::BlockPipeline;
+use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
+use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
+use pyronyx::vk;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+/// Windowed session configuration.
+#[derive(Debug, Clone)]
+pub struct PlayConfig {
+    pub width: u32,
+    pub height: u32,
+    /// Exit after this many presented frames (auto-quit acceptance mode);
+    /// `None` runs until the window is closed.
+    pub frames: Option<u64>,
+    /// Where to save the last presented frame on exit.
+    pub screenshot_path: Option<PathBuf>,
+}
+
+impl Default for PlayConfig {
+    fn default() -> Self {
+        PlayConfig {
+            width: 1024,
+            height: 768,
+            frames: None,
+            screenshot_path: None,
+        }
+    }
+}
+
+/// What one windowed session produced (for the CLI + acceptance report).
+#[derive(Debug, Clone, Default)]
+pub struct RunStats {
+    pub frames_presented: u64,
+    pub session_ticks: u64,
+    pub swapchain_recreations: u64,
+    pub screenshot: Option<PathBuf>,
+    pub painted_pixels: usize,
+    pub gpu_name: String,
+}
+
+/// All GPU state, created in `resumed`.
+struct GpuState {
+    window: Arc<Window>,
+    ctx: VulkanContext,
+    swapchain: Swapchain,
+    render_pass: vk::RenderPass,
+    block: BlockPipeline,
+    hud: HudPipeline,
+    framebuffers: Vec<vk::Framebuffer>,
+    atlas_image: vk::Image,
+    atlas_view: vk::ImageView,
+    atlas_mem: vk::DeviceMemory,
+    sampler: vk::Sampler,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+    // single frame in flight
+    image_available: vk::Semaphore,
+    render_finished: vk::Semaphore,
+    fence: vk::Fence,
+    cmd: vk::CommandBuffer,
+    ubo: vk::Buffer,
+    ubo_mem: vk::DeviceMemory,
+    // world mesh buffers
+    vbo: vk::Buffer,
+    vbo_mem: vk::DeviceMemory,
+    ibo: vk::Buffer,
+    ibo_mem: vk::DeviceMemory,
+    index_count: usize,
+    // HUD buffers
+    hud_vbo: vk::Buffer,
+    hud_vbo_mem: vk::DeviceMemory,
+    hud_ibo: vk::Buffer,
+    hud_ibo_mem: vk::DeviceMemory,
+    hud_index_count: usize,
+    hud_dirty: bool,
+    hud_slot: usize,
+    // runtime
+    last_cam_chunk: (i32, i32),
+    last_presented_index: Option<u32>,
+}
+
+impl GpuState {
+    fn create_framebuffers(&mut self) -> Result<(), String> {
+        let mut fbs = Vec::with_capacity(self.swapchain.image_views.len());
+        for view in &self.swapchain.image_views {
+            let views = [*view, self.swapchain.depth_view];
+            let fb = vk_res(
+                self.ctx.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo {
+                        render_pass: self.render_pass,
+                        attachment_count: views.len() as u32,
+                        attachments: views.as_ptr(),
+                        width: self.swapchain.extent.width,
+                        height: self.swapchain.extent.height,
+                        layers: 1,
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                "create_framebuffer(swapchain)",
+            )?;
+            fbs.push(fb);
+        }
+        self.framebuffers = fbs;
+        Ok(())
+    }
+
+    /// Destroy swapchain-dependent resources (framebuffers, pipelines,
+    /// image views) in preparation for a new swapchain.
+    fn teardown_swapchain(&mut self) {
+        for fb in &self.framebuffers {
+            unsafe { self.ctx.device.destroy_framebuffer(*fb, None) };
+        }
+        self.framebuffers.clear();
+        unsafe {
+            self.ctx.device.destroy_pipeline(self.block.pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline_layout(self.block.pipeline_layout, None);
+            self.ctx
+                .device
+                .destroy_shader_module(self.block.vertex_module, None);
+            self.ctx
+                .device
+                .destroy_shader_module(self.block.fragment_module, None);
+            self.ctx.device.destroy_pipeline(self.hud.pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline_layout(self.hud.pipeline_layout, None);
+            self.ctx
+                .device
+                .destroy_shader_module(self.hud.vertex_module, None);
+            self.ctx
+                .device
+                .destroy_shader_module(self.hud.fragment_module, None);
+            for view in &self.swapchain.image_views {
+                self.ctx.device.destroy_image_view(*view, None);
+            }
+            self.ctx
+                .device
+                .destroy_image_view(self.swapchain.depth_view, None);
+            self.ctx.device.destroy_swapchain(self.swapchain.handle, None);
+        }
+    }
+
+    /// Recreate swapchain + pipelines + framebuffers at the window's current
+    /// size. The atlas image / descriptor set / mesh buffers survive (they
+    /// don't depend on the swapchain).
+    fn recreate(&mut self) -> Result<(), String> {
+        let size = self.window.inner_size();
+        self.teardown_swapchain();
+        self.swapchain = Swapchain::new(&self.ctx, size.width.max(1), size.height.max(1))
+            .map_err(|e| format!("recreate swapchain: {e:?}"))?;
+        self.block = BlockPipeline::new(
+            &self.ctx.device,
+            self.render_pass,
+            self.swapchain.extent.width,
+            self.swapchain.extent.height,
+        )
+        .map_err(|e| format!("recreate block pipeline: {e:?}"))?;
+        self.hud = HudPipeline::new(
+            &self.ctx.device,
+            self.render_pass,
+            self.swapchain.extent.width,
+            self.swapchain.extent.height,
+        )
+        .map_err(|e| format!("recreate hud pipeline: {e:?}"))?;
+        self.create_framebuffers()?;
+        self.hud_dirty = true;
+        Ok(())
+    }
+
+    /// Rebuild the world mesh + vertex/index buffers from the session world.
+    fn rebuild_mesh(&mut self, session: &GameSession) -> Result<(), String> {
+        let cam = session_camera(session);
+        let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
+        let (mesh, _used) = collect_world_mesh(&session.world.lock().unwrap(), &cam, aspect);
+        let vert_bytes = unsafe {
+            std::slice::from_raw_parts(
+                mesh.vertices.as_ptr().cast::<u8>(),
+                mesh.vertices.len() * std::mem::size_of::<crate::renderer::pipeline::BlockVertex>(),
+            )
+        };
+        let index_bytes = unsafe {
+            std::slice::from_raw_parts(
+                mesh.indices.as_ptr().cast::<u8>(),
+                mesh.indices.len() * std::mem::size_of::<u32>(),
+            )
+        };
+        let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+        let usage = vk::BufferUsageFlags::VertexBuffer;
+        let iusage = vk::BufferUsageFlags::IndexBuffer;
+        unsafe { self.ctx.device.destroy_buffer(self.vbo, None) };
+        self.ctx.device.free_memory(self.vbo_mem, None);
+        unsafe { self.ctx.device.destroy_buffer(self.ibo, None) };
+        self.ctx.device.free_memory(self.ibo_mem, None);
+        let (vbo, vbo_mem) = make_buffer(&self.ctx.device, &self.ctx.physical_device, (vert_bytes.len() as u64).max(1), usage, host)?;
+        if !vert_bytes.is_empty() {
+            upload_host(&self.ctx.device, vbo_mem, vert_bytes)?;
+        }
+        let (ibo, ibo_mem) = make_buffer(&self.ctx.device, &self.ctx.physical_device, (index_bytes.len() as u64).max(1), iusage, host)?;
+        if !index_bytes.is_empty() {
+            upload_host(&self.ctx.device, ibo_mem, index_bytes)?;
+        }
+        self.vbo = vbo;
+        self.vbo_mem = vbo_mem;
+        self.ibo = ibo;
+        self.ibo_mem = ibo_mem;
+        self.index_count = mesh.indices.len();
+        Ok(())
+    }
+
+    /// Upload HUD geometry if the slot selection or size changed.
+    fn update_hud(&mut self) -> Result<(), String> {
+        if !self.hud_dirty {
+            return Ok(());
+        }
+        let (verts, indices) = build_hud(
+            self.swapchain.extent.width,
+            self.swapchain.extent.height,
+            self.hud_slot,
+        );
+        let vert_bytes = unsafe {
+            std::slice::from_raw_parts(
+                verts.as_ptr().cast::<u8>(),
+                verts.len() * std::mem::size_of::<HudVertex>(),
+            )
+        };
+        let index_bytes = unsafe {
+            std::slice::from_raw_parts(
+                indices.as_ptr().cast::<u8>(),
+                indices.len() * std::mem::size_of::<u32>(),
+            )
+        };
+        let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+        unsafe { self.ctx.device.destroy_buffer(self.hud_vbo, None) };
+        self.ctx.device.free_memory(self.hud_vbo_mem, None);
+        unsafe { self.ctx.device.destroy_buffer(self.hud_ibo, None) };
+        self.ctx.device.free_memory(self.hud_ibo_mem, None);
+        let (vbo, vbo_mem) = make_buffer(
+            &self.ctx.device,
+            &self.ctx.physical_device,
+            (vert_bytes.len() as u64).max(1),
+            vk::BufferUsageFlags::VertexBuffer,
+            host,
+        )?;
+        if !vert_bytes.is_empty() {
+            upload_host(&self.ctx.device, vbo_mem, vert_bytes)?;
+        }
+        let (ibo, ibo_mem) = make_buffer(
+            &self.ctx.device,
+            &self.ctx.physical_device,
+            (index_bytes.len() as u64).max(1),
+            vk::BufferUsageFlags::IndexBuffer,
+            host,
+        )?;
+        if !index_bytes.is_empty() {
+            upload_host(&self.ctx.device, ibo_mem, index_bytes)?;
+        }
+        self.hud_vbo = vbo;
+        self.hud_vbo_mem = vbo_mem;
+        self.hud_ibo = ibo;
+        self.hud_ibo_mem = ibo_mem;
+        self.hud_index_count = indices.len();
+        self.hud_dirty = false;
+        Ok(())
+    }
+
+    /// Record + submit + present one frame. `cam` is the session camera.
+    fn render_frame(&mut self, session: &GameSession) -> Result<bool, String> {
+        let device = &self.ctx.device;
+        let dbg = std::env::var("MC_C4_DEBUG").is_ok();
+        if dbg {
+            eprintln!("[c4debug] render: waiting fence");
+        }
+        // wait for the previous frame (single slot)
+        vk_res(device.wait_for_fences(&[self.fence], true, u64::MAX), "wait fence")?;
+        vk_res(device.reset_fences(&[self.fence]), "reset fence")?;
+
+        // acquire
+        let acquired = device
+            .acquire_next_image(self.swapchain.handle, u64::MAX, self.image_available, vk::Fence::null())
+            .map_err(|e| format!("acquire_next_image: {e:?}"))?;
+        let index = acquired.value;
+        if acquired.suboptimal {
+            self.recreate()?;
+            return Ok(false); // skip this frame, next one draws at the new size
+        }
+        self.last_presented_index = Some(index);
+        if dbg {
+            eprintln!("[c4debug] render: acquired image {index}");
+        }
+
+        // camera UBO
+        let cam = session_camera(session);
+        let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
+        let ubo_data = camera_ubo_bytes(&cam, aspect);
+        upload_host(device, self.ubo_mem, &ubo_data)?;
+
+        // record
+        vk_res(self.cmd.reset(vk::CommandBufferResetFlags::empty()), "cmd.reset")?;
+        vk_res(
+            self.cmd.begin(&vk::CommandBufferBeginInfo {
+                flags: vk::CommandBufferUsageFlags::OneTimeSubmit,
+                ..Default::default()
+            }),
+            "cmd.begin",
+        )?;
+        let clears = [
+            vk::ClearValue { color: vk::ClearColorValue { float32: CLEAR_COLOR } },
+            vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+            },
+        ];
+        let rp_begin = vk::RenderPassBeginInfo {
+            render_pass: self.render_pass,
+            framebuffer: self.framebuffers[index as usize],
+            render_area: vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain.extent,
+            },
+            clear_value_count: clears.len() as u32,
+            clear_values: clears.as_ptr(),
+            ..Default::default()
+        };
+        self.cmd.begin_render_pass(&rp_begin, vk::SubpassContents::Inline);
+        if self.index_count > 0 {
+            self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.block.pipeline);
+            self.cmd.bind_descriptor_sets(
+                vk::PipelineBindPoint::Graphics,
+                self.block.pipeline_layout,
+                0,
+                &[self.desc_set],
+                &[],
+            );
+            self.cmd.bind_vertex_buffers(0, &[self.vbo], &[0]);
+            self.cmd.bind_index_buffer(self.ibo, 0, vk::IndexType::Uint32);
+            self.cmd.draw_indexed(self.index_count as u32, 1, 0, 0, 0);
+        }
+        if self.hud_index_count > 0 {
+            self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.hud.pipeline);
+            self.cmd.bind_vertex_buffers(0, &[self.hud_vbo], &[0]);
+            self.cmd.bind_index_buffer(self.hud_ibo, 0, vk::IndexType::Uint32);
+            self.cmd.draw_indexed(self.hud_index_count as u32, 1, 0, 0, 0);
+        }
+        self.cmd.end_render_pass();
+        vk_res(self.cmd.end(), "cmd.end")?;
+
+        // submit
+        let waits = [self.image_available];
+        let stages = [vk::PipelineStageFlags::ColorAttachmentOutput];
+        let signals = [self.render_finished];
+        let handles = [self.cmd.handle()];
+        let submit = vk::SubmitInfo {
+            wait_semaphore_count: 1,
+            wait_semaphores: waits.as_ptr(),
+            wait_dst_stage_mask: stages.as_ptr(),
+            signal_semaphore_count: 1,
+            signal_semaphores: signals.as_ptr(),
+            command_buffer_count: 1,
+            command_buffers: handles.as_ptr(),
+            ..Default::default()
+        };
+        vk_res(self.ctx.present_queue.submit(&[submit], self.fence), "submit")?;
+        if dbg {
+            eprintln!("[c4debug] render: submitted");
+        }
+
+        // present
+        let chains = [self.swapchain.handle];
+        let idxs = [index];
+        let pi = vk::PresentInfoKHR {
+            wait_semaphore_count: 1,
+            wait_semaphores: waits2_ptr(&signals),
+            swapchain_count: 1,
+            swapchains: chains.as_ptr(),
+            image_indices: idxs.as_ptr(),
+            ..Default::default()
+        };
+        match self.ctx.present_queue.present(&pi) {
+            Ok(()) => {
+                if dbg {
+                    eprintln!("[c4debug] render: presented");
+                }
+                Ok(true)
+            }
+            Err(vk::Error::SuboptimalKHR) | Err(vk::Error::OutOfDateKHR) => {
+                self.recreate()?;
+                Ok(true)
+            }
+            Err(e) => Err(format!("present: {e:?}")),
+        }
+    }
+
+    /// Copy the last presented swapchain image to a PNG (BGRA→RGBA + row
+    /// flip, same orientation as the C3-4 offscreen readback). Requires the
+    /// `TransferSrc` swapchain usage (rhi.rs requests it when supported).
+    fn save_screenshot(&self, index: u32, path: &Path) -> Result<usize, String> {
+        let width = self.swapchain.extent.width;
+        let height = self.swapchain.extent.height;
+        let readback_size = (width as u64) * (height as u64) * 4;
+        let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+        let (readback, readback_mem) = make_buffer(
+            &self.ctx.device,
+            &self.ctx.physical_device,
+            readback_size,
+            vk::BufferUsageFlags::TransferDst,
+            host,
+        )?;
+        let mut cbs = [vk::CommandBuffer::null()];
+        vk_res(
+            unsafe {
+                self.ctx.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo {
+                        command_pool: self.ctx.command_pool,
+                        level: vk::CommandBufferLevel::Primary,
+                        command_buffer_count: 1,
+                        ..Default::default()
+                    },
+                    &mut cbs,
+                )
+            },
+            "allocate screenshot cmd",
+        )?;
+        let cmd = cbs[0];
+        vk_res(
+            cmd.begin(&vk::CommandBufferBeginInfo {
+                flags: vk::CommandBufferUsageFlags::OneTimeSubmit,
+                ..Default::default()
+            }),
+            "screenshot cmd.begin",
+        )?;
+        cmd.pipeline_barrier(
+            vk::PipelineStageFlags::ColorAttachmentOutput,
+            vk::PipelineStageFlags::Transfer,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::empty(),
+                dst_access_mask: vk::AccessFlags::TransferRead,
+                old_layout: vk::ImageLayout::PresentSrcKHR,
+                new_layout: vk::ImageLayout::TransferSrcOptimal,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: self.swapchain.images[index as usize],
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::Color,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            }],
+        );
+        cmd.copy_image_to_buffer(
+            self.swapchain.images[index as usize],
+            vk::ImageLayout::TransferSrcOptimal,
+            readback,
+            &[vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::Color,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D { width, height, depth: 1 },
+                ..Default::default()
+            }],
+        );
+        vk_res(cmd.end(), "screenshot cmd.end")?;
+        let fence = vk_res(
+            self.ctx
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None),
+            "screenshot fence",
+        )?;
+        let handles = [cmd.handle()];
+        let submit = vk::SubmitInfo {
+            command_buffer_count: 1,
+            command_buffers: handles.as_ptr(),
+            ..Default::default()
+        };
+        vk_res(
+            self.ctx.present_queue.submit(&[submit], fence),
+            "screenshot submit",
+        )?;
+        vk_res(
+            self.ctx.device.wait_for_fences(&[fence], true, u64::MAX),
+            "screenshot wait",
+        )?;
+        unsafe { self.ctx.device.destroy_fence(fence, None) };
+
+        let ptr = vk_res(
+            self.ctx
+                .device
+                .map_memory(readback_mem, 0, readback_size, vk::MemoryMapFlags::empty()),
+            "map screenshot readback",
+        )?;
+        let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), readback_size as usize) };
+        let mut rgba = vec![0u8; readback_size as usize];
+        // Same orientation fix as frame.rs (pinned by `world_up_maps_to_image_top`).
+        for y in 0..height {
+            let src_y = height - 1 - y;
+            for x in 0..width {
+                let s = ((src_y * width + x) * 4) as usize;
+                let d = ((y * width + x) * 4) as usize;
+                rgba[d] = bgra[s + 2];
+                rgba[d + 1] = bgra[s + 1];
+                rgba[d + 2] = bgra[s];
+                rgba[d + 3] = bgra[s + 3];
+            }
+        }
+        self.ctx.device.unmap_memory(readback_mem);
+        let clear = [
+            (CLEAR_COLOR[0] * 255.0) as u8,
+            (CLEAR_COLOR[1] * 255.0) as u8,
+            (CLEAR_COLOR[2] * 255.0) as u8,
+        ];
+        let painted = rgba
+            .chunks_exact(4)
+            .filter(|px| {
+                (px[0] as i32 - clear[0] as i32).abs() > 6
+                    || (px[1] as i32 - clear[1] as i32).abs() > 6
+                    || (px[2] as i32 - clear[2] as i32).abs() > 6
+            })
+            .count();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+        }
+        let img = image::RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| "screenshot buffer size mismatch".to_string())?;
+        img.save(path).map_err(|e| format!("save png: {e}"))?;
+
+        unsafe {
+            self.ctx
+                .device
+                .free_command_buffers(self.ctx.command_pool, &[cmd.handle()]);
+            self.ctx.device.destroy_buffer(readback, None);
+            self.ctx.device.free_memory(readback_mem, None);
+        }
+        Ok(painted)
+    }
+}
+
+/// `PresentInfoKHR.wait_semaphores` needs its own array (the submit `signals`
+/// array is moved — keep a stable borrow).
+fn waits2_ptr(signals: &[vk::Semaphore]) -> *const vk::Semaphore {
+    signals.as_ptr()
+}
+
+/// The session's FPS camera (frame.rs's eye/target `Camera`, vanilla FOV 70).
+fn session_camera(session: &GameSession) -> Camera {
+    let (eye, target) = session.camera_eye_target();
+    Camera {
+        eye,
+        target,
+        fov_y_deg: 70.0,
+        near: 0.05,
+        far: 512.0,
+    }
+}
+
+/// The winit application driving the windowed session.
+struct PlayApp {
+    session: GameSession,
+    cfg: PlayConfig,
+    state: Option<GpuState>,
+    mouse_grabbed: bool,
+    debug_title: bool,
+    last_tick: Instant,
+    tick_accum_ms: f64,
+    frames_done: u64,
+    recreations: u64,
+    fps_counter: u64,
+    fps_mark: Instant,
+    fps: u64,
+    stats: RunStats,
+    stop_net: Arc<AtomicBool>,
+    net_packets: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PlayApp {
+    fn toggle_grab(&mut self) {
+        if let Some(ws) = &self.state {
+            if self.mouse_grabbed {
+                let _ = ws.window.set_cursor_grab(CursorGrabMode::None);
+                ws.window.set_cursor_visible(true);
+                self.mouse_grabbed = false;
+            } else {
+                let grabbed = ws
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .or_else(|_| ws.window.set_cursor_grab(CursorGrabMode::Locked));
+                if grabbed.is_ok() {
+                    ws.window.set_cursor_visible(false);
+                    self.mouse_grabbed = true;
+                }
+            }
+        }
+    }
+
+    fn init_gpu(window: &Arc<Window>) -> Result<GpuState, String> {
+        let ctx = vulkan_context_new(window).map_err(|e| format!("VulkanContext: {e:?}"))?;
+        let swapchain = Swapchain::new(&ctx, window.inner_size().width.max(1), window.inner_size().height.max(1))
+            .map_err(|e| format!("Swapchain: {e:?}"))?;
+        let render_pass = create_render_pass(&ctx.device).map_err(|e| format!("render pass: {e:?}"))?;
+        let block = BlockPipeline::new(&ctx.device, render_pass, swapchain.extent.width, swapchain.extent.height)
+            .map_err(|e| format!("block pipeline: {e:?}"))?;
+        let hud = HudPipeline::new(&ctx.device, render_pass, swapchain.extent.width, swapchain.extent.height)
+            .map_err(|e| format!("hud pipeline: {e:?}"))?;
+
+        // ── atlas upload (one-time command buffer) ──
+        let dbg = std::env::var("MC_C4_DEBUG").is_ok();
+        let step = |name: &str| {
+            if dbg {
+                eprintln!("[c4debug] init: {name}");
+            }
+        };
+        step("ctx/swapchain/pipelines done");
+        let atlas = Atlas::generate();
+        let (atlas_image, atlas_mem) = make_image(
+            &ctx.device,
+            &ctx.physical_device,
+            ATLAS_PX,
+            ATLAS_PX,
+            vk::Format::R8G8B8A8Unorm,
+            vk::ImageUsageFlags::TransferDst | vk::ImageUsageFlags::Sampled,
+        )?;
+        let atlas_view = make_image_view(
+            &ctx.device,
+            atlas_image,
+            vk::Format::R8G8B8A8Unorm,
+            vk::ImageAspectFlags::Color,
+        )?;
+        let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+        let (staging, staging_mem) = make_buffer(
+            &ctx.device,
+            &ctx.physical_device,
+            atlas.rgba.len() as u64,
+            vk::BufferUsageFlags::TransferSrc,
+            host,
+        )?;
+        upload_host(&ctx.device, staging_mem, &atlas.rgba)?;
+        let mut cbs = [vk::CommandBuffer::null()];
+        vk_res(
+            unsafe {
+                ctx.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo {
+                        command_pool: ctx.command_pool,
+                        level: vk::CommandBufferLevel::Primary,
+                        command_buffer_count: 1,
+                        ..Default::default()
+                    },
+                    &mut cbs,
+                )
+            },
+            "allocate atlas cmd",
+        )?;
+        let cmd = cbs[0];
+        vk_res(
+            cmd.begin(&vk::CommandBufferBeginInfo {
+                flags: vk::CommandBufferUsageFlags::OneTimeSubmit,
+                ..Default::default()
+            }),
+            "atlas cmd.begin",
+        )?;
+        let atlas_barrier = |old, new, src, dst| vk::ImageMemoryBarrier {
+            src_access_mask: src,
+            dst_access_mask: dst,
+            old_layout: old,
+            new_layout: new,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: atlas_image,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::Color,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            ..Default::default()
+        };
+        cmd.pipeline_barrier(
+            vk::PipelineStageFlags::TopOfPipe,
+            vk::PipelineStageFlags::Transfer,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[atlas_barrier(
+                vk::ImageLayout::Undefined,
+                vk::ImageLayout::TransferDstOptimal,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TransferWrite,
+            )],
+        );
+        cmd.copy_buffer_to_image(
+            staging,
+            atlas_image,
+            vk::ImageLayout::TransferDstOptimal,
+            &[vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::Color,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D { width: ATLAS_PX, height: ATLAS_PX, depth: 1 },
+                ..Default::default()
+            }],
+        );
+        cmd.pipeline_barrier(
+            vk::PipelineStageFlags::Transfer,
+            vk::PipelineStageFlags::FragmentShader,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[atlas_barrier(
+                vk::ImageLayout::TransferDstOptimal,
+                vk::ImageLayout::ShaderReadOnlyOptimal,
+                vk::AccessFlags::TransferWrite,
+                vk::AccessFlags::ShaderRead,
+            )],
+        );
+        vk_res(cmd.end(), "atlas cmd.end")?;
+        let upload_fence = vk_res(
+            ctx.device.create_fence(&vk::FenceCreateInfo::default(), None),
+            "atlas fence",
+        )?;
+        let handles = [cmd.handle()];
+        let submit = vk::SubmitInfo {
+            command_buffer_count: 1,
+            command_buffers: handles.as_ptr(),
+            ..Default::default()
+        };
+        vk_res(ctx.present_queue.submit(&[submit], upload_fence), "atlas submit")?;
+        vk_res(ctx.device.wait_for_fences(&[upload_fence], true, u64::MAX), "atlas wait")?;
+        step("atlas uploaded");
+        unsafe {
+            ctx.device.destroy_fence(upload_fence, None);
+            ctx.device.destroy_buffer(staging, None);
+            ctx.device.free_memory(staging_mem, None);
+            ctx.device.free_command_buffers(ctx.command_pool, &[cmd.handle()]);
+        }
+
+        // ── sampler + descriptor set (E51's three bindings) ──
+        let sampler = vk_res(
+            ctx.device.create_sampler(
+                &vk::SamplerCreateInfo {
+                    mag_filter: vk::Filter::Nearest,
+                    min_filter: vk::Filter::Nearest,
+                    mipmap_mode: vk::SamplerMipmapMode::Nearest,
+                    address_mode_u: vk::SamplerAddressMode::ClampToEdge,
+                    address_mode_v: vk::SamplerAddressMode::ClampToEdge,
+                    address_mode_w: vk::SamplerAddressMode::ClampToEdge,
+                    anisotropy_enable: vk::FALSE,
+                    max_anisotropy: 1.0,
+                    compare_enable: vk::FALSE,
+                    compare_op: vk::CompareOp::Always,
+                    min_lod: 0.0,
+                    max_lod: 0.0,
+                    border_color: vk::BorderColor::FloatTransparentBlack,
+                    unnormalized_coordinates: vk::FALSE,
+                    ..Default::default()
+                },
+                None,
+            ),
+            "create_sampler",
+        )?;
+        let pool_sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SampledImage, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::Sampler, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UniformBuffer, descriptor_count: 1 },
+        ];
+        let desc_pool = vk_res(
+            ctx.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo {
+                    max_sets: 1,
+                    pool_size_count: pool_sizes.len() as u32,
+                    pool_sizes: pool_sizes.as_ptr(),
+                    ..Default::default()
+                },
+                None,
+            ),
+            "create_descriptor_pool",
+        )?;
+        let set_layouts = [block.descriptor_set_layout];
+        let mut sets = [vk::DescriptorSet::null()];
+        vk_res(
+            ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo {
+                    descriptor_pool: desc_pool,
+                    descriptor_set_count: 1,
+                    set_layouts: set_layouts.as_ptr(),
+                    ..Default::default()
+                },
+                &mut sets,
+            ),
+            "allocate_descriptor_sets",
+        )?;
+
+        // ── frame-in-flight resources (single slot) ──
+        let image_available = vk_res(
+            ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
+            "image_available",
+        )?;
+        let render_finished = vk_res(
+            ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
+            "render_finished",
+        )?;
+        let fence = vk_res(
+            ctx.device.create_fence(
+                // Signaled: the very first wait_for_fences must not block
+                // forever (the fence has no in-flight submit yet — the
+                // classic first-frame deadlock, caught by the --frames run).
+                &vk::FenceCreateInfo {
+                    flags: vk::FenceCreateFlags::Signaled,
+                    ..Default::default()
+                },
+                None,
+            ),
+            "frame fence",
+        )?;
+        let mut frame_cbs = [vk::CommandBuffer::null()];
+        vk_res(
+            unsafe {
+                ctx.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo {
+                        command_pool: ctx.command_pool,
+                        level: vk::CommandBufferLevel::Primary,
+                        command_buffer_count: 1,
+                        ..Default::default()
+                    },
+                    &mut frame_cbs,
+                )
+            },
+            "allocate frame cmd",
+        )?;
+        let (ubo, ubo_mem) = make_buffer(
+            &ctx.device,
+            &ctx.physical_device,
+            CAMERA_UBO_BYTES as u64,
+            vk::BufferUsageFlags::UniformBuffer,
+            host,
+        )?;
+        step("frame slot resources allocated");
+        let image_info = vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: atlas_view,
+            image_layout: vk::ImageLayout::ShaderReadOnlyOptimal,
+        };
+        let sampler_info = vk::DescriptorImageInfo {
+            sampler,
+            image_view: vk::ImageView::null(),
+            image_layout: vk::ImageLayout::Undefined,
+        };
+        let buffer_info = vk::DescriptorBufferInfo {
+            buffer: ubo,
+            offset: 0,
+            range: CAMERA_UBO_BYTES as u64,
+        };
+        let writes = [
+            vk::WriteDescriptorSet {
+                dst_set: sets[0],
+                dst_binding: 0,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::SampledImage,
+                image_info: &image_info,
+                ..Default::default()
+            },
+            vk::WriteDescriptorSet {
+                dst_set: sets[0],
+                dst_binding: 1,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::Sampler,
+                image_info: &sampler_info,
+                ..Default::default()
+            },
+            vk::WriteDescriptorSet {
+                dst_set: sets[0],
+                dst_binding: 2,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::UniformBuffer,
+                buffer_info: &buffer_info,
+                ..Default::default()
+            },
+        ];
+        ctx.device.update_descriptor_sets(&writes, &[]);
+
+        // ── initial (empty) mesh + hud buffers ──
+        let (vbo, vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
+        let (ibo, ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
+        let (hud_vbo, hud_vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
+        let (hud_ibo, hud_ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
+        step("init complete");
+
+        Ok(GpuState {
+            window: window.clone(),
+            ctx,
+            swapchain,
+            render_pass,
+            block,
+            hud,
+            framebuffers: Vec::new(),
+            atlas_image,
+            atlas_view,
+            atlas_mem,
+            sampler,
+            desc_pool,
+            desc_set: sets[0],
+            image_available,
+            render_finished,
+            fence,
+            cmd: frame_cbs[0],
+            ubo,
+            ubo_mem,
+            vbo,
+            vbo_mem,
+            ibo,
+            ibo_mem,
+            index_count: 0,
+            hud_vbo,
+            hud_vbo_mem,
+            hud_ibo,
+            hud_ibo_mem,
+            hud_index_count: 0,
+            hud_dirty: true,
+            hud_slot: 0,
+            last_cam_chunk: (i32::MAX, i32::MAX),
+            last_presented_index: None,
+        })
+    }
+}
+
+impl ApplicationHandler for PlayApp {
+    fn resumed(&mut self, elwt: &ActiveEventLoop) {
+        let attrs = Window::default_attributes()
+            .with_title("mc_client 26.3 — C4 windowed session")
+            .with_inner_size(LogicalSize::new(self.cfg.width, self.cfg.height));
+        let window = match elwt.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("create_window failed: {e}");
+                elwt.exit();
+                return;
+            }
+        };
+        match Self::init_gpu(&window) {
+            Ok(mut ws) => {
+                if std::env::var("MC_C4_DEBUG").is_ok() {
+                    eprintln!("[c4debug] gpu init ok: {}", ws.ctx.gpu_name);
+                }
+                if let Err(e) = ws.create_framebuffers() {
+                    eprintln!("framebuffers failed: {e}");
+                    elwt.exit();
+                    return;
+                }
+                if let Err(e) = ws.rebuild_mesh(&self.session) {
+                    eprintln!("initial mesh failed: {e}");
+                    elwt.exit();
+                    return;
+                }
+                if std::env::var("MC_C4_DEBUG").is_ok() {
+                    eprintln!("[c4debug] initial mesh ok: {} indices", ws.index_count);
+                }
+                self.state = Some(ws);
+            }
+            Err(e) => {
+                eprintln!("GPU init failed: {e}");
+                elwt.exit();
+                return;
+            }
+        }
+        self.last_tick = Instant::now();
+        self.fps_mark = Instant::now();
+        self.toggle_grab();
+    }
+
+    fn window_event(&mut self, elwt: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        let Some(ws) = self.state.as_mut() else { return };
+        if window_id != ws.window.id() {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                elwt.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let Err(e) = ws.recreate() {
+                        eprintln!("swapchain recreate failed: {e}");
+                        elwt.exit();
+                    }
+                    self.recreations += 1;
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.session.input.clear_keys();
+                if self.mouse_grabbed {
+                    self.toggle_grab();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed
+                    && matches!(button, winit::event::MouseButton::Left)
+                    && !self.mouse_grabbed
+                {
+                    self.toggle_grab();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let inp = &mut self.session.input;
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::KeyW) => inp.forward = event.state == ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::KeyS) => inp.back = event.state == ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::KeyA) => inp.left = event.state == ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::KeyD) => inp.right = event.state == ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::Space) => inp.jump = event.state == ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::ShiftLeft)
+                    | PhysicalKey::Code(KeyCode::ShiftRight) => {
+                        inp.sneak = event.state == ElementState::Pressed
+                    }
+                    PhysicalKey::Code(KeyCode::ControlLeft)
+                    | PhysicalKey::Code(KeyCode::ControlRight) => {
+                        inp.sprint = event.state == ElementState::Pressed
+                    }
+                    PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 0
+                    }
+                    PhysicalKey::Code(KeyCode::Digit2) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 1
+                    }
+                    PhysicalKey::Code(KeyCode::Digit3) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 2
+                    }
+                    PhysicalKey::Code(KeyCode::Digit4) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 3
+                    }
+                    PhysicalKey::Code(KeyCode::Digit5) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 4
+                    }
+                    PhysicalKey::Code(KeyCode::Digit6) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 5
+                    }
+                    PhysicalKey::Code(KeyCode::Digit7) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 6
+                    }
+                    PhysicalKey::Code(KeyCode::Digit8) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 7
+                    }
+                    PhysicalKey::Code(KeyCode::Digit9) if event.state == ElementState::Pressed => {
+                        self.session.selected_slot = 8
+                    }
+                    _ if event.state == ElementState::Pressed => {
+                        // Escape / F3 handled on press only.
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                if self.mouse_grabbed {
+                                    self.toggle_grab();
+                                } else {
+                                    elwt.exit();
+                                }
+                            }
+                            PhysicalKey::Code(KeyCode::F3) => self.debug_title = !self.debug_title,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _elwt: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if self.mouse_grabbed {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                self.session.input.mouse_dx += dx;
+                self.session.input.mouse_dy += dy;
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        let Some(ws) = self.state.as_mut() else { return };
+
+        // fixed 20 TPS physics ticks (look applied per frame, before ticks)
+        let (dx, dy) = self.session.input.drain_mouse();
+        self.session.apply_mouse(dx, dy);
+        let elapsed_ms = self.last_tick.elapsed().as_secs_f64() * 1000.0;
+        self.last_tick = Instant::now();
+        self.tick_accum_ms += elapsed_ms.min(250.0); // clamp catch-up (tab-switch)
+        while self.tick_accum_ms >= TICK_MS as f64 {
+            self.session.tick();
+            self.tick_accum_ms -= TICK_MS as f64;
+        }
+
+        // remesh when the world changed or the camera crossed a chunk border
+        let cam_chunk = (
+            (self.session.player.position.x / 16.0).floor() as i32,
+            (self.session.player.position.z / 16.0).floor() as i32,
+        );
+        let needs_mesh = self.session.world_dirty.swap(false, Ordering::Relaxed)
+            || cam_chunk != ws.last_cam_chunk;
+        if needs_mesh {
+            if let Err(e) = ws.rebuild_mesh(&self.session) {
+                eprintln!("mesh rebuild failed: {e}");
+                elwt.exit();
+                return;
+            }
+            ws.last_cam_chunk = cam_chunk;
+        }
+
+        // HUD geometry (only on slot/size change)
+        ws.hud_slot = self.session.selected_slot;
+        if let Err(e) = ws.update_hud() {
+            eprintln!("hud upload failed: {e}");
+            elwt.exit();
+            return;
+        }
+
+        match ws.render_frame(&self.session) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("frame failed: {e}");
+                elwt.exit();
+                return;
+            }
+        }
+        if std::env::var("MC_C4_DEBUG").is_ok() && self.frames_done < 10 {
+            eprintln!(
+                "[c4debug] frame {} took {} ms (mesh {} idx, hud {} idx, {}x{})",
+                self.frames_done,
+                self.last_tick.elapsed().as_millis(),
+                ws.index_count,
+                ws.hud_index_count,
+                ws.swapchain.extent.width,
+                ws.swapchain.extent.height,
+            );
+        }
+
+        self.frames_done += 1;
+        self.stats.frames_presented = self.frames_done;
+        self.stats.session_ticks = self.session.ticks;
+        self.stats.swapchain_recreations = self.recreations;
+        self.stats.gpu_name = ws.ctx.gpu_name.clone();
+
+        self.fps_counter += 1;
+        if self.debug_title && self.fps_mark.elapsed().as_millis() >= 500 {
+            self.fps = self.fps_counter * 1000 / self.fps_mark.elapsed().as_millis().max(1) as u64;
+            self.fps_counter = 0;
+            self.fps_mark = Instant::now();
+            let p = &self.session.player.position;
+            let world = self.session.world.lock().unwrap();
+            let title = format!(
+                "mc_client 26.3 | {} fps | xyz {:.2}/{:.2}/{:.2} | chunk ({}, {}) | chunks {} | yaw {:.1} pitch {:.1} | ticks {}",
+                self.fps,
+                p.x, p.y, p.z,
+                cam_chunk.0, cam_chunk.1,
+                world.chunk_count(),
+                self.session.yaw, self.session.pitch,
+                self.session.ticks,
+            );
+            ws.window.set_title(&title);
+        }
+
+        if let Some(target) = self.cfg.frames {
+            // mid-run readback diagnosis: capture right after present on
+            // frame 10, plus an offscreen replay of the same camera, to tell
+            // apart "swapchain readback broken" from "draws broken".
+            if std::env::var("MC_C4_DEBUG").is_ok() && self.frames_done == 10 {
+                if let Some(idx) = ws.last_presented_index {
+                    match ws.save_screenshot(idx, Path::new("work/c4_frame10.png")) {
+                        Ok(n) => eprintln!("[c4debug] frame10 readback painted={n}"),
+                        Err(e) => eprintln!("[c4debug] frame10 readback failed: {e}"),
+                    }
+                }
+                let cam = session_camera(&self.session);
+                let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
+                let (mesh, _) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
+                match crate::renderer::frame::render_rgba(&mesh.vertices, &mesh.indices, 256, 192, &cam) {
+                    Ok((rf, _rgba)) => eprintln!("[c4debug] offscreen replay painted={} quads={}", rf.painted_pixels, rf.quads),
+                    Err(e) => eprintln!("[c4debug] offscreen replay failed: {e}"),
+                }
+            }
+            if self.frames_done >= target {
+                elwt.exit();
+                return;
+            }
+        }
+        ws.window.request_redraw();
+    }
+
+    fn exiting(&mut self, _elwt: &ActiveEventLoop) {
+        self.stop_net.store(true, Ordering::Relaxed);
+        if let Some(ws) = &self.state {
+            let _ = ws.ctx.device.wait_idle();
+            // Decisive evidence pair: swapchain readback vs the proven C3-4
+            // offscreen path, same camera, same moment.
+            let cam = session_camera(&self.session);
+            let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
+            let (mesh, used) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
+            eprintln!(
+                "[c4debug] exit: cam at {:?}/{:?}, {} chunks survived, {} indices",
+                cam.eye, cam.target, used, mesh.indices.len()
+            );
+            if let Ok((rf, rgba)) = crate::renderer::frame::render_rgba(
+                &mesh.vertices,
+                &mesh.indices,
+                ws.swapchain.extent.width,
+                ws.swapchain.extent.height,
+                &cam,
+            ) {
+                let img = image::RgbaImage::from_raw(rf.width, rf.height, rgba).unwrap();
+                let _ = img.save("work/c4_offscreen.png");
+                eprintln!("[c4debug] exit offscreen replay painted={}", rf.painted_pixels);
+            }
+            if let (Some(path), Some(index)) = (&self.cfg.screenshot_path, ws.last_presented_index) {
+                match ws.save_screenshot(index, path) {
+                    Ok(painted) => {
+                        self.stats.screenshot = Some(path.clone());
+                        self.stats.painted_pixels = painted;
+                        println!(
+                            "screenshot             : {} ({} painted pixels)",
+                            path.display(),
+                            painted
+                        );
+                    }
+                    Err(e) => eprintln!("screenshot failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// Run the windowed session to completion. `net_packets` counts packets the
+/// background net thread received (for the caller's acceptance output).
+pub fn run_windowed(
+    session: GameSession,
+    cfg: PlayConfig,
+    stop_net: Arc<AtomicBool>,
+    net_packets: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<RunStats, String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
+    let mut app = PlayApp {
+        session,
+        cfg,
+        state: None,
+        mouse_grabbed: false,
+        debug_title: false,
+        last_tick: Instant::now(),
+        tick_accum_ms: 0.0,
+        frames_done: 0,
+        recreations: 0,
+        fps_counter: 0,
+        fps_mark: Instant::now(),
+        fps: 0,
+        stats: RunStats::default(),
+        stop_net,
+        net_packets,
+    };
+    event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
+    Ok(app.stats)
+}

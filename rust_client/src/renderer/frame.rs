@@ -282,11 +282,11 @@ pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMes
 
 // ── Vulkan resource helpers (pyronyx 0.5.0 native API) ─────────────────────
 
-fn vk_res<T>(r: Result<T, vk::Error>, what: &str) -> Result<T, String> {
+pub(crate) fn vk_res<T>(r: Result<T, vk::Error>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
 }
 
-fn find_memory_type(
+pub(crate) fn find_memory_type(
     physical: &vk::PhysicalDevice,
     type_bits: u32,
     wanted: vk::MemoryPropertyFlags,
@@ -300,7 +300,7 @@ fn find_memory_type(
     Err(format!("no memory type with {wanted:?} (bits {type_bits:#x})"))
 }
 
-fn make_buffer(
+pub(crate) fn make_buffer(
     device: &vk::Device,
     physical: &vk::PhysicalDevice,
     size: u64,
@@ -325,7 +325,7 @@ fn make_buffer(
     Ok((buffer, memory))
 }
 
-fn make_image(
+pub(crate) fn make_image(
     device: &vk::Device,
     physical: &vk::PhysicalDevice,
     width: u32,
@@ -366,7 +366,7 @@ fn make_image(
     Ok((image, memory))
 }
 
-fn make_image_view(
+pub(crate) fn make_image_view(
     device: &vk::Device,
     image: vk::Image,
     format: vk::Format,
@@ -394,7 +394,7 @@ fn make_image_view(
     vk_res(device.create_image_view(&ci, None), "create_image_view")
 }
 
-fn upload_host(device: &vk::Device, memory: vk::DeviceMemory, data: &[u8]) -> Result<(), String> {
+pub(crate) fn upload_host(device: &vk::Device, memory: vk::DeviceMemory, data: &[u8]) -> Result<(), String> {
     let ptr = vk_res(
         device.map_memory(memory, 0, data.len() as u64, vk::MemoryMapFlags::empty()),
         "map_memory",

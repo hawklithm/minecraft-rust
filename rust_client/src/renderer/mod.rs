@@ -9,3 +9,5 @@ pub mod atlas;
 pub mod lighter;
 pub mod mesher;
 pub mod frame;
+pub mod hud;
+pub mod window;

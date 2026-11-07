@@ -236,13 +236,32 @@ impl Swapchain {
         };
 
         let image_count = (caps.min_image_count + 1).clamp(2, caps.max_image_count);
+        // TransferSrc on swapchain images is needed by C4's exit screenshot
+        // (copy the last presented frame to a readback buffer → PNG). Every
+        // desktop GPU exposes it; if a surface doesn't, fall back to
+        // ColorAttachment-only and the screenshot is skipped by the caller.
+        let image_usage = if caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TransferSrc)
+        {
+            vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::TransferSrc
+        } else {
+            vk::ImageUsageFlags::ColorAttachment
+        };
         let create = vk::SwapchainCreateInfoKHR {
             surface: ctx.surface,
             min_image_count: image_count,
             image_format: format.format,
             image_color_space: format.color_space,
             image_extent: extent,
-            image_usage: vk::ImageUsageFlags::ColorAttachment,
+            // pyronyx's Default leaves image_array_layers = 0, which is
+            // invalid — the driver rejects the whole create with an
+            // implementation-defined error (observed: OutOfDeviceMemory on
+            // RTX 2060 SUPER). Same class of bug as E51/E53's
+            // color_write_mask = 0. Vulkan swapchains are always 1 layer
+            // here (no multiview).
+            image_array_layers: 1,
+            image_usage,
             image_sharing_mode: vk::SharingMode::Exclusive,
             pre_transform: if caps
                 .supported_transforms
