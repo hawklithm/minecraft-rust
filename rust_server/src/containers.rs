@@ -196,7 +196,9 @@ fn skip_hashed_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     for _ in 0..removed {
         let _type = p::read_varint(buf, off);
     }
-    Some(Stack { item: Some(holder.wrapping_sub(1)), count })
+    // `HashedStack` carries component *hashes*, not values, so the parsed
+    // stack never has durability information; the value is discarded anyway.
+    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage: 0 })
 }
 
 pub fn decode_click(payload: &[u8]) -> Option<Click> {

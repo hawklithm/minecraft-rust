@@ -29,14 +29,42 @@ pub const INPUT_PICKUP: u32 = 0;
 pub const INPUT_QUICK_MOVE: u32 = 1;
 pub const INPUT_SWAP: u32 = 2;
 
+/// `DataComponents.DAMAGE` component id (`data_components.rs`).
+pub const COMPONENT_DAMAGE: u32 = 3;
+
 /// One `ItemStack` as far as the client cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stack {
     pub item: u32,
     pub count: u32,
+    /// `ItemStack.getDamageValue()` (E71); 0 for a fresh stack.
+    pub damage: u32,
 }
 
 impl Stack {
+    pub fn of(item: u32, count: u32) -> Stack {
+        Stack { item, count, damage: 0 }
+    }
+
+    /// `ItemStack.getMaxDamage()` — the client's own copy of the prototype
+    /// component (the wire only diffs `DAMAGE`).
+    pub fn max_damage(&self) -> u32 {
+        crate::item_damage_data::MAX_DAMAGE
+            .iter()
+            .find(|(id, _)| *id == self.item)
+            .map_or(0, |(_, max)| *max)
+    }
+
+    /// Remaining durability in `0.0..=1.0`, or `None` when the stack is not
+    /// damageable / not damaged (`ItemStack.isDamaged`).
+    pub fn durability(&self) -> Option<f32> {
+        let max = self.max_damage();
+        if max == 0 || self.damage == 0 {
+            return None;
+        }
+        let left = max.saturating_sub(self.damage);
+        Some(left as f32 / max as f32)
+    }
     /// A colour for the item swatch. The client has no item textures (or even
     /// an item registry), so the icon is a deterministic hue per item id.
     pub fn color(&self) -> [f32; 4] {
@@ -223,18 +251,26 @@ fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     }
     let count = p::read_varint(buf, off);
     if count == 0 {
-        return Some(Stack { item: 0, count: 0 });
+        return Some(Stack::of(0, 0));
     }
     let holder = p::read_varint(buf, off);
     let added = p::read_varint(buf, off);
+    let mut damage = 0;
     for _ in 0..added {
-        let _ty = p::read_varint(buf, off);
-        // Component payloads are not modelled; the hash form used by clicks is
-        // the only place they appear and we never decode those.
-        return None;
+        let ty = p::read_varint(buf, off);
+        // `DAMAGE` is `ByteBufCodecs.VAR_INT` (`DataComponents.java:127-129`);
+        // it is the only component the server ever adds, so anything else is a
+        // decode failure rather than a silent guess.
+        if ty != COMPONENT_DAMAGE {
+            return None;
+        }
+        damage = p::read_varint(buf, off);
     }
-    let _removed = p::read_varint(buf, off);
-    Some(Stack { item: holder.wrapping_sub(1), count })
+    let removed = p::read_varint(buf, off);
+    for _ in 0..removed {
+        let _ty = p::read_varint(buf, off);
+    }
+    Some(Stack { item: holder.wrapping_sub(1), count, damage })
 }
 
 fn opt(stack: Stack) -> Option<Stack> {
@@ -482,7 +518,7 @@ mod tests {
     use super::*;
 
     fn stack(item: u32, count: u32) -> Stack {
-        Stack { item, count }
+        Stack::of(item, count)
     }
 
     /// The exact bytes the server writes for a plain stack (ledger E66).
@@ -495,6 +531,67 @@ mod tests {
             p::write_varint(&mut out, 0);
         }
         out
+    }
+
+    /// The exact bytes the server writes for a damaged stack (ledger E71).
+    fn damaged_stack_bytes(item: u32, count: u32, damage: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        p::write_varint(&mut out, count);
+        p::write_varint(&mut out, item + 1);
+        p::write_varint(&mut out, 1); // one added component
+        p::write_varint(&mut out, COMPONENT_DAMAGE);
+        p::write_varint(&mut out, damage);
+        p::write_varint(&mut out, 0);
+        out
+    }
+
+    #[test]
+    fn decodes_the_damage_component() {
+        let bytes = damaged_stack_bytes(1047, 1, 120);
+        // count 1, then holder 1048 as a two-byte varint (0x98 0x08).
+        assert_eq!(&bytes[..3], &[1, 0x98, 0x08]);
+        let mut off = 0;
+        let s = read_stack(&bytes, &mut off).expect("decodes");
+        assert_eq!(s, Stack { item: 1047, count: 1, damage: 120 });
+        assert_eq!(off, bytes.len());
+        // A plain stack still round-trips.
+        let mut off = 0;
+        assert_eq!(read_stack(&stack_bytes(7, 3), &mut off), Some(stack(7, 3)));
+    }
+
+    #[test]
+    fn an_unknown_component_is_rejected_not_guessed() {
+        // `[count][holder][added=1][type=99 …]` — the payload length is unknown,
+        // so decoding must fail instead of silently mis-parsing the rest.
+        let mut bytes = Vec::new();
+        p::write_varint(&mut bytes, 1);
+        p::write_varint(&mut bytes, 8);
+        p::write_varint(&mut bytes, 1);
+        p::write_varint(&mut bytes, 99);
+        p::write_varint(&mut bytes, 7);
+        p::write_varint(&mut bytes, 0);
+        let mut off = 0;
+        assert_eq!(read_stack(&bytes, &mut off), None);
+    }
+
+    #[test]
+    fn durability_fraction_follows_the_prototype_max_damage() {
+        // iron_pickaxe = item 1047, `ToolMaterial.IRON` durability 250.
+        let fresh = Stack { item: 1047, count: 1, damage: 0 };
+        assert_eq!(fresh.max_damage(), 250);
+        assert_eq!(fresh.durability(), None, "a fresh stack shows no bar");
+        let half = Stack { item: 1047, count: 1, damage: 125 };
+        assert_eq!(half.durability(), Some(0.5));
+        let nearly = Stack { item: 1047, count: 1, damage: 249 };
+        let left = nearly.durability().unwrap();
+        assert!((left - 0.004).abs() < 1e-6, "{left}");
+        // A non-damageable item has no maximum at all.
+        let dirt = Stack::of(55, 64);
+        assert_eq!(dirt.max_damage(), 0);
+        assert_eq!(dirt.durability(), None);
+        // Golden tools are the fragile ones (32).
+        let gold = Stack { item: 1042, count: 1, damage: 1 };
+        assert_eq!(gold.max_damage(), 32);
     }
 
     #[test]

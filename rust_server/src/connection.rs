@@ -1571,6 +1571,25 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         // E66: `give <item> [count]` — the vanilla `GiveCommand` reduced to
         // "put it in every online inventory" (the probe uses it to exercise the
         // inventory wire without a creative client).
+        // E71: `damage <n>` — wear the selected stack of every online player.
+        // A test hook for the durability bar: mining 32 blocks through the
+        // window harness is not feasible, but the wire path (CB 19 with the
+        // DAMAGE component) is exactly the same one.
+        "damage" => {
+            let amount: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.inventories.is_empty() {
+                return "No player is online".into();
+            }
+            let keys: Vec<u64> = w.inventories.keys().copied().collect();
+            let mut broke = 0;
+            for k in &keys {
+                if w.hurt_held_tool(*k, amount).is_some() {
+                    broke += 1;
+                }
+            }
+            format!("Damaged the held item by {} ({} broke)", amount, broke)
+        }
         "give" => {
             let name = parts.get(1).copied().unwrap_or("");
             let count: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);

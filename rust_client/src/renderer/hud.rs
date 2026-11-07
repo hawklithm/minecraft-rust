@@ -369,9 +369,10 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
-    /// E68: the nine hotbar stacks (`(item id, count)`), drawn as colour
-    /// swatches because the client has no item textures.
-    pub hotbar: Vec<Option<(u32, u32)>>,
+    /// E68: the nine hotbar stacks (`(item id, count, damage)`), drawn as colour
+    /// swatches because the client has no item textures. `damage` feeds the E71
+    /// durability bar.
+    pub hotbar: Vec<Option<(u32, u32, u32)>>,
     /// E68: an open container window (chest / hopper), `None` when closed.
     pub window: Option<WindowPanel>,
     /// Cursor position in screen pixels (for the hover highlight + carried item).
@@ -389,8 +390,8 @@ pub struct WindowPanel {
     /// Container slots (27 for a chest, 5 for a hopper).
     pub container_slots: usize,
     /// Menu slots in wire order (container… then the 36 player slots).
-    pub slots: Vec<Option<(u32, u32)>>,
-    pub carried: Option<(u32, u32)>,
+    pub slots: Vec<Option<(u32, u32, u32)>>,
+    pub carried: Option<(u32, u32, u32)>,
 }
 
 impl Default for HudState {
@@ -663,14 +664,14 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 /// Colour of an item swatch (see `inventory::Stack::color` — the client has no
 /// item textures, so the icon is a deterministic hue per item id).
 fn item_color(item: u32) -> [f32; 4] {
-    crate::inventory::Stack { item, count: 1 }.color()
+    crate::inventory::Stack::of(item, 1).color()
 }
 
 /// One slot: background, optional swatch, optional count, optional highlight.
 fn draw_slot(
     out: &mut (Vec<HudVertex>, Vec<u32>),
     rect: (f32, f32, f32, f32),
-    stack: Option<(u32, u32)>,
+    stack: Option<(u32, u32, u32)>,
     bg: [f32; 4],
     highlight: bool,
     w: u32,
@@ -678,7 +679,7 @@ fn draw_slot(
 ) {
     let (x0, y0, x1, y1) = rect;
     push_quad(out, x0, y0, x1, y1, bg, w, h);
-    if let Some((item, count)) = stack {
+    if let Some((item, count, damage)) = stack {
         if count > 0 {
             let pad = 6.0;
             push_quad(out, x0 + pad, y0 + pad, x1 - pad, y1 - pad, item_color(item), w, h);
@@ -690,6 +691,19 @@ fn draw_slot(
                 push_text(out, x1 - tw - 3.0, y1 - 13.0, &label, 1.5,
                           [1.0, 1.0, 1.0, 0.98], w, h);
             }
+            // E71 durability bar: 13×2 px above the count, hue red→green with
+            // the remaining fraction (`ItemStack.isDamaged` gates it).
+            let stack_ref = crate::inventory::Stack { item, count, damage };
+            if let Some(left) = stack_ref.durability() {
+                let bar_w = 13.0;
+                let (bx0, by) = (x0 + 3.0, y1 - 5.0);
+                push_quad(out, bx0, by, bx0 + bar_w, by + 2.0, [0.0, 0.0, 0.0, 0.85], w, h);
+                let filled = (bar_w * left).round().max(1.0);
+                // `Mth.hsvToRgb(remaining/3, 1, 1)`: red at 0, green at full.
+                let hue = left / 3.0;
+                let (r, g, b) = hsv_to_rgb(hue, 1.0, 1.0);
+                push_quad(out, bx0, by, bx0 + filled, by + 1.0, [r, g, b, 0.95], w, h);
+            }
         }
     }
     if highlight {
@@ -699,6 +713,24 @@ fn draw_slot(
         push_quad(out, x0, y1 - t, x1, y1, c, w, h);
         push_quad(out, x0, y0, x0 + t, y1, c, w, h);
         push_quad(out, x1 - t, y0, x1, y1, c, w, h);
+    }
+}
+
+/// `Mth.hsvToRgb(h, 1, 1)` for the durability bar hue sweep.
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h = (h.fract() * 6.0).max(0.0);
+    let i = h.floor();
+    let f = h - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i as i32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
     }
 }
 
@@ -742,7 +774,7 @@ fn draw_window(
                       [0.35, 0.35, 0.38, 0.9], w, h);
         }
     }
-    if let Some((item, count)) = panel.carried {
+    if let Some((item, count, damage)) = panel.carried {
         let s = 32.0;
         let (cx, cy) = cursor;
         push_quad(out, cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0,
@@ -750,6 +782,15 @@ fn draw_window(
         if count > 1 {
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
                       1.5, [1.0, 1.0, 1.0, 0.98], w, h);
+        }
+        let carried = crate::inventory::Stack { item, count, damage };
+        if let Some(left) = carried.durability() {
+            let bar_w = 26.0;
+            let (bx0, by) = (cx - bar_w / 2.0, cy + s / 2.0 - 5.0);
+            push_quad(out, bx0, by, bx0 + bar_w, by + 3.0, [0.0, 0.0, 0.0, 0.85], w, h);
+            let (r, g, b) = hsv_to_rgb(left / 3.0, 1.0, 1.0);
+            push_quad(out, bx0, by, bx0 + (bar_w * left).round().max(1.0), by + 1.5,
+                      [r, g, b, 0.95], w, h);
         }
     }
     push_text(out, p.x + 10.0, p.y + p.h + 4.0,

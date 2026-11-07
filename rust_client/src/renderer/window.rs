@@ -852,7 +852,7 @@ impl PlayApp {
             target,
             button_num,
             input,
-            carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count }),
+            carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count, damage: s.damage }),
         );
         self.session.queue_packet(17, payload);
     }
@@ -865,13 +865,14 @@ impl PlayApp {
                 Ok(inv) => inv,
                 Err(_) => return,
             };
-            let hotbar: Vec<Option<(u32, u32)>> =
-                (0..9).map(|i| inv.hotbar(i).map(|s| (s.item, s.count))).collect();
+            let hotbar: Vec<Option<(u32, u32, u32)>> = (0..9)
+                .map(|i| inv.hotbar(i).map(|s| (s.item, s.count, s.damage)))
+                .collect();
             let panel = inv.window.as_ref().map(|w| WindowPanel {
                 title: w.title.clone(),
                 container_slots: w.container_slots(),
-                slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count))).collect(),
-                carried: w.carried.map(|s| (s.item, s.count)),
+                slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count, s.damage))).collect(),
+                carried: w.carried.map(|s| (s.item, s.count, s.damage)),
             });
             (hotbar, inv.selected, panel)
         };

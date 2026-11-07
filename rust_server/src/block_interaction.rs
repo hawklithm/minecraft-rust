@@ -479,6 +479,50 @@ impl BlockWorld {
         true
     }
 
+    /// E71: `ItemStack.hurtAndBreak` on the selected slot — the durability path
+    /// behind `Item#mineBlock`. Returns the item id when the tool broke, so the
+    /// caller can report it.
+    ///
+    /// `processDurabilityChange` short-circuits to 0 for a stack without
+    /// `MAX_DAMAGE` (`ItemStack.java:476-483`); `applyDamage` clamps at
+    /// `getMaxDamage()` and `shrink(1)`s once `isBroken()` is true
+    /// (`ItemStack.java:491-500`). Enchantment-based reductions (Unbreaking)
+    /// are not modelled — see the E71 boundaries.
+    pub fn hurt_held_tool(&mut self, key: u64, amount: u32) -> Option<u32> {
+        if amount == 0 {
+            return None;
+        }
+        let Some(inv) = self.inventories.get_mut(&key) else {
+            return None;
+        };
+        let selected = inv.selected();
+        let stack = inv.slot(selected);
+        let Some(item) = stack.item else {
+            return None;
+        };
+        if stack.count == 0 {
+            return None;
+        }
+        let max = crate::items::item_registry()
+            .by_id(item as usize)
+            .map_or(0, |i| i.max_damage as u32);
+        if max == 0 {
+            return None; // not a damageable item
+        }
+        let damage = stack.damage.saturating_add(amount).min(max);
+        inv.set_slot(selected, crate::inventory::Stack::damaged(item, stack.count, damage));
+        inv.bump_state();
+        if damage >= max {
+            // `applyDamage` → `isBroken()` → `shrink(1)`; tools stack to 1, so
+            // the slot ends up empty.
+            let left = stack.count - 1;
+            inv.set_slot(selected, crate::inventory::Stack::of(item, left));
+            inv.bump_state();
+            return Some(item);
+        }
+        None
+    }
+
     /// One pickup pass (`ItemEntity.tick` → `playerTouch`): age every ground
     /// stack by one tick, then let the nearest player inside
     /// `PICKUP_RADIUS_SQR` collect it (merging into a matching stack or an empty
@@ -1517,6 +1561,15 @@ impl PlayerInteraction {
         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
         world.remove_block_entity(pos);
         let held = self.held_item(world);
+        // `Item#mineBlock` (`Item.java:555-568`): a tool loses `damagePerBlock`
+        // durability for every block whose destroy time is non-zero, whether or
+        // not it was the correct tool.
+        if let (Some(item), Some(key)) = (held, self.player_key) {
+            let per_block = crate::tools::damage_per_block(item);
+            if per_block > 0 && destroy_time_of(block_id) != 0.0 {
+                world.hurt_held_tool(key, per_block);
+            }
+        }
         if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(held, name)) {
             let (bx, by, bz) = pos;
             for d in drops {
@@ -2328,5 +2381,169 @@ mod e70_tests {
         assert!(!it.can_harvest(Some("wooden_pickaxe"), "iron_ore"));
         assert!(it.can_harvest(Some("stone_pickaxe"), "iron_ore"));
         assert_eq!(it.held_item(&w), Some("wooden_pickaxe"));
+    }
+}
+
+/// E71: tool durability — `Tool.damagePerBlock` → `ItemStack.hurtAndBreak`.
+#[cfg(test)]
+mod e71_tests {
+    use super::*;
+    use crate::inventory::Stack;
+
+    fn item_id(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    fn max_damage(name: &str) -> u32 {
+        crate::items::item_registry()
+            .get(name)
+            .map_or(0, |i| i.max_damage as u32)
+    }
+
+    fn hit(pos: Pos, direction: u8, sequence: u32) -> BlockHit {
+        BlockHit {
+            hand: 0,
+            pos,
+            direction,
+            click: (0.5, 1.0, 0.5),
+            inside: false,
+            world_border_hit: false,
+            sequence,
+        }
+    }
+
+    fn world_with(key: u64, stack: Stack) -> BlockWorld {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        let inv = w.join_inventory(key);
+        inv.set_slot(0, stack);
+        inv.dirty = false;
+        w
+    }
+
+    /// Break one block with `it` at `pos` and return the held stack afterwards.
+    fn break_block(it: &mut PlayerInteraction, w: &mut BlockWorld, key: u64, pos: Pos) -> Stack {
+        w.set_block(pos, crate::worldgen::STONE);
+        let action = |a: Action, seq: u32| PlayerAction {
+            action: a,
+            pos,
+            direction: DIR_UP,
+            sequence: seq,
+        };
+        it.handle_player_action(w, action(Action::StartDestroyBlock, 1));
+        // 160 ticks covers even a bare hand on stone (150), and `tick` never
+        // auto-breaks, so the STOP below is what removes the block.
+        for _ in 0..160 {
+            it.tick(w);
+        }
+        it.handle_player_action(w, action(Action::StopDestroyBlock, 2));
+        assert_eq!(w.block(pos), Some(crate::worldgen::AIR), "stone broke");
+        w.inventories[&key].slot(0)
+    }
+
+    #[test]
+    fn every_broken_block_costs_one_durability() {
+        let key = 31;
+        let mut w = world_with(key, Stack::of(item_id("iron_pickaxe"), 1));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        for expected in [1u32, 2, 3] {
+            let stack = break_block(&mut it, &mut w, key, (5, 70, 5));
+            assert_eq!(stack.item, Some(item_id("iron_pickaxe")));
+            assert_eq!(stack.count, 1);
+            assert_eq!(stack.damage, expected, "one point per block");
+        }
+    }
+
+    #[test]
+    fn a_tool_disappears_when_the_last_point_is_spent() {
+        let key = 32;
+        let max = max_damage("wooden_pickaxe");
+        assert_eq!(max, 59, "ToolMaterial.WOOD durability");
+        let mut w = world_with(key, Stack::damaged(item_id("wooden_pickaxe"), 1, max - 1));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        let stack = break_block(&mut it, &mut w, key, (5, 70, 5));
+        // `isBroken()` -> `shrink(1)`; tools stack to 1 so the slot is empty.
+        assert!(stack.is_empty(), "the pickaxe broke: {stack:?}");
+        // A bare hand can still break dirt, it just takes 15 ticks.
+        w.set_block((6, 70, 5), crate::worldgen::DIRT);
+        let action = |a: Action, seq: u32| PlayerAction {
+            action: a,
+            pos: (6, 70, 5),
+            direction: DIR_UP,
+            sequence: seq,
+        };
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, 3));
+        for _ in 0..15 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, 4));
+        assert_eq!(w.block((6, 70, 5)), Some(crate::worldgen::AIR), "bare hand still works");
+        assert!(w.inventories[&key].slot(0).is_empty(), "nothing to damage");
+    }
+
+    #[test]
+    fn swords_are_charged_two_points_per_block() {
+        let key = 33;
+        let mut w = world_with(key, Stack::of(item_id("iron_sword"), 1));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        // Stone is not `#mineable_with_sword`, so the sword is slow but it still
+        // wears — `Item#mineBlock` runs before the `hasCorrectToolForDrops`
+        // branch. Give it enough ticks (speed 1.0 / destroy 1.5 / 100).
+        w.set_block((5, 70, 5), crate::worldgen::DIRT); // dirt is 0.5s, 15 ticks at 1.0
+        let action = |a: Action, seq: u32| PlayerAction {
+            action: a,
+            pos: (5, 70, 5),
+            direction: DIR_UP,
+            sequence: seq,
+        };
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, 1));
+        for _ in 0..20 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, 2));
+        assert_eq!(w.block((5, 70, 5)), Some(crate::worldgen::AIR));
+        assert_eq!(w.inventories[&key].slot(0).damage, 2, "sword damagePerBlock = 2");
+    }
+
+    #[test]
+    fn a_non_damageable_stack_never_gains_damage() {
+        let key = 34;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 64));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        let stack = break_block(&mut it, &mut w, key, (5, 70, 5));
+        assert_eq!(stack.damage, 0);
+        // `hurt_held_tool` on a MAX_DAMAGE-less item is a no-op.
+        assert_eq!(w.hurt_held_tool(key, 5), None);
+        assert_eq!(w.inventories[&key].slot(0).damage, 0);
+    }
+
+    #[test]
+    fn an_empty_hand_is_never_hurt() {
+        let key = 35;
+        let mut w = world_with(key, Stack::EMPTY);
+        assert_eq!(w.hurt_held_tool(key, 1), None);
+        // An unknown player key is a no-op too.
+        assert_eq!(w.hurt_held_tool(999, 1), None);
+    }
+
+    #[test]
+    fn placing_a_block_does_not_wear_the_item() {
+        // `Item#mineBlock` is the only durability path in this round; `useOn`
+        // (`BlockItem.place`) does not damage the stack.
+        let key = 36;
+        let mut w = world_with(key, Stack::of(item_id("iron_pickaxe"), 1));
+        w.set_block((5, 70, 5), crate::worldgen::STONE);
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        // A pickaxe is not a BlockItem, so this is a PASS and nothing changes.
+        let fx = it.handle_use_item_on(&mut w, hit((5, 70, 5), DIR_UP, 1));
+        assert!(fx.is_empty());
+        let stack = w.inventories[&key].slot(0);
+        assert_eq!(stack.count, 1);
+        assert_eq!(stack.damage, 0);
     }
 }

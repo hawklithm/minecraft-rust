@@ -47,23 +47,39 @@ pub const PICKUP_DELAY_TICKS: u32 = 10;
 /// Player inventory container id (`InventoryMenu.CONTAINER_ID` is 0).
 pub const PLAYER_CONTAINER_ID: u32 = 0;
 
-/// `ItemStack` reduced to what the wire carries for a plain stack.
+/// `DataComponents.DAMAGE` registry id (`data_components.rs`; E71).
+pub const COMPONENT_DAMAGE: u32 = 3;
+
+/// `ItemStack` reduced to what the wire carries for the stacks this server
+/// models: item + count, plus the `DAMAGE` component (E71) which is the only
+/// component that changes at runtime so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stack {
     /// Item registry id (`None` = empty stack).
     pub item: Option<u32>,
     pub count: u32,
+    /// `ItemStack.getDamageValue()` — 0 for a fresh stack.
+    pub damage: u32,
 }
 
 impl Stack {
-    pub const EMPTY: Stack = Stack { item: None, count: 0 };
+    pub const EMPTY: Stack = Stack { item: None, count: 0, damage: 0 };
 
     pub fn of(item: u32, count: u32) -> Stack {
         if count == 0 {
             Stack::EMPTY
         } else {
-            Stack { item: Some(item), count }
+            Stack { item: Some(item), count, damage: 0 }
         }
+    }
+
+    /// A stack that already carries durability damage.
+    pub fn damaged(item: u32, count: u32, damage: u32) -> Stack {
+        let mut s = Stack::of(item, count);
+        if !s.is_empty() {
+            s.damage = damage;
+        }
+        s
     }
 
     pub fn is_empty(&self) -> bool {
@@ -92,8 +108,20 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
     p::write_varint(out, stack.count);
     // `Item.STREAM_CODEC` = holderRegistry: a reference holder writes id + 1.
     p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
-    p::write_varint(out, 0); // DataComponentPatch: added count
-    p::write_varint(out, 0); // DataComponentPatch: removed count
+    // `DataComponentPatch.STREAM_CODEC` = `[added varint][(type, value)…]
+    // [removed varint][type…]`. The item prototype already carries MAX_DAMAGE
+    // and DAMAGE=0, so an undamaged stack diffs to nothing and a damaged one
+    // diffs to a single `DAMAGE` entry (`ByteBufCodecs.VAR_INT`,
+    // `DataComponents.java:127-129`).
+    if stack.damage > 0 {
+        p::write_varint(out, 1); // added count
+        p::write_varint(out, COMPONENT_DAMAGE);
+        p::write_varint(out, stack.damage);
+        p::write_varint(out, 0); // removed count
+    } else {
+        p::write_varint(out, 0);
+        p::write_varint(out, 0);
+    }
 }
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC.decode` — the inverse, used by tests and by
@@ -108,9 +136,24 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
         return Some(Stack::EMPTY);
     }
     let holder = p::read_varint(buf, off);
-    let _added = p::read_varint(buf, off); // DataComponentPatch added count
-    let _removed = p::read_varint(buf, off); // DataComponentPatch removed count
-    Some(Stack { item: Some(holder.wrapping_sub(1)), count })
+    let added = p::read_varint(buf, off) as usize;
+    let mut damage = 0;
+    for _ in 0..added {
+        let kind = p::read_varint(buf, off);
+        // Only `DAMAGE` has a known payload; every other component would need
+        // its own codec, so the caller (which never sends them) is trusted to
+        // keep the patch to this one entry.
+        if kind == COMPONENT_DAMAGE {
+            damage = p::read_varint(buf, off);
+        } else {
+            return None;
+        }
+    }
+    let removed = p::read_varint(buf, off) as usize;
+    for _ in 0..removed {
+        let _kind = p::read_varint(buf, off);
+    }
+    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage })
 }
 
 /// CB 19 `container_set_content` body.
@@ -387,6 +430,45 @@ mod tests {
             assert_eq!(read_stack(&out, &mut off), Some(Stack::of(item, count)));
             assert_eq!(off, out.len());
         }
+    }
+
+    #[test]
+    fn a_damaged_stack_carries_one_damage_component() {
+        // `DataComponentPatch` = [added=1][type=3 (DAMAGE)][value][removed=0];
+        // `DataComponents.java:127-129` wires DAMAGE to `ByteBufCodecs.VAR_INT`
+        // and `data_components.rs` puts `damage` at registry id 3.
+        let mut out = Vec::new();
+        write_stack(&mut out, &Stack::damaged(7, 1, 120));
+        assert_eq!(out, vec![1, 8, 1, 3, 120, 0]);
+        let mut off = 0;
+        assert_eq!(read_stack(&out, &mut off), Some(Stack::damaged(7, 1, 120)));
+        assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn damage_round_trips_across_the_whole_varint_range() {
+        for damage in [0u32, 1, 2, 63, 64, 127, 128, 255, 1560, 2031] {
+            let mut out = Vec::new();
+            write_stack(&mut out, &Stack::damaged(1047, 1, damage));
+            let mut off = 0;
+            assert_eq!(
+                read_stack(&out, &mut off),
+                Some(Stack::damaged(1047, 1, damage)),
+                "damage {damage}"
+            );
+            assert_eq!(off, out.len());
+        }
+    }
+
+    #[test]
+    fn an_undamaged_and_a_damaged_stack_are_wire_distinct() {
+        let mut plain = Vec::new();
+        write_stack(&mut plain, &Stack::of(7, 1));
+        let mut hurt = Vec::new();
+        write_stack(&mut hurt, &Stack::damaged(7, 1, 1));
+        assert_ne!(plain, hurt);
+        assert_eq!(plain, vec![1, 8, 0, 0]);
+        assert_eq!(hurt, vec![1, 8, 1, 3, 1, 0]);
     }
 
     #[test]

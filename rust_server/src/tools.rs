@@ -140,6 +140,18 @@ pub fn requires_correct_tool(block: &str) -> bool {
     t.requires.contains_key(block) || needs_level(block) > 0
 }
 
+/// `Tool.damagePerBlock` — 1 for every `applyToolProperties` tool, **2** for
+/// swords (`ToolMaterial.java:93` `new Tool(rules, 1.0f, 1, true)` vs `:102`
+/// `new Tool(rules, 1.0f, 2, false)`). Zero for anything without a `TOOL`
+/// component, which is what `Item#mineBlock` checks before hurting the stack.
+pub fn damage_per_block(item: &str) -> u32 {
+    match tool_of(item) {
+        Some(HeldTool { kind: ToolKind::Sword, .. }) => 2,
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
 /// `Item#getDestroySpeed(stack, state)` — `Tool#getMiningSpeed`, else 1.0.
 pub fn mining_speed(item: Option<&str>, block: &str) -> f32 {
     let Some(item) = item else { return 1.0 };
@@ -295,6 +307,17 @@ mod tests {
             assert!(level > 0);
             assert!(requires_correct_tool(block), "{block}");
         }
+    }
+
+    #[test]
+    fn swords_wear_twice_as_fast() {
+        assert_eq!(damage_per_block("iron_pickaxe"), 1);
+        assert_eq!(damage_per_block("netherite_axe"), 1);
+        assert_eq!(damage_per_block("golden_hoe"), 1);
+        assert_eq!(damage_per_block("diamond_sword"), 2);
+        // Non-tools do not damage anything at all.
+        assert_eq!(damage_per_block("dirt"), 0);
+        assert_eq!(damage_per_block("stick"), 0);
     }
 
     #[test]

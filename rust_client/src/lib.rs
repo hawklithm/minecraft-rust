@@ -16,6 +16,7 @@ pub mod cfb8;
 pub mod client;
 pub mod game;
 pub mod inventory;
+pub mod item_damage_data;
 pub mod mining;
 pub mod physics;
 pub mod protocol;
