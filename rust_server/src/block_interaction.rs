@@ -1,0 +1,1172 @@
+//! S1 block interaction (E55): the server-side block dig / place / drop
+//! runtime, replicated from the decompiled server-26.3.jar.
+//!
+//! Evidence (work/FINDINGS_LEDGER.md E55):
+//!  - serverbound `player_action` (SB id 36, ServerboundPlayerActionPacket):
+//!    `[varint Action ordinal][BlockPos = raw 8-byte BE long][u8 Direction
+//!    3D data value][varint sequence]`. Action ordinals: 0 START_DESTROY_BLOCK,
+//!    1 CHANGE_DESTROY_DIRECTION, 2 ABORT_DESTROY_BLOCK, 3 STOP_DESTROY_BLOCK,
+//!    4 DROP_ALL_ITEMS, 5 DROP_ITEM, 6 RELEASE_USE_ITEM,
+//!    7 SWAP_ITEM_WITH_OFFHAND, 8 STAB.
+//!  - serverbound `use_item_on` (SB id 59, ServerboundUseItemOnPacket):
+//!    `[varint hand][BlockHitResult][varint sequence]` where BlockHitResult =
+//!    `[BlockPos][Direction varint][f32 clickX/Y/Z relative to the block corner,
+//!    BE][bool inside][bool worldBorderHit]`.
+//!  - 26.3 BlockPos packing (BlockPos.java L55-61 + L119-122, a 26.3 change
+//!    from the classic x26|y12|z26 long):
+//!    `PACKED_HORIZONTAL_LENGTH = 1 + log2(smallestEncompassingPowerOfTwo(
+//!    Level.MAX_LEVEL_SIZE)) = 27`, `PACKED_Y_LENGTH = 64 - 2*27 = 10`;
+//!    `asLong = (x & 2^27-1) << 37 | (y & 2^10-1) << 0 | (z & 2^27-1) << 10`
+//!    (Y lowest, then Z, then X), and `FriendlyByteBuf.writeBlockPos` emits it
+//!    as a **raw 8-byte BE long** (L308-310), not a varint.
+//!    NOTE: the E45 `set_default_spawn_position` encoder still uses a legacy
+//!    varint64 layout mirrored by the Python decoder (frozen protocol layer);
+//!    flagged for a later correction round.
+//!  - clientbound replies: `block_changed_ack` (CB 5, varint sequence —
+//!    coalesced: ServerGamePacketListenerImpl records
+//!    `ackBlockChangesUpTo = max(seq)` per packet and sends ONE packet per
+//!    connection tick, L1557-1561 + L309-311); `block_update` (CB 9,
+//!    `[BlockPos long][varint Block.BLOCK_STATE_REGISTRY id]`);
+//!    `block_destruction` (CB 6, `[varint breakerId][BlockPos][u8 progress]`,
+//!    progress = `(int)(destroyProgress*10)`, 255 = the -1 reset).
+//!  - dig model (ServerPlayerGameMode.handleBlockBreakAction L160-250 +
+//!    incrementDestroyProgress + tick L108-142):
+//!    per-tick progress = `getDestroyProgress(state)` and the running total is
+//!    `per_tick * (ticksSpent + 1)`. START with total >= 1 -> insta mine;
+//!    STOP with total >= 0.7 -> destroy now, else the block goes into the
+//!    delayed-destroy state and keeps ticking until the total reaches 1.0.
+//!    ABORT cancels and broadcasts the -1 reset. Starting a second block while
+//!    one is in progress sends a block_update restoring the old block.
+//!  - destroy progress (BlockBehaviour.getDestroyProgress L351-358):
+//!    destroyTime == -1 -> 0.0 (unbreakable); otherwise
+//!    `(player.getDigSpeed(state) / destroyTime) / (canHarvest ? 30 : 100)`.
+//!    Bare hand dig speed is 1.0 and `canHarvest` == `hasCorrectToolForDrops`
+//!    == `!requiresCorrectToolForDrops` (Player.hasCorrectToolForDrops).
+//!    Pinned vanilla dig durations (bare hand): dirt 15 ticks (0.75s),
+//!    grass_block 18 (0.9s), sand 15 (0.75s), oak_log 60 (3s),
+//!    stone 150 (7.5s, canHarvest false -> /100).
+//!  - requiresCorrectToolForDrops (Blocks.java, grep-verified): stone L78 and
+//!    deepslate L1824 set `.requiresCorrectToolForDrops()`; grass_block L85,
+//!    dirt L86, sand L142, oak_log L178 (logProperties) do NOT. bedrock L133
+//!    is `.noLootTable()` + strength(-1) (unbreakable, never drops).
+//!  - block loot (jar data/minecraft/loot_table/blocks/*.json): stone =
+//!    alternatives(can_silk_touch -> stone, survives_explosion -> cobblestone);
+//!    grass_block = alternatives(silk -> grass_block, else dirt); dirt / sand /
+//!    oak_log = plain survives_explosion self-drop. Without explosions
+//!    survives_explosion always passes; the silk path needs an enchanted tool.
+//!  - drops (ServerPlayerGameMode.destroyBlock L272-306): only when
+//!    `hasCorrectToolForDrops(adjustedState)`; item entity via
+//!    Block.popResource at the block centre with a small random horizontal +
+//!    0.2 vertical impulse. Wire: `add_entity` (CB 2) for an `item` entity
+//!    then `set_entity_data` (CB 90) carrying DATA_ITEM.
+//!  - item entity metadata (ItemEntity.java L44 + Entity.java L270-277): the
+//!    Entity base defines accessors 0..7, ItemEntity extends Entity directly,
+//!    so DATA_ITEM = index 8; the serializer is ITEM_STACK (wire id 7,
+//!    EntityDataSerializers registration order). set_entity_data payload =
+//!    `[varint entityId][per entry: u8 accessor index][varint serializerId]
+//!    [value]...[0xFF EOF]` (SynchedEntityData.DataValue.write L164-172 +
+//!    ClientboundSetEntityDataPacket.pack).
+//!  - ItemStack wire (ItemStack.OPTIONAL_STREAM_CODEC, L188-213):
+//!    `[varint count (0 = empty)][varint item holder id + 1][component patch]`
+//!    with an empty patch = two zero varints (added/removed counts).
+//!  - placement (ServerPlayerGameMode.useItemOn L343-414 + BlockItem.place):
+//!    an empty main hand is a PASS (L390 `itemStack.isEmpty()`); the ack is
+//!    sent regardless (L1423). With a block item the clicked position is used
+//!    when its state canBeReplaced, otherwise the position offset by the hit
+//!    face normal. Replacement set implemented here: air + fluids (vanilla's
+//!    replaceable set also covers snow layers, short grass, ... — future work).
+//!
+//! Documented boundaries (honest deltas, all pinned here so a later round can
+//! lift them):
+//!  - wire block ids are the L2 block registry ordinals (the id space this
+//!    server's chunk palette already uses, acceptance A3), NOT the vanilla
+//!    global BLOCK_STATE_REGISTRY palette; for single-state blocks the two
+//!    agree, multi-state blocks are out of scope.
+//!  - no spawn protection / mayInteract checks (spawn radius 0 here).
+//!  - level_event dig particles (2019/2020) and the random horizontal pop
+//!    impulse are not reproduced (deterministic zero impulse).
+//!  - dig range (isWithinBlockInteractionRange) is not enforced.
+//!  - the loot evaluator is the verified subset above (self-drops + the two
+//!    stone-family alternatives); the full 1202-table data-driven evaluation
+//!    is future work.
+//!  - item entity UUIDs are deterministic (entity id in the first bytes), not
+//!    random.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use crate::entity_packets::AddEntityPacket;
+use crate::entity_types::EntityRegistry;
+use crate::items::ItemRegistry;
+use crate::protocol::{read_varint, write_varint};
+use crate::worldgen::{generate_chunk, is_fluid, WorldChunk, HEIGHT, MIN_Y};
+
+// GamePacketTypes declaration order (game_packets_data.rs).
+pub const CB_ADD_ENTITY: u32 = 2;
+pub const CB_BLOCK_CHANGED_ACK: u32 = 5;
+pub const CB_BLOCK_DESTRUCTION: u32 = 6;
+pub const CB_BLOCK_UPDATE: u32 = 9;
+pub const CB_SET_ENTITY_DATA: u32 = 90;
+pub const SB_PLAYER_ACTION: u32 = 36;
+pub const SB_USE_ITEM_ON: u32 = 59;
+
+/// ItemEntity.DATA_ITEM accessor index (Entity defines 0..7).
+pub const ITEM_ENTITY_DATA_ITEM_INDEX: u8 = 8;
+/// ITEM_STACK EntityDataSerializer wire id (registration order).
+pub const ITEM_STACK_SERIALIZER_ID: u32 = 7;
+
+/// Vanilla `Direction` 3D data values (Direction.BY_ID order).
+pub const DIR_DOWN: u8 = 0;
+pub const DIR_UP: u8 = 1;
+pub const DIR_NORTH: u8 = 2;
+pub const DIR_SOUTH: u8 = 3;
+pub const DIR_WEST: u8 = 4;
+pub const DIR_EAST: u8 = 5;
+
+fn sign_extend(v: i64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    (v << shift) >> shift
+}
+
+pub type Pos = (i32, i32, i32);
+
+fn dir_normal(dir: u8) -> Pos {
+    match dir {
+        DIR_DOWN => (0, -1, 0),
+        DIR_UP => (0, 1, 0),
+        DIR_NORTH => (0, 0, -1),
+        DIR_SOUTH => (0, 0, 1),
+        DIR_WEST => (-1, 0, 0),
+        DIR_EAST => (1, 0, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire codecs (serverbound decode + clientbound encode)
+// ---------------------------------------------------------------------------
+
+/// ServerboundPlayerActionPacket.Action ordinals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    StartDestroyBlock,
+    ChangeDestroyDirection,
+    AbortDestroyBlock,
+    StopDestroyBlock,
+    DropAllItems,
+    DropItem,
+    ReleaseUseItem,
+    SwapItemWithOffhand,
+    Stab,
+}
+
+impl Action {
+    fn from_ordinal(v: u32) -> Option<Action> {
+        Some(match v {
+            0 => Action::StartDestroyBlock,
+            1 => Action::ChangeDestroyDirection,
+            2 => Action::AbortDestroyBlock,
+            3 => Action::StopDestroyBlock,
+            4 => Action::DropAllItems,
+            5 => Action::DropItem,
+            6 => Action::ReleaseUseItem,
+            7 => Action::SwapItemWithOffhand,
+            8 => Action::Stab,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerAction {
+    pub action: Action,
+    pub pos: Pos,
+    pub direction: u8,
+    pub sequence: u32,
+}
+
+/// Decode the SB 36 payload (FriendlyByteBuf.readEnum + readBlockPos +
+/// readUnsignedByte + readVarInt).
+pub fn decode_player_action(payload: &[u8]) -> Option<PlayerAction> {
+    let mut off = 0;
+    let action = Action::from_ordinal(read_varint(payload, &mut off))?;
+    let pos = unpack_block_pos_from_bytes(payload, &mut off)?;
+    let direction = *payload.get(off)?;
+    off += 1;
+    let sequence = read_varint(payload, &mut off);
+    Some(PlayerAction { action, pos, direction, sequence })
+}
+
+/// 26.3 BlockPos packing: Y 10 bits @0, Z 27 bits @10, X 27 bits @37.
+const BP_HORIZONTAL_BITS: u32 = 27;
+const BP_Y_BITS: u32 = 10;
+
+/// FriendlyByteBuf.writeBlockPos = the raw `pos.asLong()` as 8 BE bytes.
+pub fn unpack_block_pos_from_bytes(buf: &[u8], off: &mut usize) -> Option<Pos> {
+    let packed = u64::from_be_bytes(buf.get(*off..*off + 8)?.try_into().ok()?);
+    *off += 8;
+    Some(unpack_block_pos(packed))
+}
+
+pub fn unpack_block_pos(packed: u64) -> Pos {
+    let x = sign_extend((packed >> (BP_Y_BITS + BP_HORIZONTAL_BITS)) as i64, BP_HORIZONTAL_BITS) as i32;
+    let y = sign_extend((packed & ((1u64 << BP_Y_BITS) - 1)) as i64, BP_Y_BITS) as i32;
+    let z = sign_extend(((packed >> BP_Y_BITS) & ((1u64 << BP_HORIZONTAL_BITS) - 1)) as i64, BP_HORIZONTAL_BITS) as i32;
+    (x, y, z)
+}
+
+pub fn pack_block_pos((x, y, z): Pos) -> u64 {
+    ((x as u64 & ((1u64 << BP_HORIZONTAL_BITS) - 1)) << (BP_Y_BITS + BP_HORIZONTAL_BITS))
+        | ((y as u64 & ((1u64 << BP_Y_BITS) - 1)) << 0)
+        | ((z as u64 & ((1u64 << BP_HORIZONTAL_BITS) - 1)) << BP_Y_BITS)
+}
+
+/// FriendlyByteBuf.writeBlockPos emits the packed long as a raw 8-byte BE.
+pub fn write_block_pos(out: &mut Vec<u8>, pos: Pos) {
+    out.extend_from_slice(&pack_block_pos(pos).to_be_bytes());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockHit {
+    /// 0 = main hand, 1 = off hand (InteractionHand ordinal).
+    pub hand: u32,
+    pub pos: Pos,
+    pub direction: u8,
+    /// Click location relative to the block corner (BlockHitResult wire).
+    pub click: (f32, f32, f32),
+    pub inside: bool,
+    pub world_border_hit: bool,
+    pub sequence: u32,
+}
+
+/// Decode the SB 59 payload (InteractionHand.STREAM_CODEC +
+/// BlockHitResult.STREAM_CODEC + VAR_INT).
+pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
+    let mut off = 0;
+    let hand = read_varint(payload, &mut off);
+    let pos = unpack_block_pos_from_bytes(payload, &mut off)?;
+    let direction = read_varint(payload, &mut off) as u8; // Direction idMapper varint
+    let read_f = |buf: &[u8], off: &mut usize| -> Option<f32> {
+        let v = f32::from_be_bytes(buf.get(*off..*off + 4)?.try_into().ok()?);
+        *off += 4;
+        Some(v)
+    };
+    let cx = read_f(payload, &mut off)?;
+    let cy = read_f(payload, &mut off)?;
+    let cz = read_f(payload, &mut off)?;
+    if payload.len() < off + 2 {
+        return None;
+    }
+    let inside = payload[off] != 0;
+    let world_border_hit = payload[off + 1] != 0;
+    off += 2;
+    let sequence = read_varint(payload, &mut off);
+    Some(BlockHit { hand, pos, direction, click: (cx, cy, cz), inside, world_border_hit, sequence })
+}
+
+/// CB 9 `block_update`: `[BlockPos varint64][varint block id]`.
+pub fn encode_block_update(pos: Pos, block_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_block_pos(&mut out, pos);
+    write_varint(&mut out, block_id);
+    out
+}
+
+/// CB 5 `block_changed_ack`: `[varint sequence]`.
+pub fn encode_block_changed_ack(sequence: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, sequence);
+    out
+}
+
+/// CB 6 `block_destruction`: `[varint breakerId][BlockPos][u8 progress]`
+/// (progress 0..=10 while digging, 255 = vanilla's -1 reset).
+pub fn encode_block_destruction(breaker_id: u32, pos: Pos, progress: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, breaker_id);
+    write_block_pos(&mut out, pos);
+    out.push(progress);
+    out
+}
+
+/// CB 2 `add_entity` payload for an item entity (zero rotation, small
+/// upward impulse; vanilla Block.popResource applies a random horizontal
+/// impulse that is deliberately not reproduced).
+pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    AddEntityPacket {
+        id: entity_id,
+        uuid: item_entity_uuid(entity_id),
+        entity_type_id: item_entity_type_id(),
+        x,
+        y,
+        z,
+        movement: (0.0, 0.2, 0.0),
+        x_rot: 0,
+        y_rot: 0,
+        y_head_rot: 0,
+        data: 0,
+    }
+    .encode(&mut buf);
+    buf
+}
+
+/// CB 90 `set_entity_data` payload setting DATA_ITEM (index 8, ITEM_STACK):
+/// `[varint entityId][u8 8][varint 7][varint count][varint item id + 1]
+/// [0][0][0xFF]`.
+pub fn encode_item_entity_data(entity_id: u32, item_registry_id: u32, count: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, entity_id);
+    out.push(ITEM_ENTITY_DATA_ITEM_INDEX);
+    write_varint(&mut out, ITEM_STACK_SERIALIZER_ID);
+    write_varint(&mut out, count);
+    // Item.STREAM_CODEC = holderRegistry(ITEM): a reference holder writes id+1.
+    write_varint(&mut out, item_registry_id.wrapping_add(1));
+    write_varint(&mut out, 0); // added component count
+    write_varint(&mut out, 0); // removed component count
+    out.push(0xFF); // EOF marker
+    out
+}
+
+fn item_entity_uuid(entity_id: u32) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    uuid[0..4].copy_from_slice(&entity_id.to_be_bytes());
+    uuid[0] = 0x4D; // version-4 marker byte shape, deterministic content
+    uuid
+}
+
+fn item_entity_type_id() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        EntityRegistry::builtin()
+            .id_of("item")
+            .expect("item entity type must exist in the L2 registry") as u32
+    })
+}
+
+fn item_registry() -> &'static ItemRegistry {
+    static REG: OnceLock<ItemRegistry> = OnceLock::new();
+    REG.get_or_init(ItemRegistry::builtin)
+}
+
+/// Resolve an item registry id by path (for tests and the connection layer).
+pub fn item_id_of(name: &str) -> Option<usize> {
+    item_registry().id_of(name)
+}
+
+// ---------------------------------------------------------------------------
+// Server-side world storage
+// ---------------------------------------------------------------------------
+
+/// The live server world: lazily generated chunks + block edits. Chunks are
+/// generated with the pinned worldgen (seed) so the initial wire bytes are
+/// byte-identical to the pre-S1 chunk batch (SHA-256 pin unchanged).
+pub struct BlockWorld {
+    pub seed: u64,
+    pub chunks: HashMap<(i32, i32), WorldChunk>,
+    pub next_entity_id: u32,
+}
+
+impl BlockWorld {
+    pub fn new(seed: u64) -> Self {
+        BlockWorld { seed, chunks: HashMap::new(), next_entity_id: 1001 }
+    }
+
+    pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
+        self.chunks.entry((cx, cz)).or_insert_with(|| generate_chunk(cx, cz, self.seed))
+    }
+
+    /// Current block id at (x,y,z): None when the chunk is not loaded or y is
+    /// outside the world.
+    pub fn block(&self, pos: Pos) -> Option<u32> {
+        let (x, y, z) = pos;
+        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+            return None;
+        }
+        let chunk = self.chunks.get(&(x >> 4, z >> 4))?;
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        Some(chunk.block_at(lx, y, lz))
+    }
+
+    /// Set a block and refresh the chunk heightmaps. Returns false when the
+    /// position is outside the world.
+    pub fn set_block(&mut self, pos: Pos, id: u32) -> bool {
+        let (x, y, z) = pos;
+        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+            return false;
+        }
+        let cx = x >> 4;
+        let cz = z >> 4;
+        let chunk = self.get_or_generate(cx, cz);
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        chunk.set_block_in_section(lx, y, lz, id);
+        true
+    }
+
+    /// Remove the block entity at pos (vanilla `Level.removeBlock` ->
+    /// `level.removeBlockEntity`), returning whether one was there.
+    pub fn remove_block_entity(&mut self, pos: Pos) -> bool {
+        let (x, y, z) = pos;
+        let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
+            return false;
+        };
+        let before = chunk.block_entities.len();
+        chunk.block_entities.retain(|be| !(be.x == x && be.y == y && be.z == z));
+        chunk.block_entities.len() != before
+    }
+
+    /// Take and increment the next item-entity id.
+    pub fn take_entity_id(&mut self) -> u32 {
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block properties: requires-tool + loot (verified subset)
+// ---------------------------------------------------------------------------
+
+/// Blocks whose loot only releases with the correct tool class
+/// (`Properties.requiresCorrectToolForDrops()`), grep-verified subset.
+fn requires_correct_tool(block_name: &str) -> bool {
+    matches!(block_name, "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate")
+}
+
+/// One dropped stack (vanilla loot `minecraft:item` entries).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockDrop {
+    pub item: &'static str,
+    pub count: u32,
+}
+
+/// Resolve the block loot table for a bare-hand (or handed-in) dig. `silk`
+    /// is the `minecraft:tool/can_silk_touch` branch (false without an
+/// enchanted tool). Returns None when nothing drops (unbreakable / noLootTable
+/// / tool-gated).
+pub fn block_drops(block_name: &'static str, silk: bool, can_harvest: bool) -> Option<Vec<BlockDrop>> {
+    // Fluids never drop; bedrock is noLootTable; air is air.
+    if matches!(block_name, "air" | "water" | "lava" | "bedrock") {
+        return None;
+    }
+    if !can_harvest {
+        return None;
+    }
+    let drop = match block_name {
+        "stone" => {
+            if silk {
+                "stone"
+            } else {
+                "cobblestone"
+            }
+        }
+        "grass_block" => {
+            if silk {
+                "grass_block"
+            } else {
+                "dirt"
+            }
+        }
+        "deepslate" => {
+            if silk {
+                "deepslate"
+            } else {
+                "cobbled_deepslate"
+            }
+        }
+        "dirt" | "sand" | "oak_log" => block_name,
+        // Outside the verified subset: no drop (documented boundary).
+        _ => return None,
+    };
+    Some(vec![BlockDrop { item: drop, count: 1 }])
+}
+
+// ---------------------------------------------------------------------------
+// The interaction runtime (per player)
+// ---------------------------------------------------------------------------
+
+/// One server effect to translate into wire packets by the connection layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// CB 9.
+    BlockUpdate { pos: Pos, block_id: u32 },
+    /// CB 5.
+    Ack { sequence: u32 },
+    /// CB 6.
+    Destruction { breaker_id: u32, pos: Pos, progress: u8 },
+    /// CB 2 + CB 90 pair (item entity spawn with its DATA_ITEM stack).
+    SpawnItem { entity_id: u32, pos: (f64, f64, f64), item: &'static str, count: u32 },
+}
+
+/// Player id used for block_destruction broadcasts (the login packet's
+/// playerId, E45).
+pub const PLAYER_ENTITY_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Destroying {
+    pos: Pos,
+    direction: u8,
+    start_tick: u32,
+}
+
+/// Per-player dig/place runtime mirroring `ServerPlayerGameMode`.
+pub struct PlayerInteraction {
+    /// Mirrors `gameTicks` (incremented at the start of every mode tick).
+    pub game_ticks: u32,
+    destroying: Option<Destroying>,
+    delayed: Option<(Pos, u32)>,
+    last_sent_state: i32,
+    /// Coalesced ack counter (vanilla `ackBlockChangesUpTo`, -1 = nothing).
+    ack_up_to: i32,
+    /// Bare-hand dig speed (Player.getDigSpeed with no tool = 1.0).
+    pub dig_speed: f32,
+    /// True when the player is in creative (insta-mine) mode.
+    pub creative: bool,
+    /// Tool overrides; None = bare hand (canHarvest = !requiresCorrectTool).
+    pub can_harvest_override: Option<bool>,
+    pub silk_touch: bool,
+    /// The block placed by use_item_on. None = empty inventory (vanilla PASS).
+    pub held_block: Option<&'static str>,
+}
+
+impl PlayerInteraction {
+    pub fn new() -> Self {
+        PlayerInteraction {
+            game_ticks: 0,
+            destroying: None,
+            delayed: None,
+            last_sent_state: -1,
+            ack_up_to: -1,
+            dig_speed: 1.0,
+            creative: false,
+            can_harvest_override: None,
+            silk_touch: false,
+            held_block: None,
+        }
+    }
+
+    fn can_harvest(&self, block_name: &str) -> bool {
+        self.can_harvest_override
+            .unwrap_or_else(|| !requires_correct_tool(block_name))
+    }
+
+    fn ack(&mut self, sequence: u32) {
+        self.ack_up_to = self.ack_up_to.max(sequence as i32);
+    }
+
+    /// `BlockBehaviour#getDestroyProgress` for the block at pos with this
+    /// player's knobs.
+    fn destroy_progress(&self, block_name: &str, destroy_time: f32) -> f32 {
+        if destroy_time == -1.0 {
+            return 0.0;
+        }
+        let modifier: f32 = if self.can_harvest(block_name) { 30.0 } else { 100.0 };
+        self.dig_speed / destroy_time / modifier
+    }
+
+    /// Serverbound `player_action` (SB 36). Mirrors
+    /// `ServerGamePacketListenerImpl.handlePlayerAction` +
+    /// `ServerPlayerGameMode.handleBlockBreakAction`.
+    pub fn handle_player_action(&mut self, world: &mut BlockWorld, packet: PlayerAction) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match packet.action {
+            Action::StartDestroyBlock
+            | Action::ChangeDestroyDirection
+            | Action::AbortDestroyBlock
+            | Action::StopDestroyBlock => {
+                effects.extend(self.handle_block_break(world, packet));
+                self.ack(packet.sequence);
+            }
+            // Inventory-backed actions (drop / swap / release) need the
+            // inventory runtime; documented boundary.
+            Action::DropAllItems | Action::DropItem | Action::ReleaseUseItem | Action::SwapItemWithOffhand | Action::Stab => {}
+        }
+        effects
+    }
+
+    fn handle_block_break(&mut self, world: &mut BlockWorld, packet: PlayerAction) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let pos = packet.pos;
+        // vanilla: pos.getY() > maxY -> echo the current state (L168-171).
+        if pos.1 >= MIN_Y + HEIGHT {
+            if let Some(b) = world.block(pos) {
+                effects.push(Effect::BlockUpdate { pos, block_id: b });
+            }
+            return effects;
+        }
+        match packet.action {
+            Action::ChangeDestroyDirection => {
+                if let Some(d) = &mut self.destroying {
+                    d.direction = packet.direction;
+                }
+            }
+            Action::StopDestroyBlock => {
+                if self.destroying.map(|d| d.pos) == Some(pos) {
+                    let d = self.destroying.unwrap();
+                    let ticks_spent = self.game_ticks - d.start_tick;
+                    let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
+                    let name = block_name_of(block_id);
+                    let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+                    let total = per_tick * (ticks_spent as f32 + 1.0);
+                    if total >= 0.7 {
+                        self.destroying = None;
+                        self.last_sent_state = -1;
+                        effects.push(Effect::Destruction {
+                            breaker_id: PLAYER_ENTITY_ID,
+                            pos,
+                            progress: 255,
+                        });
+                        effects.extend(self.destroy_block(world, pos));
+                    } else if self.delayed.is_none() {
+                        self.destroying = None;
+                        self.delayed = Some((pos, d.start_tick));
+                    }
+                }
+            }
+            Action::AbortDestroyBlock => {
+                self.destroying = None;
+                self.last_sent_state = -1;
+                effects.push(Effect::Destruction { breaker_id: PLAYER_ENTITY_ID, pos, progress: 255 });
+            }
+            Action::StartDestroyBlock => {
+                let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
+                let name = block_name_of(block_id);
+                if self.creative {
+                    effects.extend(self.destroy_block(world, pos));
+                    return effects;
+                }
+                let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+                if name != "air" && per_tick >= 1.0 {
+                    effects.extend(self.destroy_block(world, pos));
+                    return effects;
+                }
+                if let Some(old) = &self.destroying {
+                    // vanilla L239-241: restoring broadcast for the aborted one.
+                    let old_pos = old.pos;
+                    let old_id = world.block(old_pos).unwrap_or(crate::worldgen::AIR);
+                    effects.push(Effect::BlockUpdate { pos: old_pos, block_id: old_id });
+                }
+                self.destroying = Some(Destroying { pos, direction: packet.direction, start_tick: self.game_ticks });
+                let state = (per_tick * 10.0) as i32;
+                self.last_sent_state = state;
+                effects.push(Effect::Destruction {
+                    breaker_id: PLAYER_ENTITY_ID,
+                    pos,
+                    progress: state.clamp(0, 10) as u8,
+                });
+            }
+            _ => {}
+        }
+        effects
+    }
+
+    /// Serverbound `use_item_on` (SB 59). Mirrors
+    /// `ServerGamePacketListenerImpl.handleUseItemOn`: the ack is recorded
+    /// first and sent by the next tick; with an empty hand this is a PASS.
+    pub fn handle_use_item_on(&mut self, world: &mut BlockWorld, hit: BlockHit) -> Vec<Effect> {
+        self.ack(hit.sequence);
+        let Some(held) = self.held_block else {
+            return Vec::new(); // vanilla L390: empty item stack -> PASS
+        };
+        let Some(held_id) = block_registry().id_of(held) else {
+            return Vec::new();
+        };
+        // BlockItem.place target: clicked pos when replaceable, else the face
+        // neighbour (BlockPlaceContext.getClickedPos).
+        let clicked = world.block(hit.pos);
+        let target = match clicked {
+            Some(id) if replaceable(id) => hit.pos,
+            _ => add(hit.pos, dir_normal(hit.direction)),
+        };
+        if world.block(target).map(replaceable) != Some(true) {
+            return Vec::new();
+        }
+        if world.set_block(target, held_id as u32) {
+            vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `ServerPlayerGameMode.destroyBlock` (bounded): remove the block, drop
+    /// loot, remove the block entity.
+    fn destroy_block(&mut self, world: &mut BlockWorld, pos: Pos) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let Some(block_id) = world.block(pos) else {
+            return effects;
+        };
+        let name = block_name_of(block_id);
+        if name == "air" {
+            // vanilla destroyAndAck failure path echoes the current state.
+            effects.push(Effect::BlockUpdate { pos, block_id });
+            return effects;
+        }
+        world.set_block(pos, crate::worldgen::AIR);
+        effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
+        world.remove_block_entity(pos);
+        if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(name)) {
+            let (bx, by, bz) = pos;
+            for d in drops {
+                let entity_id = world.take_entity_id();
+                effects.push(Effect::SpawnItem {
+                    entity_id,
+                    pos: (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5),
+                    item: d.item,
+                    count: d.count,
+                });
+            }
+        }
+        effects
+    }
+
+    /// One 20 TPS mode tick (vanilla `ServerPlayerGameMode.tick` +
+    /// the connection-tick ack flush).
+    pub fn tick(&mut self, world: &mut BlockWorld) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // vanilla ServerGamePacketListenerImpl.tick L309-311: one coalesced
+        // ack per connection tick.
+        if self.ack_up_to >= 0 {
+            effects.push(Effect::Ack { sequence: self.ack_up_to as u32 });
+            self.ack_up_to = -1;
+        }
+        self.game_ticks += 1;
+        if let Some((pos, start)) = self.delayed {
+            let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
+            let name = block_name_of(block_id);
+            if name == "air" {
+                self.delayed = None;
+                return effects;
+            }
+            let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+            let total = per_tick * (self.game_ticks - start + 1) as f32;
+            if total >= 1.0 {
+                self.delayed = None;
+                effects.extend(self.destroy_block(world, pos));
+            }
+            return effects;
+        }
+        if let Some(d) = self.destroying {
+            let pos = d.pos;
+            let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
+            let name = block_name_of(block_id);
+            if name == "air" {
+                self.destroying = None;
+                self.last_sent_state = -1;
+                effects.push(Effect::Destruction { breaker_id: PLAYER_ENTITY_ID, pos, progress: 255 });
+                return effects;
+            }
+            let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+            let total = per_tick * (self.game_ticks - d.start_tick + 1) as f32;
+            let state = (total * 10.0) as i32;
+            if state != self.last_sent_state {
+                effects.push(Effect::Destruction {
+                    breaker_id: PLAYER_ENTITY_ID,
+                    pos,
+                    progress: state.clamp(0, 10) as u8,
+                });
+                self.last_sent_state = state;
+            }
+        }
+        effects
+    }
+}
+
+fn add((x, y, z): Pos, (dx, dy, dz): Pos) -> Pos {
+    (x + dx, y + dy, z + dz)
+}
+
+/// The implemented subset of vanilla's replaceable set: air + fluids.
+fn replaceable(block_id: u32) -> bool {
+    block_id == crate::worldgen::AIR || is_fluid(block_id)
+}
+
+fn block_name_of(block_id: u32) -> &'static str {
+    block_registry().name_of(block_id as usize).unwrap_or("air")
+}
+
+fn destroy_time_of(block_id: u32) -> f32 {
+    block_registry().by_id(block_id as usize).map(|b| b.destroy_time).unwrap_or(0.0)
+}
+
+/// The L2 block registry is static built-in data; build it once.
+pub fn block_registry() -> &'static crate::blocks::BlockRegistry {
+    static REG: OnceLock<crate::blocks::BlockRegistry> = OnceLock::new();
+    REG.get_or_init(crate::blocks::BlockRegistry::builtin)
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pinned vanilla values)
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
+
+    fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
+        PlayerAction { action: a, pos, direction: dir, sequence: seq }
+    }
+
+    #[test]
+    fn player_action_wire_round_trip() {
+        // [varint action][pos: 8-byte BE long][u8 dir][varint seq]
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 0); // START_DESTROY_BLOCK
+        write_block_pos(&mut buf, (1, 64, 2));
+        buf.push(1);
+        write_varint(&mut buf, 5);
+        assert_eq!(buf.len(), 1 + 8 + 1 + 1, "pos is a raw long, not a varint");
+        let decoded = decode_player_action(&buf).expect("decodes");
+        assert_eq!(decoded.action, Action::StartDestroyBlock);
+        assert_eq!(decoded.pos, (1, 64, 2));
+        assert_eq!(decoded.direction, 1);
+        assert_eq!(decoded.sequence, 5);
+        // Negative coordinates survive sign extension.
+        let mut buf2 = Vec::new();
+        write_varint(&mut buf2, 3);
+        write_block_pos(&mut buf2, (-1, -60, -2));
+        buf2.push(0);
+        write_varint(&mut buf2, 9);
+        let d2 = decode_player_action(&buf2).unwrap();
+        assert_eq!(d2.pos, (-1, -60, -2));
+        assert_eq!(d2.action, Action::StopDestroyBlock);
+    }
+
+    #[test]
+    fn use_item_on_wire_round_trip() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 0); // main hand
+        write_block_pos(&mut buf, (5, 63, 7));
+        write_varint(&mut buf, DIR_UP as u32);
+        buf.extend_from_slice(&0.5f32.to_be_bytes());
+        buf.extend_from_slice(&1.0f32.to_be_bytes());
+        buf.extend_from_slice(&0.25f32.to_be_bytes());
+        buf.push(1); // inside
+        buf.push(0); // world border
+        write_varint(&mut buf, 42);
+        let hit = decode_use_item_on(&buf).expect("decodes");
+        assert_eq!(hit.hand, 0);
+        assert_eq!(hit.pos, (5, 63, 7));
+        assert_eq!(hit.direction, DIR_UP);
+        assert_eq!(hit.click, (0.5, 1.0, 0.25));
+        assert!(hit.inside);
+        assert!(!hit.world_border_hit);
+        assert_eq!(hit.sequence, 42);
+    }
+
+    #[test]
+    fn block_update_wire_shape() {
+        // pos (0,63,0): packed = 63 (y lowest field), raw 8-byte BE long.
+        let out = encode_block_update((0, 63, 0), 9);
+        let mut off = 0;
+        let packed = u64::from_be_bytes(out[0..8].try_into().unwrap());
+        off = 8;
+        assert_eq!(unpack_block_pos(packed), (0, 63, 0));
+        assert_eq!(read_varint(&out, &mut off), 9);
+        assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn block_pos_26_3_packing_sign_extension() {
+        // 26.3 layout: Y 10 bits @0 (±512), Z 27 @10, X 27 @37.
+        let mut buf = Vec::new();
+        write_block_pos(&mut buf, (-1, -60, -2));
+        let mut off = 0;
+        assert_eq!(unpack_block_pos_from_bytes(&buf, &mut off), Some((-1, -60, -2)));
+        assert_eq!(off, 8);
+    }
+
+    #[test]
+    fn block_destruction_wire_shape() {
+        let out = encode_block_destruction(1, (3, 64, 4), 10);
+        let mut off = 0;
+        assert_eq!(read_varint(&out, &mut off), 1);
+        assert_eq!(unpack_block_pos_from_bytes(&out, &mut off), Some((3, 64, 4)));
+        assert_eq!(out[off], 10);
+        assert_eq!(off + 1, out.len());
+        // reset progress is the vanilla -1 → 255 byte
+        let reset = encode_block_destruction(1, (3, 64, 4), 255);
+        assert_eq!(reset.last(), Some(&255));
+    }
+
+    #[test]
+    fn item_entity_data_wire_shape() {
+        // dirt item id 55 (E16 registry) -> holder writes 56.
+        let dirt = item_id_of("dirt").expect("dirt item");
+        let out = encode_item_entity_data(1001, dirt as u32, 1);
+        let mut off = 0;
+        assert_eq!(read_varint(&out, &mut off), 1001);
+        assert_eq!(out[off], 8); // DATA_ITEM index
+        off += 1;
+        assert_eq!(read_varint(&out, &mut off), 7); // ITEM_STACK serializer
+        assert_eq!(read_varint(&out, &mut off), 1); // count
+        assert_eq!(read_varint(&out, &mut off), dirt as u32 + 1); // holder id+1
+        assert_eq!(read_varint(&out, &mut off), 0);
+        assert_eq!(read_varint(&out, &mut off), 0);
+        assert_eq!(out[off], 0xFF);
+        assert_eq!(off + 1, out.len());
+        // add_entity references the `item` entity type (L2 registry).
+        let add = encode_item_entity_add(1001, 0.5, 64.5, 0.5);
+        let mut off = 0;
+        assert_eq!(read_varint(&add, &mut off), 1001);
+        off += 16; // uuid
+        let item_type = read_varint(&add, &mut off);
+        assert_eq!(EntityRegistry::builtin().id_of("item"), Some(item_type as usize));
+    }
+
+    #[test]
+    fn vanilla_bare_hand_dig_durations() {
+        // stone canHarvest=false -> /100: 1/1.5/100 per tick -> 150 ticks.
+        let it = PlayerInteraction::new();
+        let per_stone = it.destroy_progress("stone", 1.5);
+        assert!((per_stone - 1.0 / 1.5 / 100.0).abs() < 1e-7);
+        assert_eq!((1.0 / per_stone).round() as u32, 150, "stone bare hand = 7.5s");
+        // dirt canHarvest=true -> /30: 15 ticks (0.75s).
+        let per_dirt = it.destroy_progress("dirt", 0.5);
+        assert_eq!((1.0 / per_dirt).round() as u32, 15);
+        // grass_block 18 ticks (0.9s), oak_log 60 ticks (3s), sand 15.
+        assert_eq!((1.0 / it.destroy_progress("grass_block", 0.6)).round() as u32, 18);
+        assert_eq!((1.0 / it.destroy_progress("oak_log", 2.0)).round() as u32, 60);
+        assert_eq!((1.0 / it.destroy_progress("sand", 0.5)).round() as u32, 15);
+        // bedrock is unbreakable.
+        assert_eq!(it.destroy_progress("bedrock", -1.0), 0.0);
+    }
+
+    #[test]
+    fn loot_verified_subset() {
+        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+        assert_eq!(block_drops("sand", false, true), Some(vec![BlockDrop { item: "sand", count: 1 }]));
+        assert_eq!(block_drops("oak_log", false, true), Some(vec![BlockDrop { item: "oak_log", count: 1 }]));
+        // stone: bare hand cannot harvest (no drop); with the tool it drops
+        // cobblestone unless silk touch.
+        assert_eq!(block_drops("stone", false, false), None);
+        assert_eq!(block_drops("stone", false, true), Some(vec![BlockDrop { item: "cobblestone", count: 1 }]));
+        assert_eq!(block_drops("stone", true, true), Some(vec![BlockDrop { item: "stone", count: 1 }]));
+        assert_eq!(block_drops("deepslate", false, true), Some(vec![BlockDrop { item: "cobbled_deepslate", count: 1 }]));
+        // fluids and bedrock never drop.
+        assert_eq!(block_drops("water", false, true), None);
+        assert_eq!(block_drops("bedrock", false, true), None);
+    }
+
+    fn world_with_surface_block(pos: Pos, id: u32) -> BlockWorld {
+        let mut w = BlockWorld::new(42);
+        // Build the chunk from the pinned worldgen, then force the block.
+        let (x, y, z) = pos;
+        w.get_or_generate(x >> 4, z >> 4);
+        w.set_block(pos, id);
+        w
+    }
+
+    #[test]
+    fn dig_dirt_full_cycle_pinned_15_ticks() {
+        let pos = (5, 70, 5);
+        let mut w = world_with_surface_block(pos, DIRT);
+        let mut it = PlayerInteraction::new();
+        // START at game_ticks 0.
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { pos: p, .. } if *p == pos)));
+        assert_eq!(it.game_ticks, 0);
+        // Ticks 1..=14: no destroy yet (total reaches 1.0 at tick 15).
+        let mut saw_ack = false;
+        for _ in 0..14 {
+            for e in it.tick(&mut w) {
+                if let Effect::Ack { .. } = e {
+                    saw_ack = true;
+                }
+            }
+        }
+        assert!(saw_ack, "the coalesced ack flushes on tick");
+        assert!(w.block(pos).unwrap() != AIR, "still intact after 14 ticks");
+        // STOP at ticks_spent = 14 -> total = per*(14+1) = 1.0 >= 0.7.
+        let fx = it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 2));
+        assert!(fx.iter().any(|e| matches!(e, Effect::BlockUpdate { block_id: AIR, .. })));
+        assert_eq!(w.block(pos).unwrap(), AIR);
+        // The dirt item entity spawned at the block centre.
+        let spawn = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::SpawnItem { pos: sp, item, count, .. } => Some((*sp, *item, *count)),
+                _ => None,
+            })
+            .expect("dirt drops itself");
+        assert_eq!(spawn.0, (5.5, 70.5, 5.5));
+        assert_eq!(spawn.1, "dirt");
+        assert_eq!(spawn.2, 1);
+        // A later tick flushes the STOP ack.
+        let fx = it.tick(&mut w);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Ack { sequence: 2 })));
+    }
+
+    #[test]
+    fn dig_stone_bare_hand_needs_150_ticks_and_drops_nothing() {
+        let pos = (3, 20, 3);
+        let mut w = world_with_surface_block(pos, STONE);
+        let mut it = PlayerInteraction::new();
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        for _ in 0..149 {
+            it.tick(&mut w);
+        }
+        // STOP after 149 elapsed ticks: total = per*150 = 1.0 >= 0.7 -> destroy.
+        let fx = it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 2));
+        assert_eq!(w.block(pos).unwrap(), AIR);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::SpawnItem { .. })), "bare hand stone drops nothing");
+    }
+
+    #[test]
+    fn dig_stop_early_enters_delayed_destroy() {
+        let pos = (5, 70, 5);
+        let mut w = world_with_surface_block(pos, DIRT);
+        let mut it = PlayerInteraction::new();
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        it.tick(&mut w); // game_ticks 1
+        // STOP after 1 elapsed tick: total = 0.0667*2 = 0.13 < 0.7 -> delayed.
+        let fx = it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 2));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { .. })));
+        assert!(w.block(pos).unwrap() != AIR);
+        // Delayed destroy completes once the total reaches 1.0 (14 more ticks).
+        let mut destroyed = false;
+        for _ in 0..20 {
+            for e in it.tick(&mut w) {
+                if matches!(e, Effect::BlockUpdate { block_id: AIR, .. }) {
+                    destroyed = true;
+                }
+            }
+        }
+        assert!(destroyed, "delayed destroy finishes the dig");
+        assert_eq!(w.block(pos).unwrap(), AIR);
+    }
+
+    #[test]
+    fn abort_resets_and_second_start_restores() {
+        let pos = (5, 70, 5);
+        let mut w = world_with_surface_block(pos, DIRT);
+        let mut it = PlayerInteraction::new();
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        let fx = it.handle_player_action(&mut w, action(Action::AbortDestroyBlock, pos, DIR_UP, 2));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { progress: 255, .. })));
+        assert!(it.destroying.is_none());
+        // START elsewhere while destroying: vanilla sends the restore update.
+        let other = (6, 70, 5);
+        w.set_block(other, GRASS_BLOCK);
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 3));
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, other, DIR_UP, 4));
+        assert!(fx.iter().any(|e| matches!(e, Effect::BlockUpdate { pos: p, .. } if *p == pos)),
+            "the old dig target is restored via block_update");
+    }
+
+    #[test]
+    fn destroy_removes_block_entity() {
+        let pos = (5, 70, 5);
+        let mut w = world_with_surface_block(pos, DIRT);
+        // Simulate an E43 structure block entity at the dig position.
+        w.get_or_generate(0, 0).block_entities.push(crate::feature_placement::BlockEntity {
+            x: 5,
+            y: 70,
+            z: 5,
+            id: "minecraft:chest".into(),
+            data: crate::nbt::Compound::new(),
+        });
+        let mut it = PlayerInteraction::new();
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        for _ in 0..14 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 2));
+        let chunk = w.chunks.get(&(0, 0)).unwrap();
+        assert!(!chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos));
+    }
+
+    #[test]
+    fn placement_held_block_replaces_and_offsets() {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        // Pin a solid clicked block and a solid east neighbour so the test
+        // does not depend on where the seeded surface happens to be.
+        w.set_block((5, 70, 5), DIRT);
+        w.set_block((6, 71, 5), GRASS_BLOCK);
+        w.set_block((8, 80, 8), AIR);
+        let mut it = PlayerInteraction::new();
+        let hit = BlockHit {
+            hand: 0,
+            pos: (5, 70, 5),
+            direction: DIR_UP,
+            click: (0.5, 1.0, 0.5),
+            inside: false,
+            world_border_hit: false,
+            sequence: 7,
+        };
+        // Empty hand: PASS — only the coalesced ack is recorded.
+        let fx = it.handle_use_item_on(&mut w, hit);
+        assert!(fx.is_empty());
+        assert!(it.ack_up_to == 7);
+        // Held dirt: places on top of the clicked block (clicked is not
+        // replaceable -> face neighbour).
+        it.held_block = Some("dirt");
+        let fx = it.handle_use_item_on(&mut w, hit);
+        assert_eq!(w.block((5, 71, 5)).unwrap(), DIRT);
+        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (5, 71, 5), block_id: DIRT }]);
+        // Placing into a replaceable target (air) directly: the air cell at
+        // (5,71,5) IS replaceable, so a hit on it places in place.
+        let hit_air = BlockHit { pos: (8, 80, 8), ..hit };
+        let fx = it.handle_use_item_on(&mut w, hit_air);
+        assert_eq!(w.block((8, 80, 8)).unwrap(), DIRT);
+        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (8, 80, 8), block_id: DIRT }]);
+        // Non-replaceable neighbour -> no placement, but the ack still records.
+        let hit_solid = BlockHit { pos: (5, 71, 5), direction: DIR_EAST, sequence: 9, ..hit };
+        let fx = it.handle_use_item_on(&mut w, hit_solid);
+        assert!(fx.is_empty());
+        assert!(it.ack_up_to == 9);
+    }
+
+    #[test]
+    fn ack_coalesces_to_the_max_sequence_per_tick() {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        let mut it = PlayerInteraction::new();
+        it.handle_use_item_on(&mut w, BlockHit { hand: 0, pos: (5, 70, 5), direction: DIR_UP, click: (0.0, 0.0, 0.0), inside: false, world_border_hit: false, sequence: 3 });
+        it.handle_use_item_on(&mut w, BlockHit { hand: 0, pos: (5, 70, 5), direction: DIR_UP, click: (0.0, 0.0, 0.0), inside: false, world_border_hit: false, sequence: 11 });
+        let fx = it.tick(&mut w);
+        assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Ack { .. })).count(), 1);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Ack { sequence: 11 })));
+        // After the flush nothing is pending.
+        assert!(it.tick(&mut w).iter().all(|e| !matches!(e, Effect::Ack { .. })));
+    }
+
+    #[test]
+    fn world_get_or_generate_is_seeded_and_set_block_updates_heightmaps() {
+        let mut w = BlockWorld::new(42);
+        let before = w.get_or_generate(0, 0).heightmaps.clone();
+        // Setting a tall block must refresh the heightmap data.
+        assert!(w.set_block((8, 200, 8), SAND));
+        let after = w.chunks.get(&(0, 0)).unwrap().heightmaps.clone();
+        assert_ne!(before, after, "heightmaps are recomputed on set_block");
+        assert_eq!(w.block((8, 200, 8)).unwrap(), SAND);
+        // Out-of-world y is rejected.
+        assert!(!w.set_block((8, 400, 8), SAND));
+        assert!(w.block((8, 400, 8)).is_none());
+    }
+
+    #[test]
+    fn unbreakable_and_unloaded_positions() {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        let mut it = PlayerInteraction::new();
+        // Bedrock START: destroy_time -1 -> progress 0 -> normal dig session,
+        // never completes (progress 0 broadcast).
+        let bedrock_pos = (8, -60, 8);
+        w.set_block(bedrock_pos, crate::worldgen::BEDROCK);
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, bedrock_pos, DIR_UP, 1));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { progress: 0, .. })));
+        // Abort so the next START does not restore-broadcast this session.
+        let fx = it.handle_player_action(&mut w, action(Action::AbortDestroyBlock, bedrock_pos, DIR_UP, 3));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { progress: 255, .. })));
+        // Chunk not loaded: block() is None — the dig session starts on the
+        // effective air state (vanilla reads air for out-of-range positions)
+        // but nothing can be updated or spawned.
+        let far = (1000, 64, 1000);
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, far, DIR_UP, 2));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { .. } | Effect::SpawnItem { .. })));
+    }
+}

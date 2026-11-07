@@ -755,6 +755,8 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
     let mut game_entered = false;
     let mut sim_entity: Option<crate::simulation::SimEntity> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
+    // S1 (E55): per-player block interaction runtime (dig/place/drop).
+    let mut interaction = crate::block_interaction::PlayerInteraction::new();
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -780,6 +782,13 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                         }
                     }
                 }
+                // S1: advance the block-interaction runtime (dig progress +
+                // coalesced ack flush), then emit the effects on the wire.
+                let effects = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    interaction.tick(&mut world)
+                };
+                send_effects(conn, &effects).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -813,7 +822,7 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                         encode_player_info_update(&[(0x0102_0304u64, 0x0506_0708u64, &profile, data, None)]);
                     let _ = conn.write_packet_plain(66, &payload).await;
                 }
-                let _ = send_chunk_batch(conn).await;
+                let _ = send_chunk_batch(conn, &state).await;
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
@@ -858,6 +867,32 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                     player.on_ground = on_ground;
                 }
             }
+            Ok(Ok(Some((crate::block_interaction::SB_PLAYER_ACTION, payload)))) if game_entered => {
+                // S1 (E55): serverbound player_action — the dig/placement
+                // action surface. Effects go out immediately; the sequence
+                // ack is coalesced into the next mode tick (vanilla
+                // ServerGamePacketListenerImpl.tick).
+                if let Some(action) = crate::block_interaction::decode_player_action(&payload) {
+                    let effects = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        interaction.handle_player_action(&mut world, action)
+                    };
+                    send_effects(conn, &effects).await;
+                }
+            }
+            Ok(Ok(Some((crate::block_interaction::SB_USE_ITEM_ON, payload)))) if game_entered => {
+                // S1 (E55): serverbound use_item_on — placement surface.
+                // The live held-item resolution needs the inventory runtime;
+                // the default PlayerInteraction has an empty hand (vanilla
+                // PASS) and still records the sequence ack.
+                if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
+                    let effects = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        interaction.handle_use_item_on(&mut world, hit)
+                    };
+                    send_effects(conn, &effects).await;
+                }
+            }
             Ok(Ok(Some(_))) => {}
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
@@ -872,22 +907,54 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
 /// 26.3 chunk batch (`chunk_batch_start` / `level_chunk_with_light` /
 /// `chunk_batch_finished`). Packet ids come from GamePacketTypes.java
 /// declaration order (see game_packets_data.rs).
-async fn send_chunk_batch(conn: &mut GameConnection) -> Result<(), std::io::Error> {
+async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
     use crate::worldgen::{
-        generate_chunk, ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
+        ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
         ID_LEVEL_CHUNK_WITH_LIGHT,
     };
     conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
-    let chunk = generate_chunk(0, 0, 42);
-    // Also exercise the Anvil/chunk-NBT side of the pipeline: encoding the
-    // same in-memory chunk as a full LevelChunk compound must not fail.
-    let _nbt = chunk.to_full_chunk_nbt();
-    let payload = chunk.level_chunk_payload();
+    // S1 (E55): the chunk comes from the shared live world so dig/place edits
+    // made by later connections see the same blocks. First generation is the
+    // pinned worldgen (seed 42) — initial wire bytes unchanged.
+    let payload = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = world.get_or_generate(0, 0);
+        let _nbt = chunk.to_full_chunk_nbt();
+        chunk.level_chunk_payload()
+    };
     conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &payload).await?;
     let mut finished = Vec::new();
     p::write_varint(&mut finished, 1); // one chunk in this batch
     conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
     Ok(())
+}
+
+/// S1 (E55): translate interaction effects into game-phase packets.
+async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interaction::Effect]) {
+    use crate::block_interaction::{
+        encode_block_changed_ack, encode_block_destruction, encode_block_update,
+        encode_item_entity_add, encode_item_entity_data, item_id_of, Effect,
+        CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_DESTRUCTION, CB_BLOCK_UPDATE,
+        CB_SET_ENTITY_DATA,
+    };
+    for e in effects {
+        match e {
+            Effect::BlockUpdate { pos, block_id } => {
+                let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &encode_block_update(*pos, *block_id)).await;
+            }
+            Effect::Ack { sequence } => {
+                let _ = conn.write_packet_plain(CB_BLOCK_CHANGED_ACK, &encode_block_changed_ack(*sequence)).await;
+            }
+            Effect::Destruction { breaker_id, pos, progress } => {
+                let _ = conn.write_packet_plain(CB_BLOCK_DESTRUCTION, &encode_block_destruction(*breaker_id, *pos, *progress)).await;
+            }
+            Effect::SpawnItem { entity_id, pos, item, count } => {
+                let Some(item_id) = item_id_of(item) else { continue };
+                let _ = conn.write_packet_plain(CB_ADD_ENTITY, &encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2)).await;
+                let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &encode_item_entity_data(*entity_id, item_id as u32, *count)).await;
+            }
+        }
+    }
 }
 
 /// Dispatch a serverbound `move_player_*` packet (serverbound ids 26–29) to

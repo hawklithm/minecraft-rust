@@ -640,6 +640,14 @@ impl WorldChunk {
         self.sections[yi / 16].get(lx, yi % 16, lz)
     }
 
+    /// S1 (E55): set one block in the chunk's sections and refresh the six
+    /// heightmaps (vanilla updates heightmaps on every `setBlock`).
+    pub fn set_block_in_section(&mut self, lx: usize, block_y: i32, lz: usize, id: u32) {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16].set(lx, yi % 16, lz, id);
+        self.heightmaps = compute_heightmaps(&self.sections);
+    }
+
     /// Palettes + counts for one section (NBT and wire share the values).
     pub fn section_palettes(&self, si: usize) -> (u16, u16, PaletteData, PaletteData, SectionPalette, SectionPalette) {
         let section = &self.sections[si];

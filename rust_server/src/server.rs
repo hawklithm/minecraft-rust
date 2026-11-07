@@ -37,6 +37,9 @@ pub struct ServerState {
     pub console_commands: Mutex<VecDeque<String>>,
     pub stop_requested: std::sync::atomic::AtomicBool,
     pub status_heartbeat_interval: u64, // status-heartbeat-interval (seconds, 0=off)
+    /// S1 (E55): the live server world — lazily generated chunks + block
+    /// edits, shared by every game-phase connection. Seed 42 (pinned).
+    pub world: Mutex<crate::block_interaction::BlockWorld>,
 }
 
 impl ServerState {
@@ -60,6 +63,7 @@ impl ServerState {
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             status_heartbeat_interval: heartbeat,
+            world: Mutex::new(crate::block_interaction::BlockWorld::new(42)),
         })
     }
 

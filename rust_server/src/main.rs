@@ -69,6 +69,7 @@ mod configuration_packets;
 mod player_sync;
 mod movement_packets;
 mod simulation;
+mod block_interaction;
 mod climate;
 mod biome_registry;
 mod game_login;
