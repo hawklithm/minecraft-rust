@@ -408,6 +408,8 @@ pub struct BlockWorld {
     pub menus: std::collections::BTreeMap<u64, crate::containers::OpenMenu>,
     /// E67: `ServerPlayer` container id allocator (0 = player inventory).
     next_container_id: u32,
+    /// E72: login name per player key — the `playerdata/<name>.dat` filename.
+    pub player_names: std::collections::BTreeMap<u64, String>,
 }
 
 impl BlockWorld {
@@ -437,6 +439,7 @@ impl BlockWorld {
             last_pickup_tick: None,
             menus: std::collections::BTreeMap::new(),
             next_container_id: 1,
+            player_names: std::collections::BTreeMap::new(),
         }
     }
 
@@ -444,9 +447,38 @@ impl BlockWorld {
     // E66: inventory + item pickup
     // ---------------------------------------------------------------------
 
-    /// `ServerPlayer` joins: an empty inventory with slot 0 selected.
+    /// E72: remember the login name so the inventory can be written to
+    /// `playerdata/<name>.dat` (the key alone is a one-way hash).
+    pub fn register_player_name(&mut self, key: u64, name: &str) {
+        self.player_names.insert(key, name.to_string());
+    }
+
+    /// `ServerPlayer` joins. E72: the stored inventory is loaded on first use
+    /// (`PlayerDataStorage.load`), so a reconnect keeps the hotbar.
     pub fn join_inventory(&mut self, key: u64) -> &mut crate::inventory::PlayerInventory {
-        self.inventories.entry(key).or_default()
+        if !self.inventories.contains_key(&key) {
+            let stored = self
+                .player_names
+                .get(&key)
+                .cloned()
+                .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
+            self.inventories.insert(key, stored.unwrap_or_default());
+        }
+        self.inventories.get_mut(&key).expect("just inserted")
+    }
+
+    /// E72: `PlayerDataStorage.save` for one player.
+    pub fn save_player_inventory(&mut self, key: u64) -> Result<(), String> {
+        let Some(name) = self.player_names.get(&key).cloned() else {
+            return Ok(());
+        };
+        let Some(inv) = self.inventories.get(&key) else {
+            return Ok(());
+        };
+        let Some(storage) = self.storage.as_mut() else {
+            return Ok(());
+        };
+        storage.save_player(&name, inv)
     }
 
     pub fn leave_inventory(&mut self, key: u64) {
@@ -771,6 +803,17 @@ impl BlockWorld {
         storage.level.seed = self.seed as i64;
         storage.flush()?;
         storage.save_level()?;
+        // E72: `MinecraftServer.saveEverything` also saves every player.
+        let players: Vec<(u64, String)> = self
+            .player_names
+            .iter()
+            .map(|(k, n)| (*k, n.clone()))
+            .collect();
+        for (key, name) in players {
+            if let Some(inv) = self.inventories.get(&key) {
+                storage.save_player(&name, inv)?;
+            }
+        }
         self.dirty_chunks.clear();
         self.last_save = Some(std::time::Instant::now());
         Ok(())

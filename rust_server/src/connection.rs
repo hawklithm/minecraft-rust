@@ -697,7 +697,7 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     // Configuration stage (documented approximation: brand + features + known
     // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
     let player_key = player_key(&name);
-    configuration_stage(conn, state.clone(), player_key).await?;
+    configuration_stage(conn, state.clone(), player_key, &name).await?;
     // Connection dropped: PlayerList.disconnect.
     state.remove_player(&name);
     Ok(())
@@ -708,6 +708,7 @@ async fn configuration_stage(
     conn: &mut GameConnection,
     state: Arc<ServerState>,
     player_key: u64,
+    player_name: &str,
 ) -> Result<(), std::io::Error> {
     // S3 (E57): `spawn-monsters` / difficulty gate for the natural-spawn
     // categories (`ServerLevel.spawnEnemies`, L1719).
@@ -970,10 +971,39 @@ async fn configuration_stage(
                 // join sequence stays byte-identical for the existing probes —
                 // a fresh client starts from the same all-empty assumption the
                 // vanilla `InventoryMenu` would send anyway.
-                {
+                // E72: a returning player must actually see the restored
+                // hotbar. An empty inventory stays silent (so a first join is
+                // byte-identical to pre-E66 behaviour); a non-empty one gets the
+                // full `container_set_content`, and a restored selection is
+                // pushed because the client starts at slot 0. The guard is
+                // dropped before the awaits (the future must stay `Send`).
+                let restored: Option<(Vec<u8>, Option<Vec<u8>>)> = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    // The filename for `playerdata/<name>.dat`; the inventory
+                    // itself is loaded by `join_inventory` on the first join of
+                    // this session.
+                    world.register_player_name(player_key, player_name);
                     let inv = world.join_inventory(player_key);
                     inv.dirty = false;
+                    if inv.total_items() == 0 {
+                        None
+                    } else {
+                        let content = crate::inventory::encode_set_content(
+                            crate::inventory::PLAYER_CONTAINER_ID,
+                            inv.state_id(),
+                            &inv.menu_stacks(),
+                            &crate::inventory::Stack::EMPTY,
+                        );
+                        let held = (inv.selected() != 0)
+                            .then(|| crate::inventory::encode_set_held_slot(inv.selected()));
+                        Some((content, held))
+                    }
+                };
+                if let Some((content, held)) = restored {
+                    let _ = conn.write_packet_plain(19, &content).await;
+                    if let Some(held) = held {
+                        let _ = conn.write_packet_plain(96, &held).await;
+                    }
                 }
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);
@@ -1150,8 +1180,12 @@ async fn configuration_stage(
         // E67: closing the connection closes any open container window and
         // returns the carried stack to the inventory.
         world.close_container(player_key);
-        // E66: the inventory is per-session (inventory persistence is a later
-        // round — see ledger E66 boundaries).
+        // E72: `PlayerList.remove` → `player.save` writes the inventory to
+        // `playerdata/<name>.dat` before the session state is dropped.
+        match world.save_player_inventory(player_key) {
+            Ok(()) => {}
+            Err(e) => println!("[playerdata] save failed for {player_key}: {e}"),
+        }
         world.leave_inventory(player_key);
     }
     Ok(())

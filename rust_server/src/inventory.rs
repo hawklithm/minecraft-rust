@@ -366,6 +366,31 @@ impl PlayerInventory {
     pub fn total_items(&self) -> u32 {
         self.slots.iter().map(|s| s.count()).sum()
     }
+
+    /// E72: `(slot, stack)` for every non-empty slot — the `Inventory` list
+    /// written to `playerdata/<name>.dat` (`ItemStackWithSlot`).
+    pub fn entries(&self) -> Vec<(usize, Stack)> {
+        self.slots
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .collect()
+    }
+
+    /// E72: rebuild from a stored `Inventory` list. Out-of-range slots and
+    /// unknown items are skipped rather than failing the whole load.
+    pub fn from_entries(selected: usize, entries: &[(usize, Stack)]) -> Self {
+        let mut inv = PlayerInventory::new();
+        for (slot, stack) in entries {
+            if *slot < inv.slots.len() {
+                inv.slots[*slot] = *stack;
+            }
+        }
+        inv.set_selected(selected.min(SELECTION_SIZE - 1));
+        inv.dirty = false;
+        inv
+    }
 }
 
 // ---------------------------------------------------------------------------

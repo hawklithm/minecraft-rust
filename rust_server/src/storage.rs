@@ -125,6 +125,91 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
     level
 }
 
+// ---------------------------------------------------------------------------
+// E72: player data (`playerdata/<name>.dat`)
+// ---------------------------------------------------------------------------
+
+/// `Player#addAdditionalSaveData` (`Player.java:641-642`) writes
+/// `Inventory` (a list of `ItemStackWithSlot`) and `SelectedItemSlot`.
+///
+/// `ItemStackWithSlot.CODEC` = `{Slot: byte, <ItemStack.MAP_CODEC>}` and
+/// `ItemStack.MAP_CODEC` = `{id: "minecraft:dirt", count: int,
+/// components: {…}}` (`ItemStack.java:108-120`, `ItemStackWithSlot.java:14-22`).
+/// `count` and `Slot` go through `optionalAlwaysPresentFieldOf`, i.e. the
+/// encoder **always** writes them even at their defaults.
+pub fn player_data_to_nbt(inventory: &crate::inventory::PlayerInventory) -> Compound {
+    let mut root = Compound::new();
+    let mut list = Vec::new();
+    for (slot, stack) in inventory.entries() {
+        let Some(item) = stack.item else { continue };
+        let Some(name) = crate::items::item_registry().name_of(item as usize) else {
+            continue;
+        };
+        let mut entry = Compound::new();
+        entry.put_byte("Slot", slot as i8);
+        entry.put_string("id", &format!("minecraft:{name}"));
+        entry.put_int("count", stack.count as i32);
+        if stack.damage > 0 {
+            // `DataComponentPatch.CODEC` is a dispatched map keyed by the
+            // component id (`"!"`-prefixed entries are removals).
+            let mut components = Compound::new();
+            components.put_int("minecraft:damage", stack.damage as i32);
+            entry.put_compound("components", components);
+        }
+        list.push(Tag::Compound(entry));
+    }
+    root.put_list("Inventory", list);
+    root.put_int("SelectedItemSlot", inventory.selected() as i32);
+    root
+}
+
+/// Inverse of [`player_data_to_nbt`]. A missing/corrupt list yields an empty
+/// inventory rather than an error (vanilla logs and keeps the player).
+pub fn player_data_from_nbt(root: &Compound) -> crate::inventory::PlayerInventory {
+    let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
+    if let Some(Tag::List(list)) = root.get("Inventory") {
+        for tag in list {
+            let Tag::Compound(entry) = tag else { continue };
+            let slot = match entry.get("Slot") {
+                Some(Tag::Byte(v)) => *v as u8 as usize,
+                Some(Tag::Int(v)) => *v as usize,
+                _ => 0,
+            };
+            let Some(Tag::String(id)) = entry.get("id") else { continue };
+            let path = id.split(':').nth(1).unwrap_or(id.as_str());
+            let Some(item) = crate::items::item_registry().id_of(path) else {
+                continue; // unknown item: skip the stack, keep the rest
+            };
+            let count = match entry.get("count") {
+                Some(Tag::Int(v)) => (*v).clamp(0, 99) as u32,
+                Some(Tag::Byte(v)) => (*v as u32).min(99),
+                _ => 1,
+            };
+            if count == 0 {
+                continue;
+            }
+            let damage = match entry.get("components") {
+                Some(Tag::Compound(components)) => match components.get("minecraft:damage") {
+                    Some(Tag::Int(v)) => (*v).max(0) as u32,
+                    Some(Tag::Short(v)) => (*v).max(0) as u32,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            entries.push((
+                slot,
+                crate::inventory::Stack::damaged(item as u32, count, damage),
+            ));
+        }
+    }
+    let selected = match root.get("SelectedItemSlot") {
+        Some(Tag::Int(v)) => (*v).max(0) as usize,
+        Some(Tag::Byte(v)) => (*v).max(0) as usize,
+        _ => 0,
+    };
+    crate::inventory::PlayerInventory::from_entries(selected, &entries)
+}
+
 /// Anvil-backed chunk store: one `RegionFile` image per 32×32 chunk region,
 /// kept in memory and written back on `flush`.
 pub struct WorldStorage {
@@ -137,6 +222,9 @@ pub struct WorldStorage {
     pub chunks_loaded: u64,
     pub chunks_saved: u64,
     pub flushes: u64,
+    /// E72: `playerdata/*.dat` counters.
+    pub players_loaded: u64,
+    pub players_saved: u64,
 }
 
 impl WorldStorage {
@@ -155,6 +243,8 @@ impl WorldStorage {
             chunks_loaded: 0,
             chunks_saved: 0,
             flushes: 0,
+            players_loaded: 0,
+            players_saved: 0,
         };
         // Vanilla writes `level.dat` when the level is created, before the
         // first chunk is generated; pin it here so the seed on disk is the seed
@@ -199,6 +289,61 @@ impl WorldStorage {
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
         std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    // -----------------------------------------------------------------
+    // E72: PlayerDataStorage — `playerdata/<name>.dat`
+    // -----------------------------------------------------------------
+
+    /// `LevelResource.PLAYER_DATA_DIR`.
+    fn playerdata_dir(&self) -> std::path::PathBuf {
+        self.root.join("playerdata")
+    }
+
+    fn player_path(&self, name: &str) -> std::path::PathBuf {
+        self.playerdata_dir().join(format!("{name}.dat"))
+    }
+
+    /// `PlayerDataStorage#save`: gzip NBT with a `.dat_old` rollback copy
+    /// (`PlayerDataStorage.java:36-50`). Vanilla keys the file by
+    /// `player.getStringUUID()`; this server runs offline-mode logins and has
+    /// no UUID, so the sanitised login name stands in (documented deviation).
+    pub fn save_player(
+        &mut self,
+        name: &str,
+        inventory: &crate::inventory::PlayerInventory,
+    ) -> Result<(), String> {
+        let dir = self.playerdata_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let root = player_data_to_nbt(inventory);
+        let raw = crate::nbt::to_bytes(&root, "");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
+        let gz = encoder.finish().map_err(|e| e.to_string())?;
+        let path = self.player_path(name);
+        if path.exists() {
+            let _ = std::fs::rename(&path, self.playerdata_dir().join(format!("{name}.dat_old")));
+        }
+        std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))?;
+        self.players_saved += 1;
+        Ok(())
+    }
+
+    /// `PlayerDataStorage#load` — `None` when the player has never played here.
+    pub fn load_player(&mut self, name: &str) -> Option<crate::inventory::PlayerInventory> {
+        let raw = std::fs::read(self.player_path(name)).ok()?;
+        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut buf).ok()?;
+        let (_name, root) = crate::nbt::from_bytes(&buf).ok()?;
+        self.players_loaded += 1;
+        Some(player_data_from_nbt(&root))
+    }
+
+    /// Probe diagnostic: `(loaded, saved)` player files.
+    pub fn player_file_counts(&self) -> (u64, u64) {
+        (self.players_loaded, self.players_saved)
     }
 
     /// Load a region image from disk on first touch.
@@ -373,4 +518,123 @@ mod tests {
         assert_eq!(crate::worldgen::block_id("minecraft:not_a_real_block"), None);
         assert!(HEIGHT > 0);
     }
+
+    // -------------------------------------------------------------------
+    // E72: playerdata
+    // -------------------------------------------------------------------
+
+    fn inventory_with(items: &[(usize, u32, u32, u32)], selected: usize) -> crate::inventory::PlayerInventory {
+        let mut inv = crate::inventory::PlayerInventory::new();
+        for (slot, item, count, damage) in items {
+            inv.set_slot(*slot, crate::inventory::Stack::damaged(*item, *count, *damage));
+        }
+        inv.set_selected(selected);
+        inv
+    }
+
+    fn item(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    #[test]
+    fn player_data_round_trips_items_and_the_selected_slot() {
+        let inv = inventory_with(
+            &[(0, item("dirt"), 5, 0), (1, item("iron_pickaxe"), 1, 7), (40, item("shield"), 1, 3)],
+            1,
+        );
+        let root = player_data_to_nbt(&inv);
+        let back = player_data_from_nbt(&root);
+        assert_eq!(back.entries(), inv.entries());
+        assert_eq!(back.selected(), 1);
+    }
+
+    #[test]
+    fn player_data_writes_the_vanilla_schema() {
+        // `Player#addAdditionalSaveData` = `Inventory` list + `SelectedItemSlot`
+        // (`Player.java:641-642`); each entry is `ItemStackWithSlot`
+        // (`Slot` byte + `id` string + `count` int + optional `components`).
+        let inv = inventory_with(&[(0, item("dirt"), 5, 0), (1, item("iron_pickaxe"), 1, 7)], 2);
+        let root = player_data_to_nbt(&inv);
+
+        assert_eq!(root.get("SelectedItemSlot"), Some(&Tag::Int(2)));
+        let Some(Tag::List(list)) = root.get("Inventory") else {
+            panic!("Inventory must be a list")
+        };
+        assert_eq!(list.len(), 2);
+
+        let Tag::Compound(first) = &list[0] else { panic!("entry must be a compound") };
+        assert_eq!(first.get("Slot"), Some(&Tag::Byte(0)));
+        assert_eq!(first.get("id"), Some(&Tag::String("minecraft:dirt".into())));
+        assert_eq!(first.get("count"), Some(&Tag::Int(5)));
+        assert_eq!(first.get("components"), None, "undamaged stacks carry no patch");
+
+        let Tag::Compound(second) = &list[1] else { panic!("entry must be a compound") };
+        assert_eq!(second.get("Slot"), Some(&Tag::Byte(1)));
+        assert_eq!(second.get("id"), Some(&Tag::String("minecraft:iron_pickaxe".into())));
+        assert_eq!(second.get("count"), Some(&Tag::Int(1)));
+        let Some(Tag::Compound(components)) = second.get("components") else {
+            panic!("a damaged tool must carry a components compound")
+        };
+        assert_eq!(components.get("minecraft:damage"), Some(&Tag::Int(7)));
+    }
+
+    #[test]
+    fn player_data_skips_unknown_items_and_bad_slots() {
+        let mut root = Compound::new();
+        let mut good = Compound::new();
+        good.put_byte("Slot", 3);
+        good.put_string("id", "minecraft:dirt");
+        good.put_int("count", 4);
+        let mut unknown = Compound::new();
+        unknown.put_byte("Slot", 4);
+        unknown.put_string("id", "minecraft:not_a_real_item");
+        unknown.put_int("count", 1);
+        let mut out_of_range = Compound::new();
+        out_of_range.put_byte("Slot", 99);
+        out_of_range.put_string("id", "minecraft:dirt");
+        out_of_range.put_int("count", 1);
+        root.put_list(
+            "Inventory",
+            vec![
+                Tag::Compound(good),
+                Tag::Compound(unknown),
+                Tag::Compound(out_of_range),
+            ],
+        );
+        root.put_int("SelectedItemSlot", 42);
+        let inv = player_data_from_nbt(&root);
+        assert_eq!(inv.entries(), vec![(3, crate::inventory::Stack::of(item("dirt"), 4))]);
+        // `SelectedItemSlot` is clamped to the hotbar.
+        assert_eq!(inv.selected(), 8);
+    }
+
+    #[test]
+    fn a_missing_inventory_yields_an_empty_player() {
+        let inv = player_data_from_nbt(&Compound::new());
+        assert!(inv.entries().is_empty());
+        assert_eq!(inv.selected(), 0);
+        assert!(inv.entries().is_empty());
+    }
+
+    #[test]
+    fn player_file_round_trips_through_gzip_on_disk() {
+        let dir = temp_dir("e72");
+        let mut storage = WorldStorage::open(&dir);
+        let inv = inventory_with(&[(0, item("dirt"), 3, 0), (5, item("diamond_pickaxe"), 1, 100)], 5);
+        storage.save_player("Steve", &inv).expect("save");
+        assert!(dir.join("playerdata").join("Steve.dat").exists());
+
+        let back = storage.load_player("Steve").expect("load");
+        assert_eq!(back.entries(), inv.entries());
+        assert_eq!(back.selected(), 5);
+        assert_eq!(storage.player_file_counts(), (1, 1));
+
+        // A second save rolls the previous file to `.dat_old`.
+        storage.save_player("Steve", &inv).expect("save again");
+        assert!(dir.join("playerdata").join("Steve.dat_old").exists());
+        // An unknown player has no file.
+        assert!(storage.load_player("Nobody").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
