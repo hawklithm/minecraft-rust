@@ -24,7 +24,7 @@ use crate::entity_types_data::ENTITY_DATA;
 use crate::registry::{Identifier, Registry};
 use std::sync::LazyLock;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobCategory {
     Monster,
     Creature,
@@ -62,6 +62,55 @@ impl MobCategory {
             Self::Misc => None,
         }
     }
+
+    /// `MobCategory.ordinal()` (MONSTER=0 … MISC=7).
+    pub const fn ordinal(self) -> usize {
+        match self {
+            Self::Monster => 0,
+            Self::Creature => 1,
+            Self::Ambient => 2,
+            Self::Axolotls => 3,
+            Self::UndergroundWaterCreature => 4,
+            Self::WaterCreature => 5,
+            Self::WaterAmbient => 6,
+            Self::Misc => 7,
+        }
+    }
+
+    /// `MobCategory.isFriendly` (only MONSTER is not).
+    pub const fn is_friendly(self) -> bool {
+        !matches!(self, Self::Monster)
+    }
+
+    /// `MobCategory.isPersistent` (CREATURE and MISC).
+    pub const fn is_persistent(self) -> bool {
+        matches!(self, Self::Creature | Self::Misc)
+    }
+
+    /// `MobCategory.getDespawnDistance` — 128 for every category except
+    /// WATER_AMBIENT (64). `/getNoDespawnDistance` is 32 for all of them.
+    pub const fn despawn_distance(self) -> i32 {
+        match self {
+            Self::WaterAmbient => 64,
+            _ => 128,
+        }
+    }
+
+    pub const fn no_despawn_distance(self) -> i32 {
+        32
+    }
+
+    /// `NaturalSpawner.SPAWNING_CATEGORIES`: every category except MISC, in
+    /// declaration (ordinal) order.
+    pub const SPAWNING: [MobCategory; 7] = [
+        Self::Monster,
+        Self::Creature,
+        Self::Ambient,
+        Self::Axolotls,
+        Self::UndergroundWaterCreature,
+        Self::WaterCreature,
+        Self::WaterAmbient,
+    ];
 }
 
 #[derive(Debug, Clone, Copy)]

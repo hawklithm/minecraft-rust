@@ -640,6 +640,52 @@ impl WorldChunk {
         self.sections[yi / 16].get(lx, yi % 16, lz)
     }
 
+    /// S3 (E57): biome global registry id at a block position
+    /// (`Level#getBiome`), from the 4×4×4 biome container cell.
+    pub fn biome_at(&self, lx: usize, block_y: i32, lz: usize) -> u32 {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16].biomes[WorldSection::biome_index(lx, yi % 16, lz)]
+    }
+
+    /// S3 (E57): raw sky light (`Level#getBrightness(SKY, pos)`).
+    pub fn sky_light_at(&self, lx: usize, block_y: i32, lz: usize) -> u8 {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16].sky_light.get(lx as u8, (yi % 16) as u8, lz as u8)
+    }
+
+    /// S3 (E57): raw block light (`Level#getBrightness(BLOCK, pos)`).
+    pub fn block_light_at(&self, lx: usize, block_y: i32, lz: usize) -> u8 {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16].block_light.get(lx as u8, (yi % 16) as u8, lz as u8)
+    }
+
+    /// S3 (E57): `LevelChunk#getHeight(Heightmap.Types.WORLD_SURFACE, x, z)` —
+    /// the y of the first block above the highest non-air block.
+    pub fn height_surface(&self, lx: usize, lz: usize) -> i32 {
+        let values = self
+            .heightmaps
+            .iter()
+            .find(|(h, _)| *h == HeightmapType::WorldSurface)
+            .map(|(_, data)| data.clone())
+            .unwrap_or_default();
+        let index = lz * 16 + lx;
+        let per_long = 7;
+        let cell = index / per_long;
+        if cell >= values.len() {
+            return MIN_Y;
+        }
+        let shift = (index % per_long) * 9;
+        MIN_Y + (((values[cell] as u64 >> shift) & 0x1FF) as i32)
+    }
+
+    /// Test/lighting helper: overwrite one sky-light nibble.
+    pub fn set_sky_light(&mut self, lx: usize, block_y: i32, lz: usize, v: u8) {
+        let yi = (block_y - MIN_Y) as usize;
+        self.sections[yi / 16]
+            .sky_light
+            .set(lx as u8, (yi % 16) as u8, lz as u8, v);
+    }
+
     /// S1 (E55): set one block in the chunk's sections and refresh the six
     /// heightmaps (vanilla updates heightmaps on every `setBlock`).
     pub fn set_block_in_section(&mut self, lx: usize, block_y: i32, lz: usize, id: u32) {

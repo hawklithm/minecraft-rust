@@ -696,14 +696,27 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     });
     // Configuration stage (documented approximation: brand + features + known
     // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
-    configuration_stage(conn, state.clone()).await?;
+    let player_key = player_key(&name);
+    configuration_stage(conn, state.clone(), player_key).await?;
     // Connection dropped: PlayerList.disconnect.
     state.remove_player(&name);
     Ok(())
 }
 
 /// ServerConfigurationPacketListenerImpl.startConfiguration (L65-78) approximation.
-async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Result<(), std::io::Error> {
+async fn configuration_stage(
+    conn: &mut GameConnection,
+    state: Arc<ServerState>,
+    player_key: u64,
+) -> Result<(), std::io::Error> {
+    // S3 (E57): `spawn-monsters` / difficulty gate for the natural-spawn
+    // categories (`ServerLevel.spawnEnemies`, L1719).
+    let difficulty = state
+        .properties
+        .get("difficulty")
+        .cloned()
+        .unwrap_or_else(|| "easy".to_string());
+    let spawn_enemies = difficulty != "peaceful";
     // BrandPayload "minecraft:brand" = "vanilla" (custom payload, config id 0x01).
     // Format: channel (varint string) + payload (varint string).
     let mut cp = Vec::new();
@@ -804,6 +817,15 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                         .collect();
                     send_effects(conn, &effects).await;
                 }
+                // S3 (E57): advance the natural-spawn cycle (same 20 Hz gate)
+                // and stream the entity lifecycle packets.
+                let spawn_outcome = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_spawns_at(std::time::Instant::now(), spawn_enemies)
+                };
+                if !spawn_outcome.spawned.is_empty() || !spawn_outcome.removed.is_empty() {
+                    send_spawn_outcome(conn, &spawn_outcome).await;
+                }
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -868,6 +890,12 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                     .encode(&mut buf);
                     let _ = conn.write_packet_plain(2, &buf).await;
                 }
+                // S3 (E57): the natural-spawn rules measure against the
+                // player position (24-block exclusion, despawn distance).
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.set_player_pos(player_key, (pos.x, pos.y, pos.z));
+                }
                 game_entered = true;
             }
             Ok(Ok(Some((pid, payload)))) if game_entered && (26..=29).contains(&pid) => {
@@ -877,7 +905,9 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                 let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
                 let (pos, on_ground) = decode_move_player(pid, &payload);
                 if let Some(p) = pos {
-                    player.report(p, on_ground);
+                    player.report(p.clone(), on_ground);
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.set_player_pos(player_key, (p.x, p.y, p.z));
                 } else {
                     player.on_ground = on_ground;
                 }
@@ -914,6 +944,10 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
             Err(_) => {} // tick timeout -> advance the 20 TPS clock
         }
     }
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.remove_player_pos(player_key);
+    }
     Ok(())
 }
 
@@ -922,6 +956,12 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
 /// 26.3 chunk batch (`chunk_batch_start` / `level_chunk_with_light` /
 /// `chunk_batch_finished`). Packet ids come from GamePacketTypes.java
 /// declaration order (see game_packets_data.rs).
+///
+/// S3 (E57): a second batch streams the natural-spawn region around the spawn
+/// chunk (`SPAWN_REGION_RADIUS`), because the vanilla category caps scale with
+/// the spawnable chunk count (`max * chunks / 289`) — with a single chunk every
+/// cap rounds to 0 and nothing could ever spawn. The first batch stays exactly
+/// one chunk so the pinned chunk bytes / batch payload are unchanged.
 async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
@@ -941,8 +981,79 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     let mut finished = Vec::new();
     p::write_varint(&mut finished, 1); // one chunk in this batch
     conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
+
+    // S3 (E57): the surrounding spawn region, one batch.
+    let region: Vec<Vec<u8>> = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        keys.into_iter()
+            .filter(|k| *k != (0, 0))
+            .map(|(cx, cz)| world.get_or_generate(cx, cz).level_chunk_payload())
+            .collect()
+    };
+    if !region.is_empty() {
+        conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
+        for payload in &region {
+            conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await?;
+        }
+        let mut finished = Vec::new();
+        p::write_varint(&mut finished, region.len() as u32);
+        conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
+    }
     Ok(())
 }
+
+/// S3 (E57): translate a spawn tick into the entity lifecycle packets:
+/// `add_entity` (CB 2) for new mobs, `remove_entities` (CB 73) for despawns.
+async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spawn::SpawnOutcome) {
+    use crate::entity_packets::AddEntityPacket;
+    for mob in &outcome.spawned {
+        let mut buf = Vec::new();
+        AddEntityPacket {
+            id: mob.id,
+            uuid: mob_uuid(mob.id),
+            entity_type_id: mob.entity_type,
+            x: mob.x,
+            y: mob.y,
+            z: mob.z,
+            movement: (0.0, 0.0, 0.0),
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = conn.write_packet_plain(2, &buf).await;
+    }
+    if !outcome.removed.is_empty() {
+        let mut buf = Vec::new();
+        p::write_varint(&mut buf, outcome.removed.len() as u32);
+        for id in &outcome.removed {
+            p::write_varint(&mut buf, *id);
+        }
+        let _ = conn.write_packet_plain(73, &buf).await; // remove_entities
+    }
+}
+
+/// S3 (E57): stable per-connection key for the player-position table.
+fn player_key(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic per-mob uuid (the same derivation S1 uses for item entities).
+fn mob_uuid(id: u32) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    uuid[0..4].copy_from_slice(&id.to_be_bytes());
+    uuid[4] = 0x5A; // "S3 mob" marker
+    uuid[15] = 0x01;
+    uuid
+}
+
 
 /// S1 (E55): translate interaction effects into game-phase packets.
 async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interaction::Effect]) {

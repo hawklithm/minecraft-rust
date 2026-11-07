@@ -27,6 +27,7 @@ mod entity_types;
 mod entity_types_data;
 mod fluids;
 mod fluid_dynamics;
+mod mob_spawn;
 mod items;
 mod items_data;
 mod lighting;

@@ -374,6 +374,17 @@ pub struct BlockWorld {
     /// S2 (E56): wall clock of the last global fluid tick, so N connections
     /// advance the shared world at 20 Hz total instead of 20·N Hz.
     last_fluid_tick: Option<std::time::Instant>,
+    /// S3 (E57): spawned mobs (`Mob`), id -> mob. BTreeMap keeps iteration
+    /// deterministic for the spawn caps and the despawn pass.
+    pub mobs: std::collections::BTreeMap<u32, crate::mob_spawn::Mob>,
+    /// S3 (E57): the `NaturalSpawner` runtime (RNG + game time + diagnostics).
+    pub spawner: crate::mob_spawn::MobSpawner,
+    /// S3 (E57): player positions the natural-spawn rules measure against,
+    /// keyed by connection id (uuid-derived) so a disconnect drops its entry.
+    pub players: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    /// S3 (E57): wall clock of the last global spawn tick (same 20 Hz gate as
+    /// the fluid runtime).
+    last_spawn_tick: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
@@ -385,6 +396,10 @@ impl BlockWorld {
             fluid_levels: HashMap::new(),
             fluid: crate::fluid_dynamics::FluidRuntime::new(),
             last_fluid_tick: None,
+            mobs: std::collections::BTreeMap::new(),
+            spawner: crate::mob_spawn::MobSpawner::new(seed),
+            players: std::collections::BTreeMap::new(),
+            last_spawn_tick: None,
         }
     }
 
@@ -558,6 +573,157 @@ impl BlockWorld {
             self.last_fluid_tick = Some(last);
         }
         updates
+    }
+
+    // ---------------------------------------------------------------------
+    // S3 (E57): the world surface the natural-spawn pipeline reads
+    // ---------------------------------------------------------------------
+
+    pub fn chunk(&self, cx: i32, cz: i32) -> Option<&WorldChunk> {
+        self.chunks.get(&(cx, cz))
+    }
+
+    /// `Level#getBiome(pos)`: global biome registry id of the 4×4×4 cell.
+    pub fn biome_at(&self, pos: Pos) -> u32 {
+        let (x, y, z) = pos;
+        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+            return 0;
+        }
+        match self.chunks.get(&(x >> 4, z >> 4)) {
+            Some(c) => c.biome_at((x & 15) as usize, y, (z & 15) as usize),
+            None => 0,
+        }
+    }
+
+    /// `Level#getBrightness(LightLayer.SKY, pos)` — 15 for unloaded cells so
+    /// they never spawn a dark-loving mob.
+    pub fn sky_light_at(&self, pos: Pos) -> u8 {
+        let (x, y, z) = pos;
+        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+            return 15;
+        }
+        match self.chunks.get(&(x >> 4, z >> 4)) {
+            Some(c) => c.sky_light_at((x & 15) as usize, y, (z & 15) as usize),
+            None => 15,
+        }
+    }
+
+    /// `Level#getBrightness(LightLayer.BLOCK, pos)` — this server never
+    /// computes block light (no light sources exist in the world model).
+    pub fn block_light_at(&self, _pos: Pos) -> u8 {
+        0
+    }
+
+    /// `Level#getMaxLocalRawBrightness(pos)` with a sky darkening of 0.
+    pub fn raw_brightness(&self, pos: Pos) -> u8 {
+        self.sky_light_at(pos).max(self.block_light_at(pos))
+    }
+
+    /// `LevelChunk#getHeight(WORLD_SURFACE, x, z)` — the first y above the
+    /// highest non-air block.
+    pub fn surface_height(&self, pos: Pos) -> i32 {
+        let (x, _, z) = pos;
+        match self.chunks.get(&(x >> 4, z >> 4)) {
+            Some(c) => c.height_surface((x & 15) as usize, (z & 15) as usize),
+            None => MIN_Y,
+        }
+    }
+
+    /// Fluid kind at a cell (`Level#getFluidState` reduced to the two fluids).
+    pub fn fluid_kind_at(&self, pos: Pos) -> Option<crate::fluids::FluidKind> {
+        self.fluid_state(pos).map(|s| s.kind)
+    }
+
+    /// `BlockState#isValidSpawn` default: the block below is a sturdy full
+    /// cube whose light emission is < 14 (lava is the only emitter here).
+    pub fn mob_spawn_below_ok(&self, pos: Pos) -> bool {
+        matches!(self.block((pos.0, pos.1 - 1, pos.2)), Some(b) if crate::worldgen::is_solid(b))
+    }
+
+    pub fn player_positions(&self) -> Vec<(f64, f64, f64)> {
+        self.players.values().copied().collect()
+    }
+
+    pub fn set_player_pos(&mut self, key: u64, pos: (f64, f64, f64)) {
+        self.players.insert(key, pos);
+    }
+
+    pub fn remove_player_pos(&mut self, key: u64) {
+        self.players.remove(&key);
+    }
+
+    /// The loaded chunks a player can spawn mobs in: chebyshev chunk distance
+    /// <= `NaturalSpawner.SPAWN_DISTANCE_CHUNK` (8).
+    pub fn spawn_chunks(&self, players: &[(f64, f64, f64)]) -> Vec<(i32, i32)> {
+        const R: i32 = crate::mob_spawn::SPAWN_DISTANCE_CHUNK;
+        let mut keys: Vec<(i32, i32)> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|(cx, cz)| {
+                players.iter().any(|p| {
+                    let px = (p.0 / 16.0).floor() as i32;
+                    let pz = (p.2 / 16.0).floor() as i32;
+                    (cx - px).abs() <= R && (cz - pz).abs() <= R
+                })
+            })
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// `ServerLevel#canSpawnEntitiesInChunk` — the chunk must be loaded.
+    pub fn can_spawn_entities_in_chunk(&self, pos: Pos) -> bool {
+        self.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4))
+    }
+
+    /// S3 (E57): one natural-spawn tick for the shared world.
+    pub fn tick_spawns(&mut self, spawn_enemies: bool) -> crate::mob_spawn::SpawnOutcome {
+        let mut sp = std::mem::take(&mut self.spawner);
+        let outcome = sp.tick(self, spawn_enemies);
+        self.spawner = sp;
+        outcome
+    }
+
+    /// S3 (E57): 20 Hz gate, same shape as the fluid runtime.
+    pub fn tick_spawns_at(
+        &mut self,
+        now: std::time::Instant,
+        spawn_enemies: bool,
+    ) -> crate::mob_spawn::SpawnOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = crate::mob_spawn::SpawnOutcome::default();
+        let Some(mut last) = self.last_spawn_tick else {
+            self.last_spawn_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let step = self.tick_spawns(spawn_enemies);
+            outcome.spawned.extend(step.spawned);
+            outcome.removed.extend(step.removed);
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_spawn_tick = Some(last);
+        }
+        outcome
+    }
+
+    /// S3 (E57): generate every chunk of a `(2*radius+1)²` region around a
+    /// centre chunk and return the keys in a stable order (batch streaming).
+    pub fn ensure_region(&mut self, center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        for dcx in -radius..=radius {
+            for dcz in -radius..=radius {
+                let key = (center.0 + dcx, center.1 + dcz);
+                self.get_or_generate(key.0, key.1);
+                out.push(key);
+            }
+        }
+        out
     }
 
     /// Remove the block entity at pos (vanilla `Level.removeBlock` ->
