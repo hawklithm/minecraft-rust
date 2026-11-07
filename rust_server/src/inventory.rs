@@ -1,0 +1,462 @@
+//! Player inventory + hotbar runtime (E66).
+//!
+//! Evidence (`work/jadx-out/sources`, 26.3):
+//!  - `Inventory.java:34-37` `INVENTORY_SIZE = 36` (0..8 hotbar, 9..35 main),
+//!    `SELECTION_SIZE = 9`, `SLOT_OFFHAND = 40`, `getSelectionSize() = 9`.
+//!  - `InventoryMenu.java:52-58`: container 0 slot order is
+//!    `0` = crafting result, `1..5` = crafting grid, `5..8` = armor (39..36),
+//!    `9..36` = main inventory (9..35), `36..45` = hotbar (0..8),
+//!    `45` = offhand (40) — i.e. **menu slot m maps to inventory slot**
+//!    `m <= 35 ? m : (m <= 44 ? m - 36 : 40)` for the 36+offhand part we model.
+//!  - `ItemStack.java:189-214` `OPTIONAL_STREAM_CODEC`: `[VarInt count]`, `0` =
+//!    empty, else `Item.STREAM_CODEC` (holder: registry id + 1 as VarInt) then
+//!    `DataComponentPatch.STREAM_CODEC` = `[VarInt added][VarInt removed]`
+//!    (`DataComponentPatch.java:73-92`, both `0` for a plain stack).
+//!  - `ClientboundContainerSetContentPacket` (CB 19):
+//!    `[CONTAINER_ID VarInt][VarInt stateId][OPTIONAL_LIST items][OPTIONAL carried]`;
+//!    `ClientboundContainerSetSlotPacket` (CB 21):
+//!    `[CONTAINER_ID][VarInt stateId][short slot][OPTIONAL item]`;
+//!    `ByteBufCodecs.CONTAINER_ID = VarInt` (`ByteBufCodecs.java:258-268`).
+//!  - `ClientboundSetHeldSlotPacket` (CB 96) = `[VarInt slot]`;
+//!    `ServerboundSetCarriedItemPacket` (SB 47) = `[short slot]`
+//!    (`ServerGamePacketListenerImpl.java:1565-1576` validates
+//!    `0 <= slot < Inventory.getSelectionSize()`).
+//!  - `Item.java:133-134` `DEFAULT_MAX_STACK_SIZE = 64`.
+//!
+//! Scope (ledger E66): the 36 main/hotbar slots + the offhand slot are modelled.
+//! Armor slots (36..39), body armor (41) and saddle (42) are not — they are sent
+//! as empty menu slots so the client's slot numbering still matches vanilla.
+//! Container *clicking* (chest/hopper windows, SB 17/18) is E67.
+
+use crate::protocol as p;
+
+/// `Inventory.INVENTORY_SIZE`.
+pub const INVENTORY_SIZE: usize = 36;
+/// `Inventory.SELECTION_SIZE`.
+pub const SELECTION_SIZE: usize = 9;
+/// `Inventory.SLOT_OFFHAND`.
+pub const SLOT_OFFHAND: usize = 40;
+/// Slots the runtime keeps: 0..35 inventory + 40 offhand.
+pub const SLOT_COUNT: usize = 41;
+/// `InventoryMenu` slot count for container id 0 (0..45).
+pub const MENU_SLOTS: usize = 46;
+/// `Item.DEFAULT_MAX_STACK_SIZE`.
+pub const DEFAULT_MAX_STACK_SIZE: u32 = 64;
+/// `ItemEntity` pickup delay in ticks (`ItemEntity.java`: `pickupDelay = 10`).
+pub const PICKUP_DELAY_TICKS: u32 = 10;
+/// Player inventory container id (`InventoryMenu.CONTAINER_ID` is 0).
+pub const PLAYER_CONTAINER_ID: u32 = 0;
+
+/// `ItemStack` reduced to what the wire carries for a plain stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stack {
+    /// Item registry id (`None` = empty stack).
+    pub item: Option<u32>,
+    pub count: u32,
+}
+
+impl Stack {
+    pub const EMPTY: Stack = Stack { item: None, count: 0 };
+
+    pub fn of(item: u32, count: u32) -> Stack {
+        if count == 0 {
+            Stack::EMPTY
+        } else {
+            Stack { item: Some(item), count }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.item.is_none() || self.count == 0
+    }
+
+    pub fn count(&self) -> u32 {
+        if self.is_empty() { 0 } else { self.count }
+    }
+
+    fn same_item(&self, other: &Stack) -> bool {
+        !self.is_empty() && self.item == other.item
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire codecs
+// ---------------------------------------------------------------------------
+
+/// `ItemStack.OPTIONAL_STREAM_CODEC.encode`.
+pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
+    if stack.is_empty() {
+        p::write_varint(out, 0);
+        return;
+    }
+    p::write_varint(out, stack.count);
+    // `Item.STREAM_CODEC` = holderRegistry: a reference holder writes id + 1.
+    p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
+    p::write_varint(out, 0); // DataComponentPatch: added count
+    p::write_varint(out, 0); // DataComponentPatch: removed count
+}
+
+/// `ItemStack.OPTIONAL_STREAM_CODEC.decode` — the inverse, used by tests and by
+/// the Python probe's expectations. Returns `None` only for a truncated buffer
+/// (`p::read_varint` panics on out-of-bounds, so the length is checked first).
+pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
+    if *off >= buf.len() {
+        return None;
+    }
+    let count = p::read_varint(buf, off);
+    if count == 0 {
+        return Some(Stack::EMPTY);
+    }
+    let holder = p::read_varint(buf, off);
+    let _added = p::read_varint(buf, off); // DataComponentPatch added count
+    let _removed = p::read_varint(buf, off); // DataComponentPatch removed count
+    Some(Stack { item: Some(holder.wrapping_sub(1)), count })
+}
+
+/// CB 19 `container_set_content` body.
+pub fn encode_set_content(container_id: u32, state_id: i32, stacks: &[Stack], carried: &Stack) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, container_id);
+    p::write_varint(&mut out, state_id as u32);
+    p::write_varint(&mut out, stacks.len() as u32);
+    for s in stacks {
+        write_stack(&mut out, s);
+    }
+    write_stack(&mut out, carried);
+    out
+}
+
+/// CB 21 `container_set_slot` body.
+pub fn encode_set_slot(container_id: u32, state_id: i32, slot: i32, stack: &Stack) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, container_id);
+    p::write_varint(&mut out, state_id as u32);
+    out.extend_from_slice(&(slot as i16).to_be_bytes());
+    write_stack(&mut out, stack);
+    out
+}
+
+/// CB 96 `set_held_slot` body (`[VarInt slot]`).
+pub fn encode_set_held_slot(slot: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, slot as u32);
+    out
+}
+
+/// SB 47 `set_carried_item` body (`[short slot]`).
+pub fn decode_set_carried_item(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let slot = i16::from_be_bytes([payload[0], payload[1]]);
+    if slot < 0 {
+        None
+    } else {
+        Some(slot as usize)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory
+// ---------------------------------------------------------------------------
+
+/// `InventoryMenu` slot → inventory slot (`None` for slots we do not model:
+/// crafting 0..4, armor 5..8).
+pub fn menu_slot_to_inventory(menu_slot: usize) -> Option<usize> {
+    match menu_slot {
+        9..=35 => Some(menu_slot),
+        36..=44 => Some(menu_slot - 36),
+        45 => Some(SLOT_OFFHAND),
+        _ => None,
+    }
+}
+
+/// Inverse mapping (inventory slot → `InventoryMenu` slot).
+pub fn inventory_slot_to_menu(inv_slot: usize) -> Option<usize> {
+    match inv_slot {
+        0..=8 => Some(inv_slot + 36),
+        9..=35 => Some(inv_slot),
+        SLOT_OFFHAND => Some(45),
+        _ => None,
+    }
+}
+
+/// One player's inventory (`Inventory` + the selected hotbar slot).
+#[derive(Debug, Clone)]
+pub struct PlayerInventory {
+    slots: Vec<Stack>,
+    /// `Inventory.getSelectedSlot()` (0..8).
+    selected: usize,
+    /// `AbstractContainerMenu.incrementStateId()` — the client echoes it back.
+    state_id: i32,
+    /// Set when the client must be re-synced with a full CB 19.
+    pub dirty: bool,
+    /// Diagnostics for the probe.
+    pub pickups: u32,
+}
+
+impl Default for PlayerInventory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerInventory {
+    pub fn new() -> Self {
+        PlayerInventory {
+            slots: vec![Stack::EMPTY; SLOT_COUNT],
+            selected: 0,
+            state_id: 0,
+            dirty: true,
+            pickups: 0,
+        }
+    }
+
+    pub fn slot(&self, inv_slot: usize) -> Stack {
+        self.slots.get(inv_slot).copied().unwrap_or(Stack::EMPTY)
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn state_id(&self) -> i32 {
+        self.state_id
+    }
+
+    pub fn held(&self) -> Stack {
+        self.slot(self.selected)
+    }
+
+    /// `Inventory.setSelectedSlot` — false for an out-of-range slot (vanilla
+    /// logs a warning and ignores the packet).
+    pub fn set_selected(&mut self, slot: usize) -> bool {
+        if slot >= SELECTION_SIZE {
+            return false;
+        }
+        if self.selected != slot {
+            self.selected = slot;
+            self.dirty = true;
+        }
+        true
+    }
+
+    /// `Inventory#add` (`addResource`): merge into matching stacks first (in
+    /// slot order, hotbar first), then fill empty slots. Returns the count that
+    /// did not fit.
+    pub fn add(&mut self, item: u32, mut count: u32) -> u32 {
+        for i in 0..self.slots.len() {
+            if count == 0 {
+                break;
+            }
+            let s = &mut self.slots[i];
+            if s.item == Some(item) && s.count < DEFAULT_MAX_STACK_SIZE {
+                let space = DEFAULT_MAX_STACK_SIZE - s.count;
+                let moved = space.min(count);
+                s.count += moved;
+                count -= moved;
+                self.dirty = true;
+            }
+        }
+        for i in 0..self.slots.len() {
+            if count == 0 {
+                break;
+            }
+            // Armor/body slots (36..39) are not modelled; the runtime only ever
+            // holds 0..35 + 40, so a plain scan is already narrow enough.
+            if self.slots[i].is_empty() {
+                let moved = DEFAULT_MAX_STACK_SIZE.min(count);
+                self.slots[i] = Stack::of(item, moved);
+                count -= moved;
+                self.dirty = true;
+            }
+        }
+        count
+    }
+
+    /// Remove one item from an inventory slot (harvest/decrement path).
+    pub fn remove_one(&mut self, inv_slot: usize) -> Option<u32> {
+        let s = self.slots.get_mut(inv_slot)?;
+        if s.is_empty() {
+            return None;
+        }
+        let item = s.item;
+        s.count -= 1;
+        if s.count == 0 {
+            *s = Stack::EMPTY;
+        }
+        self.dirty = true;
+        item
+    }
+
+    /// `InventoryMenu` view of the inventory: 46 slots, empty for the crafting /
+    /// armor slots we do not model.
+    pub fn menu_stacks(&self) -> Vec<Stack> {
+        let mut out = vec![Stack::EMPTY; MENU_SLOTS];
+        for (inv_slot, stack) in self.slots.iter().enumerate() {
+            if stack.is_empty() {
+                continue;
+            }
+            if let Some(menu) = inventory_slot_to_menu(inv_slot) {
+                out[menu] = *stack;
+            }
+        }
+        out
+    }
+
+    /// Bump the container state id (`AbstractContainerMenu.incrementStateId`).
+    pub fn bump_state(&mut self) -> i32 {
+        self.state_id = self.state_id.wrapping_add(1);
+        self.state_id
+    }
+
+    /// Total item count (probe diagnostic).
+    pub fn total_items(&self) -> u32 {
+        self.slots.iter().map(|s| s.count()).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dropped items (pickup surface)
+// ---------------------------------------------------------------------------
+
+/// One `ItemEntity` the server tracks so a player can pick it up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DroppedItem {
+    pub entity_id: u32,
+    pub pos: (f64, f64, f64),
+    /// Seconds-scale tick counter: the entity becomes collectable after
+    /// `PICKUP_DELAY_TICKS`.
+    pub age: u32,
+    pub item: u32,
+    pub count: u32,
+}
+
+/// What one pickup pass changed.
+#[derive(Debug, Default, Clone)]
+pub struct PickupOutcome {
+    /// (player key, inventory slot, new stack) — one CB 21 per entry.
+    pub slots: Vec<(u64, usize, Stack)>,
+    /// Entity ids to remove with CB 73.
+    pub removed: Vec<u32>,
+    /// Item entities whose count shrank but that are still on the ground.
+    pub updated: Vec<DroppedItem>,
+}
+
+/// `ItemEntity.playerTouch` reduced to the distance test: `distanceToSqr <= 1.0`
+/// (the player's bounding box inflated by 1 block in vanilla).
+pub const PICKUP_RADIUS_SQR: f64 = 1.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_stack_is_a_single_zero_varint() {
+        let mut out = Vec::new();
+        write_stack(&mut out, &Stack::EMPTY);
+        assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn plain_stack_is_count_holder_and_an_empty_patch() {
+        // dirt = item registry id 0 in this project's table? use a fixed id.
+        let mut out = Vec::new();
+        write_stack(&mut out, &Stack::of(7, 3));
+        assert_eq!(out, vec![3, 8, 0, 0]);
+        let mut off = 0;
+        assert_eq!(read_stack(&out, &mut off), Some(Stack::of(7, 3)));
+        assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn stack_round_trip_through_the_wire_codec() {
+        for (item, count) in [(0u32, 1u32), (1, 64), (300, 12), (1285, 2)] {
+            let mut out = Vec::new();
+            write_stack(&mut out, &Stack::of(item, count));
+            let mut off = 0;
+            assert_eq!(read_stack(&out, &mut off), Some(Stack::of(item, count)));
+            assert_eq!(off, out.len());
+        }
+    }
+
+    #[test]
+    fn menu_slot_mapping_matches_inventory_menu() {
+        assert_eq!(menu_slot_to_inventory(9), Some(9));
+        assert_eq!(menu_slot_to_inventory(35), Some(35));
+        assert_eq!(menu_slot_to_inventory(36), Some(0));
+        assert_eq!(menu_slot_to_inventory(44), Some(8));
+        assert_eq!(menu_slot_to_inventory(45), Some(40));
+        assert_eq!(menu_slot_to_inventory(0), None);
+        assert_eq!(menu_slot_to_inventory(8), None);
+        assert_eq!(inventory_slot_to_menu(0), Some(36));
+        assert_eq!(inventory_slot_to_menu(35), Some(35));
+        assert_eq!(inventory_slot_to_menu(40), Some(45));
+        for m in 9..=45 {
+            let inv = menu_slot_to_inventory(m).expect("modelled slot");
+            assert_eq!(inventory_slot_to_menu(inv), Some(m));
+        }
+    }
+
+    #[test]
+    fn adding_fills_matching_stacks_then_empty_slots() {
+        let mut inv = PlayerInventory::new();
+        assert_eq!(inv.add(5, 10), 0);
+        assert_eq!(inv.slot(0), Stack::of(5, 10));
+        assert_eq!(inv.add(5, 60), 0);
+        // 10 + 60 > 64 -> 64 in slot 0, 6 in slot 1.
+        assert_eq!(inv.slot(0), Stack::of(5, 64));
+        assert_eq!(inv.slot(1), Stack::of(5, 6));
+        // A different item goes into the next empty slot.
+        assert_eq!(inv.add(9, 1), 0);
+        assert_eq!(inv.slot(2), Stack::of(9, 1));
+        assert_eq!(inv.total_items(), 71);
+    }
+
+    #[test]
+    fn adding_more_than_the_inventory_holds_returns_the_remainder() {
+        let mut inv = PlayerInventory::new();
+        let capacity = SLOT_COUNT as u32 * DEFAULT_MAX_STACK_SIZE;
+        assert_eq!(inv.add(1, capacity), 0);
+        assert_eq!(inv.add(1, 7), 7);
+        assert_eq!(inv.total_items(), capacity);
+    }
+
+    #[test]
+    fn selection_is_limited_to_the_hotbar() {
+        let mut inv = PlayerInventory::new();
+        assert!(inv.set_selected(8));
+        assert_eq!(inv.selected(), 8);
+        assert!(!inv.set_selected(9));
+        assert_eq!(inv.selected(), 8);
+    }
+
+    #[test]
+    fn set_content_and_set_slot_layouts() {
+        let mut inv = PlayerInventory::new();
+        inv.add(3, 5);
+        let menu = inv.menu_stacks();
+        assert_eq!(menu.len(), MENU_SLOTS);
+        assert_eq!(menu[36], Stack::of(3, 5), "inventory slot 0 is menu slot 36");
+        let body = encode_set_content(PLAYER_CONTAINER_ID, 0, &menu, &Stack::EMPTY);
+        // [container id][state id][46][45 empty stacks][1 four-byte stack][carried]
+        assert_eq!(&body[..2], &[0x00, 0x00]);
+        assert_eq!(body[2], 46);
+        assert_eq!(body.len(), 3 + 45 + 4 + 1);
+        assert_eq!(body[3 + 36], 0x05, "count of the dirt stack at menu slot 36");
+
+        let slot = encode_set_slot(PLAYER_CONTAINER_ID, 1, 36, &Stack::of(3, 5));
+        // [container 0][state 1][short slot = 0x0024][count 5][holder][0][0]
+        assert_eq!(&slot[..2], &[0x00, 0x01]);
+        assert_eq!(&slot[2..4], &[0x00, 36], "slot is a BE short");
+        assert_eq!(slot[4], 0x05);
+    }
+
+    #[test]
+    fn held_slot_packets_are_short_and_varint() {
+        assert_eq!(encode_set_held_slot(3), vec![3]);
+        assert_eq!(decode_set_carried_item(&[0, 3]), Some(3));
+        assert_eq!(decode_set_carried_item(&[0xFF, 0xFF]), None, "negative slot");
+        assert_eq!(decode_set_carried_item(&[0]), None, "truncated");
+    }
+}

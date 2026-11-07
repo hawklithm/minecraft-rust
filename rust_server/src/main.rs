@@ -32,6 +32,7 @@ mod mob_ai;
 mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;
+mod inventory;
 mod items;
 mod items_data;
 mod lighting;

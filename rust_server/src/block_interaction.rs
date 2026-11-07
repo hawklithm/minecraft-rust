@@ -404,6 +404,12 @@ pub struct BlockWorld {
     dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
     /// E65: wall clock of the last autosave (vanilla: every 6000 ticks).
     last_save: Option<std::time::Instant>,
+    /// E66: per-player inventories (keyed by the same id as `players`).
+    pub inventories: std::collections::BTreeMap<u64, crate::inventory::PlayerInventory>,
+    /// E66: item entities on the ground that a player can still pick up.
+    pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
+    /// E66: wall clock of the last global pickup pass (20 Hz gate).
+    last_pickup_tick: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
@@ -428,7 +434,121 @@ impl BlockWorld {
             storage: None,
             dirty_chunks: std::collections::BTreeSet::new(),
             last_save: None,
+            inventories: std::collections::BTreeMap::new(),
+            dropped_items: std::collections::BTreeMap::new(),
+            last_pickup_tick: None,
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // E66: inventory + item pickup
+    // ---------------------------------------------------------------------
+
+    /// `ServerPlayer` joins: an empty inventory with slot 0 selected.
+    pub fn join_inventory(&mut self, key: u64) -> &mut crate::inventory::PlayerInventory {
+        self.inventories.entry(key).or_default()
+    }
+
+    pub fn leave_inventory(&mut self, key: u64) {
+        self.inventories.remove(&key);
+    }
+
+    /// One pickup pass (`ItemEntity.tick` → `playerTouch`): age every ground
+    /// stack by one tick, then let the nearest player inside
+    /// `PICKUP_RADIUS_SQR` collect it (merging into a matching stack or an empty
+    /// slot; the entity is removed when its count reaches zero).
+    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {
+        use crate::inventory::PickupOutcome;
+        let mut outcome = PickupOutcome::default();
+        if self.dropped_items.is_empty() || self.inventories.is_empty() {
+            for item in self.dropped_items.values_mut() {
+                item.age = item.age.saturating_add(1);
+            }
+            return outcome;
+        }
+        let players: Vec<(u64, (f64, f64, f64))> =
+            self.players.iter().map(|(k, p)| (*k, *p)).collect();
+        let keys: Vec<u32> = self.dropped_items.keys().copied().collect();
+        for id in keys {
+            let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
+            item.age = item.age.saturating_add(1);
+            if item.age < crate::inventory::PICKUP_DELAY_TICKS {
+                self.dropped_items.insert(id, item);
+                continue;
+            }
+            // Nearest player whose inflated box touches the stack:
+            // `Entity#playerTouch` fires when
+            // `player.getBoundingBox().inflate(1.0, 0.5, 1.0).intersects(item box)`
+            // — player box is 0.6×1.8×0.6, item box 0.25³, so the test is
+            // |dx|,|dz| <= 1.3 + 0.125 and feet-0.5-0.125 <= iy <= feet+1.8+0.5+0.125.
+            let mut best: Option<(u64, f64)> = None;
+            for (key, pos) in &players {
+                let dx = (item.pos.0 - pos.0).abs();
+                let dz = (item.pos.2 - pos.2).abs();
+                let iy = item.pos.1;
+                let y_lo = pos.1 - 0.5 - 0.125;
+                let y_hi = pos.1 + 1.8 + 0.5 + 0.125;
+                if dx <= 1.425 && dz <= 1.425 && iy >= y_lo && iy <= y_hi {
+                    let d2 = dx * dx + dz * dz + (iy - pos.1).powi(2);
+                    if best.map_or(true, |(_, b)| d2 < b) {
+                        best = Some((*key, d2));
+                    }
+                }
+            }
+            let Some((key, _)) = best else {
+                self.dropped_items.insert(id, item);
+                continue;
+            };
+            let Some(inv) = self.inventories.get_mut(&key) else {
+                self.dropped_items.insert(id, item);
+                continue;
+            };
+            let before: Vec<crate::inventory::Stack> =
+                (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i)).collect();
+            let leftover = inv.add(item.item, item.count);
+            let taken = item.count - leftover;
+            if taken > 0 {
+                inv.pickups += 1;
+                inv.bump_state();
+                for slot in 0..crate::inventory::SLOT_COUNT {
+                    let now = inv.slot(slot);
+                    if now != before[slot] {
+                        outcome.slots.push((key, slot, now));
+                    }
+                }
+            }
+            if leftover == 0 {
+                self.dropped_items.remove(&id);
+                outcome.removed.push(id);
+            } else {
+                item.count = leftover;
+                self.dropped_items.insert(id, item);
+                outcome.updated.push(item);
+            }
+        }
+        outcome
+    }
+
+    /// E66: 20 Hz world-level gate for `tick_pickup` (same shape as the other
+    /// `tick_*_at` helpers, so N connections never pick twice per tick).
+    pub fn tick_pickup_at(&mut self, now: std::time::Instant) -> crate::inventory::PickupOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = crate::inventory::PickupOutcome::default();
+        let Some(mut last) = self.last_pickup_tick else {
+            self.last_pickup_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let step = self.tick_pickup();
+            outcome.slots.extend(step.slots);
+            outcome.removed.extend(step.removed);
+            outcome.updated.extend(step.updated);
+            last += STEP;
+            ran += 1;
+        }
+        outcome
     }
 
     /// E65: a world backed by an Anvil directory. The stored `level.dat` seed
@@ -1226,9 +1346,21 @@ impl PlayerInteraction {
             let (bx, by, bz) = pos;
             for d in drops {
                 let entity_id = world.take_entity_id();
+                let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
+                // E66: remember the entity so `tick_pickup` can hand it to a
+                // player whose box comes within one block.
+                if let Some(item_id) = item_id_of(d.item) {
+                    world.dropped_items.insert(entity_id, crate::inventory::DroppedItem {
+                        entity_id,
+                        pos: stack_pos,
+                        age: 0,
+                        item: item_id as u32,
+                        count: d.count,
+                    });
+                }
                 effects.push(Effect::SpawnItem {
                     entity_id,
-                    pos: (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5),
+                    pos: stack_pos,
                     item: d.item,
                     count: d.count,
                 });
@@ -1707,5 +1839,123 @@ mod tests {
         let far = (1000, 64, 1000);
         let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, far, DIR_UP, 2));
         assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { .. } | Effect::SpawnItem { .. })));
+    }
+}
+
+/// E66: inventory + pickup invariants (see ledger E66).
+#[cfg(test)]
+mod e66_tests {
+    use super::*;
+    use crate::inventory::{DroppedItem, PlayerInventory, PICKUP_DELAY_TICKS, SLOT_COUNT};
+
+    fn world_with_player(at: (f64, f64, f64)) -> (BlockWorld, u64) {
+        let mut world = BlockWorld::new(42);
+        let key = 7;
+        world.set_player_pos(key, at);
+        world.join_inventory(key).dirty = false;
+        (world, key)
+    }
+
+    fn drop_at(world: &mut BlockWorld, id: u32, pos: (f64, f64, f64), item: u32, count: u32) {
+        world.dropped_items.insert(id, DroppedItem {
+            entity_id: id,
+            pos,
+            age: 0,
+            item,
+            count,
+        });
+    }
+
+    #[test]
+    fn pickup_waits_for_the_item_entity_delay() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        drop_at(&mut world, 500, (8.5, 62.5, 8.5), 3, 2);
+        for _ in 0..PICKUP_DELAY_TICKS - 1 {
+            let out = world.tick_pickup();
+            assert!(out.removed.is_empty(), "must not be collectable yet");
+        }
+        assert_eq!(world.inventories[&key].total_items(), 0);
+        let out = world.tick_pickup();
+        assert_eq!(out.removed, vec![500]);
+        assert_eq!(world.inventories[&key].slot(0).item, Some(3));
+        assert_eq!(world.inventories[&key].slot(0).count, 2);
+        assert!(world.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn pickup_needs_the_inflated_player_box() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        // 3 blocks away horizontally: outside `inflate(1.0, 0.5, 1.0)`.
+        drop_at(&mut world, 501, (11.5, 62.5, 8.5), 3, 1);
+        for _ in 0..(PICKUP_DELAY_TICKS + 5) {
+            world.tick_pickup();
+        }
+        assert_eq!(world.inventories[&key].total_items(), 0, "out of range");
+        assert!(world.dropped_items.contains_key(&501), "entity stays");
+
+        // Just next to the feet: inside the box.
+        drop_at(&mut world, 502, (9.2, 62.5, 8.0), 3, 1);
+        for _ in 0..(PICKUP_DELAY_TICKS + 1) {
+            world.tick_pickup();
+        }
+        assert_eq!(world.inventories[&key].total_items(), 1);
+        assert!(!world.dropped_items.contains_key(&502));
+    }
+
+    #[test]
+    fn pickup_merges_into_an_existing_stack_and_leaves_the_remainder() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.inventories.get_mut(&key).unwrap().add(9, 60);
+        drop_at(&mut world, 600, (8.5, 62.5, 8.5), 9, 10);
+        for _ in 0..(PICKUP_DELAY_TICKS + 1) {
+            world.tick_pickup();
+        }
+        let inv = &world.inventories[&key];
+        assert_eq!(inv.slot(0).count, 64, "stack tops out at 64");
+        assert_eq!(inv.slot(1).count, 6, "the rest goes to the next slot");
+        // The entity is removed because its whole count was absorbed.
+        assert!(!world.dropped_items.contains_key(&600));
+
+        // An inventory with no room keeps the entity alive with the remainder.
+        let mut full = PlayerInventory::new();
+        for slot in 0..SLOT_COUNT {
+            full.add(9, 64);
+            let _ = slot;
+        }
+        world.inventories.insert(key, full);
+        drop_at(&mut world, 601, (8.5, 62.5, 8.5), 9, 5);
+        for _ in 0..(PICKUP_DELAY_TICKS + 1) {
+            world.tick_pickup();
+        }
+        assert_eq!(world.dropped_items.get(&601).map(|d| d.count), Some(5));
+    }
+
+    #[test]
+    fn a_broken_block_is_remembered_as_a_pickable_entity() {
+        // The S1 destroy path must register the drop in `dropped_items`, or
+        // nothing can ever be picked up.
+        let pos = (5, 70, 5);
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        w.set_block(pos, crate::worldgen::DIRT);
+        let mut it = PlayerInteraction::new();
+        let action = |a: Action, p: Pos, d: u8, seq: u32| PlayerAction {
+            action: a,
+            pos: p,
+            direction: d,
+            sequence: seq,
+        };
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
+        // dirt needs 15 ticks of a bare hand (`dig_dirt_full_cycle_pinned_15_ticks`).
+        for _ in 0..14 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 2));
+        assert_eq!(w.block(pos), Some(crate::worldgen::AIR), "block broke");
+        assert_eq!(w.dropped_items.len(), 1, "one dirt stack on the ground");
+        let (id, dropped) = w.dropped_items.iter().next().unwrap();
+        assert_eq!(dropped.item, crate::block_interaction::item_id_of("dirt").unwrap() as u32);
+        assert_eq!(dropped.count, 1);
+        assert_eq!(dropped.entity_id, *id);
     }
 }

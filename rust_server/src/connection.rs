@@ -884,6 +884,41 @@ async fn configuration_stage(
                         println!("[world] autosaved");
                     }
                 }
+                // E66: item pickup (world-level 20 Hz gate) + inventory sync.
+                let pickup = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_pickup_at(std::time::Instant::now())
+                };
+                if !pickup.slots.is_empty() || !pickup.removed.is_empty() {
+                    for (key, slot, stack) in &pickup.slots {
+                        if *key != player_key {
+                            continue;
+                        }
+                        let Some(menu_slot) = crate::inventory::inventory_slot_to_menu(*slot) else {
+                            continue;
+                        };
+                        let state_id = {
+                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.inventories.get(&player_key).map_or(0, |i| i.state_id())
+                        };
+                        let payload = crate::inventory::encode_set_slot(
+                            crate::inventory::PLAYER_CONTAINER_ID,
+                            state_id,
+                            menu_slot as i32,
+                            stack,
+                        );
+                        let _ = conn.write_packet_plain(21, &payload).await;
+                    }
+                    if !pickup.removed.is_empty() {
+                        let mut buf = Vec::new();
+                        crate::protocol::write_varint(&mut buf, pickup.removed.len() as u32);
+                        for id in &pickup.removed {
+                            crate::protocol::write_varint(&mut buf, *id);
+                        }
+                        let _ = conn.write_packet_plain(73, &buf).await;
+                    }
+                }
+                sync_inventory(conn, &state, player_key).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -924,6 +959,16 @@ async fn configuration_stage(
                     crate::chunk_streaming::VIEW_RADIUS,
                 );
                 view_center = Some((0, 0));
+                // E66: create the player inventory. The content packet is sent
+                // lazily on the first change (see `sync_inventory`), so the
+                // join sequence stays byte-identical for the existing probes —
+                // a fresh client starts from the same all-empty assumption the
+                // vanilla `InventoryMenu` would send anyway.
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let inv = world.join_inventory(player_key);
+                    inv.dirty = false;
+                }
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
@@ -1002,6 +1047,25 @@ async fn configuration_stage(
                     send_effects(conn, &effects).await;
                 }
             }
+            // E66: serverbound `set_carried_item` (SB 47) = `[short slot]`.
+            Ok(Ok(Some((47, payload)))) if game_entered => {
+                if let Some(slot) = crate::inventory::decode_set_carried_item(&payload) {
+                    let accepted = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        match world.inventories.get_mut(&player_key) {
+                            Some(inv) => inv.set_selected(slot),
+                            None => false,
+                        }
+                    };
+                    // `ServerGamePacketListenerImpl.handleSetCarriedItem` echoes
+                    // the accepted slot back with `ClientboundSetHeldSlotPacket`.
+                    if accepted {
+                        let _ = conn
+                            .write_packet_plain(96, &crate::inventory::encode_set_held_slot(slot))
+                            .await;
+                    }
+                }
+            }
             Ok(Ok(Some(_))) => {}
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
@@ -1011,6 +1075,9 @@ async fn configuration_stage(
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.remove_player_pos(player_key);
+        // E66: the inventory is per-session (inventory persistence is a later
+        // round — see ledger E66 boundaries).
+        world.leave_inventory(player_key);
     }
     Ok(())
 }
@@ -1201,6 +1268,36 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
     }
 }
 
+/// E66: flush a changed inventory as one `container_set_content` (CB 19).
+/// The client mirrors container 0 in `InventoryMenu` order, so the whole menu is
+/// re-sent whenever any slot changed (`PlayerInventory::dirty`).
+async fn sync_inventory(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+) {
+    let payload = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        match world.inventories.get_mut(&player_key) {
+            Some(inv) if inv.dirty => {
+                inv.dirty = false;
+                let state_id = inv.bump_state();
+                let stacks = inv.menu_stacks();
+                Some(crate::inventory::encode_set_content(
+                    crate::inventory::PLAYER_CONTAINER_ID,
+                    state_id,
+                    &stacks,
+                    &crate::inventory::Stack::EMPTY,
+                ))
+            }
+            _ => None,
+        }
+    };
+    if let Some(payload) = payload {
+        let _ = conn.write_packet_plain(19, &payload).await;
+    }
+}
+
 /// S3 (E57): stable per-connection key for the player-position table.
 fn player_key(name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1381,6 +1478,32 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 format!("Changed the block at {}, {}, {} to {}", pos.0, pos.1, pos.2, name)
             } else {
                 format!("Cannot place block outside of the world at {}, {}, {}", pos.0, pos.1, pos.2)
+            }
+        }
+        // E66: `give <item> [count]` — the vanilla `GiveCommand` reduced to
+        // "put it in every online inventory" (the probe uses it to exercise the
+        // inventory wire without a creative client).
+        "give" => {
+            let name = parts.get(1).copied().unwrap_or("");
+            let count: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let Some(item_id) = crate::block_interaction::item_id_of(name) else {
+                return format!("Unknown item: {name}");
+            };
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.inventories.is_empty() {
+                return "No player is online".into();
+            }
+            let mut leftover = 0;
+            let mut n = 0;
+            for inv in w.inventories.values_mut() {
+                leftover = inv.add(item_id as u32, count);
+                n += 1;
+                inv.bump_state();
+            }
+            if leftover > 0 {
+                format!("Gave {} x{} to {} player(s), {} did not fit", name, count - leftover, n, leftover)
+            } else {
+                format!("Gave {} x{} to {} player(s)", name, count, n)
             }
         }
         // E65: `save-all` (vanilla `SaveAllCommand`).
