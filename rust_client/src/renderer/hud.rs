@@ -376,6 +376,10 @@ pub struct HudState {
     pub window: Option<WindowPanel>,
     /// Cursor position in screen pixels (for the hover highlight + carried item).
     pub cursor: (f32, f32),
+    /// E69: the block under the crosshair (None = nothing targeted).
+    pub target_block: Option<(i32, i32, i32)>,
+    /// E69: break progress 0..1 as broadcast by CB 6.
+    pub mining_fraction: f32,
 }
 
 /// E68: HUD-side snapshot of an open container window.
@@ -410,6 +414,8 @@ impl Default for HudState {
             hotbar: vec![None; 9],
             window: None,
             cursor: (0.0, 0.0),
+            target_block: None,
+            mining_fraction: 0.0,
         }
     }
 }
@@ -565,6 +571,19 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     push_text(&mut out, left_x, bars_y - 14.0,
               &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
               1.5, white, w, h);
+
+    // E69: break progress under the crosshair (vanilla draws crack stages on
+    // the block; the opaque block pipeline cannot blend, so the progress is a
+    // HUD bar — documented boundary).
+    if state.mining_fraction > 0.0 {
+        let bw = 96.0;
+        let bx = cx - bw / 2.0;
+        let by = h as f32 / 2.0 + 18.0;
+        push_quad(&mut out, bx - 1.0, by - 1.0, bx + bw + 1.0, by + 9.0,
+                  [0.0, 0.0, 0.0, 0.7], w, h);
+        let fill = [0.95, 0.85, 0.25, 0.95];
+        push_quad(&mut out, bx, by, bx + bw * state.mining_fraction, by + 8.0, fill, w, h);
+    }
 
     // E68: hotbar items (colour swatch + stack count) and the open window.
     draw_hotbar_items(&mut out, width, height, state);

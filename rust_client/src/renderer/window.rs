@@ -634,6 +634,12 @@ struct PlayApp {
     shift_held: bool,
     /// SB 59 sequence counter (`ServerboundUseItemOnPacket.sequence`).
     next_action_seq: u32,
+    /// E69: SB 36 `player_action` sequence counter.
+    next_dig_seq: u32,
+    /// E69: left button held (digging).
+    left_down: bool,
+    /// E69: the block we sent START for (None = not digging).
+    mining_target: Option<(i32, i32, i32)>,
     /// E68 debug hook: `MC_E68_CLICK=x,y,z[,face]` sends one `use_item_on`
     /// after the world has streamed in (the window harness has no mouse).
     debug_click: Option<((i32, i32, i32), u8)>,
@@ -642,6 +648,11 @@ struct PlayApp {
     /// performs one real window click through `handle_window_click`.
     debug_window_click: Option<(i16, u8, bool)>,
     debug_window_click_frame: u64,
+    /// E69 debug hook: `MC_E69_MINE=<frames>` holds the left button (real
+    /// raycast + SB 36 START/STOP) from frame 30 for that many frames.
+    debug_mine: Option<u32>,
+    /// E69 debug hook: `MC_E69_LOOK=yaw,pitch` pins the camera angles.
+    debug_look: Option<(f32, f32)>,
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -667,7 +678,8 @@ impl PlayApp {
             let cur = (x, y, z);
             if last != Some(cur) {
                 if let Some(id) = world.block(x, y, z) {
-                    if id != 0 {
+                    // `ClipContext.Fluid.NONE`: water/lava do not stop the ray.
+                    if crate::mining::blocks_the_ray(id) {
                         // Face = the axis we crossed most recently.
                         let face = match last {
                             Some((px, py, pz)) => {
@@ -713,6 +725,50 @@ impl PlayApp {
         crate::protocol::write_varint(&mut p, self.next_action_seq);
         self.next_action_seq += 1;
         self.session.queue_packet(59, p);
+    }
+
+    /// E69: keep the dig target in sync with what the crosshair points at.
+    /// Vanilla `MultiPlayerGameMode`: a different block aborts the old dig and
+    /// starts a new one; releasing the button sends `STOP_DESTROY_BLOCK`.
+    fn update_mining(&mut self) {
+        if !self.left_down || !self.mouse_grabbed {
+            return;
+        }
+        let target = self.raycast_block(4.5);
+        let wanted = target.map(|(pos, _)| pos);
+        if wanted == self.mining_target {
+            return;
+        }
+        if let Some(old) = self.mining_target.take() {
+            let seq = self.next_dig_seq;
+            self.next_dig_seq += 1;
+            self.session.queue_packet(
+                36,
+                crate::mining::encode_player_action(
+                    crate::mining::ACTION_ABORT_DESTROY,
+                    old,
+                    1,
+                    seq,
+                ),
+            );
+        }
+        if let Some((pos, face)) = target {
+            let seq = self.next_dig_seq;
+            self.next_dig_seq += 1;
+            self.session.queue_packet(
+                36,
+                crate::mining::encode_player_action(
+                    crate::mining::ACTION_START_DESTROY,
+                    pos,
+                    face,
+                    seq,
+                ),
+            );
+            self.mining_target = Some(pos);
+            if let Ok(mut m) = self.session.mining.lock() {
+                m.start(pos);
+            }
+        }
     }
 
     /// E68: route a mouse click inside the container window to SB 17.
@@ -1236,6 +1292,28 @@ impl ApplicationHandler for PlayApp {
                     if let Some((pos, face)) = self.raycast_block(4.5) {
                         self.send_use_item_on(pos, face);
                     }
+                } else if matches!(button, winit::event::MouseButton::Left)
+                    && self.mouse_grabbed
+                {
+                    // E69: hold left = `START_DESTROY_BLOCK`, release = `STOP`.
+                    if state == ElementState::Pressed {
+                        self.left_down = true;
+                    } else {
+                        self.left_down = false;
+                        if let Some(pos) = self.mining_target.take() {
+                            let seq = self.next_dig_seq;
+                            self.next_dig_seq += 1;
+                            self.session.queue_packet(
+                                36,
+                                crate::mining::encode_player_action(
+                                    crate::mining::ACTION_STOP_DESTROY,
+                                    pos,
+                                    1,
+                                    seq,
+                                ),
+                            );
+                        }
+                    }
                 } else if state == ElementState::Pressed
                     && matches!(button, winit::event::MouseButton::Left)
                     && !self.mouse_grabbed
@@ -1464,6 +1542,44 @@ impl ApplicationHandler for PlayApp {
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         self.sync_inventory_hud();
+        if let Some((yaw, pitch)) = self.debug_look {
+            self.session.yaw = yaw;
+            self.session.pitch = pitch;
+        }
+        // E69 debug hook: hold the dig button for N frames (the harness has no
+        // mouse; every step below is the real input path).
+        if let Some(hold) = self.debug_mine {
+            if self.frames_done == 30 {
+                self.mouse_grabbed = true; // input gate for `update_mining`
+                self.left_down = true;
+            }
+            if self.frames_done == 30 + hold as u64 {
+                self.left_down = false;
+                if let Some(pos) = self.mining_target.take() {
+                    let seq = self.next_dig_seq;
+                    self.next_dig_seq += 1;
+                    self.session.queue_packet(
+                        36,
+                        crate::mining::encode_player_action(
+                            crate::mining::ACTION_STOP_DESTROY,
+                            pos,
+                            1,
+                            seq,
+                        ),
+                    );
+                }
+            }
+        }
+        self.update_mining();
+        // E69: mirror the broadcast break progress into the HUD snapshot.
+        {
+            let (target, fraction) = match self.session.mining.lock() {
+                Ok(m) => (m.target, m.fraction()),
+                Err(_) => (None, 0.0),
+            };
+            self.hud.target_block = target;
+            self.hud.mining_fraction = fraction;
+        }
         // E68 debug hook: one `use_item_on` once the world has streamed in.
         if let Some((pos, face)) = self.debug_click {
             if self.frames_done == self.debug_click_frame {
@@ -1713,6 +1829,9 @@ pub fn run_windowed(
         cursor: (0.0, 0.0),
         shift_held: false,
         next_action_seq: 1,
+        next_dig_seq: 1,
+        left_down: false,
+        mining_target: None,
         debug_click: std::env::var("MC_E68_CLICK").ok().and_then(|v| {
             let parts: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             if parts.len() >= 3 {
@@ -1733,6 +1852,15 @@ pub fn run_windowed(
             })
         }),
         debug_window_click_frame: 70,
+        // E69 debug hook: `MC_E69_LOOK=yaw,pitch` pins the camera so a
+        // headless run can aim at a known block.
+        debug_look: std::env::var("MC_E69_LOOK").ok().and_then(|v| {
+            let parts: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            if parts.len() >= 2 { Some((parts[0], parts[1])) } else { None }
+        }),
+        debug_mine: std::env::var("MC_E69_MINE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok()),
         debug_title: false,
         last_tick: Instant::now(),
         tick_accum_ms: 0.0,

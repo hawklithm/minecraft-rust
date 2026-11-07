@@ -105,6 +105,8 @@ pub struct GameSession {
     pub entities_dirty: Arc<AtomicBool>,
     /// E68: inventory + open container window, fed by CB 19/21/96/56/18.
     pub inventory: Arc<Mutex<crate::inventory::InventoryState>>,
+    /// E69: the block being broken (CB 6 `block_destruction` broadcasts).
+    pub mining: Arc<Mutex<crate::mining::MiningState>>,
     pub ticks: u64,
 }
 
@@ -167,6 +169,7 @@ impl GameSession {
             entities: Arc::new(Mutex::new(EntityTable::default())),
             entities_dirty: Arc::new(AtomicBool::new(false)),
             inventory: Arc::new(Mutex::new(crate::inventory::InventoryState::default())),
+            mining: Arc::new(Mutex::new(crate::mining::MiningState::default())),
             ticks: 0,
         }
     }
@@ -256,6 +259,7 @@ pub fn spawn_net_thread(
     entities: Arc<Mutex<EntityTable>>,
     entities_dirty: Arc<AtomicBool>,
     inventory: Arc<Mutex<crate::inventory::InventoryState>>,
+    mining: Arc<Mutex<crate::mining::MiningState>>,
     stop: Arc<AtomicBool>,
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
@@ -309,6 +313,9 @@ pub fn spawn_net_thread(
                                     if world.lock().unwrap().set_block(x, y, z, block_id) {
                                         dirty.store(true, Ordering::Relaxed);
                                     }
+                                    // E69: the dig that produced this update is
+                                    // over — clear the progress bar.
+                                    mining.lock().unwrap().on_block_update((x, y, z));
                                 }
                             }
                             // CB 2 / 73 / 50 / 115: entity lifecycle + motion.
@@ -346,6 +353,14 @@ pub fn spawn_net_thread(
                                     if world.lock().unwrap().remove_chunk(cx, cz) {
                                         dirty.store(true, Ordering::Relaxed);
                                     }
+                                }
+                            }
+                            // E69: CB 6 block_destruction progress.
+                            6 => {
+                                if let Some((_, pos, progress)) =
+                                    crate::mining::decode_block_destruction(&payload)
+                                {
+                                    mining.lock().unwrap().apply_broadcast(pos, progress);
                                 }
                             }
                             // E68: inventory + container window.
