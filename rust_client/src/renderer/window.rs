@@ -640,6 +640,9 @@ struct PlayApp {
     left_down: bool,
     /// E69: the block we sent START for (None = not digging).
     mining_target: Option<(i32, i32, i32)>,
+    /// E70: a block whose dig completed but whose `block_update` has not
+    /// arrived yet — the crosshair must not start a second dig on it.
+    mining_pending_break: Option<(i32, i32, i32)>,
     /// E68 debug hook: `MC_E68_CLICK=x,y,z[,face]` sends one `use_item_on`
     /// after the world has streamed in (the window harness has no mouse).
     debug_click: Option<((i32, i32, i32), u8)>,
@@ -731,12 +734,50 @@ impl PlayApp {
     /// Vanilla `MultiPlayerGameMode`: a different block aborts the old dig and
     /// starts a new one; releasing the button sends `STOP_DESTROY_BLOCK`.
     fn update_mining(&mut self) {
+        // Vanilla `MultiPlayerGameMode.continueDestroyBlock`: as soon as the
+        // broadcast progress reaches 1.0 (destroy stage 10) the client sends
+        // STOP_DESTROY_BLOCK, and the server only removes the block inside that
+        // handler. A client that waits for the mouse release would stall on
+        // blocks that break before the player lets go.
+        if self.left_down && self.mouse_grabbed {
+            let complete = self
+                .session
+                .mining
+                .lock()
+                .map(|m| m.is_complete())
+                .unwrap_or(false);
+            if complete {
+                if let Some(pos) = self.mining_target.take() {
+                    let seq = self.next_dig_seq;
+                    self.next_dig_seq += 1;
+                    self.session.queue_packet(
+                        36,
+                        crate::mining::encode_player_action(
+                            crate::mining::ACTION_STOP_DESTROY,
+                            pos,
+                            1,
+                            seq,
+                        ),
+                    );
+                    if let Ok(mut m) = self.session.mining.lock() {
+                        m.stop();
+                    }
+                    // Do not re-START until the block update lands, or the
+                    // server would start a second dig on a block it already
+                    // removed.
+                    self.mining_pending_break = Some(pos);
+                }
+            }
+        }
         if !self.left_down || !self.mouse_grabbed {
             return;
         }
         let target = self.raycast_block(4.5);
         let wanted = target.map(|(pos, _)| pos);
-        if wanted == self.mining_target {
+        if wanted != self.mining_pending_break {
+            self.mining_pending_break = None;
+        }
+        if wanted == self.mining_pending_break || wanted == self.mining_target {
             return;
         }
         if let Some(old) = self.mining_target.take() {
@@ -1832,6 +1873,7 @@ pub fn run_windowed(
         next_dig_seq: 1,
         left_down: false,
         mining_target: None,
+        mining_pending_break: None,
         debug_click: std::env::var("MC_E68_CLICK").ok().and_then(|v| {
             let parts: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             if parts.len() >= 3 {
@@ -1840,7 +1882,10 @@ pub fn run_windowed(
                 None
             }
         }),
-        debug_click_frame: 40,
+        debug_click_frame: std::env::var("MC_E68_CLICK_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(40),
         debug_window_click: std::env::var("MC_E68_WINDOW_CLICK").ok().and_then(|v| {
             let parts: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             parts.first().map(|slot| {

@@ -35,6 +35,9 @@ pub const ACTION_STAB: u32 = 8;
 /// `ClientboundBlockDestructionPacket`: progress 255 = destroy stage -1.
 pub const PROGRESS_ABORT: u8 = 255;
 
+/// The last destroy stage: `(int)(progress * 10)` for progress == 1.0.
+pub const PROGRESS_COMPLETE: u8 = 10;
+
 /// Air / fluid ids in the L2 block registry order the wire uses (same origin as
 /// `mesher::AIR = 0`; these mirror `rust_server::worldgen::{AIR,WATER,LAVA}`).
 /// `Level#clip` for block breaking uses `ClipContext.Fluid.NONE`, so the
@@ -132,6 +135,14 @@ impl MiningState {
         }
     }
 
+    /// True once the server broadcast the last destroy stage (10). Vanilla
+    /// [MultiPlayerGameMode.continueDestroyBlock] then sends
+    /// [ACTION_STOP_DESTROY]; the server only removes the block inside that
+    /// handler, so a client that never releases the button would stall.
+    pub fn is_complete(&self) -> bool {
+        self.progress == Some(PROGRESS_COMPLETE)
+    }
+
     /// Normalised 0..1 progress for the HUD.
     pub fn fraction(&self) -> f32 {
         match self.progress {
@@ -192,6 +203,20 @@ mod tests {
         assert!(!blocks_the_ray(LAVA));
         assert!(blocks_the_ray(1), "stone");
         assert!(blocks_the_ray(9), "dirt");
+    }
+
+    #[test]
+    fn the_last_destroy_stage_signals_completion() {
+        let mut m = MiningState::default();
+        m.start((1, 2, 3));
+        for stage in 0..PROGRESS_COMPLETE {
+            m.apply_broadcast((1, 2, 3), stage);
+            assert!(!m.is_complete(), "stage {stage} is not the last one");
+        }
+        m.apply_broadcast((1, 2, 3), PROGRESS_COMPLETE);
+        assert!(m.is_complete(), "stage 10 => the client must send STOP");
+        m.stop();
+        assert!(!m.is_complete());
     }
 
     #[test]

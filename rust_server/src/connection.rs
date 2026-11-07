@@ -769,7 +769,13 @@ async fn configuration_stage(
     let mut sim_entity: Option<crate::simulation::SimEntity> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
-    let mut interaction = crate::block_interaction::PlayerInteraction::new();
+    // E70: bound to this player so the runtime can read the selected hotbar
+    // stack (dig speed / tool tier / placement consumption) from the world.
+    let mut interaction = {
+        let mut it = crate::block_interaction::PlayerInteraction::new();
+        it.player_key = Some(player_key);
+        it
+    };
     // P2 (E64): the chunk view this connection has already received. The
     // initial two batches stream exactly `view_for((0,0), 2)` = 25 chunks.
     let mut sent_chunks: std::collections::BTreeSet<(i32, i32)> =

@@ -34,6 +34,8 @@ mod block_entities;
 mod chunk_streaming;
 mod inventory;
 mod containers;
+mod tools;
+mod tool_data;
 mod items;
 mod items_data;
 mod lighting;

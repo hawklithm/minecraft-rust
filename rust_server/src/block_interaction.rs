@@ -96,7 +96,6 @@ use std::sync::OnceLock;
 
 use crate::entity_packets::AddEntityPacket;
 use crate::entity_types::EntityRegistry;
-use crate::items::ItemRegistry;
 use crate::protocol::{read_varint, write_varint};
 use crate::worldgen::{generate_chunk, is_fluid, WorldChunk, HEIGHT, MIN_Y};
 
@@ -344,14 +343,9 @@ fn item_entity_type_id() -> u32 {
     })
 }
 
-fn item_registry() -> &'static ItemRegistry {
-    static REG: OnceLock<ItemRegistry> = OnceLock::new();
-    REG.get_or_init(ItemRegistry::builtin)
-}
-
 /// Resolve an item registry id by path (for tests and the connection layer).
 pub fn item_id_of(name: &str) -> Option<usize> {
-    item_registry().id_of(name)
+    crate::items::item_registry().id_of(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +451,32 @@ impl BlockWorld {
 
     pub fn leave_inventory(&mut self, key: u64) {
         self.inventories.remove(&key);
+    }
+
+    /// E70: `Inventory#getSelectedItem()` — the item name in the selected
+    /// hotbar slot, `None` for an empty hand.
+    pub fn selected_item_name(&self, key: u64) -> Option<&'static str> {
+        let inv = self.inventories.get(&key)?;
+        let stack = inv.slot(inv.selected());
+        crate::items::item_registry().name_of(stack.item? as usize)
+    }
+
+    /// E70: `ItemStack.shrink(1)` on the selected slot (`BlockItem` placement).
+    /// Returns true when a stack was actually decremented.
+    pub fn consume_selected_item(&mut self, key: u64) -> bool {
+        let Some(inv) = self.inventories.get_mut(&key) else {
+            return false;
+        };
+        let selected = inv.selected();
+        let stack = inv.slot(selected);
+        if stack.count == 0 || stack.item.is_none() {
+            return false;
+        }
+        let item = stack.item.expect("checked above");
+        let left = stack.count - 1;
+        inv.set_slot(selected, crate::inventory::Stack::of(item, left));
+        inv.bump_state();
+        true
     }
 
     /// One pickup pass (`ItemEntity.tick` → `playerTouch`): age every ground
@@ -1268,15 +1288,19 @@ pub struct PlayerInteraction {
     last_sent_state: i32,
     /// Coalesced ack counter (vanilla `ackBlockChangesUpTo`, -1 = nothing).
     ack_up_to: i32,
-    /// Bare-hand dig speed (Player.getDigSpeed with no tool = 1.0).
-    pub dig_speed: f32,
+    /// `Attributes.MINING_EFFICIENCY` — 0 without a beacon/Conduit Power
+    /// (`Player.java:587-589` adds it only when the item speed exceeds 1.0).
+    pub mining_efficiency: f32,
     /// True when the player is in creative (insta-mine) mode.
     pub creative: bool,
-    /// Tool overrides; None = bare hand (canHarvest = !requiresCorrectTool).
+    /// Tool overrides; None = derive from the held stack (E70).
     pub can_harvest_override: Option<bool>,
     pub silk_touch: bool,
-    /// The block placed by use_item_on. None = empty inventory (vanilla PASS).
-    pub held_block: Option<&'static str>,
+    /// E70: the selected hotbar stack, pinned by tests. `None` means "read it
+    /// from `world.inventories[player_key]`".
+    pub held_override: Option<&'static str>,
+    /// E70: the `ServerPlayer` this runtime belongs to (inventory lookup).
+    pub player_key: Option<u64>,
 }
 
 impl PlayerInteraction {
@@ -1287,17 +1311,30 @@ impl PlayerInteraction {
             delayed: None,
             last_sent_state: -1,
             ack_up_to: -1,
-            dig_speed: 1.0,
+            mining_efficiency: 0.0,
             creative: false,
             can_harvest_override: None,
             silk_touch: false,
-            held_block: None,
+            held_override: None,
+            player_key: None,
         }
     }
 
-    fn can_harvest(&self, block_name: &str) -> bool {
+    /// E70: the selected hotbar stack's item name (`Inventory#getSelectedItem`).
+    /// Tests pin it with `held_override`; live connections resolve it from the
+    /// world's per-player inventory.
+    pub fn held_item(&self, world: &BlockWorld) -> Option<&'static str> {
+        if let Some(pinned) = self.held_override {
+            return Some(pinned);
+        }
+        world.selected_item_name(self.player_key?)
+    }
+
+    /// `Player#hasCorrectToolForDrops` (E70 replaced the hard-coded
+    /// `!requiresCorrectTool` table with the real `Tool` component rules).
+    fn can_harvest(&self, held: Option<&'static str>, block_name: &str) -> bool {
         self.can_harvest_override
-            .unwrap_or_else(|| !requires_correct_tool(block_name))
+            .unwrap_or_else(|| crate::tools::has_correct_tool_for_drops(held, block_name))
     }
 
     fn ack(&mut self, sequence: u32) {
@@ -1306,12 +1343,22 @@ impl PlayerInteraction {
 
     /// `BlockBehaviour#getDestroyProgress` for the block at pos with this
     /// player's knobs.
-    fn destroy_progress(&self, block_name: &str, destroy_time: f32) -> f32 {
+    ///
+    /// `Player#getDestroySpeed` (E70): the item's `Tool` speed, plus
+    /// `MINING_EFFICIENCY` **only when the item speed is above 1.0**.
+    fn destroy_progress(
+        &self,
+        held: Option<&'static str>,
+        block_name: &str,
+        destroy_time: f32,
+    ) -> f32 {
         if destroy_time == -1.0 {
             return 0.0;
         }
-        let modifier: f32 = if self.can_harvest(block_name) { 30.0 } else { 100.0 };
-        self.dig_speed / destroy_time / modifier
+        let base = crate::tools::mining_speed(held, block_name);
+        let speed = if base > 1.0 { base + self.mining_efficiency } else { base };
+        let modifier: f32 = if self.can_harvest(held, block_name) { 30.0 } else { 100.0 };
+        speed / destroy_time / modifier
     }
 
     /// Serverbound `player_action` (SB 36). Mirrors
@@ -1336,6 +1383,8 @@ impl PlayerInteraction {
 
     fn handle_block_break(&mut self, world: &mut BlockWorld, packet: PlayerAction) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // E70: `Inventory#getSelectedItem()` for this action.
+        let held = self.held_item(world);
         let pos = packet.pos;
         // vanilla: pos.getY() > maxY -> echo the current state (L168-171).
         if pos.1 >= MIN_Y + HEIGHT {
@@ -1356,7 +1405,7 @@ impl PlayerInteraction {
                     let ticks_spent = self.game_ticks - d.start_tick;
                     let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
                     let name = block_name_of(block_id);
-                    let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+                    let per_tick = self.destroy_progress(held, name, destroy_time_of(block_id));
                     let total = per_tick * (ticks_spent as f32 + 1.0);
                     if total >= 0.7 {
                         self.destroying = None;
@@ -1385,7 +1434,7 @@ impl PlayerInteraction {
                     effects.extend(self.destroy_block(world, pos));
                     return effects;
                 }
-                let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+                let per_tick = self.destroy_progress(held, name, destroy_time_of(block_id));
                 if name != "air" && per_tick >= 1.0 {
                     effects.extend(self.destroy_block(world, pos));
                     return effects;
@@ -1415,10 +1464,19 @@ impl PlayerInteraction {
     /// first and sent by the next tick; with an empty hand this is a PASS.
     pub fn handle_use_item_on(&mut self, world: &mut BlockWorld, hit: BlockHit) -> Vec<Effect> {
         self.ack(hit.sequence);
-        let Some(held) = self.held_block else {
-            return Vec::new(); // vanilla L390: empty item stack -> PASS
+        // E70: `ServerGamePacketListenerImpl.handleUseItemOn` reads the held
+        // stack from the player's inventory; an empty stack (or an item that is
+        // not a `BlockItem`) is a PASS.
+        let Some(held) = self.held_item(world) else {
+            return Vec::new();
         };
-        let Some(held_id) = block_registry().id_of(held) else {
+        let Some(block_name) = crate::items::item_registry()
+            .get(held)
+            .and_then(|item| item.block_name)
+        else {
+            return Vec::new();
+        };
+        let Some(held_id) = block_registry().id_of(block_name) else {
             return Vec::new();
         };
         // BlockItem.place target: clicked pos when replaceable, else the face
@@ -1431,11 +1489,15 @@ impl PlayerInteraction {
         if world.block(target).map(replaceable) != Some(true) {
             return Vec::new();
         }
-        if world.set_block(target, held_id as u32) {
-            vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
-        } else {
-            Vec::new()
+        if !world.set_block(target, held_id as u32) {
+            return Vec::new();
         }
+        // `BlockItem.updatePlacementContext` → `ItemStack.shrink(1)`; the
+        // inventory sync (CB 19) carries the decremented hotbar slot.
+        if let Some(key) = self.player_key {
+            world.consume_selected_item(key);
+        }
+        vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
     }
 
     /// `ServerPlayerGameMode.destroyBlock` (bounded): remove the block, drop
@@ -1454,7 +1516,8 @@ impl PlayerInteraction {
         world.set_block(pos, crate::worldgen::AIR);
         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
         world.remove_block_entity(pos);
-        if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(name)) {
+        let held = self.held_item(world);
+        if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(held, name)) {
             let (bx, by, bz) = pos;
             for d in drops {
                 let entity_id = world.take_entity_id();
@@ -1492,6 +1555,8 @@ impl PlayerInteraction {
             self.ack_up_to = -1;
         }
         self.game_ticks += 1;
+        // E70: one lookup per tick feeds every `destroy_progress` below.
+        let held = self.held_item(world);
         if let Some((pos, start)) = self.delayed {
             let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
             let name = block_name_of(block_id);
@@ -1499,7 +1564,7 @@ impl PlayerInteraction {
                 self.delayed = None;
                 return effects;
             }
-            let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+            let per_tick = self.destroy_progress(held, name, destroy_time_of(block_id));
             let total = per_tick * (self.game_ticks - start + 1) as f32;
             if total >= 1.0 {
                 self.delayed = None;
@@ -1517,7 +1582,7 @@ impl PlayerInteraction {
                 effects.push(Effect::Destruction { breaker_id: PLAYER_ENTITY_ID, pos, progress: 255 });
                 return effects;
             }
-            let per_tick = self.destroy_progress(name, destroy_time_of(block_id));
+            let per_tick = self.destroy_progress(held, name, destroy_time_of(block_id));
             let total = per_tick * (self.game_ticks - d.start_tick + 1) as f32;
             let state = (total * 10.0) as i32;
             if state != self.last_sent_state {
@@ -1700,20 +1765,50 @@ mod tests {
 
     #[test]
     fn vanilla_bare_hand_dig_durations() {
-        // stone canHarvest=false -> /100: 1/1.5/100 per tick -> 150 ticks.
+        // stone hasCorrectToolForDrops=false -> /100: 1/1.5/100 per tick
+        // -> 150 ticks, exactly `ServerPlayerGameMode.destroyBlockProgress`.
         let it = PlayerInteraction::new();
-        let per_stone = it.destroy_progress("stone", 1.5);
+        let per_stone = it.destroy_progress(None, "stone", 1.5);
         assert!((per_stone - 1.0 / 1.5 / 100.0).abs() < 1e-7);
         assert_eq!((1.0 / per_stone).round() as u32, 150, "stone bare hand = 7.5s");
-        // dirt canHarvest=true -> /30: 15 ticks (0.75s).
-        let per_dirt = it.destroy_progress("dirt", 0.5);
+        // dirt hasCorrectToolForDrops=true -> /30: 15 ticks (0.75s).
+        let per_dirt = it.destroy_progress(None, "dirt", 0.5);
         assert_eq!((1.0 / per_dirt).round() as u32, 15);
         // grass_block 18 ticks (0.9s), oak_log 60 ticks (3s), sand 15.
-        assert_eq!((1.0 / it.destroy_progress("grass_block", 0.6)).round() as u32, 18);
-        assert_eq!((1.0 / it.destroy_progress("oak_log", 2.0)).round() as u32, 60);
-        assert_eq!((1.0 / it.destroy_progress("sand", 0.5)).round() as u32, 15);
+        assert_eq!((1.0 / it.destroy_progress(None, "grass_block", 0.6)).round() as u32, 18);
+        assert_eq!((1.0 / it.destroy_progress(None, "oak_log", 2.0)).round() as u32, 60);
+        assert_eq!((1.0 / it.destroy_progress(None, "sand", 0.5)).round() as u32, 15);
         // bedrock is unbreakable.
-        assert_eq!(it.destroy_progress("bedrock", -1.0), 0.0);
+        assert_eq!(it.destroy_progress(None, "bedrock", -1.0), 0.0);
+    }
+
+    #[test]
+    fn a_pickaxe_shortens_the_dig_and_enables_stone_drops() {
+        // E70: `Player#getDestroySpeed` = `ToolMaterial.speed` for the block's
+        // `mineable_with_*` tag. Stone 1.5s, wooden pickaxe 2.0 and the
+        // `hasCorrectToolForDrops` divisor drops 100 -> 30:
+        //   bare hand  1/1.5/100 = 1/150 -> 150 ticks
+        //   wood pick  2/1.5/30        -> 23 ticks (ceil)
+        //   iron pick  6/1.5/30        -> 8 ticks
+        let it = PlayerInteraction::new();
+        let ticks = |held: &'static str| {
+            (1.0 / it.destroy_progress(Some(held), "stone", 1.5)).ceil() as u32
+        };
+        assert_eq!((1.0 / it.destroy_progress(None, "stone", 1.5)).ceil() as u32, 150);
+        assert_eq!(ticks("wooden_pickaxe"), 23);
+        assert_eq!(ticks("stone_pickaxe"), 12); // 4/1.5/30 = 1/11.25
+        assert_eq!(ticks("iron_pickaxe"), 8); // 6/1.5/30 = 1/7.5
+        assert_eq!(ticks("golden_pickaxe"), 4); // 12/1.5/30 = 1/3.75
+        assert_eq!(ticks("diamond_pickaxe"), 6); // 8/1.5/30
+        // A tool that does not match the block is not faster than a hand.
+        assert_eq!((1.0 / it.destroy_progress(Some("iron_shovel"), "stone", 1.5)).ceil() as u32, 150);
+        // `MINING_EFFICIENCY` only applies when the item speed is above 1.0
+        // (`Player.java:587-589`).
+        let mut buffed = PlayerInteraction::new();
+        buffed.mining_efficiency = 5.0;
+        // (6 + 5) / 1.5 / 30 = 0.2444 -> 1/0.2444 = 4.09 -> 5 ticks.
+        assert_eq!((1.0 / buffed.destroy_progress(Some("iron_pickaxe"), "stone", 1.5)).ceil() as u32, 5);
+        assert_eq!((1.0 / buffed.destroy_progress(None, "stone", 1.5)).ceil() as u32, 150);
     }
 
     #[test]
@@ -1886,16 +1981,16 @@ mod tests {
         assert!(it.ack_up_to == 7);
         // Held dirt: places on top of the clicked block (clicked is not
         // replaceable -> face neighbour).
-        it.held_block = Some("dirt");
+        it.held_override = Some("dirt");
         let fx = it.handle_use_item_on(&mut w, hit);
         assert_eq!(w.block((5, 71, 5)).unwrap(), DIRT);
-        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (5, 71, 5), block_id: DIRT }]);
+        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (5, 71, 5), block_id: crate::worldgen::DIRT }]);
         // Placing into a replaceable target (air) directly: the air cell at
         // (5,71,5) IS replaceable, so a hit on it places in place.
         let hit_air = BlockHit { pos: (8, 80, 8), ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_air);
         assert_eq!(w.block((8, 80, 8)).unwrap(), DIRT);
-        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (8, 80, 8), block_id: DIRT }]);
+        assert_eq!(fx, vec![Effect::BlockUpdate { pos: (8, 80, 8), block_id: crate::worldgen::DIRT }]);
         // Non-replaceable neighbour -> no placement, but the ack still records.
         let hit_solid = BlockHit { pos: (5, 71, 5), direction: DIR_EAST, sequence: 9, ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_solid);
@@ -2069,5 +2164,169 @@ mod e66_tests {
         assert_eq!(dropped.item, crate::block_interaction::item_id_of("dirt").unwrap() as u32);
         assert_eq!(dropped.count, 1);
         assert_eq!(dropped.entity_id, *id);
+    }
+}
+
+/// E70: `held_item` semantics — placement consumption and tool-driven digging.
+#[cfg(test)]
+mod e70_tests {
+    use super::*;
+    use crate::inventory::Stack;
+
+    fn item_id(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    fn hit(pos: Pos, direction: u8, sequence: u32) -> BlockHit {
+        BlockHit {
+            hand: 0,
+            pos,
+            direction,
+            click: (0.5, 1.0, 0.5),
+            inside: false,
+            world_border_hit: false,
+            sequence,
+        }
+    }
+
+    fn world_with(key: u64, stack: Stack) -> BlockWorld {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        w.set_player_pos(key, (8.0, 62.0, 8.0));
+        let inv = w.join_inventory(key);
+        inv.set_slot(0, stack);
+        inv.dirty = false;
+        w
+    }
+
+    #[test]
+    fn placing_a_block_consumes_one_item_from_the_selected_slot() {
+        let key = 11;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 3));
+        w.set_block((5, 70, 5), crate::worldgen::STONE);
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+
+        // The runtime resolves the held stack from the inventory, not a pin.
+        assert_eq!(it.held_item(&w), Some("dirt"));
+
+        for expected_left in [2, 1, 0] {
+            let fx = it.handle_use_item_on(&mut w, hit((5, 70, 5), DIR_UP, 1));
+            assert_eq!(
+                fx,
+                vec![Effect::BlockUpdate { pos: (5, 71, 5), block_id: crate::worldgen::DIRT }],
+                "placement leaves {expected_left}"
+            );
+            assert_eq!(w.inventories[&key].slot(0).count, expected_left);
+            // Clear the placed block so the next placement has a target and the
+            // final assertion sees an untouched cell.
+            w.set_block((5, 71, 5), crate::worldgen::AIR);
+        }
+        // An empty selected slot is a PASS: no block, no consumption.
+        assert!(w.inventories[&key].slot(0).is_empty());
+        let fx = it.handle_use_item_on(&mut w, hit((5, 70, 5), DIR_UP, 9));
+        assert!(fx.is_empty(), "an empty hotbar slot cannot place");
+        assert_eq!(w.block((5, 71, 5)), Some(crate::worldgen::AIR));
+    }
+
+    #[test]
+    fn a_non_block_item_is_a_place_pass() {
+        let key = 12;
+        let mut w = world_with(key, Stack::of(item_id("stick"), 5));
+        w.set_block((5, 70, 5), crate::worldgen::STONE);
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        let fx = it.handle_use_item_on(&mut w, hit((5, 70, 5), DIR_UP, 1));
+        assert!(fx.is_empty());
+        assert_eq!(w.inventories[&key].slot(0).count, 5, "nothing consumed");
+    }
+
+    #[test]
+    fn the_held_stack_follows_the_selected_hotbar_slot() {
+        let key = 13;
+        let mut w = world_with(key, Stack::of(item_id("iron_pickaxe"), 1));
+        w.inventories
+            .get_mut(&key)
+            .unwrap()
+            .set_slot(1, Stack::of(item_id("dirt"), 4));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+        assert_eq!(it.held_item(&w), Some("iron_pickaxe"));
+        assert!(w.inventories.get_mut(&key).unwrap().set_selected(1));
+        assert_eq!(it.held_item(&w), Some("dirt"));
+        // An unmapped key has no inventory, so the runtime falls back to a
+        // bare hand instead of panicking.
+        it.player_key = Some(999);
+        assert_eq!(it.held_item(&w), None);
+    }
+
+    #[test]
+    fn a_pickaxe_in_hand_breaks_stone_within_the_server_tick_loop() {
+        // Bare hand on stone needs 150 ticks, an iron pickaxe needs 8. The
+        // server auto-completes once the accumulated progress reaches 1.0, so a
+        // 20-tick window separates the two unambiguously.
+        let key = 21;
+        let mut w = world_with(key, Stack::EMPTY);
+        w.set_block((5, 70, 5), crate::worldgen::STONE);
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
+
+        let action = |a: Action, seq: u32| PlayerAction {
+            action: a,
+            pos: (5, 70, 5),
+            direction: DIR_UP,
+            sequence: seq,
+        };
+        // ServerPlayerGameMode.tick only *broadcasts* progress; the break
+        // happens in handleBlockBreakAction(STOP_DESTROY_BLOCK) once the
+        // accumulated progress clears 0.7, so the probe must send STOP.
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, 1));
+        for _ in 0..20 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, 2));
+        assert_eq!(
+            w.block((5, 70, 5)),
+            Some(crate::worldgen::STONE),
+            "bare hand: 20 of 150 ticks is below the 0.7 hand-off"
+        );
+
+        // Switch to an iron pickaxe and retry (8 ticks needed).
+        w.inventories
+            .get_mut(&key)
+            .unwrap()
+            .set_slot(0, Stack::of(item_id("iron_pickaxe"), 1));
+        it.handle_player_action(&mut w, action(Action::AbortDestroyBlock, 3));
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, 4));
+        for _ in 0..20 {
+            it.tick(&mut w);
+        }
+        it.handle_player_action(&mut w, action(Action::StopDestroyBlock, 5));
+        assert_eq!(
+            w.block((5, 70, 5)),
+            Some(crate::worldgen::AIR),
+            "iron pickaxe: 20 ticks is far past 8"
+        );
+        // Stone drops cobblestone once the tool is correct.
+        let dropped = w.dropped_items.values().next().expect("one drop");
+        assert_eq!(dropped.item, item_id("cobblestone"));
+    }
+
+    #[test]
+    fn a_wooden_pickaxe_is_never_correct_for_iron_ore() {
+        // `#incorrect_for_wooden_tool` contains iron ore, so the `deniesDrops`
+        // rule wins over `minesAndDrops` even though the block is pickaxe-tagged.
+        let key = 22;
+        let mut w = world_with(key, Stack::of(item_id("wooden_pickaxe"), 1));
+        w.set_block((5, 70, 5), crate::worldgen::STONE);
+        let it = {
+            let mut it = PlayerInteraction::new();
+            it.player_key = Some(key);
+            it
+        };
+        assert!(!crate::tools::is_correct_for_drops(Some("wooden_pickaxe"), "iron_ore"));
+        assert!(!it.can_harvest(Some("wooden_pickaxe"), "iron_ore"));
+        assert!(it.can_harvest(Some("stone_pickaxe"), "iron_ore"));
+        assert_eq!(it.held_item(&w), Some("wooden_pickaxe"));
     }
 }

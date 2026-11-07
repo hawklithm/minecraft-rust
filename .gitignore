@@ -41,3 +41,4 @@ work/*.log
 # Default world directory when the server binary runs from the crate dir
 rust_server/world/
 work/c4_frame10.png
+work/*.snippet

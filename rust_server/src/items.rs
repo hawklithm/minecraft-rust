@@ -48,6 +48,13 @@ impl Item {
     }
 }
 
+/// The live built-in item registry (registration order == wire id). Built once
+/// and shared by the interaction runtime, the container menus and the probes.
+pub fn item_registry() -> &'static ItemRegistry {
+    static REG: std::sync::OnceLock<ItemRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(ItemRegistry::builtin)
+}
+
 /// Item registry holder. `registry` is the insertion-ordered `Registry<Item>`
 /// (id = registration order); `by_name` is a fast name->id index.
 #[derive(Debug, Clone)]
