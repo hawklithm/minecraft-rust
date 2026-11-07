@@ -212,6 +212,36 @@ impl BlockEntityRuntime {
         self.containers.get_mut(&pos).map_or(0, |c| c.insert(item, count))
     }
 
+    /// E67: a mutable copy of a container's slots (the menu writes back with
+    /// `set_slots`).
+    pub fn slots_of(&self, pos: Pos) -> Option<Vec<ItemStack>> {
+        self.containers.get(&pos).map(|c| c.slots.clone())
+    }
+
+    /// E67: write the slots back after a container-window click.
+    pub fn set_slots(&mut self, pos: Pos, slots: &[ItemStack]) -> bool {
+        match self.containers.get_mut(&pos) {
+            Some(c) => {
+                let n = c.slots.len().min(slots.len());
+                c.slots[..n].copy_from_slice(&slots[..n]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// E67: create the runtime container for a newly placed chest/hopper.
+    pub fn ensure_container(&mut self, pos: Pos, kind: ContainerKind) -> bool {
+        if self.containers.contains_key(&pos) {
+            return false;
+        }
+        match kind {
+            ContainerKind::Chest => self.add_chest(pos),
+            ContainerKind::Hopper => self.add_hopper(pos, crate::core::Direction::Down),
+        }
+        true
+    }
+
     pub fn contents(&self, pos: Pos) -> Option<&[ItemStack]> {
         self.containers.get(&pos).map(|c| c.slots.as_slice())
     }

@@ -274,6 +274,15 @@ impl PlayerInventory {
         count
     }
 
+    /// Overwrite a slot (`Inventory#setItem`) — the container-window path.
+    pub fn set_slot(&mut self, inv_slot: usize, stack: Stack) {
+        if inv_slot >= self.slots.len() {
+            return;
+        }
+        self.slots[inv_slot] = if stack.is_empty() { Stack::EMPTY } else { stack };
+        self.dirty = true;
+    }
+
     /// Remove one item from an inventory slot (harvest/decrement path).
     pub fn remove_one(&mut self, inv_slot: usize) -> Option<u32> {
         let s = self.slots.get_mut(inv_slot)?;

@@ -1040,11 +1040,31 @@ async fn configuration_stage(
                 // the default PlayerInteraction has an empty hand (vanilla
                 // PASS) and still records the sequence ack.
                 if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
-                    let effects = {
+                    // E67: a right-click on a chest/hopper opens its menu
+                    // (`ChestBlock#useWithoutItem` → `ServerPlayer#openMenu`)
+                    // instead of the placement path.
+                    let opened = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        interaction.handle_use_item_on(&mut world, hit)
+                        let kind = world
+                            .block(hit.pos)
+                            .map(|id| crate::worldgen::block_name(id))
+                            .and_then(|name| {
+                                let bare = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
+                                crate::containers::MenuKind::of_block(&bare)
+                            });
+                        kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind))
                     };
-                    send_effects(conn, &effects).await;
+                    if let Some((container_id, kind)) = opened {
+                        let payload = crate::containers::encode_open_screen(container_id, kind);
+                        let _ = conn.write_packet_plain(56, &payload).await;
+                        sync_menu(conn, &state, player_key).await;
+                    } else {
+                        let effects = {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            interaction.handle_use_item_on(&mut world, hit)
+                        };
+                        send_effects(conn, &effects).await;
+                    }
                 }
             }
             // E66: serverbound `set_carried_item` (SB 47) = `[short slot]`.
@@ -1066,6 +1086,52 @@ async fn configuration_stage(
                     }
                 }
             }
+            // E67: serverbound `container_click` (SB 17).
+            Ok(Ok(Some((17, payload)))) if game_entered => {
+                if let Some(click) = crate::containers::decode_click(&payload) {
+                    let outcome = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.click_menu(player_key, &click)
+                    };
+                    if let Some((state_id, updates)) = outcome {
+                        let container_id = {
+                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.open_menu(player_key).map(|m| m.container_id).unwrap_or(0)
+                        };
+                        for (slot, stack) in updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                state_id,
+                                slot as i32,
+                                &stack,
+                            );
+                            let _ = conn.write_packet_plain(21, &payload).await;
+                        }
+                        // The carried stack only travels inside CB 19, so the
+                        // menu is re-sent after every click.
+                        sync_menu(conn, &state, player_key).await;
+                        // The player half is the same inventory the hotbar
+                        // mirrors, so container 0 needs a refresh too.
+                        sync_inventory(conn, &state, player_key).await;
+                    }
+                }
+            }
+            // E67: serverbound `container_close` (SB 18) = `[CONTAINER_ID]`.
+            Ok(Ok(Some((18, payload)))) if game_entered => {
+                let container_id = payload.first().copied().unwrap_or(0) as u32;
+                let closed = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if world.open_menu(player_key).map(|m| m.container_id) == Some(container_id) {
+                        world.close_container(player_key)
+                    } else {
+                        None
+                    }
+                };
+                if closed.is_some() {
+                    let _ = conn.write_packet_plain(18, &[container_id as u8]).await;
+                    sync_inventory(conn, &state, player_key).await;
+                }
+            }
             Ok(Ok(Some(_))) => {}
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
@@ -1075,6 +1141,9 @@ async fn configuration_stage(
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.remove_player_pos(player_key);
+        // E67: closing the connection closes any open container window and
+        // returns the carried stack to the inventory.
+        world.close_container(player_key);
         // E66: the inventory is per-session (inventory persistence is a later
         // round — see ledger E66 boundaries).
         world.leave_inventory(player_key);
@@ -1292,6 +1361,19 @@ async fn sync_inventory(
             }
             _ => None,
         }
+    };
+    if let Some(payload) = payload {
+        let _ = conn.write_packet_plain(19, &payload).await;
+    }
+}
+
+/// E67: flush an open container window as one `container_set_content` (CB 19).
+/// Unlike the player inventory this always sends — the carried stack only ever
+/// travels inside CB 19, so the client cannot converge without it.
+async fn sync_menu(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.menu_content_payload(player_key)
     };
     if let Some(payload) = payload {
         let _ = conn.write_packet_plain(19, &payload).await;

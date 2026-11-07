@@ -410,6 +410,10 @@ pub struct BlockWorld {
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
     /// E66: wall clock of the last global pickup pass (20 Hz gate).
     last_pickup_tick: Option<std::time::Instant>,
+    /// E67: the container window each player currently has open.
+    pub menus: std::collections::BTreeMap<u64, crate::containers::OpenMenu>,
+    /// E67: `ServerPlayer` container id allocator (0 = player inventory).
+    next_container_id: u32,
 }
 
 impl BlockWorld {
@@ -437,6 +441,8 @@ impl BlockWorld {
             inventories: std::collections::BTreeMap::new(),
             dropped_items: std::collections::BTreeMap::new(),
             last_pickup_tick: None,
+            menus: std::collections::BTreeMap::new(),
+            next_container_id: 1,
         }
     }
 
@@ -549,6 +555,112 @@ impl BlockWorld {
             ran += 1;
         }
         outcome
+    }
+
+    // ---------------------------------------------------------------------
+    // E67: container windows (chest / hopper)
+    // ---------------------------------------------------------------------
+
+    /// `ChestBlock#useWithoutItem` / `HopperBlock#useWithoutItem` →
+    /// `ServerPlayer#openMenu`: allocate a container id, make sure the runtime
+    /// container exists and remember the open menu.
+    pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
+        self.block_entities.ensure_container(pos, kind.container_kind());
+        let id = self.next_container_id;
+        self.next_container_id += 1;
+        self.menus.insert(key, crate::containers::OpenMenu {
+            container_id: id,
+            kind,
+            pos,
+            state_id: 1,
+            carried: crate::inventory::Stack::EMPTY,
+        });
+        id
+    }
+
+    pub fn open_menu(&self, key: u64) -> Option<&crate::containers::OpenMenu> {
+        self.menus.get(&key)
+    }
+
+    /// The content packet body for an open menu (CB 19).
+    pub fn menu_content_payload(&self, key: u64) -> Option<Vec<u8>> {
+        let menu = self.menus.get(&key)?;
+        let container = self.block_entities.slots_of(menu.pos).unwrap_or_default();
+        let inv = self.inventories.get(&key).cloned().unwrap_or_default();
+        let stacks = crate::containers::menu_content(menu.kind, &container, &inv);
+        Some(crate::inventory::encode_set_content(
+            menu.container_id,
+            menu.state_id,
+            &stacks,
+            &menu.carried,
+        ))
+    }
+
+    /// Apply one `container_click` to the open menu. Returns the new state id
+    /// and the menu slots whose contents changed (for CB 21), or `None` when
+    /// there is no matching open menu.
+    pub fn click_menu(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<(i32, Vec<(i16, crate::inventory::Stack)>)> {
+        let (kind, pos) = {
+            let menu = self.menus.get(&key)?;
+            if menu.container_id != click.container_id {
+                return None;
+            }
+            (menu.kind, menu.pos)
+        };
+        let mut slots = self.block_entities.slots_of(pos).unwrap_or_default();
+        let mut inv = self.inventories.remove(&key).unwrap_or_default();
+        let (changed, carried, state_id) = {
+            let menu = self.menus.get_mut(&key)?;
+            let changed = {
+                let mut view = crate::containers::MenuView {
+                    kind,
+                    container: &mut slots,
+                    inventory: &mut inv,
+                };
+                crate::containers::apply_click(&mut view, &mut menu.carried, click)
+            };
+            menu.state_id = menu.state_id.wrapping_add(1);
+            (changed, menu.carried, menu.state_id)
+        };
+        self.block_entities.set_slots(pos, &slots);
+        inv.dirty = true;
+        self.inventories.insert(key, inv);
+        let inv = self.inventories.get(&key).expect("just inserted");
+        let updates: Vec<(i16, crate::inventory::Stack)> = changed
+            .iter()
+            .map(|&slot| (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot)))
+            .collect();
+        let _ = carried;
+        Some((state_id, updates))
+    }
+
+    /// `ServerPlayer#doCloseContainer`: return the carried stack to the
+    /// inventory (dropping the remainder on the floor like vanilla's
+    /// `drop(container)` path is left to the caller).
+    pub fn close_container(&mut self, key: u64) -> Option<crate::containers::OpenMenu> {
+        let menu = self.menus.remove(&key)?;
+        if !menu.carried.is_empty() {
+            if let Some(item) = menu.carried.item {
+                if let (Some(inv), Some(_)) = (self.inventories.get_mut(&key), Some(menu.carried.count)) {
+                    let leftover = inv.add(item, menu.carried.count);
+                    if leftover > 0 {
+                        let id = self.take_entity_id();
+                        self.dropped_items.insert(id, crate::inventory::DroppedItem {
+                            entity_id: id,
+                            pos: (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
+                            age: 0,
+                            item,
+                            count: leftover,
+                        });
+                    }
+                }
+            }
+        }
+        Some(menu)
     }
 
     /// E65: a world backed by an Anvil directory. The stored `level.dat` seed

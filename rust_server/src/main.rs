@@ -33,6 +33,7 @@ mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;
 mod inventory;
+mod containers;
 mod items;
 mod items_data;
 mod lighting;
