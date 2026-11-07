@@ -365,11 +365,27 @@ pub struct BlockWorld {
     pub seed: u64,
     pub chunks: HashMap<(i32, i32), WorldChunk>,
     pub next_entity_id: u32,
+    /// S2 (E56): the fluid `LEVEL`/`FALLING` side map. A fluid cell with no
+    /// entry is a source (LiquidBlock LEVEL 0) — the wire block id space has no
+    /// block-state palette, so the state lives here (documented boundary).
+    pub fluid_levels: HashMap<Pos, crate::fluid_dynamics::FluidState>,
+    /// S2 (E56): the scheduled-tick fluid runtime (`LevelTicks`).
+    pub fluid: crate::fluid_dynamics::FluidRuntime,
+    /// S2 (E56): wall clock of the last global fluid tick, so N connections
+    /// advance the shared world at 20 Hz total instead of 20·N Hz.
+    last_fluid_tick: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
     pub fn new(seed: u64) -> Self {
-        BlockWorld { seed, chunks: HashMap::new(), next_entity_id: 1001 }
+        BlockWorld {
+            seed,
+            chunks: HashMap::new(),
+            next_entity_id: 1001,
+            fluid_levels: HashMap::new(),
+            fluid: crate::fluid_dynamics::FluidRuntime::new(),
+            last_fluid_tick: None,
+        }
     }
 
     pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
@@ -389,9 +405,21 @@ impl BlockWorld {
         Some(chunk.block_at(lx, y, lz))
     }
 
-    /// Set a block and refresh the chunk heightmaps. Returns false when the
-    /// position is outside the world.
+    /// Set a block through the vanilla `Level#setBlockAndUpdate` surface: the
+    /// mutation plus the neighbour notifications (S2: fluid scheduling +
+    /// lava/water conversion). Returns false when the position is outside the
+    /// world.
     pub fn set_block(&mut self, pos: Pos, id: u32) -> bool {
+        if !self.set_block_raw(pos, id) {
+            return false;
+        }
+        self.notify_block_change(pos);
+        true
+    }
+
+    /// The mutation alone, without neighbour notifications (vanilla
+    /// `Level#setBlock` without the UPDATE_NEIGHBORS flag).
+    pub fn set_block_raw(&mut self, pos: Pos, id: u32) -> bool {
         let (x, y, z) = pos;
         if y < MIN_Y || y >= MIN_Y + HEIGHT {
             return false;
@@ -402,7 +430,134 @@ impl BlockWorld {
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
         chunk.set_block_in_section(lx, y, lz, id);
+        // A block write resets the fluid state: a fluid block becomes a source.
+        self.fluid_levels.remove(&pos);
         true
+    }
+
+    /// The fluid state at pos (`Level#getFluidState`), None for a non-fluid.
+    pub fn fluid_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState> {
+        let kind = match self.block(pos)? {
+            crate::worldgen::WATER => crate::fluids::FluidKind::Water,
+            crate::worldgen::LAVA => crate::fluids::FluidKind::Lava,
+            _ => return None,
+        };
+        Some(
+            self.fluid_levels
+                .get(&pos)
+                .copied()
+                .unwrap_or_else(|| crate::fluid_dynamics::FluidState::source(kind)),
+        )
+    }
+
+    /// Write a fluid state (block id + LEVEL/FALLING) without notifications.
+    pub fn set_fluid_raw(&mut self, pos: Pos, state: crate::fluid_dynamics::FluidState) -> bool {
+        if !self.set_block_raw(pos, state.block_id()) {
+            return false;
+        }
+        if !state.source {
+            self.fluid_levels.insert(pos, state);
+        }
+        true
+    }
+
+    /// `Level#setBlockAndUpdate` neighbour surface for this world model:
+    /// `LiquidBlock.neighborChanged` / `updateShape` (schedule a fluid tick) and
+    /// `LiquidBlock.shouldSpreadLiquid` (the lava + water conversions).
+    pub fn notify_block_change(&mut self, pos: Pos) {
+        use crate::fluid_dynamics::{offset, Dir};
+        self.apply_lava_water_interaction(pos);
+        let mut due: Vec<(Pos, crate::fluids::FluidKind)> = Vec::new();
+        if let Some(st) = self.fluid_state(pos) {
+            due.push((pos, st.kind));
+        }
+        for dir in Dir::ALL {
+            let n = offset(pos, dir.step());
+            if let Some(st) = self.fluid_state(n) {
+                due.push((n, st.kind));
+            }
+        }
+        for (p, kind) in due {
+            let delay = self.fluid.tick_delay(kind);
+            self.fluid.schedule(p, kind, delay);
+        }
+    }
+
+    /// `LiquidBlock.shouldSpreadLiquid` for every lava cell touched by the
+    /// change at `pos`: a lava SOURCE becomes obsidian, a flowing lava becomes
+    /// cobblestone, and it stops spreading. `POSSIBLE_FLOW_DIRECTIONS` is
+    /// DOWN + horizontal, so the checked neighbours are UP + horizontal.
+    fn apply_lava_water_interaction(&mut self, pos: Pos) {
+        use crate::fluid_dynamics::{offset, Dir};
+        let mut candidates = vec![pos];
+        for dir in Dir::ALL {
+            let n = offset(pos, dir.step());
+            if self.block(n) == Some(crate::worldgen::LAVA) {
+                candidates.push(n);
+            }
+        }
+        for lava_pos in candidates {
+            if self.block(lava_pos) != Some(crate::worldgen::LAVA) {
+                continue;
+            }
+            let Some(state) = self.fluid_state(lava_pos) else { continue };
+            let mut touches_water = false;
+            for dir in [Dir::Up, Dir::North, Dir::South, Dir::West, Dir::East] {
+                let n = offset(lava_pos, dir.step());
+                if let Some(ns) = self.fluid_state(n) {
+                    if ns.kind == crate::fluids::FluidKind::Water {
+                        touches_water = true;
+                        break;
+                    }
+                }
+            }
+            if touches_water {
+                let id = if state.source {
+                    crate::fluid_dynamics::obsidian_block()
+                } else {
+                    crate::fluid_dynamics::cobblestone_block()
+                };
+                self.set_block_raw(lava_pos, id);
+            }
+        }
+    }
+
+    /// S2 (E56): advance the fluid runtime by exactly one server tick.
+    pub fn tick_fluids(&mut self) -> Vec<(Pos, u32)> {
+        // The runtime lives inside the world, so lend it out for the tick. The
+        // in-world slot becomes a clock-identical stub that collects the
+        // schedules made *during* the tick (spreadTo -> onPlace ->
+        // scheduleTick); those are merged back afterwards.
+        let mut rt = std::mem::take(&mut self.fluid);
+        self.fluid = rt.stub_placeholder();
+        let updates = rt.tick(self);
+        let during = std::mem::take(&mut self.fluid);
+        rt.absorb(during);
+        self.fluid = rt;
+        updates
+    }
+
+    /// S2 (E56): the 20 TPS gate used by every game-phase connection. Runs at
+    /// most `catch_up` ticks and never more than one per 50 ms of wall clock,
+    /// so concurrent connections do not accelerate the shared world.
+    pub fn tick_fluids_at(&mut self, now: std::time::Instant) -> Vec<(Pos, u32)> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut updates = Vec::new();
+        let Some(mut last) = self.last_fluid_tick else {
+            self.last_fluid_tick = Some(now);
+            return updates;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            updates.extend(self.tick_fluids());
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_fluid_tick = Some(last);
+        }
+        updates
     }
 
     /// Remove the block entity at pos (vanilla `Level.removeBlock` ->

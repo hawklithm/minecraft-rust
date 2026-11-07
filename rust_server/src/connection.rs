@@ -789,6 +789,21 @@ async fn configuration_stage(conn: &mut GameConnection, state: Arc<ServerState>)
                     interaction.tick(&mut world)
                 };
                 send_effects(conn, &effects).await;
+                // S2 (E56): advance the shared world's fluid runtime. The gate
+                // inside `tick_fluids_at` keeps the world at 20 TPS total even
+                // with several connections; every connection still receives the
+                // resulting block updates for its own view.
+                let fluid_updates = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_fluids_at(std::time::Instant::now())
+                };
+                if !fluid_updates.is_empty() {
+                    let effects: Vec<crate::block_interaction::Effect> = fluid_updates
+                        .into_iter()
+                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
+                        .collect();
+                    send_effects(conn, &effects).await;
+                }
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();

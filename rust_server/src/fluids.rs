@@ -104,11 +104,13 @@ impl FluidRegistry {
         }
     }
 
-    /// LavaFluid.getSpreadDelay (L173-178): base tick delay, ×4 when a
-    /// non-falling liquid gains height and the roll `next_int(4) == 0`.
-    pub fn lava_spread_delay(&self, fast_lava: bool, gains_height: bool, roll_mod_4: u32) -> u32 {
+    /// LavaFluid.getSpreadDelay (L173-178): base tick delay, ×4 when both the
+    /// old and the new state are non-empty / non-falling, the new height is
+    /// greater, and `random.nextInt(4) != 0` (i.e. 3 of 4 rolls). E56 corrected
+    /// the inverted roll this helper used to encode.
+    pub fn lava_spread_delay(&self, fast_lava: bool, gains_height: bool, roll: u32) -> u32 {
         let base = if fast_lava { 10 } else { 30 };
-        if gains_height && roll_mod_4 == 0 {
+        if gains_height && roll != 0 {
             base * 4
         } else {
             base
@@ -201,11 +203,13 @@ mod tests {
 
     #[test]
     fn lava_spread_delay_x4_rule() {
+        // LavaFluid.getSpreadDelay: ×4 when nextInt(4) != 0 (3 of 4 rolls).
         let r = reg();
-        assert_eq!(r.lava_spread_delay(false, true, 0), 120);
-        assert_eq!(r.lava_spread_delay(false, true, 1), 30);
-        assert_eq!(r.lava_spread_delay(true, true, 0), 40);
-        assert_eq!(r.lava_spread_delay(true, false, 0), 10);
+        assert_eq!(r.lava_spread_delay(false, true, 0), 30);
+        assert_eq!(r.lava_spread_delay(false, true, 1), 120);
+        assert_eq!(r.lava_spread_delay(false, true, 3), 120);
+        assert_eq!(r.lava_spread_delay(false, false, 1), 30);
+        assert_eq!(r.lava_spread_delay(true, true, 1), 40);
     }
 
     #[test]

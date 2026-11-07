@@ -26,6 +26,7 @@ mod entity_data_serializers_data;
 mod entity_types;
 mod entity_types_data;
 mod fluids;
+mod fluid_dynamics;
 mod items;
 mod items_data;
 mod lighting;
