@@ -27,11 +27,11 @@
 //! `renderer/pipelines/chunk.rs` for the descriptor-set shape; pyronyx 0.5.0
 //! native `vk` API (PascalCase flags, raw pointer struct fields).
 
-use crate::renderer::atlas::{Atlas, ATLAS_PX};
+use crate::renderer::atlas::{pack_sprite, Atlas, ATLAS_PX};
 use crate::renderer::lighter::face_shade;
 use crate::renderer::mesher::{mesh_chunk, ChunkMesh};
-use crate::renderer::pipeline::{BlockPipeline, BlockVertex};
-use crate::world::{ChunkData, World};
+use crate::renderer::pipeline::{pack_uv, quantize_coord, BlockPipeline, BlockVertex};
+use crate::world::{ChunkData, EntityTable, World};
 use glam::{Mat4, Vec3, Vec4};
 use pyronyx::vk;
 use std::path::Path;
@@ -278,6 +278,125 @@ pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMes
         used += 1;
     }
     (all, used)
+}
+
+// ── C4-3 (E61): entity geometry on the same 48-byte BlockVertex contract ───
+
+/// Append a double-sided quad in section-local coordinates. Entities are not
+/// voxel-aligned (fractional positions), so winding is emitted twice to stay
+/// visible under the block pipeline's back-face culling.
+fn push_entity_quad(
+    mesh: &mut ChunkMesh,
+    corners: [[f32; 3]; 4],
+    origin: [i32; 3],
+    sprite: u32,
+    tint: [f32; 4],
+) {
+    let base = mesh.vertices.len() as u32;
+    let uvs = [(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    for (i, c) in corners.iter().enumerate() {
+        mesh.vertices.push(BlockVertex {
+            pos_xy: [quantize_coord(c[0]), quantize_coord(c[2])],
+            pos_z: quantize_coord(c[1]),
+            uv: pack_uv(uvs[i].0, uvs[i].1),
+            sprite,
+            light_tint: tint,
+            origin,
+        });
+    }
+    mesh.indices.extend_from_slice(&[
+        base, base + 1, base + 2, base, base + 2, base + 3,
+        base, base + 2, base + 1, base, base + 3, base + 2,
+    ]);
+    mesh.face_codes.push(0);
+}
+
+/// Bounded visual proxy for a mob: a 0.6 × 1.8 × 0.6 box (vanilla zombie
+/// dimensions 0.6 × 1.95, EntityTypes.java:349) tinted by entity-type id.
+/// No entity model/skin/animation — the atlas sprite is a neutral block tile
+/// multiplied by a per-category tint.
+pub fn append_entity_geometry(mesh: &mut ChunkMesh, entities: &EntityTable) {
+    for e in entities.entities.values() {
+        let origin = [
+            ((e.x.floor() as i32) >> 4) << 4,
+            ((e.y.floor() as i32) >> 4) << 4,
+            ((e.z.floor() as i32) >> 4) << 4,
+        ];
+        let x0 = (e.x - origin[0] as f64) as f32 - 0.3;
+        let y0 = (e.y - origin[1] as f64) as f32;
+        let z0 = (e.z - origin[2] as f64) as f32 - 0.3;
+        let (x1, y1, z1) = (x0 + 0.6, y0 + 1.8, z0 + 0.6);
+        let tint: [f32; 4] = match e.kind % 3 {
+            0 => [1.0, 0.35, 0.35, 1.0], // hostile proxy
+            1 => [0.35, 1.0, 0.45, 1.0], // passive proxy
+            _ => [0.4, 0.7, 1.0, 1.0],   // aquatic proxy
+        };
+        let faces = [
+            [[x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]], // +X
+            [[x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1]], // -X
+            [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], // +Y
+            [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]], // -Y
+            [[x0, y0, z1], [x0, y1, z1], [x1, y1, z1], [x1, y0, z1]], // +Z
+            [[x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z0]], // -Z
+        ];
+        for (i, corners) in faces.iter().enumerate() {
+            push_entity_quad(mesh, *corners, origin, pack_sprite(1, (i + 1) as u32), tint);
+        }
+    }
+}
+
+/// C4-3: the world mesh plus the live entity geometry, in one buffer pair so
+/// the window's existing single draw call renders both.
+pub fn collect_world_mesh_with_entities(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    entities: &EntityTable,
+) -> (ChunkMesh, usize) {
+    let (mut mesh, used) = collect_world_mesh(world, cam, aspect);
+    append_entity_geometry(&mut mesh, entities);
+    (mesh, used)
+}
+
+#[cfg(test)]
+mod c4_3_tests {
+    use super::*;
+    use crate::world::ClientEntity;
+
+    #[test]
+    fn one_entity_adds_six_double_sided_quads() {
+        let mut mesh = ChunkMesh::default();
+        let mut table = EntityTable::default();
+        table.insert(ClientEntity { id: 2001, kind: 154, x: 8.5, y: 62.0, z: 9.25 });
+        append_entity_geometry(&mut mesh, &table);
+        assert_eq!(mesh.quad_count(), 6);
+        assert_eq!(mesh.vertices.len(), 24);
+        assert_eq!(mesh.indices.len(), 72);
+        assert_eq!(mesh.vertices[0].origin, [0, 48, 0]);
+        assert!(mesh.vertices.iter().all(|v| v.light_tint[3] == 1.0));
+    }
+
+    #[test]
+    fn empty_entity_table_adds_nothing() {
+        let mut mesh = ChunkMesh::default();
+        append_entity_geometry(&mut mesh, &EntityTable::default());
+        assert!(mesh.is_empty());
+    }
+
+    #[test]
+    fn with_entities_is_a_superset_of_the_world_mesh() {
+        let world = World::new();
+        let cam = Camera {
+            eye: [8.0, 80.0, 8.0], target: [8.0, 62.0, 9.0],
+            fov_y_deg: 70.0, near: 0.1, far: 512.0,
+        };
+        let (plain, _) = collect_world_mesh(&world, &cam, 1.0);
+        let mut table = EntityTable::default();
+        table.insert(ClientEntity { id: 1, kind: 1, x: 8.0, y: 62.0, z: 9.0 });
+        let (both, _) = collect_world_mesh_with_entities(&world, &cam, 1.0, &table);
+        assert_eq!(both.vertices.len(), plain.vertices.len() + 24);
+        assert_eq!(both.indices.len(), plain.indices.len() + 72);
+    }
 }
 
 // ── Vulkan resource helpers (pyronyx 0.5.0 native API) ─────────────────────

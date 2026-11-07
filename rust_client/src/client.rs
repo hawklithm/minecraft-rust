@@ -344,8 +344,9 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
 pub enum GameEvent {
     /// CB 42 `level_chunk_with_light`: chunk coords + the raw payload.
     Chunk { cx: i32, cz: i32, payload: Vec<u8> },
-    /// Any other clientbound game packet (id recorded, payload dropped).
-    Packet(u32),
+    /// Any other clientbound game packet. C4-3 keeps the payload so the
+    /// session can consume CB 9 / 2 / 73 / 50 / 115 incrementally.
+    Packet { id: u32, payload: Vec<u8> },
 }
 
 /// A **live** game-phase connection: the socket stays open after `establish`
@@ -397,7 +398,7 @@ impl LiveClient {
                         out.push(GameEvent::Chunk { cx, cz, payload });
                     }
                 }
-                Ok(Some((id, _))) => out.push(GameEvent::Packet(id)),
+                Ok(Some((id, payload))) => out.push(GameEvent::Packet { id, payload }),
                 _ => break,
             }
         }

@@ -27,3 +27,13 @@ work/chunk_wire.bin
 work/c3_2_*.log
 rust_client/*.log
 work/tools/vulkan-sdk-stub/Lib/*.exp
+
+# Accidental server run at repo root (server must start from work/test-run/)
+/eula.txt
+/server.properties
+/world/
+
+# Probe logs (regenerable)
+work/e6*.log
+work/c4_*.log
+work/*.log

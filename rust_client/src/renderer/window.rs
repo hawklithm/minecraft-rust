@@ -28,10 +28,10 @@
 use crate::game::{GameSession, TICK_MS};
 use crate::renderer::atlas::{Atlas, ATLAS_PX};
 use crate::renderer::frame::{
-    camera_ubo_bytes, collect_world_mesh, make_buffer, make_image, make_image_view, upload_host,
-    vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
+    camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities, make_buffer, make_image,
+    make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
-use crate::renderer::hud::{build_hud, HudPipeline, HudVertex};
+use crate::renderer::hud::{build_hud_ex, HudPipeline, HudState, HudVertex, MENU_ITEMS};
 use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -40,6 +40,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// C4-2 (E61): fixed HUD vertex/index buffer capacities in bytes. The HUD
+/// geometry is overwritten in place; see `GpuState::update_hud`.
+pub const HUD_VBO_CAPACITY: u64 = 1 << 20;
+pub const HUD_IBO_CAPACITY: u64 = 1 << 18;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, WindowEvent};
@@ -117,6 +122,8 @@ struct GpuState {
     hud_index_count: usize,
     hud_dirty: bool,
     hud_slot: usize,
+    /// C4-2 (E61): the full in-frame HUD state (text / bars / menus).
+    hud_state: HudState,
     // runtime
     last_cam_chunk: (i32, i32),
     last_presented_index: Option<u32>,
@@ -217,7 +224,13 @@ impl GpuState {
     fn rebuild_mesh(&mut self, session: &GameSession) -> Result<(), String> {
         let cam = session_camera(session);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
-        let (mesh, _used) = collect_world_mesh(&session.world.lock().unwrap(), &cam, aspect);
+        // C4-3: append live entity geometry to the world mesh in the same
+        // buffer pair (the single block draw call renders both).
+        let (mesh, _used) = {
+            let world = session.world.lock().unwrap();
+            let entities = session.entities.lock().unwrap();
+            collect_world_mesh_with_entities(&world, &cam, aspect, &entities)
+        };
         let vert_bytes = unsafe {
             std::slice::from_raw_parts(
                 mesh.vertices.as_ptr().cast::<u8>(),
@@ -258,10 +271,10 @@ impl GpuState {
         if !self.hud_dirty {
             return Ok(());
         }
-        let (verts, indices) = build_hud(
+        let (verts, indices) = build_hud_ex(
             self.swapchain.extent.width,
             self.swapchain.extent.height,
-            self.hud_slot,
+            &self.hud_state,
         );
         let vert_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -275,35 +288,24 @@ impl GpuState {
                 indices.len() * std::mem::size_of::<u32>(),
             )
         };
-        let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
-        unsafe { self.ctx.device.destroy_buffer(self.hud_vbo, None) };
-        self.ctx.device.free_memory(self.hud_vbo_mem, None);
-        unsafe { self.ctx.device.destroy_buffer(self.hud_ibo, None) };
-        self.ctx.device.free_memory(self.hud_ibo_mem, None);
-        let (vbo, vbo_mem) = make_buffer(
-            &self.ctx.device,
-            &self.ctx.physical_device,
-            (vert_bytes.len() as u64).max(1),
-            vk::BufferUsageFlags::VertexBuffer,
-            host,
-        )?;
+        // C4-2 (E61): the HUD buffers are allocated ONCE with a fixed
+        // generous capacity and only overwritten with `upload_host`. F3 text
+        // changes every 20 frames; destroying/recreating these buffers while
+        // a frame is in flight produced VK_ERROR_DEVICE_LOST on RTX 2060.
+        if vert_bytes.len() > HUD_VBO_CAPACITY as usize
+            || index_bytes.len() > HUD_IBO_CAPACITY as usize
+        {
+            return Err(format!(
+                "HUD geometry exceeds reserved buffers ({} v / {} i bytes)",
+                vert_bytes.len(), index_bytes.len()
+            ));
+        }
         if !vert_bytes.is_empty() {
-            upload_host(&self.ctx.device, vbo_mem, vert_bytes)?;
+            upload_host(&self.ctx.device, self.hud_vbo_mem, vert_bytes)?;
         }
-        let (ibo, ibo_mem) = make_buffer(
-            &self.ctx.device,
-            &self.ctx.physical_device,
-            (index_bytes.len() as u64).max(1),
-            vk::BufferUsageFlags::IndexBuffer,
-            host,
-        )?;
         if !index_bytes.is_empty() {
-            upload_host(&self.ctx.device, ibo_mem, index_bytes)?;
+            upload_host(&self.ctx.device, self.hud_ibo_mem, index_bytes)?;
         }
-        self.hud_vbo = vbo;
-        self.hud_vbo_mem = vbo_mem;
-        self.hud_ibo = ibo;
-        self.hud_ibo_mem = ibo_mem;
         self.hud_index_count = indices.len();
         self.hud_dirty = false;
         Ok(())
@@ -624,6 +626,8 @@ struct PlayApp {
     fps_mark: Instant,
     fps: u64,
     stats: RunStats,
+    /// C4-2 (E61): in-frame HUD state (F3 / chat / menus / bars).
+    hud: HudState,
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -943,8 +947,10 @@ impl PlayApp {
         // ── initial (empty) mesh + hud buffers ──
         let (vbo, vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
         let (ibo, ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
-        let (hud_vbo, hud_vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
-        let (hud_ibo, hud_ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
+        // C4-2: fixed-capacity HUD buffers (never freed while a frame may be
+        // in flight); ~220 KB of text quads fits comfortably in 1 MB / 256 KB.
+        let (hud_vbo, hud_vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, HUD_VBO_CAPACITY, vk::BufferUsageFlags::VertexBuffer, host)?;
+        let (hud_ibo, hud_ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, HUD_IBO_CAPACITY, vk::BufferUsageFlags::IndexBuffer, host)?;
         step("init complete");
 
         Ok(GpuState {
@@ -979,6 +985,7 @@ impl PlayApp {
             hud_index_count: 0,
             hud_dirty: true,
             hud_slot: 0,
+            hud_state: HudState::default(),
             last_cam_chunk: (i32::MAX, i32::MAX),
             last_presented_index: None,
         })
@@ -1062,6 +1069,106 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // ---- C4-2 (E61): chat input / pause menu / global toggles ----
+                let pressed = event.state == ElementState::Pressed;
+                if self.hud.chat_open {
+                    if pressed {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                                if !self.hud.chat_input.trim().is_empty() {
+                                    self.hud.chat_lines.push(self.hud.chat_input.clone());
+                                    if self.hud.chat_lines.len() > 16 {
+                                        self.hud.chat_lines.remove(0);
+                                    }
+                                }
+                                self.hud.chat_input.clear();
+                                self.hud.chat_open = false;
+                            }
+                            PhysicalKey::Code(KeyCode::Backspace) => {
+                                self.hud.chat_input.pop();
+                            }
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                self.hud.chat_input.clear();
+                                self.hud.chat_open = false;
+                            }
+                            _ => {
+                                if let Some(t) = &event.text {
+                                    for ch in t.as_str().chars() {
+                                        if (ch.is_ascii_graphic() || ch == ' ')
+                                            && self.hud.chat_input.len() < 64
+                                        {
+                                            self.hud.chat_input.push(ch);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if self.hud.paused {
+                    if pressed {
+                        let count = match self.hud.menu_page {
+                            1 => 4,
+                            2 => 3,
+                            _ => MENU_ITEMS.len(),
+                        };
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::ArrowUp) => {
+                                self.hud.menu_index = (self.hud.menu_index + count - 1) % count;
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowDown) => {
+                                self.hud.menu_index = (self.hud.menu_index + 1) % count;
+                            }
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                self.hud.paused = false;
+                                self.hud.menu_page = 0;
+                                self.hud.menu_index = 0;
+                                self.toggle_grab();
+                            }
+                            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                                match (self.hud.menu_page, self.hud.menu_index) {
+                                    (0, 0) | (1, 3) | (2, 2) => {
+                                        self.hud.paused = false;
+                                        self.hud.menu_page = 0;
+                                        self.hud.menu_index = 0;
+                                        self.toggle_grab();
+                                    }
+                                    (0, 1) => { self.hud.menu_page = 1; self.hud.menu_index = 0; }
+                                    (0, 2) => { self.hud.menu_page = 2; self.hud.menu_index = 0; }
+                                    (0, 3) => { elwt.exit(); }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if pressed {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Escape) => {
+                            self.hud.paused = true;
+                            self.hud.menu_page = 0;
+                            self.hud.menu_index = 0;
+                            if self.mouse_grabbed {
+                                self.toggle_grab();
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::F3) => {
+                            self.hud.show_f3 = !self.hud.show_f3;
+                            self.debug_title = self.hud.show_f3;
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyT) => {
+                            self.hud.chat_open = true;
+                            self.hud.chat_input.clear();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let inp = &mut self.session.input;
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::KeyW) => inp.forward = event.state == ElementState::Pressed,
@@ -1158,8 +1265,14 @@ impl ApplicationHandler for PlayApp {
             (self.session.player.position.x / 16.0).floor() as i32,
             (self.session.player.position.z / 16.0).floor() as i32,
         );
+        // C4-3: entity motion is throttled to one remesh per 10 frames so a
+        // 20 Hz CB 50 stream cannot force greedy meshing of the whole region
+        // on every tick.
+        let entity_due = self.frames_done % 10 == 0
+            && self.session.entities_dirty.swap(false, Ordering::Relaxed);
         let needs_mesh = self.session.world_dirty.swap(false, Ordering::Relaxed)
-            || cam_chunk != ws.last_cam_chunk;
+            || cam_chunk != ws.last_cam_chunk
+            || entity_due;
         if needs_mesh {
             if let Err(e) = ws.rebuild_mesh(&self.session) {
                 eprintln!("mesh rebuild failed: {e}");
@@ -1169,7 +1282,41 @@ impl ApplicationHandler for PlayApp {
             ws.last_cam_chunk = cam_chunk;
         }
 
-        // HUD geometry (only on slot/size change)
+        // C4-2 HUD: refresh the in-frame debug text every frame and upload
+        // geometry only when the state actually changed (or on resize).
+        self.hud.selected_slot = self.session.selected_slot;
+        // F3 text is refreshed at 20-frame intervals, not every frame: the
+        // HUD geometry upload destroys/recreates its VBO+IBO, so rebuilding
+        // on every frame would free a buffer the GPU may still be reading
+        // (observed as VK_ERROR_DEVICE_LOST in the C4-2 window run).
+        if self.hud.show_f3 && self.frames_done % 20 == 0 {
+        self.hud.f3_lines = vec![
+            format!("MC CLIENT 26.3  FPS {}", self.fps),
+            format!(
+                "XYZ {:.2} / {:.2} / {:.2}",
+                self.session.player.position.x,
+                self.session.player.position.y,
+                self.session.player.position.z
+            ),
+            format!(
+                "CHUNKS {}  ENTITIES {}  TICKS {}",
+                self.session.world.lock().unwrap().chunk_count(),
+                self.session.entities.lock().unwrap().len(),
+                self.session.ticks
+            ),
+            format!(
+                "PACKETS {}  FRAME {}  CHUNK {:?}",
+                self.net_packets.load(Ordering::Relaxed),
+                self.frames_done,
+                cam_chunk
+            ),
+            "F3 DEBUG  T CHAT  ESC MENU".into(),
+        ];
+        }
+        if self.hud != ws.hud_state {
+            ws.hud_state = self.hud.clone();
+            ws.hud_dirty = true;
+        }
         ws.hud_slot = self.session.selected_slot;
         if let Err(e) = ws.update_hud() {
             eprintln!("hud upload failed: {e}");
@@ -1314,6 +1461,27 @@ pub fn run_windowed(
         fps_mark: Instant::now(),
         fps: 0,
         stats: RunStats::default(),
+        // `MC_C4_HUD=1` / `=menu` renders the C4-2 overlays for screenshot
+        // acceptance; default sessions keep the vanilla-style minimal HUD.
+        hud: {
+            let mut h = HudState::default();
+            match std::env::var("MC_C4_HUD").as_deref() {
+                Ok("1") => {
+                    h.show_f3 = true;
+                    h.health = 14.0;
+                    h.hunger = 13.0;
+                    h.air = 180.0;
+                    h.chat_lines = vec![
+                        "<S7PROBE> C4-2 IN-FRAME TEXT".into(),
+                        "<SERVER> WELCOME TO 26.3".into(),
+                    ];
+                }
+                Ok("menu") => { h.paused = true; h.menu_page = 0; }
+                Ok("chat") => { h.chat_open = true; h.chat_input = "HELLO WORLD".into(); }
+                _ => {}
+            }
+            h
+        },
         stop_net,
         net_packets,
     };

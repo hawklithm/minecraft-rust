@@ -25,7 +25,11 @@
 
 use crate::client::{GameEvent, LiveClient};
 use crate::physics::{self, PlayerPhysics, Vec3};
-use crate::world::{decode_level_chunk_with_light, World};
+use crate::world::{
+    decode_add_entity, decode_block_update, decode_forget_level_chunk,
+    decode_level_chunk_with_light, decode_move_entity_pos, decode_remove_entities,
+    decode_teleport_entity_pos, EntityTable, World,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +96,11 @@ pub struct GameSession {
     pub selected_slot: usize,
     net: Arc<Mutex<NetState>>,
     pub world_dirty: Arc<AtomicBool>,
+    /// C4-3 (E61): entities received on the wire (CB 2 / 73 / 50 / 115).
+    pub entities: Arc<Mutex<EntityTable>>,
+    /// C4-3: entity positions changed -> append the entity geometry on the
+    /// next throttled remesh (the block geometry itself is unchanged).
+    pub entities_dirty: Arc<AtomicBool>,
     pub ticks: u64,
 }
 
@@ -133,6 +142,8 @@ impl GameSession {
             selected_slot: 0,
             net,
             world_dirty: dirty,
+            entities: Arc::new(Mutex::new(EntityTable::default())),
+            entities_dirty: Arc::new(AtomicBool::new(false)),
             ticks: 0,
         }
     }
@@ -212,6 +223,8 @@ pub fn spawn_net_thread(
     net: Arc<Mutex<NetState>>,
     world: Arc<Mutex<World>>,
     dirty: Arc<AtomicBool>,
+    entities: Arc<Mutex<EntityTable>>,
+    entities_dirty: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
@@ -241,11 +254,67 @@ pub fn spawn_net_thread(
                 }
                 for ev in live.poll_game_events(Duration::from_millis(10)).await {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
-                    if let GameEvent::Chunk { payload, .. } = ev {
-                        let chunk = decode_level_chunk_with_light(&payload);
-                        world.lock().unwrap().insert_chunk(chunk);
-                        chunks_seen.fetch_add(1, Ordering::Relaxed);
-                        dirty.store(true, Ordering::Relaxed);
+                    match ev {
+                        GameEvent::Chunk { payload, .. } => {
+                            let chunk = decode_level_chunk_with_light(&payload);
+                            world.lock().unwrap().insert_chunk(chunk);
+                            chunks_seen.fetch_add(1, Ordering::Relaxed);
+                            dirty.store(true, Ordering::Relaxed);
+                        }
+                        GameEvent::Packet { id, payload } => match id {
+                            // CB 9 block_update: mutate the decoded chunk and
+                            // request a full remesh (S1 digging / S2 fluids /
+                            // S4 explosions / S5 POWER changes).
+                            9 => {
+                                if let Some(((x, y, z), block_id)) = decode_block_update(&payload) {
+                                    if world.lock().unwrap().set_block(x, y, z, block_id) {
+                                        dirty.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            // CB 2 / 73 / 50 / 115: entity lifecycle + motion.
+                            2 => {
+                                if let Some(e) = decode_add_entity(&payload) {
+                                    entities.lock().unwrap().insert(e);
+                                    entities_dirty.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            73 => {
+                                let ids = decode_remove_entities(&payload);
+                                if !ids.is_empty() {
+                                    entities.lock().unwrap().remove(&ids);
+                                    entities_dirty.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            50 => {
+                                if let Some((eid, _, delta)) = decode_move_entity_pos(&payload) {
+                                    if entities.lock().unwrap().apply_delta(eid, delta) {
+                                        entities_dirty.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            115 => {
+                                if let Some((eid, pos)) = decode_teleport_entity_pos(&payload) {
+                                    if entities.lock().unwrap().set_position(eid, pos) {
+                                        entities_dirty.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            // P2 (E64): `forget_level_chunk` — unload the chunk
+                            // that left the tracked view, then remesh.
+                            36 => {
+                                if let Some((cx, cz)) = decode_forget_level_chunk(&payload) {
+                                    if world.lock().unwrap().remove_chunk(cx, cz) {
+                                        dirty.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            // `set_chunk_cache_center` (86) is informational:
+                            // the client already tracks chunks by their CB 42
+                            // coordinates, so nothing to apply here.
+                            86 => {}
+                            _ => {}
+                        },
                     }
                 }
             }

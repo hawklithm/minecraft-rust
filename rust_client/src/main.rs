@@ -164,6 +164,8 @@ fn run_play(
         session.net_state(),
         session.world.clone(),
         session.world_dirty.clone(),
+        session.entities.clone(),
+        session.entities_dirty.clone(),
         stop.clone(),
         net_packets.clone(),
         chunks_streamed.clone(),

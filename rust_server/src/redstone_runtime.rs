@@ -1,0 +1,654 @@
+//! S5 redstone runtime (E59): turns the verified L4 signal rules
+//! (`redstone.rs` / `redstone_devices.rs`) into a 20 TPS scheduled-tick
+//! simulation wired to the shared `BlockWorld`.
+//!
+//! ## Evidence (work/FINDINGS_LEDGER.md E59)
+//! - `BlockStateProperties.POWER = 0..15` (BlockStateProperties.java:120).
+//! - `DefaultRedstoneWireEvaluator` (:18-40): target =
+//!   `blockSignal == 15 ? 15 : max(blockSignal, getIncomingWireSignal)`;
+//!   POWER changes trigger `level.updateNeighborsAt` for all 6 directions
+//!   (`Direction.values()`, NeighborUpdater.UPDATE_ORDER =
+//!   WEST,EAST,DOWN,UP,NORTH,SOUTH — NeighborUpdater.java:18).
+//! - `RedstoneWireEvaluator.getIncomingWireSignal` (:30-45): 4 horizontal
+//!   neighbours + vertical corner samples, `max(0, max - 1)` decay.
+//! - `RepeaterBlock.getDelay = DELAY*2` (:42-43), `DELAY = 1..4`
+//!   (BlockStateProperties.java:107); `DiodeBlock.tick` (:52-66) and
+//!   `checkTickOnNeighbor` (:85-99) schedule a state flip after that delay
+//!   with `TickPriority.VERY_HIGH`.
+//! - `ComparatorBlock.getDelay = 2` (:40-42) and re-schedules 2 ticks after
+//!   `outputValue != oldValue` (:147-149); `calculateOutputSignal` (:62-71).
+//! - `PistonStructureResolver.MAX_PUSH_DEPTH = 12` (:14,81-126).
+//! - `ServerLevel` block ticks run `blockTicks.tick(tick, 65536, ...)` every
+//!   tick (:366); block events are broadcast within 64 blocks (:1190).
+//!
+//! ## Documented boundaries
+//! - Wire POWER / device state live in a side table (`RedstoneRuntime`), just
+//!   like S2's fluid LEVEL: the chunk wire format carries the block id only,
+//!   so a POWER-only change is reported to clients as a CB 9 `block_update`
+//!   with the same block id (vanilla sends a block-state change). The client
+//!   does not render wire power (C4-3 only consumes the block id).
+//! - No block entities / containers for the comparator's container readback,
+//!   no quasi-connectivity, no redstone block events (CB 10), no piston
+//!   moving-block entities (CB 36): piston movement is an instantaneous
+//!   block-id migration with the vanilla 12-block limit.
+//! - The world generator never places redstone, so circuits are installed
+//!   through the runtime API (unit tests) or the optional `MC_DEBUG_SIM=1`
+//!   demo circuit (end-to-end probe). Default servers are untouched.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::block_interaction::{BlockWorld, Pos};
+use crate::core::Direction;
+use crate::redstone::{best_neighbor_signal, calculate_target_strength, incoming_wire_signal, SignalSource};
+use crate::redstone_devices::{
+    comparator_output, comparator_powered, piston_push_allowed, repeater_signal, repeater_ticks,
+    ComparatorMode, PISTON_MAX_PUSH_DEPTH, REPEATER_DELAY_MAX, REPEATER_DELAY_MIN,
+};
+use crate::worldgen::{is_solid, AIR};
+
+pub const MAX_SIGNAL: i32 = crate::redstone::MAX_SIGNAL;
+/// `ServerLevel` processes at most 65536 block ticks per tick (:366).
+pub const MAX_BLOCK_TICKS_PER_TICK: usize = 65536;
+/// `ClientboundBlockEventPacket` broadcast radius (:1190).
+pub const BLOCK_EVENT_BROADCAST_DISTANCE: f64 = 64.0;
+/// `NeighborUpdater.UPDATE_ORDER` (:18).
+pub const UPDATE_ORDER: [Direction; 6] = [
+    Direction::West, Direction::East, Direction::Down,
+    Direction::Up, Direction::North, Direction::South,
+];
+pub const HORIZONTAL: [Direction; 4] = [
+    Direction::North, Direction::South, Direction::West, Direction::East,
+];
+
+pub fn offset(pos: Pos, d: Direction) -> Pos {
+    let v = d.as_vec();
+    (pos.0 + v.0, pos.1 + v.1, pos.2 + v.2)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Wire,
+    Source,
+    Repeater,
+    Comparator,
+    Piston,
+}
+
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub kind: DeviceKind,
+    /// Source output (0..15) / wire POWER / repeater-comparator output.
+    pub power: i32,
+    pub facing: Direction,
+    /// Repeater DELAY property (1..4).
+    pub delay: i32,
+    /// Comparator mode.
+    pub mode: ComparatorMode,
+    /// POWERED state (repeater/comparator), extended state (piston).
+    pub powered: bool,
+    /// Piston: positions currently pushed (for retraction).
+    pub pushed: Vec<Pos>,
+    /// A scheduled re-evaluation is already queued.
+    pub scheduled: bool,
+}
+
+impl Device {
+    fn wire() -> Self { Device::new(DeviceKind::Wire) }
+    fn new(kind: DeviceKind) -> Self {
+        Device {
+            kind,
+            power: 0,
+            facing: Direction::North,
+            delay: 1,
+            mode: ComparatorMode::Compare,
+            powered: false,
+            pushed: Vec::new(),
+            scheduled: false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RedstoneOutcome {
+    /// CB 9 `block_update` for POWER / device-state changes.
+    pub block_updates: Vec<(Pos, u32)>,
+    /// Diagnostics: `(pos, new power)`.
+    pub signal_changes: Vec<(Pos, i32)>,
+    /// Diagnostics: `(pos, event name)`.
+    pub device_events: Vec<(Pos, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RedstoneRuntime {
+    _seed: u64,
+    pub devices: HashMap<Pos, Device>,
+    /// `LevelTicks<Block>`: due game tick -> positions to re-evaluate.
+    pub scheduled: BTreeMap<u64, Vec<Pos>>,
+    pub game_time: u64,
+    pub total_signal_changes: u64,
+    pub total_device_events: u64,
+}
+
+impl Default for RedstoneRuntime {
+    fn default() -> Self {
+        RedstoneRuntime::new(0)
+    }
+}
+
+impl RedstoneRuntime {
+    pub fn new(seed: u64) -> Self {
+        RedstoneRuntime {
+            _seed: seed,
+            devices: HashMap::new(),
+            scheduled: BTreeMap::new(),
+            game_time: 0,
+            total_signal_changes: 0,
+            total_device_events: 0,
+        }
+    }
+
+    // ---- circuit construction (tests / debug demo) -----------------------
+
+    pub fn place_wire(&mut self, pos: Pos) {
+        self.devices.insert(pos, Device::wire());
+    }
+
+    pub fn place_source(&mut self, pos: Pos, power: i32) {
+        let mut d = Device::new(DeviceKind::Source);
+        d.power = power.clamp(0, MAX_SIGNAL);
+        self.devices.insert(pos, d);
+    }
+
+    pub fn place_repeater(&mut self, pos: Pos, facing: Direction, delay: i32) {
+        let mut d = Device::new(DeviceKind::Repeater);
+        d.facing = facing;
+        d.delay = delay.clamp(REPEATER_DELAY_MIN, REPEATER_DELAY_MAX);
+        self.devices.insert(pos, d);
+    }
+
+    pub fn place_comparator(&mut self, pos: Pos, facing: Direction, mode: ComparatorMode) {
+        let mut d = Device::new(DeviceKind::Comparator);
+        d.facing = facing;
+        d.mode = mode;
+        self.devices.insert(pos, d);
+    }
+
+    pub fn place_piston(&mut self, pos: Pos, facing: Direction) {
+        let mut d = Device::new(DeviceKind::Piston);
+        d.facing = facing;
+        self.devices.insert(pos, d);
+    }
+
+    /// `Level#scheduleTick(pos, this, delay)`.
+    pub fn schedule(&mut self, pos: Pos, delay: u64) {
+        let due = self.game_time + delay.max(1);
+        let list = self.scheduled.entry(due).or_default();
+        if !list.contains(&pos) {
+            list.push(pos);
+        }
+    }
+
+    pub fn set_source_power(&mut self, pos: Pos, power: i32) {
+        if let Some(d) = self.devices.get_mut(&pos) {
+            if d.kind == DeviceKind::Source {
+                d.power = power.clamp(0, MAX_SIGNAL);
+            }
+        }
+        // A source change wakes the 6 neighbours in vanilla update order.
+        for dir in UPDATE_ORDER {
+            self.schedule(offset(pos, dir), 1);
+        }
+    }
+
+    pub fn wire_power(&self, pos: Pos) -> i32 {
+        self.devices.get(&pos).filter(|d| d.kind == DeviceKind::Wire)
+            .map_or(0, |d| d.power)
+    }
+
+    /// `BlockBehaviour.getSignal(state, level, pos, direction)` for a device
+    /// in this world model, seen from an adjacent receiver.
+    pub fn signal_from(&self, pos: Pos, toward: Direction) -> i32 {
+        let Some(d) = self.devices.get(&pos) else { return 0 };
+        match d.kind {
+            DeviceKind::Source => SignalSource::Daylight { power: d.power }.get_signal(toward),
+            DeviceKind::Wire => SignalSource::Wire {
+                power: d.power, north: true, south: true, west: true, east: true,
+            }
+            .get_signal(toward),
+            DeviceKind::Repeater => {
+                repeater_signal(if d.powered { MAX_SIGNAL } else { 0 }, d.facing, toward)
+            }
+            DeviceKind::Comparator => {
+                if toward == d.facing && d.powered { d.power.clamp(0, MAX_SIGNAL) } else { 0 }
+            }
+            DeviceKind::Piston => 0,
+        }
+    }
+
+    /// `DefaultRedstoneWireEvaluator.calculateTargetStrength`'s `blockSignal` =
+    /// `SignalGetter.getBestNeighborSignal`: the max over the 6 neighbours of
+    /// their weak/strong signal toward us (early-out at 15). Neighbouring
+    /// *wires* are deliberately excluded here: wire-to-wire propagation is
+    /// `getIncomingWireSignal`'s `-1` decay, not weak powering.
+    pub fn block_signal_at(&self, pos: Pos) -> i32 {
+        let mut sig = [0i32; 6];
+        for (i, dir) in UPDATE_ORDER.iter().enumerate() {
+            let n = offset(pos, *dir);
+            if self.devices.get(&n).map_or(false, |d| d.kind == DeviceKind::Wire) {
+                continue;
+            }
+            sig[i] = self.signal_from(n, dir.opposite());
+        }
+        best_neighbor_signal(sig)
+    }
+
+    /// `DiodeBlock.getInputSignal` / `PistonBaseBlock.hasNeighborSignal`:
+    /// the powered signal at the device, including a wire directly behind it.
+    pub fn input_at(&self, pos: Pos, facing: Direction) -> i32 {
+        let behind = offset(pos, facing.opposite());
+        let direct = self.signal_from(behind, facing);
+        direct.max(self.block_signal_at(pos))
+    }
+
+    /// `RedstoneWireEvaluator.getIncomingWireSignal` with vertical corner
+    /// sampling (neighbour not a conductor -> sample the wire one below).
+    pub fn incoming_at(&self, world: &BlockWorld, pos: Pos) -> i32 {
+        let mut neighbour_wire = [0i32; 4];
+        let mut is_conductor = [false; 4];
+        let above_conductor = [true; 4];
+        let above_wire = [0i32; 4];
+        let mut below_wire = [0i32; 4];
+        for (i, dir) in HORIZONTAL.iter().enumerate() {
+            let n = offset(pos, *dir);
+            neighbour_wire[i] = self.wire_power(n);
+            is_conductor[i] = self.devices.contains_key(&n)
+                || matches!(world.block(n), Some(b) if is_solid(b));
+            below_wire[i] = self.wire_power(offset(n, Direction::Down));
+        }
+        incoming_wire_signal(neighbour_wire, is_conductor, above_conductor, above_wire, below_wire)
+    }
+
+    /// One server tick: run due scheduled ticks, then relax the wire network
+    /// to a fixed point (at most 16 passes, one per signal level), then
+    /// schedule device transitions.
+    pub fn tick(&mut self, world: &mut BlockWorld) -> RedstoneOutcome {
+        let mut outcome = RedstoneOutcome::default();
+        self.game_time += 1;
+        let now = self.game_time;
+
+        // ---- LevelTicks<Block> --------------------------------------------
+        let due: Vec<Pos> = self.scheduled.remove(&now).unwrap_or_default();
+        for pos in due.into_iter().take(MAX_BLOCK_TICKS_PER_TICK) {
+            let Some(mut d) = self.devices.get(&pos).cloned() else { continue };
+            d.scheduled = false;
+            match d.kind {
+                DeviceKind::Repeater => {
+                    let input = self.input_at(pos, d.facing);
+                    let should = input > 0;
+                    if d.powered != should {
+                        d.powered = should;
+                        d.power = if should { MAX_SIGNAL } else { 0 };
+                        outcome.device_events.push((pos, "repeater_flip"));
+                        self.record_change(pos, &mut outcome, world);
+                        for dir in UPDATE_ORDER {
+                            self.schedule(offset(pos, dir), 1);
+                        }
+                    }
+                }
+                DeviceKind::Comparator => {
+                    let input = self.input_at(pos, d.facing);
+                    let side = self.side_input(pos, d.facing);
+                    let output = comparator_output(input, side, d.mode);
+                    let powered = comparator_powered(input, side, d.mode);
+                    if d.power != output || d.powered != powered {
+                        d.power = output;
+                        d.powered = powered;
+                        outcome.device_events.push((pos, "comparator_refresh"));
+                        self.record_change(pos, &mut outcome, world);
+                        for dir in UPDATE_ORDER {
+                            self.schedule(offset(pos, dir), 1);
+                        }
+                    }
+                }
+                DeviceKind::Piston => {
+                    let input = self.input_at(pos, d.facing);
+                    if input > 0 && !d.powered {
+                        d.powered = true;
+                        if self.push_piston(world, pos, d.facing, &mut d.pushed, &mut outcome) {
+                            outcome.device_events.push((pos, "piston_extend"));
+                        }
+                    } else if input == 0 && d.powered {
+                        d.powered = false;
+                        self.retract_piston(world, d.facing, &d.pushed, &mut outcome);
+                        d.pushed.clear();
+                        outcome.device_events.push((pos, "piston_retract"));
+                    }
+                }
+                _ => {}
+            }
+            self.devices.insert(pos, d);
+        }
+
+        // ---- Wire relaxation ----------------------------------------------
+        // A signal can travel at most 15 blocks, so 16 passes reach a fixed
+        // point even for a long chain (each pass propagates one hop).
+        for _ in 0..=MAX_SIGNAL {
+            let mut changed = false;
+            let mut wires: Vec<Pos> = self
+                .devices
+                .iter()
+                .filter(|(_, d)| d.kind == DeviceKind::Wire)
+                .map(|(p, _)| *p)
+                .collect();
+            wires.sort_unstable();
+            for pos in wires {
+                let block_signal = self.block_signal_at(pos);
+                let incoming = self.incoming_at(world, pos);
+                let target = calculate_target_strength(block_signal, incoming);
+                let old = self.wire_power(pos);
+                if old != target {
+                    if let Some(d) = self.devices.get_mut(&pos) {
+                        d.power = target;
+                    }
+                    outcome.signal_changes.push((pos, target));
+                    self.total_signal_changes += 1;
+                    self.record_change(pos, &mut outcome, world);
+                    // DefaultRedstoneWireEvaluator: update the 6 neighbours.
+                    for dir in UPDATE_ORDER {
+                        let n = offset(pos, dir);
+                        if self.devices.contains_key(&n) {
+                            self.schedule(n, 1);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // ---- Device transitions -------------------------------------------
+        let mut transitions: Vec<(Pos, u64, &'static str)> = Vec::new();
+        for (pos, d) in &self.devices {
+            match d.kind {
+                DeviceKind::Repeater => {
+                    let input = self.input_at(*pos, d.facing);
+                    if (input > 0) != d.powered && !d.scheduled {
+                        transitions.push((*pos, repeater_ticks(d.delay) as u64, "repeater"));
+                    }
+                }
+                DeviceKind::Comparator => {
+                    let input = self.input_at(*pos, d.facing);
+                    let side = self.side_input(*pos, d.facing);
+                    let output = comparator_output(input, side, d.mode);
+                    if output != d.power && !d.scheduled {
+                        transitions.push((*pos, 2, "comparator"));
+                    }
+                }
+                DeviceKind::Piston => {
+                    let input = self.input_at(*pos, d.facing);
+                    if (input > 0) != d.powered && !d.scheduled {
+                        transitions.push((*pos, 1, "piston"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        transitions.sort_unstable();
+        for (pos, delay, _) in transitions {
+            self.schedule(pos, delay);
+            if let Some(d) = self.devices.get_mut(&pos) {
+                d.scheduled = true;
+            }
+        }
+
+        self.total_device_events += outcome.device_events.len() as u64;
+        outcome
+    }
+
+    fn record_change(&self, pos: Pos, outcome: &mut RedstoneOutcome, world: &BlockWorld) {
+        // A POWER-only change still needs a client notification (S2 lesson).
+        let id = world.block(pos).unwrap_or(0);
+        outcome.block_updates.push((pos, id));
+    }
+
+    fn side_input(&self, pos: Pos, facing: Direction) -> i32 {
+        let sides = match facing {
+            Direction::North | Direction::South => [Direction::West, Direction::East],
+            _ => [Direction::North, Direction::South],
+        };
+        sides.iter().map(|d| self.signal_from(offset(pos, *d), d.opposite())).max().unwrap_or(0)
+    }
+
+    /// `PistonStructureResolver`: collect the chain, abort when the head plus
+    /// the pushed blocks exceed 12, then migrate block ids in far-to-near
+    /// order. `AIR` fills the vacated cells.
+    fn push_piston(
+        &self,
+        world: &mut BlockWorld,
+        pos: Pos,
+        facing: Direction,
+        pushed: &mut Vec<Pos>,
+        outcome: &mut RedstoneOutcome,
+    ) -> bool {
+        let mut chain = Vec::new();
+        let mut p = offset(pos, facing);
+        for _ in 0..PISTON_MAX_PUSH_DEPTH {
+            match world.block(p) {
+                Some(b) if is_solid(b) => {
+                    chain.push(p);
+                    p = offset(p, facing);
+                }
+                _ => break,
+            }
+        }
+        if chain.is_empty() || !piston_push_allowed(chain.len() as i32) {
+            return false;
+        }
+        for b in chain.iter().rev() {
+            let id = world.block(*b).unwrap_or(AIR);
+            let dst = offset(*b, facing);
+            world.set_block_raw(dst, id);
+            world.set_block_raw(*b, AIR);
+            outcome.block_updates.push((dst, id));
+            outcome.block_updates.push((*b, AIR));
+            pushed.push(*b);
+        }
+        true
+    }
+
+    fn retract_piston(
+        &self,
+        world: &mut BlockWorld,
+        facing: Direction,
+        pushed: &[Pos],
+        outcome: &mut RedstoneOutcome,
+    ) {
+        // Move the blocks back one cell in near-to-far order.
+        for b in pushed {
+            let src = offset(*b, facing);
+            let id = world.block(src).unwrap_or(AIR);
+            world.set_block_raw(*b, id);
+            world.set_block_raw(src, AIR);
+            outcome.block_updates.push((*b, id));
+            outcome.block_updates.push((src, AIR));
+        }
+    }
+
+    /// The optional end-to-end demo circuit (`MC_DEBUG_SIM=1`), placed in
+    /// chunk (2,2) so the pinned chunk(0,0) SHA-256 is untouched.
+    pub fn install_debug_circuit(&mut self, world: &mut BlockWorld) {
+        let y = 64;
+        let z = 32;
+        let reg = crate::block_interaction::block_registry();
+        let wire_id = reg.id_of("redstone_wire").unwrap_or(0) as u32;
+        let repeater_id = reg.id_of("repeater").unwrap_or(0) as u32;
+        let piston_id = reg.id_of("piston").unwrap_or(0) as u32;
+        let lever_id = reg.id_of("lever").unwrap_or(0) as u32;
+        // Clear a workspace (air) and place the source + wire chain + devices.
+        for x in 32..=44 {
+            world.set_block_raw((x, y, z), wire_id);
+            self.place_wire((x, y, z));
+        }
+        world.set_block_raw((32, y, z), lever_id);
+        self.place_source((32, y, z), 15);
+        world.set_block_raw((40, y, z), repeater_id);
+        self.place_repeater((40, y, z), Direction::East, 1);
+        world.set_block_raw((44, y, z), piston_id);
+        self.place_piston((44, y, z), Direction::East);
+        for x in 45..=48 {
+            world.set_block_raw((x, y, z), AIR);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worldgen::STONE;
+
+    fn sim() -> (BlockWorld, RedstoneRuntime) {
+        (BlockWorld::new(42), RedstoneRuntime::new(1))
+    }
+
+    #[test]
+    fn vanilla_constants() {
+        assert_eq!(MAX_SIGNAL, 15);
+        assert_eq!(UPDATE_ORDER.len(), 6);
+        assert_eq!(MAX_BLOCK_TICKS_PER_TICK, 65536);
+        assert_eq!(BLOCK_EVENT_BROADCAST_DISTANCE, 64.0);
+        assert_eq!(PISTON_MAX_PUSH_DEPTH, 12);
+        assert_eq!(repeater_ticks(4), 8);
+    }
+
+    #[test]
+    fn wire_chain_decays_one_per_hop() {
+        let (mut w, mut rt) = sim();
+        let y = 64;
+        let z = 0;
+        rt.place_source((0, y, z), 15);
+        for x in 1..=5 {
+            rt.place_wire((x, y, z));
+        }
+        let out = rt.tick(&mut w);
+        assert!(!out.signal_changes.is_empty());
+        assert_eq!(rt.wire_power((1, y, z)), 15);
+        assert_eq!(rt.wire_power((2, y, z)), 14);
+        assert_eq!(rt.wire_power((3, y, z)), 13);
+        assert_eq!(rt.wire_power((4, y, z)), 12);
+        assert_eq!(rt.wire_power((5, y, z)), 11);
+    }
+
+    #[test]
+    fn power_only_change_still_notifies_clients() {
+        let (mut w, mut rt) = sim();
+        rt.place_source((0, 64, 0), 0);
+        rt.place_wire((1, 64, 0));
+        rt.tick(&mut w);
+        rt.set_source_power((0, 64, 0), 15);
+        let out = rt.tick(&mut w);
+        assert!(out.block_updates.iter().any(|(p, _)| *p == (1, 64, 0)));
+        assert_eq!(rt.wire_power((1, 64, 0)), 15);
+        rt.set_source_power((0, 64, 0), 0);
+        let out = rt.tick(&mut w);
+        assert_eq!(rt.wire_power((1, 64, 0)), 0);
+        assert!(!out.signal_changes.is_empty());
+    }
+
+    #[test]
+    fn repeater_delays_by_two_ticks_per_setting() {
+        for (delay, expected) in [(1, 2u64), (2, 4), (3, 6), (4, 8)] {
+            let (mut w, mut rt) = sim();
+            rt.place_source((0, 64, 0), 15);
+            rt.place_repeater((1, 64, 0), Direction::East, delay);
+            let first = rt.tick(&mut w);
+            assert!(first.device_events.is_empty());
+            let due = rt.game_time + expected;
+            assert!(rt.scheduled.contains_key(&due), "repeater delay {delay}");
+            for _ in 0..expected {
+                rt.tick(&mut w);
+            }
+            assert!(rt.devices[&(1, 64, 0)].powered, "repeater delay {delay}");
+            assert_eq!(rt.signal_from((1, 64, 0), Direction::East), 15);
+        }
+    }
+
+    #[test]
+    fn comparator_subtracts_after_two_ticks() {
+        let (mut w, mut rt) = sim();
+        // Input 10 from behind (west), side input 4 from the north.
+        rt.place_source((0, 64, 0), 10);
+        rt.place_source((1, 64, -1), 4);
+        rt.place_comparator((1, 64, 0), Direction::East, ComparatorMode::Subtract);
+        rt.tick(&mut w);
+        assert_eq!(rt.scheduled.get(&(rt.game_time + 2)).map(|v| v.contains(&(1, 64, 0))), Some(true));
+        rt.tick(&mut w);
+        rt.tick(&mut w);
+        assert_eq!(rt.devices[&(1, 64, 0)].power, 6);
+        assert!(rt.devices[&(1, 64, 0)].powered);
+    }
+
+    #[test]
+    fn piston_push_limit_is_twelve() {
+        let (mut w, mut rt) = sim();
+        rt.place_source((0, 64, 0), 15);
+        rt.place_piston((1, 64, 0), Direction::East);
+        for x in 2..=13 {
+            w.set_block_raw((x, 64, 0), STONE);
+        }
+        // 12 solid blocks: allowed (head + 11), 12 chain = head + 12 -> abort.
+        let mut pushed = Vec::new();
+        let mut out = RedstoneOutcome::default();
+        assert!(!rt.push_piston(&mut w, (1, 64, 0), Direction::East, &mut pushed, &mut out));
+        assert!(pushed.is_empty());
+        for x in 3..=13 {
+            w.set_block_raw((x, 64, 0), AIR);
+        }
+        let mut out2 = RedstoneOutcome::default();
+        assert!(rt.push_piston(&mut w, (1, 64, 0), Direction::East, &mut pushed, &mut out2));
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(w.block((3, 64, 0)), Some(STONE));
+        assert_eq!(w.block((2, 64, 0)), Some(AIR));
+        rt.retract_piston(&mut w, Direction::East, &pushed, &mut out2);
+        assert_eq!(w.block((2, 64, 0)), Some(STONE));
+    }
+
+    #[test]
+    fn neighbor_update_order_and_source_get_signal() {
+        assert_eq!(UPDATE_ORDER[0], Direction::West);
+        assert_eq!(UPDATE_ORDER[5], Direction::South);
+        let (mut w, mut rt) = sim();
+        rt.place_source((0, 64, 0), 15);
+        assert_eq!(rt.signal_from((0, 64, 0), Direction::Down), 15);
+        assert_eq!(rt.signal_from((0, 64, 0), Direction::Up), 15);
+        let _ = rt.tick(&mut w);
+    }
+
+    #[test]
+    fn scheduled_ticks_are_bounded_and_deterministic() {
+        let (mut w, mut rt) = sim();
+        rt.place_source((0, 64, 0), 15);
+        for x in 1..=4 {
+            rt.place_wire((x, 64, 0));
+        }
+        for _ in 0..30 {
+            let out = rt.tick(&mut w);
+            assert!(out.block_updates.len() <= 256);
+        }
+        assert!(rt.total_signal_changes >= 4);
+        assert_eq!(rt.game_time, 30);
+    }
+
+    #[test]
+    fn debug_circuit_builds_outside_the_pinned_chunk() {
+        let (mut w, mut rt) = sim();
+        rt.install_debug_circuit(&mut w);
+        assert!(rt.devices.keys().all(|p| p.0 >> 4 != 0 || p.2 >> 4 != 0));
+        assert!(rt.devices.contains_key(&(32, 64, 32)));
+        assert_eq!(w.block((33, 64, 32)), Some(crate::block_interaction::block_registry().id_of("redstone_wire").unwrap() as u32));
+    }
+}

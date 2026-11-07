@@ -12,16 +12,15 @@
 //!    `[varint hand][BlockHitResult][varint sequence]` where BlockHitResult =
 //!    `[BlockPos][Direction varint][f32 clickX/Y/Z relative to the block corner,
 //!    BE][bool inside][bool worldBorderHit]`.
-//!  - 26.3 BlockPos packing (BlockPos.java L55-61 + L119-122, a 26.3 change
-//!    from the classic x26|y12|z26 long):
-//!    `PACKED_HORIZONTAL_LENGTH = 1 + log2(smallestEncompassingPowerOfTwo(
-//!    Level.MAX_LEVEL_SIZE)) = 27`, `PACKED_Y_LENGTH = 64 - 2*27 = 10`;
-//!    `asLong = (x & 2^27-1) << 37 | (y & 2^10-1) << 0 | (z & 2^27-1) << 10`
-//!    (Y lowest, then Z, then X), and `FriendlyByteBuf.writeBlockPos` emits it
-//!    as a **raw 8-byte BE long** (L308-310), not a varint.
-//!    NOTE: the E45 `set_default_spawn_position` encoder still uses a legacy
-//!    varint64 layout mirrored by the Python decoder (frozen protocol layer);
-//!    flagged for a later correction round.
+//!  - 26.3 BlockPos packing (BlockPos.java L55-61 + L119-122, FriendlyByteBuf
+//!    .java L299-310): `Level.MAX_LEVEL_SIZE = 30000000` →
+//!    `smallestEncompassingPowerOfTwo = 2^25` → `Mth.log2 = 25` →
+//!    `PACKED_HORIZONTAL_LENGTH = 1 + 25 = 26`, `PACKED_Y_LENGTH = 64 - 52 = 12`;
+//!    `asLong = (x & 2^26-1) << 38 | (y & 2^12-1) << 0 | (z & 2^26-1) << 12`
+//!    (Y lowest, then Z, then X), emitted as a **raw 8-byte BE long**, not a
+//!    varint. E55 had an off-by-one in `log2(2^25)` and used `27/10/37`; E63
+//!    corrects it here, in `game_login.rs`, in the client and in every Python
+//!    mirror (see FINDINGS_LEDGER.md E63).
 //!  - clientbound replies: `block_changed_ack` (CB 5, varint sequence —
 //!    coalesced: ServerGamePacketListenerImpl records
 //!    `ackBlockChangesUpTo = max(seq)` per packet and sends ONE packet per
@@ -197,9 +196,10 @@ pub fn decode_player_action(payload: &[u8]) -> Option<PlayerAction> {
     Some(PlayerAction { action, pos, direction, sequence })
 }
 
-/// 26.3 BlockPos packing: Y 10 bits @0, Z 27 bits @10, X 27 bits @37.
-const BP_HORIZONTAL_BITS: u32 = 27;
-const BP_Y_BITS: u32 = 10;
+/// 26.3 `BlockPos.asLong` (E63 correction): Y 12 bits @0, Z 26 bits @12,
+/// X 26 bits @38. Derived from `Mth.log2(2^25) = 25` — E55 wrongly used 26.
+pub const BP_HORIZONTAL_BITS: u32 = 26;
+pub const BP_Y_BITS: u32 = 12;
 
 /// FriendlyByteBuf.writeBlockPos = the raw `pos.asLong()` as 8 BE bytes.
 pub fn unpack_block_pos_from_bytes(buf: &[u8], off: &mut usize) -> Option<Pos> {
@@ -264,7 +264,7 @@ pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
     Some(BlockHit { hand, pos, direction, click: (cx, cy, cz), inside, world_border_hit, sequence })
 }
 
-/// CB 9 `block_update`: `[BlockPos varint64][varint block id]`.
+/// CB 9 `block_update`: `[BlockPos raw 8B BE long][varint block id]`.
 pub fn encode_block_update(pos: Pos, block_id: u32) -> Vec<u8> {
     let mut out = Vec::new();
     write_block_pos(&mut out, pos);
@@ -385,6 +385,18 @@ pub struct BlockWorld {
     /// S3 (E57): wall clock of the last global spawn tick (same 20 Hz gate as
     /// the fluid runtime).
     last_spawn_tick: Option<std::time::Instant>,
+    /// S4 (E58): the mob AI runtime (per-mob brains + deterministic RNG).
+    pub mob_ai: crate::mob_ai::MobAi,
+    /// S4 (E58): wall clock of the last global AI tick (20 Hz gate).
+    last_ai_tick: Option<std::time::Instant>,
+    /// S5 (E59): the scheduled-tick redstone runtime.
+    pub redstone: crate::redstone_runtime::RedstoneRuntime,
+    /// S5 (E59): wall clock of the last global redstone tick.
+    last_redstone_tick: Option<std::time::Instant>,
+    /// S6 (E60): container / hopper block-entity runtime.
+    pub block_entities: crate::block_entities::BlockEntityRuntime,
+    /// S6 (E60): wall clock of the last global block-entity tick.
+    last_block_entity_tick: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
@@ -400,6 +412,12 @@ impl BlockWorld {
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
             last_spawn_tick: None,
+            mob_ai: crate::mob_ai::MobAi::new(seed),
+            last_ai_tick: None,
+            redstone: crate::redstone_runtime::RedstoneRuntime::new(seed),
+            last_redstone_tick: None,
+            block_entities: crate::block_entities::BlockEntityRuntime::new(),
+            last_block_entity_tick: None,
         }
     }
 
@@ -712,6 +730,105 @@ impl BlockWorld {
         outcome
     }
 
+    // ---------------------------------------------------------------------
+    // S4 (E58) / S5 (E59) / S6 (E60): world-level runtimes, all gated at
+    // 20 Hz so N game-phase connections never accelerate the shared world.
+    // ---------------------------------------------------------------------
+
+    pub fn tick_ai(&mut self) -> crate::mob_ai::AiOutcome {
+        let mut ai = std::mem::take(&mut self.mob_ai);
+        let outcome = ai.tick(self);
+        self.mob_ai = ai;
+        outcome
+    }
+
+    pub fn tick_ai_at(&mut self, now: std::time::Instant) -> crate::mob_ai::AiOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = crate::mob_ai::AiOutcome::default();
+        let Some(mut last) = self.last_ai_tick else {
+            self.last_ai_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let step = self.tick_ai();
+            outcome.moves.extend(step.moves);
+            outcome.teleports.extend(step.teleports);
+            outcome.removed.extend(step.removed);
+            outcome.block_updates.extend(step.block_updates);
+            outcome.explosions.extend(step.explosions);
+            outcome.fire_damage += step.fire_damage;
+            outcome.despawns += step.despawns;
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_ai_tick = Some(last);
+        }
+        outcome
+    }
+
+    pub fn tick_redstone(&mut self) -> crate::redstone_runtime::RedstoneOutcome {
+        let mut rt = std::mem::take(&mut self.redstone);
+        let outcome = rt.tick(self);
+        self.redstone = rt;
+        outcome
+    }
+
+    pub fn tick_redstone_at(&mut self, now: std::time::Instant) -> crate::redstone_runtime::RedstoneOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = crate::redstone_runtime::RedstoneOutcome::default();
+        let Some(mut last) = self.last_redstone_tick else {
+            self.last_redstone_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let step = self.tick_redstone();
+            outcome.block_updates.extend(step.block_updates);
+            outcome.signal_changes.extend(step.signal_changes);
+            outcome.device_events.extend(step.device_events);
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_redstone_tick = Some(last);
+        }
+        outcome
+    }
+
+    pub fn tick_block_entities(&mut self) -> crate::block_entities::BlockEntityOutcome {
+        let mut rt = std::mem::take(&mut self.block_entities);
+        let outcome = rt.tick(self);
+        self.block_entities = rt;
+        outcome
+    }
+
+    pub fn tick_block_entities_at(&mut self, now: std::time::Instant) -> crate::block_entities::BlockEntityOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = crate::block_entities::BlockEntityOutcome::default();
+        let Some(mut last) = self.last_block_entity_tick else {
+            self.last_block_entity_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let step = self.tick_block_entities();
+            outcome.game_time = step.game_time;
+            outcome.moves.extend(step.moves);
+            outcome.open_events.extend(step.open_events);
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_block_entity_tick = Some(last);
+        }
+        outcome
+    }
+
     /// S3 (E57): generate every chunk of a `(2*radius+1)²` region around a
     /// centre chunk and return the keys in a stable order (batch streaming).
     pub fn ensure_region(&mut self, center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
@@ -735,7 +852,12 @@ impl BlockWorld {
         };
         let before = chunk.block_entities.len();
         chunk.block_entities.retain(|be| !(be.x == x && be.y == y && be.z == z));
-        chunk.block_entities.len() != before
+        let removed = chunk.block_entities.len() != before;
+        if removed {
+            // S6 (E60): a destroyed container leaves the runtime too.
+            self.block_entities.remove(pos);
+        }
+        removed
     }
 
     /// Take and increment the next item-entity id.
@@ -1190,12 +1312,35 @@ mod tests {
 
     #[test]
     fn block_pos_26_3_packing_sign_extension() {
-        // 26.3 layout: Y 10 bits @0 (±512), Z 27 @10, X 27 @37.
+        // 26.3 layout (E63): Y 12 bits @0 (±2048), Z 26 @12, X 26 @38.
         let mut buf = Vec::new();
         write_block_pos(&mut buf, (-1, -60, -2));
         let mut off = 0;
         assert_eq!(unpack_block_pos_from_bytes(&buf, &mut off), Some((-1, -60, -2)));
         assert_eq!(off, 8);
+    }
+
+    /// E63: the bit widths are derived from the vanilla formula, not guessed.
+    /// Level.MAX_LEVEL_SIZE = 30000000 → smallestEncompassingPowerOfTwo = 2^25
+    /// → Mth.log2 = 25 → horizontal = 26, y = 64 - 2*26 = 12.
+    #[test]
+    fn block_pos_widths_match_vanilla_formula() {
+        const MAX_LEVEL_SIZE: i32 = 30_000_000;
+        let mut sep = 1i64;
+        while sep < MAX_LEVEL_SIZE as i64 {
+            sep <<= 1;
+        }
+        let log2 = sep.trailing_zeros() as u32; // sep is a power of two
+        assert_eq!(sep, 1 << 25);
+        assert_eq!(BP_HORIZONTAL_BITS, 1 + log2);
+        assert_eq!(BP_Y_BITS, 64 - 2 * BP_HORIZONTAL_BITS);
+        // asLong(x,y,z) = x<<38 | y<<0 | z<<12, 8-byte BE long on the wire.
+        assert_eq!(pack_block_pos((1, 64, 2)), (1u64 << 38) | (2u64 << 12) | 64);
+        let mut out = Vec::new();
+        write_block_pos(&mut out, (1, 64, 2));
+        assert_eq!(out.len(), 8);
+        assert_eq!(out, ((1u64 << 38) | (2u64 << 12) | 64).to_be_bytes().to_vec());
+        assert_eq!(unpack_block_pos(pack_block_pos((300, -60, -300))), (300, -60, -300));
     }
 
     #[test]

@@ -110,6 +110,12 @@ impl World {
         self.chunks.insert((chunk.x, chunk.z), chunk)
     }
 
+    /// P2 (E64): `forget_level_chunk` — drop a chunk that left the tracked
+    /// view so it stops contributing geometry / collision.
+    pub fn remove_chunk(&mut self, x: i32, z: i32) -> bool {
+        self.chunks.remove(&(x, z)).is_some()
+    }
+
     /// The chunk at (x, z), if loaded.
     pub fn chunk(&self, x: i32, z: i32) -> Option<&ChunkData> {
         self.chunks.get(&(x, z))
@@ -136,6 +142,301 @@ impl World {
 
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    /// C4-3 (E61): apply a CB 9 `block_update` to the decoded in-memory
+    /// world. Returns false for an unloaded chunk / out-of-range Y (the
+    /// update is dropped rather than panicking).
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u32) -> bool {
+        let Some(si) = ChunkData::section_index(y) else { return false };
+        let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else { return false };
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        let ly = ((y + 64) & 15) as usize;
+        let idx = ((ly << 4) | lz) << 4 | lx;
+        if si >= chunk.sections.len() || idx >= chunk.sections[si].blocks.len() {
+            return false;
+        }
+        chunk.sections[si].blocks[idx] = id;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C4-3 (E61): incremental world packets + client-side entity table
+// ---------------------------------------------------------------------------
+
+/// 26.3 `BlockPos.asLong`: `Y12@0 | Z26@12 | X26@38`, written as a raw
+/// 8-byte big-endian long (BlockPos.java L55-61/L119-122,
+/// FriendlyByteBuf.java L299-310; corrected in ledger E63 — E55's 27/10/37
+/// was an off-by-one in `Mth.log2(2^25)`).
+pub fn unpack_block_pos(packed: u64) -> (i32, i32, i32) {
+    fn sx(v: u64, bits: u32) -> i32 {
+        let shift = 64 - bits;
+        ((v << shift) as i64 >> shift) as i32
+    }
+    let x = sx((packed >> 38) & ((1 << 26) - 1), 26);
+    let y = sx(packed & ((1 << 12) - 1), 12);
+    let z = sx((packed >> 12) & ((1 << 26) - 1), 26);
+    (x, y, z)
+}
+
+/// P2 (E64): `forget_level_chunk` payload = `ChunkPos.pack()` raw 8B BE long
+/// (low 32 bits x, high 32 bits z; ChunkPos.java L26-27,102-103).
+pub fn decode_forget_level_chunk(payload: &[u8]) -> Option<(i32, i32)> {
+    let packed = u64::from_be_bytes(payload.get(0..8)?.try_into().ok()?);
+    Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
+}
+
+/// CB 9: `[BlockPos 8B BE long][varint block id]`.
+pub fn decode_block_update(payload: &[u8]) -> Option<((i32, i32, i32), u32)> {
+    if payload.len() < 9 {
+        return None;
+    }
+    let packed = u64::from_be_bytes(payload[0..8].try_into().ok()?);
+    let pos = unpack_block_pos(packed);
+    let mut off = 8;
+    let id = crate::protocol::read_varint(payload, &mut off);
+    Some((pos, id))
+}
+
+/// CB 2 `add_entity` (entity_packets.rs mirror):
+/// `[varint id][uuid 16][varint type][3×f64 BE x,y,z][...]`.
+pub fn decode_add_entity(payload: &[u8]) -> Option<ClientEntity> {
+    let mut off = 0;
+    let id = crate::protocol::read_varint(payload, &mut off);
+    if off + 16 + 24 > payload.len() {
+        return None;
+    }
+    off += 16; // uuid
+    let kind = crate::protocol::read_varint(payload, &mut off);
+    let mut pos = [0f64; 3];
+    for p in &mut pos {
+        *p = f64::from_be_bytes(payload.get(off..off + 8)?.try_into().ok()?);
+        off += 8;
+    }
+    Some(ClientEntity { id, kind, x: pos[0], y: pos[1], z: pos[2] })
+}
+
+/// CB 73 `remove_entities`: `[varint count][varint id ...]`.
+pub fn decode_remove_entities(payload: &[u8]) -> Vec<u32> {
+    let mut off = 0;
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    let count = crate::protocol::read_varint(payload, &mut off) as usize;
+    let mut ids = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        if off >= payload.len() {
+            break;
+        }
+        ids.push(crate::protocol::read_varint(payload, &mut off));
+    }
+    ids
+}
+
+/// CB 50 `move_entity_pos`: `[varint id][varint properties][3×i16 BE]`.
+/// Deltas are `VecDeltaCodec` 1/4096 fixed-point units.
+pub const VEC_DELTA_STEPS: f64 = 4096.0;
+
+pub fn decode_move_entity_pos(payload: &[u8]) -> Option<(u32, bool, [f64; 3])> {
+    let mut off = 0;
+    let id = crate::protocol::read_varint(payload, &mut off);
+    let props = crate::protocol::read_varint(payload, &mut off);
+    if off + 6 > payload.len() {
+        return None;
+    }
+    let mut delta = [0f64; 3];
+    for d in &mut delta {
+        let raw = i16::from_be_bytes(payload[off..off + 2].try_into().ok()?);
+        off += 2;
+        *d = raw as f64 / VEC_DELTA_STEPS;
+    }
+    Some((id, props & 1 != 0, delta))
+}
+
+/// CB 115 `teleport_entity`: absolute position (first 3 doubles).
+pub fn decode_teleport_entity_pos(payload: &[u8]) -> Option<(u32, [f64; 3])> {
+    let mut off = 0;
+    let id = crate::protocol::read_varint(payload, &mut off);
+    if off + 24 > payload.len() {
+        return None;
+    }
+    let mut pos = [0f64; 3];
+    for p in &mut pos {
+        *p = f64::from_be_bytes(payload.get(off..off + 8)?.try_into().ok()?);
+        off += 8;
+    }
+    Some((id, pos))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClientEntity {
+    pub id: u32,
+    /// Entity-type registry id (used to pick a tint / bounding box).
+    pub kind: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct EntityTable {
+    pub entities: std::collections::BTreeMap<u32, ClientEntity>,
+}
+
+impl EntityTable {
+    pub fn insert(&mut self, e: ClientEntity) {
+        self.entities.insert(e.id, e);
+    }
+
+    pub fn remove(&mut self, ids: &[u32]) {
+        for id in ids {
+            self.entities.remove(id);
+        }
+    }
+
+    /// Apply a VecDelta relative to the entity's last known position.
+    pub fn apply_delta(&mut self, id: u32, delta: [f64; 3]) -> bool {
+        let Some(e) = self.entities.get_mut(&id) else { return false };
+        e.x += delta[0];
+        e.y += delta[1];
+        e.z += delta[2];
+        true
+    }
+
+    pub fn set_position(&mut self, id: u32, pos: [f64; 3]) -> bool {
+        let Some(e) = self.entities.get_mut(&id) else { return false };
+        e.x = pos[0];
+        e.y = pos[1];
+        e.z = pos[2];
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.entities.len()
+    }
+}
+
+#[cfg(test)]
+mod e64_tests {
+    use super::*;
+
+    fn empty_chunk(x: i32, z: i32) -> ChunkData {
+        ChunkData {
+            x, z,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
+                .collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        }
+    }
+
+    #[test]
+    fn forget_level_chunk_wire_and_world_removal() {
+        let mut w = World::new();
+        w.insert_chunk(empty_chunk(-2, 0));
+        w.insert_chunk(empty_chunk(0, 0));
+        let payload = (-2i32 as u32 as u64 | ((0i32 as u32 as u64) << 32)).to_be_bytes();
+        let (x, z) = decode_forget_level_chunk(&payload).unwrap();
+        assert_eq!((x, z), (-2, 0));
+        assert!(w.remove_chunk(x, z));
+        assert!(!w.remove_chunk(x, z));
+        assert_eq!(w.chunk_count(), 1);
+        assert!(w.chunk(0, 0).is_some());
+    }
+
+    #[test]
+    fn forget_level_chunk_negative_coords() {
+        let packed = ((-7i32 as u32 as u64) | ((9i32 as u32 as u64) << 32)).to_be_bytes();
+        assert_eq!(decode_forget_level_chunk(&packed), Some((-7, 9)));
+        assert_eq!(decode_forget_level_chunk(&[0u8; 4]), None);
+    }
+}
+
+#[cfg(test)]
+mod c4_3_tests {
+    use super::*;
+
+    fn chunk() -> ChunkData {
+        ChunkData {
+            x: 0, z: 0,
+            sections: (0..24).map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] }).collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        }
+    }
+
+    fn varint(mut n: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 { out.push(b); return out; }
+            out.push(b | 0x80);
+        }
+    }
+
+    #[test]
+    fn set_block_updates_the_decoded_section() {
+        let mut w = World::new();
+        w.insert_chunk(chunk());
+        assert!(w.set_block(3, 62, 5, 9));
+        assert_eq!(w.block(3, 62, 5), Some(9));
+        assert_eq!(w.block(3, 63, 5), Some(0));
+        assert!(!w.set_block(3, 400, 5, 9));
+        assert!(!w.set_block(100, 62, 5, 9));
+    }
+
+    #[test]
+    fn block_pos_packing_round_trip() {
+        // E63: X26@38 | Y12@0 | Z26@12
+        let packed = ((8u64 & ((1 << 26) - 1)) << 38)
+            | ((7u64 & ((1 << 26) - 1)) << 12)
+            | (62u64 & ((1 << 12) - 1));
+        assert_eq!(packed, (8u64 << 38) | (7u64 << 12) | 62);
+        assert_eq!(unpack_block_pos(packed), (8, 62, 7));
+        let neg = ((1 << 26) - 1) << 38 | ((1 << 26) - 1) << 12 | ((1 << 12) - 1);
+        let (x, y, z) = unpack_block_pos(neg);
+        assert_eq!((x, y, z), (-1, -1, -1));
+    }
+
+    #[test]
+    fn decode_cb9_and_cb50_wire() {
+        let mut p = 8u64.to_be_bytes().to_vec();
+        p.extend_from_slice(&varint(42));
+        let (pos, id) = decode_block_update(&p).unwrap();
+        assert_eq!(pos, (0, 8, 0));
+        assert_eq!(id, 42);
+        let mut mv = varint(2001);
+        mv.extend_from_slice(&varint(1));
+        mv.extend_from_slice(&256i16.to_be_bytes());
+        mv.extend_from_slice(&(-128i16).to_be_bytes());
+        mv.extend_from_slice(&0i16.to_be_bytes());
+        let (eid, on_ground, delta) = decode_move_entity_pos(&mv).unwrap();
+        assert_eq!(eid, 2001);
+        assert!(on_ground);
+        assert_eq!(delta, [0.0625, -0.03125, 0.0]);
+    }
+
+    #[test]
+    fn decode_cb2_cb73_and_entity_table() {
+        let mut add = varint(2002);
+        add.extend_from_slice(&[0u8; 16]);
+        add.extend_from_slice(&varint(154));
+        for v in [8.5f64, 62.0, 9.25] {
+            add.extend_from_slice(&v.to_be_bytes());
+        }
+        let e = decode_add_entity(&add).unwrap();
+        assert_eq!((e.id, e.kind, e.x, e.z), (2002, 154, 8.5, 9.25));
+        let mut table = EntityTable::default();
+        table.insert(e);
+        assert_eq!(table.len(), 1);
+        assert!(table.apply_delta(2002, [0.5, 0.0, -0.25]));
+        assert_eq!(table.entities[&2002].x, 9.0);
+        table.remove(&decode_remove_entities(&[varint(1), varint(2002)].concat()));
+        assert_eq!(table.len(), 0);
     }
 }
 

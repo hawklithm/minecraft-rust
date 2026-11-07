@@ -284,10 +284,10 @@ fn push_quad(
     out.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// Build the full HUD overlay geometry for a `width × height` viewport:
+/// Build the E54 base overlay geometry for a `width × height` viewport:
 /// crosshair (center, semi-transparent white) + 9-slot hotbar (bottom
 /// center) with the selected slot highlighted.
-pub fn build_hud(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>, Vec<u32>) {
+fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>, Vec<u32>) {
     let mut out = (Vec::new(), Vec::new());
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
@@ -337,6 +337,276 @@ pub fn build_hud(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVerte
             [0.08, 0.08, 0.08, 0.62]
         };
         push_quad(&mut out, x, bar_y, x + SLOT_PX, bar_y + SLOT_PX, color, width, height);
+    }
+    out
+}
+
+// ── C4-2 (E61): in-frame text, bars, chat and menus ────────────────────────
+//
+// A 5×7 bitmap font is emitted as coloured quads through the *existing* HUD
+// pipeline (24-byte `HudVertex`, no texture / descriptor changes). That keeps
+// the E51/E54 rendering contract intact: the second graphics pipeline stays
+// descriptor-free and alpha-blended.
+
+/// `MENU_ITEMS` shown on the pause menu (selection driven by Up/Down + Enter).
+pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QUIT GAME"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudState {
+    pub selected_slot: usize,
+    pub health: f32,
+    pub max_health: f32,
+    pub hunger: f32,
+    pub max_hunger: f32,
+    pub air: f32,
+    pub max_air: f32,
+    pub show_f3: bool,
+    pub f3_lines: Vec<String>,
+    pub chat_lines: Vec<String>,
+    pub chat_open: bool,
+    pub chat_input: String,
+    pub paused: bool,
+    /// 0 = main menu, 1 = options, 2 = server list.
+    pub menu_page: u8,
+    pub menu_index: usize,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        HudState {
+            selected_slot: 0,
+            health: 20.0,
+            max_health: 20.0,
+            hunger: 20.0,
+            max_hunger: 20.0,
+            air: 300.0,
+            max_air: 300.0,
+            show_f3: false,
+            f3_lines: Vec::new(),
+            chat_lines: Vec::new(),
+            chat_open: false,
+            chat_input: String::new(),
+            paused: false,
+            menu_page: 0,
+            menu_index: 0,
+        }
+    }
+}
+
+/// 5×7 glyphs, one bit per pixel (bit 4 = leftmost column). Lowercase maps
+/// to uppercase; unknown characters render as a blank cell.
+const GLYPHS: &[(char, [u8; 7])] = &[
+    (' ', [0, 0, 0, 0, 0, 0, 0]),
+    ('A', [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),
+    ('B', [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]),
+    ('C', [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]),
+    ('D', [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C]),
+    ('E', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]),
+    ('F', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]),
+    ('G', [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]),
+    ('H', [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),
+    ('I', [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]),
+    ('J', [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C]),
+    ('K', [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]),
+    ('L', [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]),
+    ('M', [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]),
+    ('N', [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]),
+    ('O', [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+    ('P', [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]),
+    ('Q', [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D]),
+    ('R', [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]),
+    ('S', [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E]),
+    ('T', [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]),
+    ('U', [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+    ('V', [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]),
+    ('W', [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]),
+    ('X', [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11]),
+    ('Y', [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]),
+    ('Z', [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F]),
+    ('0', [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]),
+    ('1', [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]),
+    ('2', [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]),
+    ('3', [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E]),
+    ('4', [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]),
+    ('5', [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E]),
+    ('6', [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E]),
+    ('7', [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]),
+    ('8', [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]),
+    ('9', [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C]),
+    (':', [0, 0x04, 0x04, 0, 0x04, 0x04, 0]),
+    ('.', [0, 0, 0, 0, 0, 0x04, 0x04]),
+    (',', [0, 0, 0, 0, 0x04, 0x04, 0x08]),
+    ('-', [0, 0, 0, 0x1F, 0, 0, 0]),
+    ('/', [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10]),
+    ('(', [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]),
+    (')', [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]),
+    ('+', [0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0]),
+    ('%', [0x11, 0x12, 0x02, 0x04, 0x08, 0x09, 0x11]),
+    ('?', [0x0E, 0x11, 0x01, 0x02, 0x04, 0, 0x04]),
+    ('!', [0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04]),
+    ('=', [0, 0, 0x1F, 0, 0x1F, 0, 0]),
+    ('_', [0, 0, 0, 0, 0, 0, 0x1F]),
+    ('#', [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0]),
+    ('>', [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08]),
+    ('[', [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]),
+    (']', [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]),
+];
+
+pub fn glyph_for(c: char) -> [u8; 7] {
+    let up = c.to_ascii_uppercase();
+    GLYPHS.iter().find(|(g, _)| *g == up).map_or([0u8; 7], |(_, b)| *b)
+}
+
+/// Width of one character at `scale` pixels per font pixel.
+pub const fn text_width(len: usize, scale: f32) -> f32 {
+    len as f32 * 6.0 * scale
+}
+
+fn push_text(
+    out: &mut (Vec<HudVertex>, Vec<u32>),
+    x: f32,
+    y: f32,
+    text: &str,
+    scale: f32,
+    color: [f32; 4],
+    width: u32,
+    height: u32,
+) {
+    for (ci, c) in text.chars().enumerate() {
+        let bits = glyph_for(c);
+        let ox = x + ci as f32 * 6.0 * scale;
+        for (row, byte) in bits.iter().enumerate() {
+            for col in 0..5 {
+                if byte & (1 << (4 - col)) != 0 {
+                    let px = ox + col as f32 * scale;
+                    let py = y + row as f32 * scale;
+                    push_quad(out, px, py, px + scale, py + scale, color, width, height);
+                }
+            }
+        }
+    }
+}
+
+fn push_bar(
+    out: &mut (Vec<HudVertex>, Vec<u32>),
+    x: f32,
+    y: f32,
+    cells: usize,
+    value: f32,
+    max: f32,
+    fill: [f32; 4],
+    width: u32,
+    height: u32,
+) {
+    const CELL: f32 = 18.0;
+    const GAP: f32 = 2.0;
+    const THICK: f32 = 7.0;
+    let filled = if max > 0.0 { (value / max * cells as f32).clamp(0.0, cells as f32) } else { 0.0 };
+    for i in 0..cells {
+        let x0 = x + i as f32 * (CELL + GAP);
+        push_quad(out, x0 - 1.0, y - 1.0, x0 + CELL + 1.0, y + THICK + 1.0,
+                  [0.0, 0.0, 0.0, 0.65], width, height);
+        if (i as f32) < filled {
+            let f = if i as f32 + 1.0 <= filled { 1.0 } else { filled - i as f32 };
+            push_quad(out, x0, y, x0 + CELL * f, y + THICK, fill, width, height);
+        }
+    }
+}
+
+/// Backwards-compatible E54 entry point (crosshair + hotbar only). The full
+/// C4-2 overlay is `build_hud_ex`; keeping this one pure preserves the E54
+/// vertex-count / NDC pins.
+pub fn build_hud(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>, Vec<u32>) {
+    build_base(width, height, selected_slot)
+}
+
+/// Full C4-2 overlay: base HUD + health/hunger/air bars + in-frame F3 text
+/// + chat + pause/options/server-list menus.
+pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex>, Vec<u32>) {
+    let mut out = build_base(width, height, state.selected_slot);
+    let (w, h) = (width, height);
+    let white = [1.0, 1.0, 1.0, 0.95];
+    let cx = w as f32 / 2.0;
+    let bar_w = 9.0 * SLOT_PX + 8.0 * SLOT_GAP_PX;
+
+    // Health / hunger bars above the hotbar (vanilla order: left/right).
+    let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
+    let left_x = cx - bar_w / 2.0;
+    let right_x = cx + bar_w / 2.0 - 10.0 * 20.0;
+    push_bar(&mut out, left_x, bars_y, 10, state.health, state.max_health,
+             [0.86, 0.12, 0.16, 0.95], w, h);
+    push_bar(&mut out, right_x, bars_y, 10, state.hunger, state.max_hunger,
+             [0.82, 0.62, 0.18, 0.95], w, h);
+    if state.air < state.max_air {
+        push_bar(&mut out, right_x, bars_y - 12.0, 10, state.air, state.max_air,
+                 [0.30, 0.62, 0.92, 0.95], w, h);
+    }
+    push_text(&mut out, left_x, bars_y - 14.0,
+              &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
+              1.5, white, w, h);
+
+    // F3 debug overlay (in-frame, replacing the old window-title version).
+    if state.show_f3 {
+        let lines = &state.f3_lines;
+        push_quad(&mut out, 4.0, 4.0, 380.0, 12.0 + lines.len() as f32 * 14.0,
+                  [0.0, 0.0, 0.0, 0.55], w, h);
+        for (i, line) in lines.iter().enumerate() {
+            push_text(&mut out, 8.0, 8.0 + i as f32 * 14.0, line, 1.5, white, w, h);
+        }
+    }
+
+    // Chat history (bottom-left) + the open input line.
+    let chat_base = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 44.0;
+    for (i, line) in state.chat_lines.iter().rev().take(8).enumerate() {
+        let y = chat_base - (i + 1) as f32 * 14.0;
+        push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(line.len(), 1.5) + 8.0, y + 12.0,
+                  [0.0, 0.0, 0.0, 0.5], w, h);
+        push_text(&mut out, 8.0, y, line, 1.5, white, w, h);
+    }
+    if state.chat_open {
+        push_quad(&mut out, 4.0, h as f32 - 26.0, w as f32 - 4.0, h as f32 - 4.0,
+                  [0.0, 0.0, 0.0, 0.75], w, h);
+        let shown = format!("> {}_", state.chat_input);
+        push_text(&mut out, 8.0, h as f32 - 22.0, &shown, 2.0, white, w, h);
+    }
+
+    // Pause menu + options / server list pages.
+    if state.paused {
+        push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.62], w, h);
+        let panel_x = cx - 170.0;
+        let panel_y = h as f32 / 2.0 - 140.0;
+        push_quad(&mut out, panel_x, panel_y, cx + 170.0, panel_y + 280.0,
+                  [0.12, 0.12, 0.14, 0.92], w, h);
+        let title = match state.menu_page {
+            1 => "OPTIONS",
+            2 => "SERVER LIST",
+            _ => "GAME MENU",
+        };
+        push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
+        let items: Vec<String> = match state.menu_page {
+            1 => vec![
+                "FIELD OF VIEW 70".into(),
+                "VIEW DISTANCE 8 CHUNKS".into(),
+                "VSYNC ON".into(),
+                "BACK".into(),
+            ],
+            2 => vec![
+                "LOCAL RUST SERVER 25765".into(),
+                "MC MOCK SERVER 25865".into(),
+                "BACK".into(),
+            ],
+            _ => MENU_ITEMS.iter().map(|s| s.to_string()).collect(),
+        };
+        for (i, item) in items.iter().enumerate() {
+            let y = panel_y + 70.0 + i as f32 * 34.0;
+            if i == state.menu_index.min(items.len() - 1) {
+                push_quad(&mut out, panel_x + 12.0, y - 6.0, cx + 158.0, y + 22.0,
+                          [0.35, 0.35, 0.42, 0.85], w, h);
+            }
+            push_text(&mut out, panel_x + 20.0, y, item, 2.0, white, w, h);
+        }
+        push_text(&mut out, panel_x + 20.0, panel_y + 252.0,
+                  "UP DOWN ENTER  ESC BACK", 1.5, [0.75, 0.75, 0.75, 0.9], w, h);
     }
     out
 }
@@ -415,5 +685,60 @@ mod tests {
         assert!(((y1 - y0) - SLOT_PX).abs() < 0.01, "slot height {y1}-{y0}");
         // bottom-anchored: bottom edge at height - offset
         assert!((y1 - (h as f32 - HOTBAR_BOTTOM_OFFSET_PX + SLOT_PX)).abs() < 0.01);
+    }
+
+    // ---- C4-2 (E61) ------------------------------------------------------
+    #[test]
+    fn glyphs_are_5x7_and_lowercase_maps_to_uppercase() {
+        assert_eq!(glyph_for('A'), glyph_for('a'));
+        assert_eq!(glyph_for('A')[3], 0x1F);
+        assert_eq!(glyph_for(' '), [0u8; 7]);
+        assert_eq!(text_width(4, 2.0), 48.0);
+        // unknown chars are blank but still advance the cursor
+        assert_eq!(glyph_for('@'), [0u8; 7]);
+    }
+
+    #[test]
+    fn text_emits_one_quad_per_lit_pixel() {
+        let mut out = (Vec::new(), Vec::new());
+        let bits = glyph_for('I');
+        let lit: usize = bits.iter().map(|b| b.count_ones() as usize).sum();
+        push_text(&mut out, 0.0, 0.0, "I", 2.0, [1.0; 4], 800, 600);
+        assert_eq!(out.0.len(), lit * 4);
+        assert_eq!(out.1.len(), lit * 6);
+    }
+
+    #[test]
+    fn full_hud_superset_of_base_and_grows_with_state() {
+        let base = build_hud(1024, 768, 0);
+        let plain = build_hud_ex(1024, 768, &HudState::default());
+        assert!(plain.0.len() > base.0.len(), "health/hunger bars add quads");
+        let mut s = HudState::default();
+        s.show_f3 = true;
+        s.f3_lines = vec!["XYZ 8.50 / 62.00 / 8.50".into(), "CHUNKS 25".into()];
+        s.chat_open = true;
+        s.chat_input = "HI".into();
+        s.paused = true;
+        let full = build_hud_ex(1024, 768, &s);
+        assert!(full.0.len() > plain.0.len(), "F3/chat/menu add quads");
+        assert_eq!(full.1.len(), full.0.len() / 4 * 6);
+    }
+
+    #[test]
+    fn damage_and_menu_pages_change_geometry() {
+        let mut s = HudState::default();
+        s.health = 10.0;
+        let half = build_hud_ex(1024, 768, &s);
+        s.health = 20.0;
+        let full = build_hud_ex(1024, 768, &s);
+        assert_ne!(half.0.len(), full.0.len());
+        let mut s2 = HudState::default();
+        s2.paused = true;
+        s2.menu_page = 1;
+        let opts = build_hud_ex(1024, 768, &s2);
+        s2.menu_page = 2;
+        let list = build_hud_ex(1024, 768, &s2);
+        assert_ne!(opts.0.len(), list.0.len());
+        assert_eq!(MENU_ITEMS.len(), 4);
     }
 }

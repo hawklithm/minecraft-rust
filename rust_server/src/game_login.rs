@@ -20,8 +20,12 @@
 //! Holder encoding (`ByteBufCodecs.holderRegistry`): a REFERENCE holder writes
 //! `registryId + 1` as a varint (overworld `minecraft:overworld` dimension type
 //! is id 0 → writes 1). `ResourceKey` is a length-prefixed identifier.
-//! `BlockPos.STREAM_CODEC` = `FriendlyByteBuf.writeBlockPos`, a 64-bit packed
-//! varint64; `Optional<T>` is a 0/1 presence flag then the value.
+//! `BlockPos.STREAM_CODEC` = `FriendlyByteBuf.writeBlockPos` → `pos.asLong()`
+//! written as a **raw 8-byte BE long** (FriendlyByteBuf.java L299-310), with
+//! 26.3 bit widths X26@38 / Y12@0 / Z26@12 (BlockPos.java L55-61,119-122).
+//! E45 originally emitted a varint64 with a different (wrong) layout; E63
+//! unified this encoder with `block_interaction::write_block_pos`.
+//! `Optional<T>` is a 0/1 presence flag then the value.
 
 use crate::protocol as p;
 
@@ -41,20 +45,10 @@ fn write_bool(out: &mut Vec<u8>, b: bool) {
 fn write_identifier(out: &mut Vec<u8>, s: &str) {
     p::write_string(out, s);
 }
-/// FriendlyByteBuf.writeBlockPos: the 26.3 packed long (x 26 | y 12 | z 26),
-/// emitted as a varint64. For (0,0,0) this is a single zero byte.
+/// `FriendlyByteBuf.writeBlockPos` = `output.writeLong(pos.asLong())`.
+/// Single source of truth: the same codec as every CB 9 / SB player_action.
 fn write_block_pos(out: &mut Vec<u8>, x: i32, y: i32, z: i32) {
-    let packed = ((x as u64 & 0x3FFFFFF) << 38) | ((y as u64 & 0x3FFFF) << 14) | (z as u64 & 0x3FFFFFF);
-    let mut v = packed;
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            break;
-        }
-        out.push(b | 0x80);
-    }
+    crate::block_interaction::write_block_pos(out, (x, y, z));
 }
 /// GlobalPos: [dimension ResourceKey][BlockPos packed].
 fn write_global_pos(out: &mut Vec<u8>, dim: &str, x: i32, y: i32, z: i32) {
@@ -144,24 +138,42 @@ mod tests {
     #[test]
     fn spawn_position_is_globalpos_plus_two_floats() {
         let b = encode_set_default_spawn_position();
+        // [VarInt len + "minecraft:overworld"] [BlockPos 8B] [f32 yaw] [f32 pitch]
+        assert_eq!(b.len(), 20 + 8 + 4 + 4);
         let mut off = 0usize;
         let dim = p::read_string(&b, &mut off);
         assert_eq!(dim, "minecraft:overworld");
-        // BlockPos (0,64,0) packed → varint64( (64 & 0x3FFFF) << 14 ) = 0x400000.
-        let pos = p::read_varint64(&b, &mut off);
-        assert_eq!(pos, ((64u64 & 0x3FFFF) << 14));
-        // two f32 BE floats
+        // BlockPos(0,64,0).asLong() = 64 (Y 12 bits @0), raw BE long.
+        let packed = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
+        off += 8;
+        assert_eq!(packed, 64);
+        assert_eq!(crate::block_interaction::unpack_block_pos(packed), (0, 64, 0));
         let yaw = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
         off += 4;
         let pitch = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
-        assert_eq!(yaw, 0.0);
-        assert_eq!(pitch, 0.0);
+        off += 4;
+        assert_eq!((yaw, pitch), (0.0, 0.0));
+        assert_eq!(off, b.len());
     }
 
     #[test]
-    fn block_pos_zero_is_a_single_zero_byte() {
+    fn block_pos_zero_is_eight_zero_bytes() {
         let mut out = Vec::new();
         write_block_pos(&mut out, 0, 0, 0);
-        assert_eq!(out, vec![0]);
+        assert_eq!(out, vec![0u8; 8]);
+    }
+
+    #[test]
+    fn spawn_pos_codec_matches_every_other_block_pos_writer() {
+        let mut spawn = Vec::new();
+        write_block_pos(&mut spawn, 7, 63, -9);
+        let mut shared = Vec::new();
+        crate::block_interaction::write_block_pos(&mut shared, (7, 63, -9));
+        assert_eq!(spawn, shared);
+        let mut off = 0;
+        assert_eq!(
+            crate::block_interaction::unpack_block_pos_from_bytes(&spawn, &mut off),
+            Some((7, 63, -9))
+        );
     }
 }

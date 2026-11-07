@@ -770,6 +770,11 @@ async fn configuration_stage(
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
     let mut interaction = crate::block_interaction::PlayerInteraction::new();
+    // P2 (E64): the chunk view this connection has already received. The
+    // initial two batches stream exactly `view_for((0,0), 2)` = 25 chunks.
+    let mut sent_chunks: std::collections::BTreeSet<(i32, i32)> =
+        std::collections::BTreeSet::new();
+    let mut view_center: Option<(i32, i32)> = None;
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -826,6 +831,51 @@ async fn configuration_stage(
                 if !spawn_outcome.spawned.is_empty() || !spawn_outcome.removed.is_empty() {
                     send_spawn_outcome(conn, &spawn_outcome).await;
                 }
+                // S4 (E58): mob AI — physics/goals/despawn/sunburn/creeper,
+                // broadcast as CB 50 / CB 73 / CB 115 / CB 9.
+                let ai_outcome = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_ai_at(std::time::Instant::now())
+                };
+                send_ai_outcome(conn, &ai_outcome).await;
+                // S5 (E59): scheduled redstone ticks. POWER-only changes are
+                // reported as CB 9 with the unchanged block id (S2 lesson).
+                let redstone_outcome = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_redstone_at(std::time::Instant::now())
+                };
+                if !redstone_outcome.block_updates.is_empty() {
+                    let effects: Vec<crate::block_interaction::Effect> = redstone_outcome
+                        .block_updates
+                        .into_iter()
+                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
+                        .collect();
+                    send_effects(conn, &effects).await;
+                }
+                // S6 (E60): chest/hopper container ticks (diagnostics only —
+                // the server has no inventory packets yet).
+                let be_outcome = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_block_entities_at(std::time::Instant::now())
+                };
+                if !be_outcome.moves.is_empty() && std::env::var("MC_DEBUG_SIM").is_ok() {
+                    for m in &be_outcome.moves {
+                        println!("[s6] tick={} from={:?} to={:?} item={} count={}",
+                                 be_outcome.game_time, m.from, m.to, m.item, m.count);
+                    }
+                }
+                // P2 (E64): ChunkMap.move() — stream the chunks that entered
+                // the player's tracking view and forget those that left. Only
+                // runs when the chunk centre changed, so idle connections see
+                // no extra traffic (all existing probes stay byte-identical).
+                sync_chunk_view(
+                    conn,
+                    &state,
+                    player_key,
+                    &mut sent_chunks,
+                    &mut view_center,
+                )
+                .await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -860,6 +910,12 @@ async fn configuration_stage(
                     let _ = conn.write_packet_plain(66, &payload).await;
                 }
                 let _ = send_chunk_batch(conn, &state).await;
+                // P2 (E64): seed the tracked view with the two initial batches.
+                sent_chunks = crate::chunk_streaming::view_for(
+                    (0, 0),
+                    crate::chunk_streaming::VIEW_RADIUS,
+                );
+                view_center = Some((0, 0));
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
@@ -962,6 +1018,70 @@ async fn configuration_stage(
 /// the spawnable chunk count (`max * chunks / 289`) — with a single chunk every
 /// cap rounds to 0 and nothing could ever spawn. The first batch stays exactly
 /// one chunk so the pinned chunk bytes / batch payload are unchanged.
+/// P2 (E64): `ChunkMap.move(ServerPlayer)` → `applyChunkTrackingView`.
+/// Streams the chunks entering the player's 5×5 view (one vanilla chunk batch)
+/// and emits `forget_level_chunk` for those leaving it. Runs from the 20 TPS
+/// tick, but returns immediately unless the player's chunk centre changed.
+async fn sync_chunk_view(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+    sent: &mut std::collections::BTreeSet<(i32, i32)>,
+    center: &mut Option<(i32, i32)>,
+) {
+    use crate::chunk_streaming as cs;
+    use crate::worldgen::{
+        ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT,
+    };
+    let pos = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.players.get(&player_key).copied()
+    };
+    let Some(pos) = pos else { return };
+    let new_center = cs::chunk_center_of(pos);
+    if *center == Some(new_center) {
+        return;
+    }
+    let next = cs::view_for(new_center, cs::VIEW_RADIUS);
+    let (add, remove) = cs::diff(sent, &next);
+
+    let _ = conn
+        .write_packet_plain(
+            cs::ID_SET_CHUNK_CACHE_CENTER,
+            &cs::encode_set_chunk_cache_center(new_center),
+        )
+        .await;
+
+    if !add.is_empty() {
+        let payloads: Vec<Vec<u8>> = {
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            add.iter()
+                .map(|&(cx, cz)| world.get_or_generate(cx, cz).level_chunk_payload())
+                .collect()
+        };
+        let _ = conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await;
+        for payload in &payloads {
+            let _ = conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await;
+        }
+        let _ = conn
+            .write_packet_plain(
+                ID_CHUNK_BATCH_FINISHED,
+                &cs::encode_chunk_batch_finished(payloads.len()),
+            )
+            .await;
+    }
+    for key in &remove {
+        let _ = conn
+            .write_packet_plain(
+                cs::ID_FORGET_LEVEL_CHUNK,
+                &cs::encode_forget_level_chunk(*key),
+            )
+            .await;
+    }
+    *sent = next;
+    *center = Some(new_center);
+}
+
 async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
@@ -1032,6 +1152,44 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
             p::write_varint(&mut buf, *id);
         }
         let _ = conn.write_packet_plain(73, &buf).await; // remove_entities
+    }
+}
+
+/// S4 (E58): translate one AI tick into entity movement / lifecycle packets.
+/// `move_entity_pos` carries the 1:4096 VecDelta from the last broadcast
+/// base; absolute resyncs use `teleport_entity`; despawns use
+/// `remove_entities`; creeper destruction reuses the S1 block-update effect.
+async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiOutcome) {
+    for m in &outcome.moves {
+        let payload = crate::movement_packets::encode_move_entity_pos(m.id, m.on_ground, &m.delta);
+        let _ = conn.write_packet_plain(50, &payload).await;
+    }
+    for (id, pos, on_ground) in &outcome.teleports {
+        let p = Vec3::new(pos.0, pos.1, pos.2);
+        let d = Vec3::new(0.0, 0.0, 0.0);
+        let payload = crate::entity_sync::encode_teleport_entity(
+            *id, &p, &d, 0.0, 0.0, 0, *on_ground,
+        );
+        let _ = conn.write_packet_plain(115, &payload).await;
+    }
+    if !outcome.removed.is_empty() {
+        let mut buf = Vec::new();
+        p::write_varint(&mut buf, outcome.removed.len() as u32);
+        for id in &outcome.removed {
+            p::write_varint(&mut buf, *id);
+        }
+        let _ = conn.write_packet_plain(73, &buf).await;
+    }
+    if !outcome.block_updates.is_empty() {
+        let effects: Vec<crate::block_interaction::Effect> = outcome
+            .block_updates
+            .iter()
+            .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate {
+                pos: *pos,
+                block_id: *block_id,
+            })
+            .collect();
+        send_effects(conn, &effects).await;
     }
 }
 
@@ -1172,7 +1330,69 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             "Stopping the server".into()
         }
-        "help" => "Available commands: list, say, stop, help".into(),
+        // S5/S6 (E59/E60): the world-simulation debug surface used by
+        // `work/test_s4_s7_runtime.py`. It installs a small circuit in chunk
+        // (2,2) — the pinned chunk(0,0) SHA-256 is untouched — and reports
+        // the runtime state over the existing console/RCON text surface.
+        "sim" => {
+            match parts.get(1).copied().unwrap_or("help") {
+                "install" => {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut rt = std::mem::take(&mut w.redstone);
+                    rt.install_debug_circuit(&mut w);
+                    w.redstone = rt;
+                    let mut be = std::mem::take(&mut w.block_entities);
+                    be.install_debug_containers(&mut w);
+                    w.block_entities = be;
+                    "sim installed: redstone chain (32..44,64,32) + chest/hopper (36,64..66,36)".into()
+                }
+                "toggle" => {
+                    let power = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.redstone.set_source_power((32, 64, 32), power);
+                    format!("sim source power = {}", power.clamp(0, 15))
+                }
+                "state" => {
+                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let chain: Vec<String> = (33..=39)
+                        .map(|x| format!("{}:{}", x, w.redstone.wire_power((x, 64, 32))))
+                        .collect();
+                    let rep = w.redstone.devices.get(&(40, 64, 32));
+                    let piston = w.redstone.devices.get(&(44, 64, 32));
+                    let source = w
+                        .block_entities
+                        .contents((36, 66, 36))
+                        .map(|s| s.iter().map(|i| i.count).sum::<u32>())
+                        .unwrap_or(0);
+                    let dest = w
+                        .block_entities
+                        .contents((36, 64, 36))
+                        .map(|s| s.iter().map(|i| i.count).sum::<u32>())
+                        .unwrap_or(0);
+                    let hopper = w
+                        .block_entities
+                        .contents((36, 65, 36))
+                        .map(|s| s.iter().map(|i| i.count).sum::<u32>())
+                        .unwrap_or(0);
+                    format!(
+                        "sim state rt={} be={} chain={} source={} repeater_powered={} repeater_delay={} piston_extended={} hopper_moves={} chest_source={} chest_hopper={} chest_dest={}",
+                        w.redstone.game_time,
+                        w.block_entities.game_time,
+                        chain.join(","),
+                        w.redstone.devices.get(&(32, 64, 32)).map_or(0, |d| d.power),
+                        rep.map_or(0, |d| d.powered as i32),
+                        rep.map_or(0, |d| crate::redstone_devices::repeater_ticks(d.delay)),
+                        piston.map_or(0, |d| d.powered as i32),
+                        w.block_entities.total_moves,
+                        source,
+                        hopper,
+                        dest,
+                    )
+                }
+                _ => "sim commands: install | toggle <0..15> | state".into(),
+            }
+        }
+        "help" => "Available commands: list, say, stop, sim, help".into(),
         _ => format!("Unknown command: {}", head),
     }
 }
