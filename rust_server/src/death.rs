@@ -127,9 +127,8 @@ pub fn decode_player_command(payload: &[u8]) -> Option<(u32, u32)> {
                 return None;
             }
         }
-        let value = crate::protocol::read_varint(payload, offset);
-        *offset += n;
-        Some(value)
+        let _ = n;
+        Some(crate::protocol::read_varint(payload, offset))
     }
     let mut offset = 0usize;
     let _entity_id = read(payload, &mut offset)?;

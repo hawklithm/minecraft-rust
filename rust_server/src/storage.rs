@@ -56,6 +56,10 @@ pub struct LevelData {
     pub thundering: bool,
     pub rain_time: i32,
     pub thunder_time: i32,
+    /// E79: `Difficulty`（原版 `level.dat` 的 TAG_Byte）。
+    pub difficulty: u8,
+    /// E79: `GameRules.naturalRegeneration`。
+    pub natural_regen: bool,
 }
 
 impl Default for LevelData {
@@ -72,6 +76,8 @@ impl Default for LevelData {
             thundering: false,
             rain_time: crate::worldclock::RAIN_MIN_TICKS,
             thunder_time: crate::worldclock::RAIN_MIN_TICKS,
+            difficulty: 2, // normal
+            natural_regen: true,
         }
     }
 }
@@ -114,6 +120,11 @@ pub fn level_data_to_nbt(level: &LevelData) -> Compound {
     data.put_bool("thundering", level.thundering);
     data.put_int("RainTime", level.rain_time);
     data.put_int("ThunderTime", level.thunder_time);
+    // E79: 世界规则（原版 26.3 的 `Difficulty` 是 byte、`GameRules` 是复合标签）。
+    data.put_byte("Difficulty", level.difficulty as i8);
+    let mut rules = Compound::new();
+    rules.put_string("naturalRegeneration", if level.natural_regen { "true" } else { "false" });
+    data.put_compound("GameRules", rules);
     data.put_bool("initialized", true);
     let mut gen = Compound::new();
     gen.put_long("seed", level.seed);
@@ -142,6 +153,15 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
     level.thunder_time = data
         .get_int_or("ThunderTime", crate::worldclock::RAIN_MIN_TICKS)
         .max(0);
+    level.difficulty = data.get_byte("Difficulty").unwrap_or(2).clamp(0, 3) as u8;
+    level.natural_regen = match data.get("GameRules") {
+        Some(Tag::Compound(rules)) => match rules.get("naturalRegeneration") {
+            Some(Tag::String(v)) => v == "true",
+            Some(Tag::Byte(v)) => *v != 0,
+            _ => true,
+        },
+        _ => true,
+    };
     if let (Some(x), Some(z)) = (data.get_int("SpawnX"), data.get_int("SpawnZ")) {
         level.spawn = (x, z);
     }
@@ -171,6 +191,13 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 pub struct StoredPlayer {
     pub inventory: crate::inventory::PlayerInventory,
     pub vitals: Vitals,
+    /// E79: `Entity#save` 的 `Pos`（`Vec3.CODEC` = 3×TAG_Double）。
+    pub pos: Option<(f64, f64, f64)>,
+    /// E79: `Rotation`（`Vec2.CODEC` = 2×TAG_Float）。
+    pub rotation: Option<(f32, f32)>,
+    /// E79: `Player#addAdditionalSaveData` 的 `LastDeathLocation`
+    /// （`GlobalPos.CODEC` = `{dimension: string, pos: IntArray}`）。
+    pub last_death: Option<(i32, i32, i32)>,
 }
 
 /// `Player#addAdditionalSaveData` (`Player.java:641-642`) writes
@@ -236,6 +263,19 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
     packed.put_float("flySpeed", abilities.flying_speed);
     packed.put_float("walkSpeed", abilities.walking_speed);
     root.put_compound("abilities", packed);
+    // E79: 位姿与死亡点（26.3 的 codec 形态）。
+    if let Some((x, y, z)) = player.pos {
+        root.put_list("Pos", vec![Tag::Double(x), Tag::Double(y), Tag::Double(z)]);
+    }
+    if let Some((yaw, pitch)) = player.rotation {
+        root.put_list("Rotation", vec![Tag::Float(yaw), Tag::Float(pitch)]);
+    }
+    if let Some((x, y, z)) = player.last_death {
+        let mut global = Compound::new();
+        global.put_string("dimension", "minecraft:overworld");
+        global.put_int_array("pos", vec![x, y, z]);
+        root.put_compound("LastDeathLocation", global);
+    }
     root
 }
 
@@ -324,9 +364,60 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
             .and_then(|id: u8| GameMode::from_id(id))
             .unwrap_or(default.game_mode),
     };
+    // E79: `Pos` / `Rotation` / `LastDeathLocation` —— 缺键就保持 None，
+    // 由调用方回落到世界出生点（vanilla 读不到也是 ZERO，这里更保守）。
+    let pos = match root.get("Pos") {
+        Some(Tag::List(v)) if v.len() == 3 => {
+            let d = |i: usize| match v[i] {
+                Tag::Double(x) => Some(x),
+                Tag::Float(x) => Some(x as f64),
+                _ => None,
+            };
+            match (d(0), d(1), d(2)) {
+                (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let rotation = match root.get("Rotation") {
+        Some(Tag::List(v)) if v.len() == 2 => {
+            let f = |i: usize| match v[i] {
+                Tag::Float(x) => Some(x),
+                Tag::Double(x) => Some(x as f32),
+                _ => None,
+            };
+            match (f(0), f(1)) {
+                (Some(yaw), Some(pitch)) => Some((yaw, pitch)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let last_death = match root.get("LastDeathLocation") {
+        Some(Tag::Compound(global)) => match global.get("pos") {
+            Some(Tag::IntArray(v)) if v.len() == 3 => Some((v[0], v[1], v[2])),
+            Some(Tag::List(v)) if v.len() == 3 => {
+                let n = |i: usize| match v[i] {
+                    Tag::Int(x) => Some(x),
+                    Tag::Short(x) => Some(x as i32),
+                    _ => None,
+                };
+                match (n(0), n(1), n(2)) {
+                    (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
     StoredPlayer {
         inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
         vitals,
+        pos,
+        rotation,
+        last_death,
     }
 }
 
@@ -649,7 +740,10 @@ mod tests {
     }
 
     fn stored(inventory: crate::inventory::PlayerInventory) -> StoredPlayer {
-        StoredPlayer { inventory, vitals: Vitals::default() }
+        StoredPlayer {
+            inventory, vitals: Vitals::default(),
+            pos: None, rotation: None, last_death: None,
+        }
     }
 
     fn item(name: &str) -> u32 {
@@ -798,6 +892,9 @@ mod tests {
         let player = StoredPlayer {
             inventory: crate::inventory::PlayerInventory::new(),
             vitals,
+            pos: Some((8.5, 64.0, -3.25)),
+            rotation: Some((90.0, -12.5)),
+            last_death: Some((1, 62, 7)),
         };
         let root = player_data_to_nbt(&player);
 
@@ -810,6 +907,20 @@ mod tests {
         assert_eq!(root.get_int("XpTotal"), Some(120));
         assert_eq!(root.get_int("playerGameType"), Some(1));
         assert_eq!(root.get_float("AbsorptionAmount"), Some(0.0));
+        // E79: 位姿与死亡点的 NBT 形态
+        match root.get("Pos") {
+            Some(Tag::List(v)) => assert_eq!(
+                v.iter().map(|x| match x { Tag::Double(d) => *d, _ => f64::NAN }).collect::<Vec<_>>(),
+                vec![8.5, 64.0, -3.25]
+            ),
+            other => panic!("Pos must be a double list, got {other:?}"),
+        }
+        assert!(matches!(root.get("Rotation"), Some(Tag::List(v)) if v.len() == 2));
+        assert!(matches!(root.get("LastDeathLocation"), Some(Tag::Compound(_))));
+        let back = player_data_from_nbt(&root);
+        assert_eq!(back.pos, Some((8.5, 64.0, -3.25)));
+        assert_eq!(back.rotation, Some((90.0, -12.5)));
+        assert_eq!(back.last_death, Some((1, 62, 7)));
 
         let Some(Tag::Compound(abilities)) = root.get("abilities") else {
             panic!("abilities must be a compound (Abilities.Packed.CODEC)")

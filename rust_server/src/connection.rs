@@ -787,6 +787,8 @@ async fn configuration_stage(
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
     // E75: CB 68 `player_position` 的递增 teleport id。
     let mut teleport_id: u32 = 0;
+    // E78: 已发出、还在等 SB 0 回执的 teleport id。
+    let mut pending_teleport: Option<u32> = None;
     // E76: 每 20 tick（1 s）发一次空 map 的 set_time（原版 `tickCount % 20`）。
     let mut last_time_sync = std::time::Instant::now();
     loop {
@@ -1015,6 +1017,15 @@ async fn configuration_stage(
                         }
                     }
                 }
+                // E78: `rotate` 调试命令 → CB 69 `player_rotation`。
+                let rotation = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.take_rotation()
+                };
+                if let Some((yaw, pitch)) = rotation {
+                    let payload = crate::session::encode_player_rotation(yaw, false, pitch, false);
+                    let _ = conn.write_packet_plain(69, &payload).await;
+                }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
             }
@@ -1141,8 +1152,32 @@ async fn configuration_stage(
                     let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.player_vitals(player_key)
                 });
+                // E79: 从 `playerdata` 恢复出来的位姿 —— 登录包里的出生点是
+                // 固定的，重连必须再补一条 CB 68，否则客户端站在出生点而
+                // 服务端认为它在存档位置（下一个移动包就会打架）。
+                let restored_pose = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.take_restored_pose(player_key)
+                };
+                let (spawn_pos, spawn_rot) = if let Some(pose) = restored_pose {
+                    teleport_id += 1;
+                    let payload = crate::death::encode_player_position(
+                        teleport_id,
+                        pose.0,
+                        (0.0, 0.0, 0.0),
+                        pose.1 .0,
+                        pose.1 .1,
+                        crate::death::RELATIVE_NONE,
+                    );
+                    let _ = conn.write_packet_plain(68, &payload).await;
+                    pending_teleport = Some(teleport_id);
+                    pose
+                } else {
+                    ((8.0, 62.0, 8.0), (0.0, 0.0))
+                };
+                let _ = spawn_rot;
                 // Spawn the simulation zombie + a grounded player at the surface.
-                let pos = Vec3::new(8.0, 62.0, 8.0);
+                let pos = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
                 sim_entity = Some(crate::simulation::SimEntity {
                     id: 1000,
@@ -1289,11 +1324,48 @@ async fn configuration_stage(
                             crate::death::RELATIVE_NONE,
                         );
                         let _ = conn.write_packet_plain(68, &payload).await;
+                        // E78: 等原版客户端的 SB 0 `accept_teleportation` 回执。
+                        pending_teleport = Some(teleport_id);
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
                     }
                 }
+            }
+            // E78 (M1-6): 会话必需包。原版客户端每 tick 都会发其中的一部分；
+            // 服务端必须收下并计入统计，否则 T2 链路无法确认没有丢包。
+            Ok(Ok(Some((0, payload)))) if game_entered => {
+                // `accept_teleportation` = [varint id][f64×3][f32×2]（26.3）
+                if let Some(ack) = crate::session::decode_accept_teleportation(&payload) {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.session_counters.teleport_acks += 1;
+                    w.session_counters.last_teleport_ack = ack.teleport_id as i32;
+                    // 只接受与我们最近一次 CB 68 匹配的回执，并用客户端确认的
+                    // 位姿作为服务端权威位置（vanilla 的 `handleAcceptTeleportation`）。
+                    if pending_teleport == Some(ack.teleport_id) {
+                        pending_teleport = None;
+                        w.set_player_pos(player_key, ack.pos);
+                        w.set_player_rot(player_key, ack.yaw, ack.pitch);
+                    }
+                }
+            }
+            Ok(Ok(Some((11, payload)))) if game_entered => {
+                // `chunk_batch_received` = [f32 desiredChunksPerTick]
+                if let Some(rate) = crate::session::decode_chunk_batch_received(&payload) {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.session_counters.chunk_batch_acks += 1;
+                    w.session_counters.desired_chunks_per_tick_x100 = (rate * 100.0) as u32;
+                }
+            }
+            Ok(Ok(Some((13, _)))) if game_entered => {
+                // `client_tick_end` = unit codec（空载荷），每 tick 一条。
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.session_counters.client_tick_ends += 1;
+            }
+            Ok(Ok(Some((39, _)))) if game_entered => {
+                // `player_loaded` = unit codec（进服后一条）。
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.session_counters.player_loaded += 1;
             }
             // E77: serverbound `player_command` (SB 37) =
             // `[varint entityId][varint Action][varint data]`。
@@ -1333,6 +1405,29 @@ async fn configuration_stage(
             // E67: serverbound `container_click` (SB 17).
             Ok(Ok(Some((17, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
+                    // E80: container 0 的槽 0..4 是 2×2 合成格 + 结果槽。
+                    if click.container_id == crate::inventory::PLAYER_CONTAINER_ID
+                        && click.slot >= 0 && click.slot <= 4
+                    {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_crafting(player_key, &click)
+                        };
+                        if let Some((state_id, updates, _produced)) = outcome {
+                            for (slot, stack) in updates {
+                                let payload = crate::inventory::encode_set_slot(
+                                    crate::inventory::PLAYER_CONTAINER_ID,
+                                    state_id,
+                                    slot as i32,
+                                    &stack,
+                                );
+                                let _ = conn.write_packet_plain(21, &payload).await;
+                            }
+                            // 产物已进背包，`sync_inventory` 下一 tick 发 CB 19。
+                            continue;
+                        }
+                    }
                     let outcome = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.click_menu(player_key, &click)
@@ -1376,7 +1471,13 @@ async fn configuration_stage(
                     sync_inventory(conn, &state, player_key).await;
                 }
             }
-            Ok(Ok(Some(_))) => {}
+            Ok(Ok(Some((id, _)))) => {
+                // E78: 未知/暂不实现的入站包——静默收下（T2 的关键：原版客户端
+                // 会发很多我们还没实现的包，绝不能断连），但计数供诊断。
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.session_counters.unknown_packets += 1;
+                let _ = id;
+            }
             Ok(Ok(None)) => break, // closed
             Ok(Err(_)) => break,
             Err(_) => {} // tick timeout -> advance the 20 TPS clock
@@ -1384,16 +1485,18 @@ async fn configuration_stage(
     }
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        world.remove_player_pos(player_key);
         // E67: closing the connection closes any open container window and
         // returns the carried stack to the inventory.
         world.close_container(player_key);
-        // E72: `PlayerList.remove` → `player.save` writes the inventory to
-        // `playerdata/<name>.dat` before the session state is dropped.
+        // E72/E79: `PlayerList.remove` → `player.save` writes the inventory
+        // **and the current pose** to `playerdata/<name>.dat` before the
+        // session state is dropped. 顺序很重要：必须先 save 再 remove_player_pos，
+        // 否则 `Pos` 永远是 None（E79 实踩）。
         match world.save_player_state(player_key) {
             Ok(()) => {}
             Err(e) => println!("[playerdata] save failed for {player_key}: {e}"),
         }
+        world.remove_player_pos(player_key);
         world.leave_inventory(player_key);
     }
     Ok(())
@@ -1922,7 +2025,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             }
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
-        | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" => {
+        | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
+        | "pos" | "craft" | "inv" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {
                 return "No player is online".into();
@@ -1957,6 +2061,109 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             }
                         }
                     }
+                }
+                "inv" => {
+                    for k in &keys {
+                        if let Some(inv) = w.inventories.get(k) {
+                            let parts: Vec<String> = inv
+                                .entries()
+                                .iter()
+                                .map(|(slot, stack)| {
+                                    let name = stack
+                                        .item
+                                        .and_then(|i| crate::items::item_registry()
+                                            .name_of(i as usize))
+                                        .unwrap_or("air");
+                                    format!("{}:{name}x{}", slot, stack.count)
+                                })
+                                .collect();
+                            lines.push(format!("inv {}", parts.join(" ")));
+                        }
+                    }
+                }
+                "craft" => {
+                    // `craft put <menuSlot 1..4> <item> [count]` /
+                    // `craft take` / `craft show`
+                    match parts.get(1).copied().unwrap_or("show") {
+                        "put" => {
+                            let slot: i16 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            let name = parts.get(3).copied().unwrap_or("dirt");
+                            let count: u32 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            let item = crate::items::item_registry().id_of(name);
+                            match item {
+                                Some(item) => {
+                                    let stack = crate::inventory::Stack::of(item as u32, count);
+                                    let ok = w.craft_set(*keys.first().unwrap_or(&0), slot, stack);
+                                    lines.push(format!("craft put {slot} {name} x{count} -> {ok}"));
+                                }
+                                None => lines.push(format!("unknown item: {name}")),
+                            }
+                        }
+                        "take" => {
+                            let key = *keys.first().unwrap_or(&0);
+                            let produced = w.click_crafting(
+                                key,
+                                &crate::containers::Click {
+                                    container_id: 0, state_id: 0, slot: 0, button: 0,
+                                    input: 0, changed_slots: Vec::new(),
+                                    carried: crate::inventory::Stack::EMPTY,
+                                },
+                            );
+                            match produced {
+                                Some((_, _, stack)) => lines.push(format!(
+                                    "craft take -> {} x{}",
+                                    stack.item
+                                        .and_then(|i| crate::items::item_registry().name_of(i as usize))
+                                        .unwrap_or("nothing"),
+                                    stack.count
+                                )),
+                                None => lines.push("craft take -> no result".to_string()),
+                            }
+                        }
+                        _ => {
+                            let rt = w.craft_state(*keys.first().unwrap_or(&0));
+                            let name = |s: crate::inventory::Stack| {
+                                s.item
+                                    .and_then(|i| crate::items::item_registry().name_of(i as usize))
+                                    .unwrap_or("air")
+                                    .to_string()
+                            };
+                            lines.push(format!(
+                                "craft grid [{} x{}, {} x{}, {} x{}, {} x{}] result {} x{}",
+                                name(rt.grid[0]), rt.grid[0].count,
+                                name(rt.grid[1]), rt.grid[1].count,
+                                name(rt.grid[2]), rt.grid[2].count,
+                                name(rt.grid[3]), rt.grid[3].count,
+                                name(rt.result), rt.result.count
+                            ));
+                        }
+                    }
+                }
+                "pos" => {
+                    for k in &keys {
+                        let p = w.players.get(k).copied().unwrap_or((0.0, 0.0, 0.0));
+                        let r = w.player_rot.get(k).copied().unwrap_or((0.0, 0.0));
+                        lines.push(format!(
+                            "pos {:.3} {:.3} {:.3} yaw {:.3} pitch {:.3}",
+                            p.0, p.1, p.2, r.0, r.1
+                        ));
+                    }
+                }
+                "session" => {
+                    let c = w.session_counters;
+                    lines.push(format!(
+                        "session teleport_acks {} chunk_batch_acks {} client_tick_ends {} \
+                         player_loaded {} unknown_packets {} desired_x100 {} last_ack {}",
+                        c.teleport_acks, c.chunk_batch_acks, c.client_tick_ends,
+                        c.player_loaded, c.unknown_packets,
+                        c.desired_chunks_per_tick_x100, c.last_teleport_ack
+                    ));
+                }
+                "rotate" => {
+                    let yaw: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let pitch: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    w.pending_rotation = Some((yaw, pitch));
+                    lines.push(format!("rotate -> yaw {yaw} pitch {pitch} (CB 69)"));
                 }
                 "gamerule" => {
                     // `gamerule [name [true|false]]` —— 只支持 E77 接进来的两条。

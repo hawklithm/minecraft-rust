@@ -1,0 +1,310 @@
+//! 2×2 合成执行（M2-1）：把 26.3 的真实配方数据接进玩家背包合成格。
+//!
+//! 数据来自 `work/gen_crafting_data.py` 生成的 `crafting_data.rs`
+//! （`data/minecraft/recipe/*.json` 的 shaped/shapeless，ingredient tag 已从
+//! `data/minecraft/tags/item/*.json` 递归展开成具体的 item registry id）。
+//!
+//! 匹配语义对齐 `CraftingMenu`/`ShapedRecipe#matches`：
+//! - **shaped**：配方 `width × height` 在 2×2 网格里**平移**匹配（`ShapedRecipe`
+//!   会先 trim 掉全空行列，这里等价于所有偏移）；配方范围外的格子必须为空；
+//!   每个 cell 的候选集用 `CELL_SETS` 查表。
+//! - **shapeless**：无序，配方的每个 ingredient 恰好对应网格里的一个非空格
+//!   （多重集匹配，不许重复用同一格）。
+
+use crate::crafting_data::{CELL_SETS, SHAPED, SHAPELESS};
+use crate::inventory::Stack;
+
+/// `CELL_SETS` 里的哨兵：这一格必须是空气。
+pub const EMPTY_CELL: u16 = 0xFFFF;
+
+pub const GRID_SLOTS: usize = 4;
+/// `InventoryMenu` 里的 2×2 合成格是菜单槽 1..=4，结果槽是 0。
+pub const RESULT_MENU_SLOT: i16 = 0;
+pub const GRID_MENU_FIRST: i16 = 1;
+
+fn cell_accepts(cell: u16, stack: &Stack) -> bool {
+    if cell == EMPTY_CELL {
+        return stack.is_empty();
+    }
+    let Some(item) = stack.item else { return false };
+    CELL_SETS
+        .get(cell as usize)
+        .map_or(false, |set| set.contains(&item))
+}
+
+/// 在 2×2 网格里匹配所有 shaped 配方，返回 `(item_id, count)`。
+fn match_shaped(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
+    for recipe in SHAPED {
+        let (w, h) = (recipe.width as usize, recipe.height as usize);
+        if w > 2 || h > 2 || recipe.cells.len() != w * h {
+            continue;
+        }
+        for oy in 0..=(2 - h) {
+            for ox in 0..=(2 - w) {
+                let mut ok = true;
+                for gy in 0..2 {
+                    for gx in 0..2 {
+                        let cell = if gx >= ox && gx < ox + w && gy >= oy && gy < oy + h {
+                            recipe.cells[(gy - oy) * w + (gx - ox)]
+                        } else {
+                            EMPTY_CELL
+                        };
+                        if !cell_accepts(cell, &grid[gy * 2 + gx]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if ok {
+                    return Some((recipe.result, recipe.count));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 多重集匹配 shapeless：递归给每个 ingredient 分配一个尚未用过的网格格。
+fn match_shapeless(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
+    let occupied: Vec<usize> = (0..GRID_SLOTS)
+        .filter(|&i| !grid[i].is_empty())
+        .collect();
+    for recipe in SHAPELESS {
+        let groups = recipe.ingredients;
+        if groups.len() != occupied.len() {
+            continue;
+        }
+        let mut used = [false; GRID_SLOTS];
+        if assign(groups, 0, grid, &occupied, &mut used) {
+            return Some((recipe.result, recipe.count));
+        }
+    }
+    None
+}
+
+fn assign(
+    groups: &[u16],
+    at: usize,
+    grid: &[Stack; GRID_SLOTS],
+    occupied: &[usize],
+    used: &mut [bool; GRID_SLOTS],
+) -> bool {
+    if at == groups.len() {
+        return true;
+    }
+    for &slot in occupied {
+        if used[slot] {
+            continue;
+        }
+        if cell_accepts(groups[at], &grid[slot]) {
+            used[slot] = true;
+            if assign(groups, at + 1, grid, occupied, used) {
+                return true;
+            }
+            used[slot] = false;
+        }
+    }
+    false
+}
+
+/// 计算当前 2×2 网格的产物（原版 `CraftingMenu#slotChangedCraftingGrid`）。
+pub fn find_result(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
+    match_shaped(grid).or_else(|| match_shapeless(grid))
+}
+
+/// 一个玩家背包合成格的运行时状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraftingRuntime {
+    pub grid: [Stack; GRID_SLOTS],
+    pub result: Stack,
+    pub state_id: i32,
+}
+
+impl Default for CraftingRuntime {
+    fn default() -> Self {
+        CraftingRuntime { grid: [Stack::EMPTY; GRID_SLOTS], result: Stack::EMPTY, state_id: 0 }
+    }
+}
+
+impl CraftingRuntime {
+    /// 重算结果槽，返回是否变化。
+    pub fn refresh(&mut self) -> bool {
+        let next = match find_result(&self.grid) {
+            Some((item, count)) => Stack::of(item, count),
+            None => Stack::EMPTY,
+        };
+        let changed = next != self.result;
+        self.result = next;
+        changed
+    }
+
+    /// 设置/替换一个合成格（菜单槽 1..=4 → 网格 0..=3）。
+    pub fn set_slot(&mut self, menu_slot: i16, stack: Stack) -> bool {
+        let idx = (menu_slot - GRID_MENU_FIRST) as usize;
+        if idx >= GRID_SLOTS || self.grid[idx] == stack {
+            return false;
+        }
+        self.grid[idx] = stack;
+        self.state_id = self.state_id.wrapping_add(1);
+        self.refresh();
+        true
+    }
+
+    /// 取出结果槽：消耗每个非空格 1 个，把产物作为 carried 返回。
+    /// `carried` 非空且不是同一种物品时拒绝（避免覆盖玩家手上的物品）。
+    ///
+    /// 返回 `Option<(carried, changed_menu_slots)>`。
+    pub fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
+        if self.result.is_empty() {
+            return None;
+        }
+        if !carried.is_empty() && (carried.item != self.result.item
+            || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
+        {
+            return None;
+        }
+        let produced = Stack::of(
+            self.result.item.expect("non-empty result has an item"),
+            self.result.count + carried.count,
+        );
+        let mut updates = Vec::with_capacity(GRID_SLOTS + 1);
+        for (i, stack) in self.grid.iter_mut().enumerate() {
+            if stack.is_empty() {
+                continue;
+            }
+            stack.count = stack.count.saturating_sub(1);
+            if stack.count == 0 {
+                *stack = Stack::EMPTY;
+            }
+            updates.push((GRID_MENU_FIRST + i as i16, *stack));
+        }
+        self.state_id = self.state_id.wrapping_add(1);
+        self.refresh();
+        updates.push((RESULT_MENU_SLOT, self.result));
+        Some((produced, updates))
+    }
+
+    /// 菜单槽读取（供 CB 21 全量同步）。
+    pub fn menu_stack(&self, menu_slot: i16) -> Option<Stack> {
+        if menu_slot == RESULT_MENU_SLOT {
+            return Some(self.result);
+        }
+        let idx = (menu_slot - GRID_MENU_FIRST) as usize;
+        (idx < GRID_SLOTS).then_some(self.grid[idx])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).expect(name) as u32
+    }
+    fn s(name: &str, count: u32) -> Stack {
+        Stack::of(id(name), count)
+    }
+    fn grid(cells: [Stack; 4]) -> [Stack; 4] {
+        cells
+    }
+
+    #[test]
+    fn a_single_log_becomes_four_planks() {
+        // oak_planks.json: shapeless {#minecraft:oak_logs} -> 4
+        let g = grid([s("oak_log", 1), Stack::EMPTY, Stack::EMPTY, Stack::EMPTY]);
+        assert_eq!(find_result(&g), Some((id("oak_planks"), 4)));
+    }
+
+    #[test]
+    fn two_planks_vertically_become_sticks() {
+        // stick.json: shaped ["#","#"] with #minecraft:planks -> 4
+        let g = grid([s("oak_planks", 1), Stack::EMPTY,
+                      s("birch_planks", 1), Stack::EMPTY]);
+        assert_eq!(find_result(&g), Some((id("stick"), 4)));
+    }
+
+    #[test]
+    fn shaped_recipes_can_be_shifted_in_the_grid() {
+        // 同一条 stick 配方放在右侧一列也应匹配
+        let g = grid([Stack::EMPTY, s("oak_planks", 1),
+                      Stack::EMPTY, s("oak_planks", 1)]);
+        assert_eq!(find_result(&g), Some((id("stick"), 4)));
+    }
+
+    #[test]
+    fn four_planks_become_a_crafting_table() {
+        // crafting_table.json: shaped ["##","##"] -> 1
+        let g = grid([s("oak_planks", 1); 4]);
+        assert_eq!(find_result(&g), Some((id("crafting_table"), 1)));
+    }
+
+    #[test]
+    fn coal_over_stick_becomes_torches() {
+        // torch.json: ["X","#"], X = coal/charcoal, # = stick -> 4
+        let g = grid([s("coal", 1), Stack::EMPTY,
+                      s("stick", 1), Stack::EMPTY]);
+        assert_eq!(find_result(&g), Some((id("torch"), 4)));
+    }
+
+    #[test]
+    fn an_unknown_combination_has_no_result() {
+        let g = grid([s("dirt", 1), s("cobblestone", 1), Stack::EMPTY, Stack::EMPTY]);
+        assert_eq!(find_result(&g), None);
+    }
+
+    #[test]
+    fn a_full_grid_never_matches_a_smaller_recipe() {
+        // 2×2 全填满时不能匹配 1×2 的木棍配方
+        let g = grid([s("oak_planks", 1); 4]);
+        assert_ne!(find_result(&g), Some((id("stick"), 4)));
+    }
+
+    #[test]
+    fn taking_the_result_consumes_one_from_each_ingredient_slot() {
+        let mut rt = CraftingRuntime::default();
+        rt.set_slot(1, s("oak_log", 2));
+        assert_eq!(rt.result, s("oak_planks", 4));
+        let (carried, updates) = rt.take_result(&Stack::EMPTY).expect("take");
+        assert_eq!(carried, s("oak_planks", 4));
+        assert_eq!(rt.grid[0], s("oak_log", 1));
+        assert_eq!(rt.result, s("oak_planks", 4), "the remaining log still crafts");
+        assert!(updates.contains(&(1, s("oak_log", 1))));
+        assert!(updates.contains(&(0, s("oak_planks", 4))));
+    }
+
+    #[test]
+    fn taking_the_last_ingredient_empties_the_result() {
+        let mut rt = CraftingRuntime::default();
+        rt.set_slot(1, s("oak_log", 1));
+        rt.take_result(&Stack::EMPTY).expect("take");
+        assert!(rt.grid[0].is_empty());
+        assert!(rt.result.is_empty());
+        assert_eq!(rt.take_result(&Stack::EMPTY), None);
+    }
+
+    #[test]
+    fn taking_with_a_matching_carried_stack_stacks_the_output() {
+        let mut rt = CraftingRuntime::default();
+        rt.set_slot(1, s("oak_log", 1));
+        let (carried, _) = rt.take_result(&s("oak_planks", 2)).expect("take");
+        assert_eq!(carried, s("oak_planks", 6));
+    }
+
+    #[test]
+    fn taking_with_a_different_carried_item_is_rejected() {
+        let mut rt = CraftingRuntime::default();
+        rt.set_slot(1, s("oak_log", 1));
+        assert_eq!(rt.take_result(&s("dirt", 1)), None);
+        assert_eq!(rt.grid[0], s("oak_log", 1), "ingredients untouched");
+    }
+
+    #[test]
+    fn the_generated_table_is_not_empty() {
+        assert!(SHAPED.len() > 700);
+        assert!(SHAPELESS.len() > 200);
+        assert!(!CELL_SETS.is_empty());
+    }
+}

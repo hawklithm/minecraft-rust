@@ -444,6 +444,14 @@ pub struct BlockWorld {
     /// E76: `/time set|add` 之后要立刻发一条带 clock 条目的 set_time
     /// （原版 `ServerClockManager#modifyClock` 的行为）。
     time_update_pending: bool,
+    /// E78 (M1-6): 会话包统计（供 `session` 调试命令与 T2 互操作诊断）。
+    pub session_counters: crate::session::SessionCounters,
+    /// E78: `rotate <yaw> <pitch>` 待发的 CB 69（由连接 tick 取走）。
+    pub pending_rotation: Option<(f32, f32)>,
+    /// E79: 从 `playerdata` 恢复出来的位姿，等连接层发 CB 68 后取走。
+    restored_pose: std::collections::BTreeMap<u64, ((f64, f64, f64), (f32, f32))>,
+    /// E80 (M2-1): 每个玩家背包里的 2×2 合成格运行时。
+    pub crafting: std::collections::BTreeMap<u64, crate::crafting::CraftingRuntime>,
     /// E77 (M1-5): 世界难度 —— 饥饿结算与饿伤阈值都依赖它。
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION`（默认 true）。
@@ -489,6 +497,10 @@ impl BlockWorld {
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
             time_update_pending: false,
+            session_counters: crate::session::SessionCounters::new(),
+            pending_rotation: None,
+            restored_pose: std::collections::BTreeMap::new(),
+            crafting: std::collections::BTreeMap::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
         }
@@ -531,12 +543,47 @@ impl BlockWorld {
             .get(&key)
             .cloned()
             .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
-        let (inventory, vitals) = match stored {
-            Some(player) => (player.inventory, player.vitals),
-            None => (crate::inventory::PlayerInventory::default(), crate::vitals::Vitals::default()),
+        let (inventory, vitals, pos, rotation, last_death) = match stored {
+            Some(player) => (
+                player.inventory, player.vitals, player.pos, player.rotation, player.last_death,
+            ),
+            None => (
+                crate::inventory::PlayerInventory::default(),
+                crate::vitals::Vitals::default(),
+                None, None, None,
+            ),
         };
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
+        if let Some(pos) = pos {
+            self.players.insert(key, pos);
+            // 连接层要在 join 首包之后补一条 CB 68，否则客户端仍站在出生点。
+            self.restored_pose
+                .insert(key, (pos, rotation.unwrap_or((0.0, 0.0))));
+        }
+        if let Some(rotation) = rotation {
+            self.player_rot.insert(key, rotation);
+        }
+        if let Some(death) = last_death {
+            self.last_death_pos.insert(key, death);
+        }
+    }
+
+    /// E79: 取走从存档恢复的位姿（连接层据此发 CB 68 / CB 69）。
+    pub fn take_restored_pose(&mut self, key: u64) -> Option<((f64, f64, f64), (f32, f32))> {
+        self.restored_pose.remove(&key)
+    }
+
+    /// E79: 当前位姿与死亡点。
+    fn stored_pose(
+        &self,
+        key: u64,
+    ) -> (Option<(f64, f64, f64)>, Option<(f32, f32)>, Option<(i32, i32, i32)>) {
+        (
+            self.players.get(&key).copied(),
+            self.player_rot.get(&key).copied(),
+            self.last_death_pos.get(&key).copied(),
+        )
     }
 
     /// E73: `ServerPlayer`'s current vitals (`None` before the first join).
@@ -681,6 +728,67 @@ impl BlockWorld {
         if let Some(vitals) = self.vitals.get_mut(&key) {
             crate::food::cause_exhaustion(vitals, amount);
         }
+    }
+
+    /// E80: 处理玩家背包菜单（container 0）的合成格点击。
+    ///
+    /// 返回 `(state_id, 槽位更新, 本次新增的产物)`；产物直接进背包
+    /// （本仓没有 container-0 的 carried 运行时，见 crafting.rs 边界）。
+    pub fn click_crafting(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<(i32, Vec<(i16, crate::inventory::Stack)>, crate::inventory::Stack)> {
+        if click.container_id != crate::inventory::PLAYER_CONTAINER_ID {
+            return None;
+        }
+        if click.slot < 0 || click.slot > 4 {
+            return None;
+        }
+        let (state_id, updates, produced) = {
+            let rt = self.crafting.entry(key).or_default();
+            if click.slot == crate::crafting::RESULT_MENU_SLOT {
+                let (carried, updates) = rt.take_result(&click.carried)?;
+                let added = carried.count.saturating_sub(click.carried.count);
+                let produced = crate::inventory::Stack::of(carried.item?, added);
+                (rt.state_id, updates, produced)
+            } else {
+                // 客户端在 `changedSlots` 里带上该格的新内容；没有就按
+                // 「手上拿着什么就放什么 / 空手就清空」处理。
+                let stack = click
+                    .changed_slots
+                    .iter()
+                    .find(|(slot, _)| *slot == click.slot)
+                    .map(|(_, stack)| *stack)
+                    .unwrap_or(click.carried);
+                if !rt.set_slot(click.slot, stack) {
+                    return None;
+                }
+                let updates = vec![(click.slot, stack), (0, rt.result)];
+                (rt.state_id, updates, crate::inventory::Stack::EMPTY)
+            }
+        };
+        if !produced.is_empty() {
+            let inv = self.join_inventory(key);
+            let left = inv.add(produced.item.expect("non-empty"), produced.count);
+            inv.dirty = true;
+            let _ = left; // 背包满时 remainder 掉在地上，留给 M2 的掉落物
+        }
+        Some((state_id, updates, produced))
+    }
+
+    /// E80: 调试面用——直接放一格/取结果。
+    pub fn craft_set(&mut self, key: u64, slot: i16, stack: crate::inventory::Stack) -> bool {
+        self.crafting.entry(key).or_default().set_slot(slot, stack)
+    }
+
+    pub fn craft_state(&self, key: u64) -> crate::crafting::CraftingRuntime {
+        self.crafting.get(&key).cloned().unwrap_or_default()
+    }
+
+    /// E78: 取走待发的 `player_rotation`（CB 69）。
+    pub fn take_rotation(&mut self) -> Option<(f32, f32)> {
+        self.pending_rotation.take()
     }
 
     /// E76: `/time set <phase>`。
@@ -852,10 +960,14 @@ impl BlockWorld {
             return Ok(());
         };
         let vitals = self.vitals.get(&key).copied().unwrap_or_default();
+        let (pos, rotation, last_death) = self.stored_pose(key);
         let Some(storage) = self.storage.as_mut() else {
             return Ok(());
         };
-        storage.save_player(&name, &crate::storage::StoredPlayer { inventory, vitals })
+        storage.save_player(
+            &name,
+            &crate::storage::StoredPlayer { inventory, vitals, pos, rotation, last_death },
+        )
     }
 
     /// Backwards-compatible alias (E72 call sites).
@@ -1170,6 +1282,10 @@ impl BlockWorld {
             rain_level: if storage.level.raining { 1.0 } else { 0.0 },
             thunder_level: if storage.level.thundering { 1.0 } else { 0.0 },
         };
+        // E79: 世界规则也来自 `level.dat`。
+        world.difficulty = crate::food::Difficulty::from_id(storage.level.difficulty)
+            .unwrap_or(crate::food::Difficulty::Normal);
+        world.natural_regen = storage.level.natural_regen;
         world.storage = Some(storage);
         world
     }
@@ -1210,6 +1326,9 @@ impl BlockWorld {
         storage.level.thundering = self.weather.thundering;
         storage.level.rain_time = self.weather.rain_time.max(0);
         storage.level.thunder_time = self.weather.thunder_time.max(0);
+        // E79
+        storage.level.difficulty = self.difficulty.id();
+        storage.level.natural_regen = self.natural_regen;
         storage.flush()?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every player.
@@ -1222,9 +1341,16 @@ impl BlockWorld {
             if let Some(inv) = self.inventories.get(&key) {
                 // E73: the same file also carries health / food / xp / gamemode.
                 let vitals = self.vitals.get(&key).copied().unwrap_or_default();
+                // 字段级借用（不能调 `self.stored_pose()`：那会与上面的
+                // `&mut self.storage` 冲突）。
+                let pos = self.players.get(&key).copied();
+                let rotation = self.player_rot.get(&key).copied();
+                let last_death = self.last_death_pos.get(&key).copied();
                 storage.save_player(
                     &name,
-                    &crate::storage::StoredPlayer { inventory: inv.clone(), vitals },
+                    &crate::storage::StoredPlayer {
+                        inventory: inv.clone(), vitals, pos, rotation, last_death,
+                    },
                 )?;
             }
         }
