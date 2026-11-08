@@ -369,6 +369,8 @@ pub struct ChunkNbt {
     pub sections: Vec<(i8, PaletteData, PaletteData, DataLayer, DataLayer)>,
     pub heightmaps: Vec<(String, Vec<i64>)>,
     pub data_version: Option<i32>,
+    /// E82: `block_entities` list（每个 compound 含 id/x/y/z + `Items`）。
+    pub block_entities: Vec<Compound>,
 }
 
 pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
@@ -383,6 +385,15 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
         for (k, v) in hm.iter() {
             if let Tag::LongArray(arr) = v {
                 heightmaps.push((k.clone(), arr.clone()));
+            }
+        }
+    }
+    // E82: 方块实体（箱子/漏斗的 Items）必须跟着区块读回来。
+    let mut block_entities = Vec::new();
+    if let Some(Tag::List(list)) = c.get("block_entities") {
+        for tag in list {
+            if let Tag::Compound(be) = tag {
+                block_entities.push(be.clone());
             }
         }
     }
@@ -405,6 +416,7 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
         sections,
         heightmaps,
         data_version: c.get(DATA_VERSION_TAG).and_then(|t| if let Tag::Int(i) = t { Some(*i) } else { None }),
+        block_entities,
     })
 }
 

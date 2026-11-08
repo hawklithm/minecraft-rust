@@ -1017,6 +1017,17 @@ async fn configuration_stage(
                         }
                     }
                 }
+                // E81: 熔炉属性变化 → CB 20 `container_set_data`。
+                let furnace_data = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.take_furnace_data()
+                };
+                for (container_id, property, value) in furnace_data {
+                    let payload = crate::furnace::encode_container_set_data(
+                        container_id, property, value,
+                    );
+                    let _ = conn.write_packet_plain(20, &payload).await;
+                }
                 // E78: `rotate` 调试命令 → CB 69 `player_rotation`。
                 let rotation = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1366,6 +1377,39 @@ async fn configuration_stage(
                 // `player_loaded` = unit codec（进服后一条）。
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.player_loaded += 1;
+            }
+            // E82: serverbound `use_item` (SB 60) =
+            // `[varint hand][varint sequence][f32 yRot][f32 xRot]`。
+            // 主手拿着食物且饥饿未满 → `FoodData#eat` + 消耗 1 个。
+            Ok(Ok(Some((60, payload)))) if game_entered => {
+                let mut off = 0usize;
+                let hand = if payload.len() >= 1 {
+                    crate::protocol::read_varint(&payload, &mut off)
+                } else {
+                    0
+                };
+                if hand == 0 {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let inv = w.join_inventory(player_key);
+                    let selected = inv.selected();
+                    let held = inv.slot(selected);
+                    if let Some(item) = held.item {
+                        let vitals = w.join_vitals(player_key);
+                        if crate::food::eat_item(vitals, item) {
+                            let inv = w.join_inventory(player_key);
+                            let left = held.count.saturating_sub(1);
+                            inv.set_slot(
+                                selected,
+                                if left == 0 {
+                                    crate::inventory::Stack::EMPTY
+                                } else {
+                                    crate::inventory::Stack::of(item, left)
+                                },
+                            );
+                            inv.dirty = true;
+                        }
+                    }
+                }
             }
             // E77: serverbound `player_command` (SB 37) =
             // `[varint entityId][varint Action][varint data]`。
@@ -2026,7 +2070,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
-        | "pos" | "craft" | "inv" => {
+        | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {
                 return "No player is online".into();
@@ -2078,6 +2122,189 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 })
                                 .collect();
                             lines.push(format!("inv {}", parts.join(" ")));
+                        }
+                    }
+                }
+                "container" => {
+                    // `container install <x> <y> <z> [chest|hopper]`
+                    // `container put <x> <y> <z> <slot> <item> <count>`
+                    // `container show <x> <y> <z>`
+                    let num = |i: usize| parts.get(i).and_then(|v| v.parse::<i32>().ok());
+                    let pos = match (num(2), num(3), num(4)) {
+                        (Some(x), Some(y), Some(z)) => (x, y, z),
+                        _ => { lines.push("usage: container <install|put|show> <x> <y> <z> ...".to_string()); return lines.join("
+"); }
+                    };
+                    match parts.get(1).copied().unwrap_or("show") {
+                        "install" => {
+                            let kind = parts.get(5).copied().unwrap_or("chest");
+                            let id = if kind == "hopper" { "minecraft:hopper" } else { "minecraft:chest" };
+                            let cx = pos.0 >> 4;
+                            let cz = pos.2 >> 4;
+                            let chunk = w.get_or_generate(cx, cz);
+                            if !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
+                                chunk.block_entities.push(
+                                    crate::feature_placement::BlockEntity {
+                                        x: pos.0, y: pos.1, z: pos.2,
+                                        id: id.to_string(),
+                                        data: crate::nbt::Compound::new(),
+                                    },
+                                );
+                            }
+                            w.mark_chunk_dirty(cx, cz);
+                            w.block_entities.ensure_container(
+                                pos,
+                                if kind == "hopper" {
+                                    crate::block_entities::ContainerKind::Hopper
+                                } else {
+                                    crate::block_entities::ContainerKind::Chest
+                                },
+                            );
+                            lines.push(format!("container installed at {:?} ({id})", pos));
+                        }
+                        "put" => {
+                            let slot: usize = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let name = parts.get(6).copied().unwrap_or("dirt");
+                            let count: u32 = parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            match crate::items::item_registry().id_of(name) {
+                                Some(item) => {
+                                    let mut slots = w.block_entities.slots_of(pos).unwrap_or_default();
+                                    if slot >= slots.len() {
+                                        slots.resize(slot + 1, crate::block_entities::ItemStack { item: 0, count: 0 });
+                                    }
+                                    slots[slot] = crate::block_entities::ItemStack {
+                                        item: item as u32, count,
+                                    };
+                                    w.block_entities.set_slots(pos, &slots);
+                                    w.mark_chunk_dirty(pos.0 >> 4, pos.2 >> 4);
+                                    lines.push(format!("container put {name} x{count} at slot {slot}"));
+                                }
+                                None => lines.push(format!("unknown item: {name}")),
+                            }
+                        }
+                        _ => {
+                            match w.block_entities.slots_of(pos) {
+                                Some(slots) => {
+                                    let entries: Vec<String> = slots.iter().enumerate()
+                                        .filter(|(_, s)| s.count > 0 && s.item != 0)
+                                        .map(|(i, s)| {
+                                            let name = crate::items::item_registry()
+                                                .name_of(s.item as usize).unwrap_or("air");
+                                            format!("{}:{}x{}", i, name, s.count)
+                                        }).collect();
+                                    lines.push(format!("container {:?} [{}]", pos, entries.join(" ")));
+                                }
+                                None => lines.push(format!("no container at {:?}", pos)),
+                            }
+                        }
+                    }
+                }
+                "furnace" => {
+                    let key = *keys.first().unwrap_or(&0);
+                    let sub = parts.get(1).copied().unwrap_or("show");
+                    match sub {
+                        "put" => {
+                            let slot: i16 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let name = parts.get(3).copied().unwrap_or("air");
+                            let count: u32 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            let item = crate::items::item_registry().id_of(name);
+                            match item {
+                                Some(item) => {
+                                    let stack = if count == 0 {
+                                        crate::inventory::Stack::EMPTY
+                                    } else {
+                                        crate::inventory::Stack::of(item as u32, count)
+                                    };
+                                    let f = w.furnaces.entry(key).or_insert_with(
+                                        || crate::furnace::FurnaceRuntime::new(0));
+                                    let ok = f.set_slot(slot, stack);
+                                    lines.push(format!("furnace put {slot} {name} x{count} -> {ok}"));
+                                }
+                                None => lines.push(format!("unknown item: {name}")),
+                            }
+                        }
+                        "kind" => {
+                            let kind: u8 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            w.furnaces.insert(key, crate::furnace::FurnaceRuntime::new(kind.min(3)));
+                            lines.push(format!("furnace kind {kind}"));
+                        }
+                        "fast" => {
+                            let ticks: u32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(200);
+                            w.fast_forward_furnace(key, ticks.min(20_000));
+                            lines.push(format!("furnace fast {ticks}"));
+                        }
+                        _ => {
+                            let f = w.furnaces.entry(key).or_insert_with(
+                                || crate::furnace::FurnaceRuntime::new(0));
+                            let name = |s: crate::inventory::Stack| {
+                                s.item
+                                    .and_then(|i| crate::items::item_registry().name_of(i as usize))
+                                    .unwrap_or("air")
+                                    .to_string()
+                            };
+                            lines.push(format!(
+                                "furnace kind {} input {}x{} fuel {}x{} output {}x{} burn {} progress {} xp {:.2}",
+                                f.kind, name(f.input), f.input.count,
+                                name(f.fuel), f.fuel.count,
+                                name(f.output), f.output.count,
+                                f.burn_time, f.cook_progress, f.experience
+                            ));
+                        }
+                    }
+                }
+                "craft3" => {
+                    let key = *keys.first().unwrap_or(&0);
+                    let sub = parts.get(1).copied().unwrap_or("show");
+                    match sub {
+                        "put" => {
+                            let slot: i16 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            let name = parts.get(3).copied().unwrap_or("air");
+                            let count: u32 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            let item = crate::items::item_registry().id_of(name);
+                            match item {
+                                Some(item) => {
+                                    let stack = if count == 0 {
+                                        crate::inventory::Stack::EMPTY
+                                    } else {
+                                        crate::inventory::Stack::of(item as u32, count)
+                                    };
+                                    let ok = w.workbenches.entry(key).or_default()
+                                        .set_slot(slot, stack);
+                                    lines.push(format!("craft3 put {slot} {name} x{count} -> {ok}"));
+                                }
+                                None => lines.push(format!("unknown item: {name}")),
+                            }
+                        }
+                        "take" => {
+                            let produced = {
+                                let wb = w.workbenches.entry(key).or_default();
+                                wb.take_result(&crate::inventory::Stack::EMPTY)
+                            };
+                            match produced {
+                                Some((stack, _)) => {
+                                    w.join_inventory(key).add(
+                                        stack.item.expect("result has an item"),
+                                        stack.count - 0,
+                                    );
+                                    lines.push(format!("craft3 take -> x{}", stack.count));
+                                }
+                                None => lines.push("craft3 take -> no result".to_string()),
+                            }
+                        }
+                        _ => {
+                            let wb = w.workbenches.entry(key).or_default();
+                            let name = |s: crate::inventory::Stack| {
+                                s.item
+                                    .and_then(|i| crate::items::item_registry().name_of(i as usize))
+                                    .unwrap_or("air")
+                                    .to_string()
+                            };
+                            let cells: Vec<String> = wb.grid.iter()
+                                .map(|&s| format!("{}x{}", name(s), s.count)).collect();
+                            lines.push(format!(
+                                "craft3 grid [{}] result {} x{}",
+                                cells.join(" "), name(wb.result), wb.result.count
+                            ));
                         }
                     }
                 }

@@ -137,6 +137,22 @@ pub fn eat_properties(vitals: &mut Vitals, nutrition: i32, saturation: f32) {
     add(vitals, nutrition, saturation);
 }
 
+/// 吃一个注册表里的食物（26.3 `Foods.java` / `Items.java` 的真实数值）。
+/// 返回 `false` = 不是食物 / 饥饿已满（原版 `Player#canEat`）。
+pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
+    if !needs_food(vitals) {
+        return false;
+    }
+    let Some(&(_, nutrition, modifier)) = crate::food_data::FOODS
+        .iter()
+        .find(|(id, _, _)| *id == item)
+    else {
+        return false;
+    };
+    eat(vitals, nutrition, modifier);
+    true
+}
+
 /// `FoodData#needsFood`。
 pub fn needs_food(vitals: &Vitals) -> bool {
     vitals.food < MAX_FOOD
@@ -405,6 +421,21 @@ mod tests {
         let mut v = Vitals { game_mode: crate::vitals::GameMode::Creative, ..Vitals::default() };
         cause_exhaustion(&mut v, 10.0);
         assert_eq!(v.exhaustion, 0.0, "abilities.invulnerable blocks it");
+    }
+
+    #[test]
+    fn eating_a_generated_food_item_restores_nutrition_and_saturation() {
+        let mut v = hungry(10, 0.0);
+        let bread = crate::items::item_registry().id_of("bread").unwrap() as u32;
+        assert!(eat_item(&mut v, bread));
+        assert_eq!(v.food, 15, "bread has nutrition 5");
+        assert!((v.saturation - 6.0).abs() < 1e-3, "5 * 0.6 * 2 = 6");
+        // 满饥饿时不能吃
+        let mut full = Vitals::default();
+        assert!(!eat_item(&mut full, bread));
+        // 非食物
+        let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+        assert!(!eat_item(&mut v, dirt));
     }
 
     #[test]

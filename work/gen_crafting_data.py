@@ -54,14 +54,20 @@ def main():
         return out
 
     # ------------------------------------------------------------ recipes --
-    shaped, shapeless = [], []
+    shaped, shapeless, cooking = [], [], []
     skipped = 0
+    COOKING_KINDS = {
+        "minecraft:smelting": 0,
+        "minecraft:blasting": 1,
+        "minecraft:smoking": 2,
+        "minecraft:campfire_cooking": 3,
+    }
     for n in sorted(z.namelist()):
         if not (n.startswith("data/minecraft/recipe/") and n.endswith(".json")):
             continue
         d = json.loads(z.read(n))
         typ = d.get("type")
-        if typ not in ("minecraft:crafting_shaped", "minecraft:crafting_shapeless"):
+        if typ not in ("minecraft:crafting_shaped", "minecraft:crafting_shapeless")                 and typ not in COOKING_KINDS:
             continue
         result = d.get("result")
         if not isinstance(result, dict) or "id" not in result:
@@ -72,6 +78,17 @@ def main():
             skipped += 1
             continue
         count = int(result.get("count", 1))
+
+        if typ in COOKING_KINDS:
+            group = candidates(d.get("ingredient", []))
+            if not group:
+                skipped += 1
+                continue
+            cooking.append((
+                COOKING_KINDS[typ], group, ids[rid], count,
+                int(d.get("cookingtime", 200)), float(d.get("experience", 0.0)),
+            ))
+            continue
 
         def candidates(entry):
             """Always return a sorted list of item registry ids."""
@@ -146,6 +163,9 @@ def main():
     shapeless_rows = []
     for groups, rid, count in shapeless:
         shapeless_rows.append(([intern(g) for g in groups], rid, count))
+    cooking_rows = []
+    for kind, group, rid, count, time, xp in cooking:
+        cooking_rows.append((kind, intern(group), rid, count, time, xp))
 
     # -------------------------------------------------------------- emit ---
     lines = [
@@ -179,10 +199,32 @@ def main():
     for groups, rid, count in shapeless_rows:
         lines.append("    ShapelessRecipe { ingredients: &[%s], result: %d, count: %d },"
                      % (", ".join(str(x) for x in groups), rid, count))
+    lines += ["];", "",
+              "/// `minecraft:smelting` / `blasting` / `smoking` / `campfire_cooking`.",
+              "#[derive(Debug, Clone, Copy)]", "pub struct CookingRecipe {",
+              "    pub kind: u8,", "    pub ingredient: u16,",
+              "    pub result: u32,", "    pub count: u32,",
+              "    pub cooking_time: u32,", "    pub experience: f32,", "}",
+              "pub static COOKING: &[CookingRecipe] = &["]
+    for kind, group, rid, count, time, xp in cooking_rows:
+        lines.append("    CookingRecipe { kind: %d, ingredient: %d, result: %d, count: %d, cooking_time: %d, experience: %s },"
+                     % (kind, group, rid, count, time, repr(xp)))
+    lines += ["];", "",
+              "/// `CookingFuel` 组件的有界子集（26.3 把燃料值做成 datapack 组件，",
+              "/// 这里取原版常见值；(item_id, burn_ticks)）。",
+              "pub static FUELS: &[(u32, u32)] = &["]
+    FUELS = {
+        "coal": 1600, "charcoal": 1600, "oak_planks": 300, "spruce_planks": 300,
+        "oak_log": 300, "stick": 100, "blaze_rod": 2400, "lava_bucket": 20000,
+        "dried_kelp_block": 4000, "bamboo": 50,
+    }
+    for name, ticks in FUELS.items():
+        if name in ids:
+            lines.append("    (%d, %d), // %s" % (ids[name], ticks, name))
     lines += ["];", ""]
     open(OUT, "w", encoding="utf-8").write("\n".join(lines))
-    print("shaped=%d shapeless=%d cell_sets=%d skipped=%d -> %s"
-          % (len(shaped), len(shapeless), len(order), skipped, OUT))
+    print("shaped=%d shapeless=%d cooking=%d cell_sets=%d skipped=%d -> %s"
+          % (len(shaped), len(shapeless), len(cooking), len(order), skipped, OUT))
 
 
 if __name__ == "__main__":

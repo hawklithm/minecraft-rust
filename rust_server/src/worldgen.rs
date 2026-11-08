@@ -833,7 +833,20 @@ impl WorldChunk {
             seed,
             sections,
             heightmaps,
-            block_entities: Vec::new(),
+            // E82: 从盘里恢复方块实体（含容器的 `Items` 数据）。
+            block_entities: nbt
+                .block_entities
+                .iter()
+                .filter_map(|be| {
+                    let id = be.get_string("id")?.to_string();
+                    let x = be.get_int("x")?;
+                    let y = be.get_int("y")?;
+                    let z = be.get_int("z")?;
+                    Some(crate::feature_placement::BlockEntity {
+                        x, y, z, id, data: be.clone(),
+                    })
+                })
+                .collect(),
         })
     }
 

@@ -452,6 +452,12 @@ pub struct BlockWorld {
     restored_pose: std::collections::BTreeMap<u64, ((f64, f64, f64), (f32, f32))>,
     /// E80 (M2-1): 每个玩家背包里的 2×2 合成格运行时。
     pub crafting: std::collections::BTreeMap<u64, crate::crafting::CraftingRuntime>,
+    /// E81 (M2-2): 工作台 3×3 运行时。
+    pub workbenches: std::collections::BTreeMap<u64, crate::crafting::WorkbenchRuntime>,
+    /// E81: 熔炉/高炉/烟熏运行时（调试面一人一炉）。
+    pub furnaces: std::collections::BTreeMap<u64, crate::furnace::FurnaceRuntime>,
+    /// E81: 待广播的 CB 20 `container_set_data`。
+    pub pending_furnace_data: Vec<(u8, u16, u16)>,
     /// E77 (M1-5): 世界难度 —— 饥饿结算与饿伤阈值都依赖它。
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION`（默认 true）。
@@ -501,6 +507,9 @@ impl BlockWorld {
             pending_rotation: None,
             restored_pose: std::collections::BTreeMap::new(),
             crafting: std::collections::BTreeMap::new(),
+            workbenches: std::collections::BTreeMap::new(),
+            furnaces: std::collections::BTreeMap::new(),
+            pending_furnace_data: Vec::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
         }
@@ -648,6 +657,7 @@ impl BlockWorld {
             // E77: 每个世界 tick 都要跑一遍 `FoodData#tick`（原版由
             // `ServerPlayer#doTick` 每 tick 调一次，不分 20 Hz 闸门之外）。
             self.tick_all_food();
+            self.tick_all_furnaces();
             let mut seed = self.weather_seed;
             let events = self.weather.tick(|bound| {
                 // 简单 LCG，只用于重掷天气时长（不参与任何判定断言）
@@ -727,6 +737,103 @@ impl BlockWorld {
     pub fn cause_exhaustion(&mut self, key: u64, amount: f32) {
         if let Some(vitals) = self.vitals.get_mut(&key) {
             crate::food::cause_exhaustion(vitals, amount);
+        }
+    }
+
+    /// E82: 标记一个区块为脏（容器内容变化时由调试面调用）。
+    pub fn mark_chunk_dirty(&mut self, cx: i32, cz: i32) {
+        self.dirty_chunks.insert((cx, cz));
+    }
+
+    /// E82: 把运行时容器槽写进区块的方块实体 `data.Items`。
+    fn embed_container_items(&self, chunk: &mut crate::worldgen::WorldChunk) {
+        for be in chunk.block_entities.iter_mut() {
+            let pos = (be.x, be.y, be.z);
+            let Some(slots) = self.block_entities.slots_of(pos) else { continue };
+            let mut items = Vec::new();
+            for (index, stack) in slots.iter().enumerate() {
+                if stack.count == 0 || stack.item == 0 {
+                    continue;
+                }
+                let mut entry = crate::nbt::Compound::new();
+                entry.put_byte("Slot", index as i8);
+                let name = crate::items::item_registry()
+                    .name_of(stack.item as usize)
+                    .unwrap_or("air");
+                entry.put_string("id", &format!("minecraft:{name}"));
+                entry.put_int("count", stack.count as i32);
+                items.push(crate::nbt::Tag::Compound(entry));
+            }
+            be.data.put_list("Items", items);
+        }
+    }
+
+    /// E82: 从区块 NBT 里读回容器槽（原版 `ItemStackWithSlot` 的简化形态）。
+    fn container_items_from_chunk(
+        chunk: &crate::worldgen::WorldChunk,
+    ) -> Vec<(Pos, Vec<crate::block_entities::ItemStack>)> {
+        let mut out = Vec::new();
+        for be in &chunk.block_entities {
+            let Some(list) = be.data.get_list("Items") else { continue };
+            let mut slots = vec![
+                crate::block_entities::ItemStack { item: 0, count: 0 };
+                if be.id.contains("hopper") { 5 } else { 27 }
+            ];
+            for tag in list {
+                let crate::nbt::Tag::Compound(entry) = tag else { continue };
+                let slot = match entry.get("Slot") {
+                    Some(crate::nbt::Tag::Byte(v)) => *v as usize,
+                    Some(crate::nbt::Tag::Int(v)) => *v as usize,
+                    _ => continue,
+                };
+                let Some(crate::nbt::Tag::String(id)) = entry.get("id") else { continue };
+                let path = id.split(':').nth(1).unwrap_or(id.as_str());
+                let Some(item) = crate::items::item_registry().id_of(path) else { continue };
+                let count = match entry.get("count") {
+                    Some(crate::nbt::Tag::Int(v)) => (*v).max(0) as u32,
+                    _ => 1,
+                };
+                if slot < slots.len() {
+                    slots[slot] = crate::block_entities::ItemStack { item: item as u32, count };
+                }
+            }
+            out.push(((be.x, be.y, be.z), slots));
+        }
+        out
+    }
+
+    /// E81: 推进所有非空熔炉一个 20 TPS tick；属性变化排队发 CB 20。
+    fn tick_all_furnaces(&mut self) {
+        for furnace in self.furnaces.values_mut() {
+            let before = furnace.properties();
+            let event = furnace.tick();
+            if event.slots_changed || event.produced {
+                let after = furnace.properties();
+                if after[2] != before[2] || after[0] != before[0] {
+                    self.pending_furnace_data.push((14, 2, after[2]));
+                    self.pending_furnace_data.push((14, 0, after[0]));
+                }
+            }
+        }
+        // 队列不能无限增长（属性包只是 UI 反馈，丢了不影响状态）。
+        if self.pending_furnace_data.len() > 64 {
+            self.pending_furnace_data.drain(..self.pending_furnace_data.len() - 64);
+        }
+    }
+
+    pub fn take_furnace_data(&mut self) -> Vec<(u8, u16, u16)> {
+        std::mem::take(&mut self.pending_furnace_data)
+    }
+
+    /// E81: 手动推进熔炉 N 个 tick（探针用，避免等 10 秒）。
+    pub fn fast_forward_furnace(&mut self, key: u64, ticks: u32) {
+        if let Some(f) = self.furnaces.get_mut(&key) {
+            for _ in 0..ticks {
+                let event = f.tick();
+                if event.produced {
+                    self.pending_furnace_data.push((14, 2, 0));
+                }
+            }
         }
     }
 
@@ -1298,7 +1405,20 @@ impl BlockWorld {
         if !self.chunks.contains_key(&(cx, cz)) {
             let stored = self.storage.as_mut().and_then(|s| s.load_chunk(cx, cz));
             let chunk = stored.unwrap_or_else(|| generate_chunk(cx, cz, self.seed));
+            // E82: 从方块实体的 `Items` 恢复箱子/漏斗内容。
+            let restored = Self::container_items_from_chunk(&chunk);
             self.chunks.insert((cx, cz), chunk);
+            for (pos, slots) in restored {
+                self.block_entities.ensure_container(
+                    pos,
+                    if slots.len() <= 5 {
+                        crate::block_entities::ContainerKind::Hopper
+                    } else {
+                        crate::block_entities::ContainerKind::Chest
+                    },
+                );
+                self.block_entities.set_slots(pos, &slots);
+            }
             self.dirty_chunks.insert((cx, cz));
         }
         self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted")
@@ -1311,12 +1431,20 @@ impl BlockWorld {
 
     /// E65: write every dirty chunk + `level.dat`, then flush region images.
     pub fn save_world(&mut self) -> Result<(), String> {
-        let Some(storage) = self.storage.as_mut() else { return Ok(()) };
         let keys: Vec<(i32, i32)> = self.dirty_chunks.iter().copied().collect();
-        for (cx, cz) in keys {
+        // E82: 先把运行时容器内容嵌进区块快照，再拿 `&mut self.storage`
+        // （否则与 `&self` 借用冲突）。
+        let mut snapshots = Vec::with_capacity(keys.len());
+        for &(cx, cz) in &keys {
             if let Some(chunk) = self.chunks.get(&(cx, cz)) {
-                storage.save_chunk(chunk)?;
+                let mut copy = chunk.clone();
+                self.embed_container_items(&mut copy);
+                snapshots.push(copy);
             }
+        }
+        let Some(storage) = self.storage.as_mut() else { return Ok(()) };
+        for chunk in &snapshots {
+            storage.save_chunk(chunk)?;
         }
         storage.level.seed = self.seed as i64;
         // E76: 时钟/天气一起落盘

@@ -1,0 +1,321 @@
+//! 烧炼运行时（M2-2）：`AbstractFurnaceBlockEntity#serverTick` 的服务端镜像。
+//!
+//! 数据来自 `crafting_data.rs` 的 `COOKING`（jar 内 116 条 smelting/blasting/
+//! smoking/campfire 配方）与 `FUELS`（26.3 `CookingFuel` 组件的有界子集）。
+//!
+//! 取证（`work/jadx-out/sources`）：
+//! - `AbstractFurnaceBlockEntity#serverTick`：燃烧倒计时 → 燃料消耗 →
+//!   `cookProgress++` → 到 `cookingTime` 产出并 `shrink(1)` 输入 →
+//!   没有可烧物时进度按 2/tick 回落。
+//! - `AbstractCookingRecipe#getCookingTime`；高炉/烟熏是熔炉的 1/2 时间
+//!   （`AbstractCookingRecipe` 的 `speedMultiplier`，这里按 kind 折算）。
+//! - `ClientboundContainerSetDataPacket`（CB 20）=
+//!   `[u8 containerId][u16 property][u16 value]`；熔炉 property 0 = 火焰、
+//!   1 = 最大燃烧时长、2 = 进度、3 = 总时长。
+//!
+//! 边界：没有真正的方块实体菜单交互（用 RCON 调试面驱动），没有配方书、
+//! 没有经验球实体（经验只累计在运行时里）、没有燃料的容器桶返还。
+
+use crate::crafting_data::{CELL_SETS, COOKING, FUELS};
+use crate::inventory::Stack;
+
+pub const SMELTING: u8 = 0;
+pub const BLASTING: u8 = 1;
+pub const SMOKING: u8 = 2;
+pub const CAMPFIRE: u8 = 3;
+
+/// 熔炉菜单槽：0 输入、1 燃料、2 输出。
+pub const SLOT_INPUT: i16 = 0;
+pub const SLOT_FUEL: i16 = 1;
+pub const SLOT_OUTPUT: i16 = 2;
+
+/// 本次 tick 之后要广播的变化。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FurnaceEvent {
+    pub slots_changed: bool,
+    /// 累计产出的经验（原版在取出产物时给玩家）。
+    pub experience_gained: f32,
+    pub produced: bool,
+}
+
+/// 查一条配方（只看输入物品与炉型；`kind=3` 营火也用 smelting 数据兜底）。
+pub fn recipe_for(kind: u8, input: u32) -> Option<&'static crate::crafting_data::CookingRecipe> {
+    COOKING.iter().find(|r| {
+        (r.kind == kind || (kind == CAMPFIRE && r.kind == SMELTING))
+            && CELL_SETS
+                .get(r.ingredient as usize)
+                .map_or(false, |set| set.contains(&input))
+    })
+}
+
+/// 26.3 `CookingFuel` 组件的燃烧时长（tick）。
+pub fn fuel_ticks(item: u32) -> Option<u32> {
+    FUELS.iter().find(|(id, _)| *id == item).map(|(_, ticks)| *ticks)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FurnaceRuntime {
+    /// 0 smelting / 1 blasting / 2 smoking / 3 campfire。
+    pub kind: u8,
+    pub input: Stack,
+    pub fuel: Stack,
+    pub output: Stack,
+    /// 剩余燃烧 tick。
+    pub burn_time: u32,
+    /// 当前燃料的总时长（CB 20 property 1）。
+    pub burn_duration: u32,
+    pub cook_progress: u32,
+    /// 尚未领取的经验。
+    pub experience: f32,
+}
+
+impl FurnaceRuntime {
+    pub fn new(kind: u8) -> Self {
+        FurnaceRuntime {
+            kind,
+            input: Stack::EMPTY,
+            fuel: Stack::EMPTY,
+            output: Stack::EMPTY,
+            burn_time: 0,
+            burn_duration: 0,
+            cook_progress: 0,
+            experience: 0.0,
+        }
+    }
+
+    pub fn set_slot(&mut self, slot: i16, stack: Stack) -> bool {
+        let target = match slot {
+            SLOT_INPUT => &mut self.input,
+            SLOT_FUEL => &mut self.fuel,
+            SLOT_OUTPUT => &mut self.output,
+            _ => return false,
+        };
+        let changed = *target != stack;
+        *target = stack;
+        changed
+    }
+
+    pub fn menu_stack(&self, slot: i16) -> Option<Stack> {
+        match slot {
+            SLOT_INPUT => Some(self.input),
+            SLOT_FUEL => Some(self.fuel),
+            SLOT_OUTPUT => Some(self.output),
+            _ => None,
+        }
+    }
+
+    /// 该炉子当前能不能继续烧（输入有配方、输出槽放得下）。
+    fn can_cook(&self) -> Option<(&'static crate::crafting_data::CookingRecipe, u32)> {
+        let input = self.input.item?;
+        let recipe = recipe_for(self.kind, input)?;
+        let count = recipe.count;
+        if !self.output.is_empty()
+            && (self.output.item != Some(recipe.result)
+                || self.output.count + count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
+        {
+            return None;
+        }
+        // 高炉/烟熏/营火在原版里是半时长（`speedMultiplier = 2`）。
+        let time = if self.kind == SMELTING {
+            recipe.cooking_time
+        } else {
+            (recipe.cooking_time / 2).max(1)
+        };
+        Some((recipe, time))
+    }
+
+    /// 一个 20 TPS tick。
+    pub fn tick(&mut self) -> FurnaceEvent {
+        let mut event = FurnaceEvent::default();
+        let before = (self.input, self.fuel, self.output);
+
+        if self.burn_time > 0 {
+            self.burn_time -= 1;
+        }
+        let cookable = self.can_cook();
+
+        if cookable.is_some() && self.burn_time == 0 {
+            if let Some(ticks) = self.fuel.item.and_then(fuel_ticks) {
+                if !self.fuel.is_empty() {
+                    self.fuel.count = self.fuel.count.saturating_sub(1);
+                    if self.fuel.count == 0 {
+                        self.fuel = Stack::EMPTY;
+                    }
+                    self.burn_time = ticks;
+                    self.burn_duration = ticks;
+                }
+            }
+        }
+
+        if let Some((recipe, total)) = cookable {
+            if self.burn_time > 0 {
+                self.cook_progress += 1;
+                if self.cook_progress >= total {
+                    self.input.count = self.input.count.saturating_sub(1);
+                    if self.input.count == 0 {
+                        self.input = Stack::EMPTY;
+                    }
+                    let produced = Stack::of(
+                        recipe.result,
+                        recipe.count + self.output.count,
+                    );
+                    self.output = produced;
+                    self.experience += recipe.experience;
+                    self.cook_progress = 0;
+                    event.produced = true;
+                }
+            } else if self.cook_progress > 0 {
+                self.cook_progress = self.cook_progress.saturating_sub(2);
+            }
+        } else if self.cook_progress > 0 {
+            self.cook_progress = self.cook_progress.saturating_sub(2);
+        }
+
+        if (self.input, self.fuel, self.output) != before {
+            event.slots_changed = true;
+        }
+        event
+    }
+
+    /// 领取累计经验（原版 `AbstractFurnaceBlockEntity#createExperience`）。
+    pub fn take_experience(&mut self) -> f32 {
+        let total = self.experience;
+        self.experience = 0.0;
+        total
+    }
+
+    /// CB 20 的四个属性：火焰剩余、最大燃烧、进度、总时长。
+    pub fn properties(&self) -> [u16; 4] {
+        let total = self
+            .input
+            .item
+            .and_then(|i| recipe_for(self.kind, i))
+            .map(|r| {
+                if self.kind == SMELTING { r.cooking_time } else { (r.cooking_time / 2).max(1) }
+            })
+            .unwrap_or(200) as u16;
+        [
+            self.burn_time.min(u16::MAX as u32) as u16,
+            self.burn_duration.min(u16::MAX as u32) as u16,
+            self.cook_progress.min(u16::MAX as u32) as u16,
+            total,
+        ]
+    }
+}
+
+/// CB 20 `container_set_data`。
+pub fn encode_container_set_data(container_id: u8, property: u16, value: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.push(container_id);
+    out.extend_from_slice(&property.to_be_bytes());
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).expect(name) as u32
+    }
+    fn s(name: &str, count: u32) -> Stack {
+        Stack::of(id(name), count)
+    }
+
+    #[test]
+    fn smelting_raw_iron_produces_an_ingot() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        assert!(recipe_for(SMELTING, id("raw_iron")).is_some());
+        let recipe = recipe_for(SMELTING, id("raw_iron")).unwrap();
+        let total = recipe.cooking_time;
+        for _ in 0..total {
+            f.tick();
+        }
+        assert_eq!(f.output.item, Some(id("iron_ingot")));
+        assert_eq!(f.output.count, 1);
+        assert!(f.input.is_empty());
+        assert!(f.experience > 0.0, "smelting awards experience");
+    }
+
+    #[test]
+    fn a_furnace_without_fuel_never_cooks() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        for _ in 0..400 {
+            f.tick();
+        }
+        assert!(f.output.is_empty());
+        assert_eq!(f.cook_progress, 0);
+    }
+
+    #[test]
+    fn fuel_is_consumed_once_per_burn_cycle() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("coal", 2));
+        f.tick();
+        assert_eq!(f.fuel.count, 1);
+        // 原版顺序：先倒计时（此时 0），再点火 → 本 tick 结束仍是满时长。
+        assert_eq!(f.burn_time, 1600);
+        assert_eq!(f.burn_duration, fuel_ticks(id("coal")).unwrap());
+    }
+
+    #[test]
+    fn a_blast_furnace_cooks_twice_as_fast() {
+        let mut normal = FurnaceRuntime::new(SMELTING);
+        let mut blast = FurnaceRuntime::new(BLASTING);
+        for f in [&mut normal, &mut blast] {
+            f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+            f.set_slot(SLOT_FUEL, s("coal", 1));
+        }
+        let half = recipe_for(SMELTING, id("raw_iron")).unwrap().cooking_time / 2;
+        for _ in 0..half {
+            normal.tick();
+            blast.tick();
+        }
+        assert!(normal.output.is_empty());
+        assert_eq!(blast.output.item, Some(id("iron_ingot")));
+    }
+
+    #[test]
+    fn a_full_output_slot_stops_the_furnace() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        f.set_slot(SLOT_OUTPUT, s("iron_ingot", 64));
+        for _ in 0..400 {
+            f.tick();
+        }
+        assert_eq!(f.output.count, 64);
+        assert_eq!(f.input.count, 1, "input untouched while output is full");
+    }
+
+    #[test]
+    fn experience_can_be_claimed_once() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        for _ in 0..recipe_for(SMELTING, id("raw_iron")).unwrap().cooking_time {
+            f.tick();
+        }
+        assert!(f.take_experience() > 0.0);
+        assert_eq!(f.take_experience(), 0.0);
+    }
+
+    #[test]
+    fn container_set_data_is_five_bytes() {
+        let payload = encode_container_set_data(1, 2, 137);
+        assert_eq!(payload, vec![1, 0, 2, 0, 137]);
+    }
+
+    #[test]
+    fn the_cooking_table_and_fuels_are_loaded() {
+        assert!(COOKING.len() >= 100);
+        assert!(FUELS.len() >= 8);
+        assert_eq!(fuel_ticks(id("coal")), Some(1600));
+        assert_eq!(fuel_ticks(id("dirt")), None);
+    }
+}

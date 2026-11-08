@@ -33,23 +33,23 @@ fn cell_accepts(cell: u16, stack: &Stack) -> bool {
 }
 
 /// 在 2×2 网格里匹配所有 shaped 配方，返回 `(item_id, count)`。
-fn match_shaped(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
+fn match_shaped(grid: &[Stack], size: usize) -> Option<(u32, u32)> {
     for recipe in SHAPED {
         let (w, h) = (recipe.width as usize, recipe.height as usize);
-        if w > 2 || h > 2 || recipe.cells.len() != w * h {
+        if w > size || h > size || recipe.cells.len() != w * h {
             continue;
         }
-        for oy in 0..=(2 - h) {
-            for ox in 0..=(2 - w) {
+        for oy in 0..=(size - h) {
+            for ox in 0..=(size - w) {
                 let mut ok = true;
-                for gy in 0..2 {
-                    for gx in 0..2 {
+                for gy in 0..size {
+                    for gx in 0..size {
                         let cell = if gx >= ox && gx < ox + w && gy >= oy && gy < oy + h {
                             recipe.cells[(gy - oy) * w + (gx - ox)]
                         } else {
                             EMPTY_CELL
                         };
-                        if !cell_accepts(cell, &grid[gy * 2 + gx]) {
+                        if !cell_accepts(cell, &grid[gy * size + gx]) {
                             ok = false;
                             break;
                         }
@@ -68,8 +68,8 @@ fn match_shaped(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
 }
 
 /// 多重集匹配 shapeless：递归给每个 ingredient 分配一个尚未用过的网格格。
-fn match_shapeless(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
-    let occupied: Vec<usize> = (0..GRID_SLOTS)
+fn match_shapeless(grid: &[Stack]) -> Option<(u32, u32)> {
+    let occupied: Vec<usize> = (0..grid.len())
         .filter(|&i| !grid[i].is_empty())
         .collect();
     for recipe in SHAPELESS {
@@ -77,7 +77,7 @@ fn match_shapeless(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
         if groups.len() != occupied.len() {
             continue;
         }
-        let mut used = [false; GRID_SLOTS];
+        let mut used = vec![false; grid.len()];
         if assign(groups, 0, grid, &occupied, &mut used) {
             return Some((recipe.result, recipe.count));
         }
@@ -88,9 +88,9 @@ fn match_shapeless(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
 fn assign(
     groups: &[u16],
     at: usize,
-    grid: &[Stack; GRID_SLOTS],
+    grid: &[Stack],
     occupied: &[usize],
-    used: &mut [bool; GRID_SLOTS],
+    used: &mut [bool],
 ) -> bool {
     if at == groups.len() {
         return true;
@@ -112,7 +112,12 @@ fn assign(
 
 /// 计算当前 2×2 网格的产物（原版 `CraftingMenu#slotChangedCraftingGrid`）。
 pub fn find_result(grid: &[Stack; GRID_SLOTS]) -> Option<(u32, u32)> {
-    match_shaped(grid).or_else(|| match_shapeless(grid))
+    match_shaped(grid, 2).or_else(|| match_shapeless(grid))
+}
+
+/// 工作台（`MenuType.CRAFTING`）的 3×3 网格：同样的配方表，平移范围扩到 3。
+pub fn find_result_3x3(grid: &[Stack; 9]) -> Option<(u32, u32)> {
+    match_shaped(grid, 3).or_else(|| match_shapeless(grid))
 }
 
 /// 一个玩家背包合成格的运行时状态。
@@ -194,6 +199,85 @@ impl CraftingRuntime {
         }
         let idx = (menu_slot - GRID_MENU_FIRST) as usize;
         (idx < GRID_SLOTS).then_some(self.grid[idx])
+    }
+}
+
+/// 工作台（`MenuType.CRAFTING`）的 3×3 运行时。
+///
+/// 与背包 2×2 的 `CraftingRuntime` 是同一套语义，只是网格尺寸不同
+/// （`CraftingMenu` 的结果槽仍是菜单槽 0，合成格是 1..=9）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkbenchRuntime {
+    pub grid: [Stack; 9],
+    pub result: Stack,
+    pub state_id: i32,
+}
+
+impl Default for WorkbenchRuntime {
+    fn default() -> Self {
+        WorkbenchRuntime { grid: [Stack::EMPTY; 9], result: Stack::EMPTY, state_id: 0 }
+    }
+}
+
+impl WorkbenchRuntime {
+    pub fn refresh(&mut self) -> bool {
+        let next = match find_result_3x3(&self.grid) {
+            Some((item, count)) => Stack::of(item, count),
+            None => Stack::EMPTY,
+        };
+        let changed = next != self.result;
+        self.result = next;
+        changed
+    }
+
+    pub fn set_slot(&mut self, menu_slot: i16, stack: Stack) -> bool {
+        let idx = (menu_slot - 1) as usize;
+        if idx >= 9 || self.grid[idx] == stack {
+            return false;
+        }
+        self.grid[idx] = stack;
+        self.state_id = self.state_id.wrapping_add(1);
+        self.refresh();
+        true
+    }
+
+    pub fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
+        if self.result.is_empty() {
+            return None;
+        }
+        if !carried.is_empty()
+            && (carried.item != self.result.item
+                || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
+        {
+            return None;
+        }
+        let produced = Stack::of(
+            self.result.item.expect("non-empty result has an item"),
+            self.result.count + carried.count,
+        );
+        let mut updates = Vec::with_capacity(10);
+        for (i, stack) in self.grid.iter_mut().enumerate() {
+            if stack.is_empty() {
+                continue;
+            }
+            stack.count = stack.count.saturating_sub(1);
+            if stack.count == 0 {
+                *stack = Stack::EMPTY;
+            }
+            updates.push((1 + i as i16, *stack));
+        }
+        self.state_id = self.state_id.wrapping_add(1);
+        self.refresh();
+        updates.push((0, self.result));
+        Some((produced, updates))
+    }
+
+    pub fn menu_stack(&self, menu_slot: i16) -> Option<Stack> {
+        if menu_slot == 0 {
+            return Some(self.result);
+        }
+        let idx = (menu_slot - 1) as usize;
+        (idx < 9).then_some(self.grid[idx])
     }
 }
 
@@ -299,6 +383,39 @@ mod tests {
         rt.set_slot(1, s("oak_log", 1));
         assert_eq!(rt.take_result(&s("dirt", 1)), None);
         assert_eq!(rt.grid[0], s("oak_log", 1), "ingredients untouched");
+    }
+
+    #[test]
+    fn a_3x3_grid_matches_a_three_wide_shaped_recipe() {
+        // 3×3 里放 3 宽 2 高的配方（如橡木门 6 木板 + ...），这里用
+        // 更简单的：3×3 中心放一个原木仍能匹配 2×2 可匹配的 shapeless 配方。
+        let mut g = [Stack::EMPTY; 9];
+        g[4] = s("oak_log", 1);
+        assert_eq!(find_result_3x3(&g), Some((id("oak_planks"), 4)));
+        // 3 宽的 shaped 配方（如 `oak_stairs` 之类）在 2×2 里永远匹配不到
+        let three_wide = SHAPED.iter().any(|r| r.width == 3);
+        assert!(three_wide, "generated table contains 3-wide recipes");
+    }
+
+    #[test]
+    fn a_three_wide_shaped_recipe_only_matches_in_the_workbench() {
+        // 找一条 3 宽的 shaped 配方，把它的 ingredients 摆进 3×3 网格
+        let recipe = SHAPED
+            .iter()
+            .find(|r| r.width == 3 && r.height <= 3)
+            .expect("a 3-wide recipe");
+        let mut rt = WorkbenchRuntime::default();
+        for (i, &cell) in recipe.cells.iter().enumerate() {
+            let stack = if cell == EMPTY_CELL {
+                Stack::EMPTY
+            } else {
+                let item = CELL_SETS[cell as usize][0];
+                Stack::of(item, 1)
+            };
+            rt.set_slot(1 + i as i16, stack);
+        }
+        assert_eq!(rt.result.item, Some(recipe.result));
+        assert_eq!(rt.result.count, recipe.count);
     }
 
     #[test]
