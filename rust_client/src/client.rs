@@ -339,22 +339,42 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     }
     r.configuration_packets = cfg_ids.clone();
 
+    // E89 (M6-6)：进入 play 阶段要发 **SB 39 `player_loaded`**（`[empty]`）。
+    // 原版 `handleAcceptPlayerLoad` → `markClientLoaded()`；不发的话服务端
+    // 一直认为客户端还没加载完，一个区块包都不会推。
+    if r.finish_configuration {
+        // 实测序号（`work/probe_sb_table.py` 打原版服务端得到
+        // `work/sb_table_vanilla.tsv`）：player_loaded = **44**，不是 39
+        // （39 在 26.3 是 place_recipe，发过去原版直接解码失败断线）。
+        let _ = conn.send(44, &[]).await;
+    }
+
     // Game phase: login first batch (CB 46/88/66) then chunk batch + entities.
     let mut first_batch = None;
     let mut login_id: u32 = 0;
     let mut spawn_id: u32 = 0;
     let mut pinfo_id: u32 = 0;
-    for _ in 0..200 {
+    // E89: 每批结束回 `SB 11 chunk_batch_received = [f32 期望每 tick 区块数]`，
+    // 否则原版发完第一批就停下来等确认。
+    let desired_chunks_per_tick: f32 = 25.0;
+    let mut batch_chunks: u32 = 0;
+    for _ in 0..800 {
         let (id, payload) = match conn.recv().await {
             Some(x) => x,
             None => break,
         };
+        // 调试：MC_DUMP_IDS=1 时把游戏阶段收到的每个包打出来（探针用来
+        // 校准原版真实包号，平时关掉）。
+        if std::env::var("MC_DUMP_IDS").is_ok() {
+            eprintln!("DUMP id={id} len={}", payload.len());
+        }
         match id {
             46 => login_id = 46,
             88 => spawn_id = 88,
             66 => pinfo_id = 66,
             13 => {
                 r.chunk_batch_start = true;
+                batch_chunks = 0;
             }
             42 => {
                 // level_chunk_with_light: i32 x + i32 z (BE).
@@ -363,12 +383,26 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
                     let cz = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                     r.chunks_received.push((cx, cz));
                     r.chunk_payloads.push(payload.clone());
+                    batch_chunks += 1;
                 }
             }
             12 => {
                 r.chunk_batch_finished = true;
-                if login_id != 0 && spawn_id != 0 && pinfo_id != 0 {
-                    first_batch = Some(LoginFirstBatch { login_id, set_spawn_id: spawn_id, player_info_id: pinfo_id });
+                // 确认这一批（`ClientboundChunkBatchFinishedPacket.batchSize` 是
+                // varint，但确认包只需要期望速率）。
+                let _ = conn
+                    .send(11, &desired_chunks_per_tick.to_be_bytes())
+                    .await;
+                let _ = batch_chunks;
+                if login_id != 0 && spawn_id != 0 && pinfo_id != 0 && first_batch.is_none() {
+                    first_batch = Some(LoginFirstBatch {
+                        login_id,
+                        set_spawn_id: spawn_id,
+                        player_info_id: pinfo_id,
+                    });
+                }
+                // 收到至少一个区块就够用了；否则继续等下一批（上限靠循环次数）。
+                if !r.chunk_payloads.is_empty() {
                     break;
                 }
             }
@@ -550,16 +584,15 @@ mod tests {
 
     #[test]
     fn compression_frame_layout() {
-        // 26.3 compressed content = [varint uncompressed_len][data].
-        // inner (uncompressed) = [varint id][payload]; uncompressed_len = inner.len().
-        // small packet: ulen < threshold -> data = raw inner (no zlib).
+        // 26.3 compressed content = `[varint data_length][data]`；
+        // **data_length == 0 表示未压缩**（E88：旧实现写 inner.len() 是错的）。
         let inner: Vec<u8> = {
             let mut v = Vec::new();
             p::write_varint(&mut v, 3);
             v // id 3, empty payload
         };
         let mut content = Vec::new();
-        p::write_varint(&mut content, inner.len() as u32);
+        p::write_varint(&mut content, 0);
         content.extend_from_slice(&inner);
         let (id, payload) = p::unpack_frame(&content, true, 256).unwrap();
         assert_eq!(id, 3);

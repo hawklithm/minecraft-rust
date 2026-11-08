@@ -258,19 +258,36 @@ mod tests {
 
     #[test]
     fn unpack_frame_compressed_raw_small() {
-        // small packet: inner = [varint id][payload], uncompressed_len = inner.len()
-        // < threshold -> raw, no zlib. content = [varint ulen][inner].
+        // E88 修正后的语义：**data_length == 0 表示未压缩**，原始包紧跟其后。
+        // （旧实现在这里写的是 inner.len()，原版会判 "Badly compressed packet"。）
         let inner: Vec<u8> = {
             let mut v = Vec::new();
             write_varint(&mut v, 3);
             v // id 3, empty payload
         };
         let mut content = Vec::new();
-        write_varint(&mut content, inner.len() as u32);
+        write_varint(&mut content, 0); // 未压缩标记
         content.extend_from_slice(&inner);
         let (id, payload) = unpack_frame(&content, true, 256).unwrap();
         assert_eq!(id, 3);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn unpack_frame_compressed_zlib() {
+        // 超过阈值 → data_length = 真实长度 + zlib 数据。
+        let inner: Vec<u8> = {
+            let mut v = Vec::new();
+            write_varint(&mut v, 42);
+            v.extend_from_slice(&[7u8; 400]);
+            v
+        };
+        let mut content = Vec::new();
+        write_varint(&mut content, inner.len() as u32);
+        content.extend_from_slice(&zlib_deflate(&inner));
+        let (id, payload) = unpack_frame(&content, true, 256).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(payload, vec![7u8; 400]);
     }
 
     #[test]
