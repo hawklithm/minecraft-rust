@@ -787,6 +787,8 @@ async fn configuration_stage(
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
     // E75: CB 68 `player_position` 的递增 teleport id。
     let mut teleport_id: u32 = 0;
+    // E76: 每 20 tick（1 s）发一次空 map 的 set_time（原版 `tickCount % 20`）。
+    let mut last_time_sync = std::time::Instant::now();
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -930,6 +932,36 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(73, &buf).await;
                     }
                 }
+                // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次）。
+                let (time_packet, weather_events) = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_world_at(std::time::Instant::now());
+                    // `/time set|add` → 立刻发一条带 clock 记录的全量同步
+                    // （原版 `ServerClockManager#modifyClock`）；否则每 20 tick
+                    // 发一条空 map（原版 `forceGameTimeSynchronization`）。
+                    let packet = match world.take_time_update() {
+                        Some((game_time, total_ticks, rate)) => {
+                            last_time_sync = std::time::Instant::now();
+                            Some(crate::worldclock::encode_set_time(
+                                game_time,
+                                Some((total_ticks, 0.0, rate)),
+                            ))
+                        }
+                        None if last_time_sync.elapsed().as_millis() >= 1000 => {
+                            last_time_sync = std::time::Instant::now();
+                            Some(crate::worldclock::encode_set_time(world.clock.game_time, None))
+                        }
+                        None => None,
+                    };
+                    (packet, world.take_game_events())
+                };
+                if let Some(packet) = time_packet {
+                    let _ = conn.write_packet_plain(103, &packet).await;
+                }
+                for (event, param) in weather_events {
+                    let payload = crate::worldclock::encode_game_event(event, param);
+                    let _ = conn.write_packet_plain(37, &payload).await;
+                }
                 // E74: damage pipeline output — `damage_event`(24) →
                 // `hurt_animation`(40) → `set_entity_motion`(92), then the
                 // health packet from `sync_vitals` reflects the new value.
@@ -1063,6 +1095,20 @@ async fn configuration_stage(
                     if let Some(held) = held {
                         let _ = conn.write_packet_plain(96, &held).await;
                     }
+                }
+                // E76: 进服发**全量**时钟同步（一个 overworld 条目），对应
+                // `PlayerList#placeNewPlayer` 的 `createFullSyncPacket()`。
+                {
+                    let clock = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.clock
+                    };
+                    let payload = crate::worldclock::encode_set_time(
+                        clock.game_time,
+                        Some((clock.day_time, 0.0, clock.rate())),
+                    );
+                    let _ = conn.write_packet_plain(103, &payload).await;
+                    last_time_sync = std::time::Instant::now();
                 }
                 // E73: the restored vitals go out with the same rule as the
                 // inventory — only when they differ from the client's built-in
@@ -1792,6 +1838,62 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         // E73: player vitals surface (M1-1). The tick loop pushes the change
         // out as CB 59/95/94 on the next 20 Hz step.
+        // E76: `/time` 与 `/weather`（事件进队列，下一 tick 广播 CB 103/37）。
+        "time" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            match parts.get(1).copied() {
+                Some("set") => {
+                    let raw = parts.get(2).copied().unwrap_or("day");
+                    let Some(target) = crate::worldclock::named_time(raw)
+                        .or_else(|| raw.parse::<i64>().ok())
+                    else {
+                        return "Usage: time set <day|noon|night|midnight|ticks>".into();
+                    };
+                    w.set_time(target);
+                    let clock = w.clock;
+                    format!(
+                        "Set the time to {} (phase {}, gameTime {})",
+                        target,
+                        clock.phase(),
+                        clock.game_time
+                    )
+                }
+                Some("add") => {
+                    let ticks: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    w.add_time(ticks);
+                    format!("Added {} ticks (phase {})", ticks, w.clock.phase())
+                }
+                // vanilla `/time query daytime` 打印的就是 `dayTime`
+                _ => format!(
+                    "The time is {} (phase {}, day {}, {}, gameTime {})",
+                    w.clock.day_time,
+                    w.clock.phase(),
+                    w.clock.day_time / crate::worldclock::TICKS_PER_DAY,
+                    if w.clock.is_night() { "night" } else { "day" },
+                    w.clock.game_time
+                ),
+            }
+        }
+        "weather" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let kind = parts.get(1).copied().unwrap_or("clear");
+            let duration: i32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(6000);
+            match kind {
+                "clear" => {
+                    w.set_weather(false, false, duration);
+                    "Weather changed to clear".into()
+                }
+                "rain" => {
+                    w.set_weather(true, false, duration);
+                    "Weather changed to rain".into()
+                }
+                "thunder" => {
+                    w.set_weather(true, true, duration);
+                    "Weather changed to thunder".into()
+                }
+                _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),
+            }
+        }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {

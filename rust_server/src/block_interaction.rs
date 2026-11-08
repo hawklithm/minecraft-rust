@@ -431,6 +431,19 @@ pub struct BlockWorld {
     last_vitals_tick: Option<std::time::Instant>,
     /// E75: 每个玩家的最近死亡点（CB 75 的 `lastDeathLocation`）。
     pub last_death_pos: std::collections::BTreeMap<u64, (i32, i32, i32)>,
+    /// E76: 世界时钟（gameTime + overworld 时钟的 totalTicks）。
+    pub clock: crate::worldclock::WorldClock,
+    /// E76: 天气状态机。
+    pub weather: crate::worldclock::Weather,
+    /// E76: 待广播的 `game_event`(CB 37) 事件。
+    pub pending_game_events: Vec<(u8, f32)>,
+    /// E76: 世界 tick 的 20 Hz 闸门时间戳。
+    last_world_tick: Option<std::time::Instant>,
+    /// E76: 天气重掷用的确定性 RNG 状态。
+    weather_seed: u64,
+    /// E76: `/time set|add` 之后要立刻发一条带 clock 条目的 set_time
+    /// （原版 `ServerClockManager#modifyClock` 的行为）。
+    time_update_pending: bool,
 }
 
 impl BlockWorld {
@@ -466,6 +479,12 @@ impl BlockWorld {
             pending_damage: Vec::new(),
             last_vitals_tick: None,
             last_death_pos: std::collections::BTreeMap::new(),
+            clock: crate::worldclock::WorldClock::default(),
+            weather: crate::worldclock::Weather::default(),
+            pending_game_events: Vec::new(),
+            last_world_tick: None,
+            weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
+            time_update_pending: false,
         }
     }
 
@@ -557,6 +576,68 @@ impl BlockWorld {
             outcome: outcome.clone(),
         });
         Some(outcome)
+    }
+
+    /// E76: 世界 tick（20 Hz 闸门）—— 推进时钟与天气，产出待广播事件。
+    ///
+    /// 返回本次实际推进的 tick 数（用于诊断）。每个连接都会调，靠闸门保证
+    /// 全局只推一次。
+    pub fn tick_world_at(&mut self, now: std::time::Instant) -> u32 {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let Some(mut last) = self.last_world_tick else {
+            self.last_world_tick = Some(now);
+            return 0;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            self.clock.tick();
+            let mut seed = self.weather_seed;
+            let events = self.weather.tick(|bound| {
+                // 简单 LCG，只用于重掷天气时长（不参与任何判定断言）
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32).unsigned_abs() % bound.max(1) as u32) as i32
+            });
+            self.weather_seed = seed;
+            self.pending_game_events.extend(events);
+            last += STEP;
+            ran += 1;
+        }
+        // 落后太多就直接丢掉（否则一次卡顿后每 tick 都要追 4 步）。
+        self.last_world_tick = Some(now);
+        ran
+    }
+
+    /// E76: `/time set <phase>`。
+    pub fn set_time(&mut self, phase: i64) {
+        self.clock.set_phase(phase);
+        self.time_update_pending = true;
+    }
+
+    /// E76: `/time add <ticks>`。
+    pub fn add_time(&mut self, ticks: i64) {
+        self.clock.add_ticks(ticks);
+        self.time_update_pending = true;
+    }
+
+    /// E76: `/weather <clear|rain|thunder> [duration]` —— 事件进队列等广播。
+    pub fn set_weather(&mut self, raining: bool, thundering: bool, ticks: i32) {
+        let events = self.weather.set(raining, thundering, ticks);
+        self.pending_game_events.extend(events);
+    }
+
+    /// E76: `/time set` 之后的即时同步（带一条 overworld clock 记录）。
+    pub fn take_time_update(&mut self) -> Option<(i64, i64, f32)> {
+        if !self.time_update_pending {
+            return None;
+        }
+        self.time_update_pending = false;
+        Some((self.clock.game_time, self.clock.day_time, self.clock.rate()))
+    }
+
+    /// E76: 取走待广播的 `game_event` 事件。
+    pub fn take_game_events(&mut self) -> Vec<(u8, f32)> {
+        std::mem::take(&mut self.pending_game_events)
     }
 
     /// E75: `ServerPlayer#die` 的掉落部分 —— 非 `keepInventory` 时整包掉在原地。
@@ -1000,6 +1081,20 @@ impl BlockWorld {
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
         world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
         world.redstone = crate::redstone_runtime::RedstoneRuntime::new(world.seed);
+        // E76: 时钟/天气从 `level.dat` 恢复（读不到就是默认值：第 0 天白天、晴）。
+        world.clock = crate::worldclock::WorldClock {
+            game_time: storage.level.game_time,
+            day_time: storage.level.day_time,
+            ticking: true,
+        };
+        world.weather = crate::worldclock::Weather {
+            raining: storage.level.raining,
+            thundering: storage.level.thundering,
+            rain_time: storage.level.rain_time.max(1),
+            thunder_time: storage.level.thunder_time.max(1),
+            rain_level: if storage.level.raining { 1.0 } else { 0.0 },
+            thunder_level: if storage.level.thundering { 1.0 } else { 0.0 },
+        };
         world.storage = Some(storage);
         world
     }
@@ -1033,6 +1128,13 @@ impl BlockWorld {
             }
         }
         storage.level.seed = self.seed as i64;
+        // E76: 时钟/天气一起落盘
+        storage.level.day_time = self.clock.day_time;
+        storage.level.game_time = self.clock.game_time;
+        storage.level.raining = self.weather.raining;
+        storage.level.thundering = self.weather.thundering;
+        storage.level.rain_time = self.weather.rain_time.max(0);
+        storage.level.thunder_time = self.weather.thunder_time.max(0);
         storage.flush()?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every player.
@@ -2868,6 +2970,40 @@ mod e71_tests {
         w.set_player_pos(key, (1.0, 64.0, 1.0));
         assert!(w.record_death(key).is_empty());
         assert_eq!(w.death_position(key), Some((1, 64, 1)));
+    }
+
+    #[test]
+    fn the_world_clock_advances_on_the_20hz_gate() {
+        let mut w = BlockWorld::new(42);
+        let t0 = std::time::Instant::now();
+        assert_eq!(w.tick_world_at(t0), 0, "first call only seeds the baseline");
+        // 100 ms → 两 tick
+        assert_eq!(w.tick_world_at(t0 + std::time::Duration::from_millis(100)), 2);
+        assert_eq!(w.clock.game_time, 2);
+        assert_eq!(w.clock.phase(), 2);
+        // 追上限制：一次 1 s 最多补 4 tick
+        assert_eq!(w.tick_world_at(t0 + std::time::Duration::from_millis(1100)), 4);
+        assert_eq!(w.clock.game_time, 6);
+        // 不足 50 ms 不动
+        assert_eq!(w.tick_world_at(t0 + std::time::Duration::from_millis(1120)), 0);
+    }
+
+    #[test]
+    fn set_time_and_weather_queue_the_right_events() {
+        let mut w = BlockWorld::new(42);
+        w.set_time(crate::worldclock::TIME_NIGHT);
+        assert_eq!(w.clock.phase(), crate::worldclock::TIME_NIGHT);
+        assert!(w.clock.is_night());
+
+        // 晴 → 雷雨：START_RAINING(1) + RAIN_LEVEL_CHANGE(7,1.0) + THUNDER(8,1.0)
+        w.set_weather(true, true, 500);
+        let events = w.take_game_events();
+        assert_eq!(events, vec![(1, 0.0), (7, 1.0), (8, 1.0)]);
+        assert!(w.take_game_events().is_empty(), "the queue is drained");
+
+        // 转晴：STOP_RAINING(2) + 两个 level 归零
+        w.set_weather(false, false, 500);
+        assert_eq!(w.take_game_events(), vec![(2, 0.0), (7, 0.0), (8, 0.0)]);
     }
 
     #[test]

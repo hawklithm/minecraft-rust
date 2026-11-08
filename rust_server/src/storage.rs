@@ -47,13 +47,32 @@ pub struct LevelData {
     pub seed: i64,
     pub spawn: (i32, i32),
     pub data_version: i32,
+    /// E76: 时钟 `totalTicks`（单调递增，客户端取 mod 24000 当相位）。
+    pub day_time: i64,
+    /// E76: `gameTime`（与时区无关的单调 tick 计数）。
+    pub game_time: i64,
+    /// E76: 天气状态。
+    pub raining: bool,
+    pub thundering: bool,
+    pub rain_time: i32,
+    pub thunder_time: i32,
 }
 
 impl Default for LevelData {
     /// What a fresh `Generating` level uses: the project's pinned seed 42 and
     /// the vanilla default spawn column (0, 0).
     fn default() -> Self {
-        Self { seed: 42, spawn: (0, 0), data_version: chunk_nbt::DATA_VERSION_26_3 }
+        Self {
+            seed: 42,
+            spawn: (0, 0),
+            data_version: chunk_nbt::DATA_VERSION_26_3,
+            day_time: 0,
+            game_time: 0,
+            raining: false,
+            thundering: false,
+            rain_time: crate::worldclock::RAIN_MIN_TICKS,
+            thunder_time: crate::worldclock::RAIN_MIN_TICKS,
+        }
     }
 }
 
@@ -87,6 +106,14 @@ pub fn level_data_to_nbt(level: &LevelData) -> Compound {
     data.put_int("SpawnZ", level.spawn.1);
     data.put_int("version", LEVEL_VERSION);
     data.put_string("version_name", "26.3");
+    // E76: 时钟与天气。**本仓自定键**（原版 26.3 用 `WorldClocks` 复合标签，
+    // 字段名/编码不同，见 `DayTimeToClockFix`）；读不到就回落默认值。
+    data.put_long("DayTime", level.day_time);
+    data.put_long("GameTime", level.game_time);
+    data.put_bool("raining", level.raining);
+    data.put_bool("thundering", level.thundering);
+    data.put_int("RainTime", level.rain_time);
+    data.put_int("ThunderTime", level.thunder_time);
     data.put_bool("initialized", true);
     let mut gen = Compound::new();
     gen.put_long("seed", level.seed);
@@ -107,6 +134,14 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
     if let Some(v) = data.get_int("DataVersion") {
         level.data_version = v;
     }
+    level.day_time = data.get_long_or("DayTime", 0).max(0);
+    level.game_time = data.get_long_or("GameTime", 0).max(0);
+    level.raining = data.get_bool("raining").unwrap_or(false);
+    level.thundering = data.get_bool("thundering").unwrap_or(false);
+    level.rain_time = data.get_int_or("RainTime", crate::worldclock::RAIN_MIN_TICKS).max(0);
+    level.thunder_time = data
+        .get_int_or("ThunderTime", crate::worldclock::RAIN_MIN_TICKS)
+        .max(0);
     if let (Some(x), Some(z)) = (data.get_int("SpawnX"), data.get_int("SpawnZ")) {
         level.spawn = (x, z);
     }
@@ -511,7 +546,7 @@ mod tests {
 
     #[test]
     fn level_dat_round_trip_keeps_seed_and_spawn() {
-        let level = LevelData { seed: 42, spawn: (3, -7), data_version: chunk_nbt::DATA_VERSION_26_3 };
+        let level = LevelData { seed: 42, spawn: (3, -7), ..LevelData::default() };
         let nbt = level_data_to_nbt(&level);
         assert_eq!(level_data_from_nbt(&nbt), level);
         // Vanilla shape: root has a `Data` compound with the seed nested.
@@ -698,6 +733,49 @@ mod tests {
         assert!(player.inventory.entries().is_empty());
         assert_eq!(player.inventory.selected(), 0);
         assert_eq!(player.vitals, Vitals::default(), "missing keys fall back to vanilla defaults");
+    }
+
+    #[test]
+    fn level_data_round_trips_the_clock_and_weather() {
+        // E76：时钟/天气的 level.dat 键（本仓自定，见 `level_data_to_nbt` 注释）。
+        let mut level = LevelData::default();
+        level.day_time = 24000 + 18000;
+        level.game_time = 123_456;
+        level.raining = true;
+        level.thundering = true;
+        level.rain_time = 4321;
+        level.thunder_time = 987;
+
+        let root = level_data_to_nbt(&level);
+        let Some(Tag::Compound(data)) = root.get("Data") else { panic!("Data compound") };
+        assert_eq!(data.get_long("DayTime"), Some(24000 + 18000));
+        assert_eq!(data.get_long("GameTime"), Some(123_456));
+        assert_eq!(data.get_bool("raining"), Some(true));
+        assert_eq!(data.get_bool("thundering"), Some(true));
+        assert_eq!(data.get_int("RainTime"), Some(4321));
+        assert_eq!(data.get_int("ThunderTime"), Some(987));
+
+        let back = level_data_from_nbt(&root);
+        assert_eq!(back.day_time, 24000 + 18000);
+        assert_eq!(back.game_time, 123_456);
+        assert!(back.raining && back.thundering);
+        assert_eq!(back.rain_time, 4321);
+        assert_eq!(back.thunder_time, 987);
+        assert_eq!(back.seed, level.seed, "seed still round-trips");
+    }
+
+    #[test]
+    fn a_level_dat_without_clock_keys_falls_back_to_defaults() {
+        let mut root = Compound::new();
+        let mut data = Compound::new();
+        data.put_int("DataVersion", 1);
+        data.put_long("seed", 7);
+        root.put_compound("Data", data);
+        let level = level_data_from_nbt(&root);
+        assert_eq!(level.day_time, 0);
+        assert_eq!(level.game_time, 0);
+        assert!(!level.raining && !level.thundering);
+        assert_eq!(level.rain_time, crate::worldclock::RAIN_MIN_TICKS);
     }
 
     #[test]

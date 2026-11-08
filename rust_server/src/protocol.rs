@@ -51,6 +51,20 @@ pub fn read_varint64(buf: &[u8], off: &mut usize) -> u64 {
     result
 }
 
+/// Write a 64-bit varint (`ByteBufCodecs.VAR_LONG`) into `out`.
+pub fn write_varint64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let b = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            out.push(b | 0x80);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+}
+
 /// Write a varint into `out`.
 pub fn write_varint(out: &mut Vec<u8>, mut value: u32) {
     loop {
