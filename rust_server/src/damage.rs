@@ -1,0 +1,563 @@
+//! E74 — 伤害管线（M1-2）：`LivingEntity.hurtServer` 的服务端镜像。
+//!
+//! 在此之前玩家只有「免疫 + 扣血 + 夹 0」（E73 的 `Vitals::hurt`）：
+//! 没有护甲/抗性/吸收，没有无敌帧，没有击退，也没有 `damage_event`(CB 24) /
+//! `hurt_animation`(CB 40)。本模块把这几步补齐，并把纯函数接到
+//! `combat::{damage_after_armor, damage_after_resistance}` 上。
+//!
+//! Vanilla reference points（`work/jadx-out/sources`，26.3）：
+//!  - `LivingEntity#hurtServer`（`:1148-1214`）：死亡/无敌直接 false → 伤害夹 0
+//!    → 冷却分支 → `actuallyHurt` → `broadcastDamageEvent`(CB 24) +
+//!    `indicateDamage`(CB 40) + `dealDefaultKnockback` → 死亡。
+//!  - 冷却（`:1178-1191`）：`damageCooldownTime > 10.0` 且本次伤害 `<= lastHurt`
+//!    → **直接返回 false（不掉血、不发包）**；否则只结算增量
+//!    `damage - lastHurt`。新一次受击把 `lastHurt = damage`、
+//!    `damageCooldownTime = 20`、`hurtDuration = 10`、`hurtTime = 10`。
+//!    冷却每 tick 递减（`ServerPlayer.java:663-664`）。
+//!  - `actuallyHurt`（`:1889-1915`）：`damageAfterMagicAbsorb(damageAfterArmorAbsorb(dmg))`
+//!    → 吸收伤害 `min(dmg2, absorption)` → 剩余扣血，吸收值同时被消耗。
+//!  - 击退（`:1244-1262`）：方向取伤害源坐标（无源则随机抖动），功率 0.4，
+//!    再乘 `1 - KNOCKBACK_RESISTANCE`；新速度 =
+//!    `(vx/2 - dx*power, onGround ? min(0.4, vy/2 + power) : vy, vz/2 - dz*power)`。
+//!  - 受击朝向（`ServerPlayer#indicateDamage` `:2244-2247`）：
+//!    `hurtDir = atan2(zd, xd) * 180/π - yawRot`，CB 40 = `[varint id][f32 hurtDir]`。
+//!  - CB 24 `damage_event`：`[varint entityId][varint damageTypeRegistryId]
+//!    [varint causeId+1][varint directId+1][bool hasPos][3×f64 pos]`
+//!    （`ClientboundDamageEventPacket.java:92-100`，`writeOptionalEntityId` = `id + 1`）。
+//!  - CB 92 `set_entity_motion`：`[varint id][LpVec3]`，LpVec3 = 3×i16，
+//!    定点 `round(v * 4096)`（`ClientboundSetEntityMotionPacket` + `Vec3.LP_STREAM_CODEC`）。
+//!
+//! **有界声明**：
+//! 1. 护甲值来自调用方（目前恒 0：玩家还没有装备槽运行时），抗性等级同理恒 0；
+//!    接上装备/效果后只需改 `DamageContext`，公式不用动。
+//! 2. 盾牌格挡（`applyItemBlocking`）、图腾、头盔耐久、冻结/岩浆额外倍率未做。
+//! 3. 死亡只到 `health == 0`（CB 75 respawn 属 M1-3）。
+//! 4. 生物（mob）还没走这条管线，仍是 S4 的简化伤害。
+
+use crate::combat;
+use crate::protocol as p;
+use crate::vitals::Vitals;
+
+/// `LivingEntity.hurtDuration`（源码固定 10）。
+pub const HURT_DURATION: i32 = 10;
+/// 受击后把 `damageCooldownTime` 置为 20（`LivingEntity.java:1187`）。
+pub const DAMAGE_COOLDOWN: f32 = 20.0;
+/// 冷却闸门：`> 10.0` 才进入「只结算增量」分支（`LivingEntity.java:1178`）。
+pub const COOLDOWN_GATE: f32 = 10.0;
+/// `dealDefaultKnockback` 的功率（`:1259`）。
+pub const KNOCKBACK_POWER: f64 = 0.4;
+/// `Vec3.LP_STREAM_CODEC` 的定点比例。
+pub const LP_SCALE: f64 = 4096.0;
+
+/// 伤害类型注册 id = `combat::DAMAGE_TYPES` 的下标。
+///
+/// vanilla 的 `damage_type` 是 datapack registry，id 由资源路径的**字典序**决定
+/// （`RegistryDataLoader` 用有序 map 读 `data/minecraft/damage_type/*.json`），
+/// 而 `DAMAGE_TYPES` 正是按该顺序生成的（E28 已核对 51 条与 jar 内文件一一对应）。
+pub fn damage_type_id(name: &str) -> Option<u32> {
+    combat::DAMAGE_TYPES.iter().position(|n| *n == name).map(|i| i as u32)
+}
+
+/// 一次伤害的来源。`cause *= 施加者（玩家/生物），`direct` = 直接实体（箭/火球）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DamageSource {
+    pub type_name: &'static str,
+    pub cause_entity: Option<i32>,
+    pub direct_entity: Option<i32>,
+    /// 伤害源坐标（用于击退方向与 `damage_event` 的可选位置）。
+    pub position: Option<(f64, f64, f64)>,
+    pub bypasses_cooldown: bool,
+    pub no_knockback: bool,
+}
+
+impl DamageSource {
+    /// `/hurt` 与饿伤这类无实体来源（`DamageTypes.GENERIC`）。
+    pub fn generic(amount_position: Option<(f64, f64, f64)>) -> Self {
+        DamageSource {
+            type_name: "generic",
+            cause_entity: None,
+            direct_entity: None,
+            position: amount_position,
+            bypasses_cooldown: false,
+            no_knockback: false,
+        }
+    }
+
+    pub fn of_type(type_name: &'static str) -> Self {
+        DamageSource { type_name, ..DamageSource::generic(None) }
+    }
+
+    pub fn damage_type_id(&self) -> u32 {
+        damage_type_id(self.type_name).unwrap_or_else(|| {
+            damage_type_id("generic").expect("generic must exist in DAMAGE_TYPES")
+        })
+    }
+}
+
+/// 受害者的几何与减伤参数。默认值 = 裸装生存玩家。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamageContext {
+    pub pos: (f64, f64, f64),
+    pub velocity: (f64, f64, f64),
+    pub on_ground: bool,
+    /// `Attributes.ARMOR` 之和（目前恒 0）。
+    pub armor: f32,
+    /// `Attributes.ARMOR_TOUGHNESS`。
+    pub armor_toughness: f32,
+    /// `RESISTANCE` 效果等级（amplifier，0 = I 级）。`None` = 身上没有该效果，
+    /// **不能**套 `getDamageAfterMagicAbsorb`（否则 amplifier 0 也会减伤 20%）。
+    pub resistance: Option<u32>,
+    /// `Attributes.KNOCKBACK_RESISTANCE`（0..1）。
+    pub knockback_resistance: f64,
+    /// 受击者的 `yRot`（度）。CB 40 的 `hurtDir` 要减掉它。
+    pub yaw: f32,
+}
+
+impl Default for DamageContext {
+    fn default() -> Self {
+        DamageContext {
+            pos: (0.0, 0.0, 0.0),
+            velocity: (0.0, 0.0, 0.0),
+            on_ground: true,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            resistance: None,
+            knockback_resistance: 0.0,
+            yaw: 0.0,
+        }
+    }
+}
+
+/// 结算结果。`None` = 这次伤害被完全忽略（死亡/无敌/冷却闸门）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DamageOutcome {
+    pub took_full_damage: bool,
+    pub health_lost: f32,
+    pub absorbed: f32,
+    pub knockback: Option<(f64, f64, f64)>,
+    /// CB 40 的 `hurtDir`（度）。
+    pub hurt_yaw: f32,
+    pub died: bool,
+}
+
+/// `RandomSource#nextDouble` 的最小替身（`dealDefaultKnockback` 的退化抖动要用）。
+#[derive(Debug, Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    pub fn next_double(&mut self) -> f64 {
+        // xorshift64*，只为「方向退化时抖一下」，不参与任何数值判定。
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (v >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// `LivingEntity#hurtServer` 的服务端镜像。
+pub fn apply(
+    vitals: &mut Vitals,
+    source: &DamageSource,
+    ctx: &DamageContext,
+    damage: f32,
+    rng: &mut Rng,
+) -> Option<DamageOutcome> {
+    // `isInvulnerableTo || isDeadOrDying` → false
+    if vitals.is_dead() || vitals.abilities().invulnerable {
+        return None;
+    }
+    let mut damage = if damage.is_nan() || damage.is_infinite() {
+        f32::MAX
+    } else {
+        damage.max(0.0)
+    };
+
+    let (took_full_damage, applied) = if vitals.damage_cooldown > COOLDOWN_GATE
+        && !source.bypasses_cooldown
+    {
+        // 冷却窗口内：只有更高伤害才按增量结算
+        if damage <= vitals.last_hurt {
+            return None;
+        }
+        let delta = damage - vitals.last_hurt;
+        vitals.last_hurt = damage;
+        (false, actually_hurt(vitals, ctx, delta))
+    } else {
+        vitals.last_hurt = damage;
+        vitals.damage_cooldown = DAMAGE_COOLDOWN;
+        let applied = actually_hurt(vitals, ctx, damage);
+        vitals.hurt_duration = HURT_DURATION;
+        vitals.hurt_time = HURT_DURATION;
+        (true, applied)
+    };
+
+    let mut outcome = DamageOutcome {
+        took_full_damage,
+        health_lost: applied.0,
+        absorbed: applied.1,
+        knockback: None,
+        hurt_yaw: 0.0,
+        died: vitals.is_dead(),
+    };
+
+    if took_full_damage {
+        if !source.no_knockback {
+            let (dir_x, dir_z) = knockback_direction(source, ctx, rng);
+            let new_velocity = knockback_velocity(ctx, dir_x, dir_z);
+            outcome.knockback = Some(new_velocity);
+            outcome.hurt_yaw = hurt_dir_degrees(dir_x, dir_z, ctx);
+        }
+    }
+    Some(outcome)
+}
+
+/// `actuallyHurt`：护甲 → 抗性 → 吸收 → 扣血。返回 `(实际扣血, 被吸收)`。
+fn actually_hurt(vitals: &mut Vitals, ctx: &DamageContext, damage: f32) -> (f32, f32) {
+    // 两段都要按「有没有该属性/效果」分别判定：护甲 0 跳过 armor 段，
+    // 没有 RESISTANCE 效果跳过抗性段（vanilla 只在 hasEffect 时调用）。
+    let after_armor = if ctx.armor > 0.0 {
+        combat::damage_after_armor(damage, ctx.armor, ctx.armor_toughness)
+    } else {
+        damage
+    };
+    let after_mitigation = match ctx.resistance {
+        Some(amplifier) => combat::damage_after_resistance(after_armor, amplifier),
+        None => after_armor,
+    };
+    // `dmg3 = max(dmg2 - absorption, 0)`，吸收值扣掉被吃掉的那部分
+    let absorbed = after_mitigation.min(vitals.absorption).max(0.0);
+    vitals.absorption = (vitals.absorption - absorbed).max(0.0);
+    let raw_loss = (after_mitigation - absorbed).max(0.0);
+    // `setHealth` 会把血量夹到 [0, maxHealth]，所以真正掉的血不会超过当前血量
+    let health_lost = raw_loss.min(vitals.health);
+    if health_lost > 0.0 {
+        vitals.health = (vitals.health - health_lost).max(0.0);
+    }
+    (health_lost, absorbed)
+}
+
+/// `dealDefaultKnockback` 的方向部分：伤害源坐标减受害者坐标；退化时抖动。
+fn knockback_direction(source: &DamageSource, ctx: &DamageContext, rng: &mut Rng) -> (f64, f64) {
+    let (mut xd, mut zd) = match source.position {
+        Some((x, _, z)) => (x - ctx.pos.0, z - ctx.pos.2),
+        None => (0.0, 0.0),
+    };
+    while xd * xd + zd * zd < 1.0e-5 {
+        xd = (rng.next_double() - rng.next_double()) * 0.01;
+        zd = (rng.next_double() - rng.next_double()) * 0.01;
+    }
+    (xd, zd)
+}
+
+/// `LivingEntity#knockback(0.4, xd, zd, …)` 的新速度（已归一化 + 阻力）。
+fn knockback_velocity(ctx: &DamageContext, xd: f64, zd: f64) -> (f64, f64, f64) {
+    let power = KNOCKBACK_POWER * (1.0 - ctx.knockback_resistance.clamp(0.0, 1.0));
+    if power <= 0.0 {
+        return ctx.velocity;
+    }
+    let len = (xd * xd + zd * zd).sqrt();
+    if len <= 0.0 {
+        return ctx.velocity;
+    }
+    let nx = xd / len * power;
+    let nz = zd / len * power;
+    let vx = ctx.velocity.0 / 2.0 - nx;
+    let vy = if ctx.on_ground {
+        (ctx.velocity.1 / 2.0 + power).min(0.4)
+    } else {
+        ctx.velocity.1
+    };
+    let vz = ctx.velocity.2 / 2.0 - nz;
+    (vx, vy, vz)
+}
+
+/// `ServerPlayer#indicateDamage`（`:2244-2246`）：
+/// `hurtDir = atan2(zd, xd) * 180/π - yRot`（Java 的 `Mth.atan2(y=zd, x=xd)`）。
+pub fn hurt_dir_degrees(xd: f64, zd: f64, ctx: &DamageContext) -> f32 {
+    (zd.atan2(xd).to_degrees() as f32 - ctx.yaw).rem_euclid(360.0)
+}
+
+// ---------------------------------------------------------------------------
+// 编码器
+// ---------------------------------------------------------------------------
+
+/// CB 40 `hurt_animation`：`[varint entityId][f32 hurtDir]`。
+pub fn encode_hurt_animation(entity_id: i32, hurt_yaw: f32) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, entity_id.max(0) as u32);
+    out.extend_from_slice(&hurt_yaw.to_be_bytes());
+    out
+}
+
+/// CB 24 `damage_event`：
+/// `[varint entityId][varint damageTypeId][varint cause+1][varint direct+1][bool][3×f64]`。
+pub fn encode_damage_event(
+    entity_id: i32,
+    source: &DamageSource,
+    source_position: Option<(f64, f64, f64)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, entity_id.max(0) as u32);
+    p::write_varint(&mut out, source.damage_type_id());
+    p::write_varint(&mut out, (source.cause_entity.unwrap_or(-1) + 1).max(0) as u32);
+    p::write_varint(&mut out, (source.direct_entity.unwrap_or(-1) + 1).max(0) as u32);
+    match source_position {
+        Some((x, y, z)) => {
+            out.push(1);
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&y.to_be_bytes());
+            out.extend_from_slice(&z.to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+/// CB 92 `set_entity_motion`：`[varint entityId][3×i16 LpVec3]`（1:4096）。
+pub fn encode_set_entity_motion(entity_id: i32, velocity: (f64, f64, f64)) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, entity_id.max(0) as u32);
+    for value in [velocity.0, velocity.1, velocity.2] {
+        let scaled = (value * LP_SCALE).round();
+        let clamped = scaled.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        out.extend_from_slice(&clamped.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vitals::{GameMode, MAX_HEALTH};
+
+    fn victim() -> Vitals {
+        Vitals::default()
+    }
+
+    #[test]
+    fn damage_type_ids_are_the_registry_order() {
+        assert_eq!(damage_type_id("arrow"), Some(0));
+        assert_eq!(damage_type_id("generic"), Some(18));
+        assert_eq!(damage_type_id("player_attack"), Some(34));
+        assert_eq!(damage_type_id("fall"), Some(10));
+        assert_eq!(damage_type_id("starve"), Some(40));
+        assert_eq!(damage_type_id("nope"), None);
+        // 未知类型回落到 generic，不会 panic
+        assert_eq!(DamageSource { type_name: "nope", ..DamageSource::generic(None) }.damage_type_id(), 18);
+    }
+
+    #[test]
+    fn a_plain_hit_loses_exactly_the_damage() {
+        let mut v = victim();
+        let mut rng = Rng::new(1);
+        let out = apply(&mut v, &DamageSource::generic(Some((0.0, 64.0, 5.0))), &DamageContext::default(), 5.0, &mut rng)
+            .expect("a fresh player must take damage");
+        assert_eq!(out.health_lost, 5.0);
+        assert_eq!(out.absorbed, 0.0);
+        assert!(out.took_full_damage);
+        assert_eq!(v.health, 15.0);
+        // 受击计时器按 vanilla 复位
+        assert_eq!(v.hurt_time, HURT_DURATION);
+        assert_eq!(v.hurt_duration, HURT_DURATION);
+        assert_eq!(v.damage_cooldown, DAMAGE_COOLDOWN);
+        assert_eq!(v.last_hurt, 5.0);
+    }
+
+    #[test]
+    fn cooldown_ignores_a_weaker_second_hit() {
+        let mut v = victim();
+        let mut rng = Rng::new(7);
+        let ctx = DamageContext::default();
+        apply(&mut v, &DamageSource::generic(None), &ctx, 6.0, &mut rng).unwrap();
+        // 同一窗口内更小的伤害：完全不结算（不掉血也不发包）
+        assert!(apply(&mut v, &DamageSource::generic(None), &ctx, 4.0, &mut rng).is_none());
+        assert_eq!(v.health, 14.0);
+        // 更大的伤害：只按增量扣
+        let out = apply(&mut v, &DamageSource::generic(None), &ctx, 9.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 3.0);
+        assert!(!out.took_full_damage, "incremental hits do not re-trigger animation");
+        assert_eq!(v.health, 11.0);
+    }
+
+    #[test]
+    fn bypassing_sources_skip_the_cooldown_window() {
+        let mut v = victim();
+        let mut rng = Rng::new(3);
+        let ctx = DamageContext::default();
+        apply(&mut v, &DamageSource::generic(None), &ctx, 6.0, &mut rng).unwrap();
+        let mut source = DamageSource::generic(None);
+        source.bypasses_cooldown = true;
+        let out = apply(&mut v, &source, &ctx, 2.0, &mut rng).unwrap();
+        assert!(out.took_full_damage);
+        assert_eq!(v.health, 12.0);
+    }
+
+    #[test]
+    fn armor_and_resistance_reduce_the_hit() {
+        let mut v = victim();
+        let mut rng = Rng::new(4);
+        // 20 护甲 0 韧性、10 点伤害 → CombatRules 给 4.0
+        let ctx = DamageContext { armor: 20.0, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(None), &ctx, 10.0, &mut rng).unwrap();
+        assert!((out.health_lost - 4.0).abs() < 1e-6, "{}", out.health_lost);
+        assert_eq!(v.health, 16.0);
+
+        let mut v = victim();
+        let mut rng = Rng::new(5);
+        // 抗性 II（amplifier 1）：absorb = (1+1)*5 = 10 → 10 * 15/25 = 6.0
+        let ctx = DamageContext { resistance: Some(1), ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(None), &ctx, 10.0, &mut rng).unwrap();
+        assert!((out.health_lost - 6.0).abs() < 1e-6, "{}", out.health_lost);
+
+        // 没有该效果时**不能**套抗性公式（amplifier 0 也不许减伤）
+        let mut v = victim();
+        let mut rng = Rng::new(15);
+        let ctx = DamageContext { resistance: None, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(None), &ctx, 10.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 10.0);
+    }
+
+    #[test]
+    fn absorption_eats_damage_before_health() {
+        let mut v = victim();
+        v.absorption = 4.0;
+        let mut rng = Rng::new(6);
+        let ctx = DamageContext::default();
+        let out = apply(&mut v, &DamageSource::generic(None), &ctx, 6.0, &mut rng).unwrap();
+        assert_eq!(out.absorbed, 4.0);
+        assert_eq!(out.health_lost, 2.0);
+        assert_eq!(v.absorption, 0.0);
+        assert_eq!(v.health, 18.0);
+    }
+
+    #[test]
+    fn creative_and_spectator_are_immune() {
+        for mode in [GameMode::Creative, GameMode::Spectator] {
+            let mut v = Vitals { game_mode: mode, ..Vitals::default() };
+            let mut rng = Rng::new(8);
+            assert!(apply(&mut v, &DamageSource::generic(None), &DamageContext::default(), 5.0, &mut rng).is_none());
+            assert_eq!(v.health, MAX_HEALTH);
+        }
+    }
+
+    #[test]
+    fn lethal_damage_clamps_health_and_reports_death() {
+        let mut v = victim();
+        let mut rng = Rng::new(9);
+        let out = apply(&mut v, &DamageSource::of_type("out_of_world"), &DamageContext::default(), 99.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, MAX_HEALTH);
+        assert_eq!(v.health, 0.0);
+        assert!(out.died);
+        // 死后再打不会有任何结算
+        assert!(apply(&mut v, &DamageSource::generic(None), &DamageContext::default(), 5.0, &mut rng).is_none());
+    }
+
+    #[test]
+    fn knockback_points_away_from_the_source_and_respects_grounded() {
+        let mut v = victim();
+        let mut rng = Rng::new(10);
+        // 源在 +x 方向 → 玩家被推向 -x
+        let ctx = DamageContext { pos: (0.0, 64.0, 0.0), on_ground: true, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(Some((4.0, 64.0, 0.0))), &ctx, 3.0, &mut rng).unwrap();
+        let (vx, vy, vz) = out.knockback.expect("grounded hit must knock back");
+        assert!((vx + 0.4).abs() < 1e-9, "vx={vx}");
+        assert!((vy - 0.4).abs() < 1e-9, "vy={vy}");
+        assert!(vz.abs() < 1e-9, "vz={vz}");
+        // 空中：竖直分量保持原速度
+        let air = DamageContext { pos: (0.0, 64.0, 0.0), velocity: (0.0, -0.5, 0.0), on_ground: false, ..DamageContext::default() };
+        let out = apply(&mut victim(), &DamageSource::generic(Some((4.0, 64.0, 0.0))), &air, 3.0, &mut rng).unwrap();
+        assert!((out.knockback.unwrap().1 + 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn full_knockback_resistance_suppresses_the_push() {
+        let mut v = victim();
+        let mut rng = Rng::new(11);
+        let ctx = DamageContext { knockback_resistance: 1.0, velocity: (1.0, 0.0, 0.0), ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(Some((4.0, 64.0, 0.0))), &ctx, 3.0, &mut rng).unwrap();
+        assert_eq!(out.knockback, Some((1.0, 0.0, 0.0)), "100% resistance keeps the velocity");
+    }
+
+    #[test]
+    fn no_knockback_sources_still_damage_without_a_push() {
+        let mut v = victim();
+        let mut rng = Rng::new(12);
+        let mut source = DamageSource::of_type("starve");
+        source.no_knockback = true;
+        let out = apply(&mut v, &source, &DamageContext::default(), 1.0, &mut rng).unwrap();
+        assert_eq!(out.knockback, None);
+        assert_eq!(out.health_lost, 1.0);
+    }
+
+    #[test]
+    fn a_source_on_top_of_the_victim_still_pushes_somewhere() {
+        // 源坐标与受害者重合 → `while (xd²+zd² < 1e-5)` 抖动循环；方向必须非零
+        let mut v = victim();
+        let mut rng = Rng::new(13);
+        let ctx = DamageContext { pos: (8.0, 64.0, 8.0), ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::generic(Some((8.0, 64.0, 8.0))), &ctx, 1.0, &mut rng).unwrap();
+        let (vx, _, vz) = out.knockback.expect("degenerate direction still knocks back");
+        let len = (vx * vx + vz * vz).sqrt();
+        assert!((len - KNOCKBACK_POWER).abs() < 1e-6, "len={len}");
+    }
+
+    #[test]
+    fn hurt_dir_is_atan2_minus_yaw() {
+        let ctx = DamageContext { yaw: 90.0, ..DamageContext::default() };
+        // 源在 +x → atan2(0, 4) = 0°；减 90° → 270°
+        assert!((hurt_dir_degrees(4.0, 0.0, &ctx) - 270.0).abs() < 1e-3);
+        // 源在 +z → atan2(4, 0) = 90°；减 90° → 0°
+        assert!(hurt_dir_degrees(0.0, 4.0, &ctx).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hurt_animation_packet_is_varint_plus_f32() {
+        let bytes = encode_hurt_animation(7, 90.0);
+        assert_eq!(bytes.len(), 5);
+        assert_eq!(bytes[0], 7);
+        assert_eq!(f32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]), 90.0);
+    }
+
+    #[test]
+    fn damage_event_packet_carries_type_and_optional_ids() {
+        let source = DamageSource {
+            type_name: "player_attack",
+            cause_entity: Some(5),
+            direct_entity: None,
+            position: None,
+            bypasses_cooldown: false,
+            no_knockback: false,
+        };
+        let bytes = encode_damage_event(42, &source, None);
+        // entityId 42, type 34, cause 5+1=6, direct absent=0, hasPos=false
+        assert_eq!(bytes, vec![42, 34, 6, 0, 0]);
+
+        let bytes = encode_damage_event(1, &source, Some((0.5, 64.0, -2.0)));
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1], 34);
+        assert_eq!(bytes[2], 6);
+        assert_eq!(bytes[3], 0);
+        assert_eq!(bytes[4], 1, "hasPos flag");
+        assert_eq!(bytes.len(), 5 + 24);
+        assert_eq!(f64::from_be_bytes(bytes[5..13].try_into().unwrap()), 0.5);
+        assert_eq!(f64::from_be_bytes(bytes[13..21].try_into().unwrap()), 64.0);
+        assert_eq!(f64::from_be_bytes(bytes[21..29].try_into().unwrap()), -2.0);
+    }
+
+    #[test]
+    fn entity_motion_packet_is_lpvec3_at_4096() {
+        let bytes = encode_set_entity_motion(3, (-0.4, 0.4, 0.0));
+        assert_eq!(bytes.len(), 1 + 6);
+        assert_eq!(bytes[0], 3);
+        assert_eq!(i16::from_be_bytes([bytes[1], bytes[2]]), (-0.4 * 4096.0f64).round() as i16);
+        assert_eq!(i16::from_be_bytes([bytes[3], bytes[4]]), 1638);
+        assert_eq!(i16::from_be_bytes([bytes[5], bytes[6]]), 0);
+    }
+}

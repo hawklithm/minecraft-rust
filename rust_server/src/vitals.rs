@@ -156,7 +156,7 @@ impl Abilities {
     }
 }
 
-/// 一个玩家的生命/饥饿/经验/游戏模式。
+/// 一个玩家的生命/饥饿/经验/游戏模式 + E74 的伤害计时器。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vitals {
     pub health: f32,
@@ -167,6 +167,15 @@ pub struct Vitals {
     pub xp_level: i32,
     pub xp_total: i32,
     pub game_mode: GameMode,
+    /// `AbsorptionAmount`（E74）：吸收伤害扣完才扣血。
+    pub absorption: f32,
+    /// `damageCooldownTime`（E74）：受击后 20 tick，>10 时只结算增量。
+    pub damage_cooldown: f32,
+    /// `hurtTime` / `hurtDuration`（E74）：受击动画计时器，10 tick。
+    pub hurt_time: i32,
+    pub hurt_duration: i32,
+    /// `lastHurt`（E74）：冷却窗口内用来的增量比较基准。
+    pub last_hurt: f32,
 }
 
 impl Default for Vitals {
@@ -180,6 +189,11 @@ impl Default for Vitals {
             xp_level: 0,
             xp_total: 0,
             game_mode: GameMode::Survival,
+            absorption: 0.0,
+            damage_cooldown: 0.0,
+            hurt_time: 0,
+            hurt_duration: 10,
+            last_hurt: 0.0,
         }
     }
 }
@@ -192,7 +206,27 @@ impl Vitals {
     /// 「变化才发」约定，让既有探针的 join 字节序列不变。原版是无条件发送，
     /// 但两条路径在客户端上等价（默认值覆盖默认值）。
     pub fn is_client_default(&self) -> bool {
-        *self == Vitals::default()
+        // 只看 CB 59/95/94 真正承载的字段：吸收值走实体元数据（CB 90），
+        // 伤害计时器是瞬态——它们都不该触发进服补包。
+        let default = Vitals::default();
+        self.health == default.health
+            && self.food == default.food
+            && self.saturation == default.saturation
+            && self.xp_progress == default.xp_progress
+            && self.xp_level == default.xp_level
+            && self.xp_total == default.xp_total
+            && self.abilities() == default.abilities()
+    }
+
+    /// E74: 每 tick 递减伤害计时器（`LivingEntity.tick` 的 `hurtTime--` 与
+    /// `ServerPlayer` 的 `damageCooldownTime--`）。
+    pub fn tick_timers(&mut self) {
+        if self.hurt_time > 0 {
+            self.hurt_time -= 1;
+        }
+        if self.damage_cooldown > 0.0 {
+            self.damage_cooldown = (self.damage_cooldown - 1.0).max(0.0);
+        }
     }
 
     pub fn abilities(&self) -> Abilities {

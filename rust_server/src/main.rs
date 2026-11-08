@@ -82,6 +82,7 @@ mod movement_packets;
 mod simulation;
 mod block_interaction;
 mod vitals;
+mod damage;
 mod climate;
 mod biome_registry;
 mod game_login;

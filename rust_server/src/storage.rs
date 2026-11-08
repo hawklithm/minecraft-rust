@@ -177,7 +177,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
     root.put_int("SelectedItemSlot", inventory.selected() as i32);
     // E73: LivingEntity + FoodData + Player + ServerPlayer keys.
     root.put_float("Health", vitals.health);
-    root.put_float("AbsorptionAmount", 0.0);
+    root.put_float("AbsorptionAmount", vitals.absorption);
     root.put_int("foodLevel", vitals.food);
     root.put_int("foodTickTimer", 0);
     root.put_float("foodSaturationLevel", vitals.saturation);
@@ -187,6 +187,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
     root.put_int("XpTotal", vitals.xp_total);
     root.put_int("XpSeed", 0);
     root.put_int("Score", 0);
+    root.put_short("HurtTime", vitals.hurt_time as i16);
     root.put_int("playerGameType", vitals.game_mode.id() as i32);
     // `Abilities.Packed.CODEC` (`Abilities.java:66-85`) — every field is
     // `optionalAlwaysPresentFieldOf`, so all seven are always written.
@@ -276,6 +277,11 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
         xp_progress: float_or(root, "XpP", default.xp_progress).clamp(0.0, 1.0),
         xp_level: int_or(root, "XpLevel", default.xp_level).max(0),
         xp_total: int_or(root, "XpTotal", default.xp_total).max(0),
+        absorption: float_or(root, "AbsorptionAmount", default.absorption).max(0.0),
+        hurt_time: int_or(root, "HurtTime", default.hurt_time).max(0),
+        damage_cooldown: 0.0,
+        last_hurt: 0.0,
+        hurt_duration: default.hurt_duration,
         game_mode: int_or(root, "playerGameType", default.game_mode.id() as i32)
             .try_into()
             .ok()
@@ -708,6 +714,7 @@ mod tests {
             xp_level: 7,
             xp_total: 120,
             game_mode: GameMode::Creative,
+            ..Vitals::default()
         };
         let player = StoredPlayer {
             inventory: crate::inventory::PlayerInventory::new(),

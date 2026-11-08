@@ -355,6 +355,15 @@ pub fn item_id_of(name: &str) -> Option<usize> {
 /// The live server world: lazily generated chunks + block edits. Chunks are
 /// generated with the pinned worldgen (seed) so the initial wire bytes are
 /// byte-identical to the pre-S1 chunk batch (SHA-256 pin unchanged).
+/// E74: 一次已结算、还没发给客户端的伤害（CB 24 + 40 + 92）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDamage {
+    pub victim: u64,
+    pub entity_id: i32,
+    pub source: crate::damage::DamageSource,
+    pub outcome: crate::damage::DamageOutcome,
+}
+
 pub struct BlockWorld {
     pub seed: u64,
     pub chunks: HashMap<(i32, i32), WorldChunk>,
@@ -413,6 +422,13 @@ pub struct BlockWorld {
     /// E73: per-player vitals (health / food / experience / game mode).
     /// Loaded from `playerdata/<name>.dat` on the first join of a session.
     pub vitals: std::collections::BTreeMap<u64, crate::vitals::Vitals>,
+    /// E74: last reported `(yRot, xRot)` per player — CB 40's `hurtDir` needs it.
+    pub player_rot: std::collections::BTreeMap<u64, (f32, f32)>,
+    /// E74: damage events waiting to be pushed to the owning connection
+    /// (`damage_event` CB 24 / `hurt_animation` CB 40 / `set_entity_motion` CB 92).
+    pub pending_damage: Vec<PendingDamage>,
+    /// E74: wall clock of the last vitals-timer step (20 Hz gate).
+    last_vitals_tick: Option<std::time::Instant>,
 }
 
 impl BlockWorld {
@@ -444,6 +460,9 @@ impl BlockWorld {
             next_container_id: 1,
             player_names: std::collections::BTreeMap::new(),
             vitals: std::collections::BTreeMap::new(),
+            player_rot: std::collections::BTreeMap::new(),
+            pending_damage: Vec::new(),
+            last_vitals_tick: None,
         }
     }
 
@@ -497,11 +516,102 @@ impl BlockWorld {
         self.vitals.get(&key).copied()
     }
 
-    /// E73: `LivingEntity#hurt` on the player. Returns the applied damage
-    /// (`0.0` when a missing player / creative / spectator absorbs it).
-    pub fn hurt_player(&mut self, key: u64, amount: f32) -> f32 {
-        let vitals = self.join_vitals(key);
-        vitals.hurt(amount)
+    /// E74: `LivingEntity#hurtServer` on the player — full pipeline
+    /// (guards → armor/resistance → absorption → cooldown → knockback).
+    /// On a real hit the outgoing packets are queued in `pending_damage`.
+    ///
+    /// Entity id 用 1：登录包 `game_login::encode_login(1, 42)` 里的 playerId，
+    /// 客户端就是按它认「自己」的（CB 24/40 的 entityId 必须是同一个）。
+    pub fn hurt_player(
+        &mut self,
+        key: u64,
+        amount: f32,
+        source: &crate::damage::DamageSource,
+    ) -> Option<crate::damage::DamageOutcome> {
+        self.join_vitals(key);
+        let (pos, yaw) = (
+            self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0)),
+            self.player_rot.get(&key).map(|(yaw, _)| *yaw).unwrap_or(0.0),
+        );
+        let ctx = crate::damage::DamageContext {
+            pos,
+            // 服务端不积分玩家速度（客户端权威移动），击退只用于 CB 92 广播。
+            velocity: (0.0, 0.0, 0.0),
+            on_ground: true,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            resistance: None,
+            knockback_resistance: 0.0,
+            yaw,
+        };
+        let mut rng = crate::damage::Rng::new(key ^ self.seed.rotate_left(7));
+        let vitals = self.vitals.get_mut(&key)?;
+        let outcome = crate::damage::apply(vitals, source, &ctx, amount, &mut rng)?;
+        self.pending_damage.push(PendingDamage {
+            victim: key,
+            entity_id: PLAYER_ENTITY_ID as i32,
+            source: source.clone(),
+            outcome: outcome.clone(),
+        });
+        Some(outcome)
+    }
+
+    /// E74→M1-3 前的兜底：`ServerPlayer#respawn` 的状态部分。
+    ///
+    /// vanilla 走 `die()` → 死亡屏 → `respawn` 包（CB 75）。CB 75 与死亡屏属 M1-3，
+    /// 这里只做状态复位：满血、饥饿回满、清掉伤害计时器。**注意保留经验**
+    /// （vanilla 重生不扣经验，只有在死亡时按 `keepInventory` 规则处理掉落）。
+    pub fn respawn_player(&mut self, key: u64) -> bool {
+        let Some(vitals) = self.vitals.get_mut(&key) else {
+            return false;
+        };
+        let default = crate::vitals::Vitals::default();
+        vitals.health = crate::vitals::MAX_HEALTH;
+        vitals.food = crate::vitals::MAX_FOOD;
+        vitals.saturation = default.saturation;
+        vitals.exhaustion = 0.0;
+        vitals.absorption = 0.0;
+        vitals.damage_cooldown = 0.0;
+        vitals.hurt_time = 0;
+        vitals.last_hurt = 0.0;
+        true
+    }
+
+    /// E74: 记录客户端上报的朝向（SB 27/28）。
+    pub fn set_player_rot(&mut self, key: u64, yaw: f32, pitch: f32) {
+        self.player_rot.insert(key, (yaw, pitch));
+    }
+
+    /// E74: 取走该玩家待发的伤害事件（由所属连接在 tick 里消费）。
+    pub fn take_damage_events(&mut self, key: u64) -> Vec<PendingDamage> {
+        let mut mine = Vec::new();
+        let mut rest = Vec::with_capacity(self.pending_damage.len());
+        for event in self.pending_damage.drain(..) {
+            if event.victim == key {
+                mine.push(event);
+            } else {
+                rest.push(event);
+            }
+        }
+        self.pending_damage = rest;
+        mine
+    }
+
+    /// E74: 每 tick 递减伤害计时器（`hurtTime--` / `damageCooldown--`）。
+    /// 20 Hz 闸门（和其它 `tick_*_at` 一致：每个连接都会调，但只有真正到点才动）。
+    pub fn tick_vitals_at(&mut self, now: std::time::Instant) -> bool {
+        let due = match self.last_vitals_tick {
+            Some(last) => now.duration_since(last).as_millis() >= 50,
+            None => true,
+        };
+        if !due {
+            return false;
+        }
+        self.last_vitals_tick = Some(now);
+        for vitals in self.vitals.values_mut() {
+            vitals.tick_timers();
+        }
+        true
     }
 
     /// E73: `Player#giveExperiencePoints` (levels + progress + total).

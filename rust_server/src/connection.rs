@@ -928,6 +928,36 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(73, &buf).await;
                     }
                 }
+                // E74: damage pipeline output — `damage_event`(24) →
+                // `hurt_animation`(40) → `set_entity_motion`(92), then the
+                // health packet from `sync_vitals` reflects the new value.
+                let damage_events = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_vitals_at(std::time::Instant::now());
+                    world.take_damage_events(player_key)
+                };
+                for event in damage_events {
+                    // vanilla 把这三个包都放在 `if (tookFullDamage)` 里
+                    // （`LivingEntity.java:1196-1210`）：冷却窗口内的增量伤害
+                    // 只掉血，不播动画、不击退、也不发 damage_event。
+                    if !event.outcome.took_full_damage {
+                        continue;
+                    }
+                    let payload = crate::damage::encode_damage_event(
+                        event.entity_id,
+                        &event.source,
+                        event.source.position,
+                    );
+                    let _ = conn.write_packet_plain(24, &payload).await;
+                    let payload =
+                        crate::damage::encode_hurt_animation(event.entity_id, event.outcome.hurt_yaw);
+                    let _ = conn.write_packet_plain(40, &payload).await;
+                    if let Some(velocity) = event.outcome.knockback {
+                        let payload =
+                            crate::damage::encode_set_entity_motion(event.entity_id, velocity);
+                        let _ = conn.write_packet_plain(92, &payload).await;
+                    }
+                }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
             }
@@ -1014,6 +1044,12 @@ async fn configuration_stage(
                 // defaults, so a fresh join stays byte-identical to pre-E73.
                 let vitals = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    // E74: 存档里是 0 血（上一轮被打死且还没实现 CB 75）→ 先复活，
+                    // 否则玩家一进来就是"死的但还能动"。
+                    world.join_vitals(player_key); // 先从盘里读一次
+                    if world.player_vitals(player_key).map_or(false, |v| v.is_dead()) {
+                        world.respawn_player(player_key);
+                    }
                     let vitals = *world.join_vitals(player_key);
                     (!vitals.is_client_default()).then(|| {
                         crate::vitals::changed_packets(&crate::vitals::Vitals::default(), &vitals)
@@ -1077,12 +1113,18 @@ async fn configuration_stage(
                 // position and let the next tick emit a teleport_entity
                 // self-correction if it drifts past tolerance.
                 let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
-                let (pos, on_ground) = decode_move_player(pid, &payload);
-                if let Some(p) = pos {
-                    player.report(p.clone(), on_ground);
+                let (pos, on_ground, rot) = decode_move_player(pid, &payload);
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.set_player_pos(player_key, (p.x, p.y, p.z));
-                } else {
+                    if let Some((y_rot, x_rot)) = rot {
+                        world.set_player_rot(player_key, y_rot, x_rot);
+                    }
+                    if let Some(p) = pos {
+                        player.report(p.clone(), on_ground);
+                        world.set_player_pos(player_key, (p.x, p.y, p.z));
+                    }
+                }
+                if pos.is_none() {
                     player.on_ground = on_ground;
                 }
             }
@@ -1527,27 +1569,30 @@ async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interac
 
 /// Dispatch a serverbound `move_player_*` packet (serverbound ids 26–29) to
 /// the L5 decoders. Returns the reported position (absent for rot-only /
-/// status-only variants) and the on-ground flag.
-fn decode_move_player(id: u32, payload: &[u8]) -> (Option<Vec3>, bool) {
+/// status-only variants), the on-ground flag and the reported `(yRot, xRot)`
+/// (absent for the pos-only variant) — E74 needs the yaw for CB 40's `hurtDir`.
+fn decode_move_player(id: u32, payload: &[u8]) -> (Option<Vec3>, bool, Option<(f32, f32)>) {
     let mut off = 0;
     match id {
         26 => {
             let (p, og, _) = crate::movement_packets::decode_move_player_pos(payload, &mut off);
-            (Some(p), og)
+            (Some(p), og, None)
         }
         27 => {
-            let (p, _, _, og, _) = crate::movement_packets::decode_move_player_pos_rot(payload, &mut off);
-            (Some(p), og)
+            let (p, y_rot, x_rot, og, _) =
+                crate::movement_packets::decode_move_player_pos_rot(payload, &mut off);
+            (Some(p), og, Some((y_rot, x_rot)))
         }
         28 => {
-            let (_, _, og, _) = crate::movement_packets::decode_move_player_rot(payload, &mut off);
-            (None, og)
+            let (y_rot, x_rot, og, _) =
+                crate::movement_packets::decode_move_player_rot(payload, &mut off);
+            (None, og, Some((y_rot, x_rot)))
         }
         29 => {
             let (og, _) = crate::movement_packets::decode_move_player_status_only(payload, &mut off);
-            (None, og)
+            (None, og, None)
         }
-        _ => (None, false),
+        _ => (None, false, None),
     }
 }
 
@@ -1683,7 +1728,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         // E73: player vitals surface (M1-1). The tick loop pushes the change
         // out as CB 59/95/94 on the next 20 Hz step.
-        "hurt" | "heal" | "xp" | "gamemode" | "vitals" => {
+        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {
                 return "No player is online".into();
@@ -1692,11 +1737,61 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             let mut lines = Vec::new();
             match head {
                 "hurt" => {
+                    // `hurt <amount> [damage_type]` — E74 完整管线
+                    // （护甲/抗性/吸收/冷却/击退）。
                     let amount: f32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+                    let type_name: &'static str = parts
+                        .get(2)
+                        .and_then(|t| crate::combat::DAMAGE_TYPES.iter().copied().find(|n| n == t))
+                        .unwrap_or("generic");
+                    let source = crate::damage::DamageSource::of_type(type_name);
                     for k in &keys {
-                        let applied = w.hurt_player(*k, amount);
-                        let v = w.player_vitals(*k).unwrap_or_default();
-                        lines.push(format!("hurt {applied:.1} -> health {:.1}", v.health));
+                        match w.hurt_player(*k, amount, &source) {
+                            Some(outcome) => {
+                                let v = w.player_vitals(*k).unwrap_or_default();
+                                lines.push(format!(
+                                    "hurt {} {:.1} (absorbed {:.1}) -> health {:.1}",
+                                    type_name, outcome.health_lost, outcome.absorbed, v.health
+                                ));
+                            }
+                            None => {
+                                let v = w.player_vitals(*k).unwrap_or_default();
+                                lines.push(format!(
+                                    "hurt {} ignored (immune/cooldown) -> health {:.1}",
+                                    type_name, v.health
+                                ));
+                            }
+                        }
+                    }
+                }
+                "hurtat" => {
+                    // `hurtat <x> <y> <z> <amount> [damage_type]` — 带伤害源坐标，
+                    // 击退方向与 CB 40 的 hurtDir 因此是确定的（探针要用）。
+                    let pos = (
+                        parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                        parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                        parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                    );
+                    let amount: f32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+                    let type_name: &'static str = parts
+                        .get(5)
+                        .and_then(|t| crate::combat::DAMAGE_TYPES.iter().copied().find(|n| n == t))
+                        .unwrap_or("generic");
+                    let source = crate::damage::DamageSource {
+                        position: Some(pos),
+                        ..crate::damage::DamageSource::of_type(type_name)
+                    };
+                    for k in &keys {
+                        match w.hurt_player(*k, amount, &source) {
+                            Some(outcome) => {
+                                let v = w.player_vitals(*k).unwrap_or_default();
+                                lines.push(format!(
+                                    "hurtat {} {:.1} -> health {:.1} yaw {:.1}",
+                                    type_name, amount, v.health, outcome.hurt_yaw
+                                ));
+                            }
+                            None => lines.push("hurtat ignored (immune/cooldown)".to_string()),
+                        }
                     }
                 }
                 "heal" => {
@@ -1717,6 +1812,13 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             "xp {} -> level {} ({:.2} / {}) total {}",
                             points, v.xp_level, v.xp_progress, crate::vitals::xp_needed_for_next_level(v.xp_level), v.xp_total
                         ));
+                    }
+                }
+                "respawn" => {
+                    for k in &keys {
+                        let ok = w.respawn_player(*k);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!("respawn {ok} -> health {:.1}", v.health));
                     }
                 }
                 "gamemode" => {
