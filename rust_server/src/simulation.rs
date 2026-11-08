@@ -70,11 +70,20 @@ pub struct SimPlayer {
     pub on_ground: bool,
     /// The client-authoritative position last received (the correction base).
     pub reported: Option<Vec3>,
+    /// E77 (M1-5): 客户端上报的冲刺状态（SB 37 `START/STOP_SPRINTING`）。
+    /// 冲刺移动是玩家唯一显著的疲劳来源（0.1/米）。
+    pub sprinting: bool,
 }
 
 impl SimPlayer {
     pub fn new(pos: Vec3) -> Self {
-        Self { pos, vel: Vec3::new(0.0, 0.0, 0.0), on_ground: true, reported: Some(pos) }
+        Self {
+            pos,
+            vel: Vec3::new(0.0, 0.0, 0.0),
+            on_ground: true,
+            reported: Some(pos),
+            sprinting: false,
+        }
     }
 
     /// Absorb a client-reported position (serverbound move_player_*).

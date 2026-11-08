@@ -214,7 +214,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
     root.put_float("Health", vitals.health);
     root.put_float("AbsorptionAmount", vitals.absorption);
     root.put_int("foodLevel", vitals.food);
-    root.put_int("foodTickTimer", 0);
+    root.put_int("foodTickTimer", vitals.food_tick_timer);
     root.put_float("foodSaturationLevel", vitals.saturation);
     root.put_float("foodExhaustionLevel", vitals.exhaustion);
     root.put_float("XpP", vitals.xp_progress);
@@ -307,6 +307,7 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
     let vitals = Vitals {
         health: float_or(root, "Health", default.health).clamp(0.0, crate::vitals::MAX_HEALTH),
         food: int_or(root, "foodLevel", default.food).clamp(0, crate::vitals::MAX_FOOD),
+        food_tick_timer: int_or(root, "foodTickTimer", default.food_tick_timer).max(0),
         saturation: float_or(root, "foodSaturationLevel", default.saturation).max(0.0),
         exhaustion: float_or(root, "foodExhaustionLevel", default.exhaustion).max(0.0),
         xp_progress: float_or(root, "XpP", default.xp_progress).clamp(0.0, 1.0),

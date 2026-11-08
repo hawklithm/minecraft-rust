@@ -444,6 +444,10 @@ pub struct BlockWorld {
     /// E76: `/time set|add` 之后要立刻发一条带 clock 条目的 set_time
     /// （原版 `ServerClockManager#modifyClock` 的行为）。
     time_update_pending: bool,
+    /// E77 (M1-5): 世界难度 —— 饥饿结算与饿伤阈值都依赖它。
+    pub difficulty: crate::food::Difficulty,
+    /// E77: `GameRules.NATURAL_HEALTH_REGENERATION`（默认 true）。
+    pub natural_regen: bool,
 }
 
 impl BlockWorld {
@@ -485,6 +489,8 @@ impl BlockWorld {
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
             time_update_pending: false,
+            difficulty: crate::food::Difficulty::Normal,
+            natural_regen: true,
         }
     }
 
@@ -592,6 +598,9 @@ impl BlockWorld {
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
             self.clock.tick();
+            // E77: 每个世界 tick 都要跑一遍 `FoodData#tick`（原版由
+            // `ServerPlayer#doTick` 每 tick 调一次，不分 20 Hz 闸门之外）。
+            self.tick_all_food();
             let mut seed = self.weather_seed;
             let events = self.weather.tick(|bound| {
                 // 简单 LCG，只用于重掷天气时长（不参与任何判定断言）
@@ -606,6 +615,72 @@ impl BlockWorld {
         // 落后太多就直接丢掉（否则一次卡顿后每 tick 都要追 4 步）。
         self.last_world_tick = Some(now);
         ran
+    }
+
+    /// E77: 对一个玩家跑一次 `FoodData#tick`；饿伤走 E74 的完整伤害管线。
+    ///
+    /// 返回 `true` 表示这一次真的饿伤了（调用方不需要额外做事——伤害事件已经在
+    /// `pending_damage` 队列里，连接层下一 tick 会发 CB 24/40/92 + 95）。
+    pub fn tick_player_food(&mut self, key: u64) -> bool {
+        let Some(vitals) = self.vitals.get_mut(&key) else {
+            return false;
+        };
+        // 死者不消化（原版 `ServerPlayer#doTick` 在 `isAlive()` 分支里才 tick food）。
+        if vitals.is_dead() {
+            return false;
+        }
+        let outcome = crate::food::tick(vitals, self.difficulty, self.natural_regen);
+        if outcome != crate::food::FoodTick::Starve {
+            return false;
+        }
+        let source = crate::damage::DamageSource::of_type("starve");
+        self.hurt_player(key, 1.0, &source).is_some()
+    }
+
+    /// E77: 给所有在线玩家跑饥饿 tick（`tick_world_at` 每个 step 调一次）。
+    fn tick_all_food(&mut self) {
+        let keys: Vec<u64> = self.vitals.keys().copied().collect();
+        for key in keys {
+            self.tick_player_food(key);
+        }
+    }
+
+    /// E77: `/food <level> [saturation]` —— 直接设饥饿/饱和度（调试面）。
+    pub fn set_food(&mut self, key: u64, food: i32, saturation: Option<f32>) -> bool {
+        let Some(vitals) = self.vitals.get_mut(&key) else {
+            return false;
+        };
+        vitals.food = food.clamp(0, crate::vitals::MAX_FOOD);
+        if let Some(saturation) = saturation {
+            vitals.saturation = saturation.clamp(0.0, vitals.food as f32);
+        } else {
+            // 没给饱和度就夹到当前的 food（原版 `setFoodLevel` 不夹 saturation，
+            // 但那样会造出 saturation > food 的非法状态）。
+            vitals.saturation = vitals.saturation.min(vitals.food as f32);
+        }
+        // 饥饿值一变，回血/饿伤计时器就该重来（否则刚吃饱就立刻回血）。
+        vitals.food_tick_timer = 0;
+        // 疲劳也一起归零：这是个调试命令，语义是"把饥饿状态设成给定的样子"。
+        // 不清的话，残留的 >4 疲劳会在下一 tick 立刻再扣一点饥饿，
+        // 探针就无法稳定地摆出一个已知状态（E77 实踩）。
+        vitals.exhaustion = 0.0;
+        true
+    }
+
+    /// E77: 进食（`FoodData#eat`）—— 调用方给 nutrition 与饱和度倍率。
+    pub fn eat_food(&mut self, key: u64, nutrition: i32, saturation_modifier: f32) -> bool {
+        let Some(vitals) = self.vitals.get_mut(&key) else {
+            return false;
+        };
+        crate::food::eat(vitals, nutrition, saturation_modifier);
+        true
+    }
+
+    /// E77: 累积疲劳（走 `Player#causeFoodExhaustion` 的无敌守卫）。
+    pub fn cause_exhaustion(&mut self, key: u64, amount: f32) {
+        if let Some(vitals) = self.vitals.get_mut(&key) {
+            crate::food::cause_exhaustion(vitals, amount);
+        }
     }
 
     /// E76: `/time set <phase>`。
@@ -1942,6 +2017,10 @@ impl PlayerInteraction {
         world.set_block(pos, crate::worldgen::AIR);
         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
         world.remove_block_entity(pos);
+        // `Block#playerDestroy`（`Block.java:465`）：破坏方块加 0.005 疲劳。
+        if let Some(key) = self.player_key {
+            world.cause_exhaustion(key, crate::food::EXHAUSTION_MINE);
+        }
         let held = self.held_item(world);
         // `Item#mineBlock` (`Item.java:555-568`): a tool loses `damagePerBlock`
         // durability for every block whose destroy time is non-zero, whether or

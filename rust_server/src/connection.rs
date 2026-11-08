@@ -1191,6 +1191,17 @@ async fn configuration_stage(
                         world.set_player_rot(player_key, y_rot, x_rot);
                     }
                     if let Some(p) = pos {
+                        // E77: `ServerPlayer#checkMovementStatistics` —— 冲刺
+                        // 0.1/米、游泳 0.01/米，走路/潜行是 0。
+                        let previous = player.reported.unwrap_or_else(|| p.clone());
+                        let (dx, dz) = (p.x - previous.x, p.z - previous.z);
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 0.0 && player.sprinting {
+                            world.cause_exhaustion(
+                                player_key,
+                                crate::food::sprint_exhaustion(horizontal),
+                            );
+                        }
                         player.report(p.clone(), on_ground);
                         world.set_player_pos(player_key, (p.x, p.y, p.z));
                     }
@@ -1281,6 +1292,22 @@ async fn configuration_stage(
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
+                    }
+                }
+            }
+            // E77: serverbound `player_command` (SB 37) =
+            // `[varint entityId][varint Action][varint data]`。
+            // `Action`：0 STOP_SLEEPING / 1 START_SPRINTING / 2 STOP_SPRINTING /
+            // 3 START_RIDING_JUMP / 4 STOP_RIDING_JUMP / 5 OPEN_INVENTORY /
+            // 6 START_FALL_FLYING。这里只关心冲刺（疲劳来源）。
+            Ok(Ok(Some((37, payload)))) if game_entered => {
+                if let Some((action, _data)) = crate::death::decode_player_command(&payload) {
+                    let player = sim_player
+                        .get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
+                    match action {
+                        1 => player.sprinting = true,
+                        2 => player.sprinting = false,
+                        _ => {}
                     }
                 }
             }
@@ -1894,7 +1921,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),
             }
         }
-        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill" => {
+        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
+        | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {
                 return "No player is online".into();
@@ -1928,6 +1956,90 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 ));
                             }
                         }
+                    }
+                }
+                "gamerule" => {
+                    // `gamerule [name [true|false]]` —— 只支持 E77 接进来的两条。
+                    let name = parts.get(1).copied().unwrap_or("");
+                    let value = parts.get(2).map(|v| v.eq_ignore_ascii_case("true"));
+                    match (name, value) {
+                        ("naturalRegeneration", Some(on)) => {
+                            w.natural_regen = on;
+                            lines.push(format!("naturalRegeneration = {on}"));
+                        }
+                        ("naturalRegeneration", None) => {
+                            lines.push(format!("naturalRegeneration = {}", w.natural_regen));
+                        }
+                        ("", _) => lines.push(format!(
+                            "naturalRegeneration = {} | difficulty = {}",
+                            w.natural_regen,
+                            w.difficulty.name()
+                        )),
+                        _ => lines.push(format!("unknown gamerule: {name}")),
+                    }
+                }
+                "food" => {
+                    // `food <level> [saturation]`
+                    let level: i32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
+                    let saturation: Option<f32> =
+                        parts.get(2).and_then(|s| s.parse::<f32>().ok());
+                    for k in &keys {
+                        let ok = w.set_food(*k, level, saturation);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "food {ok} -> food {} saturation {:.2} exhaustion {:.3}",
+                            v.food, v.saturation, v.exhaustion
+                        ));
+                    }
+                }
+                "eat" => {
+                    // `eat <nutrition> <saturation_modifier>`
+                    let nutrition: i32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(4);
+                    let modifier: f32 =
+                        parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.6);
+                    for k in &keys {
+                        let ok = w.eat_food(*k, nutrition, modifier);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "eat {ok} -> food {} saturation {:.2}",
+                            v.food, v.saturation
+                        ));
+                    }
+                }
+                "exhaust" => {
+                    // `exhaust <amount>` —— 直接累积疲劳（调试/探针用）。
+                    let amount: f32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(4.0);
+                    for k in &keys {
+                        w.cause_exhaustion(*k, amount);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "exhaust -> food {} saturation {:.2} exhaustion {:.3}",
+                            v.food, v.saturation, v.exhaustion
+                        ));
+                    }
+                }
+                "difficulty" => {
+                    // `difficulty <0-3>` 或 `difficulty peaceful|easy|normal|hard`
+                    let parsed = parts.get(1).map(|s| s.to_ascii_lowercase());
+                    let difficulty = parsed.as_deref().and_then(|name| {
+                        crate::food::Difficulty::from_id(
+                            match name {
+                                "peaceful" | "0" => 0,
+                                "easy" | "1" => 1,
+                                "normal" | "2" => 2,
+                                "hard" | "3" => 3,
+                                _ => return None,
+                            },
+                        )
+                    });
+                    match difficulty {
+                        Some(d) => {
+                            w.difficulty = d;
+                            lines.push(format!("difficulty {}", d.name()));
+                        }
+                        None => lines.push(
+                            "usage: difficulty <peaceful|easy|normal|hard>".to_string(),
+                        ),
                     }
                 }
                 "kill" => {

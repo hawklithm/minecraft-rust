@@ -176,6 +176,9 @@ pub struct Vitals {
     pub hurt_duration: i32,
     /// `lastHurt`（E74）：冷却窗口内用来的增量比较基准。
     pub last_hurt: f32,
+    /// `FoodData.tickTimer`（E75→M1-5）：自然回血/饿伤的 10 或 80 tick 计时器。
+    /// 存档键 `foodTickTimer`。
+    pub food_tick_timer: i32,
 }
 
 impl Default for Vitals {
@@ -194,6 +197,7 @@ impl Default for Vitals {
             hurt_time: 0,
             hurt_duration: 10,
             last_hurt: 0.0,
+            food_tick_timer: 0,
         }
     }
 }

@@ -85,6 +85,7 @@ mod vitals;
 mod damage;
 mod death;
 mod worldclock;
+mod food;
 mod climate;
 mod biome_registry;
 mod game_login;

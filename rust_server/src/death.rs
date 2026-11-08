@@ -108,6 +108,36 @@ pub fn encode_player_position(
     out
 }
 
+/// SB 37 `player_command`：`[varint entityId][varint Action][varint data]`。
+///
+/// `Action`（`ServerboundPlayerCommandPacket$Action`）：0 `STOP_SLEEPING`、
+/// 1 `START_SPRINTING`、2 `STOP_SPRINTING`、3 `START_RIDING_JUMP`、
+/// 4 `STOP_RIDING_JUMP`、5 `OPEN_INVENTORY`、6 `START_FALL_FLYING`。
+/// 与 `decode_client_command` 一样先扫一遍 varint 长度，越界返回 `None`。
+pub fn decode_player_command(payload: &[u8]) -> Option<(u32, u32)> {
+    fn read(payload: &[u8], offset: &mut usize) -> Option<u32> {
+        let mut n = 0usize;
+        loop {
+            let byte = *payload.get(*offset + n)?;
+            n += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if n >= 5 {
+                return None;
+            }
+        }
+        let value = crate::protocol::read_varint(payload, offset);
+        *offset += n;
+        Some(value)
+    }
+    let mut offset = 0usize;
+    let _entity_id = read(payload, &mut offset)?;
+    let action = read(payload, &mut offset)?;
+    let data = read(payload, &mut offset).unwrap_or(0);
+    Some((action, data))
+}
+
 /// SB 12 `client_command`：`[varint action]`。空/截断载荷返回 `None`。
 ///
 /// `protocol::read_varint` 越界会 panic，所以先做一次「varint 是否完整」的扫描。
