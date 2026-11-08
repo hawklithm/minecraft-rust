@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use crate::anvil::{ChunkPos2D, RegionFile, DEFAULT_VERSION};
 use crate::chunk_nbt;
 use crate::nbt::{self, Compound, Tag};
+use crate::vitals::{GameMode, Vitals};
 use crate::worldgen::WorldChunk;
 
 /// `MinecraftServer.AUTOSAVE_INTERVAL` (ticks).
@@ -129,15 +130,29 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 // E72: player data (`playerdata/<name>.dat`)
 // ---------------------------------------------------------------------------
 
+/// One player's whole persisted state: the inventory (E72) plus the vitals
+/// added in E73 (health / food / experience / game mode / abilities).
+#[derive(Debug, Clone, Default)]
+pub struct StoredPlayer {
+    pub inventory: crate::inventory::PlayerInventory,
+    pub vitals: Vitals,
+}
+
 /// `Player#addAdditionalSaveData` (`Player.java:641-642`) writes
-/// `Inventory` (a list of `ItemStackWithSlot`) and `SelectedItemSlot`.
+/// `Inventory` (a list of `ItemStackWithSlot`) and `SelectedItemSlot`;
+/// E73 adds the `ServerPlayer`/`LivingEntity`/`FoodData` keys:
+/// `Health`, `AbsorptionAmount`, `foodLevel`, `foodTickTimer`,
+/// `foodSaturationLevel`, `foodExhaustionLevel`, `XpP`, `XpLevel`, `XpTotal`,
+/// `XpSeed`, `Score`, `playerGameType` and the `abilities` packed record.
 ///
 /// `ItemStackWithSlot.CODEC` = `{Slot: byte, <ItemStack.MAP_CODEC>}` and
 /// `ItemStack.MAP_CODEC` = `{id: "minecraft:dirt", count: int,
 /// components: {…}}` (`ItemStack.java:108-120`, `ItemStackWithSlot.java:14-22`).
 /// `count` and `Slot` go through `optionalAlwaysPresentFieldOf`, i.e. the
 /// encoder **always** writes them even at their defaults.
-pub fn player_data_to_nbt(inventory: &crate::inventory::PlayerInventory) -> Compound {
+pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
+    let inventory = &player.inventory;
+    let vitals = &player.vitals;
     let mut root = Compound::new();
     let mut list = Vec::new();
     for (slot, stack) in inventory.entries() {
@@ -160,12 +175,55 @@ pub fn player_data_to_nbt(inventory: &crate::inventory::PlayerInventory) -> Comp
     }
     root.put_list("Inventory", list);
     root.put_int("SelectedItemSlot", inventory.selected() as i32);
+    // E73: LivingEntity + FoodData + Player + ServerPlayer keys.
+    root.put_float("Health", vitals.health);
+    root.put_float("AbsorptionAmount", 0.0);
+    root.put_int("foodLevel", vitals.food);
+    root.put_int("foodTickTimer", 0);
+    root.put_float("foodSaturationLevel", vitals.saturation);
+    root.put_float("foodExhaustionLevel", vitals.exhaustion);
+    root.put_float("XpP", vitals.xp_progress);
+    root.put_int("XpLevel", vitals.xp_level);
+    root.put_int("XpTotal", vitals.xp_total);
+    root.put_int("XpSeed", 0);
+    root.put_int("Score", 0);
+    root.put_int("playerGameType", vitals.game_mode.id() as i32);
+    // `Abilities.Packed.CODEC` (`Abilities.java:66-85`) — every field is
+    // `optionalAlwaysPresentFieldOf`, so all seven are always written.
+    let abilities = vitals.abilities();
+    let mut packed = Compound::new();
+    packed.put_bool("invulnerable", abilities.invulnerable);
+    packed.put_bool("flying", abilities.flying);
+    packed.put_bool("mayfly", abilities.may_fly);
+    packed.put_bool("instabuild", abilities.instabuild);
+    packed.put_bool("mayBuild", abilities.may_build);
+    packed.put_float("flySpeed", abilities.flying_speed);
+    packed.put_float("walkSpeed", abilities.walking_speed);
+    root.put_compound("abilities", packed);
     root
+}
+
+fn float_or(root: &Compound, key: &str, default: f32) -> f32 {
+    match root.get(key) {
+        Some(Tag::Float(v)) => *v,
+        Some(Tag::Double(v)) => *v as f32,
+        Some(Tag::Int(v)) => *v as f32,
+        _ => default,
+    }
+}
+
+fn int_or(root: &Compound, key: &str, default: i32) -> i32 {
+    match root.get(key) {
+        Some(Tag::Int(v)) => *v,
+        Some(Tag::Short(v)) => *v as i32,
+        Some(Tag::Byte(v)) => *v as i32,
+        _ => default,
+    }
 }
 
 /// Inverse of [`player_data_to_nbt`]. A missing/corrupt list yields an empty
 /// inventory rather than an error (vanilla logs and keeps the player).
-pub fn player_data_from_nbt(root: &Compound) -> crate::inventory::PlayerInventory {
+pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
     let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
     if let Some(Tag::List(list)) = root.get("Inventory") {
         for tag in list {
@@ -207,7 +265,27 @@ pub fn player_data_from_nbt(root: &Compound) -> crate::inventory::PlayerInventor
         Some(Tag::Byte(v)) => (*v).max(0) as usize,
         _ => 0,
     };
-    crate::inventory::PlayerInventory::from_entries(selected, &entries)
+    // E73: vitals. Missing keys fall back to the vanilla defaults
+    // (`FoodData.java:81-84`, `Health` 20, `XpLevel/XpTotal` 0).
+    let default = Vitals::default();
+    let vitals = Vitals {
+        health: float_or(root, "Health", default.health).clamp(0.0, crate::vitals::MAX_HEALTH),
+        food: int_or(root, "foodLevel", default.food).clamp(0, crate::vitals::MAX_FOOD),
+        saturation: float_or(root, "foodSaturationLevel", default.saturation).max(0.0),
+        exhaustion: float_or(root, "foodExhaustionLevel", default.exhaustion).max(0.0),
+        xp_progress: float_or(root, "XpP", default.xp_progress).clamp(0.0, 1.0),
+        xp_level: int_or(root, "XpLevel", default.xp_level).max(0),
+        xp_total: int_or(root, "XpTotal", default.xp_total).max(0),
+        game_mode: int_or(root, "playerGameType", default.game_mode.id() as i32)
+            .try_into()
+            .ok()
+            .and_then(|id: u8| GameMode::from_id(id))
+            .unwrap_or(default.game_mode),
+    };
+    StoredPlayer {
+        inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
+        vitals,
+    }
 }
 
 /// Anvil-backed chunk store: one `RegionFile` image per 32×32 chunk region,
@@ -308,14 +386,10 @@ impl WorldStorage {
     /// (`PlayerDataStorage.java:36-50`). Vanilla keys the file by
     /// `player.getStringUUID()`; this server runs offline-mode logins and has
     /// no UUID, so the sanitised login name stands in (documented deviation).
-    pub fn save_player(
-        &mut self,
-        name: &str,
-        inventory: &crate::inventory::PlayerInventory,
-    ) -> Result<(), String> {
+    pub fn save_player(&mut self, name: &str, player: &StoredPlayer) -> Result<(), String> {
         let dir = self.playerdata_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        let root = player_data_to_nbt(inventory);
+        let root = player_data_to_nbt(player);
         let raw = crate::nbt::to_bytes(&root, "");
         let mut encoder =
             flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -331,7 +405,7 @@ impl WorldStorage {
     }
 
     /// `PlayerDataStorage#load` — `None` when the player has never played here.
-    pub fn load_player(&mut self, name: &str) -> Option<crate::inventory::PlayerInventory> {
+    pub fn load_player(&mut self, name: &str) -> Option<StoredPlayer> {
         let raw = std::fs::read(self.player_path(name)).ok()?;
         let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
         let mut buf = Vec::new();
@@ -532,6 +606,10 @@ mod tests {
         inv
     }
 
+    fn stored(inventory: crate::inventory::PlayerInventory) -> StoredPlayer {
+        StoredPlayer { inventory, vitals: Vitals::default() }
+    }
+
     fn item(name: &str) -> u32 {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
     }
@@ -542,10 +620,10 @@ mod tests {
             &[(0, item("dirt"), 5, 0), (1, item("iron_pickaxe"), 1, 7), (40, item("shield"), 1, 3)],
             1,
         );
-        let root = player_data_to_nbt(&inv);
+        let root = player_data_to_nbt(&stored(inv.clone()));
         let back = player_data_from_nbt(&root);
-        assert_eq!(back.entries(), inv.entries());
-        assert_eq!(back.selected(), 1);
+        assert_eq!(back.inventory.entries(), inv.entries());
+        assert_eq!(back.inventory.selected(), 1);
     }
 
     #[test]
@@ -554,7 +632,7 @@ mod tests {
         // (`Player.java:641-642`); each entry is `ItemStackWithSlot`
         // (`Slot` byte + `id` string + `count` int + optional `components`).
         let inv = inventory_with(&[(0, item("dirt"), 5, 0), (1, item("iron_pickaxe"), 1, 7)], 2);
-        let root = player_data_to_nbt(&inv);
+        let root = player_data_to_nbt(&stored(inv.clone()));
 
         assert_eq!(root.get("SelectedItemSlot"), Some(&Tag::Int(2)));
         let Some(Tag::List(list)) = root.get("Inventory") else {
@@ -602,18 +680,63 @@ mod tests {
             ],
         );
         root.put_int("SelectedItemSlot", 42);
-        let inv = player_data_from_nbt(&root);
-        assert_eq!(inv.entries(), vec![(3, crate::inventory::Stack::of(item("dirt"), 4))]);
+        let player = player_data_from_nbt(&root);
+        assert_eq!(player.inventory.entries(), vec![(3, crate::inventory::Stack::of(item("dirt"), 4))]);
         // `SelectedItemSlot` is clamped to the hotbar.
-        assert_eq!(inv.selected(), 8);
+        assert_eq!(player.inventory.selected(), 8);
     }
 
     #[test]
     fn a_missing_inventory_yields_an_empty_player() {
-        let inv = player_data_from_nbt(&Compound::new());
-        assert!(inv.entries().is_empty());
-        assert_eq!(inv.selected(), 0);
-        assert!(inv.entries().is_empty());
+        let player = player_data_from_nbt(&Compound::new());
+        assert!(player.inventory.entries().is_empty());
+        assert_eq!(player.inventory.selected(), 0);
+        assert_eq!(player.vitals, Vitals::default(), "missing keys fall back to vanilla defaults");
+    }
+
+    #[test]
+    fn player_data_persists_vitals_with_vanilla_keys() {
+        // E73: ServerPlayer/LivingEntity/FoodData keys + the `abilities` packed
+        // record (`Player.java:641-650`, `FoodData.java:88-91`,
+        // `ServerPlayer.java:2163`, `Abilities.java:66-85`).
+        let vitals = Vitals {
+            health: 13.5,
+            food: 17,
+            saturation: 2.5,
+            exhaustion: 0.75,
+            xp_progress: 0.25,
+            xp_level: 7,
+            xp_total: 120,
+            game_mode: GameMode::Creative,
+        };
+        let player = StoredPlayer {
+            inventory: crate::inventory::PlayerInventory::new(),
+            vitals,
+        };
+        let root = player_data_to_nbt(&player);
+
+        assert_eq!(root.get_float("Health"), Some(13.5));
+        assert_eq!(root.get_int("foodLevel"), Some(17));
+        assert_eq!(root.get_float("foodSaturationLevel"), Some(2.5));
+        assert_eq!(root.get_float("foodExhaustionLevel"), Some(0.75));
+        assert_eq!(root.get_float("XpP"), Some(0.25));
+        assert_eq!(root.get_int("XpLevel"), Some(7));
+        assert_eq!(root.get_int("XpTotal"), Some(120));
+        assert_eq!(root.get_int("playerGameType"), Some(1));
+        assert_eq!(root.get_float("AbsorptionAmount"), Some(0.0));
+
+        let Some(Tag::Compound(abilities)) = root.get("abilities") else {
+            panic!("abilities must be a compound (Abilities.Packed.CODEC)")
+        };
+        assert_eq!(abilities.get_bool("invulnerable"), Some(true));
+        assert_eq!(abilities.get_bool("mayfly"), Some(true));
+        assert_eq!(abilities.get_bool("instabuild"), Some(true));
+        assert_eq!(abilities.get_bool("mayBuild"), Some(true));
+        assert_eq!(abilities.get_float("flySpeed"), Some(0.05));
+        assert_eq!(abilities.get_float("walkSpeed"), Some(0.1));
+
+        let back = player_data_from_nbt(&root);
+        assert_eq!(back.vitals, vitals);
     }
 
     #[test]
@@ -621,16 +744,16 @@ mod tests {
         let dir = temp_dir("e72");
         let mut storage = WorldStorage::open(&dir);
         let inv = inventory_with(&[(0, item("dirt"), 3, 0), (5, item("diamond_pickaxe"), 1, 100)], 5);
-        storage.save_player("Steve", &inv).expect("save");
+        storage.save_player("Steve", &stored(inv.clone())).expect("save");
         assert!(dir.join("playerdata").join("Steve.dat").exists());
 
         let back = storage.load_player("Steve").expect("load");
-        assert_eq!(back.entries(), inv.entries());
-        assert_eq!(back.selected(), 5);
+        assert_eq!(back.inventory.entries(), inv.entries());
+        assert_eq!(back.inventory.selected(), 5);
         assert_eq!(storage.player_file_counts(), (1, 1));
 
         // A second save rolls the previous file to `.dat_old`.
-        storage.save_player("Steve", &inv).expect("save again");
+        storage.save_player("Steve", &stored(inv.clone())).expect("save again");
         assert!(dir.join("playerdata").join("Steve.dat_old").exists());
         // An unknown player has no file.
         assert!(storage.load_player("Nobody").is_none());

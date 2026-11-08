@@ -410,6 +410,9 @@ pub struct BlockWorld {
     next_container_id: u32,
     /// E72: login name per player key — the `playerdata/<name>.dat` filename.
     pub player_names: std::collections::BTreeMap<u64, String>,
+    /// E73: per-player vitals (health / food / experience / game mode).
+    /// Loaded from `playerdata/<name>.dat` on the first join of a session.
+    pub vitals: std::collections::BTreeMap<u64, crate::vitals::Vitals>,
 }
 
 impl BlockWorld {
@@ -440,6 +443,7 @@ impl BlockWorld {
             menus: std::collections::BTreeMap::new(),
             next_container_id: 1,
             player_names: std::collections::BTreeMap::new(),
+            vitals: std::collections::BTreeMap::new(),
         }
     }
 
@@ -455,34 +459,85 @@ impl BlockWorld {
 
     /// `ServerPlayer` joins. E72: the stored inventory is loaded on first use
     /// (`PlayerDataStorage.load`), so a reconnect keeps the hotbar.
+    /// E73: the same file carries the vitals, so both maps are filled together.
     pub fn join_inventory(&mut self, key: u64) -> &mut crate::inventory::PlayerInventory {
-        if !self.inventories.contains_key(&key) {
-            let stored = self
-                .player_names
-                .get(&key)
-                .cloned()
-                .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
-            self.inventories.insert(key, stored.unwrap_or_default());
-        }
-        self.inventories.get_mut(&key).expect("just inserted")
+        self.join_player_state(key);
+        self.inventories
+            .get_mut(&key)
+            .expect("join_player_state inserts the inventory")
     }
 
-    /// E72: `PlayerDataStorage.save` for one player.
-    pub fn save_player_inventory(&mut self, key: u64) -> Result<(), String> {
+    /// E73: the player's vitals (default = fresh survival player).
+    pub fn join_vitals(&mut self, key: u64) -> &mut crate::vitals::Vitals {
+        self.join_player_state(key);
+        self.vitals.get_mut(&key).expect("join_player_state inserts vitals")
+    }
+
+    /// Load `playerdata/<name>.dat` **once** per session and seed both maps.
+    /// A player with no file (or no storage at all) gets the vanilla defaults.
+    fn join_player_state(&mut self, key: u64) {
+        if self.inventories.contains_key(&key) {
+            return;
+        }
+        let stored = self
+            .player_names
+            .get(&key)
+            .cloned()
+            .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
+        let (inventory, vitals) = match stored {
+            Some(player) => (player.inventory, player.vitals),
+            None => (crate::inventory::PlayerInventory::default(), crate::vitals::Vitals::default()),
+        };
+        self.inventories.insert(key, inventory);
+        self.vitals.insert(key, vitals);
+    }
+
+    /// E73: `ServerPlayer`'s current vitals (`None` before the first join).
+    pub fn player_vitals(&self, key: u64) -> Option<crate::vitals::Vitals> {
+        self.vitals.get(&key).copied()
+    }
+
+    /// E73: `LivingEntity#hurt` on the player. Returns the applied damage
+    /// (`0.0` when a missing player / creative / spectator absorbs it).
+    pub fn hurt_player(&mut self, key: u64, amount: f32) -> f32 {
+        let vitals = self.join_vitals(key);
+        vitals.hurt(amount)
+    }
+
+    /// E73: `Player#giveExperiencePoints` (levels + progress + total).
+    pub fn give_player_experience(&mut self, key: u64, points: i32) {
+        self.join_vitals(key).give_experience_points(points);
+    }
+
+    /// E73: `ServerPlayer#setGameMode` — only the ability flags are modelled
+    /// so far (no respawn/teleport side effects; those belong to M1-2).
+    pub fn set_player_game_mode(&mut self, key: u64, mode: crate::vitals::GameMode) {
+        self.join_vitals(key).set_game_mode(mode);
+    }
+
+    /// E72/E73: `PlayerDataStorage.save` for one player — inventory + vitals.
+    pub fn save_player_state(&mut self, key: u64) -> Result<(), String> {
         let Some(name) = self.player_names.get(&key).cloned() else {
             return Ok(());
         };
-        let Some(inv) = self.inventories.get(&key) else {
+        let Some(inventory) = self.inventories.get(&key).cloned() else {
             return Ok(());
         };
+        let vitals = self.vitals.get(&key).copied().unwrap_or_default();
         let Some(storage) = self.storage.as_mut() else {
             return Ok(());
         };
-        storage.save_player(&name, inv)
+        storage.save_player(&name, &crate::storage::StoredPlayer { inventory, vitals })
+    }
+
+    /// Backwards-compatible alias (E72 call sites).
+    pub fn save_player_inventory(&mut self, key: u64) -> Result<(), String> {
+        self.save_player_state(key)
     }
 
     pub fn leave_inventory(&mut self, key: u64) {
         self.inventories.remove(&key);
+        self.vitals.remove(&key);
     }
 
     /// E70: `Inventory#getSelectedItem()` — the item name in the selected
@@ -811,7 +866,12 @@ impl BlockWorld {
             .collect();
         for (key, name) in players {
             if let Some(inv) = self.inventories.get(&key) {
-                storage.save_player(&name, inv)?;
+                // E73: the same file also carries health / food / xp / gamemode.
+                let vitals = self.vitals.get(&key).copied().unwrap_or_default();
+                storage.save_player(
+                    &name,
+                    &crate::storage::StoredPlayer { inventory: inv.clone(), vitals },
+                )?;
             }
         }
         self.dirty_chunks.clear();

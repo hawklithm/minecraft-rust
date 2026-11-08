@@ -782,6 +782,9 @@ async fn configuration_stage(
     let mut sent_chunks: std::collections::BTreeSet<(i32, i32)> =
         std::collections::BTreeSet::new();
     let mut view_center: Option<(i32, i32)> = None;
+    // E73: the vitals this connection has already been told about (`None` until
+    // the first sync, so a returning player's restored state is pushed).
+    let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -925,6 +928,7 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(73, &buf).await;
                     }
                 }
+                sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
@@ -1005,6 +1009,31 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(96, &held).await;
                     }
                 }
+                // E73: the restored vitals go out with the same rule as the
+                // inventory — only when they differ from the client's built-in
+                // defaults, so a fresh join stays byte-identical to pre-E73.
+                let vitals = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let vitals = *world.join_vitals(player_key);
+                    (!vitals.is_client_default()).then(|| {
+                        crate::vitals::changed_packets(&crate::vitals::Vitals::default(), &vitals)
+                    })
+                };
+                let joined_vitals = match vitals {
+                    Some(packets) => {
+                        for (id, payload) in packets {
+                            let _ = conn.write_packet_plain(id, &payload).await;
+                        }
+                        None
+                    }
+                    None => Some(crate::vitals::Vitals::default()),
+                };
+                // Seed the change detector: either "already sent" or "client
+                // already holds the defaults", both mean the tick must not resend.
+                last_sent_vitals = joined_vitals.or_else(|| {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.player_vitals(player_key)
+                });
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(8.0, 62.0, 8.0);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
@@ -1182,7 +1211,7 @@ async fn configuration_stage(
         world.close_container(player_key);
         // E72: `PlayerList.remove` → `player.save` writes the inventory to
         // `playerdata/<name>.dat` before the session state is dropped.
-        match world.save_player_inventory(player_key) {
+        match world.save_player_state(player_key) {
             Ok(()) => {}
             Err(e) => println!("[playerdata] save failed for {player_key}: {e}"),
         }
@@ -1380,6 +1409,34 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
 /// E66: flush a changed inventory as one `container_set_content` (CB 19).
 /// The client mirrors container 0 in `InventoryMenu` order, so the whole menu is
 /// re-sent whenever any slot changed (`PlayerInventory::dirty`).
+/// E73: push `set_health` / `set_experience` / `player_abilities` whenever the
+/// player's vitals differ from what this connection last saw.
+///
+/// 与 E66/E72 同一套「变化才发」约定：新建号等于客户端内置默认值时**一个包都
+/// 不发**，所以既有探针的 join 字节序列保持不变；`hurt` / `xp` / `gamemode`
+/// 命令或后续伤害管线改了状态才会补包。原版是无条件发送，两条路径在客户端上
+/// 等价（默认值覆盖默认值）——偏差已在 `vitals.rs` 头部声明。
+async fn sync_vitals(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+    last_sent: &mut Option<crate::vitals::Vitals>,
+) {
+    let current = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.player_vitals(player_key)
+    };
+    let Some(current) = current else { return };
+    if last_sent.as_ref() == Some(&current) {
+        return;
+    }
+    let previous = last_sent.unwrap_or_default();
+    for (id, payload) in crate::vitals::changed_packets(&previous, &current) {
+        let _ = conn.write_packet_plain(id, &payload).await;
+    }
+    *last_sent = Some(current);
+}
+
 async fn sync_inventory(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
@@ -1623,6 +1680,73 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 }
             }
             format!("Damaged the held item by {} ({} broke)", amount, broke)
+        }
+        // E73: player vitals surface (M1-1). The tick loop pushes the change
+        // out as CB 59/95/94 on the next 20 Hz step.
+        "hurt" | "heal" | "xp" | "gamemode" | "vitals" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.inventories.is_empty() {
+                return "No player is online".into();
+            }
+            let keys: Vec<u64> = w.inventories.keys().copied().collect();
+            let mut lines = Vec::new();
+            match head {
+                "hurt" => {
+                    let amount: f32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+                    for k in &keys {
+                        let applied = w.hurt_player(*k, amount);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!("hurt {applied:.1} -> health {:.1}", v.health));
+                    }
+                }
+                "heal" => {
+                    let amount: f32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(20.0);
+                    for k in &keys {
+                        let mut v = w.player_vitals(*k).unwrap_or_default();
+                        let applied = v.heal(amount);
+                        *w.join_vitals(*k) = v;
+                        lines.push(format!("heal {applied:.1} -> health {:.1}", v.health));
+                    }
+                }
+                "xp" => {
+                    let points: i32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    for k in &keys {
+                        w.give_player_experience(*k, points);
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "xp {} -> level {} ({:.2} / {}) total {}",
+                            points, v.xp_level, v.xp_progress, crate::vitals::xp_needed_for_next_level(v.xp_level), v.xp_total
+                        ));
+                    }
+                }
+                "gamemode" => {
+                    let id: u8 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let Some(mode) = crate::vitals::GameMode::from_id(id) else {
+                        return "Usage: gamemode <0 survival|1 creative|2 adventure|3 spectator>".into();
+                    };
+                    for k in &keys {
+                        w.set_player_game_mode(*k, mode);
+                        lines.push(format!("gamemode {}", mode.name()));
+                    }
+                }
+                _ => {
+                    for k in &keys {
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "health {:.1}/{:.0} food {} sat {:.2} xp level {} ({:.2}) total {} mode {}",
+                            v.health,
+                            crate::vitals::MAX_HEALTH,
+                            v.food,
+                            v.saturation,
+                            v.xp_level,
+                            v.xp_progress,
+                            v.xp_total,
+                            v.game_mode.name()
+                        ));
+                    }
+                }
+            }
+            lines.join("; ")
         }
         "give" => {
             let name = parts.get(1).copied().unwrap_or("");
