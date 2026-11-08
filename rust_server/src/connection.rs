@@ -1017,6 +1017,18 @@ async fn configuration_stage(
                         }
                     }
                 }
+                // E83: 重力方块下落 → CB 5 `block_update`。
+                let gravity_updates = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.tick_gravity_at(std::time::Instant::now())
+                };
+                if !gravity_updates.is_empty() {
+                    let effects: Vec<crate::block_interaction::Effect> = gravity_updates
+                        .into_iter()
+                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
+                        .collect();
+                    send_effects(conn, &effects).await;
+                }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());

@@ -458,6 +458,10 @@ pub struct BlockWorld {
     pub furnaces: std::collections::BTreeMap<u64, crate::furnace::FurnaceRuntime>,
     /// E81: 待广播的 CB 20 `container_set_data`。
     pub pending_furnace_data: Vec<(u8, u16, u16)>,
+    /// E83 (M4-3): 需要检查重力的方块（沙子/沙砾/混凝土粉末）。
+    gravity_queue: std::collections::BTreeSet<Pos>,
+    /// E83: 重力落块的 20 Hz 闸门。
+    last_gravity_tick: Option<std::time::Instant>,
     /// E77 (M1-5): 世界难度 —— 饥饿结算与饿伤阈值都依赖它。
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION`（默认 true）。
@@ -510,6 +514,8 @@ impl BlockWorld {
             workbenches: std::collections::BTreeMap::new(),
             furnaces: std::collections::BTreeMap::new(),
             pending_furnace_data: Vec::new(),
+            gravity_queue: std::collections::BTreeSet::new(),
+            last_gravity_tick: None,
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
         }
@@ -1525,7 +1531,57 @@ impl BlockWorld {
             return false;
         }
         self.notify_block_change(pos);
+        // E83: 放下（或挖掉）方块后，这一格与上方一格都要重新判重力。
+        if is_gravity_block(block_name_of(id)) {
+            self.gravity_queue.insert(pos);
+        }
+        let (x, y, z) = pos;
+        if let Some(above) = self.block((x, y + 1, z)) {
+            if is_gravity_block(block_name_of(above)) {
+                self.gravity_queue.insert((x, y + 1, z));
+            }
+        }
         true
+    }
+
+    /// E83: 推进重力方块（M4-3 的第一块）。返回需要广播的 `(pos, 新 id)`。
+    pub fn tick_gravity_at(&mut self, now: std::time::Instant) -> Vec<(Pos, u32)> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX: usize = 64;
+        let due = match self.last_gravity_tick {
+            Some(last) => now.duration_since(last) >= STEP,
+            None => true,
+        };
+        if !due {
+            return Vec::new();
+        }
+        self.last_gravity_tick = Some(now);
+        let mut updates = Vec::new();
+        let pending: Vec<Pos> = self.gravity_queue.iter().copied().take(MAX).collect();
+        for pos in pending {
+            self.gravity_queue.remove(&pos);
+            let (x, y, z) = pos;
+            let Some(id) = self.block(pos) else { continue };
+            if !is_gravity_block(block_name_of(id)) {
+                continue;
+            }
+            let below = (x, y - 1, z);
+            let Some(target) = self.block(below) else { continue };
+            if block_name_of(target) != "air" {
+                continue;
+            }
+            self.set_block_raw(pos, crate::worldgen::AIR);
+            self.set_block_raw(below, id);
+            updates.push((pos, crate::worldgen::AIR));
+            updates.push((below, id));
+            if let Some(above) = self.block((x, y + 1, z)) {
+                if is_gravity_block(block_name_of(above)) {
+                    self.gravity_queue.insert((x, y + 1, z));
+                }
+            }
+            self.gravity_queue.insert(below);
+        }
+        updates
     }
 
     /// The mutation alone, without neighbour notifications (vanilla
@@ -1951,6 +2007,22 @@ impl BlockWorld {
 // ---------------------------------------------------------------------------
 // Block properties: requires-tool + loot (verified subset)
 // ---------------------------------------------------------------------------
+
+/// E83: 受重力影响的方块（`FallingBlock` 家族的简化子集）。
+pub fn is_gravity_block(name: &str) -> bool {
+    matches!(
+        name,
+        "sand"
+            | "red_sand"
+            | "gravel"
+            | "suspicious_sand"
+            | "suspicious_gravel"
+            | "concrete_powder"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+    ) || name.ends_with("_concrete_powder")
+}
 
 /// Blocks whose loot only releases with the correct tool class
 /// (`Properties.requiresCorrectToolForDrops()`), grep-verified subset.
