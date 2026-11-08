@@ -785,6 +785,8 @@ async fn configuration_stage(
     // E73: the vitals this connection has already been told about (`None` until
     // the first sync, so a returning player's restored state is pushed).
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
+    // E75: CB 68 `player_position` 的递增 teleport id。
+    let mut teleport_id: u32 = 0;
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -956,6 +958,29 @@ async fn configuration_stage(
                         let payload =
                             crate::damage::encode_set_entity_motion(event.entity_id, velocity);
                         let _ = conn.write_packet_plain(92, &payload).await;
+                    }
+                    // E75: `ServerPlayer#die` —— 死亡动画(CB 32) + 死亡消息(CB 111)
+                    // + 整包掉落（CB 2 逐条）。重生等客户端发 SB 12。
+                    if event.outcome.died {
+                        let payload = crate::death::encode_entity_event(
+                            event.entity_id,
+                            crate::death::ENTITY_EVENT_DEATH,
+                        );
+                        let _ = conn.write_packet_plain(32, &payload).await;
+                        let text =
+                            crate::death::death_message(&player_name, event.source.type_name);
+                        let payload = crate::death::encode_system_chat(&text);
+                        let _ = conn.write_packet_plain(111, &payload).await;
+                        let drops = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.record_death(player_key)
+                        };
+                        for (id, x, y, z) in drops {
+                            let payload =
+                                crate::block_interaction::encode_item_entity_add(id, x, y, z);
+                            let _ = conn.write_packet_plain(2, &payload).await;
+                        }
                     }
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
@@ -1171,6 +1196,45 @@ async fn configuration_stage(
                             interaction.handle_use_item_on(&mut world, hit)
                         };
                         send_effects(conn, &effects).await;
+                    }
+                }
+            }
+            // E75: serverbound `client_command` (SB 12) = `[varint Action]`.
+            // `PERFORM_RESPAWN(0)` 是原版客户端在死亡屏上点「重生」时发的；
+            // 服务端回 CB 75 `respawn` + CB 68 `player_position`，并重置区块视图。
+            Ok(Ok(Some((12, payload)))) if game_entered => {
+                if crate::death::decode_client_command(&payload)
+                    == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN)
+                {
+                    let respawn = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        let restored = world.respawn_player(player_key);
+                        let seed = world.seed as i64;
+                        let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
+                        let last_death = world.death_position(player_key);
+                        restored.then_some((seed, mode, last_death))
+                    };
+                    if let Some((seed, mode, last_death)) = respawn {
+                        let payload = crate::game_login::encode_respawn(
+                            seed,
+                            mode,
+                            last_death,
+                            crate::death::KEEP_NOTHING,
+                        );
+                        let _ = conn.write_packet_plain(75, &payload).await;
+                        teleport_id += 1;
+                        let payload = crate::death::encode_player_position(
+                            teleport_id,
+                            crate::death::WORLD_SPAWN,
+                            (0.0, 0.0, 0.0),
+                            0.0,
+                            0.0,
+                            crate::death::RELATIVE_NONE,
+                        );
+                        let _ = conn.write_packet_plain(68, &payload).await;
+                        // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
+                        sent_chunks.clear();
+                        view_center = None;
                     }
                 }
             }
@@ -1728,7 +1792,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         // E73: player vitals surface (M1-1). The tick loop pushes the change
         // out as CB 59/95/94 on the next 20 Hz step.
-        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" => {
+        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             if w.inventories.is_empty() {
                 return "No player is online".into();
@@ -1761,6 +1825,22 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                     type_name, v.health
                                 ));
                             }
+                        }
+                    }
+                }
+                "kill" => {
+                    // `/kill` → `out_of_world` 巨伤（走完整管线；死亡副作用由连接层发）
+                    let source = crate::damage::DamageSource::of_type("out_of_world");
+                    for k in &keys {
+                        match w.hurt_player(*k, 1000.0, &source) {
+                            Some(outcome) => {
+                                let health = w.player_vitals(*k).map_or(0.0, |v| v.health);
+                                lines.push(format!(
+                                    "kill -> health {health:.1} died {}",
+                                    outcome.died
+                                ));
+                            }
+                            None => lines.push("kill ignored (already dead/immune)".to_string()),
                         }
                     }
                 }

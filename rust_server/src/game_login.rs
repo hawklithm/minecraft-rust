@@ -59,6 +59,20 @@ fn write_global_pos(out: &mut Vec<u8>, dim: &str, x: i32, y: i32, z: i32) {
 /// `CommonPlayerSpawnInfo` with a bounded-but-structurally-correct overworld
 /// payload (id 0 dimension type, survival, sea level 64).
 fn common_player_spawn_info(seed: i64) -> Vec<u8> {
+    // 登录包沿用有界值：生存模式、无死亡点。
+    encode_common_player_spawn_info(seed, 0, None)
+}
+
+/// `CommonPlayerSpawnInfo.STREAM_CODEC`（`CommonPlayerSpawnInfo.java:20-44`）：
+/// `[DimensionType holder][ResourceKey<DIMENSION>][long seed][GameType][Optional<GameType>]
+///  [bool isDebug][bool isFlat][Optional<GlobalPos> lastDeathLocation][int portalCooldown][int seaLevel]`。
+///
+/// CB 75 `respawn` 要复用同一段（`ClientboundRespawnPacket` = spawnInfo + byte）。
+pub fn encode_common_player_spawn_info(
+    seed: i64,
+    game_mode: u8,
+    last_death: Option<(i32, i32, i32)>,
+) -> Vec<u8> {
     let mut c = Vec::new();
     // DimensionType.STREAM_CODEC = holderRegistry(DIMENSION_TYPE): overworld
     // holder id 0 → write 1.
@@ -66,17 +80,43 @@ fn common_player_spawn_info(seed: i64) -> Vec<u8> {
     // ResourceKey<DIMENSION> = "minecraft:overworld".
     write_identifier(&mut c, "minecraft:overworld");
     write_i64(&mut c, seed);
-    // GameType.SURVIVAL ordinal 0.
-    p::write_varint(&mut c, 0);
-    // Optional<GameType> = empty → varint -1.
-    p::write_varint(&mut c, u32::MAX); // -1 varint
+    // GameType.STREAM_CODEC = varint ordinal.
+    p::write_varint(&mut c, game_mode as u32);
+    // Optional<GameType> = empty → varint -1（没有"上一个模式"）。
+    p::write_varint(&mut c, u32::MAX);
     write_bool(&mut c, false); // isDebug
     write_bool(&mut c, false); // isFlat
-    // Optional<GlobalPos> = empty (last death location unset).
-    write_bool(&mut c, false);
+    // Optional<GlobalPos> lastDeathLocation
+    match last_death {
+        Some((x, y, z)) => {
+            write_bool(&mut c, true);
+            write_identifier(&mut c, "minecraft:overworld");
+            // BlockPos = Y12@0 | Z26@12 | X26@38（E63）
+            let packed: u64 = ((y as u64 & 0xFFF)
+                | ((z as u64 & 0x3FF_FFFF) << 12)
+                | ((x as u64 & 0x3FF_FFFF) << 38)) as u64;
+            write_i64(&mut c, packed as i64);
+        }
+        None => write_bool(&mut c, false),
+    }
     write_i32(&mut c, 0); // portalCooldown
     write_i32(&mut c, 64); // seaLevel
     c
+}
+
+/// CB 75 `respawn`：`[CommonPlayerSpawnInfo][byte dataToKeep]`。
+///
+/// `dataToKeep` 位：`1 KEEP_ATTRIBUTE_MODIFIERS`、`2 KEEP_ENTITY_DATA`
+/// （`ClientboundRespawnPacket.java:23-25`）。死亡重生用 0（全部重置）。
+pub fn encode_respawn(
+    seed: i64,
+    game_mode: u8,
+    last_death: Option<(i32, i32, i32)>,
+    data_to_keep: u8,
+) -> Vec<u8> {
+    let mut out = encode_common_player_spawn_info(seed, game_mode, last_death);
+    out.push(data_to_keep);
+    out
 }
 
 /// `login` first batch (CB id 46).

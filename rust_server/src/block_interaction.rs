@@ -429,6 +429,8 @@ pub struct BlockWorld {
     pub pending_damage: Vec<PendingDamage>,
     /// E74: wall clock of the last vitals-timer step (20 Hz gate).
     last_vitals_tick: Option<std::time::Instant>,
+    /// E75: 每个玩家的最近死亡点（CB 75 的 `lastDeathLocation`）。
+    pub last_death_pos: std::collections::BTreeMap<u64, (i32, i32, i32)>,
 }
 
 impl BlockWorld {
@@ -463,6 +465,7 @@ impl BlockWorld {
             player_rot: std::collections::BTreeMap::new(),
             pending_damage: Vec::new(),
             last_vitals_tick: None,
+            last_death_pos: std::collections::BTreeMap::new(),
         }
     }
 
@@ -556,6 +559,61 @@ impl BlockWorld {
         Some(outcome)
     }
 
+    /// E75: `ServerPlayer#die` 的掉落部分 —— 非 `keepInventory` 时整包掉在原地。
+    ///
+    /// 返回掉落的**(实体 id, 坐标)**列表，供连接层逐条发 CB 2 `add_entity`
+    /// （`encode_item_entity_add`）。背包清空后 `dirty` 置位，下一 tick 会发 CB 19。
+    pub fn record_death(&mut self, key: u64) -> Vec<(u32, f64, f64, f64)> {
+        let pos = self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0));
+        self.last_death_pos.insert(
+            key,
+            (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+        );
+        let Some(inv) = self.inventories.get(&key) else {
+            return Vec::new();
+        };
+        let stacks: Vec<(usize, crate::inventory::Stack)> = inv
+            .entries()
+            .into_iter()
+            .filter(|(_, stack)| stack.item.is_some() && stack.count > 0)
+            .collect();
+        if stacks.is_empty() {
+            return Vec::new();
+        }
+        {
+            let inv = self.inventories.get_mut(&key).expect("checked above");
+            for (slot, _) in &stacks {
+                inv.set_slot(*slot, crate::inventory::Stack::EMPTY);
+            }
+            inv.dirty = true;
+        }
+        let mut dropped = Vec::with_capacity(stacks.len());
+        for (index, (_, stack)) in stacks.into_iter().enumerate() {
+            let id = self.take_entity_id();
+            let Some(item) = stack.item else { continue };
+            // 每件略微错开，避免叠在同一点（原版用随机冲量，这里用固定序列）。
+            let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+            let drop_pos = (pos.0 + offset, pos.1 + 0.25, pos.2 - offset);
+            self.dropped_items.insert(
+                id,
+                crate::inventory::DroppedItem {
+                    entity_id: id,
+                    pos: drop_pos,
+                    age: 0,
+                    item,
+                    count: stack.count,
+                },
+            );
+            dropped.push((id, drop_pos.0, drop_pos.1, drop_pos.2));
+        }
+        dropped
+    }
+
+    /// E75: 最近死亡点（`lastDeathLocation`）。
+    pub fn death_position(&self, key: u64) -> Option<(i32, i32, i32)> {
+        self.last_death_pos.get(&key).copied()
+    }
+
     /// E74→M1-3 前的兜底：`ServerPlayer#respawn` 的状态部分。
     ///
     /// vanilla 走 `die()` → 死亡屏 → `respawn` 包（CB 75）。CB 75 与死亡屏属 M1-3，
@@ -574,6 +632,10 @@ impl BlockWorld {
         vitals.damage_cooldown = 0.0;
         vitals.hurt_time = 0;
         vitals.last_hurt = 0.0;
+        // E75: 回到世界出生点（`death::WORLD_SPAWN`），朝向归零。
+        self.players
+            .insert(key, crate::death::WORLD_SPAWN);
+        self.player_rot.insert(key, (0.0, 0.0));
         true
     }
 
@@ -733,8 +795,13 @@ impl BlockWorld {
             }
             return outcome;
         }
-        let players: Vec<(u64, (f64, f64, f64))> =
-            self.players.iter().map(|(k, p)| (*k, *p)).collect();
+        // E75: 死掉的玩家不能拾取（否则死亡掉落的整包会被自己立刻捡回去）。
+        let players: Vec<(u64, (f64, f64, f64))> = self
+            .players
+            .iter()
+            .filter(|(k, _)| self.vitals.get(k).map_or(true, |v| !v.is_dead()))
+            .map(|(k, p)| (*k, *p))
+            .collect();
         let keys: Vec<u32> = self.dropped_items.keys().copied().collect();
         for id in keys {
             let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
@@ -2758,5 +2825,105 @@ mod e71_tests {
         let stack = w.inventories[&key].slot(0);
         assert_eq!(stack.count, 1);
         assert_eq!(stack.damage, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // E75: death drops + respawn
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn death_drops_the_whole_inventory_and_clears_it() {
+        let key = 41;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 5));
+        w.join_inventory(key).set_slot(9, Stack::of(item_id("stone"), 12));
+        w.set_player_pos(key, (8.5, 62.0, 8.5));
+
+        let drops = w.record_death(key);
+        assert_eq!(drops.len(), 2, "one entity per non-empty slot");
+        assert!(w.inventories[&key].entries().is_empty(), "inventory cleared");
+        assert_eq!(w.dropped_items.len(), 2);
+        let items: Vec<u32> = w.dropped_items.values().map(|d| d.item).collect();
+        assert!(items.contains(&item_id("dirt")) && items.contains(&item_id("stone")));
+        // 掉落点围着死亡位置，不会都堆在同一点
+        let xs: Vec<f64> = w.dropped_items.values().map(|d| d.pos.0).collect();
+        assert!(xs[0] != xs[1], "drops must be spread out: {xs:?}");
+        assert!(w.inventories[&key].dirty, "clearing must queue a CB 19");
+    }
+
+    #[test]
+    fn death_records_the_block_position_for_last_death_location() {
+        let key = 42;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 1));
+        assert_eq!(w.death_position(key), None);
+        w.set_player_pos(key, (-3.5, 71.0, 14.5));
+        w.record_death(key);
+        assert_eq!(w.death_position(key), Some((-4, 71, 14)), "floor of the death position");
+    }
+
+    #[test]
+    fn a_death_without_items_still_records_the_position() {
+        let key = 43;
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        w.set_player_pos(key, (1.0, 64.0, 1.0));
+        assert!(w.record_death(key).is_empty());
+        assert_eq!(w.death_position(key), Some((1, 64, 1)));
+    }
+
+    #[test]
+    fn a_dead_player_cannot_pick_up_their_own_drops() {
+        let key = 45;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 5));
+        w.set_player_pos(key, (8.5, 62.0, 8.5));
+        w.record_death(key);
+        assert_eq!(w.dropped_items.len(), 1);
+        {
+            let vitals = w.join_vitals(key);
+            vitals.health = 0.0;
+        }
+        // 20 tick 足够越过 PICKUP_DELAY_TICKS(10)
+        for _ in 0..20 {
+            w.tick_pickup();
+        }
+        assert_eq!(w.dropped_items.len(), 1, "dead players must not vacuum the drops");
+        assert!(w.inventories[&key].entries().is_empty());
+
+        // 复活之后就能捡回来
+        w.respawn_player(key);
+        w.set_player_pos(key, (8.5, 62.0, 8.5));
+        for _ in 0..20 {
+            w.tick_pickup();
+        }
+        let stacks = w.inventories[&key].entries();
+        assert_eq!(stacks.len(), 1, "alive players pick the drop back up");
+        assert_eq!(stacks[0].1.count, 5);
+    }
+
+    #[test]
+    fn respawn_resets_vitals_and_moves_the_player_to_spawn() {
+        let key = 44;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 1));
+        w.set_player_pos(key, (8.0, 62.0, 8.0));
+        {
+            let vitals = w.join_vitals(key);
+            vitals.health = 0.0;
+            vitals.food = 3;
+            vitals.xp_total = 25;
+            vitals.xp_level = 2;
+            vitals.absorption = 4.0;
+            vitals.hurt_time = 7;
+        }
+        assert!(w.respawn_player(key));
+        let vitals = w.player_vitals(key).expect("vitals exist");
+        assert_eq!(vitals.health, crate::vitals::MAX_HEALTH);
+        assert_eq!(vitals.food, crate::vitals::MAX_FOOD);
+        assert_eq!(vitals.absorption, 0.0);
+        assert_eq!(vitals.hurt_time, 0);
+        // 经验在重生时保留（vanilla 只在死亡时按规则处理）
+        assert_eq!(vitals.xp_total, 25);
+        assert_eq!(vitals.xp_level, 2);
+        // 回到世界出生点
+        assert_eq!(w.players[&key], crate::death::WORLD_SPAWN);
+        assert_eq!(w.player_rot[&key], (0.0, 0.0));
     }
 }
