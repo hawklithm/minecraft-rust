@@ -900,11 +900,41 @@ async fn configuration_stage(
                         println!("[world] autosaved");
                     }
                 }
+                // E84: 掉落物物理（重力 + 落地）。位移走 CB 50，让客户端看到
+                // 物品从方块里掉到地面上，而不是凭空悬在半空。
+                {
+                    let moves = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.tick_items_at(std::time::Instant::now())
+                    };
+                    for (entity_id, dy) in moves {
+                        // VecDeltaCodec 是 round(v * 4096)；小于半格的抖动直接跳过。
+                        if (dy * 4096.0).round().abs() < 1.0 {
+                            continue;
+                        }
+                        let d = crate::movement_packets::AxisDeltas { x: 0.0, y: dy, z: 0.0 };
+                        let payload =
+                            crate::movement_packets::encode_move_entity_pos(entity_id, false, &d);
+                        let _ = conn.write_packet_plain(50, &payload).await;
+                    }
+                }
                 // E66: item pickup (world-level 20 Hz gate) + inventory sync.
                 let pickup = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.tick_pickup_at(std::time::Instant::now())
                 };
+                // E84: CB 34 `take_item_entity` = [varint itemId][varint playerId][varint amount]
+                // 客户端据此播「物品飞向拾取者」的动画，之后再收到 CB 73 移除。
+                for (item_entity, key, amount) in &pickup.taken {
+                    if *key != player_key {
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    crate::protocol::write_varint(&mut buf, *item_entity);
+                    crate::protocol::write_varint(&mut buf, crate::block_interaction::PLAYER_ENTITY_ID as u32);
+                    crate::protocol::write_varint(&mut buf, *amount);
+                    let _ = conn.write_packet_plain(34, &buf).await;
+                }
                 if !pickup.slots.is_empty() || !pickup.removed.is_empty() {
                     for (key, slot, stack) in &pickup.slots {
                         if *key != player_key {
@@ -1311,6 +1341,121 @@ async fn configuration_stage(
                             interaction.handle_use_item_on(&mut world, hit)
                         };
                         send_effects(conn, &effects).await;
+                    }
+                }
+            }
+            // E86 (M3-2): serverbound `attack` (SB 1) = `[varint entityId]`。
+            //
+            // 26.3 把攻击从 `interact` 拆了出来（`ServerboundAttackPacket`），
+            // `interact`(SB 23) 只剩右键交互语义。
+            Ok(Ok(Some((1, payload)))) if game_entered => {
+                let mut off = 0usize;
+                let target = if payload.is_empty() {
+                    None
+                } else {
+                    Some(crate::protocol::read_varint(&payload, &mut off))
+                };
+                if let Some(target) = target {
+                    // `Player#attack`：伤害 = 物品攻击力 × 强度系数 ×（暴击 1.5）。
+                    let hit = {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        let held = w.inventories.get(&player_key).and_then(|inv| {
+                            let slot = inv.selected();
+                            inv.slot(slot).item
+                        });
+                        let held_path = held.and_then(|item| {
+                            crate::items::item_registry().name_of(item as usize)
+                        });
+                        let base = crate::damage::attack_damage(held_path);
+                        let scale = w.attack_scale(player_key);
+                        let mut amount = base * scale;
+                        // 暴击判定用服务端跟踪的位姿（`SimPlayer` 只在
+                        // 移动包处理时可变借用，这里读世界里的权威坐标）。
+                        let (ppos, on_ground) = (
+                            w.players.get(&player_key).copied().unwrap_or((0.0, 64.0, 0.0)),
+                            sim_player.as_ref().map_or(true, |p| p.on_ground),
+                        );
+                        let crit = !on_ground;
+                        if crit {
+                            amount *= crate::damage::CRIT_MULTIPLIER;
+                        }
+                        w.reset_attack_ticks(player_key);
+                        let source = crate::damage::DamageSource {
+                            position: Some(ppos),
+                            ..crate::damage::DamageSource::of_type("player_attack")
+                        };
+                        w.hurt_mob(target, amount, &source).map(|h| (h, crit))
+                    };
+                    // 挥臂（CB 3 SWING_MAIN_HAND）
+                    let swing = crate::block_interaction::encode_animate(
+                        crate::block_interaction::PLAYER_ENTITY_ID as u32,
+                        0,
+                    );
+                    let _ = conn.write_packet_plain(3, &swing).await;
+                    if let Some((hit, crit)) = hit {
+                        let eid = target as i32;
+                        if crit {
+                            let payload = crate::block_interaction::encode_animate(eid as u32, 4);
+                            let _ = conn.write_packet_plain(3, &payload).await;
+                        }
+                        let payload = crate::damage::encode_damage_event(
+                            eid,
+                            &crate::damage::DamageSource::of_type("player_attack"),
+                            Some(hit.pos),
+                        );
+                        let _ = conn.write_packet_plain(24, &payload).await;
+                        if hit.outcome.took_full_damage {
+                            let payload =
+                                crate::damage::encode_hurt_animation(eid, hit.outcome.hurt_yaw);
+                            let _ = conn.write_packet_plain(40, &payload).await;
+                            if let Some(v) = hit.outcome.knockback {
+                                let payload =
+                                    crate::damage::encode_set_entity_motion(eid, v);
+                                let _ = conn.write_packet_plain(92, &payload).await;
+                            }
+                        }
+                        if hit.died {
+                            // 死亡动画 + 移除 + 战利品
+                            let payload = crate::death::encode_entity_event(
+                                eid,
+                                crate::death::ENTITY_EVENT_DEATH,
+                            );
+                            let _ = conn.write_packet_plain(32, &payload).await;
+                            let mut buf = Vec::new();
+                            crate::protocol::write_varint(&mut buf, 1);
+                            crate::protocol::write_varint(&mut buf, target);
+                            let _ = conn.write_packet_plain(73, &buf).await;
+                            // 先把掉落实体建好、把载荷算出来，再放锁发包
+                            // （MutexGuard 不能跨 await）。
+                            let drop_packets: Vec<(Vec<u8>, Vec<u8>)> = {
+                                let mut w =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut packets = Vec::with_capacity(hit.drops.len());
+                                for (index, (item, count)) in hit.drops.iter().enumerate() {
+                                    let id = w.take_entity_id();
+                                    let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                                    let pos =
+                                        (hit.pos.0 + offset, hit.pos.1 + 0.25, hit.pos.2 - offset);
+                                    w.dropped_items.insert(
+                                        id,
+                                        crate::inventory::DroppedItem::new(id, pos, *item, *count),
+                                    );
+                                    packets.push((
+                                        crate::block_interaction::encode_item_entity_add(
+                                            id, pos.0, pos.1, pos.2,
+                                        ),
+                                        crate::block_interaction::encode_item_entity_data(
+                                            id, *item, *count,
+                                        ),
+                                    ));
+                                }
+                                packets
+                            };
+                            for (add, data) in drop_packets {
+                                let _ = conn.write_packet_plain(2, &add).await;
+                                let _ = conn.write_packet_plain(90, &data).await;
+                            }
+                        }
                     }
                 }
             }
@@ -2081,6 +2226,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             }
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
+        | "mobs" | "mobhurt" | "spawnmob"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2486,6 +2632,72 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         None => lines.push(
                             "usage: difficulty <peaceful|easy|normal|hard>".to_string(),
                         ),
+                    }
+                }
+                "spawnmob" => {
+                    // `spawnmob <path> [dx] [dy] [dz]` —— 在玩家身边放一只生物，
+                    // 让探针有一个确定的实体 id 与血量（不依赖 S3 的自然生成）。
+                    let path = parts.get(1).copied().unwrap_or("zombie");
+                    let Some(type_id) = crate::entity_types::ENTITY_TYPES.id_of(path) else {
+                        lines.push(format!("unknown entity: {path}"));
+                        return lines.join("
+");
+                    };
+                    let base = w.players.get(&keys[0]).copied().unwrap_or((0.0, 64.0, 0.0));
+                    let dx: f64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(2.0);
+                    let dy: f64 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let dz: f64 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let category = crate::entity_types::ENTITY_TYPES
+                        .by_id(type_id)
+                        .map(|t| t.category)
+                        .unwrap_or(crate::entity_types::MobCategory::Monster);
+                    let id = w.take_entity_id();
+                    w.mobs.insert(
+                        id,
+                        crate::mob_spawn::Mob {
+                            id,
+                            entity_type: type_id as u32,
+                            category,
+                            x: base.0 + dx,
+                            y: base.1 + dy,
+                            z: base.2 + dz,
+                        },
+                    );
+                    let hp = w.mob_health(id).unwrap_or(0.0);
+                    lines.push(format!("spawned {path} id {id} hp {hp:.1} at {:.1} {:.1} {:.1}",
+                        base.0 + dx, base.1 + dy, base.2 + dz));
+                }
+                "mobs" => {
+                    // `mobs` —— 列出世界里的生物（id / 类型 / 血量 / 坐标）。
+                    // RCON 只回一行 → 生物列表压成单行 `id:path:hp` 三段式。
+                    let ids: Vec<u32> = w.mobs.keys().copied().collect();
+                    if ids.is_empty() {
+                        lines.push("mobs".to_string());
+                    } else {
+                        let mut entries = Vec::with_capacity(ids.len());
+                        for id in ids {
+                            let path = w.mob_path(id).unwrap_or("?");
+                            let hp = w.mob_health(id).unwrap_or(0.0);
+                            entries.push(format!("{id}:{path}:{hp:.2}"));
+                        }
+                        lines.push(format!("mobs {}", entries.join(" ")));
+                    }
+                }
+                "mobhurt" => {
+                    // `mobhurt <id> <amount> [type]` —— 直接走 `hurt_mob` 管线。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let amount: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                    let type_name: &'static str = parts
+                        .get(3)
+                        .and_then(|t| crate::combat::DAMAGE_TYPES.iter().copied().find(|n| n == t))
+                        .unwrap_or("player_attack");
+                    let source = crate::damage::DamageSource::of_type(type_name);
+                    match w.hurt_mob(id, amount, &source) {
+                        Some(hit) => lines.push(format!(
+                            "mobhurt {id} {type_name} died {} drops {:?}",
+                            hit.died, hit.drops
+                        )),
+                        None => lines.push(format!("mobhurt {id} ignored (no such mob/prone)")),
                     }
                 }
                 "kill" => {

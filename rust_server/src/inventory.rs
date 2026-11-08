@@ -407,6 +407,17 @@ pub struct DroppedItem {
     pub age: u32,
     pub item: u32,
     pub count: u32,
+    /// E84: 竖直速度（`ItemEntity.tick` 的重力积分）。落地后归零。
+    pub vy: f64,
+    /// E84: 已经落地（落地后不再积分重力，也不再发 CB 50）。
+    pub on_ground: bool,
+}
+
+impl DroppedItem {
+    pub fn new(entity_id: u32, pos: (f64, f64, f64), item: u32, count: u32) -> Self {
+        // `Block.popResource` 给物品一个向上的初速度 0.2。
+        DroppedItem { entity_id, pos, age: 0, item, count, vy: 0.2, on_ground: false }
+    }
 }
 
 /// What one pickup pass changed.
@@ -418,6 +429,10 @@ pub struct PickupOutcome {
     pub removed: Vec<u32>,
     /// Item entities whose count shrank but that are still on the ground.
     pub updated: Vec<DroppedItem>,
+    /// E84: `(item entity id, collector player key, amount)` — one CB 34
+    /// `take_item_entity` per entry（客户端播「物品飞向玩家」动画），
+    /// 完全消耗掉的再跟一条 CB 73。
+    pub taken: Vec<(u32, u64, u32)>,
 }
 
 /// `ItemEntity.playerTouch` reduced to the distance test: `distanceToSqr <= 1.0`

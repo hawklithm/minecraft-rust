@@ -42,3 +42,18 @@ work/*.log
 rust_server/world/
 work/c4_frame10.png
 work/*.snippet
+
+# M5/M6 environment: big third-party binaries + extracted assets.
+# 重新生成方式见 work/NEXT_HANDOFF.md §24「环境备忘」。
+work/client-26.3.jar
+work/_jdk25.zip
+work/mc-server/
+work/mc-classes/
+work/vanilla-run/
+work/mc-assets/
+work/_cp.txt
+work/_manifest.json
+work/_v263.json
+work/_v263_url.txt
+work/_urls.txt
+logs/

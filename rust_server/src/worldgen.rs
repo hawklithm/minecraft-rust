@@ -863,6 +863,8 @@ impl WorldChunk {
         let mut buf = Vec::new();
         for si in 0..self.sections.len() {
             let (non_empty, fluids, _, _, blocks, biomes) = self.section_palettes(si);
+            // E87: 方块调色板 → wire state id。
+            let blocks = chunk_packet::to_state_palette(blocks);
             chunk_packet::write_section(&mut buf, non_empty, fluids, &blocks, &biomes);
         }
         buf
@@ -1148,7 +1150,13 @@ mod tests {
             // blocks: >= 4 bits (Strategy.createForBlockStates); biomes: 0..3.
             assert!(b.bits == 0 || b.bits >= 4, "block bits {}", b.bits);
             assert!(bio.bits <= 3, "biome bits {}", bio.bits);
-            assert_eq!(b.entry_ids, src_blocks.entry_ids);
+            // E87: 线上的方块调色板条目是 state id（`to_state_palette` 转换过）。
+            let expected_ids: Vec<u32> = src_blocks
+                .entry_ids
+                .iter()
+                .map(|id| crate::block_states::state_of(*id))
+                .collect();
+            assert_eq!(b.entry_ids, expected_ids);
             assert_eq!(b.values, src_blocks.values);
             assert_eq!(bio.entry_ids, src_biomes.entry_ids);
             assert_eq!(bio.values, src_biomes.values);
@@ -1158,6 +1166,7 @@ mod tests {
         let mut again = Vec::new();
         for si in 0..SECTION_COUNT {
             let (non_empty, fluids, _, _, blocks, biomes) = c.section_palettes(si);
+            let blocks = chunk_packet::to_state_palette(blocks);
             chunk_packet::write_section(&mut again, non_empty, fluids, &blocks, &biomes);
         }
         assert_eq!(again, buffer);

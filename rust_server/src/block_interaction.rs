@@ -267,7 +267,20 @@ pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
 pub fn encode_block_update(pos: Pos, block_id: u32) -> Vec<u8> {
     let mut out = Vec::new();
     write_block_pos(&mut out, pos);
-    write_varint(&mut out, block_id);
+    // E87 (M4-1): 线上是 `Block.BLOCK_STATE_REGISTRY` 的 id（state），
+    // 不是方块注册表 id —— 发 block id 会让多状态方块渲染错。
+    write_varint(&mut out, crate::block_states::state_of(block_id));
+    out
+}
+
+/// CB 3 `animate`: `[varint entityId][u8 animation]`。
+///
+/// `AnimatePacket.Action`（26.3）：0 `SWING_MAIN_HAND`、1 `HURT`、
+/// 2 `WAKE_UP`、3 `SWING_OFF_HAND`、4 `CRITICAL_EFFECT`、5 `MAGIC_CRITICAL_EFFECT`。
+pub fn encode_animate(entity_id: u32, animation: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, entity_id);
+    out.push(animation);
     out
 }
 
@@ -362,6 +375,20 @@ pub struct PendingDamage {
     pub entity_id: i32,
     pub source: crate::damage::DamageSource,
     pub outcome: crate::damage::DamageOutcome,
+}
+
+/// `Player#getCurrentItemAttackStrengthDelay` 的空手/剑值（20 tick）。
+pub const ATTACK_DELAY: u32 = 20;
+
+/// E85: 一次生物受击的结果（供连接层转成 CB 24/40/92/32/73 + 掉落物）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MobHit {
+    pub outcome: crate::damage::DamageOutcome,
+    pub died: bool,
+    pub pos: (f64, f64, f64),
+    pub path: &'static str,
+    /// `(item registry id, count)`
+    pub drops: Vec<(u32, u32)>,
 }
 
 pub struct BlockWorld {
@@ -462,6 +489,12 @@ pub struct BlockWorld {
     gravity_queue: std::collections::BTreeSet<Pos>,
     /// E83: 重力落块的 20 Hz 闸门。
     last_gravity_tick: Option<std::time::Instant>,
+    /// E84: 掉落物物理的 20 Hz 闸门。
+    last_item_tick: Option<std::time::Instant>,
+    /// E85 (M3-1): 生物的生命/冷却状态（懒初始化，key = entity id）。
+    pub mob_vitals: std::collections::BTreeMap<u32, crate::vitals::Vitals>,
+    /// E86 (M3-2): 每个玩家的攻击冷却计时（`attackStrengthTicker`）。
+    pub attack_ticks: std::collections::BTreeMap<u64, u32>,
     /// E77 (M1-5): 世界难度 —— 饥饿结算与饿伤阈值都依赖它。
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION`（默认 true）。
@@ -516,6 +549,9 @@ impl BlockWorld {
             pending_furnace_data: Vec::new(),
             gravity_queue: std::collections::BTreeSet::new(),
             last_gravity_tick: None,
+            last_item_tick: None,
+            mob_vitals: std::collections::BTreeMap::new(),
+            attack_ticks: std::collections::BTreeMap::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
         }
@@ -973,17 +1009,97 @@ impl BlockWorld {
             let drop_pos = (pos.0 + offset, pos.1 + 0.25, pos.2 - offset);
             self.dropped_items.insert(
                 id,
-                crate::inventory::DroppedItem {
-                    entity_id: id,
-                    pos: drop_pos,
-                    age: 0,
-                    item,
-                    count: stack.count,
-                },
+                crate::inventory::DroppedItem::new(id, drop_pos, item, stack.count),
             );
             dropped.push((id, drop_pos.0, drop_pos.1, drop_pos.2));
         }
         dropped
+    }
+
+    /// E85 (M3-1): 生物当前血量（首次访问按实体类型初始化到满血）。
+    pub fn mob_health(&mut self, id: u32) -> Option<f32> {
+        let path = self.mob_path(id)?;
+        let max = crate::mob_spawn::max_health(path);
+        let entry = self.mob_vitals.entry(id).or_insert_with(|| {
+            let mut v = crate::vitals::Vitals::default();
+            v.health = max;
+            v
+        });
+        Some(entry.health)
+    }
+
+    /// E85: 生物的实体类型路径（`minecraft:zombie` → `zombie`）。
+    pub fn mob_path(&self, id: u32) -> Option<&'static str> {
+        let mob = self.mobs.get(&id)?;
+        crate::entity_types::ENTITY_TYPES
+            .by_id(mob.entity_type as usize)
+            .map(|t| t.path)
+    }
+
+    /// E85 (M3-1): 让生物走 `LivingEntity.hurtServer` 同一条管线（E74 的
+    /// 冷却 / 护甲 / 抗性 / 吸收 / 击退都在里面）。
+    ///
+    /// 死亡时把生物从 `mobs` 移走并返回战利品清单，调用方负责发
+    /// CB 32（死亡动画）/ CB 73（移除）/ CB 2+90（掉落物）。
+    pub fn hurt_mob(
+        &mut self,
+        id: u32,
+        amount: f32,
+        source: &crate::damage::DamageSource,
+    ) -> Option<MobHit> {
+        let (path, pos) = {
+            let mob = self.mobs.get(&id)?;
+            (self.mob_path(id)?, mob.pos())
+        };
+        let max = crate::mob_spawn::max_health(path);
+        let vitals = self.mob_vitals.entry(id).or_insert_with(|| {
+            let mut v = crate::vitals::Vitals::default();
+            v.health = max;
+            v
+        });
+        let ctx = crate::damage::DamageContext {
+            pos,
+            velocity: (0.0, 0.0, 0.0),
+            on_ground: true,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            resistance: None,
+            knockback_resistance: 0.0,
+            yaw: 0.0,
+        };
+        let mut rng = crate::damage::Rng::new(self.seed.rotate_left(11) ^ id as u64);
+        let outcome = crate::damage::apply(vitals, source, &ctx, amount, &mut rng)?;
+        let died = vitals.is_dead();
+        if !died {
+            return Some(MobHit { outcome, died: false, pos, path, drops: Vec::new() });
+        }
+        // `Mob#dropAllDeathLoot` 的有界子集：固定掉落，随机数量用实体 id 播种。
+        let mut drops: Vec<(u32, u32)> = Vec::new();
+        let mut roll = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for (item, min, max) in crate::mob_spawn::loot_for(path) {
+            let Some(item_id) = crate::items::item_registry().id_of(item) else { continue };
+            roll = roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let span = max.saturating_sub(*min) as u64 + 1;
+            let count = *min + ((roll >> 33) % span) as u32;
+            if count > 0 {
+                drops.push((item_id as u32, count));
+            }
+        }
+        self.mobs.remove(&id);
+        self.mob_vitals.remove(&id);
+        Some(MobHit { outcome, died: true, pos, path, drops })
+    }
+
+    /// E86 (M3-2): 玩家攻击强度系数（0.2‥1.0）。
+    pub fn attack_scale(&self, key: u64) -> f32 {
+        // 没有条目 = 本会话还没攻击过（原版 join 之后 20 tick 就满了）→ 满强度。
+        let ticks = self.attack_ticks.get(&key).copied().unwrap_or(ATTACK_DELAY);
+        crate::damage::attack_damage_scale(crate::damage::attack_strength_scale(ticks, ATTACK_DELAY))
+    }
+
+    /// E86: 攻击后重置 `attackStrengthTicker`。
+    pub fn reset_attack_ticks(&mut self, key: u64) {
+        self.attack_ticks.insert(key, 0);
     }
 
     /// E75: 最近死亡点（`lastDeathLocation`）。
@@ -1049,6 +1165,15 @@ impl BlockWorld {
         self.last_vitals_tick = Some(now);
         for vitals in self.vitals.values_mut() {
             vitals.tick_timers();
+        }
+        // E85: 生物也有 `damageCooldownTime` / `hurtTime` —— 不推进的话
+        // 生物会在第一刀之后永久停在冷却窗口里（E86 探针抓到的真 bug）。
+        for vitals in self.mob_vitals.values_mut() {
+            vitals.tick_timers();
+        }
+        // E86: `Player.tick` 的 `attackStrengthTicker++`。
+        for ticks in self.attack_ticks.values_mut() {
+            *ticks = ticks.saturating_add(1);
         }
         true
     }
@@ -1223,6 +1348,8 @@ impl BlockWorld {
             let leftover = inv.add(item.item, item.count);
             let taken = item.count - leftover;
             if taken > 0 {
+                // E84: 客户端要播「物品飞向玩家」的动画（CB 34）。
+                outcome.taken.push((id, key, taken));
                 inv.pickups += 1;
                 inv.bump_state();
                 for slot in 0..crate::inventory::SLOT_COUNT {
@@ -1244,6 +1371,60 @@ impl BlockWorld {
         outcome
     }
 
+    /// E84: `ItemEntity#tick` 的竖直部分 —— 重力积分 + 落到实心方块顶面。
+    ///
+    /// 返回 `(entity id, dy)`，由连接层转成 CB 50 `move_entity_pos`；
+    /// 已经落地的物品不再产生条目（不再发移动包）。
+    pub fn tick_items_at(&mut self, now: std::time::Instant) -> Vec<(u32, f64)> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut moves = Vec::new();
+        let Some(mut last) = self.last_item_tick else {
+            self.last_item_tick = Some(now);
+            return moves;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            moves.extend(self.step_items());
+            last += STEP;
+            ran += 1;
+        }
+        moves
+    }
+
+    /// 一 tick 的物品物理（`Entity#applyGravity` 0.04 + 空中阻尼 0.98）。
+    fn step_items(&mut self) -> Vec<(u32, f64)> {
+        let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
+        let mut moves = Vec::new();
+        for id in ids {
+            let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
+            if item.on_ground {
+                continue;
+            }
+            let prev_y = item.pos.1;
+            item.vy = (item.vy - 0.04) * 0.98;
+            let next_y = prev_y + item.vy;
+            let (bx, bz) = (item.pos.0.floor() as i32, item.pos.2.floor() as i32);
+            let foot = next_y.floor() as i32;
+            let top = (foot + 1) as f64;
+            let solid = self
+                .block((bx, foot, bz))
+                .map(|b| block_name_of(b) != "air")
+                .unwrap_or(false);
+            if item.vy < 0.0 && solid && prev_y >= top - 1e-9 {
+                item.pos.1 = top;
+                item.vy = 0.0;
+                item.on_ground = true;
+                moves.push((id, top - prev_y));
+            } else {
+                item.pos.1 = next_y;
+                moves.push((id, next_y - prev_y));
+            }
+            self.dropped_items.insert(id, item);
+        }
+        moves
+    }
+
     /// E66: 20 Hz world-level gate for `tick_pickup` (same shape as the other
     /// `tick_*_at` helpers, so N connections never pick twice per tick).
     pub fn tick_pickup_at(&mut self, now: std::time::Instant) -> crate::inventory::PickupOutcome {
@@ -1260,6 +1441,7 @@ impl BlockWorld {
             outcome.slots.extend(step.slots);
             outcome.removed.extend(step.removed);
             outcome.updated.extend(step.updated);
+            outcome.taken.extend(step.taken);
             last += STEP;
             ran += 1;
         }
@@ -1358,13 +1540,15 @@ impl BlockWorld {
                     let leftover = inv.add(item, menu.carried.count);
                     if leftover > 0 {
                         let id = self.take_entity_id();
-                        self.dropped_items.insert(id, crate::inventory::DroppedItem {
-                            entity_id: id,
-                            pos: (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
-                            age: 0,
-                            item,
-                            count: leftover,
-                        });
+                        self.dropped_items.insert(
+                            id,
+                            crate::inventory::DroppedItem::new(
+                                id,
+                                (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
+                                item,
+                                leftover,
+                            ),
+                        );
                     }
                 }
             }
@@ -2365,13 +2549,15 @@ impl PlayerInteraction {
                 // E66: remember the entity so `tick_pickup` can hand it to a
                 // player whose box comes within one block.
                 if let Some(item_id) = item_id_of(d.item) {
-                    world.dropped_items.insert(entity_id, crate::inventory::DroppedItem {
+                    world.dropped_items.insert(
                         entity_id,
-                        pos: stack_pos,
-                        age: 0,
-                        item: item_id as u32,
-                        count: d.count,
-                    });
+                        crate::inventory::DroppedItem::new(
+                            entity_id,
+                            stack_pos,
+                            item_id as u32,
+                            d.count,
+                        ),
+                    );
                 }
                 effects.push(Effect::SpawnItem {
                     entity_id,
@@ -2528,7 +2714,10 @@ mod tests {
         let packed = u64::from_be_bytes(out[0..8].try_into().unwrap());
         off = 8;
         assert_eq!(unpack_block_pos(packed), (0, 63, 0));
-        assert_eq!(read_varint(&out, &mut off), 9);
+        // E87 (M4-1): 线上是 block **state** id —— block 9 (grass_block) 的默认
+        // 状态是 9（它本身有两个状态，紧接着的方块就偏移了）。
+        let expected = crate::block_states::state_of(9);
+        assert_eq!(read_varint(&out, &mut off), expected);
         assert_eq!(off, out.len());
     }
 
@@ -2904,13 +3093,7 @@ mod e66_tests {
     }
 
     fn drop_at(world: &mut BlockWorld, id: u32, pos: (f64, f64, f64), item: u32, count: u32) {
-        world.dropped_items.insert(id, DroppedItem {
-            entity_id: id,
-            pos,
-            age: 0,
-            item,
-            count,
-        });
+        world.dropped_items.insert(id, DroppedItem::new(id, pos, item, count));
     }
 
     #[test]

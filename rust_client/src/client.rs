@@ -81,15 +81,17 @@ impl Conn {
             v
         };
         let content = if self.compressed && self.threshold >= 0 {
-            let uncompressed_len = inner.len();
-            let data = if uncompressed_len > self.threshold as usize {
-                p::zlib_deflate(&inner)
-            } else {
-                inner.clone()
-            };
+            // E88 (M6-6): `uncompressed_len == 0` 才是"未压缩"的表示方式。
+            // 之前这里写的是真实长度 + 原始字节，原版会判定
+            // "Badly compressed packet - size of 1 is below server threshold"。
             let mut out = Vec::new();
-            p::write_varint(&mut out, uncompressed_len as u32);
-            out.extend_from_slice(&data);
+            if inner.len() >= self.threshold as usize {
+                p::write_varint(&mut out, inner.len() as u32);
+                out.extend_from_slice(&p::zlib_deflate(&inner));
+            } else {
+                p::write_varint(&mut out, 0);
+                out.extend_from_slice(&inner);
+            }
             out
         } else {
             inner
@@ -158,18 +160,37 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     let mut conn = Conn { stream, enc_in: None, enc_out: None, compressed: false, threshold: -1 };
     r.connected = true;
 
-    // Handshake (id 0): payload = [varint 777][string addr][varint intention 1].
-    // The packet id (0) is added by send(); hs itself starts with the protocol.
+    // Handshake (id 0): `[varint 777][string addr][u16 port][varint intention]`.
+    //
+    // E88 (M6-6): intention 必须是 **2 (login)**。写成 1 (status) 时自研服务端
+    // 不校验、照样进游戏，但原版服务端会当成状态查询，登录阶段一个包都不回
+    // —— 这正是 T3 一直 `logged_in = false` 的原因。
     let mut hs = Vec::new();
     p::write_varint(&mut hs, 777);
     p::write_string(&mut hs, host);
-    p::write_varint(&mut hs, 1);
+    hs.extend_from_slice(&port.to_be_bytes()); // u16 BE
+    p::write_varint(&mut hs, 2);
     let _ = conn.send(0, &hs).await;
     r.handshaked = true;
 
-    // Login hello (id 0): [varint name len][name bytes].
+    // Login hello (id 0) = `ServerboundHelloPacket`（26.3）：
+    // `[string name][uuid 16B]` —— 少了 UUID，原版会从缺字节处读崩。
     let mut hello = Vec::new();
     p::write_string(&mut hello, name);
+    let offline_uuid = {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(b"OfflinePlayer:");
+        h.update(name.as_bytes());
+        let digest = h.finalize();
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&digest[..16]);
+        // version 3 (name based, MD5-like layout) + RFC 4122 variant
+        uuid[6] = (uuid[6] & 0x0F) | 0x30;
+        uuid[8] = (uuid[8] & 0x3F) | 0x80;
+        uuid
+    };
+    hello.extend_from_slice(&offline_uuid);
     let _ = conn.send(0, &hello).await;
 
     // Login response loop: hello(id 1) / compression(id 3) / finished(id 2) /
@@ -271,20 +292,52 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
         let _ = conn.send(3, &[]).await;
     }
 
-    // Configuration stage: read the 4 server packets (brand/features/known-packs/
-    // registry-data), then send finish_configuration (serverbound id 3).
+    // Configuration stage (26.3 `ConfigurationProtocols`):
+    //   CB 0 cookie_request / 1 custom_payload(brand) / 3 finish_configuration /
+    //   4 keep_alive / 5 ping / 7 registry_data / 13 update_enabled_features /
+    //   14 update_tags / 15 select_known_packs / 20 code_of_conduct
+    //   SB 0 client_information / 3 finish_configuration / 4 keep_alive /
+    //   5 pong / 7 select_known_packs / 9 accept_code_of_conduct
+    //
+    // E88 (M6-6)：原版会一直等到 `select_known_packs` 的应答才继续，所以这里
+    // 必须逐包响应，而不是"读满 4 个就发 finish"。
     let mut cfg_ids = Vec::new();
-    for _ in 0..4 {
-        match conn.recv().await {
-            Some((id, _)) => cfg_ids.push(id),
-            None => break,
+    loop {
+        let Some((id, payload)) = conn.recv().await else { break };
+        cfg_ids.push(id);
+        match id {
+            3 => {
+                // finish_configuration → 回同 id 的空包
+                let _ = conn.send(3, &[]).await;
+                r.finish_configuration = true;
+                break;
+            }
+            4 => {
+                // keep_alive: [long id] → 原样回
+                let _ = conn.send(4, &payload).await;
+            }
+            5 => {
+                // ping: [int id] → pong (SB 5)
+                let _ = conn.send(5, &payload).await;
+            }
+            15 => {
+                // select_known_packs → SB 7 `[varint 0]`（我们不带任何包）
+                let mut resp = Vec::new();
+                p::write_varint(&mut resp, 0);
+                let _ = conn.send(7, &resp).await;
+            }
+            20 => {
+                // code_of_conduct → SB 9 accept（空载荷）
+                let _ = conn.send(9, &[]).await;
+            }
+            2 => break, // disconnect
+            _ => {}
+        }
+        if cfg_ids.len() > 64 {
+            break; // 防跑飞
         }
     }
     r.configuration_packets = cfg_ids.clone();
-    if cfg_ids.len() == 4 {
-        let _ = conn.send(3, &[]).await;
-        r.finish_configuration = true;
-    }
 
     // Game phase: login first batch (CB 46/88/66) then chunk batch + entities.
     let mut first_batch = None;

@@ -278,6 +278,44 @@ fn knockback_velocity(ctx: &DamageContext, xd: f64, zd: f64) -> (f64, f64, f64) 
     (vx, vy, vz)
 }
 
+/// 26.3 主手物品的攻击力（`Items.java` 的 `sword(…)` / `axe(…)` 常量）。
+///
+/// 只在玩家攻击里用；未列出的物品按空手 1.0 处理。
+pub fn attack_damage(item_path: Option<&str>) -> f32 {
+    let Some(path) = item_path else { return 1.0 };
+    match path {
+        "wooden_sword" | "golden_sword" => 4.0,
+        "stone_sword" => 5.0,
+        "iron_sword" => 6.0,
+        "diamond_sword" => 7.0,
+        "netherite_sword" => 8.0,
+        "wooden_axe" | "golden_axe" => 7.0,
+        "stone_axe" => 9.0,
+        "iron_axe" => 9.0,
+        "diamond_axe" | "netherite_axe" => 10.0,
+        "trident" => 8.0,
+        "wooden_pickaxe" | "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe"
+        | "netherite_pickaxe" | "golden_pickaxe" => 2.0,
+        "wooden_shovel" | "stone_shovel" | "iron_shovel" | "diamond_shovel"
+        | "netherite_shovel" | "golden_shovel" => 2.5,
+        _ => 1.0,
+    }
+}
+
+/// `Player#getAttackStrengthScale`：`clamp((ticks + 0.5) / delay, 0, 1)`；
+/// 伤害系数 `0.2 + s² × 0.8`（`Player.java:1125-1126`）。
+pub fn attack_strength_scale(ticks: u32, delay: u32) -> f32 {
+    let delay = delay.max(1) as f32;
+    (((ticks as f32) + 0.5) / delay).clamp(0.0, 1.0)
+}
+
+pub fn attack_damage_scale(scale: f32) -> f32 {
+    0.2 + scale * scale * 0.8
+}
+
+/// `Player#attack` 的暴击判定（`isCriticalHit`）：下落中且未落地 → ×1.5。
+pub const CRIT_MULTIPLIER: f32 = 1.5;
+
 /// `ServerPlayer#indicateDamage`（`:2244-2246`）：
 /// `hurtDir = atan2(zd, xd) * 180/π - yRot`（Java 的 `Mth.atan2(y=zd, x=xd)`）。
 pub fn hurt_dir_degrees(xd: f64, zd: f64, ctx: &DamageContext) -> f32 {

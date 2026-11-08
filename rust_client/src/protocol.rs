@@ -175,15 +175,17 @@ pub fn unpack_frame(buf: &[u8], compressed: bool, threshold: i32) -> Option<(u32
     if compressed {
         let mut off = 0usize;
         let uncompressed_len = read_varint(buf, &mut off) as usize;
-        if uncompressed_len == 0 {
-            return None;
-        }
-        let decompressed = if uncompressed_len > threshold as usize {
-            zlib_inflate(&buf[off..]).ok()?
+        // E88 (M6-6): `data_length == 0` 表示**这个包没有压缩**，原始包紧跟其后。
+        // 之前这里返回 None，于是所有小于阈值（原版默认 256）的包都被当成 EOF，
+        // 登录阶段的 `login_finished`（43 字节）就这么丢了。
+        let (decompressed, base) = if uncompressed_len == 0 {
+            (buf.to_vec(), off)
+        } else if uncompressed_len > threshold as usize || uncompressed_len > 0 {
+            (zlib_inflate(&buf[off..]).ok()?, 0usize)
         } else {
-            buf[off..].to_vec()
+            (buf[off..].to_vec(), 0usize)
         };
-        let mut off2 = 0usize;
+        let mut off2 = base;
         let id = read_varint(&decompressed, &mut off2);
         Some((id, decompressed[off2..].to_vec()))
     } else {

@@ -81,6 +81,8 @@ mod player_sync;
 mod movement_packets;
 mod simulation;
 mod block_interaction;
+mod block_states;
+mod block_states_data;
 mod vitals;
 mod damage;
 mod death;

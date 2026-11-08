@@ -93,6 +93,18 @@ pub struct SectionPalette {
     pub entry_count: usize,
 }
 
+/// E87 (M4-1): 区块 section 的**方块**调色板条目也要换成 wire state id。
+///
+/// 生物群系调色板走的是 biome id，绝不能过这个函数。
+pub fn to_state_palette(mut p: SectionPalette) -> SectionPalette {
+    p.entry_ids = p
+        .entry_ids
+        .iter()
+        .map(|id| crate::block_states::state_of(*id))
+        .collect();
+    p
+}
+
 pub fn write_section_palette(buf: &mut Vec<u8>, s: &SectionPalette) {
     write_palette(buf, s.bits, &s.entry_ids, &s.values, s.entry_count);
 }

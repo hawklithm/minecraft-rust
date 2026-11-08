@@ -88,6 +88,61 @@ use serde::Deserialize;
 
 use crate::block_interaction::{BlockWorld, Pos};
 use crate::entity_types::{MobCategory, ENTITY_TYPES};
+
+/// 26.3 各生物 `createAttributes().add(Attributes.MAX_HEALTH, …)` 的有界子集。
+///
+/// 取 `Monster` / `Animal` / `AbstractVillager` 里的常见值；未列出的回落 20.0
+/// （等于 `Zombie` 的默认值，不会因为缺表把怪变成一击必杀）。
+pub fn max_health(path: &str) -> f32 {
+    match path {
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "skeleton" | "stray"
+        | "bogged" | "creeper" | "witch" | "pillager" | "vindicator" | "evoker" => 20.0,
+        "spider" => 16.0,
+        "cave_spider" => 12.0,
+        "enderman" => 40.0,
+        "slime" | "magma_cube" => 16.0,
+        "blaze" => 20.0,
+        "ghast" => 10.0,
+        "cow" | "mooshroom" | "pig" => 10.0,
+        "sheep" => 8.0,
+        "chicken" => 4.0,
+        "rabbit" => 3.0,
+        "wolf" | "cat" | "ocelot" | "fox" => 10.0,
+        "horse" | "donkey" | "mule" => 15.0,
+        "villager" | "wandering_trader" => 20.0,
+        "iron_golem" => 100.0,
+        "snow_golem" => 4.0,
+        "tropical_fish" | "cod" | "salmon" => 3.0,
+        "squid" | "glow_squid" => 10.0,
+        "bat" => 6.0,
+        _ => 20.0,
+    }
+}
+
+/// 26.3 生物战利品表的有界子集（`(item path, min, max)`）。
+///
+/// 原版走 `data/minecraft/loot_table/entities/*.json`；本仓没有战利品表执行器，
+/// 这里按原版固定掉落列一张表（不含抢夺附魔与随机概率分支，见台账边界）。
+pub fn loot_for(path: &str) -> &'static [(&'static str, u32, u32)] {
+    match path {
+        "zombie" | "husk" | "drowned" | "zombie_villager" => &[("rotten_flesh", 0, 2)],
+        "skeleton" | "stray" | "bogged" => &[("bone", 0, 2), ("arrow", 0, 2)],
+        "creeper" => &[("gunpowder", 0, 2)],
+        "spider" => &[("string", 0, 2)],
+        "cave_spider" => &[("string", 0, 2)],
+        "enderman" => &[("ender_pearl", 0, 1)],
+        "witch" => &[("glowstone_dust", 0, 2)],
+        "blaze" => &[("blaze_rod", 0, 1)],
+        "ghast" => &[("gunpowder", 0, 2), ("ghast_tear", 0, 1)],
+        "cow" | "mooshroom" => &[("leather", 0, 2), ("beef", 1, 3)],
+        "pig" => &[("porkchop", 1, 3)],
+        "sheep" => &[("mutton", 1, 2), ("white_wool", 1, 1)],
+        "chicken" => &[("chicken", 1, 1), ("feather", 0, 2)],
+        "rabbit" => &[("rabbit", 0, 1), ("rabbit_hide", 0, 1)],
+        "slime" | "magma_cube" => &[("slime_ball", 0, 2)],
+        _ => &[],
+    }
+}
 use crate::worldgen::{is_solid, AIR, LAVA, WATER, WorldChunk, HEIGHT, MIN_Y, SEA_LEVEL};
 
 /// `NaturalSpawner.MAGIC_NUMBER` = 17².
