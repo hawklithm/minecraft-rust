@@ -436,6 +436,12 @@ pub struct BlockWorld {
     pub storage: Option<crate::storage::WorldStorage>,
     /// E65: chunks whose blocks changed since the last `save_world`.
     dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
+    /// E91 (M4-2): chunks whose block-light field needs recomputing before
+    /// the next CB 49 `light_update` broadcast. Coalesced per 20 TPS tick.
+    light_dirty: std::collections::BTreeSet<(i32, i32)>,
+    /// E92 (G1.6): decoded SB 14 `client_information`, keyed by player key
+    /// (same id as `players` / `inventories`).
+    pub client_information: std::collections::BTreeMap<u64, crate::client_info::ClientInformation>,
     /// E65: wall clock of the last autosave (vanilla: every 6000 ticks).
     last_save: Option<std::time::Instant>,
     /// E66: per-player inventories (keyed by the same id as `players`).
@@ -526,6 +532,8 @@ impl BlockWorld {
             last_block_entity_tick: None,
             storage: None,
             dirty_chunks: std::collections::BTreeSet::new(),
+            light_dirty: std::collections::BTreeSet::new(),
+            client_information: std::collections::BTreeMap::new(),
             last_save: None,
             inventories: std::collections::BTreeMap::new(),
             dropped_items: std::collections::BTreeMap::new(),
@@ -1789,7 +1797,53 @@ impl BlockWorld {
         self.fluid_levels.remove(&pos);
         // E65: queue the chunk for the next Anvil save.
         self.dirty_chunks.insert((cx, cz));
+        // E91: a placed/removed emitter or an opaque block changes the
+        // chunk's light field. Recompute once per tick, not per write.
+        self.light_dirty.insert((cx, cz));
         true
+    }
+
+    /// E91 (M4-2): drain the dirty chunk set, recompute each chunk's block
+    /// light with `light_engine`, and return the wire payloads for CB 49
+    /// `light_update`. Sky light is static in this world model, so the delta
+    /// carries **only** the block layer (vanilla sends only changed layers).
+    pub fn take_light_updates(
+        &mut self,
+    ) -> Vec<(i32, i32, crate::chunk_packet::LightUpdateData)> {
+        use crate::chunk_packet::LightUpdateData;
+        use crate::worldgen::SECTION_COUNT;
+        let dirty: Vec<(i32, i32)> = std::mem::take(&mut self.light_dirty).into_iter().collect();
+        let mut out = Vec::new();
+        for (cx, cz) in dirty {
+            let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else { continue };
+            crate::light_engine::recompute(&mut chunk.sections);
+            let mut block_y_mask = 0u64;
+            let mut empty_block_y_mask = 0u64;
+            let mut block_updates = Vec::new();
+            for (si, section) in chunk.sections.iter().enumerate() {
+                if section.block_light.data.iter().any(|&b| b != 0) {
+                    block_y_mask |= 1u64 << si;
+                    block_updates.push(section.block_light.data.clone());
+                } else {
+                    empty_block_y_mask |= 1u64 << si;
+                }
+            }
+            debug_assert_eq!(block_updates.len(), block_y_mask.count_ones() as usize);
+            debug_assert_eq!(block_y_mask | empty_block_y_mask, (1u64 << SECTION_COUNT) - 1);
+            out.push((
+                cx,
+                cz,
+                LightUpdateData {
+                    sky_y_mask: 0,
+                    block_y_mask,
+                    empty_sky_y_mask: 0,
+                    empty_block_y_mask,
+                    sky_updates: Vec::new(),
+                    block_updates,
+                },
+            ));
+        }
+        out
     }
 
     /// The fluid state at pos (`Level#getFluidState`), None for a non-fluid.
@@ -1816,6 +1870,21 @@ impl BlockWorld {
             self.fluid_levels.insert(pos, state);
         }
         true
+    }
+
+    /// E92 (G1.6): record a decoded SB 14 `client_information` for this
+    /// player. The debug surface (`session`) exposes the scalar fields so an
+    /// offline probe can prove the packet was really decoded, not just ignored.
+    pub fn set_client_information(
+        &mut self,
+        key: u64,
+        info: crate::client_info::ClientInformation,
+    ) {
+        self.session_counters.client_information_seen += 1;
+        self.session_counters.client_view_distance = info.view_distance;
+        self.session_counters.client_main_hand = info.main_hand;
+        self.session_counters.client_language_len = info.language.len() as u32;
+        self.client_information.insert(key, info);
     }
 
     /// `Level#setBlockAndUpdate` neighbour surface for this world model:

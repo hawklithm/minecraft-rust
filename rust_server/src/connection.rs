@@ -866,6 +866,21 @@ async fn configuration_stage(
                     interaction.tick(&mut world)
                 };
                 send_effects(conn, &effects).await;
+                // E91 (M4-2): block changes recompute the chunk's block light
+                // and stream it as CB 49 `light_update` ([varint x][varint z]
+                // + ClientboundLightUpdatePacketData). Sky layers are omitted:
+                // vanilla only sends the layers that actually changed.
+                let light_updates = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.take_light_updates()
+                };
+                for (cx, cz, data) in light_updates {
+                    let mut payload = Vec::new();
+                    p::write_varint(&mut payload, cx as u32);
+                    p::write_varint(&mut payload, cz as u32);
+                    crate::chunk_packet::write_light_data(&mut payload, &data);
+                    let _ = conn.write_packet_plain(CB_LIGHT_UPDATE, &payload).await;
+                }
                 // S2 (E56): advance the shared world's fluid runtime. The gate
                 // inside `tick_fluids_at` keeps the world at 20 TPS total even
                 // with several connections; every connection still receives the
@@ -1716,6 +1731,28 @@ async fn configuration_stage(
                 if closed.is_some() {
                     let _ = conn.write_packet_plain(CB_CONTAINER_CLOSE, &[container_id as u8]).await;
                     sync_inventory(conn, &state, player_key).await;
+                }
+            }
+            // E92 (G1.6): serverbound `client_information` (SB 14). A vanilla
+            // client sends this right after login; keep the decoded settings
+            // for view-distance / main-hand negotiation (T2 prerequisite).
+            Ok(Ok(Some((SB_CLIENT_INFORMATION, payload)))) if game_entered => {
+                if let Some(info) = crate::client_info::decode_client_information(&payload) {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.set_client_information(player_key, info);
+                }
+            }
+            // E92 (G1.10): `command_suggestion` (SB 15) -> CB 15 answer.
+            // Root names come from the real 26.3 command registry, so a
+            // vanilla client typing `/ti` gets `time`/`title` back.
+            Ok(Ok(Some((SB_COMMAND_SUGGESTION, payload)))) if game_entered => {
+                if let Some(req) = crate::client_info::decode_command_suggestion(&payload) {
+                    let (start, length, names) =
+                        crate::client_info::suggestions_for(&req.command);
+                    let answer = crate::client_info::encode_command_suggestions(
+                        req.id, start, length, &names,
+                    );
+                    let _ = conn.write_packet_plain(CB_COMMAND_SUGGESTIONS, &answer).await;
                 }
             }
             Ok(Ok(Some((id, _)))) => {
@@ -2584,10 +2621,13 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     let c = w.session_counters;
                     lines.push(format!(
                         "session teleport_acks {} chunk_batch_acks {} client_tick_ends {} \
-                         player_loaded {} unknown_packets {} desired_x100 {} last_ack {}",
+                         player_loaded {} unknown_packets {} desired_x100 {} last_ack {} \
+                         client_info {} view {} hand {} lang_len {}",
                         c.teleport_acks, c.chunk_batch_acks, c.client_tick_ends,
                         c.player_loaded, c.unknown_packets,
-                        c.desired_chunks_per_tick_x100, c.last_teleport_ack
+                        c.desired_chunks_per_tick_x100, c.last_teleport_ack,
+                        c.client_information_seen, c.client_view_distance,
+                        c.client_main_hand, c.client_language_len
                     ));
                 }
                 "rotate" => {

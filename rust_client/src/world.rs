@@ -319,6 +319,128 @@ impl EntityTable {
 }
 
 #[cfg(test)]
+mod e91_tests {
+    use super::*;
+    use crate::protocol as p;
+
+    fn write_bitset(buf: &mut Vec<u8>, bits: u64) {
+        let mut n = 8usize;
+        while n > 0 && (bits >> ((n - 1) * 8)) as u8 == 0 { n -= 1; }
+        p::write_varint(buf, n as u32);
+        for i in 0..n { buf.push(((bits >> (i * 8)) & 0xff) as u8); }
+    }
+
+    fn chunk(x: i32, z: i32) -> ChunkData {
+        ChunkData {
+            x, z,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
+                .collect(),
+            heightmaps: Vec::new(),
+            sky_light: vec![vec![0i8; 2048]; 24],
+            block_light: Vec::new(),
+            sky_y_mask: (1u64 << 24) - 1,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: (1u64 << 24) - 1,
+        }
+    }
+
+    #[test]
+    fn light_update_decodes_negative_chunk_coords_and_block_layers() {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 3u32);
+        p::write_varint(&mut payload, (-2i32) as u32);
+        write_bitset(&mut payload, 0); // no sky layers in the delta
+        write_bitset(&mut payload, 1u64 << 5); // one block layer (section 5)
+        write_bitset(&mut payload, 0);
+        write_bitset(&mut payload, ((1u64 << 24) - 1) & !(1u64 << 5));
+        p::write_varint(&mut payload, 0);
+        p::write_varint(&mut payload, 1);
+        let mut layer = vec![0u8; 2048];
+        layer[10] = 0x0e; // cell index 20 = (y0<<8)|(z1<<4)|x4 → level 14
+        p::write_varint(&mut payload, 2048);
+        payload.extend_from_slice(&layer);
+
+        let u = decode_light_update(&payload).expect("decode light_update");
+        assert_eq!((u.x, u.z), (3, -2));
+        assert_eq!(u.sky_y_mask, 0);
+        assert_eq!(u.block_y_mask, 1u64 << 5);
+        assert_eq!(u.block_light.len(), 1);
+        assert_eq!(u.block_light[0].len(), 2048);
+
+        let mut world = World::new();
+        world.insert_chunk(chunk(3, -2));
+        assert!(world.apply_light_update(u));
+        let c = world.chunk(3, -2).unwrap();
+        // The delta deliberately carries no sky layers → keep the original 24.
+        assert_eq!(c.sky_light.len(), 24);
+        assert_eq!(c.sky_y_mask, (1u64 << 24) - 1);
+        assert_eq!(c.block_light.len(), 1);
+        assert_eq!(c.block_y_mask, 1u64 << 5);
+        // Section 5's layer is layer 0; the lit nibble reads back as 14.
+        assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[0], 4, 0, 1), 14);
+        assert_eq!(crate::renderer::lighter::light_at(c, 5, 4, 0, 1), (0, 14));
+        // A section not in the mask has no block-light layer → 0.
+        assert_eq!(crate::renderer::lighter::light_at(c, 6, 4, 0, 1), (0, 0));
+    }
+
+    #[test]
+    fn light_update_merges_partial_sections_without_erasing_others() {
+        let mut world = World::new();
+        let mut c = chunk(0, 0);
+        let mut l5 = vec![0i8; 2048];
+        let mut l6 = vec![0i8; 2048];
+        l5[0] = 0x0e; // section 5, cell 0 -> 14
+        l6[0] = 0x09; // section 6, cell 0 -> 9
+        c.block_y_mask = (1u64 << 5) | (1u64 << 6);
+        c.block_light = vec![l5, l6];
+        c.empty_block_y_mask = ((1u64 << 24) - 1) & !c.block_y_mask;
+        world.insert_chunk(c);
+
+        // Vanilla-style filtered delta: only section 6 changed. Sections in
+        // neither mask must be preserved (E91 evidence: the constructor
+        // visits only `blockChangedLightSectionFilter` sections).
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 0);
+        p::write_varint(&mut payload, 0);
+        write_bitset(&mut payload, 0);
+        write_bitset(&mut payload, 1u64 << 6);
+        write_bitset(&mut payload, 0);
+        write_bitset(&mut payload, 0);
+        p::write_varint(&mut payload, 0);
+        p::write_varint(&mut payload, 1);
+        let mut l6_new = vec![0i8; 2048];
+        l6_new[0] = 0x0c; // 12
+        p::write_varint(&mut payload, 2048);
+        payload.extend(l6_new.iter().map(|&b| b as u8));
+        let u = decode_light_update(&payload).unwrap();
+        assert!(world.apply_light_update(u));
+        let c = world.chunk(0, 0).unwrap();
+        assert_eq!(c.block_y_mask, (1u64 << 5) | (1u64 << 6));
+        assert_eq!(c.block_light.len(), 2);
+        assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[0], 0, 0, 0), 14);
+        assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[1], 0, 0, 0), 12);
+        assert_eq!(c.sky_light.len(), 24, "sky layers untouched by a block-only delta");
+    }
+
+    #[test]
+    fn light_update_rejects_truncated_payload_and_unknown_chunk() {
+        assert!(decode_light_update(&[]).is_none());
+        assert!(decode_light_update(&[0]).is_none());
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 7u32);
+        p::write_varint(&mut payload, 9u32);
+        for _ in 0..4 { write_bitset(&mut payload, 0); }
+        p::write_varint(&mut payload, 0);
+        p::write_varint(&mut payload, 0);
+        let u = decode_light_update(&payload).unwrap();
+        assert_eq!((u.x, u.z), (7, 9));
+        assert!(!World::new().apply_light_update(u));
+    }
+}
+
+#[cfg(test)]
 mod e64_tests {
     use super::*;
 
@@ -523,6 +645,138 @@ fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
     v
 }
 
+/// The `ClientboundLightUpdatePacketData` tail shared by CB 46 and CB 49:
+/// four little-endian BitSets followed by the sky / block `DataLayer` lists.
+fn read_light_layers(
+    payload: &[u8],
+    off: &mut usize,
+) -> (u64, u64, u64, u64, Vec<Vec<i8>>, Vec<Vec<i8>>) {
+    let sky_y_mask = read_bit_set(payload, off);
+    let block_y_mask = read_bit_set(payload, off);
+    let empty_sky_y_mask = read_bit_set(payload, off);
+    let empty_block_y_mask = read_bit_set(payload, off);
+    let n_sky = p::read_varint(payload, off) as usize;
+    let mut sky_light = Vec::with_capacity(n_sky);
+    for _ in 0..n_sky {
+        let len = p::read_varint(payload, off) as usize;
+        sky_light.push(payload[*off..*off + len].iter().map(|&b| b as i8).collect());
+        *off += len;
+    }
+    let n_block = p::read_varint(payload, off) as usize;
+    let mut block_light = Vec::with_capacity(n_block);
+    for _ in 0..n_block {
+        let len = p::read_varint(payload, off) as usize;
+        block_light.push(payload[*off..*off + len].iter().map(|&b| b as i8).collect());
+        *off += len;
+    }
+    (sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask, sky_light, block_light)
+}
+
+/// E91 (M4-2): decoded CB 49 `light_update`. `x`/`z` are **chunk** coords
+/// written as varints (`writeVarInt(i32)` keeps the two's-complement bits).
+#[derive(Debug, Clone)]
+pub struct LightUpdate {
+    pub x: i32,
+    pub z: i32,
+    pub sky_y_mask: u64,
+    pub block_y_mask: u64,
+    pub empty_sky_y_mask: u64,
+    pub empty_block_y_mask: u64,
+    pub sky_light: Vec<Vec<i8>>,
+    pub block_light: Vec<Vec<i8>>,
+}
+
+/// Decode CB 49 `light_update`: `[varint x][varint z][light data]`.
+pub fn decode_light_update(payload: &[u8]) -> Option<LightUpdate> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let mut off = 0usize;
+    let x = p::read_varint(payload, &mut off) as i32;
+    let z = p::read_varint(payload, &mut off) as i32;
+    let (sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask, sky_light, block_light) =
+        read_light_layers(payload, &mut off);
+    Some(LightUpdate {
+        x, z, sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask,
+        sky_light, block_light,
+    })
+}
+
+/// Merge a CB 49 layer delta into an existing layer set.
+///
+/// `ClientboundLightUpdatePacketData(ChunkPos, LevelLightEngine, skyFilter,
+/// blockFilter)` only visits the sections named by the filter: a section that
+/// appears in **neither** `mask` nor `emptyMask` is unchanged and must be
+/// kept. `emptyMask` means the layer is genuinely all-zero
+/// (`DataLayer.isEmpty()`), so those sections are cleared.
+fn merge_light_layers(
+    old_mask: u64,
+    old_layers: &[Vec<i8>],
+    new_mask: u64,
+    new_layers: &[Vec<i8>],
+    empty_mask: u64,
+) -> (u64, u64, Vec<Vec<i8>>) {
+    const SECTIONS: usize = 24;
+    let mut by_section: Vec<Option<Vec<i8>>> = vec![None; SECTIONS];
+    let mut k = 0usize;
+    for si in 0..SECTIONS {
+        if (old_mask >> si) & 1 == 1 {
+            if let Some(layer) = old_layers.get(k) {
+                by_section[si] = Some(layer.clone());
+            }
+            k += 1;
+        }
+    }
+    let mut k = 0usize;
+    for si in 0..SECTIONS {
+        if (new_mask >> si) & 1 == 1 {
+            if let Some(layer) = new_layers.get(k) {
+                by_section[si] = Some(layer.clone());
+            }
+            k += 1;
+        } else if (empty_mask >> si) & 1 == 1 {
+            by_section[si] = None;
+        }
+    }
+    let full = (1u64 << SECTIONS) - 1;
+    let mut mask = 0u64;
+    let mut layers = Vec::new();
+    for (si, layer) in by_section.into_iter().enumerate() {
+        if let Some(l) = layer {
+            mask |= 1u64 << si;
+            layers.push(l);
+        }
+    }
+    (mask, full & !mask, layers)
+}
+
+impl World {
+    /// Apply a CB 49 light delta to a loaded chunk. Layers are merged per
+    /// section: our server sends a full block-layer snapshot (every other
+    /// section in `empty_block_y_mask`), while vanilla may send a filtered
+    /// subset that must not erase the untouched layers.
+    pub fn apply_light_update(&mut self, u: LightUpdate) -> bool {
+        let Some(chunk) = self.chunks.get_mut(&(u.x, u.z)) else { return false };
+        if u.sky_y_mask != 0 || u.empty_sky_y_mask != 0 || !u.sky_light.is_empty() {
+            let (m, e, l) = merge_light_layers(
+                chunk.sky_y_mask, &chunk.sky_light,
+                u.sky_y_mask, &u.sky_light, u.empty_sky_y_mask,
+            );
+            chunk.sky_y_mask = m;
+            chunk.empty_sky_y_mask = e;
+            chunk.sky_light = l;
+        }
+        let (m, e, l) = merge_light_layers(
+            chunk.block_y_mask, &chunk.block_light,
+            u.block_y_mask, &u.block_light, u.empty_block_y_mask,
+        );
+        chunk.block_y_mask = m;
+        chunk.empty_block_y_mask = e;
+        chunk.block_light = l;
+        true
+    }
+}
+
 /// Decode a full `level_chunk_with_light` payload into a `ChunkData`.
 /// The payload does NOT include the packet-id varint (that is stripped by the
 /// frame layer before this is called).
@@ -563,26 +817,10 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
     // Block entities: varint count (0 in L6).
     let _block_entities = p::read_varint(payload, &mut off) as usize;
 
-    // Light data: 4 bitsets + sky layers + block layers.
-    let sky_y_mask = read_bit_set(payload, &mut off);
-    let block_y_mask = read_bit_set(payload, &mut off);
-    let empty_sky_y_mask = read_bit_set(payload, &mut off);
-    let empty_block_y_mask = read_bit_set(payload, &mut off);
-    let n_sky = p::read_varint(payload, &mut off) as usize;
-    let mut sky_light = Vec::with_capacity(n_sky);
-    for _ in 0..n_sky {
-        // `DATA_LAYER_STREAM_CODEC` = byteArray(2048): varint len + bytes.
-        let len = p::read_varint(payload, &mut off) as usize;
-        sky_light.push(payload[off..off + len].iter().map(|&b| b as i8).collect());
-        off += len;
-    }
-    let n_block = p::read_varint(payload, &mut off) as usize;
-    let mut block_light = Vec::with_capacity(n_block);
-    for _ in 0..n_block {
-        let len = p::read_varint(payload, &mut off) as usize;
-        block_light.push(payload[off..off + len].iter().map(|&b| b as i8).collect());
-        off += len;
-    }
+    // Light data: 4 bitsets + sky layers + block layers (E91: shared with
+    // CB 49 `light_update`).
+    let (sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask, sky_light, block_light) =
+        read_light_layers(payload, &mut off);
 
     ChunkData {
         x, z, sections, heightmaps, sky_light, block_light,
@@ -800,14 +1038,17 @@ mod tests {
                 assert_eq!(chunk.x, 0);
                 assert_eq!(chunk.z, 0);
                 assert_eq!(chunk.sections.len(), 24);
-                // C3-3: light masks, mirrored from rust_server
-                // worldgen.rs::light_data (24 sky layers, no block layers).
+                // E91: light masks, mirrored from rust_server
+                // worldgen.rs::light_data (24 sky layers + one block layer
+                // per non-empty section; the rest in empty_block_y_mask).
                 assert_eq!(chunk.sky_y_mask, (1u64 << 24) - 1);
-                assert_eq!(chunk.block_y_mask, 0);
                 assert_eq!(chunk.empty_sky_y_mask, 0);
-                assert_eq!(chunk.empty_block_y_mask, (1u64 << 24) - 1);
                 assert_eq!(chunk.sky_light.len(), 24);
-                assert_eq!(chunk.block_light.len(), 0);
+                assert_eq!(chunk.block_light.len(), chunk.block_y_mask.count_ones() as usize);
+                assert_eq!(chunk.block_y_mask | chunk.empty_block_y_mask, (1u64 << 24) - 1);
+                assert_eq!(chunk.block_y_mask & chunk.empty_block_y_mask, 0);
+                assert!(chunk.block_light.iter().all(|l| l.len() == 2048));
+                assert!(!chunk.block_light.is_empty(), "lava/feature emitters must light the chunk");
                 // Every biome palette entry must be a valid global registry id
                 // (67 biomes in BiomeData.bootstrap, see ledger E46).
                 for sec in &chunk.sections {

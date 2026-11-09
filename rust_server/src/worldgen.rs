@@ -564,6 +564,10 @@ fn generate_chunk_from_densities(
     // exactly as `Heightmap.primeHeightmaps` does after generation.
     let block_entities =
         crate::feature_placement::apply_passes(&mut sections, chunk_x, chunk_z, seed);
+    // E91 (M4-2): the real block-light engine runs *after* feature placement,
+    // mirroring `BlockLightEngine.propagateLightSources` at ChunkStatus.FULL.
+    // Lava below y=-54 is a 15-level source, so caves / fluid pockets are lit.
+    crate::light_engine::recompute(&mut sections);
     let heightmaps = compute_heightmaps(&sections);
     WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities }
 }
@@ -870,16 +874,32 @@ impl WorldChunk {
         buf
     }
 
-    /// `ClientboundLightUpdatePacketData`: 24 sky layers, no block layers.
+    /// `ClientboundLightUpdatePacketData`: all 24 sky layers, plus every
+    /// non-empty block-light layer solved by `light_engine` (E91 / M4-2).
+    /// Layers with no light at all are advertised through `empty_block_y_mask`
+    /// instead of shipping 2048 zero bytes — that is exactly what vanilla's
+    /// `ClientboundLightUpdatePacketData(pos, lightEngine, skyFilter, blockFilter)`
+    /// does (see `LayerLightSectionStorage`).
     pub fn light_data(&self) -> LightUpdateData {
         let section_mask: u64 = (1u64 << SECTION_COUNT) - 1;
+        let mut block_y_mask = 0u64;
+        let mut empty_block_y_mask = 0u64;
+        let mut block_updates = Vec::new();
+        for (si, section) in self.sections.iter().enumerate() {
+            if section.block_light.data.iter().any(|&b| b != 0) {
+                block_y_mask |= 1u64 << si;
+                block_updates.push(section.block_light.data.clone());
+            } else {
+                empty_block_y_mask |= 1u64 << si;
+            }
+        }
         LightUpdateData {
             sky_y_mask: section_mask,
-            block_y_mask: 0,
+            block_y_mask,
             empty_sky_y_mask: 0,
-            empty_block_y_mask: section_mask,
+            empty_block_y_mask,
             sky_updates: self.sections.iter().map(|s| s.sky_light.data.clone()).collect(),
-            block_updates: Vec::new(),
+            block_updates,
         }
     }
 
@@ -1187,14 +1207,54 @@ mod tests {
         assert_eq!(p::read_varint(&payload, &mut off), 0); // block entities
         let light = chunk_packet::read_light_data(&payload, &mut off);
         assert_eq!(light.sky_updates.len(), SECTION_COUNT);
-        assert!(light.block_updates.is_empty());
         assert_eq!(light.sky_y_mask, (1u64 << SECTION_COUNT) - 1);
+        // E91 (M4-2): non-empty block-light layers are shipped, the rest are
+        // advertised via empty_block_y_mask (vanilla LightUpdatePacketData).
+        assert_eq!(light.block_updates.len(), light.block_y_mask.count_ones() as usize);
+        assert_eq!(light.block_y_mask | light.empty_block_y_mask, (1u64 << SECTION_COUNT) - 1);
+        assert_eq!(light.block_y_mask & light.empty_block_y_mask, 0);
+        assert!(light.block_updates.iter().all(|l| l.len() == 2048));
         assert_eq!(off, payload.len());
         // Re-encode + compare (byte-level end-to-end).
         assert_eq!(c.level_chunk_payload(), payload);
         assert_eq!(packet_id(PacketDirection::Clientbound, "level_chunk_with_light"), Some(46));
         assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_start"), Some(12));
         assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_finished"), Some(11));
+    }
+
+    #[test]
+    fn generated_chunk_carries_real_block_light() {
+        // E91: every emitting block placed by generation (lava below y=-54,
+        // plus any feature-stage emitters) must carry its full emission, and
+        // its non-solid neighbours must receive the propagated level.
+        let c = chunk();
+        let data = c.light_data();
+        assert_ne!(data.block_y_mask, 0, "generated chunk must ship block-light layers");
+        assert!(!data.block_updates.is_empty());
+        let mut sources = 0usize;
+        let mut lit_cells = 0usize;
+        let mut kinds = std::collections::BTreeSet::new();
+        for section in &c.sections {
+            for sy in 0..16usize {
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        let id = section.blocks[(sy << 8) | (z << 4) | x];
+                        let emission = crate::light_engine::emission_for_block(id);
+                        let got = section.block_light.get(x as u8, sy as u8, z as u8);
+                        if emission > 0 {
+                            sources += 1;
+                            kinds.insert(block_name(id));
+                            assert_eq!(got, emission, "source cell must carry its full emission");
+                        } else if got > 0 {
+                            lit_cells += 1; // proof that BFS actually propagated
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("E91 generated sources: {sources} cells, kinds = {kinds:?}, lit non-source cells = {lit_cells}");
+        assert!(sources > 0, "generated chunk should contain light-emitting blocks");
+        assert!(lit_cells > 0, "at least one non-emitting cell must be lit by BFS propagation");
     }
 
     #[test]

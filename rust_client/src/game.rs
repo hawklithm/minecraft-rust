@@ -28,7 +28,7 @@ use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
     decode_add_entity, decode_block_update, decode_forget_level_chunk,
-    decode_level_chunk_with_light, decode_move_entity_pos, decode_remove_entities,
+    decode_level_chunk_with_light, decode_light_update, decode_move_entity_pos, decode_remove_entities,
     decode_teleport_entity_pos, EntityTable, World,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -317,6 +317,16 @@ pub fn spawn_net_thread(
                                     // E69: the dig that produced this update is
                                     // over — clear the progress bar.
                                     mining.lock().unwrap().on_block_update((x, y, z));
+                                }
+                            }
+                            // E91 (M4-2): CB 49 light_update — a placed or
+                            // broken emitter changed the chunk's block light.
+                            // Replace the block layers and request a remesh.
+                            CB_LIGHT_UPDATE => {
+                                if let Some(update) = decode_light_update(&payload) {
+                                    if world.lock().unwrap().apply_light_update(update) {
+                                        dirty.store(true, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             // CB 2 / 73 / 50 / 115: entity lifecycle + motion.

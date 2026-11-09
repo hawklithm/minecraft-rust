@@ -1,0 +1,287 @@
+//! E92 / G1.6 + G1.10: `client_information` and command suggestions.
+//!
+//! Evidence (decompiled server-26.3.jar):
+//!  - `ClientInformation.java` L88-102 (`read`/`write`):
+//!    `[string language][byte viewDistance][varint ChatVisiblity][bool chatColors]
+//!     [ubyte modelCustomisation][varint HumanoidArm][bool textFiltering]
+//!     [bool allowsListing][varint ParticleStatus]`.
+//!    The three enums use `ByteBufCodecs.idMapper` → varint ordinal
+//!    (`HumanoidArm.java` L21).
+//!  - `ServerboundCommandSuggestionPacket.createStreamCodec` L67-75:
+//!    `[varint id][stringUtf8 command]`.
+//!  - `ClientboundCommandSuggestionsPacket.STREAM_CODEC` L26-36:
+//!    `[varint id][varint start][varint length][list<Entry>]`, and
+//!    `Entry.STREAM_CODEC` L103-106 = `[string text][optional Component tooltip]`.
+//!    An absent tooltip is the single byte `0` (`ByteBufCodecs.optional`).
+//!
+//! Both packets were previously swallowed by the "unknown serverbound" branch
+//! (E78), which counts but never answers.  A vanilla 26.3 client sends
+//! `client_information` right after login and asks for Tab completions while
+//! typing a command — answering them is a T2 prerequisite.
+
+use crate::commands::COMMANDS;
+use crate::protocol as p;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInformation {
+    pub language: String,
+    pub view_distance: i8,
+    pub chat_visibility: u8,
+    pub chat_colors: bool,
+    pub model_customisation: u8,
+    pub main_hand: u8,
+    pub text_filtering_enabled: bool,
+    pub allows_listing: bool,
+    pub particle_status: u8,
+}
+
+impl Default for ClientInformation {
+    fn default() -> Self {
+        // ClientInformation.createDefault(): "en_us", 2, FULL(0), true, 0,
+        // RIGHT, false, false, ALL(0). HumanoidArm.java L14-15: LEFT=0,
+        // RIGHT=1 (idMapper uses that id, not a separate wire ordinal).
+        ClientInformation {
+            language: "en_us".to_string(),
+            view_distance: 2,
+            chat_visibility: 0,
+            chat_colors: true,
+            model_customisation: 0,
+            main_hand: 1,
+            text_filtering_enabled: false,
+            allows_listing: false,
+            particle_status: 0,
+        }
+    }
+}
+
+#[inline]
+fn enough(buf: &[u8], off: usize, n: usize) -> bool {
+    off.checked_add(n).map_or(false, |end| end <= buf.len())
+}
+
+#[inline]
+fn byte(buf: &[u8], off: &mut usize) -> Option<u8> {
+    if !enough(buf, *off, 1) { return None; }
+    let v = buf[*off];
+    *off += 1;
+    Some(v)
+}
+
+/// Bounds-checked varint: `protocol::read_varint` panics on truncation, but
+/// a malicious/partial client packet must never take the server down (T2).
+#[inline]
+fn varint(buf: &[u8], off: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = byte(buf, off)?;
+        result |= ((b & 0x7f) as u32) << shift;
+        if b & 0x80 == 0 { break; }
+        shift += 7;
+        if shift >= 35 { return None; }
+    }
+    Some(result)
+}
+
+/// Bounds-checked `readUtf` (varint byte length + UTF-8 payload).
+#[inline]
+fn read_string_checked(buf: &[u8], off: &mut usize) -> Option<String> {
+    let len = varint(buf, off)? as usize;
+    if !enough(buf, *off, len) { return None; }
+    let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
+    *off += len;
+    Some(s)
+}
+
+/// Decode SB 14 `client_information`. Malformed/truncated packets return
+/// `None` so the connection can keep going instead of panicking (T2).
+pub fn decode_client_information(buf: &[u8]) -> Option<ClientInformation> {
+    let mut off = 0usize;
+    let language = read_string_checked(buf, &mut off)?;
+    if language.len() > 16 { return None; } // readUtf(16)
+    let view_distance = byte(buf, &mut off)? as i8;
+    let chat_visibility = varint(buf, &mut off)? as u8;
+    let chat_colors = byte(buf, &mut off)? != 0;
+    let model_customisation = byte(buf, &mut off)?;
+    let main_hand = varint(buf, &mut off)? as u8;
+    let text_filtering_enabled = byte(buf, &mut off)? != 0;
+    let allows_listing = byte(buf, &mut off)? != 0;
+    let particle_status = varint(buf, &mut off)? as u8;
+    Some(ClientInformation {
+        language, view_distance, chat_visibility, chat_colors,
+        model_customisation, main_hand, text_filtering_enabled,
+        allows_listing, particle_status,
+    })
+}
+
+/// Encode the same layout (used by the unit tests and the offline T2 probe).
+pub fn encode_client_information(i: &ClientInformation) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_string(&mut out, &i.language);
+    out.push(i.view_distance as u8);
+    p::write_varint(&mut out, i.chat_visibility as u32);
+    out.push(i.chat_colors as u8);
+    out.push(i.model_customisation);
+    p::write_varint(&mut out, i.main_hand as u32);
+    out.push(i.text_filtering_enabled as u8);
+    out.push(i.allows_listing as u8);
+    p::write_varint(&mut out, i.particle_status as u32);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSuggestionRequest {
+    pub id: i32,
+    pub command: String,
+}
+
+/// Decode SB 15 `command_suggestion` = `[varint id][string command]`.
+pub fn decode_command_suggestion(buf: &[u8]) -> Option<CommandSuggestionRequest> {
+    let mut off = 0usize;
+    let id = varint(buf, &mut off)? as i32;
+    let command = read_string_checked(buf, &mut off)?;
+    Some(CommandSuggestionRequest { id, command })
+}
+
+/// Build the `(start, length, suggestions)` triple for a typed command.
+///
+/// Vanilla asks for completions of the **last whitespace-separated token**;
+/// `start`/`length` are byte offsets into the original command string.
+/// Root command names come from the real 26.3 registry (`commands_data.rs`,
+/// 87 roots), so this is evidence-driven rather than a hardcoded list.
+pub fn suggestions_for(command: &str) -> (usize, usize, Vec<String>) {
+    let (start, token) = match command.rfind(char::is_whitespace) {
+        Some(i) => (i + 1, &command[i + 1..]),
+        None => (0usize, command),
+    };
+    let (token_start, bare) = if token.starts_with('/') {
+        (start + 1, &token[1..])
+    } else {
+        (start, token)
+    };
+    let mut names: Vec<String> = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .filter(|name| name.starts_with(bare))
+        .take(64)
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    (token_start, bare.len(), names)
+}
+
+/// Encode CB 15 `command_suggestions` with no tooltips.
+pub fn encode_command_suggestions(
+    id: i32,
+    start: usize,
+    length: usize,
+    suggestions: &[String],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    p::write_varint(&mut out, id as u32);
+    p::write_varint(&mut out, start as u32);
+    p::write_varint(&mut out, length as u32);
+    p::write_varint(&mut out, suggestions.len() as u32);
+    for text in suggestions {
+        p::write_string(&mut out, text);
+        out.push(0); // Optional<Component> tooltip = empty
+    }
+    out
+}
+
+/// Decode CB 15 (unit tests + offline probes).
+pub fn decode_command_suggestions(
+    buf: &[u8],
+) -> Option<(i32, i32, i32, Vec<(String, Option<String>)>)> {
+    let mut off = 0usize;
+    let id = varint(buf, &mut off)? as i32;
+    let start = varint(buf, &mut off)? as i32;
+    let length = varint(buf, &mut off)? as i32;
+    let count = varint(buf, &mut off)? as usize;
+    let mut out = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let text = read_string_checked(buf, &mut off)?;
+        let present = byte(buf, &mut off)? != 0;
+        // A present tooltip is a serialized Component (NBT), not a string.
+        // Our encoder never emits one; mark it as present without
+        // mis-parsing the following bytes.
+        let tooltip = if present { Some(String::new()) } else { None };
+        out.push((text, tooltip));
+    }
+    Some((id, start, length, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_information_round_trip_with_vanilla_layout() {
+        let info = ClientInformation {
+            language: "zh_cn".into(), view_distance: 12, chat_visibility: 2,
+            chat_colors: false, model_customisation: 0x7f, main_hand: 0,
+            text_filtering_enabled: true, allows_listing: true, particle_status: 1,
+        };
+        let wire = encode_client_information(&info);
+        // string(5+1) + byte + varint + bool + ubyte + varint + 2 bools + varint
+        assert_eq!(wire.len(), 6 + 1 + 1 + 1 + 1 + 1 + 2 + 1);
+        assert_eq!(decode_client_information(&wire), Some(info));
+    }
+
+    #[test]
+    fn default_client_information_decodes() {
+        let d = ClientInformation::default();
+        assert_eq!(decode_client_information(&encode_client_information(&d)), Some(d));
+    }
+
+    #[test]
+    fn truncated_packets_are_rejected_without_panicking() {
+        assert_eq!(decode_client_information(&[]), None);
+        assert_eq!(decode_client_information(&[3, b'e', b'n']), None);
+        assert_eq!(decode_command_suggestion(&[]), None);
+        assert_eq!(decode_command_suggestions(&[]), None);
+    }
+
+    #[test]
+    fn command_suggestion_request_round_trip() {
+        let mut buf = Vec::new();
+        p::write_varint(&mut buf, 7);
+        p::write_string(&mut buf, "/ti");
+        assert_eq!(
+            decode_command_suggestion(&buf),
+            Some(CommandSuggestionRequest { id: 7, command: "/ti".into() })
+        );
+    }
+
+    #[test]
+    fn suggestions_come_from_the_real_command_registry() {
+        let (start, length, names) = suggestions_for("ti");
+        assert_eq!((start, length), (0, 2));
+        // 26.3's real 87-root registry has `tick` + `title` (there is no
+        // `time` root command in this version — commands_data.rs is generated
+        // from the decompiled `server/commands/*.java` registrations).
+        assert_eq!(names, vec!["tick".to_string(), "title".to_string()]);
+        assert!(names.iter().all(|n| n.starts_with("ti")));
+
+        let (start, length, names) = suggestions_for("/ga");
+        assert_eq!((start, length), (1, 2));
+        assert_eq!(names, vec!["gamemode".to_string()]);
+
+        let (start, length, names) = suggestions_for("time set no");
+        assert_eq!((start, length), (9, 2));
+        assert!(names.is_empty()); // sub-command arguments are not root names
+    }
+
+    #[test]
+    fn command_suggestions_wire_round_trip() {
+        let wire = encode_command_suggestions(7, 1, 2, &["tick".into(), "title".into()]);
+        let (id, start, length, entries) = decode_command_suggestions(&wire).unwrap();
+        assert_eq!((id, start, length), (7, 1, 2));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], ("tick".into(), None));
+        assert_eq!(entries[1], ("title".into(), None));
+        // Empty suggestion list is still a valid vanilla answer.
+        let empty = encode_command_suggestions(9, 0, 0, &[]);
+        assert_eq!(decode_command_suggestions(&empty).unwrap().3.len(), 0);
+    }
+}

@@ -94,6 +94,12 @@ pub struct SessionCounters {
     pub desired_chunks_per_tick_x100: u32,
     /// 最近一次 SB 0 的 teleport id（服务端用来对齐 CB 68）。
     pub last_teleport_ack: i32,
+    /// E92 (G1.6): SB 14 `client_information` — decoded settings used for
+    /// view-distance / main-hand negotiation and exposed on the debug surface.
+    pub client_information_seen: u32,
+    pub client_view_distance: i8,
+    pub client_main_hand: u8,
+    pub client_language_len: u32,
 }
 
 impl SessionCounters {

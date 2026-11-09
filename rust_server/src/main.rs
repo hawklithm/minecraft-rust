@@ -39,6 +39,8 @@ mod tool_data;
 mod items;
 mod items_data;
 mod lighting;
+mod light_engine;
+mod client_info;
 mod block_light_data;
 mod light_dampening_data;
 mod loot_tables;

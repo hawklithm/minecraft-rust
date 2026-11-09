@@ -173,6 +173,24 @@ fn run_play(
         chunks_streamed.clone(),
     );
 
+    // E91 (M5): explicit gate before the first presented frame.
+    // `LiveClient::connect` returns the initial chunk batch, but the net
+    // thread streams the surrounding view right after it. Opening the window
+    // (and taking the `--frames` screenshot) before that stream lands paints
+    // a HUD-only image (~22218 px). Wait for the first streamed chunk with a
+    // bounded timeout, so a server that streams nothing still opens normally.
+    let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while chunks_streamed.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && std::time::Instant::now() < gate_deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!(
+        "first-frame gate         : streamed={} loaded={}",
+        chunks_streamed.load(std::sync::atomic::Ordering::Relaxed),
+        session.world.lock().unwrap().chunk_count()
+    );
+
     // 4. windowed present loop (blocks until window close or --frames N)
     let cfg = mc_client::renderer::window::PlayConfig {
         width: 1024,
