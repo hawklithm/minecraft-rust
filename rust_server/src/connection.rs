@@ -15,6 +15,14 @@
 
 use crate::core::Vec3;
 use crate::crypt;
+use crate::game_packets_data::*;
+
+/// Configuration-phase ids (a **separate** space from the play ids; E90).
+/// `ConfigurationProtocols` clientbound: 0 cookie_request, 1 custom_payload,
+/// 3 finish_configuration, 4 keep_alive, 5 ping, 7 registry_data,
+/// 13 update_enabled_features, 15 select_known_packs, 20 code_of_conduct.
+const CONFIG_CB_FINISH_CONFIGURATION: u32 = 3;
+const CONFIG_CB_KEEP_ALIVE: u32 = 4;
 use crate::protocol as p;
 use crate::server::{ServerState, OUTDATED_CLIENT_THRESHOLD, PROTOCOL_VERSION, VERSION_NAME};
 use crate::crypt::Cfb8;
@@ -175,18 +183,23 @@ impl GameConnection {
         if self.compressed {
             let mut off = 0usize;
             let uncompressed_len = p::read_varint(buf, &mut off) as usize;
+            // Vanilla `CompressionDecoder`: `dataLength == 0` means the frame is
+            // **not compressed** (writers emit 0 for anything below the
+            // threshold) — the rest of the frame is the raw `[varint id][data]`.
+            // E90: the old code treated 0 as "empty payload" and dropped every
+            // connection that legitimately sent a small packet.
             let decompressed = if uncompressed_len == 0 {
-                Vec::new()
+                buf[off..].to_vec()
             } else if uncompressed_len > self.threshold as usize {
                 p::zlib_inflate(&buf[off..])
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
             } else {
-                // small packet: raw, no zlib
+                // Below the threshold but non-zero: vanilla rejects this
+                // ("Badly compressed packet"); stay tolerant and take it raw.
                 buf[off..].to_vec()
             };
             if decompressed.is_empty() {
-                // Malformed/truncated compressed frame (e.g. a client that
-                // omits the uncompressed-length prefix). Vanilla drops the
+                // Malformed/truncated compressed frame. Vanilla drops the
                 // connection here; never index an empty varint buffer.
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -241,24 +254,26 @@ impl GameConnection {
         p::write_varint(&mut inner, id);
         inner.extend_from_slice(payload);
         let out = if self.compressed && self.threshold >= 0 {
-            // Vanilla compression: [varint data_len][varint uncompressed_len][data]
-            // where data = zlib(inner) if inner.len() > threshold else inner.
-            // (uncompressed_len == 0 would mean an empty packet, never the case here.)
+            // Vanilla `CompressionEncoder`: below the threshold the frame is
+            // `[varint 0][raw id+data]`; at or above it, `[varint uncompressed_len]
+            // [zlib(id+data)]`.  Writing the true length for a small packet makes
+            // vanilla throw "Badly compressed packet" (E90).
             let uncompressed_len = inner.len();
-            let data = if (uncompressed_len as i32) > self.threshold {
-                p::zlib_deflate(&inner)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
-            } else {
-                inner.clone()
-            };
-            let mut ulen = Vec::new();
-            p::write_varint(&mut ulen, uncompressed_len as u32);
-            let data_len = ulen.len() + data.len();
             let mut v = Vec::new();
-            p::write_varint(&mut v, data_len as u32);
-            v.extend_from_slice(&ulen);
-            v.extend_from_slice(&data);
-            v
+            if (uncompressed_len as i32) >= self.threshold {
+                let data = p::zlib_deflate(&inner)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                p::write_varint(&mut v, uncompressed_len as u32);
+                v.extend_from_slice(&data);
+            } else {
+                p::write_varint(&mut v, 0);
+                v.extend_from_slice(&inner);
+            }
+            // outer length prefix
+            let mut framed = Vec::new();
+            p::write_varint(&mut framed, v.len() as u32);
+            framed.extend_from_slice(&v);
+            framed
         } else {
             // Uncompressed: [varint data_len][varint id][payload]
             let mut v = Vec::new();
@@ -451,9 +466,31 @@ async fn handshake_flow(
     let mut off = 0usize;
     let protocol = p::read_varint(&packet.1, &mut off) as i32;
     let _server_name = p::read_string(&packet.1, &mut off);
-    let intention = p::read_varint(&packet.1, &mut off) as u32;
+    // 26.3 `ServerboundHandshakePacket` = `[varint protocol][string host]
+    // [u16 port][varint intention]`.  E90: this parser used to jump straight to
+    // the intention, so every client that sent the vanilla four-field form had
+    // its port's first byte read as the intention (100 for 25765) and the
+    // connection was dropped without a packet.  Older in-repo probes omit the
+    // port; disambiguate by requiring the vanilla layout to consume the buffer
+    // exactly and yield a sane intention.
+    let rest = &packet.1[off.min(packet.1.len())..];
+    let intention = if rest.len() >= 3 {
+        let mut o = 2usize; // skip the u16 port
+        let cand = p::read_varint(rest, &mut o);
+        if o == rest.len() && cand <= 3 {
+            cand as u32
+        } else {
+            let mut o2 = 0usize;
+            p::read_varint(rest, &mut o2) as u32
+        }
+    } else {
+        let mut o2 = 0usize;
+        p::read_varint(rest, &mut o2) as u32
+    };
     match intention {
-        0 => {
+        // Vanilla `ServerboundHandshakePacket.Intention`: 1 = STATUS,
+        // 2 = LOGIN, 3 = TRANSFER (E90: the mapping used to be 0/1/2).
+        1 => {
             // STATUS
             if state.replies_to_status() {
                 status_stage(conn, state).await?;
@@ -465,9 +502,9 @@ async fn handshake_flow(
             }
             Ok(())
         }
-        1 | 2 => {
+        2 | 3 => {
             // LOGIN / TRANSFER
-            if intention == 2 && !state.accepts_transfers() {
+            if intention == 3 && !state.accepts_transfers() {
                 let mut body = Vec::new();
                 p::write_string(&mut body, "multiplayer.disconnect.transfers_disabled");
                 conn.write_packet_plain(0, &body).await?;
@@ -743,6 +780,12 @@ async fn configuration_stage(
     p::write_string(&mut reg, "minecraft:worldgen/biome");
     p::write_varint(&mut reg, 0); // empty entry list
     conn.write_packet_plain(0x07, &reg).await?;
+    // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
+    // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
+    // *then* waiting for the client's `ServerboundFinishConfigurationPacket`.
+    // This used to be reply-only, which deadlocked every client that follows the
+    // vanilla order (our own Rust client included).
+    conn.write_packet_plain(CONFIG_CB_FINISH_CONFIGURATION, &[]).await?;
     // Keepalive loop over the encrypted/plain channel until the client
     // disconnects or the server stops (documented boundary: full registry sync
     // requires the vanilla datapack, see FINDINGS_LEDGER.md E9).
@@ -803,7 +846,7 @@ async fn configuration_stage(
                     let d = crate::simulation::tick_entity(e);
                     let payload =
                         crate::movement_packets::encode_move_entity_pos(e.id, e.on_ground, &d);
-                    let _ = conn.write_packet_plain(50, &payload).await;
+                    let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
                 }
                 if let Some(p) = &mut sim_player {
                     let corrected = p.tick();
@@ -812,7 +855,7 @@ async fn configuration_stage(
                             let pos = corrected;
                             let delta = Vec3::new(0.0, 0.0, 0.0);
                             let payload = crate::entity_sync::encode_teleport_entity(1, &pos, &delta, 0.0, 0.0, 0, p.on_ground);
-                            let _ = conn.write_packet_plain(115, &payload).await;
+                            let _ = conn.write_packet_plain(CB_TELEPORT_ENTITY, &payload).await;
                         }
                     }
                 }
@@ -915,7 +958,7 @@ async fn configuration_stage(
                         let d = crate::movement_packets::AxisDeltas { x: 0.0, y: dy, z: 0.0 };
                         let payload =
                             crate::movement_packets::encode_move_entity_pos(entity_id, false, &d);
-                        let _ = conn.write_packet_plain(50, &payload).await;
+                        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
                     }
                 }
                 // E66: item pickup (world-level 20 Hz gate) + inventory sync.
@@ -933,7 +976,7 @@ async fn configuration_stage(
                     crate::protocol::write_varint(&mut buf, *item_entity);
                     crate::protocol::write_varint(&mut buf, crate::block_interaction::PLAYER_ENTITY_ID as u32);
                     crate::protocol::write_varint(&mut buf, *amount);
-                    let _ = conn.write_packet_plain(34, &buf).await;
+                    let _ = conn.write_packet_plain(CB_TAKE_ITEM_ENTITY, &buf).await;
                 }
                 if !pickup.slots.is_empty() || !pickup.removed.is_empty() {
                     for (key, slot, stack) in &pickup.slots {
@@ -953,7 +996,7 @@ async fn configuration_stage(
                             menu_slot as i32,
                             stack,
                         );
-                        let _ = conn.write_packet_plain(21, &payload).await;
+                        let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
                     }
                     if !pickup.removed.is_empty() {
                         let mut buf = Vec::new();
@@ -961,7 +1004,7 @@ async fn configuration_stage(
                         for id in &pickup.removed {
                             crate::protocol::write_varint(&mut buf, *id);
                         }
-                        let _ = conn.write_packet_plain(73, &buf).await;
+                        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
                     }
                 }
                 // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次）。
@@ -988,11 +1031,11 @@ async fn configuration_stage(
                     (packet, world.take_game_events())
                 };
                 if let Some(packet) = time_packet {
-                    let _ = conn.write_packet_plain(103, &packet).await;
+                    let _ = conn.write_packet_plain(CB_SET_TIME, &packet).await;
                 }
                 for (event, param) in weather_events {
                     let payload = crate::worldclock::encode_game_event(event, param);
-                    let _ = conn.write_packet_plain(37, &payload).await;
+                    let _ = conn.write_packet_plain(CB_GAME_EVENT, &payload).await;
                 }
                 // E74: damage pipeline output — `damage_event`(24) →
                 // `hurt_animation`(40) → `set_entity_motion`(92), then the
@@ -1014,14 +1057,14 @@ async fn configuration_stage(
                         &event.source,
                         event.source.position,
                     );
-                    let _ = conn.write_packet_plain(24, &payload).await;
+                    let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
                     let payload =
                         crate::damage::encode_hurt_animation(event.entity_id, event.outcome.hurt_yaw);
-                    let _ = conn.write_packet_plain(40, &payload).await;
+                    let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
                     if let Some(velocity) = event.outcome.knockback {
                         let payload =
                             crate::damage::encode_set_entity_motion(event.entity_id, velocity);
-                        let _ = conn.write_packet_plain(92, &payload).await;
+                        let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
                     }
                     // E75: `ServerPlayer#die` —— 死亡动画(CB 32) + 死亡消息(CB 111)
                     // + 整包掉落（CB 2 逐条）。重生等客户端发 SB 12。
@@ -1030,11 +1073,11 @@ async fn configuration_stage(
                             event.entity_id,
                             crate::death::ENTITY_EVENT_DEATH,
                         );
-                        let _ = conn.write_packet_plain(32, &payload).await;
+                        let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
                         let text =
                             crate::death::death_message(&player_name, event.source.type_name);
                         let payload = crate::death::encode_system_chat(&text);
-                        let _ = conn.write_packet_plain(111, &payload).await;
+                        let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &payload).await;
                         let drops = {
                             let mut world =
                                 state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1043,7 +1086,7 @@ async fn configuration_stage(
                         for (id, x, y, z) in drops {
                             let payload =
                                 crate::block_interaction::encode_item_entity_add(id, x, y, z);
-                            let _ = conn.write_packet_plain(2, &payload).await;
+                            let _ = conn.write_packet_plain(CB_ADD_ENTITY, &payload).await;
                         }
                     }
                 }
@@ -1068,7 +1111,7 @@ async fn configuration_stage(
                     let payload = crate::furnace::encode_container_set_data(
                         container_id, property, value,
                     );
-                    let _ = conn.write_packet_plain(20, &payload).await;
+                    let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
                 }
                 // E78: `rotate` 调试命令 → CB 69 `player_rotation`。
                 let rotation = {
@@ -1077,14 +1120,16 @@ async fn configuration_stage(
                 };
                 if let Some((yaw, pitch)) = rotation {
                     let payload = crate::session::encode_player_rotation(yaw, false, pitch, false);
-                    let _ = conn.write_packet_plain(69, &payload).await;
+                    let _ = conn.write_packet_plain(CB_PLAYER_ROTATION, &payload).await;
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
-            let _ = conn.write_packet_plain(4, &keepalive_id.to_le_bytes()).await;
+            // Configuration stage keepalive is **config id 4**, not the play id
+            // (`ConfigurationProtocols` has its own numbering — E90).
+            let _ = conn.write_packet_plain(CONFIG_CB_KEEP_ALIVE, &keepalive_id.to_le_bytes()).await;
             keepalive_id += 1;
         }
         // wait for a client packet with a short timeout to keep the tick loop
@@ -1096,15 +1141,16 @@ async fn configuration_stage(
         .await
         {
             Ok(Ok(Some((3, _)))) if !game_entered => {
-                // ServerboundFinishConfigurationPacket → game phase.
-                let _ = conn.write_packet_plain(3, &[]).await;
+                // ServerboundFinishConfigurationPacket → game phase.  The
+                // clientbound finish_configuration was already sent when the
+                // configuration stage ended (E90).
                 // E45: the vanilla game-phase login first batch, sent before the
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66). Bounded-but-structurally-correct
                 // overworld values; see game_login.rs + ledger E45.
-                let _ = conn.write_packet_plain(46, &crate::game_login::encode_login(1, 42)).await;
+                let _ = conn.write_packet_plain(CB_LOGIN, &crate::game_login::encode_login(1, 42)).await;
                 let _ = conn
-                    .write_packet_plain(88, &crate::game_login::encode_set_default_spawn_position())
+                    .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &crate::game_login::encode_set_default_spawn_position())
                     .await;
                 {
                     use crate::player_sync::{encode_player_info_update, PlayerEntryData, PlayerProfile};
@@ -1112,7 +1158,7 @@ async fn configuration_stage(
                     let data = PlayerEntryData { game_mode: 0, listed: true, latency: 0, list_order: 0, show_hat: false };
                     let payload =
                         encode_player_info_update(&[(0x0102_0304u64, 0x0506_0708u64, &profile, data, None)]);
-                    let _ = conn.write_packet_plain(66, &payload).await;
+                    let _ = conn.write_packet_plain(CB_PLAYER_INFO_UPDATE, &payload).await;
                 }
                 let _ = send_chunk_batch(conn, &state).await;
                 // P2 (E64): seed the tracked view with the two initial batches.
@@ -1155,9 +1201,9 @@ async fn configuration_stage(
                     }
                 };
                 if let Some((content, held)) = restored {
-                    let _ = conn.write_packet_plain(19, &content).await;
+                    let _ = conn.write_packet_plain(CB_CONTAINER_SET_CONTENT, &content).await;
                     if let Some(held) = held {
-                        let _ = conn.write_packet_plain(96, &held).await;
+                        let _ = conn.write_packet_plain(CB_SET_HELD_SLOT, &held).await;
                     }
                 }
                 // E76: 进服发**全量**时钟同步（一个 overworld 条目），对应
@@ -1171,7 +1217,7 @@ async fn configuration_stage(
                         clock.game_time,
                         Some((clock.day_time, 0.0, clock.rate())),
                     );
-                    let _ = conn.write_packet_plain(103, &payload).await;
+                    let _ = conn.write_packet_plain(CB_SET_TIME, &payload).await;
                     last_time_sync = std::time::Instant::now();
                 }
                 // E73: the restored vitals go out with the same rule as the
@@ -1222,7 +1268,7 @@ async fn configuration_stage(
                         pose.1 .1,
                         crate::death::RELATIVE_NONE,
                     );
-                    let _ = conn.write_packet_plain(68, &payload).await;
+                    let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
                     pending_teleport = Some(teleport_id);
                     pose
                 } else {
@@ -1257,7 +1303,7 @@ async fn configuration_stage(
                         data: 0,
                     }
                     .encode(&mut buf);
-                    let _ = conn.write_packet_plain(2, &buf).await;
+                    let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
                 }
                 // S3 (E57): the natural-spawn rules measure against the
                 // player position (24-block exclusion, despawn distance).
@@ -1267,7 +1313,7 @@ async fn configuration_stage(
                 }
                 game_entered = true;
             }
-            Ok(Ok(Some((pid, payload)))) if game_entered && (26..=29).contains(&pid) => {
+            Ok(Ok(Some((pid, payload)))) if game_entered && (SB_MOVE_PLAYER_POS..=SB_MOVE_PLAYER_STATUS_ONLY).contains(&pid) => {
                 // Serverbound move_player_* (L5-504). Integrate the reported
                 // position and let the next tick emit a teleport_entity
                 // self-correction if it drifts past tolerance.
@@ -1333,7 +1379,7 @@ async fn configuration_stage(
                     };
                     if let Some((container_id, kind)) = opened {
                         let payload = crate::containers::encode_open_screen(container_id, kind);
-                        let _ = conn.write_packet_plain(56, &payload).await;
+                        let _ = conn.write_packet_plain(CB_OPEN_SCREEN, &payload).await;
                         sync_menu(conn, &state, player_key).await;
                     } else {
                         let effects = {
@@ -1348,7 +1394,7 @@ async fn configuration_stage(
             //
             // 26.3 把攻击从 `interact` 拆了出来（`ServerboundAttackPacket`），
             // `interact`(SB 23) 只剩右键交互语义。
-            Ok(Ok(Some((1, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_ATTACK, payload)))) if game_entered => {
                 let mut off = 0usize;
                 let target = if payload.is_empty() {
                     None
@@ -1391,27 +1437,27 @@ async fn configuration_stage(
                         crate::block_interaction::PLAYER_ENTITY_ID as u32,
                         0,
                     );
-                    let _ = conn.write_packet_plain(3, &swing).await;
+                    let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                     if let Some((hit, crit)) = hit {
                         let eid = target as i32;
                         if crit {
                             let payload = crate::block_interaction::encode_animate(eid as u32, 4);
-                            let _ = conn.write_packet_plain(3, &payload).await;
+                            let _ = conn.write_packet_plain(CB_ANIMATE, &payload).await;
                         }
                         let payload = crate::damage::encode_damage_event(
                             eid,
                             &crate::damage::DamageSource::of_type("player_attack"),
                             Some(hit.pos),
                         );
-                        let _ = conn.write_packet_plain(24, &payload).await;
+                        let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
                         if hit.outcome.took_full_damage {
                             let payload =
                                 crate::damage::encode_hurt_animation(eid, hit.outcome.hurt_yaw);
-                            let _ = conn.write_packet_plain(40, &payload).await;
+                            let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
                             if let Some(v) = hit.outcome.knockback {
                                 let payload =
                                     crate::damage::encode_set_entity_motion(eid, v);
-                                let _ = conn.write_packet_plain(92, &payload).await;
+                                let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
                             }
                         }
                         if hit.died {
@@ -1420,11 +1466,11 @@ async fn configuration_stage(
                                 eid,
                                 crate::death::ENTITY_EVENT_DEATH,
                             );
-                            let _ = conn.write_packet_plain(32, &payload).await;
+                            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
                             let mut buf = Vec::new();
                             crate::protocol::write_varint(&mut buf, 1);
                             crate::protocol::write_varint(&mut buf, target);
-                            let _ = conn.write_packet_plain(73, &buf).await;
+                            let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
                             // 先把掉落实体建好、把载荷算出来，再放锁发包
                             // （MutexGuard 不能跨 await）。
                             let drop_packets: Vec<(Vec<u8>, Vec<u8>)> = {
@@ -1452,8 +1498,8 @@ async fn configuration_stage(
                                 packets
                             };
                             for (add, data) in drop_packets {
-                                let _ = conn.write_packet_plain(2, &add).await;
-                                let _ = conn.write_packet_plain(90, &data).await;
+                                let _ = conn.write_packet_plain(CB_ADD_ENTITY, &add).await;
+                                let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &data).await;
                             }
                         }
                     }
@@ -1462,7 +1508,7 @@ async fn configuration_stage(
             // E75: serverbound `client_command` (SB 12) = `[varint Action]`.
             // `PERFORM_RESPAWN(0)` 是原版客户端在死亡屏上点「重生」时发的；
             // 服务端回 CB 75 `respawn` + CB 68 `player_position`，并重置区块视图。
-            Ok(Ok(Some((12, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_CLIENT_COMMAND, payload)))) if game_entered => {
                 if crate::death::decode_client_command(&payload)
                     == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN)
                 {
@@ -1481,7 +1527,7 @@ async fn configuration_stage(
                             last_death,
                             crate::death::KEEP_NOTHING,
                         );
-                        let _ = conn.write_packet_plain(75, &payload).await;
+                        let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
                         teleport_id += 1;
                         let payload = crate::death::encode_player_position(
                             teleport_id,
@@ -1491,7 +1537,7 @@ async fn configuration_stage(
                             0.0,
                             crate::death::RELATIVE_NONE,
                         );
-                        let _ = conn.write_packet_plain(68, &payload).await;
+                        let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
                         // E78: 等原版客户端的 SB 0 `accept_teleportation` 回执。
                         pending_teleport = Some(teleport_id);
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
@@ -1502,7 +1548,7 @@ async fn configuration_stage(
             }
             // E78 (M1-6): 会话必需包。原版客户端每 tick 都会发其中的一部分；
             // 服务端必须收下并计入统计，否则 T2 链路无法确认没有丢包。
-            Ok(Ok(Some((0, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_ACCEPT_TELEPORTATION, payload)))) if game_entered => {
                 // `accept_teleportation` = [varint id][f64×3][f32×2]（26.3）
                 if let Some(ack) = crate::session::decode_accept_teleportation(&payload) {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1517,7 +1563,7 @@ async fn configuration_stage(
                     }
                 }
             }
-            Ok(Ok(Some((11, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_CHUNK_BATCH_RECEIVED, payload)))) if game_entered => {
                 // `chunk_batch_received` = [f32 desiredChunksPerTick]
                 if let Some(rate) = crate::session::decode_chunk_batch_received(&payload) {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1525,12 +1571,12 @@ async fn configuration_stage(
                     w.session_counters.desired_chunks_per_tick_x100 = (rate * 100.0) as u32;
                 }
             }
-            Ok(Ok(Some((13, _)))) if game_entered => {
+            Ok(Ok(Some((SB_CLIENT_TICK_END, _)))) if game_entered => {
                 // `client_tick_end` = unit codec（空载荷），每 tick 一条。
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.client_tick_ends += 1;
             }
-            Ok(Ok(Some((39, _)))) if game_entered => {
+            Ok(Ok(Some((SB_PLAYER_LOADED, _)))) if game_entered => {
                 // `player_loaded` = unit codec（进服后一条）。
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.player_loaded += 1;
@@ -1538,7 +1584,7 @@ async fn configuration_stage(
             // E82: serverbound `use_item` (SB 60) =
             // `[varint hand][varint sequence][f32 yRot][f32 xRot]`。
             // 主手拿着食物且饥饿未满 → `FoodData#eat` + 消耗 1 个。
-            Ok(Ok(Some((60, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_USE_ITEM, payload)))) if game_entered => {
                 let mut off = 0usize;
                 let hand = if payload.len() >= 1 {
                     crate::protocol::read_varint(&payload, &mut off)
@@ -1573,7 +1619,7 @@ async fn configuration_stage(
             // `Action`：0 STOP_SLEEPING / 1 START_SPRINTING / 2 STOP_SPRINTING /
             // 3 START_RIDING_JUMP / 4 STOP_RIDING_JUMP / 5 OPEN_INVENTORY /
             // 6 START_FALL_FLYING。这里只关心冲刺（疲劳来源）。
-            Ok(Ok(Some((37, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_PLAYER_COMMAND, payload)))) if game_entered => {
                 if let Some((action, _data)) = crate::death::decode_player_command(&payload) {
                     let player = sim_player
                         .get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
@@ -1585,7 +1631,7 @@ async fn configuration_stage(
                 }
             }
             // E66: serverbound `set_carried_item` (SB 47) = `[short slot]`.
-            Ok(Ok(Some((47, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_SET_CARRIED_ITEM, payload)))) if game_entered => {
                 if let Some(slot) = crate::inventory::decode_set_carried_item(&payload) {
                     let accepted = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1598,13 +1644,13 @@ async fn configuration_stage(
                     // the accepted slot back with `ClientboundSetHeldSlotPacket`.
                     if accepted {
                         let _ = conn
-                            .write_packet_plain(96, &crate::inventory::encode_set_held_slot(slot))
+                            .write_packet_plain(CB_SET_HELD_SLOT, &crate::inventory::encode_set_held_slot(slot))
                             .await;
                     }
                 }
             }
             // E67: serverbound `container_click` (SB 17).
-            Ok(Ok(Some((17, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
                     // E80: container 0 的槽 0..4 是 2×2 合成格 + 结果槽。
                     if click.container_id == crate::inventory::PLAYER_CONTAINER_ID
@@ -1623,7 +1669,7 @@ async fn configuration_stage(
                                     slot as i32,
                                     &stack,
                                 );
-                                let _ = conn.write_packet_plain(21, &payload).await;
+                                let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
                             }
                             // 产物已进背包，`sync_inventory` 下一 tick 发 CB 19。
                             continue;
@@ -1645,7 +1691,7 @@ async fn configuration_stage(
                                 slot as i32,
                                 &stack,
                             );
-                            let _ = conn.write_packet_plain(21, &payload).await;
+                            let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
                         }
                         // The carried stack only travels inside CB 19, so the
                         // menu is re-sent after every click.
@@ -1657,7 +1703,7 @@ async fn configuration_stage(
                 }
             }
             // E67: serverbound `container_close` (SB 18) = `[CONTAINER_ID]`.
-            Ok(Ok(Some((18, payload)))) if game_entered => {
+            Ok(Ok(Some((SB_CONTAINER_CLOSE, payload)))) if game_entered => {
                 let container_id = payload.first().copied().unwrap_or(0) as u32;
                 let closed = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1668,7 +1714,7 @@ async fn configuration_stage(
                     }
                 };
                 if closed.is_some() {
-                    let _ = conn.write_packet_plain(18, &[container_id as u8]).await;
+                    let _ = conn.write_packet_plain(CB_CONTAINER_CLOSE, &[container_id as u8]).await;
                     sync_inventory(conn, &state, player_key).await;
                 }
             }
@@ -1839,7 +1885,7 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
             data: 0,
         }
         .encode(&mut buf);
-        let _ = conn.write_packet_plain(2, &buf).await;
+        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -1847,7 +1893,7 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        let _ = conn.write_packet_plain(73, &buf).await; // remove_entities
+        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await; // remove_entities
     }
 }
 
@@ -1858,7 +1904,7 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
 async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiOutcome) {
     for m in &outcome.moves {
         let payload = crate::movement_packets::encode_move_entity_pos(m.id, m.on_ground, &m.delta);
-        let _ = conn.write_packet_plain(50, &payload).await;
+        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
     }
     for (id, pos, on_ground) in &outcome.teleports {
         let p = Vec3::new(pos.0, pos.1, pos.2);
@@ -1866,7 +1912,7 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
         let payload = crate::entity_sync::encode_teleport_entity(
             *id, &p, &d, 0.0, 0.0, 0, *on_ground,
         );
-        let _ = conn.write_packet_plain(115, &payload).await;
+        let _ = conn.write_packet_plain(CB_TELEPORT_ENTITY, &payload).await;
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -1874,7 +1920,7 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        let _ = conn.write_packet_plain(73, &buf).await;
+        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
     }
     if !outcome.block_updates.is_empty() {
         let effects: Vec<crate::block_interaction::Effect> = outcome
@@ -1943,7 +1989,7 @@ async fn sync_inventory(
         }
     };
     if let Some(payload) = payload {
-        let _ = conn.write_packet_plain(19, &payload).await;
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_CONTENT, &payload).await;
     }
 }
 
@@ -1956,7 +2002,7 @@ async fn sync_menu(conn: &mut GameConnection, state: &Arc<ServerState>, player_k
         world.menu_content_payload(player_key)
     };
     if let Some(payload) = payload {
-        let _ = conn.write_packet_plain(19, &payload).await;
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_CONTENT, &payload).await;
     }
 }
 
@@ -2015,21 +2061,21 @@ async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interac
 fn decode_move_player(id: u32, payload: &[u8]) -> (Option<Vec3>, bool, Option<(f32, f32)>) {
     let mut off = 0;
     match id {
-        26 => {
+        SB_MOVE_PLAYER_POS => {
             let (p, og, _) = crate::movement_packets::decode_move_player_pos(payload, &mut off);
             (Some(p), og, None)
         }
-        27 => {
+        SB_MOVE_PLAYER_POS_ROT => {
             let (p, y_rot, x_rot, og, _) =
                 crate::movement_packets::decode_move_player_pos_rot(payload, &mut off);
             (Some(p), og, Some((y_rot, x_rot)))
         }
-        28 => {
+        SB_MOVE_PLAYER_ROT => {
             let (y_rot, x_rot, og, _) =
                 crate::movement_packets::decode_move_player_rot(payload, &mut off);
             (None, og, Some((y_rot, x_rot)))
         }
-        29 => {
+        SB_MOVE_PLAYER_STATUS_ONLY => {
             let (og, _) = crate::movement_packets::decode_move_player_status_only(payload, &mut off);
             (None, og, None)
         }

@@ -99,14 +99,18 @@ use crate::entity_types::EntityRegistry;
 use crate::protocol::{read_varint, write_varint};
 use crate::worldgen::{generate_chunk, is_fluid, WorldChunk, HEIGHT, MIN_Y};
 
-// GamePacketTypes declaration order (game_packets_data.rs).
-pub const CB_ADD_ENTITY: u32 = 2;
-pub const CB_BLOCK_CHANGED_ACK: u32 = 5;
-pub const CB_BLOCK_DESTRUCTION: u32 = 6;
-pub const CB_BLOCK_UPDATE: u32 = 9;
-pub const CB_SET_ENTITY_DATA: u32 = 90;
-pub const SB_PLAYER_ACTION: u32 = 36;
-pub const SB_USE_ITEM_ON: u32 = 59;
+// Canonical ids live in `game_packets_data.rs` (generated from
+// GameProtocols.java and validated against a live 26.3 server).
+pub use crate::game_packets_data::{
+    CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_DESTRUCTION, CB_BLOCK_UPDATE,
+    CB_SET_ENTITY_DATA, SB_PLAYER_ACTION, SB_USE_ITEM_ON,
+};
+
+
+
+
+
+
 
 /// ItemEntity.DATA_ITEM accessor index (Entity defines 0..7).
 pub const ITEM_ENTITY_DATA_ITEM_INDEX: u8 = 8;

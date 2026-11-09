@@ -6,9 +6,9 @@
 //!    yaw/pitch + keyboard state) and ticks it at a fixed 20 TPS, exactly the
 //!    server's tick rate. Eye height 1.62 (vanilla standing eye offset).
 //!  * [`spawn_net_thread`] drives a background tokio runtime that reports the
-//!    latest position/rotation to the server every 50 ms (SB 27
+//!    latest position/rotation to the server every 50 ms (SB 31
 //!    `move_player_pos_rot`, the vanilla client's position report cadence)
-//!    and folds late-arriving CB 42 chunk payloads into the shared world —
+//!    and folds late-arriving CB 46 chunk payloads into the shared world —
 //!    the client-side half of multi-chunk streaming. (rust_server currently
 //!    sends exactly one chunk per batch; the server-side send-more surface is
 //!    an S-task and deliberately untouched here so the frozen L1/L6 byte
@@ -24,6 +24,7 @@
 //! ±90°, pitch positive = looking down (vanilla `xRot` sign convention).
 
 use crate::client::{GameEvent, LiveClient};
+use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
     decode_add_entity, decode_block_update, decode_forget_level_chunk,
@@ -308,7 +309,7 @@ pub fn spawn_net_thread(
                             // CB 9 block_update: mutate the decoded chunk and
                             // request a full remesh (S1 digging / S2 fluids /
                             // S4 explosions / S5 POWER changes).
-                            9 => {
+                            CB_BLOCK_UPDATE => {
                                 if let Some(((x, y, z), block_id)) = decode_block_update(&payload) {
                                     if world.lock().unwrap().set_block(x, y, z, block_id) {
                                         dirty.store(true, Ordering::Relaxed);
@@ -319,27 +320,27 @@ pub fn spawn_net_thread(
                                 }
                             }
                             // CB 2 / 73 / 50 / 115: entity lifecycle + motion.
-                            2 => {
+                            CB_ADD_ENTITY => {
                                 if let Some(e) = decode_add_entity(&payload) {
                                     entities.lock().unwrap().insert(e);
                                     entities_dirty.store(true, Ordering::Relaxed);
                                 }
                             }
-                            73 => {
+                            CB_REMOVE_ENTITIES => {
                                 let ids = decode_remove_entities(&payload);
                                 if !ids.is_empty() {
                                     entities.lock().unwrap().remove(&ids);
                                     entities_dirty.store(true, Ordering::Relaxed);
                                 }
                             }
-                            50 => {
+                            CB_MOVE_ENTITY_POS => {
                                 if let Some((eid, _, delta)) = decode_move_entity_pos(&payload) {
                                     if entities.lock().unwrap().apply_delta(eid, delta) {
                                         entities_dirty.store(true, Ordering::Relaxed);
                                     }
                                 }
                             }
-                            115 => {
+                            CB_TELEPORT_ENTITY => {
                                 if let Some((eid, pos)) = decode_teleport_entity_pos(&payload) {
                                     if entities.lock().unwrap().set_position(eid, pos) {
                                         entities_dirty.store(true, Ordering::Relaxed);
@@ -348,7 +349,7 @@ pub fn spawn_net_thread(
                             }
                             // P2 (E64): `forget_level_chunk` — unload the chunk
                             // that left the tracked view, then remesh.
-                            36 => {
+                            CB_FORGET_LEVEL_CHUNK => {
                                 if let Some((cx, cz)) = decode_forget_level_chunk(&payload) {
                                     if world.lock().unwrap().remove_chunk(cx, cz) {
                                         dirty.store(true, Ordering::Relaxed);
@@ -356,7 +357,7 @@ pub fn spawn_net_thread(
                                 }
                             }
                             // E69: CB 6 block_destruction progress.
-                            6 => {
+                            CB_BLOCK_DESTRUCTION => {
                                 if let Some((_, pos, progress)) =
                                     crate::mining::decode_block_destruction(&payload)
                                 {
@@ -364,7 +365,7 @@ pub fn spawn_net_thread(
                                 }
                             }
                             // E68: inventory + container window.
-                            19 => {
+                            CB_CONTAINER_SET_CONTENT => {
                                 if let Some((cid, state, slots, carried)) =
                                     crate::inventory::decode_set_content(&payload)
                                 {
@@ -374,7 +375,7 @@ pub fn spawn_net_thread(
                                         .apply_content(cid, state, slots, carried);
                                 }
                             }
-                            21 => {
+                            CB_CONTAINER_SET_SLOT => {
                                 if let Some((cid, state, slot, stack)) =
                                     crate::inventory::decode_set_slot(&payload)
                                 {
@@ -384,19 +385,19 @@ pub fn spawn_net_thread(
                                         .apply_slot(cid, state, slot, stack);
                                 }
                             }
-                            96 => {
+                            CB_SET_HELD_SLOT => {
                                 if let Some(slot) = crate::inventory::decode_held_slot(&payload) {
                                     inventory.lock().unwrap().set_held_slot(slot);
                                 }
                             }
-                            56 => {
+                            CB_OPEN_SCREEN => {
                                 if let Some((cid, menu, title)) =
                                     crate::inventory::decode_open_screen(&payload)
                                 {
                                     inventory.lock().unwrap().open_window(cid, menu, title);
                                 }
                             }
-                            18 => {
+                            CB_CONTAINER_CLOSE => {
                                 if let Some(cid) = crate::inventory::decode_close(&payload) {
                                     inventory.lock().unwrap().close_window(cid);
                                 }
@@ -404,7 +405,7 @@ pub fn spawn_net_thread(
                             // `set_chunk_cache_center` (86) is informational:
                             // the client already tracks chunks by their CB 42
                             // coordinates, so nothing to apply here.
-                            86 => {}
+                            CB_SET_CHUNK_CACHE_CENTER => {}
                             _ => {}
                         },
                     }

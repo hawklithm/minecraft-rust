@@ -468,11 +468,19 @@ pub fn unpack_palette_bits(data: &[u64], bits: u32, count: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Read one palette: [bits:u8][varint count][varint ids...][longs].
+/// Read one palette: [bits:u8] then either a lone value id (`bits == 0`,
+/// vanilla `SingleValuePalette`) or [varint count][varint ids...][longs].
 /// Returns (bits, entry_ids, values, new_off).
 fn read_palette(buf: &[u8], off: &mut usize, entry_count: usize) -> (u32, Vec<u32>, Vec<u32>) {
     let bits = buf[*off] as u32;
     *off += 1;
+    // E90: `PalettedContainer.Data.write` → `palette.write`.  A single-valued
+    // container has bits == 0 and the palette emits **only** the global id —
+    // no count prefix and no long array (matches the live 26.3 server).
+    if bits == 0 {
+        let id = p::read_varint(buf, off);
+        return (0, vec![id], vec![0; entry_count]);
+    }
     let count = p::read_varint(buf, off) as usize;
     let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
@@ -504,16 +512,14 @@ fn read_section(buf: &[u8], off: &mut usize) -> SectionData {
 }
 
 /// Read a BitSet (varint numBytes + BE bytes) and return the bytes.
+/// `ByteBufCodecs.BIT_SET`: varint byte count + little-endian bit array.
 fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
     let n = p::read_varint(buf, off) as usize;
-    // Vanilla wires light masks as one 64-bit word (8 BE bytes). Mirror
-    // rust_server `chunk_packet::read_bit_set`; anything else is ignored.
-    if n != 8 {
-        *off += n;
-        return 0;
+    let mut v = 0u64;
+    for i in 0..n.min(8) {
+        v |= (buf[*off + i] as u64) << (i * 8);
     }
-    let v = u64::from_be_bytes(buf[*off..*off + 8].try_into().unwrap());
-    *off += 8;
+    *off += n;
     v
 }
 
@@ -565,14 +571,17 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
     let n_sky = p::read_varint(payload, &mut off) as usize;
     let mut sky_light = Vec::with_capacity(n_sky);
     for _ in 0..n_sky {
-        sky_light.push(payload[off..off + 2048].iter().map(|&b| b as i8).collect());
-        off += 2048;
+        // `DATA_LAYER_STREAM_CODEC` = byteArray(2048): varint len + bytes.
+        let len = p::read_varint(payload, &mut off) as usize;
+        sky_light.push(payload[off..off + len].iter().map(|&b| b as i8).collect());
+        off += len;
     }
     let n_block = p::read_varint(payload, &mut off) as usize;
     let mut block_light = Vec::with_capacity(n_block);
     for _ in 0..n_block {
-        block_light.push(payload[off..off + 2048].iter().map(|&b| b as i8).collect());
-        off += 2048;
+        let len = p::read_varint(payload, &mut off) as usize;
+        block_light.push(payload[off..off + len].iter().map(|&b| b as i8).collect());
+        off += len;
     }
 
     ChunkData {
@@ -591,13 +600,11 @@ mod tests {
         let mut section = Vec::new();
         section.extend_from_slice(&0u16.to_be_bytes()); // nonEmptyBlocks
         section.extend_from_slice(&0u16.to_be_bytes()); // fluids
-        // block palette: bits=0, 1 entry (air=0), no longs
+        // block palette: bits=0 → SingleValuePalette, just the id (air=0).
         section.push(0);
-        p::write_varint(&mut section, 1);
         p::write_varint(&mut section, 0);
-        // biome palette: bits=0, 1 entry (0), no longs
+        // biome palette: bits=0 → SingleValuePalette, just the id (0).
         section.push(0);
-        p::write_varint(&mut section, 1);
         p::write_varint(&mut section, 0);
         let total = section.len() * 24;
         let mut buf = Vec::new();
@@ -628,6 +635,8 @@ mod tests {
         }
         p::write_varint(&mut buf, sky_layers.len() as u32);
         for layer in sky_layers {
+            // DATA_LAYER_STREAM_CODEC: varint len + bytes (E90).
+            p::write_varint(&mut buf, layer.len() as u32);
             for &b in layer {
                 buf.push(b as u8);
             }
@@ -726,11 +735,10 @@ mod tests {
                     sec.extend_from_slice(&l.to_be_bytes());
                 }
             } else {
+                // bits=0 → SingleValuePalette writes only the id (E90).
                 sec.push(0);
-                p::write_varint(&mut sec, 1);
                 p::write_varint(&mut sec, 0);
                 sec.push(0);
-                p::write_varint(&mut sec, 1);
                 p::write_varint(&mut sec, 0);
             }
             sections.extend_from_slice(&sec);

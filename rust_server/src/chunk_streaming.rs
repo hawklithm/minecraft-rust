@@ -37,8 +37,8 @@ use crate::protocol as p;
 /// `mob_spawn::SPAWN_REGION_RADIUS` used by the initial batch.
 pub const VIEW_RADIUS: i32 = crate::mob_spawn::SPAWN_REGION_RADIUS;
 
-pub const ID_FORGET_LEVEL_CHUNK: u32 = 36;
-pub const ID_SET_CHUNK_CACHE_CENTER: u32 = 86;
+pub const ID_FORGET_LEVEL_CHUNK: u32 = crate::game_packets_data::CB_FORGET_LEVEL_CHUNK;
+pub const ID_SET_CHUNK_CACHE_CENTER: u32 = crate::game_packets_data::CB_SET_CHUNK_CACHE_CENTER;
 
 /// `ServerPlayer.chunkPosition()`: floor(x/16), floor(z/16).
 pub fn chunk_center_of(pos: (f64, f64, f64)) -> (i32, i32) {

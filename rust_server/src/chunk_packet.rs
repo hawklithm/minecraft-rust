@@ -74,6 +74,14 @@ pub fn unpack_palette_bits(data: &[u64], bits: u32, count: usize) -> Vec<u32> {
 /// `ids` are the registry ids of the palette entries.
 pub fn write_palette(buf: &mut Vec<u8>, bits: u32, ids: &[u32], values: &[u32], entry_count: usize) {
     buf.push(bits as u8);
+    // E90: `bits == 0` is a `SingleValuePalette` on the wire and vanilla writes
+    // **only the value id** (`SingleValuePalette.write` → `writeVarInt`), with
+    // no count and no long array.  `LinearPalette` / `HashMapPalette` (bits > 0)
+    // write `count` + ids + the packed longs.
+    if bits == 0 {
+        write_varint(buf, ids.first().copied().unwrap_or(0));
+        return;
+    }
     write_varint(buf, ids.len() as u32);
     for id in ids {
         write_varint(buf, *id);
@@ -112,6 +120,16 @@ pub fn write_section_palette(buf: &mut Vec<u8>, s: &SectionPalette) {
 pub fn read_section_palette(buf: &[u8], off: &mut usize, entry_count: usize) -> SectionPalette {
     let bits = buf[*off] as u32;
     *off += 1;
+    // E90: bits == 0 → `SingleValuePalette`: a lone varint id, no count/longs.
+    if bits == 0 {
+        let id = read_varint(buf, off);
+        return SectionPalette {
+            bits: 0,
+            entry_ids: vec![id],
+            values: vec![0; entry_count],
+            entry_count,
+        };
+    }
     let count = read_varint(buf, off) as usize;
     let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
@@ -191,19 +209,27 @@ pub struct LightUpdateData {
     pub block_updates: Vec<Vec<i8>>,
 }
 
+/// `ByteBufCodecs.BIT_SET` = `FriendlyByteBuf.writeByteArray(value.toByteArray())`:
+/// a varint byte count followed by the **little-endian** bit array, trimmed to
+/// the highest set bit.  24 sections → 3 bytes `FF FF FF` (E90).
 fn write_bit_set(buf: &mut Vec<u8>, bits: u64) {
-    write_varint(buf, 8); // 1 word of 64 bits — vanilla sizes masks to 16/24 sections,
-    // but the wire format is a generic BitSet; tests use single-word masks
-    buf.extend_from_slice(&bits.to_be_bytes());
+    let mut n = 8usize;
+    while n > 0 && (bits >> ((n - 1) * 8)) as u8 == 0 {
+        n -= 1;
+    }
+    write_varint(buf, n as u32);
+    for i in 0..n {
+        buf.push(((bits >> (i * 8)) & 0xFF) as u8);
+    }
 }
 
 fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
     let len = read_varint(buf, off) as usize;
-    if len != 8 {
-        return 0;
+    let mut v = 0u64;
+    for i in 0..len.min(8) {
+        v |= (buf[*off + i] as u64) << (i * 8);
     }
-    let v = u64::from_be_bytes(buf[*off..*off + 8].try_into().unwrap());
-    *off += 8;
+    *off += len;
     v
 }
 
@@ -215,11 +241,14 @@ pub fn write_light_data(buf: &mut Vec<u8>, d: &LightUpdateData) {
     write_varint(buf, d.sky_updates.len() as u32);
     for layer in &d.sky_updates {
         debug_assert_eq!(layer.len(), 2048);
+        // `DATA_LAYER_STREAM_CODEC` = byteArray(DataLayer.SIZE): varint len + bytes.
+        write_varint(buf, layer.len() as u32);
         for b in layer.iter() { buf.push(*b as u8); }
     }
     write_varint(buf, d.block_updates.len() as u32);
     for layer in &d.block_updates {
         debug_assert_eq!(layer.len(), 2048);
+        write_varint(buf, layer.len() as u32);
         for b in layer.iter() { buf.push(*b as u8); }
     }
 }
@@ -232,16 +261,18 @@ pub fn read_light_data(buf: &[u8], off: &mut usize) -> LightUpdateData {
     let mut out = LightUpdateData { sky_y_mask: sky, block_y_mask: block, empty_sky_y_mask: empty_sky, empty_block_y_mask: empty_block, sky_updates: Vec::new(), block_updates: Vec::new() };
     let n = read_varint(buf, off) as usize;
     for _ in 0..n {
-        let mut layer = Vec::with_capacity(2048);
-        layer.extend_from_slice(&buf[*off..*off + 2048]);
-        *off += 2048;
+        let len = read_varint(buf, off) as usize;
+        let mut layer = Vec::with_capacity(len);
+        layer.extend_from_slice(&buf[*off..*off + len]);
+        *off += len;
         out.sky_updates.push(layer.into_iter().map(|b| b as i8).collect());
     }
     let n = read_varint(buf, off) as usize;
     for _ in 0..n {
-        let mut layer = Vec::with_capacity(2048);
-        layer.extend_from_slice(&buf[*off..*off + 2048]);
-        *off += 2048;
+        let len = read_varint(buf, off) as usize;
+        let mut layer = Vec::with_capacity(len);
+        layer.extend_from_slice(&buf[*off..*off + len]);
+        *off += len;
         out.block_updates.push(layer.into_iter().map(|b| b as i8).collect());
     }
     out
@@ -330,8 +361,16 @@ mod tests {
         let mut buf = Vec::new();
         let air = all_air_section();
         write_section_palette(&mut buf, &air);
-        // 1 (bits) + 1 (varint count=1) + 1 (varint id=0), no longs
-        assert_eq!(buf, vec![0, 1, 0]);
+        // E90: bits=0 → SingleValuePalette, i.e. [bits 0][varint id 0] only —
+        // no count prefix and no long array (`SingleValuePalette.write`).
+        assert_eq!(buf, vec![0, 0]);
+        // Round-trip through the reader.
+        let mut off = 0;
+        let back = read_section_palette(&buf, &mut off, 4096);
+        assert_eq!(off, buf.len());
+        assert_eq!(back.bits, 0);
+        assert_eq!(back.entry_ids, vec![0]);
+        assert!(back.values.iter().all(|v| *v == 0));
     }
 
     #[test]

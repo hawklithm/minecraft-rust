@@ -349,19 +349,19 @@ pub fn changed_packets(previous: &Vitals, current: &Vitals) -> Vec<(u32, Vec<u8>
     let prev_abilities = previous.abilities();
     let cur_abilities = current.abilities();
     if prev_abilities != cur_abilities {
-        out.push((59, encode_player_abilities(current)));
+        out.push((crate::game_packets_data::CB_PLAYER_ABILITIES, encode_player_abilities(current)));
     }
     if previous.health != current.health
         || previous.food != current.food
         || previous.saturation != current.saturation
     {
-        out.push((95, encode_set_health(current)));
+        out.push((crate::game_packets_data::CB_SET_HEALTH, encode_set_health(current)));
     }
     if previous.xp_progress != current.xp_progress
         || previous.xp_level != current.xp_level
         || previous.xp_total != current.xp_total
     {
-        out.push((94, encode_set_experience(current)));
+        out.push((crate::game_packets_data::CB_SET_EXPERIENCE, encode_set_experience(current)));
     }
     out
 }
@@ -489,17 +489,19 @@ mod tests {
         let hurt = Vitals { health: 15.0, ..fresh };
         let packets = changed_packets(&fresh, &hurt);
         assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].0, 95);
+        assert_eq!(packets[0].0, crate::game_packets_data::CB_SET_HEALTH);
 
         // experience only
         let xp = Vitals { xp_total: 7, xp_level: 1, ..fresh };
         let packets = changed_packets(&fresh, &xp);
-        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![94]);
+        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                   vec![crate::game_packets_data::CB_SET_EXPERIENCE]);
 
         // game mode only → abilities, and nothing else
         let creative = Vitals { game_mode: GameMode::Creative, ..fresh };
         let packets = changed_packets(&fresh, &creative);
-        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![59]);
+        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                   vec![crate::game_packets_data::CB_PLAYER_ABILITIES]);
 
         // nothing moved → no packets at all
         assert!(changed_packets(&fresh, &fresh).is_empty());
@@ -513,7 +515,11 @@ mod tests {
             ..fresh
         };
         let ids: Vec<u32> = changed_packets(&fresh, &everything).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(ids, vec![59, 95, 94]);
+        assert_eq!(ids, vec![
+            crate::game_packets_data::CB_PLAYER_ABILITIES,
+            crate::game_packets_data::CB_SET_HEALTH,
+            crate::game_packets_data::CB_SET_EXPERIENCE,
+        ]);
     }
 
     #[test]

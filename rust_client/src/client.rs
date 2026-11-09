@@ -6,10 +6,10 @@
 //! Stages: TCP connect → handshake (protocol 777, intention 1) →
 //! login hello (name) → [encryption: hello/key] → compression → finished →
 //! login acknowledged → configuration (brand/features/known-packs/registry) →
-//! finish_configuration (serverbound id 3) → game phase: login(CB 46) +
-//! set_default_spawn_position(CB 88) + player_info_update(CB 66) → chunk batch
-//! (CB 13 start / CB 42 level_chunk / CB 12 finished) → entity sync (CB 2 add /
-//! CB 50 move_pos / CB 115 teleport).
+//! finish_configuration (serverbound id 3) → game phase: login(CB 50) +
+//! set_default_spawn_position(CB 99) + player_info_update(CB 71) → chunk batch
+//! (CB 12 start / CB 46 level_chunk / CB 11 finished) → entity sync (CB 1 add /
+//! CB 54 move_pos / CB 128 teleport).  Ids: `crate::packet_ids` (E90).
 //!
 //! Encryption mirrors rust_server `crypt.rs` + `connection.rs` login_stage:
 //! the server's ClientboundHelloPacket carries `serverId ""` + `publicKey DER`
@@ -18,6 +18,7 @@
 //! `AES/CFB8(random4 || challenge4 || SHA-1 digest 20)` (28 bytes total).
 
 use crate::cfb8::Cfb8;
+use crate::packet_ids::*;
 use crate::protocol as p;
 use rand::Rng;
 use rsa::pkcs1v15::Pkcs1v15Encrypt;
@@ -339,17 +340,17 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     }
     r.configuration_packets = cfg_ids.clone();
 
-    // E89 (M6-6)：进入 play 阶段要发 **SB 39 `player_loaded`**（`[empty]`）。
+    // E89 (M6-6)：进入 play 阶段要发 **SB 44 `player_loaded`**（`[empty]`）。
     // 原版 `handleAcceptPlayerLoad` → `markClientLoaded()`；不发的话服务端
     // 一直认为客户端还没加载完，一个区块包都不会推。
     if r.finish_configuration {
         // 实测序号（`work/probe_sb_table.py` 打原版服务端得到
         // `work/sb_table_vanilla.tsv`）：player_loaded = **44**，不是 39
         // （39 在 26.3 是 place_recipe，发过去原版直接解码失败断线）。
-        let _ = conn.send(44, &[]).await;
+        let _ = conn.send(SB_PLAYER_LOADED, &[]).await;
     }
 
-    // Game phase: login first batch (CB 46/88/66) then chunk batch + entities.
+    // Game phase: login first batch (CB 50/99/71) then chunk batch + entities.
     let mut first_batch = None;
     let mut login_id: u32 = 0;
     let mut spawn_id: u32 = 0;
@@ -369,14 +370,23 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             eprintln!("DUMP id={id} len={}", payload.len());
         }
         match id {
-            46 => login_id = 46,
-            88 => spawn_id = 88,
-            66 => pinfo_id = 66,
-            13 => {
+            CB_LOGIN => login_id = CB_LOGIN,
+            CB_SET_DEFAULT_SPAWN_POSITION => spawn_id = CB_SET_DEFAULT_SPAWN_POSITION,
+            CB_PLAYER_INFO_UPDATE => pinfo_id = CB_PLAYER_INFO_UPDATE,
+            // E90: 原版 26.3 的 keepalive 走 `CommonPacketTypes`（CB 45 / SB 28），
+            // ping 走 `CommonPacketTypes`（CB 62 / SB 45）。不回的话 30 s 后
+            // 被踢（`keepAlivePending` 超时），T3 的渲染验证根本来不及拍图。
+            CB_KEEP_ALIVE => {
+                let _ = conn.send(SB_KEEP_ALIVE, &payload).await;
+            }
+            CB_PING => {
+                let _ = conn.send(SB_PONG, &payload).await;
+            }
+            CB_CHUNK_BATCH_START => {
                 r.chunk_batch_start = true;
                 batch_chunks = 0;
             }
-            42 => {
+            CB_LEVEL_CHUNK_WITH_LIGHT => {
                 // level_chunk_with_light: i32 x + i32 z (BE).
                 if payload.len() >= 8 {
                     let cx = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -386,7 +396,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
                     batch_chunks += 1;
                 }
             }
-            12 => {
+            CB_CHUNK_BATCH_FINISHED => {
                 r.chunk_batch_finished = true;
                 // 确认这一批（`ClientboundChunkBatchFinishedPacket.batchSize` 是
                 // varint，但确认包只需要期望速率）。
@@ -468,28 +478,38 @@ impl LiveClient {
         p.extend_from_slice(&y_rot.to_be_bytes());
         p.extend_from_slice(&x_rot.to_be_bytes());
         p.push(on_ground as u8);
-        self.conn.send(27, &p).await
+        self.conn.send(SB_MOVE_PLAYER_POS_ROT, &p).await
     }
 
-    /// Send one arbitrary game-phase serverbound packet (E68: SB 47 hotbar
-    /// selection, SB 17 container click, SB 18 container close).
+    /// Send one arbitrary game-phase serverbound packet (E68: SB 54 hotbar
+    /// selection, SB 18 container click, SB 19 container close).
     pub async fn send_game_packet(&mut self, id: u32, payload: &[u8]) -> std::io::Result<()> {
         self.conn.send(id, payload).await
     }
 
     /// Poll clientbound game packets until `idle` elapses without traffic
     /// (capped at 64 packets per call so a chatty server cannot starve the
-    /// caller). CB 42 payloads surface as [`GameEvent::Chunk`].
+    /// caller). CB 46 payloads surface as [`GameEvent::Chunk`].
+    ///
+    /// Keepalive/ping are answered in place (E90): they are connection
+    /// housekeeping, not game state, and a render session that ignored them
+    /// would be dropped by the vanilla server after 30 s.
     pub async fn poll_game_events(&mut self, idle: Duration) -> Vec<GameEvent> {
         let mut out = Vec::new();
         for _ in 0..64 {
             match tokio::time::timeout(idle, self.conn.recv()).await {
-                Ok(Some((42, payload))) => {
+                Ok(Some((CB_LEVEL_CHUNK_WITH_LIGHT, payload))) => {
                     if payload.len() >= 8 {
                         let cx = i32::from_be_bytes(payload[0..4].try_into().unwrap());
                         let cz = i32::from_be_bytes(payload[4..8].try_into().unwrap());
                         out.push(GameEvent::Chunk { cx, cz, payload });
                     }
+                }
+                Ok(Some((CB_KEEP_ALIVE, payload))) => {
+                    let _ = self.conn.send(SB_KEEP_ALIVE, &payload).await;
+                }
+                Ok(Some((CB_PING, payload))) => {
+                    let _ = self.conn.send(SB_PONG, &payload).await;
                 }
                 Ok(Some((id, payload))) => out.push(GameEvent::Packet { id, payload }),
                 _ => break,

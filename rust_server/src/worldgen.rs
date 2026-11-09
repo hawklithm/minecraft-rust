@@ -122,9 +122,9 @@ pub const BIOME_NAMES: [&str; 6] = [
 
 /// Game-phase packet ids (GamePacketTypes.java declaration order; see
 /// game_packets_data.rs). `chunk_batch_start` is a unit packet.
-pub const ID_CHUNK_BATCH_FINISHED: u32 = 12;
-pub const ID_CHUNK_BATCH_START: u32 = 13;
-pub const ID_LEVEL_CHUNK_WITH_LIGHT: u32 = 42;
+pub const ID_CHUNK_BATCH_FINISHED: u32 = crate::game_packets_data::CB_CHUNK_BATCH_FINISHED;
+pub const ID_CHUNK_BATCH_START: u32 = crate::game_packets_data::CB_CHUNK_BATCH_START;
+pub const ID_LEVEL_CHUNK_WITH_LIGHT: u32 = crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT;
 
 pub fn is_solid(id: u32) -> bool {
     id != AIR && id != WATER && id != LAVA
@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(DensityModel::depth(-64), 1.5);
         assert_eq!(DensityModel::depth(320), -1.5);
         assert_eq!(DensityModel::depth(64), 0.5);
-        assert_eq!(ID_LEVEL_CHUNK_WITH_LIGHT, 42);
+        assert_eq!(ID_LEVEL_CHUNK_WITH_LIGHT, 46);
         let reg = BlockRegistry::builtin();
         for (id, name) in [
             (AIR, "air"), (STONE, "stone"), (GRASS_BLOCK, "grass_block"),
@@ -1192,9 +1192,9 @@ mod tests {
         assert_eq!(off, payload.len());
         // Re-encode + compare (byte-level end-to-end).
         assert_eq!(c.level_chunk_payload(), payload);
-        assert_eq!(packet_id(PacketDirection::Clientbound, "level_chunk_with_light"), Some(42));
-        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_start"), Some(13));
-        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_finished"), Some(12));
+        assert_eq!(packet_id(PacketDirection::Clientbound, "level_chunk_with_light"), Some(46));
+        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_start"), Some(12));
+        assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_finished"), Some(11));
     }
 
     #[test]
