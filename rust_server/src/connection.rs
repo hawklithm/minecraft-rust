@@ -1182,6 +1182,16 @@ async fn configuration_stage(
                         .collect();
                     send_effects(conn, &effects).await;
                 }
+                // E96 (M4-3): RandomTick 作物生长 → CB 5（显式 state id，含 age）。
+                let crop_updates = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.tick_random_ticks()
+                };
+                for (pos, state_id) in crop_updates {
+                    let payload =
+                        crate::block_interaction::encode_block_update_state(pos, state_id);
+                    let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
+                }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2278,12 +2288,37 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         // reduced to what a probe needs. `setblock` goes through
         // `Level#setBlockAndUpdate` (S2 neighbour notifications included) and
         // marks the chunk dirty for the Anvil save.
-        "setblock" | "getblock" => {
+        "setblock" | "getblock" | "getstate" => {
             let num = |i: usize| parts.get(i).and_then(|s| s.parse::<i32>().ok());
             let pos = match (num(1), num(2), num(3)) {
                 (Some(x), Some(y), Some(z)) => (x, y, z),
-                _ => return "Usage: setblock <x> <y> <z> [block] | getblock <x> <y> <z>".into(),
+                _ => {
+                    return "Usage: setblock <x> <y> <z> [block] | getblock|getstate <x> <y> <z>"
+                        .into()
+                }
             };
+            // E96: `getblock` plus the wire state id and the out-of-band crop
+            // `age` that id is built from.
+            if head == "getstate" {
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.get_or_generate(pos.0 >> 4, pos.2 >> 4);
+                return match w.block(pos) {
+                    Some(id) => {
+                        let base = crate::block_states::state_of(id);
+                        let name = crate::worldgen::block_name(id);
+                        match w.crops.age_at(pos) {
+                            Some(age) => format!(
+                                "{}[age={}] state={}",
+                                name,
+                                age,
+                                base + age as u32
+                            ),
+                            None => format!("{} state={}", name, base),
+                        }
+                    }
+                    None => "outside the world".into(),
+                };
+            }
             if head == "getblock" {
                 // `Level#getBlock` loads the chunk on demand, so this also
                 // exercises the E65 read path from the region file.
@@ -2729,6 +2764,19 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         }
                         ("naturalRegeneration", None) => {
                             lines.push(format!("naturalRegeneration = {}", w.natural_regen));
+                        }
+                        // E96: `gamerule randomTickSpeed <n>` — 作物生长采样次数/段。
+                        ("randomTickSpeed", _) => {
+                            if let Some(raw) = parts.get(2) {
+                                let speed = raw.parse::<u32>().unwrap_or(3);
+                                w.crops.random_tick_speed = speed;
+                                lines.push(format!("randomTickSpeed = {speed}"));
+                            } else {
+                                lines.push(format!(
+                                    "randomTickSpeed = {}",
+                                    w.crops.random_tick_speed
+                                ));
+                            }
                         }
                         ("", _) => lines.push(format!(
                             "naturalRegeneration = {} | difficulty = {}",

@@ -136,6 +136,14 @@ pub enum SupportRequirement {
     SoilBelow,
     /// Needs sand below: `CactusBlock.canSurvive`.
     SandBelow,
+    /// Needs a solid block on one of the four horizontal sides:
+    /// `WallTorchBlock.canSurvive` is
+    /// `canSupportCenter(level, pos.relative(state.getValue(FACING).getOpposite()), UP)`.
+    ///
+    /// Documented approximation: we do not store `facing` yet (E96 boundary), so
+    /// any solid horizontal neighbour counts. That can only *keep* a block that
+    /// vanilla would drop, never delete a valid one.
+    SideSolid,
 }
 
 /// Classify a registry name (with or without the `minecraft:` prefix).
@@ -146,6 +154,9 @@ pub fn support_requirement(name: &str) -> SupportRequirement {
         "torch" | "soul_torch" | "redstone_torch" | "redstone_wire" | "snow"
     ) {
         return SupportRequirement::SolidBelow;
+    }
+    if matches!(n, "wall_torch" | "soul_wall_torch" | "redstone_wall_torch") {
+        return SupportRequirement::SideSolid;
     }
     if n.ends_with("_pressure_plate")
         || n.ends_with("_carpet")
@@ -216,6 +227,17 @@ mod support_tests {
             support_requirement("minecraft:oak_pressure_plate"),
             SupportRequirement::SolidBelow
         );
+    }
+
+    #[test]
+    fn wall_torches_need_a_solid_side() {
+        assert_eq!(support_requirement("wall_torch"), SupportRequirement::SideSolid);
+        assert_eq!(
+            support_requirement("minecraft:soul_wall_torch"),
+            SupportRequirement::SideSolid
+        );
+        // The vertical form is a different shape and must stay SolidBelow.
+        assert_eq!(support_requirement("torch"), SupportRequirement::SolidBelow);
     }
 
     #[test]

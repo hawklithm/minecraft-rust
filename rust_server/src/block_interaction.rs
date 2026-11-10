@@ -269,11 +269,17 @@ pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
 
 /// CB 9 `block_update`: `[BlockPos raw 8B BE long][varint block id]`.
 pub fn encode_block_update(pos: Pos, block_id: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_block_pos(&mut out, pos);
     // E87 (M4-1): 线上是 `Block.BLOCK_STATE_REGISTRY` 的 id（state），
     // 不是方块注册表 id —— 发 block id 会让多状态方块渲染错。
-    write_varint(&mut out, crate::block_states::state_of(block_id));
+    encode_block_update_state(pos, crate::block_states::state_of(block_id))
+}
+
+/// CB 5 with an explicit wire state id (E96: crops carry an `age` property that
+/// the world stores out-of-band, so the caller resolves the state itself).
+pub fn encode_block_update_state(pos: Pos, state_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_block_pos(&mut out, pos);
+    write_varint(&mut out, state_id);
     out
 }
 
@@ -429,6 +435,9 @@ pub struct BlockWorld {
     /// (`LevelTicks<BlockPos>`), driving `canSurvive` and later RandomTick /
     /// structure updates. Its own `ticks` counter is the game-time base.
     pub block_ticks: crate::block_ticks::BlockTicks,
+    /// E96 (M4-3): `RandomTick` crop state (age per position + the sections
+    /// that need sampling).
+    pub crops: crate::crop_growth::CropRuntime,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -533,6 +542,7 @@ impl BlockWorld {
             redstone: crate::redstone_runtime::RedstoneRuntime::new(seed),
             last_redstone_tick: None,
             block_ticks: crate::block_ticks::BlockTicks::new(),
+            crops: crate::crop_growth::CropRuntime::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1739,6 +1749,12 @@ impl BlockWorld {
         let (sx, sy, sz) = pos;
         self.block_ticks
             .schedule((sx, sy + 1, sz), 1, crate::block_ticks::TickPriority::Normal);
+        // E96: 作物登记/注销（`age` 从 0 开始；非作物则清掉旧 age）。
+        if crate::crop_growth::crop_index(id).is_some() {
+            self.crops.plant(pos);
+        } else {
+            self.crops.remove(pos);
+        }
         // E83: 放下（或挖掉）方块后，这一格与上方一格都要重新判重力。
         if is_gravity_block(block_name_of(id)) {
             self.gravity_queue.insert(pos);
@@ -1774,6 +1790,49 @@ impl BlockWorld {
         removed
     }
 
+    /// E96 (M4-3): the `RandomTick` pass. Vanilla rolls `randomTickSpeed`
+    /// positions per section; we sample only sections that contain a crop
+    /// (same per-crop probability shape, bounded cost) and grow it one age step
+    /// on a `1/26` roll (`getGrowthSpeed` pinned to `1.0F`).
+    ///
+    /// Returns `(pos, new wire state id)` for the CB 5 broadcast.
+    pub fn tick_random_ticks(&mut self) -> Vec<(Pos, u32)> {
+        let speed = self.crops.random_tick_speed.min(4096);
+        if speed == 0 || self.crops.sections.is_empty() {
+            return Vec::new();
+        }
+        let sections: Vec<(i32, i32, i32)> = self.crops.sections.iter().copied().collect();
+        let mut out = Vec::new();
+        for (sx, sy, sz) in sections {
+            for _ in 0..speed {
+                let rx = self.crops.next_u32();
+                let ry = self.crops.next_u32();
+                let rz = self.crops.next_u32();
+                let pos = (
+                    (sx << 4) + (rx % 16) as i32,
+                    (sy << 4) + (ry % 16) as i32,
+                    (sz << 4) + (rz % 16) as i32,
+                );
+                let Some(id) = self.block(pos) else { continue };
+                let Some(def) = crate::crop_growth::crop_def(id) else {
+                    continue;
+                };
+                if self.crops.next_u32() % 26 != 0 {
+                    continue;
+                }
+                let age = self.crops.age_at(pos).unwrap_or(0);
+                if age >= def.max_age {
+                    continue;
+                }
+                let new_age = age + 1;
+                self.crops.set_age(pos, new_age);
+                let state = crate::block_states::state_of(id) + new_age as u32;
+                out.push((pos, state));
+            }
+        }
+        out
+    }
+
     /// E95: `BlockState.canSurvive(LevelReader, BlockPos)`.
     pub fn can_survive(&self, id: u32, pos: Pos) -> bool {
         let name = block_name_of(id);
@@ -1790,6 +1849,12 @@ impl BlockWorld {
                 below.is_some_and(|b| {
                     matches!(block_name_of(b), "minecraft:sand" | "minecraft:red_sand")
                 })
+            }
+            crate::blocks::SupportRequirement::SideSolid => {
+                let (x, y, z) = pos;
+                [(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)]
+                    .iter()
+                    .any(|&side| self.block(side).is_some_and(crate::worldgen::is_solid))
             }
         }
     }

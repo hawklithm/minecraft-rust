@@ -84,6 +84,7 @@ mod movement_packets;
 mod simulation;
 mod block_interaction;
 mod block_ticks;
+mod crop_growth;
 mod block_states;
 mod block_states_data;
 mod vitals;
