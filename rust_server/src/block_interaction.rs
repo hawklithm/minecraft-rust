@@ -545,6 +545,9 @@ pub struct BlockWorld {
     /// `set_block_with_props` (RCON `setblock ...[k=v]`, later interactive
     /// placement) and drained once per game tick by the connection loop.
     pub prop_broadcast: Vec<(Pos, u32)>,
+    /// E103: item entities spawned this tick (support loss drops), waiting for
+    /// the CB 1 + CB 92 pair so clients see them immediately.
+    pub pending_item_spawns: Vec<u32>,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -652,6 +655,7 @@ impl BlockWorld {
             crops: crate::crop_growth::CropRuntime::new(),
             states: HashMap::new(),
             prop_broadcast: Vec::new(),
+            pending_item_spawns: Vec::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1909,6 +1913,11 @@ impl BlockWorld {
         std::mem::take(&mut self.prop_broadcast)
     }
 
+    /// E103: drain the item entities spawned this tick (CB 1 + CB 92 sources).
+    pub fn take_item_spawns(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_item_spawns)
+    }
+
     /// E97: the wire state id at `pos` — an explicit property override when set,
     /// otherwise the default state plus the out-of-band crop `age` (E96).
     pub fn state_at(&self, pos: Pos) -> u32 {
@@ -1970,6 +1979,7 @@ impl BlockWorld {
                                     on_ground: false,
                                 },
                             );
+                            self.pending_item_spawns.push(entity_id);
                         }
                     }
                 }

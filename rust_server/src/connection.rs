@@ -1203,6 +1203,31 @@ async fn configuration_stage(
                         crate::block_interaction::encode_block_update_state(pos, state_id);
                     let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
                 }
+                // E103: item entities spawned this tick (support loss drops) get
+                // CB 1 + CB 92 immediately; otherwise the client only notices
+                // them on the next entity sync.
+                let spawned: Vec<(Vec<u8>, Vec<u8>)> = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let ids = w.take_item_spawns();
+                    ids.into_iter()
+                        .filter_map(|id| {
+                            w.dropped_items.get(&id).map(|it| {
+                                (
+                                    crate::block_interaction::encode_item_entity_add(
+                                        id, it.pos.0, it.pos.1, it.pos.2,
+                                    ),
+                                    crate::block_interaction::encode_item_entity_data(
+                                        id, it.item, it.count,
+                                    ),
+                                )
+                            })
+                        })
+                        .collect()
+                };
+                for (add, data) in spawned {
+                    let _ = conn.write_packet_plain(CB_ADD_ENTITY, &add).await;
+                    let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &data).await;
+                }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
