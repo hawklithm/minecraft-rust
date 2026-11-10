@@ -3050,6 +3050,47 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             }
             lines.join("; ")
         }
+        // E102: inspect the dropped-item entities (used by the canSurvive probe
+        // to prove a block that lost its support actually drops its loot).
+        "items" => {
+            let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.dropped_items.is_empty() {
+                return "no dropped items".into();
+            }
+            let mut lines: Vec<String> = w
+                .dropped_items
+                .values()
+                .map(|it| {
+                    let name = crate::items::item_registry()
+                        .name_of(it.item as usize)
+                        .unwrap_or("?");
+                    format!(
+                        "#{} {} x{} at {:.1} {:.1} {:.1}",
+                        it.entity_id, name, it.count, it.pos.0, it.pos.1, it.pos.2
+                    )
+                })
+                .collect();
+            lines.sort();
+            lines.join("\n")
+        }
+        // E102: switch the hotbar selection (SB 9 `set_carried_item` without a
+        // client round-trip). Probes need it because dropped loot can occupy
+        // slot 0 before they hand the player a specific item.
+        "select" => {
+            let slot: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.inventories.is_empty() {
+                return "No player is online".into();
+            }
+            let mut n = 0;
+            for inv in w.inventories.values_mut() {
+                if inv.set_selected(slot) {
+                    n += 1;
+                }
+                inv.bump_state();
+            }
+            format!("selected slot {slot} for {n} player(s)")
+        }
         "give" => {
             let name = parts.get(1).copied().unwrap_or("");
             let count: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);

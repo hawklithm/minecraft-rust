@@ -145,6 +145,18 @@ fn dir_normal(dir: u8) -> Pos {
 }
 
 /// E99: `Direction` name used by state properties (`facing`/`axis`/...).
+/// E102: the item a `*_wall_*` block drops (`wall_torch` → `torch`,
+/// `oak_wall_sign` → `oak_sign`). The wall forms have no item of their own.
+fn bare_block_form(block_name: &str) -> String {
+    if let Some(rest) = block_name.strip_prefix("wall_") {
+        rest.to_string()
+    } else if let Some((head, tail)) = block_name.split_once("_wall_") {
+        format!("{head}_{tail}")
+    } else {
+        block_name.to_string()
+    }
+}
+
 fn dir_name(dir: u8) -> Option<&'static str> {
     match dir {
         DIR_DOWN => Some("down"),
@@ -1924,9 +1936,43 @@ impl BlockWorld {
             if id == 0 || self.can_survive(id, pos) {
                 continue;
             }
-            // `Level.removeBlock` — the drop itself is a documented boundary
-            // (E95 keeps the removal + CB 8 broadcast, no item entity yet).
+            // `Level.removeBlock` — the block is gone, so its loot must not
+            // vanish with it.
             if self.set_block(pos, 0) {
+                // E102: `Block#dropResources(state, level, pos)` with the default
+                // parameters (no silk touch, harvestable). Blocks whose loot
+                // table is not modelled fall back to "drops itself", which is
+                // exactly right for torches/plants/saplings — and the wall form
+                // drops its standing counterpart (`wall_torch` → `torch`).
+                let name = block_name_of(id);
+                let drops: Vec<(String, u32)> = match block_drops(name, false, true) {
+                    Some(v) => v.into_iter().map(|d| (d.item.to_string(), d.count)).collect(),
+                    None if !matches!(name, "air" | "water" | "lava" | "bedrock") => {
+                        vec![(bare_block_form(name), 1)]
+                    }
+                    None => Vec::new(),
+                };
+                if !drops.is_empty() {
+                    let (bx, by, bz) = pos;
+                    let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
+                    for (item_name, count) in drops {
+                        let entity_id = self.take_entity_id();
+                        if let Some(item_id) = item_id_of(&item_name) {
+                            self.dropped_items.insert(
+                                entity_id,
+                                crate::inventory::DroppedItem {
+                                    entity_id,
+                                    pos: stack_pos,
+                                    age: 0,
+                                    item: item_id as u32,
+                                    count,
+                                    vy: 0.0,
+                                    on_ground: false,
+                                },
+                            );
+                        }
+                    }
+                }
                 removed.push((pos, id));
             }
         }
@@ -4145,6 +4191,19 @@ mod e71_tests {
             crate::items::item_registry().id_of("wall_torch").is_none(),
             "wall_torch must not be an item"
         );
+    }
+
+    #[test]
+    fn wall_forms_drop_their_standing_counterpart() {
+        assert_eq!(bare_block_form("wall_torch"), "torch");
+        assert_eq!(bare_block_form("soul_wall_torch"), "soul_torch");
+        assert_eq!(bare_block_form("redstone_wall_torch"), "redstone_torch");
+        assert_eq!(bare_block_form("oak_wall_sign"), "oak_sign");
+        assert_eq!(bare_block_form("oak_wall_hanging_sign"), "oak_hanging_sign");
+        assert_eq!(bare_block_form("white_wall_banner"), "white_banner");
+        // Blocks that are not a wall form are returned untouched.
+        assert_eq!(bare_block_form("torch"), "torch");
+        assert_eq!(bare_block_form("short_grass"), "short_grass");
     }
 
     #[test]
