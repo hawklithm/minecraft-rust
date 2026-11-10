@@ -60,6 +60,21 @@ def main():
     ]
     for index, name, _state, count in rows:
         lines.append("    %d, // %s" % (count, name.split(":")[-1]))
+    lines += [
+        "];",
+        "",
+        "/// First state id of each block (running sum of `STATE_COUNT`).",
+        "///",
+        "/// E101: `state id = STATE_BASE[block] + cartesian_index`. Do **not** use",
+        "/// `DEFAULT_STATE` as the base — 677 of the 884 multi-state blocks have",
+        "/// their default state at a non-zero index (e.g. `oak_stairs`: base 5463,",
+        "/// default 5474, defaultIndex 11).",
+        "pub const STATE_BASE: [u32; %d] = [" % len(rows),
+    ]
+    running = 0
+    for index, name, _state, count in rows:
+        lines.append("    %d, // %d %s" % (running, index, name.split(":")[-1]))
+        running += count
     lines += ["];", ""]
     with open(OUT, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))

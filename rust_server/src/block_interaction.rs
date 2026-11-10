@@ -162,13 +162,51 @@ fn dir_name(dir: u8) -> Option<&'static str> {
 /// 原版里 `wall_torch` **不是独立物品**（26.3 物品注册表只有 1658 项，无此项），
 /// `Items.TORCH` 是 `StandingAndWallBlockItem`，放置时由
 /// `getPlacementState` 优先尝试 `Blocks.WALL_TORCH`。
-fn wall_variant(block_name: &str) -> Option<&'static str> {
-    match block_name {
-        "torch" => Some("wall_torch"),
-        "soul_torch" => Some("soul_wall_torch"),
-        "redstone_torch" => Some("redstone_wall_torch"),
-        _ => None,
+fn wall_variant_id(block_name: &str) -> Option<u32> {
+    let wall: String = match block_name {
+        "torch" => "wall_torch".into(),
+        "soul_torch" => "soul_wall_torch".into(),
+        "redstone_torch" => "redstone_wall_torch".into(),
+        _ => {
+            // `*_wall_sign` / `*_wall_hanging_sign` / `*_wall_banner` *are* the
+            // wall form already.
+            if block_name.contains("_wall_") {
+                return None;
+            }
+            if let Some(base) = block_name.strip_suffix("_hanging_sign") {
+                format!("{base}_wall_hanging_sign")
+            } else if let Some(base) = block_name.strip_suffix("_sign") {
+                format!("{base}_wall_sign")
+            } else if let Some(base) = block_name.strip_suffix("_banner") {
+                format!("{base}_wall_banner")
+            } else {
+                return None;
+            }
+        }
+    };
+    crate::worldgen::block_id(&wall)
+}
+
+/// E101: fill in the properties the placement rule did not decide, using the
+/// block's **default state** values.
+///
+/// `wall_sign` / `wall_hanging_sign` carry `facing` + `waterlogged`, but the
+/// facing rule only supplies `facing`; without this the state lookup would fall
+/// back to the default state and silently lose the facing.
+fn complete_props(
+    block_id: u32,
+    mut props: Vec<(&'static str, &'static str)>,
+) -> Vec<(&'static str, &'static str)> {
+    if let Some((_, defaults)) =
+        crate::state_props::state_values(crate::block_states::state_of(block_id))
+    {
+        for (name, value) in defaults {
+            if !props.iter().any(|(n, _)| *n == name) {
+                props.push((name, value));
+            }
+        }
     }
+    props
 }
 
 /// E99: `getStateForPlacement` 的属性推导。
@@ -2869,18 +2907,21 @@ impl PlayerInteraction {
             hit.direction,
             DIR_NORTH | DIR_SOUTH | DIR_WEST | DIR_EAST
         );
-        if let Some(wall_name) = wall_variant(block_name) {
-            // Only when the torch lands beside the clicked (solid) block.
+        if let Some(wall_id) = wall_variant_id(block_name) {
+            // Only when it lands beside the clicked (solid) block.
             if horizontal && target != hit.pos {
-                if let (Some(wid), Some(facing)) =
-                    (block_registry().id_of(wall_name), dir_name(hit.direction))
-                {
-                    place_id = wid as u32;
+                if let Some(facing) = dir_name(hit.direction) {
+                    place_id = wall_id;
                     props.push(("facing", facing));
                 }
             }
         } else {
             props = placement_props(block_name, hit.direction);
+        }
+        // Only blocks that need properties take the state-aware path; ordinary
+        // placement keeps the immediate `Effect::BlockUpdate` (no extra tick).
+        if !props.is_empty() {
+            props = complete_props(place_id, props);
         }
         let placed = if props.is_empty() {
             world.set_block(target, place_id)
@@ -4059,14 +4100,38 @@ mod e71_tests {
 
     // ---- E100: `StandingAndWallBlockItem` -----------------------------------
 
+    fn block_name_of_id(id: u32) -> String {
+        crate::worldgen::block_name(id)
+    }
+
     #[test]
     fn torches_map_to_their_wall_variant() {
-        assert_eq!(wall_variant("torch"), Some("wall_torch"));
-        assert_eq!(wall_variant("soul_torch"), Some("soul_wall_torch"));
-        assert_eq!(wall_variant("redstone_torch"), Some("redstone_wall_torch"));
+        for (held, wall) in [
+            ("torch", "wall_torch"),
+            ("soul_torch", "soul_wall_torch"),
+            ("redstone_torch", "redstone_wall_torch"),
+        ] {
+            let id = wall_variant_id(held).unwrap_or_else(|| panic!("{held}"));
+            assert_eq!(block_name_of_id(id), format!("minecraft:{wall}"));
+        }
         // Not a standing/wall item.
-        assert_eq!(wall_variant("wheel"), None);
-        assert_eq!(wall_variant("stone"), None);
+        assert_eq!(wall_variant_id("wheel"), None);
+        assert_eq!(wall_variant_id("stone"), None);
+    }
+
+    #[test]
+    fn signs_and_banners_map_to_their_wall_variant() {
+        for (held, wall) in [
+            ("oak_sign", "oak_wall_sign"),
+            ("oak_hanging_sign", "oak_wall_hanging_sign"),
+            ("white_banner", "white_wall_banner"),
+        ] {
+            let id = wall_variant_id(held).unwrap_or_else(|| panic!("{held}"));
+            assert_eq!(block_name_of_id(id), format!("minecraft:{wall}"));
+        }
+        // Already the wall form -> no further derivation.
+        assert_eq!(wall_variant_id("oak_wall_sign"), None);
+        assert_eq!(wall_variant_id("white_wall_banner"), None);
     }
 
     #[test]
@@ -4080,6 +4145,19 @@ mod e71_tests {
             crate::items::item_registry().id_of("wall_torch").is_none(),
             "wall_torch must not be an item"
         );
+    }
+
+    #[test]
+    fn complete_props_fills_the_waterlogged_default() {
+        let sign = block_registry().id_of("oak_wall_sign").expect("oak_wall_sign") as u32;
+        let filled = complete_props(sign, vec![("facing", "east")]);
+        // `oak_wall_sign` = facing + waterlogged; the default is `false`.
+        assert_eq!(filled.len(), 2, "{filled:?}");
+        assert!(filled.contains(&("facing", "east")), "{filled:?}");
+        assert!(filled.contains(&("waterlogged", "false")), "{filled:?}");
+        // And that combination resolves to a real, non-default state.
+        let state = crate::state_props::state_id(sign, &filled).expect("state id");
+        assert_eq!(crate::state_props::state_value(state, "facing"), Some("east"));
     }
 
     #[test]

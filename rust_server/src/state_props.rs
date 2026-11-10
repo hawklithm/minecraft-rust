@@ -109,6 +109,17 @@ pub fn prop_index(def: &BlockProps, props: &[(&str, &str)]) -> Option<u32> {
     Some(index)
 }
 
+/// E101: first state id of `block_id` (running sum of `STATE_COUNT`).
+///
+/// This is **not** `state_of(block)`: 677 of the 884 multi-state blocks have
+/// their default state at a non-zero cartesian index (`oak_stairs`: base 5463,
+/// default 5474 → defaultIndex 11; `oak_wall_sign`: base 7415, default 7416).
+pub fn base_state(block_id: u32) -> Option<u32> {
+    crate::block_states_data::STATE_BASE
+        .get(block_id as usize)
+        .copied()
+}
+
 /// `(block, props)` → wire state id. `props` must cover **every** property of
 /// the block; otherwise the default state is used (`state_of(block)`).
 pub fn state_id(block_id: u32, props: &[(&str, &str)]) -> Option<u32> {
@@ -117,7 +128,7 @@ pub fn state_id(block_id: u32, props: &[(&str, &str)]) -> Option<u32> {
         return None;
     }
     let index = prop_index(def, props)?;
-    Some(crate::block_states::state_of(block_id) + index)
+    Some(base_state(block_id)? + index)
 }
 
 /// `(block, props)` → wire state id, falling back to the default state when the
@@ -130,7 +141,7 @@ pub fn state_id_or_default(block_id: u32, props: &[(&str, &str)]) -> u32 {
 pub fn state_values(state_id: u32) -> Option<(&'static str, Vec<(&'static str, &'static str)>)> {
     let block_id = crate::block_states::block_of_state(state_id)?;
     let def = block_props(block_id)?;
-    let base = crate::block_states::state_of(block_id);
+    let base = base_state(block_id)?;
     let mut idx = state_id.checked_sub(base)?;
     let mut pairs: Vec<(&'static str, &'static str)> = Vec::with_capacity(def.props.len());
     for (name, values) in def.props.iter().rev() {
@@ -167,6 +178,55 @@ mod tests {
         assert_eq!(state_id(b, &[("facing", "east")]), Some(4930));
         // The default state (no props) is the same as `state_of`.
         assert_eq!(crate::block_states::state_of(b), 4927);
+    }
+
+    #[test]
+    fn base_is_the_running_sum_not_the_default_state() {
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak_stairs");
+        // base 5463, default 5474 (defaultIndex 11).
+        assert_eq!(base_state(stairs), Some(5463));
+        assert_eq!(crate::block_states::state_of(stairs), 5474);
+        // The default property combination must land back on the default state.
+        assert_eq!(
+            state_id(
+                stairs,
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("shape", "straight"),
+                    ("waterlogged", "false"),
+                ]
+            ),
+            Some(5474)
+        );
+        // And a distinct combination moves off it.
+        assert_eq!(
+            state_id(
+                stairs,
+                &[
+                    ("facing", "north"),
+                    ("half", "top"),
+                    ("shape", "straight"),
+                    ("waterlogged", "true"),
+                ]
+            ),
+            Some(5463)
+        );
+    }
+
+    #[test]
+    fn wall_signs_land_on_the_dumped_ids() {
+        let sign = crate::worldgen::block_id("oak_wall_sign").expect("oak_wall_sign");
+        // base 7415, default (north, waterlogged=false) = 7416.
+        assert_eq!(base_state(sign), Some(7415));
+        assert_eq!(
+            state_id(sign, &[("facing", "north"), ("waterlogged", "false")]),
+            Some(7416)
+        );
+        assert_eq!(
+            state_id(sign, &[("facing", "north"), ("waterlogged", "true")]),
+            Some(7415)
+        );
     }
 
     #[test]
