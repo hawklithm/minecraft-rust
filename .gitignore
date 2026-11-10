@@ -22,6 +22,14 @@ bundler-test/
 
 # third-party reference clone (local, ~28MB; PommeMC/Pomme-Client GPL-3.0)
 work/pomme/
+# E94: vanilla 26.3 client runtime (libraries extracted from server.jar +
+# downloaded LWJGL/icu4j; ~80 MB) and its game dir (logs/saves/options)
+work/mc-client-libs/
+work/mc-client-run/
+# E94: javap scratch classes + launcher build output
+work/client-main/
+work/mc-launcher/*.class
+
 # regenerable client-side test/build artifacts
 work/chunk_wire.bin
 work/c3_2_*.log

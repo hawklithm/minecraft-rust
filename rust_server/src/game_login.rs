@@ -99,8 +99,11 @@ pub fn encode_common_player_spawn_info(
         }
         None => write_bool(&mut c, false),
     }
-    write_i32(&mut c, 0); // portalCooldown
-    write_i32(&mut c, 64); // seaLevel
+    // E94/T2: both are `ByteBufCodecs.VAR_INT`, NOT 4-byte ints. Writing i32
+    // here produced exactly 6 extra bytes (3+3) and the vanilla client
+    // rejected CB 50 with "found 6 bytes extra whilst reading login".
+    p::write_varint(&mut c, 0); // portalCooldown
+    p::write_varint(&mut c, 64); // seaLevel
     c
 }
 

@@ -68,15 +68,27 @@ fn read_uuid(buf: &[u8], off: &mut usize) -> (u64, u64) {
 }
 
 /// ByteBufCodecs.idMapper enum set: [varint count][count × varint id].
+/// E94/T2: `FriendlyByteBuf.writeEnumSet` (L113-120) writes a **fixed-size
+/// bit set** — one byte per 8 enum constants — not `count + ordinals`.
+/// `PlayerInfoUpdatePacket.Action` has 8 constants, so the whole set is one
+/// byte (`0xFF`). The old encoding was 9 bytes and shifted every entry.
+pub const PLAYER_INFO_ACTIONS: usize = 8;
+
 pub fn write_enum_set(buf: &mut Vec<u8>, ids: &[u32]) {
-    write_varint(buf, ids.len() as u32);
-    for id in ids {
-        write_varint(buf, *id);
+    let mut mask = 0u8;
+    for &id in ids {
+        if (id as usize) < PLAYER_INFO_ACTIONS && id < 8 {
+            mask |= 1 << id;
+        }
     }
+    buf.push(mask);
 }
 pub fn read_enum_set(buf: &[u8], off: &mut usize) -> Vec<u32> {
-    let n = read_varint(buf, off) as usize;
-    (0..n).map(|_| read_varint(buf, off)).collect()
+    let mask = buf[*off];
+    *off += 1;
+    (0..PLAYER_INFO_ACTIONS as u32)
+        .filter(|i| mask & (1 << i) != 0)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +235,12 @@ pub struct PlayerEntryData {
 /// or None.
 pub fn encode_player_info_update(entries: &[(u64, u64, &PlayerProfile, PlayerEntryData, Option<&str>)]) -> Vec<u8> {
     let mut out = Vec::new();
-    write_enum_set(&mut out, &[0, 2, 3, 4, 5, 6, 7]);
+    // E94/T2: `createPlayerInitializing` = ADD_PLAYER(0), INITIALIZE_CHAT(1),
+    // UPDATE_GAME_MODE(2), UPDATE_LISTED(3), UPDATE_LATENCY(4),
+    // UPDATE_DISPLAY_NAME(5), UPDATE_HAT(6), UPDATE_LIST_ORDER(7).
+    // Missing action 1 shifted every following field and made the vanilla
+    // client read 37 bytes past the end of CB 71.
+    write_enum_set(&mut out, &[0, 1, 2, 3, 4, 5, 6, 7]);
     write_varint(&mut out, entries.len() as u32);
     for (msb, lsb, profile, data, display_name) in entries {
         write_uuid(&mut out, *msb, *lsb);
@@ -235,7 +252,9 @@ pub fn encode_player_info_update(entries: &[(u64, u64, &PlayerProfile, PlayerEnt
             write_identifier(&mut out, pval);
             buf_write_nullable_signature(&mut out, psig.as_deref());
         }
-        // UPDATE_GAME_MODE / LISTED / LATENCY / DISPLAY_NAME / LIST_ORDER / HAT
+        // INITIALIZE_CHAT: Optional<RemoteChatSession.Data> = null.
+        out.push(0);
+        // UPDATE_GAME_MODE / LISTED / LATENCY / DISPLAY_NAME / HAT / LIST_ORDER
         write_varint(&mut out, data.game_mode);
         write_bool(&mut out, data.listed);
         write_varint(&mut out, data.latency);
@@ -243,8 +262,8 @@ pub fn encode_player_info_update(entries: &[(u64, u64, &PlayerProfile, PlayerEnt
         if let Some(dn) = display_name {
             write_identifier(&mut out, dn);
         }
-        write_varint(&mut out, data.list_order);
-        write_bool(&mut out, data.show_hat);
+        write_bool(&mut out, data.show_hat);      // 6 UPDATE_HAT
+        write_varint(&mut out, data.list_order);  // 7 UPDATE_LIST_ORDER
     }
     out
 }
@@ -260,7 +279,7 @@ fn buf_write_nullable_signature(buf: &mut Vec<u8>, sig: Option<&str>) {
 /// field order as the encoder.
 pub fn decode_player_info_update(buf: &[u8], off: &mut usize) -> Vec<(u64, u64, PlayerProfile, PlayerEntryData, Option<String>)> {
     let actions = read_enum_set(buf, off);
-    assert_eq!(actions, vec![0, 2, 3, 4, 5, 6, 7], "unexpected action set");
+    assert_eq!(actions, vec![0, 1, 2, 3, 4, 5, 6, 7], "unexpected action set");
     let n = read_varint(buf, off) as usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -274,12 +293,14 @@ pub fn decode_player_info_update(buf: &[u8], off: &mut usize) -> Vec<(u64, u64, 
             let psig = if read_bool(buf, off) { Some(read_identifier(buf, off)) } else { None };
             properties.push((pname, pval, psig));
         }
+        // INITIALIZE_CHAT: Optional<RemoteChatSession.Data> = null.
+        assert!(!read_bool(buf, off), "chat session must be absent");
         let game_mode = read_varint(buf, off);
         let listed = read_bool(buf, off);
         let latency = read_varint(buf, off);
         let display_name = if read_bool(buf, off) { Some(read_identifier(buf, off)) } else { None };
-        let list_order = read_varint(buf, off);
         let show_hat = read_bool(buf, off);
+        let list_order = read_varint(buf, off);
         out.push((msb, lsb, PlayerProfile { name, properties }, PlayerEntryData { game_mode, listed, latency, list_order, show_hat }, display_name));
     }
     out
@@ -414,8 +435,8 @@ mod tests {
     fn enum_set_layout() {
         let mut buf = Vec::new();
         write_enum_set(&mut buf, &[0, 2, 3, 4, 5, 6, 7]);
-        // varint 7 then seven varints
-        assert_eq!(buf, vec![7u8, 0, 2, 3, 4, 5, 6, 7]);
+        // Fixed bit set: bits 0,2,3,4,5,6,7 -> 0b1111_1101.
+        assert_eq!(buf, vec![0xFDu8]);
         let mut off = 0;
         assert_eq!(read_enum_set(&buf, &mut off), vec![0, 2, 3, 4, 5, 6, 7]);
     }
