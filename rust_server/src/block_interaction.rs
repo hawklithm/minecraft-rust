@@ -1812,11 +1812,55 @@ impl BlockWorld {
     ) -> Vec<(i32, i32, crate::chunk_packet::LightUpdateData)> {
         use crate::chunk_packet::LightUpdateData;
         use crate::worldgen::SECTION_COUNT;
-        let dirty: Vec<(i32, i32)> = std::mem::take(&mut self.light_dirty).into_iter().collect();
+        let dirty: std::collections::BTreeSet<(i32, i32)> =
+            std::mem::take(&mut self.light_dirty);
+
+        // E93 (M4-4 follow-up): solve a 3x3 region whenever all nine chunks
+        // are loaded, so block light crosses chunk borders instead of being
+        // cut off (E91's documented limitation). At the view edge fall back
+        // to the single-chunk solver. Overlapping dirty regions are merged
+        // by chunk coordinate so each chunk is solved once.
+        let mut solved: std::collections::BTreeMap<(i32, i32), Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for &(cx, cz) in &dirty {
+            if let Some(results) = crate::light_engine::solve_region((cx, cz), &self.chunks) {
+                for (pos, field) in results {
+                    solved.insert(pos, field);
+                }
+            } else if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+                solved.insert((cx, cz), crate::light_engine::solve(&chunk.sections));
+            }
+        }
+
+        // Emit the dirty (centre) chunks first: probes expect the packet for
+        // the chunk they just edited, not an alphabetically earlier neighbour.
+        let mut order: Vec<(i32, i32)> = dirty.iter().copied().collect();
+        for pos in solved.keys() {
+            if !dirty.contains(pos) {
+                order.push(*pos);
+            }
+        }
+
         let mut out = Vec::new();
-        for (cx, cz) in dirty {
-            let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else { continue };
-            crate::light_engine::recompute(&mut chunk.sections);
+        for pos in order {
+            let Some(field) = solved.get(&pos) else { continue };
+            let Some(chunk) = self.chunks.get_mut(&pos) else { continue };
+            let before: Vec<Vec<i8>> = chunk
+                .sections
+                .iter()
+                .map(|s| s.block_light.data.clone())
+                .collect();
+            crate::light_engine::apply_to_sections(&mut chunk.sections, field);
+            // Only send CB 49 for chunks whose light field really changed —
+            // a 3x3 solve touches nine chunks but usually only one differs.
+            let changed = chunk
+                .sections
+                .iter()
+                .zip(before.iter())
+                .any(|(s, b)| s.block_light.data != *b);
+            if !changed {
+                continue;
+            }
             let mut block_y_mask = 0u64;
             let mut empty_block_y_mask = 0u64;
             let mut block_updates = Vec::new();
@@ -1831,8 +1875,8 @@ impl BlockWorld {
             debug_assert_eq!(block_updates.len(), block_y_mask.count_ones() as usize);
             debug_assert_eq!(block_y_mask | empty_block_y_mask, (1u64 << SECTION_COUNT) - 1);
             out.push((
-                cx,
-                cz,
+                pos.0,
+                pos.1,
                 LightUpdateData {
                     sky_y_mask: 0,
                     block_y_mask,

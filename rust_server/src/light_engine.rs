@@ -194,6 +194,121 @@ pub fn recompute(sections: &mut [WorldSection]) {
     apply_to_sections(sections, &light);
 }
 
+// ---- E93: cross-chunk (3x3 region) propagation ----------------------------
+
+const REGION_CHUNKS: usize = 3;
+const REGION_WIDTH: usize = REGION_CHUNKS * WIDTH; // 48 blocks per axis
+const REGION_CELLS: usize = REGION_WIDTH * REGION_WIDTH * WORLD_CELLS_Y;
+
+#[inline]
+fn region_index(x: usize, y: usize, z: usize) -> usize {
+    (y * REGION_WIDTH + z) * REGION_WIDTH + x
+}
+
+/// Solve the block-light field of a **3x3 chunk region** at once, so light
+/// crosses chunk borders instead of being cut off at them (E91's documented
+/// limitation).  Returns solved fields in the per-chunk `cell_index` layout
+/// for each of the nine chunks, or `None` when any neighbour is not loaded
+/// (the caller then falls back to `solve()`).
+///
+/// Evidence: `BlockLightEngine.propagateIncrease` walks all six directions;
+/// `LayerLightEngine` operates on a section grid spanning neighbouring chunks,
+/// so a single-chunk solver can only ever be a bounded approximation.
+/// Generation still uses `recompute()` (neighbours are not generated yet);
+/// the runtime `BlockWorld::take_light_updates` uses this once the 3x3 view
+/// is loaded.  The chunk SHA stayed `949d5924…` because light lives in the
+/// light-data tail, not in the section buffer.
+pub fn solve_region(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+) -> Option<Vec<((i32, i32), Vec<u8>)>> {
+    let mut coords = Vec::with_capacity(REGION_CHUNKS * REGION_CHUNKS);
+    for dz in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let pos = (center.0 + dx, center.1 + dz);
+            if !chunks.contains_key(&pos) {
+                return None;
+            }
+            coords.push(pos);
+        }
+    }
+
+    let mut ids = vec![crate::worldgen::AIR; REGION_CELLS];
+    let mut light = vec![0u8; REGION_CELLS];
+    for &pos in &coords {
+        let chunk = &chunks[&pos];
+        let ox = ((pos.0 - (center.0 - 1)) as usize) * WIDTH;
+        let oz = ((pos.1 - (center.1 - 1)) as usize) * WIDTH;
+        for gy in 0..WORLD_CELLS_Y {
+            let section = &chunk.sections[gy / SECTION_HEIGHT];
+            let sy = gy % SECTION_HEIGHT;
+            for lz in 0..WIDTH {
+                for lx in 0..WIDTH {
+                    ids[region_index(ox + lx, gy, oz + lz)] =
+                        section.blocks[(sy << 8) | (lz << 4) | lx];
+                }
+            }
+        }
+    }
+
+    // Same level-descending bucket BFS as `solve`, but over the whole region.
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
+    for (i, &id) in ids.iter().enumerate() {
+        let emission = emission_for_block(id);
+        if emission > 0 {
+            light[i] = emission;
+            buckets[emission as usize].push(i);
+        }
+    }
+    for level in (1..=15usize).rev() {
+        let queue = std::mem::take(&mut buckets[level]);
+        for idx in queue {
+            if light[idx] != level as u8 {
+                continue;
+            }
+            let x = idx % REGION_WIDTH;
+            let rest = idx / REGION_WIDTH;
+            let z = rest % REGION_WIDTH;
+            let gy = rest / REGION_WIDTH;
+            let mut visit = |nx: usize, ny: usize, nz: usize,
+                             light: &mut Vec<u8>, buckets: &mut Vec<Vec<usize>>| {
+                let nidx = region_index(nx, ny, nz);
+                let opacity = opacity_for_block(ids[nidx]);
+                let new_level = (level as u8).saturating_sub(opacity);
+                if new_level > light[nidx] {
+                    light[nidx] = new_level;
+                    if new_level > 1 {
+                        buckets[new_level as usize].push(nidx);
+                    }
+                }
+            };
+            if x > 0 { visit(x - 1, gy, z, &mut light, &mut buckets); }
+            if x + 1 < REGION_WIDTH { visit(x + 1, gy, z, &mut light, &mut buckets); }
+            if z > 0 { visit(x, gy, z - 1, &mut light, &mut buckets); }
+            if z + 1 < REGION_WIDTH { visit(x, gy, z + 1, &mut light, &mut buckets); }
+            if gy > 0 { visit(x, gy - 1, z, &mut light, &mut buckets); }
+            if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
+        }
+    }
+
+    let mut out = Vec::with_capacity(coords.len());
+    for pos in coords {
+        let ox = ((pos.0 - (center.0 - 1)) as usize) * WIDTH;
+        let oz = ((pos.1 - (center.1 - 1)) as usize) * WIDTH;
+        let mut field = vec![0u8; CELLS];
+        for gy in 0..WORLD_CELLS_Y {
+            for lz in 0..WIDTH {
+                for lx in 0..WIDTH {
+                    field[cell_index(lx, gy, lz)] =
+                        light[region_index(ox + lx, gy, oz + lz)];
+                }
+            }
+        }
+        out.push((pos, field));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +419,89 @@ mod tests {
         assert_eq!(at(&light, 0, 1, 8), 14);
         // No panic / no wrap to the opposite border.
         assert_eq!(at(&light, 15, 0, 8), 0);
+    }
+
+    fn world_chunk(x: i32, z: i32) -> crate::worldgen::WorldChunk {
+        crate::worldgen::WorldChunk {
+            x, z,
+            seed: 42,
+            sections: empty_column(),
+            heightmaps: Vec::new(),
+            block_entities: Vec::new(),
+        }
+    }
+
+    fn region() -> std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk> {
+        let mut m = std::collections::HashMap::new();
+        for dx in -1..=1i32 {
+            for dz in -1..=1i32 {
+                m.insert((dx, dz), world_chunk(dx, dz));
+            }
+        }
+        m
+    }
+
+    fn region_field<'a>(
+        results: &'a [((i32, i32), Vec<u8>)],
+        pos: (i32, i32),
+    ) -> &'a Vec<u8> {
+        &results.iter().find(|(p, _)| *p == pos).unwrap().1
+    }
+
+    #[test]
+    fn solve_region_needs_all_nine_neighbours() {
+        let mut one = std::collections::HashMap::new();
+        one.insert((0, 0), world_chunk(0, 0));
+        assert!(solve_region((0, 0), &one).is_none());
+        let full = region();
+        assert!(solve_region((0, 0), &full).is_some());
+        assert!(solve_region((5, 5), &full).is_none());
+    }
+
+    #[test]
+    fn solve_region_propagates_across_the_chunk_border() {
+        let mut chunks = region();
+        let glowstone = worldgen::block_id("minecraft:glowstone").unwrap();
+        // A source on the +X edge of chunk (0,0) must light the -X edge of
+        // chunk (1,0). Single-chunk `solve` cannot see it at all.
+        let centre = chunks.get_mut(&(0, 0)).unwrap();
+        put(&mut centre.sections, 15, 100, 8, glowstone);
+        let single = solve(&chunks[&(1, 0)].sections);
+        assert_eq!(at(&single, 0, 100, 8), 0, "single-chunk solver sees no neighbour");
+
+        let results = solve_region((0, 0), &chunks).unwrap();
+        let neighbour = region_field(&results, (1, 0));
+        assert_eq!(at(neighbour, 0, 100, 8), 14, "15 - opacity(air)1 = 14");
+        assert_eq!(at(neighbour, 1, 100, 8), 13);
+        assert_eq!(at(region_field(&results, (0, 0)), 15, 100, 8), 15);
+    }
+
+    #[test]
+    fn solve_region_agrees_with_solve_when_light_cannot_reach_a_border() {
+        // brewing_stand emits 1, so its field dies one cell away: both
+        // solvers must agree exactly on the centre chunk.
+        let mut chunks = region();
+        let brew = worldgen::block_id("minecraft:brewing_stand").unwrap();
+        let centre = chunks.get_mut(&(0, 0)).unwrap();
+        put(&mut centre.sections, 8, 100, 8, brew);
+        let results = solve_region((0, 0), &chunks).unwrap();
+        assert_eq!(
+            region_field(&results, (0, 0)),
+            &solve(&chunks[&(0, 0)].sections)
+        );
+    }
+
+    #[test]
+    fn solve_region_does_not_wrap_at_the_region_edge() {
+        let mut chunks = region();
+        let glowstone = worldgen::block_id("minecraft:glowstone").unwrap();
+        let corner = chunks.get_mut(&(1, 1)).unwrap();
+        put(&mut corner.sections, 15, 100, 8, glowstone);
+        let results = solve_region((0, 0), &chunks).unwrap();
+        // (1,1) is the region's +X/+Z corner; its light must not wrap to the
+        // opposite corner chunk (-1,-1).
+        assert_eq!(at(region_field(&results, (-1, -1)), 0, 100, 8), 0);
+        assert_eq!(at(region_field(&results, (1, 1)), 15, 100, 8), 15);
     }
 
     #[test]

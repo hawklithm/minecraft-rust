@@ -100,6 +100,8 @@ pub struct SessionCounters {
     pub client_view_distance: i8,
     pub client_main_hand: u8,
     pub client_language_len: u32,
+    /// E93 (G1.7): SB 7 `chat_command` executions answered with CB 124.
+    pub chat_commands_executed: u32,
 }
 
 impl SessionCounters {

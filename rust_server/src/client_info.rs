@@ -211,6 +211,57 @@ pub fn decode_command_suggestions(
     Some((id, start, length, out))
 }
 
+// ---- E93 / G1.7: in-game chat commands -------------------------------------
+
+/// Decode SB 7 `chat_command` = `[stringUtf8 command]`
+/// (`ServerboundChatCommandPacket.write` L45-47).
+pub fn decode_chat_command(buf: &[u8]) -> Option<String> {
+    let mut off = 0usize;
+    let command = read_string_checked(buf, &mut off)?;
+    if command.len() > 256 {
+        return None; // CHAT_ONLY_STREAM_CODEC uses stringUtf8(256)
+    }
+    Some(command)
+}
+
+#[inline]
+fn read_java_utf_checked(buf: &[u8], off: &mut usize) -> Option<String> {
+    if !enough(buf, *off, 2) { return None; }
+    let len = u16::from_be_bytes([buf[*off], buf[*off + 1]]) as usize;
+    *off += 2;
+    if !enough(buf, *off, len) { return None; }
+    let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
+    *off += len;
+    Some(s)
+}
+
+/// Encode CB 124 `system_chat` = `[Component][bool overlay]`.
+///
+/// `ClientboundSystemChatPacket.STREAM_CODEC` L18-24 uses
+/// `ComponentSerialization.TRUSTED_STREAM_CODEC`; that codec is
+/// `Codec.either(Codec.STRING, ...)`, so the shortest legal Component is a
+/// plain NBT `TAG_String` (no root name) rather than a compound.
+/// `FriendlyByteBuf.writeNbt` writes `[type id][payload]` — exactly what
+/// `nbt::to_bytes_unnamed` does for compounds.
+pub fn encode_system_chat(text: &str, overlay: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(crate::nbt::TAG_STRING);
+    crate::nbt::write_java_utf(&mut out, text);
+    out.push(overlay as u8);
+    out
+}
+
+/// Decode CB 124 (unit tests + offline probes).
+pub fn decode_system_chat(buf: &[u8]) -> Option<(String, bool)> {
+    let mut off = 0usize;
+    if byte(buf, &mut off)? != crate::nbt::TAG_STRING {
+        return None;
+    }
+    let text = read_java_utf_checked(buf, &mut off)?;
+    let overlay = byte(buf, &mut off)? != 0;
+    Some((text, overlay))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +321,31 @@ mod tests {
         let (start, length, names) = suggestions_for("time set no");
         assert_eq!((start, length), (9, 2));
         assert!(names.is_empty()); // sub-command arguments are not root names
+    }
+
+    #[test]
+    fn chat_command_decodes_and_rejects_truncation() {
+        let mut buf = Vec::new();
+        p::write_string(&mut buf, "list");
+        assert_eq!(decode_chat_command(&buf), Some("list".into()));
+        assert_eq!(decode_chat_command(&[]), None);
+        assert_eq!(decode_chat_command(&[9, b'a', b'b']), None);
+    }
+
+    #[test]
+    fn system_chat_uses_a_plain_nbt_string_component() {
+        let wire = encode_system_chat("2 player(s) online", false);
+        assert_eq!(wire[0], 8, "TAG_String id");
+        assert_eq!(wire[1..3], [0, 18]); // u16 length of the ASCII text
+        assert_eq!(*wire.last().unwrap(), 0, "overlay = false");
+        assert_eq!(
+            decode_system_chat(&wire),
+            Some(("2 player(s) online".into(), false))
+        );
+        let overlay = encode_system_chat("hi", true);
+        assert_eq!(decode_system_chat(&overlay), Some(("hi".into(), true)));
+        assert_eq!(decode_system_chat(&[]), None);
+        assert_eq!(decode_system_chat(&[10, 0]), None); // TAG_Compound, unsupported here
     }
 
     #[test]

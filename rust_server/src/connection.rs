@@ -1755,6 +1755,21 @@ async fn configuration_stage(
                     let _ = conn.write_packet_plain(CB_COMMAND_SUGGESTIONS, &answer).await;
                 }
             }
+            // E93 (G1.7): `chat_command` (SB 7) -> execute through the same
+            // `run_command` surface RCON uses, then answer with CB 124
+            // `system_chat`. The Component is a plain NBT String
+            // (`ComponentSerialization.CODEC` accepts `Codec.STRING`).
+            Ok(Ok(Some((SB_CHAT_COMMAND, payload)))) if game_entered => {
+                if let Some(command) = crate::client_info::decode_chat_command(&payload) {
+                    let reply = run_command(&state, &command);
+                    {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.session_counters.chat_commands_executed += 1;
+                    }
+                    let answer = crate::client_info::encode_system_chat(&reply, false);
+                    let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &answer).await;
+                }
+            }
             Ok(Ok(Some((id, _)))) => {
                 // E78: 未知/暂不实现的入站包——静默收下（T2 的关键：原版客户端
                 // 会发很多我们还没实现的包，绝不能断连），但计数供诊断。
@@ -2622,12 +2637,13 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     lines.push(format!(
                         "session teleport_acks {} chunk_batch_acks {} client_tick_ends {} \
                          player_loaded {} unknown_packets {} desired_x100 {} last_ack {} \
-                         client_info {} view {} hand {} lang_len {}",
+                         client_info {} view {} hand {} lang_len {} chat_cmds {}",
                         c.teleport_acks, c.chunk_batch_acks, c.client_tick_ends,
                         c.player_loaded, c.unknown_packets,
                         c.desired_chunks_per_tick_x100, c.last_teleport_ack,
                         c.client_information_seen, c.client_view_distance,
-                        c.client_main_hand, c.client_language_len
+                        c.client_main_hand, c.client_language_len,
+                        c.chat_commands_executed
                     ));
                 }
                 "rotate" => {
