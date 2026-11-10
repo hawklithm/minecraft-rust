@@ -144,6 +144,41 @@ fn dir_normal(dir: u8) -> Pos {
     }
 }
 
+/// E99: `Direction` name used by state properties (`facing`/`axis`/...).
+fn dir_name(dir: u8) -> Option<&'static str> {
+    match dir {
+        DIR_DOWN => Some("down"),
+        DIR_UP => Some("up"),
+        DIR_NORTH => Some("north"),
+        DIR_SOUTH => Some("south"),
+        DIR_WEST => Some("west"),
+        DIR_EAST => Some("east"),
+        _ => None,
+    }
+}
+
+/// E99: `getStateForPlacement` 的属性推导。
+///
+/// 侧面安装的方块（`wall_torch` 等）贴在"被点击的那个面"上，火把从墙面**伸出**，
+/// 所以 `facing` 就是点击面的法线方向（= 指向玩家的方向）。
+/// 原版 `WallTorchBlock.getStateForPlacement` 用 `getNearestLookingDirections`，
+/// 在"对着墙按右键"的场景下与点击面法线等价。
+fn placement_props(block_name: &str, hit_dir: u8) -> Vec<(&'static str, &'static str)> {
+    if !matches!(
+        crate::blocks::support_requirement(block_name),
+        crate::blocks::SupportRequirement::SideSolid
+    ) {
+        return Vec::new();
+    }
+    match hit_dir {
+        DIR_NORTH | DIR_SOUTH | DIR_WEST | DIR_EAST => {
+            vec![("facing", dir_name(hit_dir).unwrap_or("north"))]
+        }
+        // A wall torch cannot hang from a floor/ceiling face.
+        _ => Vec::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wire codecs (serverbound decode + clientbound encode)
 // ---------------------------------------------------------------------------
@@ -2810,7 +2845,15 @@ impl PlayerInteraction {
         if world.block(target).map(replaceable) != Some(true) {
             return Vec::new();
         }
-        if !world.set_block(target, held_id as u32) {
+        // E99: `BlockBehaviour.getStateForPlacement` — a side-mounted block
+        // (`wall_torch`, …) takes its `facing` from the clicked face.
+        let props = placement_props(block_name, hit.direction);
+        let placed = if props.is_empty() {
+            world.set_block(target, held_id as u32)
+        } else {
+            world.set_block_with_props(target, held_id as u32, &props)
+        };
+        if !placed {
             return Vec::new();
         }
         // `BlockItem.updatePlacementContext` → `ItemStack.shrink(1)`; the
@@ -2818,7 +2861,13 @@ impl PlayerInteraction {
         if let Some(key) = self.player_key {
             world.consume_selected_item(key);
         }
-        vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
+        if props.is_empty() {
+            vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
+        } else {
+            // E98: `prop_broadcast` carries the resolved state next tick, so
+            // sending the default state here would be a wrong intermediate.
+            Vec::new()
+        }
     }
 
     /// `ServerPlayerGameMode.destroyBlock` (bounded): remove the block, drop
@@ -3959,5 +4008,37 @@ mod e71_tests {
         // 回到世界出生点
         assert_eq!(w.players[&key], crate::death::WORLD_SPAWN);
         assert_eq!(w.player_rot[&key], (0.0, 0.0));
+    }
+
+    // ---- E99: `getStateForPlacement` for side-mounted blocks ----------------
+
+    #[test]
+    fn wall_torch_placement_takes_facing_from_the_clicked_face() {
+        assert_eq!(placement_props("wall_torch", DIR_EAST), vec![("facing", "east")]);
+        assert_eq!(placement_props("wall_torch", DIR_WEST), vec![("facing", "west")]);
+        assert_eq!(placement_props("wall_torch", DIR_NORTH), vec![("facing", "north")]);
+        assert_eq!(placement_props("wall_torch", DIR_SOUTH), vec![("facing", "south")]);
+        // A wall torch cannot hang from a floor or ceiling face.
+        assert!(placement_props("wall_torch", DIR_UP).is_empty());
+        assert!(placement_props("wall_torch", DIR_DOWN).is_empty());
+    }
+
+    #[test]
+    fn ordinary_blocks_have_no_placement_props() {
+        for dir in [DIR_UP, DIR_DOWN, DIR_NORTH, DIR_SOUTH, DIR_WEST, DIR_EAST] {
+            assert!(placement_props("stone", dir).is_empty(), "dir={dir}");
+            assert!(placement_props("dirt", dir).is_empty(), "dir={dir}");
+        }
+    }
+
+    #[test]
+    fn the_placed_state_matches_the_dumped_ids() {
+        // facing=east must resolve to the state the E98 probe asserts (4930).
+        let id = block_registry().id_of("wall_torch").expect("wall_torch");
+        let props = placement_props("wall_torch", DIR_EAST);
+        assert_eq!(
+            crate::state_props::state_id_or_default(id as u32, &props),
+            4930
+        );
     }
 }
