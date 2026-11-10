@@ -102,6 +102,8 @@ pub struct SessionCounters {
     pub client_language_len: u32,
     /// E93 (G1.7): SB 7 `chat_command` executions answered with CB 124.
     pub chat_commands_executed: u32,
+    /// E95 (M4-3): blocks removed because `canSurvive` failed.
+    pub block_ticks_removed: u32,
 }
 
 impl SessionCounters {

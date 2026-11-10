@@ -1161,6 +1161,27 @@ async fn configuration_stage(
                         .collect();
                     send_effects(conn, &effects).await;
                 }
+                // E95 (M4-3): scheduled block ticks — a block that lost its
+                // support (`canSurvive` false) becomes air, broadcast as CB 5.
+                let support_updates = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.tick_block_ticks()
+                };
+                if !support_updates.is_empty() {
+                    {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.session_counters.block_ticks_removed +=
+                            support_updates.len() as u32;
+                    }
+                    let effects: Vec<crate::block_interaction::Effect> = support_updates
+                        .into_iter()
+                        .map(|(pos, _removed)| crate::block_interaction::Effect::BlockUpdate {
+                            pos,
+                            block_id: 0,
+                        })
+                        .collect();
+                    send_effects(conn, &effects).await;
+                }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2681,13 +2702,14 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     lines.push(format!(
                         "session teleport_acks {} chunk_batch_acks {} client_tick_ends {} \
                          player_loaded {} unknown_packets {} desired_x100 {} last_ack {} \
-                         client_info {} view {} hand {} lang_len {} chat_cmds {}",
+                         client_info {} view {} hand {} lang_len {} chat_cmds {} \
+                         block_ticks {}",
                         c.teleport_acks, c.chunk_batch_acks, c.client_tick_ends,
                         c.player_loaded, c.unknown_packets,
                         c.desired_chunks_per_tick_x100, c.last_teleport_ack,
                         c.client_information_seen, c.client_view_distance,
                         c.client_main_hand, c.client_language_len,
-                        c.chat_commands_executed
+                        c.chat_commands_executed, c.block_ticks_removed
                     ));
                 }
                 "rotate" => {

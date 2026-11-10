@@ -113,6 +113,136 @@ impl BlockRegistry {
     }
 }
 
+// ---------------------------------------------------------------------------
+// E95 (M4-3): `canSurvive` support requirements
+// ---------------------------------------------------------------------------
+
+/// What a block needs underneath it to stay alive
+/// (`BlockBehaviour.canSurvive` / `BushBlock.mayPlaceOn` / `CactusBlock`).
+///
+/// Documented boundary: only the shapes the E95 probe and the common
+/// place/break paths need are classified. Everything else returns `None`
+/// (never drops) so a missing entry can never delete a player's build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportRequirement {
+    /// No support needed (the default).
+    None,
+    /// Needs a solid block below: `BaseTorchBlock.canSurvive` is
+    /// `canSupportCenter(level, pos.below(), Direction.UP)`; the same rule
+    /// covers pressure plates, carpets, redstone wire, rails and snow layers.
+    SolidBelow,
+    /// Needs soil below: `BushBlock.mayPlaceOn` checks `BlockTags.DIRT`,
+    /// crops check `FARMLAND` (both folded into [`is_soil`]).
+    SoilBelow,
+    /// Needs sand below: `CactusBlock.canSurvive`.
+    SandBelow,
+}
+
+/// Classify a registry name (with or without the `minecraft:` prefix).
+pub fn support_requirement(name: &str) -> SupportRequirement {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    if matches!(
+        n,
+        "torch" | "soul_torch" | "redstone_torch" | "redstone_wire" | "snow"
+    ) {
+        return SupportRequirement::SolidBelow;
+    }
+    if n.ends_with("_pressure_plate")
+        || n.ends_with("_carpet")
+        || matches!(n, "rail" | "powered_rail" | "detector_rail" | "activator_rail")
+    {
+        return SupportRequirement::SolidBelow;
+    }
+    if matches!(
+        n,
+        "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dandelion"
+            | "poppy"
+            | "blue_orchid"
+            | "allium"
+            | "azure_bluet"
+            | "red_tulip"
+            | "orange_tulip"
+            | "white_tulip"
+            | "pink_tulip"
+            | "oxeye_daisy"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+    ) || n.ends_with("_sapling")
+    {
+        return SupportRequirement::SoilBelow;
+    }
+    if n == "cactus" {
+        return SupportRequirement::SandBelow;
+    }
+    SupportRequirement::None
+}
+
+/// `BlockTags.DIRT` + `BlockTags.SAND`-adjacent soil substitutes used by
+/// `BushBlock.mayPlaceOn` and `CropBlock.mayPlaceOn`.
+pub fn is_soil(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        n,
+        "dirt"
+            | "coarse_dirt"
+            | "rooted_dirt"
+            | "grass_block"
+            | "podzol"
+            | "mycelium"
+            | "farmland"
+            | "dirt_path"
+            | "mud"
+            | "moss_block"
+    )
+}
+
+#[cfg(test)]
+mod support_tests {
+    use super::*;
+
+    #[test]
+    fn torches_need_solid_below() {
+        assert_eq!(support_requirement("minecraft:torch"), SupportRequirement::SolidBelow);
+        assert_eq!(support_requirement("soul_torch"), SupportRequirement::SolidBelow);
+        assert_eq!(
+            support_requirement("minecraft:oak_pressure_plate"),
+            SupportRequirement::SolidBelow
+        );
+    }
+
+    #[test]
+    fn plants_need_soil_and_cactus_needs_sand() {
+        assert_eq!(support_requirement("short_grass"), SupportRequirement::SoilBelow);
+        assert_eq!(support_requirement("minecraft:oak_sapling"), SupportRequirement::SoilBelow);
+        assert_eq!(support_requirement("wheat"), SupportRequirement::SoilBelow);
+        assert_eq!(support_requirement("cactus"), SupportRequirement::SandBelow);
+    }
+
+    #[test]
+    fn ordinary_blocks_never_drop() {
+        for name in ["stone", "dirt", "oak_planks", "glass", "sand"] {
+            assert_eq!(support_requirement(name), SupportRequirement::None, "{name}");
+        }
+    }
+
+    #[test]
+    fn soil_set_covers_dirt_tag_and_farmland() {
+        for name in ["dirt", "minecraft:grass_block", "farmland", "podzol"] {
+            assert!(is_soil(name), "{name}");
+        }
+        assert!(!is_soil("stone"));
+        assert!(!is_soil("sand"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

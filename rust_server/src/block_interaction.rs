@@ -425,6 +425,10 @@ pub struct BlockWorld {
     last_ai_tick: Option<std::time::Instant>,
     /// S5 (E59): the scheduled-tick redstone runtime.
     pub redstone: crate::redstone_runtime::RedstoneRuntime,
+    /// E95 (M4-3): the generic scheduled block-tick queue
+    /// (`LevelTicks<BlockPos>`), driving `canSurvive` and later RandomTick /
+    /// structure updates. Its own `ticks` counter is the game-time base.
+    pub block_ticks: crate::block_ticks::BlockTicks,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -528,6 +532,7 @@ impl BlockWorld {
             last_ai_tick: None,
             redstone: crate::redstone_runtime::RedstoneRuntime::new(seed),
             last_redstone_tick: None,
+            block_ticks: crate::block_ticks::BlockTicks::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1727,6 +1732,13 @@ impl BlockWorld {
             return false;
         }
         self.notify_block_change(pos);
+        // E95 (M4-3): 方块变化后，这一格与上方一格在下一 tick 重判
+        // `canSurvive`（原版 `neighborChanged` → `scheduleTick(pos, 1, NORMAL)`）。
+        self.block_ticks
+            .schedule(pos, 1, crate::block_ticks::TickPriority::Normal);
+        let (sx, sy, sz) = pos;
+        self.block_ticks
+            .schedule((sx, sy + 1, sz), 1, crate::block_ticks::TickPriority::Normal);
         // E83: 放下（或挖掉）方块后，这一格与上方一格都要重新判重力。
         if is_gravity_block(block_name_of(id)) {
             self.gravity_queue.insert(pos);
@@ -1738,6 +1750,48 @@ impl BlockWorld {
             }
         }
         true
+    }
+
+    /// E95 (M4-3): advance the generic `LevelTicks<BlockPos>` queue by one game
+    /// tick, run `canSurvive` on everything that came due and remove the blocks
+    /// that lost their support. Returns `(pos, removed id)` for CB 8 broadcast.
+    pub fn tick_block_ticks(&mut self) -> Vec<(Pos, u32)> {
+        let now = self.block_ticks.ticks + 1;
+        self.block_ticks.advance(now);
+        let due = self.block_ticks.collect_due(now);
+        let mut removed = Vec::new();
+        for pos in due {
+            let Some(id) = self.block(pos) else { continue };
+            if id == 0 || self.can_survive(id, pos) {
+                continue;
+            }
+            // `Level.removeBlock` — the drop itself is a documented boundary
+            // (E95 keeps the removal + CB 8 broadcast, no item entity yet).
+            if self.set_block(pos, 0) {
+                removed.push((pos, id));
+            }
+        }
+        removed
+    }
+
+    /// E95: `BlockState.canSurvive(LevelReader, BlockPos)`.
+    pub fn can_survive(&self, id: u32, pos: Pos) -> bool {
+        let name = block_name_of(id);
+        let below = self.block((pos.0, pos.1 - 1, pos.2));
+        match crate::blocks::support_requirement(name) {
+            crate::blocks::SupportRequirement::None => true,
+            crate::blocks::SupportRequirement::SolidBelow => {
+                below.is_some_and(crate::worldgen::is_solid)
+            }
+            crate::blocks::SupportRequirement::SoilBelow => {
+                below.is_some_and(|b| crate::blocks::is_soil(block_name_of(b)))
+            }
+            crate::blocks::SupportRequirement::SandBelow => {
+                below.is_some_and(|b| {
+                    matches!(block_name_of(b), "minecraft:sand" | "minecraft:red_sand")
+                })
+            }
+        }
     }
 
     /// E83: 推进重力方块（M4-3 的第一块）。返回需要广播的 `(pos, 新 id)`。
