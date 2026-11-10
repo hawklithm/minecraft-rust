@@ -29,6 +29,9 @@ work/mc-client-run/
 # E94: javap scratch classes + launcher build output
 work/client-main/
 work/mc-launcher/*.class
+# E97: bundler libraries extracted for the Java dumpers (~67 MB) + their classes
+work/server-libs/
+work/*.class
 
 # regenerable client-side test/build artifacts
 work/chunk_wire.bin

@@ -438,6 +438,10 @@ pub struct BlockWorld {
     /// E96 (M4-3): `RandomTick` crop state (age per position + the sections
     /// that need sampling).
     pub crops: crate::crop_growth::CropRuntime,
+    /// E97 (M4-2): positions whose wire state differs from the block's default
+    /// state (`facing`/`half`/`waterlogged`/...). Only non-default states are
+    /// stored; `state_at` falls back to `state_of(block)`.
+    pub states: HashMap<Pos, u32>,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -543,6 +547,7 @@ impl BlockWorld {
             last_redstone_tick: None,
             block_ticks: crate::block_ticks::BlockTicks::new(),
             crops: crate::crop_growth::CropRuntime::new(),
+            states: HashMap::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1749,6 +1754,8 @@ impl BlockWorld {
         let (sx, sy, sz) = pos;
         self.block_ticks
             .schedule((sx, sy + 1, sz), 1, crate::block_ticks::TickPriority::Normal);
+        // E97: 普通 `set_block` 总是回到默认状态，清掉旧的属性覆盖。
+        self.states.remove(&pos);
         // E96: 作物登记/注销（`age` 从 0 开始；非作物则清掉旧 age）。
         if crate::crop_growth::crop_index(id).is_some() {
             self.crops.plant(pos);
@@ -1766,6 +1773,42 @@ impl BlockWorld {
             }
         }
         true
+    }
+
+    /// E97 (M4-2): place a block **with its state properties**
+    /// (`setblock ... wall_torch[facing=east]`).
+    ///
+    /// The property list must cover every property of the block; anything else
+    /// falls back to the default state (never guesses a partial combination).
+    pub fn set_block_with_props(
+        &mut self,
+        pos: Pos,
+        block_id: u32,
+        props: &[(&str, &str)],
+    ) -> bool {
+        if !self.set_block(pos, block_id) {
+            return false;
+        }
+        let default = crate::block_states::state_of(block_id);
+        let state = crate::state_props::state_id_or_default(block_id, props);
+        if state != default {
+            self.states.insert(pos, state);
+        }
+        true
+    }
+
+    /// E97: the wire state id at `pos` — an explicit property override when set,
+    /// otherwise the default state plus the out-of-band crop `age` (E96).
+    pub fn state_at(&self, pos: Pos) -> u32 {
+        if let Some(&state) = self.states.get(&pos) {
+            return state;
+        }
+        let Some(id) = self.block(pos) else { return 0 };
+        let base = crate::block_states::state_of(id);
+        if let Some(age) = self.crops.age_at(pos) {
+            return base + age as u32;
+        }
+        base
     }
 
     /// E95 (M4-3): advance the generic `LevelTicks<BlockPos>` queue by one game
@@ -1852,6 +1895,24 @@ impl BlockWorld {
             }
             crate::blocks::SupportRequirement::SideSolid => {
                 let (x, y, z) = pos;
+                // E97: with a `facing` property we mirror `WallTorchBlock`
+                // exactly — the support must be on the opposite side. Without
+                // one (E96 behaviour) any solid neighbour counts.
+                if let Some(facing) =
+                    crate::state_props::state_value(self.state_at(pos), "facing")
+                {
+                    // `WallTorchBlock.FACING` is the direction the torch *points*
+                    // (away from the wall), so the support sits on
+                    // `FACING.getOpposite()` — north<->south, west<->east.
+                    let side = match facing {
+                        "north" => (x, y, z + 1),
+                        "south" => (x, y, z - 1),
+                        "west" => (x + 1, y, z),
+                        "east" => (x - 1, y, z),
+                        _ => return true,
+                    };
+                    return self.block(side).is_some_and(crate::worldgen::is_solid);
+                }
                 [(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)]
                     .iter()
                     .any(|&side| self.block(side).is_some_and(crate::worldgen::is_solid))

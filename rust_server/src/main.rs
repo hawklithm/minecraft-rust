@@ -85,6 +85,8 @@ mod simulation;
 mod block_interaction;
 mod block_ticks;
 mod crop_growth;
+mod state_props;
+mod state_props_data;
 mod block_states;
 mod block_states_data;
 mod vitals;

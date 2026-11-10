@@ -2304,16 +2304,20 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 w.get_or_generate(pos.0 >> 4, pos.2 >> 4);
                 return match w.block(pos) {
                     Some(id) => {
-                        let base = crate::block_states::state_of(id);
+                        let state = w.state_at(pos);
                         let name = crate::worldgen::block_name(id);
-                        match w.crops.age_at(pos) {
-                            Some(age) => format!(
-                                "{}[age={}] state={}",
+                        match crate::state_props::state_values(state) {
+                            Some((_, pairs)) if !pairs.is_empty() => format!(
+                                "{}[{}] state={}",
                                 name,
-                                age,
-                                base + age as u32
+                                pairs
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                state
                             ),
-                            None => format!("{} state={}", name, base),
+                            _ => format!("{} state={}", name, state),
                         }
                     }
                     None => "outside the world".into(),
@@ -2329,13 +2333,30 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     None => "outside the world".into(),
                 };
             }
-            let name = parts.get(4).copied().unwrap_or("air");
+            // E97: `wall_torch[facing=east]` — split the property list off.
+            let spec = parts.get(4).copied().unwrap_or("air");
+            let (name, props) = match spec.split_once('[') {
+                Some((n, rest)) => {
+                    let mut list = Vec::new();
+                    for kv in rest.trim_end_matches(']').split(',') {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            list.push((k.trim(), v.trim()));
+                        }
+                    }
+                    (n, list)
+                }
+                None => (spec, Vec::new()),
+            };
             let Some(id) = crate::worldgen::block_id(name) else {
                 return format!("Unknown block: {name}");
             };
             let ok = {
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                w.set_block(pos, id)
+                if props.is_empty() {
+                    w.set_block(pos, id)
+                } else {
+                    w.set_block_with_props(pos, id, &props)
+                }
             };
             if ok {
                 format!("Changed the block at {}, {}, {} to {}", pos.0, pos.1, pos.2, name)
