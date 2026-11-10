@@ -874,6 +874,51 @@ impl WorldChunk {
         buf
     }
 
+    /// E104: 组装区块数据，方块 state 可由 `overlay` 逐格覆盖。
+    ///
+    /// `overlay(world_x, world_y, world_z)` 返回 `Some(state_id)` 时用该 state，
+    /// `None` 时用方块默认状态。**调色板按 state id 去重** —— 否则同一 section
+    /// 里两个不同朝向的 `wall_torch` 会共用一个条目，朝向被抹掉。
+    ///
+    /// 没有任何覆盖时结果与 `chunk_data_buffer` 逐字节相同（chunk SHA 不变）。
+    pub fn chunk_data_buffer_with<F>(&self, overlay: F) -> Vec<u8>
+    where
+        F: Fn(i32, i32, i32) -> Option<u32>,
+    {
+        let mut buf = Vec::new();
+        for (si, section) in self.sections.iter().enumerate() {
+            let base_y = MIN_Y + (section.y as i32) * 16;
+            // Section index layout is `(y << 8) | (z << 4) | x` (see `Section::set`).
+            let mut states: Vec<u32> = Vec::with_capacity(section.blocks.len());
+            for (i, id) in section.blocks.iter().enumerate() {
+                let ly = (i >> 8) as i32;
+                let lz = ((i >> 4) & 15) as i32;
+                let lx = (i & 15) as i32;
+                let wx = self.x * 16 + lx;
+                let wy = base_y + ly;
+                let wz = self.z * 16 + lz;
+                states.push(
+                    overlay(wx, wy, wz)
+                        .unwrap_or_else(|| crate::block_states::state_of(*id)),
+                );
+            }
+            let mut ids = states.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            let (_, blocks) = make_palettes(&states, &ids, |_| String::new(), false);
+            let (non_empty, fluids) = section.counts();
+            let biome_ids = unique_ids(&section.biomes);
+            let (_, biomes) = make_palettes(
+                &section.biomes,
+                &biome_ids,
+                |id| crate::biome_registry::name(id).to_string(),
+                true,
+            );
+            chunk_packet::write_section(&mut buf, non_empty, fluids, &blocks, &biomes);
+        }
+        buf
+    }
+
     /// `ClientboundLightUpdatePacketData`: all 24 sky layers, plus every
     /// non-empty block-light layer solved by `light_engine` (E91 / M4-2).
     /// Layers with no light at all are advertised through `empty_block_y_mask`
@@ -911,6 +956,23 @@ impl WorldChunk {
         out.extend_from_slice(&self.z.to_be_bytes());
         chunk_packet::write_heightmaps(&mut out, &self.heightmaps_for_client());
         let buffer = self.chunk_data_buffer();
+        p::write_varint(&mut out, buffer.len() as u32);
+        out.extend_from_slice(&buffer);
+        p::write_varint(&mut out, 0); // no block entities
+        chunk_packet::write_light_data(&mut out, &self.light_data());
+        out
+    }
+
+    /// E104: `level_chunk_payload` with per-position state overrides.
+    pub fn level_chunk_payload_with<F>(&self, overlay: F) -> Vec<u8>
+    where
+        F: Fn(i32, i32, i32) -> Option<u32>,
+    {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.z.to_be_bytes());
+        chunk_packet::write_heightmaps(&mut out, &self.heightmaps_for_client());
+        let buffer = self.chunk_data_buffer_with(overlay);
         p::write_varint(&mut out, buffer.len() as u32);
         out.extend_from_slice(&buffer);
         p::write_varint(&mut out, 0); // no block entities
@@ -1156,6 +1218,55 @@ mod tests {
         } else {
             panic!("missing WORLD_SURFACE heightmap");
         }
+    }
+
+    // E104: the state overlay path must be byte-identical when unused, and must
+    // actually change the payload when a cell is re-stated.
+    #[test]
+    fn state_overlay_is_byte_identical_when_empty() {
+        let c = chunk();
+        assert_eq!(c.chunk_data_buffer_with(|_, _, _| None), c.chunk_data_buffer());
+        assert_eq!(
+            c.level_chunk_payload_with(|_, _, _| None),
+            c.level_chunk_payload()
+        );
+    }
+
+    #[test]
+    fn state_overlay_rewrites_the_overridden_cell() {
+        let c = chunk();
+        let plain = c.chunk_data_buffer();
+        // 4930 = `wall_torch[facing=east]`; put it into an air cell.
+        let overlaid = c.chunk_data_buffer_with(|x, y, z| {
+            if (x, y, z) == (0, 64, 0) {
+                Some(4930)
+            } else {
+                None
+            }
+        });
+        assert_ne!(plain, overlaid, "overlay must change the payload");
+        // And the overridden state must actually appear in a section palette
+        // (that is what the client decodes) — not just change the bytes.
+        let mut off = 0;
+        let mut seen = false;
+        for _ in 0..SECTION_COUNT {
+            let (_ne, _fl, blocks, _bio) = chunk_packet::read_section(&overlaid, &mut off);
+            if blocks.entry_ids.contains(&4930) {
+                seen = true;
+            }
+        }
+        assert!(seen, "state 4930 must be in the decoded section palette");
+        // Dropping the override restores the original bytes.
+        assert_eq!(
+            c.chunk_data_buffer_with(|x, y, z| {
+                if (x, y, z) == (0, 64, 0) {
+                    None
+                } else {
+                    None
+                }
+            }),
+            plain
+        );
     }
 
     #[test]

@@ -1961,7 +1961,7 @@ async fn sync_chunk_view(
         let payloads: Vec<Vec<u8>> = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             add.iter()
-                .map(|&(cx, cz)| world.get_or_generate(cx, cz).level_chunk_payload())
+                .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
                 .collect()
         };
         let _ = conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await;
@@ -1998,9 +1998,16 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     // pinned worldgen (seed 42) — initial wire bytes unchanged.
     let payload = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        // E104: the overlay switch lives in `chunk_payload`; the NBT needs the
+        // chunk itself, so it stays here.
+        let overlay = world.states.clone();
         let chunk = world.get_or_generate(0, 0);
         let _nbt = chunk.to_full_chunk_nbt();
-        chunk.level_chunk_payload()
+        if overlay.is_empty() {
+            chunk.level_chunk_payload()
+        } else {
+            chunk.level_chunk_payload_with(|x, y, z| overlay.get(&(x, y, z)).copied())
+        }
     };
     conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &payload).await?;
     let mut finished = Vec::new();
@@ -2013,7 +2020,7 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
         let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
         keys.into_iter()
             .filter(|k| *k != (0, 0))
-            .map(|(cx, cz)| world.get_or_generate(cx, cz).level_chunk_payload())
+            .map(|(cx, cz)| chunk_payload(&mut world, cx, cz))
             .collect()
     };
     if !region.is_empty() {
@@ -2177,6 +2184,25 @@ fn player_key(name: &str) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+/// E104: `level_chunk_payload` with the world's per-position state overlay
+/// applied (`wall_torch[facing=east]` survives a chunk reload).
+///
+/// With an empty overlay this takes the plain path, so the initial chunk bytes
+/// stay byte-identical and the `test_client.py` SHA pin is unaffected.
+fn chunk_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    cx: i32,
+    cz: i32,
+) -> Vec<u8> {
+    let overlay = world.states.clone();
+    let chunk = world.get_or_generate(cx, cz);
+    if overlay.is_empty() {
+        chunk.level_chunk_payload()
+    } else {
+        chunk.level_chunk_payload_with(|x, y, z| overlay.get(&(x, y, z)).copied())
+    }
 }
 
 /// Deterministic per-mob uuid (the same derivation S1 uses for item entities).
