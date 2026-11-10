@@ -157,6 +157,20 @@ fn dir_name(dir: u8) -> Option<&'static str> {
     }
 }
 
+/// E100: `StandingAndWallBlockItem` — 这些物品点墙面时会换成 wall 变体。
+///
+/// 原版里 `wall_torch` **不是独立物品**（26.3 物品注册表只有 1658 项，无此项），
+/// `Items.TORCH` 是 `StandingAndWallBlockItem`，放置时由
+/// `getPlacementState` 优先尝试 `Blocks.WALL_TORCH`。
+fn wall_variant(block_name: &str) -> Option<&'static str> {
+    match block_name {
+        "torch" => Some("wall_torch"),
+        "soul_torch" => Some("soul_wall_torch"),
+        "redstone_torch" => Some("redstone_wall_torch"),
+        _ => None,
+    }
+}
+
 /// E99: `getStateForPlacement` 的属性推导。
 ///
 /// 侧面安装的方块（`wall_torch` 等）贴在"被点击的那个面"上，火把从墙面**伸出**，
@@ -2845,13 +2859,33 @@ impl PlayerInteraction {
         if world.block(target).map(replaceable) != Some(true) {
             return Vec::new();
         }
-        // E99: `BlockBehaviour.getStateForPlacement` — a side-mounted block
-        // (`wall_torch`, …) takes its `facing` from the clicked face.
-        let props = placement_props(block_name, hit.direction);
-        let placed = if props.is_empty() {
-            world.set_block(target, held_id as u32)
+        // E99/E100: `getStateForPlacement`.
+        //  * a `StandingAndWallBlockItem` (torch & friends) clicked on a **side**
+        //    face of a solid block becomes the wall variant with `facing`;
+        //  * a block that only exists in wall form takes `facing` from the face.
+        let mut place_id = held_id as u32;
+        let mut props: Vec<(&str, &str)> = Vec::new();
+        let horizontal = matches!(
+            hit.direction,
+            DIR_NORTH | DIR_SOUTH | DIR_WEST | DIR_EAST
+        );
+        if let Some(wall_name) = wall_variant(block_name) {
+            // Only when the torch lands beside the clicked (solid) block.
+            if horizontal && target != hit.pos {
+                if let (Some(wid), Some(facing)) =
+                    (block_registry().id_of(wall_name), dir_name(hit.direction))
+                {
+                    place_id = wid as u32;
+                    props.push(("facing", facing));
+                }
+            }
         } else {
-            world.set_block_with_props(target, held_id as u32, &props)
+            props = placement_props(block_name, hit.direction);
+        }
+        let placed = if props.is_empty() {
+            world.set_block(target, place_id)
+        } else {
+            world.set_block_with_props(target, place_id, &props)
         };
         if !placed {
             return Vec::new();
@@ -2862,7 +2896,7 @@ impl PlayerInteraction {
             world.consume_selected_item(key);
         }
         if props.is_empty() {
-            vec![Effect::BlockUpdate { pos: target, block_id: held_id as u32 }]
+            vec![Effect::BlockUpdate { pos: target, block_id: place_id }]
         } else {
             // E98: `prop_broadcast` carries the resolved state next tick, so
             // sending the default state here would be a wrong intermediate.
@@ -4021,6 +4055,31 @@ mod e71_tests {
         // A wall torch cannot hang from a floor or ceiling face.
         assert!(placement_props("wall_torch", DIR_UP).is_empty());
         assert!(placement_props("wall_torch", DIR_DOWN).is_empty());
+    }
+
+    // ---- E100: `StandingAndWallBlockItem` -----------------------------------
+
+    #[test]
+    fn torches_map_to_their_wall_variant() {
+        assert_eq!(wall_variant("torch"), Some("wall_torch"));
+        assert_eq!(wall_variant("soul_torch"), Some("soul_wall_torch"));
+        assert_eq!(wall_variant("redstone_torch"), Some("redstone_wall_torch"));
+        // Not a standing/wall item.
+        assert_eq!(wall_variant("wheel"), None);
+        assert_eq!(wall_variant("stone"), None);
+    }
+
+    #[test]
+    fn wall_variants_exist_in_the_block_registry() {
+        // The dump proved `wall_torch` has **no item**; it must still be a block.
+        for name in ["wall_torch", "soul_wall_torch", "redstone_wall_torch"] {
+            assert!(block_registry().id_of(name).is_some(), "{name}");
+        }
+        // And it really is absent from the *item* registry (1658 items).
+        assert!(
+            crate::items::item_registry().id_of("wall_torch").is_none(),
+            "wall_torch must not be an item"
+        );
     }
 
     #[test]
