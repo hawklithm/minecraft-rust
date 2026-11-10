@@ -442,6 +442,10 @@ pub struct BlockWorld {
     /// state (`facing`/`half`/`waterlogged`/...). Only non-default states are
     /// stored; `state_at` falls back to `state_of(block)`.
     pub states: HashMap<Pos, u32>,
+    /// E98: state-aware placements waiting to be broadcast as CB 5. Filled by
+    /// `set_block_with_props` (RCON `setblock ...[k=v]`, later interactive
+    /// placement) and drained once per game tick by the connection loop.
+    pub prop_broadcast: Vec<(Pos, u32)>,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -548,6 +552,7 @@ impl BlockWorld {
             block_ticks: crate::block_ticks::BlockTicks::new(),
             crops: crate::crop_growth::CropRuntime::new(),
             states: HashMap::new(),
+            prop_broadcast: Vec::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1794,7 +1799,15 @@ impl BlockWorld {
         if state != default {
             self.states.insert(pos, state);
         }
+        // E98: tell the wire what was actually placed (the resolved state, not
+        // the block's default state).
+        self.prop_broadcast.push((pos, self.state_at(pos)));
         true
+    }
+
+    /// E98: drain the pending state-aware block updates (CB 5 sources).
+    pub fn take_prop_broadcast(&mut self) -> Vec<(Pos, u32)> {
+        std::mem::take(&mut self.prop_broadcast)
     }
 
     /// E97: the wire state id at `pos` — an explicit property override when set,

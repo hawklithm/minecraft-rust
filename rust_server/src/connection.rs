@@ -1192,6 +1192,17 @@ async fn configuration_stage(
                         crate::block_interaction::encode_block_update_state(pos, state_id);
                     let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
                 }
+                // E98: state-aware placements (RCON `setblock ...[k=v]`) put the
+                // resolved state on the wire instead of the block's default one.
+                let prop_updates = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.take_prop_broadcast()
+                };
+                for (pos, state_id) in prop_updates {
+                    let payload =
+                        crate::block_interaction::encode_block_update_state(pos, state_id);
+                    let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
+                }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
