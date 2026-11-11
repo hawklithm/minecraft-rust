@@ -1723,6 +1723,11 @@ impl BlockWorld {
         world.difficulty = crate::food::Difficulty::from_id(storage.level.difficulty)
             .unwrap_or(crate::food::Difficulty::Normal);
         world.natural_regen = storage.level.natural_regen;
+        // E105: state 覆盖从 sidecar 恢复（重启后 `wall_torch[facing=east]` 仍保持）。
+        world.states = crate::storage::WorldStorage::load_state_overrides(storage.root())
+            .into_iter()
+            .map(|(x, y, z, state)| ((x, y, z), state))
+            .collect();
         world.storage = Some(storage);
         world
     }
@@ -1787,6 +1792,17 @@ impl BlockWorld {
         // E79
         storage.level.difficulty = self.difficulty.id();
         storage.level.natural_regen = self.natural_regen;
+        // E105: state 覆盖不在区块 NBT 里，单独写 sidecar。
+        // 这一步失败**不能**阻断世界保存（覆盖表丢了只是朝向回默认，
+        // 而 flush 才是容器/方块数据的落盘点）。
+        let overrides: Vec<(i32, i32, i32, u32)> = self
+            .states
+            .iter()
+            .map(|(p, s)| (p.0, p.1, p.2, *s))
+            .collect();
+        if let Err(e) = storage.save_state_overrides(&overrides) {
+            eprintln!("state_overrides: {e}");
+        }
         storage.flush()?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every player.
@@ -4201,6 +4217,40 @@ mod e71_tests {
             crate::items::item_registry().id_of("wall_torch").is_none(),
             "wall_torch must not be an item"
         );
+    }
+
+    // E105: the state overlay survives a restart through its sidecar file.
+    #[test]
+    fn state_overrides_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("mc_states_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stairs = block_registry().id_of("oak_stairs").expect("oak_stairs") as u32;
+        let pos = (8, 70, 8);
+        let props = [
+            ("facing", "east"),
+            ("half", "top"),
+            ("shape", "straight"),
+            ("waterlogged", "false"),
+        ];
+        {
+            let mut w = BlockWorld::with_storage(42, &dir);
+            w.get_or_generate(0, 0);
+            assert!(w.set_block_with_props(pos, stairs, &props));
+            assert_eq!(
+                crate::state_props::state_value(w.state_at(pos), "facing"),
+                Some("east")
+            );
+            w.save_world().expect("save");
+        }
+        let mut w2 = BlockWorld::with_storage(42, &dir);
+        w2.get_or_generate(0, 0);
+        assert_eq!(w2.block(pos), Some(stairs), "block id restored");
+        assert_eq!(
+            crate::state_props::state_value(w2.state_at(pos), "facing"),
+            Some("east"),
+            "facing must survive the restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

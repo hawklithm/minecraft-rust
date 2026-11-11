@@ -616,6 +616,58 @@ impl WorldStorage {
     pub fn region_file_exists(&self, chunk_x: i32, chunk_z: i32) -> bool {
         self.region_path(region_of(chunk_x, chunk_z)).exists()
     }
+
+    /// E105: per-position **state overrides** live outside the block-id section
+    /// data (`wall_torch[facing=east]`, stairs with a `half`, …), so they get
+    /// their own sidecar file next to `level.dat`.
+    ///
+    /// Format: `u32 count` followed by `count × (i32 x, i32 y, i32 z, u32 state)`,
+    /// all little-endian.
+    pub fn save_state_overrides(
+        &self,
+        entries: &[(i32, i32, i32, u32)],
+    ) -> Result<(), String> {
+        let path = self.root().join("state_overrides.bin");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut bytes = Vec::with_capacity(4 + entries.len() * 16);
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (x, y, z, state) in entries {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&z.to_le_bytes());
+            bytes.extend_from_slice(&state.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// E105: read the sidecar written by [`save_state_overrides`].
+    /// A missing or truncated file yields an empty list (fresh world).
+    pub fn load_state_overrides(root: &Path) -> Vec<(i32, i32, i32, u32)> {
+        let path = root.join("state_overrides.bin");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        if bytes.len() < 4 {
+            return Vec::new();
+        }
+        let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let mut out = Vec::with_capacity(count);
+        let mut off = 4;
+        for _ in 0..count {
+            if off + 16 > bytes.len() {
+                break;
+            }
+            let x = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let y = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+            let z = i32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+            let state = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+            out.push((x, y, z, state));
+            off += 16;
+        }
+        out
+    }
 }
 
 #[cfg(test)]
