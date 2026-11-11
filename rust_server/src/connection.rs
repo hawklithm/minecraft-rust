@@ -878,6 +878,10 @@ async fn configuration_stage(
     let mut pending_teleport: Option<u32> = None;
     // E76: 每 20 tick（1 s）发一次空 map 的 set_time（原版 `tickCount % 20`）。
     let mut last_time_sync = std::time::Instant::now();
+    // E108: wall-clock timer for keep-alive. `game_time` is not usable as a
+    // trigger — `tick_world_at` catches up in steps of up to 4, so a
+    // `game_time % N == 0` window can be stepped straight over.
+    let mut last_keep_alive = std::time::Instant::now();
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -1120,6 +1124,13 @@ async fn configuration_stage(
                     let payload =
                         crate::damage::encode_hurt_animation(event.entity_id, event.outcome.hurt_yaw);
                     let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
+                    // E108: `animate` action 1 = hurt. Vanilla sends both
+                    // (`ClientboundAnimatePacket` + `ClientboundHurtAnimationPacket`).
+                    let payload =
+                        crate::game_packets_extra::encode_animate(event.entity_id as u32, 1);
+                    let _ = conn
+                        .write_packet_plain(crate::game_packets_data::CB_ANIMATE, &payload)
+                        .await;
                     if let Some(velocity) = event.outcome.knockback {
                         let payload =
                             crate::damage::encode_set_entity_motion(event.entity_id, velocity);
@@ -1211,15 +1222,15 @@ async fn configuration_stage(
                 for (packet_id, payload) in queued {
                     let _ = conn.write_packet_plain(packet_id, &payload).await;
                 }
-                // E107: keep-alive every 100 game ticks (~5 s). The vanilla
+                // E107/E108: keep-alive every ~5 s of wall clock. The vanilla
                 // client closes the connection after 15 s without one.
-                let (game_time, due) = {
-                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let t = w.clock.game_time;
-                    (t, t % 100 == 0)
-                };
-                if due && game_time > 0 {
-                    let payload = crate::game_packets_extra::encode_keep_alive(game_time);
+                if last_keep_alive.elapsed().as_secs() >= 5 {
+                    last_keep_alive = std::time::Instant::now();
+                    let id = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let payload = crate::game_packets_extra::encode_keep_alive(id);
                     let _ = conn
                         .write_packet_plain(crate::game_packets_data::CB_KEEP_ALIVE, &payload)
                         .await;

@@ -49,6 +49,33 @@ pub fn encode_change_difficulty(difficulty: u32, locked: bool) -> Vec<u8> {
     out
 }
 
+/// CB 2 `animate`: `[varint entityId][u8 action]`.
+///
+/// `action`: 0 swing main hand, 1 hurt, 2 leave bed, 3 swing off hand,
+/// 4 critical hit, 5 magic critical.
+pub fn encode_animate(entity_id: u32, action: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4);
+    p::write_varint(&mut out, entity_id);
+    out.push(action);
+    out
+}
+
+/// CB 66 `rotate_head`: `[varint entityId][u8 headYaw]`.
+///
+/// The angle is a fixed-point byte — `Mth.packDegrees`, 256 steps per turn.
+pub fn encode_rotate_head(entity_id: u32, head_yaw_deg: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4);
+    p::write_varint(&mut out, entity_id);
+    out.push(angle_to_byte(head_yaw_deg));
+    out
+}
+
+/// `Mth.packDegrees(float)`: wrap to [0, 360) then scale to 0..=255.
+fn angle_to_byte(deg: f32) -> u8 {
+    let wrapped = deg.rem_euclid(360.0);
+    ((wrapped * 256.0 / 360.0).round() as i32).rem_euclid(256) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +118,24 @@ mod tests {
             u64::from_be_bytes(neg[4..12].try_into().unwrap()),
             packed(-1, -64, -1)
         );
+    }
+
+    #[test]
+    fn animate_layout() {
+        assert_eq!(encode_animate(5, 0), vec![5, 0]);
+        assert_eq!(encode_animate(300, 1), vec![0xAC, 0x02, 1]);
+    }
+
+    #[test]
+    fn rotate_head_uses_pack_degrees() {
+        // `Mth.packDegrees`: 256 steps per turn.
+        assert_eq!(encode_rotate_head(5, 0.0), vec![5, 0]);
+        assert_eq!(encode_rotate_head(5, 90.0), vec![5, 64]);
+        assert_eq!(encode_rotate_head(5, 180.0), vec![5, 128]);
+        assert_eq!(encode_rotate_head(5, 270.0), vec![5, 192]);
+        // Negative and out-of-range angles wrap into the same byte space.
+        assert_eq!(encode_rotate_head(5, -90.0), vec![5, 192]);
+        assert_eq!(encode_rotate_head(5, 450.0), vec![5, 64]);
     }
 
     #[test]
