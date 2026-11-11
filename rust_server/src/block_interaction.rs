@@ -1885,6 +1885,13 @@ impl BlockWorld {
             self.crops.plant(pos);
         } else {
             self.crops.remove(pos);
+            // E106: 这些方块没有 `age` 属性，但同样要在 RandomTick 里被采样。
+            if matches!(
+                block_name_of(id),
+                "grass_block" | "sugar_cane" | "cactus"
+            ) {
+                self.crops.activate(pos);
+            }
         }
         // E83: 放下（或挖掉）方块后，这一格与上方一格都要重新判重力。
         if is_gravity_block(block_name_of(id)) {
@@ -2029,7 +2036,11 @@ impl BlockWorld {
                     (sz << 4) + (rz % 16) as i32,
                 );
                 let Some(id) = self.block(pos) else { continue };
+                // E106: 非作物方块走自己的 RandomTick 规则（草蔓延 / 甘蔗仙人掌长高）。
                 let Some(def) = crate::crop_growth::crop_def(id) else {
+                    if let Some(update) = self.random_tick_other(pos, id) {
+                        out.push(update);
+                    }
                     continue;
                 };
                 if self.crops.next_u32() % 26 != 0 {
@@ -2046,6 +2057,65 @@ impl BlockWorld {
             }
         }
         out
+    }
+
+    /// E106: 非作物的 `RandomTick` 规则。
+    ///
+    /// - `grass_block`：随机选一个水平邻居，若是 `dirt` 且其上方是空气 → 蔓延。
+    ///   （原版还要求上方光照，这里按“上方是空气”近似，见交接单的边界说明。）
+    /// - `sugar_cane` / `cactus`：顶端且整列高度 < 3 → 上方长一格。
+    fn random_tick_other(&mut self, pos: Pos, id: u32) -> Option<(Pos, u32)> {
+        let name = block_name_of(id);
+        let (x, y, z) = pos;
+        match name {
+            "grass_block" => {
+                let dirs = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
+                let (dx, dz) = dirs[(self.crops.next_u32() as usize) % 4];
+                let target = (x + dx, y, z + dz);
+                if self.block(target).is_some_and(|t| block_name_of(t) == "dirt")
+                    && self
+                        .block((target.0, target.1 + 1, target.2))
+                        .is_some_and(|t| block_name_of(t) == "air")
+                {
+                    let grass = crate::worldgen::block_id("grass_block")?;
+                    if self.set_block(target, grass) {
+                        return Some((target, crate::block_states::state_of(grass)));
+                    }
+                }
+                None
+            }
+            "sugar_cane" | "cactus" => {
+                let above = (x, y + 1, z);
+                if !self
+                    .block(above)
+                    .is_some_and(|t| block_name_of(t) == "air")
+                {
+                    return None;
+                }
+                // 只有整列的顶端才能长高。
+                if self
+                    .block((x, y + 1, z))
+                    .is_some_and(|t| block_name_of(t) == name)
+                {
+                    return None;
+                }
+                let mut height = 1;
+                let mut cur = (x, y - 1, z);
+                while self.block(cur).is_some_and(|t| block_name_of(t) == name) && height < 4 {
+                    height += 1;
+                    cur = (cur.0, cur.1 - 1, cur.2);
+                }
+                if height >= 3 {
+                    return None;
+                }
+                let new_id = crate::worldgen::block_id(name)?;
+                if self.set_block(above, new_id) {
+                    return Some((above, crate::block_states::state_of(new_id)));
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     /// E95: `BlockState.canSurvive(LevelReader, BlockPos)`.

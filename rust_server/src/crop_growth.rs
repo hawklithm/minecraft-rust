@@ -107,6 +107,14 @@ impl CropRuntime {
         self.sections.insert(Self::section_of(pos));
     }
 
+    /// E106: 只登记 section，**不写 age**。
+    ///
+    /// 用于 `grass_block` / `sugar_cane` / `cactus` 这类"要参与 RandomTick 但
+    /// 没有 `age` 属性"的方块 —— 给它们插 age 会让 `state_at` 算错 state id。
+    pub fn activate(&mut self, pos: Pos) {
+        self.sections.insert(Self::section_of(pos));
+    }
+
     /// Forget a position that is no longer a crop.
     pub fn remove(&mut self, pos: Pos) {
         if self.ages.remove(&pos).is_some() {
