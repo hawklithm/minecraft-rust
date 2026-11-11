@@ -548,6 +548,9 @@ pub struct BlockWorld {
     /// E103: item entities spawned this tick (support loss drops), waiting for
     /// the CB 1 + CB 92 pair so clients see them immediately.
     pub pending_item_spawns: Vec<u32>,
+    /// E107: clientbound packets queued by RCON/debug commands, drained once per
+    /// game tick as `(packet_id, payload)`.
+    pub pending_client_packets: Vec<(u32, Vec<u8>)>,
     /// S5 (E59): wall clock of the last global redstone tick.
     last_redstone_tick: Option<std::time::Instant>,
     /// S6 (E60): container / hopper block-entity runtime.
@@ -656,6 +659,7 @@ impl BlockWorld {
             states: HashMap::new(),
             prop_broadcast: Vec::new(),
             pending_item_spawns: Vec::new(),
+            pending_client_packets: Vec::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             storage: None,
@@ -1939,6 +1943,11 @@ impl BlockWorld {
     /// E103: drain the item entities spawned this tick (CB 1 + CB 92 sources).
     pub fn take_item_spawns(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.pending_item_spawns)
+    }
+
+    /// E107: drain the packets queued by RCON/debug commands.
+    pub fn take_client_packets(&mut self) -> Vec<(u32, Vec<u8>)> {
+        std::mem::take(&mut self.pending_client_packets)
     }
 
     /// E97: the wire state id at `pos` — an explicit property override when set,

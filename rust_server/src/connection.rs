@@ -1203,6 +1203,27 @@ async fn configuration_stage(
                         crate::block_interaction::encode_block_update_state(pos, state_id);
                     let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
                 }
+                // E107: packets queued by RCON/debug commands (`levelevent`, …).
+                let queued = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.take_client_packets()
+                };
+                for (packet_id, payload) in queued {
+                    let _ = conn.write_packet_plain(packet_id, &payload).await;
+                }
+                // E107: keep-alive every 100 game ticks (~5 s). The vanilla
+                // client closes the connection after 15 s without one.
+                let (game_time, due) = {
+                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let t = w.clock.game_time;
+                    (t, t % 100 == 0)
+                };
+                if due && game_time > 0 {
+                    let payload = crate::game_packets_extra::encode_keep_alive(game_time);
+                    let _ = conn
+                        .write_packet_plain(crate::game_packets_data::CB_KEEP_ALIVE, &payload)
+                        .await;
+                }
                 // E103: item entities spawned this tick (support loss drops) get
                 // CB 1 + CB 92 immediately; otherwise the client only notices
                 // them on the next entity sync.
@@ -3100,6 +3121,39 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 }
             }
             lines.join("; ")
+        }
+        // E107: debug surface for clientbound events we cannot trigger
+        // naturally yet. `levelevent <type> <x> <y> <z> <data> [global]`.
+        "levelevent" => {
+            let kind = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let x = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let y = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let z = parts.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let data = parts.get(5).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let global = parts
+                .get(6)
+                .is_some_and(|s| *s == "1" || s.eq_ignore_ascii_case("true"));
+            let payload =
+                crate::game_packets_extra::encode_level_event(kind, (x, y, z), data, global);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_LEVEL_EVENT, payload));
+            format!("level_event {kind} at {x} {y} {z} (data {data}, global {global})")
+        }
+        // `blockevent <x> <y> <z> <b0> <b1>` — the block id is read from the world.
+        "blockevent" => {
+            let x = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let y = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let z = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let b0 = parts.get(4).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            let b1 = parts.get(5).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let block_id = w.block((x, y, z)).unwrap_or(0);
+            let payload =
+                crate::game_packets_extra::encode_block_event((x, y, z), block_id, b0, b1);
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_BLOCK_EVENT, payload));
+            format!("block_event at {x} {y} {z} (b0 {b0}, b1 {b1}, block {block_id})")
         }
         // E102: inspect the dropped-item entities (used by the canSurvive probe
         // to prove a block that lost its support actually drops its loot).
