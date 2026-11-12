@@ -69,3 +69,11 @@ work/_v263_url.txt
 work/_urls.txt
 logs/
 __pycache__/
+
+# Throwaway repair/inspection scripts and their scratch output (E129 recovery).
+# Kept out of git on purpose: they are one-shot and some are large (a 29 MB
+# dump). The evidence that matters lives in the HANDOFF / LEDGER / ACCEPTANCE
+# docs and in the committed generator scripts. `work/tmp_head_block_interaction.rs`
+# is just `git show HEAD:rust_server/src/block_interaction.rs` re-encoded to
+# UTF-16, so it is regenerable too.
+work/tmp_*

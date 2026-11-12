@@ -126,19 +126,46 @@ fn real_sprites() -> &'static std::collections::HashMap<u32, u16> {
     })
 }
 
-/// Map a block-state registry id to an atlas sprite id.
-/// Sprite 0 is reserved for the missing tile, so real blocks occupy 1..=255.
+/// `block-state id → sprite`，来自 `sprites_by_state.bin`。
 ///
-/// M5-1：优先用真实贴图图集的映射；没有映射（或图集缺失）时回落到
-/// C3-3 的确定性取模，保证任何 block id 都有图。
+/// **E124 修正**：网格里存的是 block-**state** id（水=89、泥土=10…，共 35321
+/// 个），而 `sprites.json` 的键是方块 id（water=36）。旧实现拿 state id 直接
+/// 查方块表，于是水查到的是"第 89 号方块"的贴图（粉色）——这就是 E123 里
+/// "水是粉色、草地是怪色"的根因。`work/gen_state_sprites.py` 把
+/// `state → STATE_BASE → 方块 id → tile` 展开成一张 u16 表。
+static STATE_SPRITES: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+fn state_sprites() -> &'static [u16] {
+    STATE_SPRITES.get_or_init(|| {
+        let Some(dir) = assets_dir() else { return Vec::new() };
+        let Ok(bytes) = std::fs::read(dir.join("sprites_by_state.bin")) else {
+            return Vec::new();
+        };
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    })
+}
+
+/// Map a block-state registry id to an atlas sprite id.
+/// Sprite 0 is reserved for the missing tile, so real blocks occupy 1..=4095.
+///
+/// 优先用真实贴图的 state 表；没有映射（或图集缺失）时回落到 C3-3 的
+/// 确定性取模，保证任何 state id 都有图。
 pub fn sprite_for_block(block: u32) -> u16 {
     if block == 0 {
         return MISSING_SPRITE;
     }
+    if let Some(&sprite) = state_sprites().get(block as usize) {
+        if sprite != 0 {
+            return sprite;
+        }
+    }
     if let Some(sprite) = real_sprites().get(&block) {
         return *sprite;
     }
-    let slots = SPRITE_COUNT - 1; // 255
+    let slots = SPRITE_COUNT - 1;
     (((block - 1) % slots) + 1) as u16
 }
 
@@ -241,12 +268,53 @@ impl Atlas {
 mod tests {
     use super::*;
 
+    /// E123：**只有空气（state 0）** 允许落到 sprite 0（缺失贴图）。
+    /// 网格里若出现 sprite 0，说明空气被当成方块网格化了 —— 这条钉住它。
+    #[test]
+    fn only_air_maps_to_the_missing_sprite() {
+        let zero: Vec<u32> = (0u32..600).filter(|&id| sprite_for_block(id) == 0).collect();
+        assert_eq!(zero, vec![0], "只有 state 0（空气）可以是缺失贴图");
+        for id in [1u32, 10, 89, 100, 200] {
+            assert_ne!(sprite_for_block(id), 0, "state {id} 不能落到缺失贴图");
+        }
+    }
+
+    /// E123 诊断：水（state 89）在图集里落在哪个 sprite、中心像素是什么颜色。
+    /// 用来解释"垂直向下看整屏发黑"。跑法：
+    /// `cargo test --release water_sprite_colour -- --nocapture`
+    #[test]
+    fn water_sprite_colour() {
+        let atlas = Atlas::generate();
+        // 整块 tile 的像素分布：合并后的 greedy quad 只用 4 个角的 UV，
+        // 取样点落在 tile 的哪个位置决定了整片颜色。
+        for sprite in [89u16, 9, 10, 5] {
+            let cx = (sprite as u32) % GRID;
+            let cy = (sprite as u32) / GRID;
+            let mut samples = Vec::new();
+            for (dx, dy) in [(0u32, 0u32), (15, 0), (0, 15), (15, 15), (7, 7)] {
+                samples.push(atlas.pixel(cx * TILE_PX + dx, cy * TILE_PX + dy));
+            }
+            println!("sprite {sprite} corner/centre samples: {:?}", samples);
+        }
+        for (name, id) in [("water", 89u32), ("dirt", 10)] {
+            let sprite = sprite_for_block(id);
+            let centre = atlas.tile_center(sprite);
+            let proc = block_color(id);
+            println!(
+                "{name}(state {id}) -> sprite {sprite}, atlas_centre {:?}, procedural {:?}",
+                centre, proc
+            );
+        }
+    }
+
     #[test]
     fn atlas_dimensions_and_missing_tile() {
         let atlas = Atlas::generate_procedural();
-        assert_eq!(atlas.width, 256);
-        assert_eq!(atlas.height, 256);
-        assert_eq!(atlas.rgba.len(), 256 * 256 * 4);
+        // E124：图集扩到 64x64 tile（1024px）才能装下 1286 个方块。
+        assert_eq!(atlas.width, ATLAS_PX);
+        assert_eq!(atlas.height, ATLAS_PX);
+        assert_eq!(atlas.width, 1024);
+        assert_eq!(atlas.rgba.len() as u32, ATLAS_PX * ATLAS_PX * 4);
         // Sprite 0 is the magenta/black missing tile, fully opaque.
         let c = atlas.tile_center(0);
         assert!(c[0] >= 200 || c[0] == 0, "missing tile must be magenta/black");
@@ -261,15 +329,30 @@ mod tests {
     #[test]
     fn sprite_for_block_is_deterministic_and_in_range() {
         assert_eq!(sprite_for_block(0), MISSING_SPRITE);
-        assert_eq!(sprite_for_block(1), 1);
-        assert_eq!(sprite_for_block(2), 2);
-        assert_eq!(sprite_for_block(255), 255);
-        // 1286+ states fold into the 255 slots, but deterministically.
-        assert_eq!(sprite_for_block(256), 1);
-        assert_eq!(sprite_for_block(1000), sprite_for_block(1000));
-        for b in 0..2000 {
-            assert!(sprite_for_block(b) < SPRITE_COUNT as u16);
+        for b in 0..4000 {
+            assert!(
+                sprite_for_block(b) < SPRITE_COUNT as u16,
+                "state {b} -> sprite out of atlas range"
+            );
         }
+        assert_eq!(sprite_for_block(12345), sprite_for_block(12345));
+    }
+
+    /// E124：`state → 方块 → tile` 展开必须让**同一方块的所有 state 共用一个
+    /// tile**（水的 16 个 level 共用一个），不同方块不同图。
+    /// 资产缺失（没有 `work/mc-assets/sprites_by_state.bin`）时跳过。
+    #[test]
+    fn one_block_all_states_share_one_tile() {
+        if state_sprites().is_empty() {
+            return;
+        }
+        let water: Vec<u16> = (89u32..=104).map(sprite_for_block).collect();
+        assert!(
+            water.iter().all(|&t| t == water[0] && t != 0),
+            "water states must share one real tile: {water:?}"
+        );
+        assert_ne!(sprite_for_block(9), sprite_for_block(89), "dirt 与 water 不能同图");
+        assert_ne!(sprite_for_block(89), sprite_for_block(105), "water 与 lava 不能同图");
     }
 
     #[test]

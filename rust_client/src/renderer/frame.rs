@@ -29,7 +29,7 @@
 
 use crate::renderer::atlas::{pack_sprite, Atlas, ATLAS_PX};
 use crate::renderer::lighter::face_shade;
-use crate::renderer::mesher::{mesh_chunk, ChunkMesh};
+use crate::renderer::mesher::{mesh_chunk_split, ChunkMesh};
 use crate::renderer::pipeline::{pack_uv, quantize_coord, BlockPipeline, BlockVertex};
 use crate::world::{ChunkData, EntityTable, World};
 use glam::{Mat4, Vec3, Vec4};
@@ -92,11 +92,17 @@ pub struct RenderFrame {
 
 // ── CPU-side camera math (pure, unit-tested without a GPU) ─────────────────
 
-/// Vulkan clip-space perspective: depth 0..1 (not OpenGL's -1..1) and a
-/// **negated Y** row, because Vulkan NDC +Y points down while the world's
-/// up axis is +Y. `m[1][1] = -f` both keeps "up" at the top of the image
-/// and preserves the CCW front-face convention of the E52 mesher under
-/// `FrontFace::CounterClockwise`.
+/// Vulkan clip-space perspective: depth 0..1 (not OpenGL's -1..1).
+///
+/// **E123 修正**：这里原来把 `m[1][1]` 写成 `-f`（"Vulkan NDC +Y 向下，所以
+/// 翻一下"），并靠两处读回代码再把行翻回来 —— 结果是**屏幕上看到的帧缓冲是
+/// 上下颠倒的**，只有 PNG 被翻正（当时用一次性开关抓过原始帧缓冲：
+/// 天空在下、地形在上、HUD 文字倒着；该开关已随翻转一起去掉）。
+///
+/// 正确做法：投影保持 `+f`，让 world +Y 落到 NDC -Y；Vulkan 的正高度视口
+/// 把 NDC -1 映射到图像的第 0 行（顶部），屏幕和读回就都是正的。
+/// 代价是屏幕空间绕序反了，所以 `pipeline.rs` 的 `front_face` 同步改为
+/// `Clockwise`（两面一起改才是等价变换，否则背面剔除会把整个世界剔掉）。
 pub fn perspective_vk(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fov_y * 0.5).tan();
     // glam's Mat4::from_cols_array takes column-major arrays.
@@ -106,9 +112,9 @@ pub fn perspective_vk(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
         0.0,
         0.0, // column 0
         0.0,
-        -f,
+        f,
         0.0,
-        0.0, // column 1 (Y flipped)
+        0.0, // column 1 (+Y up in the framebuffer)
         0.0,
         0.0,
         far / (near - far),
@@ -127,7 +133,20 @@ pub fn perspective_vk(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 /// position (`rel = origin - camera_block - camera_pos + local`).
 pub fn view_rotation(dir: Vec3) -> Mat4 {
     let z = -dir.normalize(); // RH camera looks down its own -Z
-    let x = Vec3::Y.cross(z).normalize();
+    // E123: `Y × z` degenerates when the camera looks straight up/down
+    // (dir ∥ ±Y): the cross product collapses to the zero vector and
+    // `normalize()` produced NaN — the whole view-projection went NaN, every
+    // vertex clipped, and the screen showed nothing but the sky clear colour.
+    // Fall back to the XZ residue of `z`, which still carries the yaw, so the
+    // basis stays continuous as pitch crosses ±90°.
+    let mut right = Vec3::Y.cross(z);
+    if right.length_squared() < 1e-8 {
+        right = Vec3::new(z.z, 0.0, -z.x);
+    }
+    if right.length_squared() < 1e-16 {
+        right = Vec3::X;
+    }
+    let x = right.normalize();
     let y = z.cross(x);
     Mat4::from_cols_array(&[
         x.x, y.x, z.x, 0.0, // column 0
@@ -252,11 +271,19 @@ pub fn apply_daylight(mesh: &mut ChunkMesh) {
 
 /// Mesh every loaded chunk within view distance and in front of the camera,
 /// concatenating into a single vertex/index buffer pair.
-pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMesh, usize) {
+/// E124：世界网格拆成两份 —— 不透明 + 流体（流体要在透明 pass 里画）。
+pub struct WorldMeshes {
+    pub opaque: ChunkMesh,
+    pub fluids: ChunkMesh,
+    pub chunks: usize,
+}
+
+pub fn collect_world_meshes(world: &World, cam: &Camera, aspect: f32) -> WorldMeshes {
     let (_, _, vp) = camera_matrices(cam, aspect);
     let cam_cx = (cam.eye[0] / 16.0).floor() as i32;
     let cam_cz = (cam.eye[2] / 16.0).floor() as i32;
     let mut all = ChunkMesh::default();
+    let mut fluids = ChunkMesh::default();
     let mut used = 0usize;
     for chunk in world.chunks() {
         if (chunk.x - cam_cx).abs() > VIEW_DISTANCE_CHUNKS
@@ -267,17 +294,27 @@ pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMes
         if frustum_culls_chunk(vp, cam.eye, chunk.x, chunk.z) {
             continue;
         }
-        let mut m = mesh_chunk(chunk, world);
+        let (mut m, mut f) = mesh_chunk_split(chunk, world);
         if daylight_fallback_needed(chunk) {
             apply_daylight(&mut m);
+            apply_daylight(&mut f);
         }
         let base = all.vertices.len() as u32;
         all.vertices.extend_from_slice(&m.vertices);
         all.indices.extend(m.indices.iter().map(|i| i + base));
         all.face_codes.extend_from_slice(&m.face_codes);
+        let fbase = fluids.vertices.len() as u32;
+        fluids.vertices.extend_from_slice(&f.vertices);
+        fluids.indices.extend(f.indices.iter().map(|i| i + fbase));
+        fluids.face_codes.extend_from_slice(&f.face_codes);
         used += 1;
     }
-    (all, used)
+    WorldMeshes { opaque: all, fluids, chunks: used }
+}
+
+pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMesh, usize) {
+    let m = collect_world_meshes(world, cam, aspect);
+    (m.opaque, m.chunks)
 }
 
 // ── C4-3 (E61): entity geometry on the same 48-byte BlockVertex contract ───
@@ -347,6 +384,18 @@ pub fn append_entity_geometry(mesh: &mut ChunkMesh, entities: &EntityTable) {
 
 /// C4-3: the world mesh plus the live entity geometry, in one buffer pair so
 /// the window's existing single draw call renders both.
+/// E124：带实体的**拆分**收集（不透明 + 流体）。
+pub fn collect_world_meshes_with_entities(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    entities: &EntityTable,
+) -> WorldMeshes {
+    let mut m = collect_world_meshes(world, cam, aspect);
+    append_entity_geometry(&mut m.opaque, entities);
+    m
+}
+
 pub fn collect_world_mesh_with_entities(
     world: &World,
     cam: &Camera,
@@ -635,6 +684,18 @@ pub fn render_rgba(
     height: u32,
     cam: &Camera,
 ) -> Result<(RenderFrame, Vec<u8>), String> {
+    render_rgba_with_fluids(vertices, indices, None, width, height, cam)
+}
+
+/// E124：离屏渲染 + 流体透明 pass。`fluids` 为 `None` 时与旧行为一致。
+pub fn render_rgba_with_fluids(
+    vertices: &[BlockVertex],
+    indices: &[u32],
+    fluids: Option<(&[BlockVertex], &[u32])>,
+    width: u32,
+    height: u32,
+    cam: &Camera,
+) -> Result<(RenderFrame, Vec<u8>), String> {
     let mut frame = RenderFrame {
         width,
         height,
@@ -819,6 +880,7 @@ pub fn render_rgba(
         host,
     )?;
     upload_host(&device, ibo_mem, index_bytes)?;
+
     let ubo_data = camera_ubo_bytes(cam, width as f32 / height as f32);
     let (ubo, ubo_mem) = make_buffer(
         &device,
@@ -859,6 +921,46 @@ pub fn render_rgba(
         BlockPipeline::new(&device, render_pass, width, height),
         "BlockPipeline::new",
     )?;
+    // E124：流体网格 + 透明管线（没有流体时全部为 null）。
+    let mut fluid_bufs: Option<(vk::Buffer, vk::DeviceMemory, vk::Buffer, vk::DeviceMemory, u32, BlockPipeline)> = None;
+    if let Some((fv, fi)) = fluids {
+        if !fv.is_empty() && !fi.is_empty() {
+            let fvert = unsafe {
+                std::slice::from_raw_parts(
+                    fv.as_ptr().cast::<u8>(),
+                    fv.len() * std::mem::size_of::<BlockVertex>(),
+                )
+            };
+            let (fvbo, fvbo_mem) = make_buffer(
+                &device,
+                physical,
+                fvert.len() as u64,
+                vk::BufferUsageFlags::VertexBuffer,
+                host,
+            )?;
+            upload_host(&device, fvbo_mem, fvert)?;
+            let findex = unsafe {
+                std::slice::from_raw_parts(
+                    fi.as_ptr().cast::<u8>(),
+                    fi.len() * std::mem::size_of::<u32>(),
+                )
+            };
+            let (fibo, fibo_mem) = make_buffer(
+                &device,
+                physical,
+                findex.len() as u64,
+                vk::BufferUsageFlags::IndexBuffer,
+                host,
+            )?;
+            upload_host(&device, fibo_mem, findex)?;
+            let fluid_pipe = vk_res(
+                BlockPipeline::new_translucent(&device, render_pass, width, height),
+                "BlockPipeline::new_translucent",
+            )?;
+            fluid_bufs = Some((fvbo, fvbo_mem, fibo, fibo_mem, fi.len() as u32, fluid_pipe));
+        }
+    }
+
 
     // ── sampler + descriptor set (E51's three bindings) ──
     let sampler = vk_res(
@@ -1064,6 +1166,20 @@ pub fn render_rgba(
     cmd.bind_vertex_buffers(0, &[vbo], &[0]);
     cmd.bind_index_buffer(ibo, 0, vk::IndexType::Uint32);
     cmd.draw_indexed(indices.len() as u32, 1, 0, 0, 0);
+    // E124：流体在不透明之后单独一趟（alpha 混合、不写深度）。
+    if let Some((fvbo, _fvmem, fibo, _fimem, fcount, ref fpipe)) = fluid_bufs {
+        cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, fpipe.pipeline);
+        cmd.bind_descriptor_sets(
+            vk::PipelineBindPoint::Graphics,
+            fpipe.pipeline_layout,
+            0,
+            &sets,
+            &[],
+        );
+        cmd.bind_vertex_buffers(0, &[fvbo], &[0]);
+        cmd.bind_index_buffer(fibo, 0, vk::IndexType::Uint32);
+        cmd.draw_indexed(fcount, 1, 0, 0, 0);
+    }
     cmd.end_render_pass();
 
     cmd.pipeline_barrier(
@@ -1126,13 +1242,11 @@ pub fn render_rgba(
     )?;
     let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), readback_size as usize) };
     let mut rgba = vec![0u8; readback_size as usize];
-    // Empirical orientation fix, pinned by `world_up_maps_to_image_top`:
-    // the offscreen colour readback is vertically mirrored relative to
-    // conventional top-down image rows for this pipeline (Vulkan clip Y +
-    // B8G8R8A8 copy). Reverse the row order while swizzling BGRA → RGBA so
-    // row 0 of the returned buffer / PNG is the top of the scene.
+    // E123: 不再翻转行序 —— 投影已改为 +Y 向上（`perspective_vk`），
+    // 帧缓冲的第 0 行就是画面顶部，直接按行搬即可（只做 BGRA → RGBA 换序）。
+    // 这里曾有一版"经验性镜像修正"，它掩盖了屏幕上下颠倒的真实 bug。
     for y in 0..height {
-        let src_y = height - 1 - y;
+        let src_y = y;
         for x in 0..width {
             let s = ((src_y * width + x) * 4) as usize;
             let d = ((y * width + x) * 4) as usize;
@@ -1202,10 +1316,18 @@ pub fn render_world_rgba(
     height: u32,
     cam: &Camera,
 ) -> Result<(RenderFrame, Vec<u8>), String> {
-    let (mesh, chunks) = collect_world_mesh(world, cam, width as f32 / height as f32);
-    let (mut frame, rgba) = render_rgba(&mesh.vertices, &mesh.indices, width, height, cam)?;
-    frame.quads = mesh.quad_count();
-    frame.chunks = chunks;
+    // E124：不透明 + 流体分两趟画（流体带 alpha 混合）。
+    let meshes = collect_world_meshes(world, cam, width as f32 / height as f32);
+    let (mut frame, rgba) = render_rgba_with_fluids(
+        &meshes.opaque.vertices,
+        &meshes.opaque.indices,
+        Some((&meshes.fluids.vertices, &meshes.fluids.indices)),
+        width,
+        height,
+        cam,
+    )?;
+    frame.quads = meshes.opaque.quad_count();
+    frame.chunks = meshes.chunks;
     Ok((frame, rgba))
 }
 
@@ -1258,17 +1380,53 @@ mod tests {
         }
     }
 
+    /// E123：相机看向**正上/正下**时视图基必须仍有定义。
+    ///
+    /// 旧实现 `x = Y × z` 在 dir ∥ ±Y 时退化成零向量，`normalize()` 出 NaN，
+    /// 整条 view-projection 变 NaN → 所有顶点被裁掉，屏幕只剩天空清屏色
+    /// （就是用户看到的"垂直看上下整屏变蓝"）。这里直接钉住四个极点方向：
+    /// 矩阵必须全有限，且仍正交归一。
+    #[test]
+    fn view_rotation_survives_looking_straight_up_and_down() {
+        let dirs = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 6.1e-17),   // 从下方逼近正上（f32 的 cos(90°) 残量）
+            Vec3::new(-4.4e-8, -1.0, 0.0),  // 从侧面逼近正下
+        ];
+        for dir in dirs {
+            let m = view_rotation(dir);
+            let cols = m.to_cols_array();
+            assert!(
+                cols.iter().all(|v| v.is_finite()),
+                "view basis has NaN/Inf for dir {dir:?}"
+            );
+            let r = glam::Mat3::from_mat4(m);
+            let ident = r * r.transpose();
+            for (i, v) in ident.to_cols_array().iter().enumerate() {
+                let want = if i % 4 == 0 { 1.0 } else { 0.0 };
+                assert!(
+                    (v - want).abs() < 1e-4,
+                    "basis not orthonormal at {dir:?}: got {v}, want {want}"
+                );
+            }
+        }
+    }
+
     /// Vulkan clip space: near plane → depth 0, far plane → depth 1,
     /// and world +Y must land in the negative NDC-Y half (top of the image).
     #[test]
-    fn perspective_vk_maps_depth_zero_to_one_and_flips_y() {
+    fn perspective_vk_maps_depth_zero_to_one_and_keeps_y_up() {
         let p = perspective_vk(60f32.to_radians(), 1.0, 0.1, 100.0);
         let near = p * Vec4::new(0.0, 0.0, -0.1, 1.0);
         let far = p * Vec4::new(0.0, 0.0, -100.0, 1.0);
         assert!((near.z / near.w).abs() < 1e-4, "near depth {}", near.z / near.w);
         assert!((far.z / far.w - 1.0).abs() < 1e-4, "far depth {}", far.z / far.w);
         let up = p * Vec4::new(0.0, 1.0, -10.0, 1.0);
-        assert!(up.y < 0.0, "world +Y must map to negative NDC-Y (Vulkan Y-down)");
+        // E123: 这个渲染目标上 NDC +Y 落在图像第 0 行（屏幕顶部），所以
+        // world +Y 必须映射到 **正的** NDC-Y。写成负号（旧行为）会让整个
+        // 画面上下颠倒，只靠读回时翻行序伪装成正常。
+        assert!(up.y > 0.0, "world +Y must map to positive NDC-Y (image top)");
     }
 
     /// The frustum test must reject chunks behind the camera and keep the one

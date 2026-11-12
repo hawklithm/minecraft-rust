@@ -24,7 +24,8 @@
 //! repeat the sprite texture across their area.
 
 use crate::renderer::atlas::pack_sprite;
-use crate::renderer::lighter::{face_light, light_at};
+use crate::renderer::faces;
+use crate::renderer::lighter::{face_light, face_light_full, light_at};
 use crate::renderer::pipeline::{BlockVertex, SPRITE_BITS, pack_uv, quantize_coord};
 use crate::world::{ChunkData, SectionData, World};
 
@@ -134,6 +135,44 @@ impl ChunkMesh {
     }
 }
 
+/// 流体 state 区间（水 89..=104、岩浆 105..=120），来自
+/// `work/mc-assets/fluids.bin`（`work/gen_state_sprites.py` 生成）。
+///
+/// E124：流体要单独走透明 pass，不能混在不透明网格里 —— 否则垂直向下看
+/// 就是一层不透光的水面（E123 里"地面消失/发黑"的观感来源之一）。
+static FLUID_RANGES: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+
+fn fluid_ranges() -> &'static [(u32, u32)] {
+    FLUID_RANGES.get_or_init(|| {
+        let Some(dir) = crate::renderer::atlas::assets_dir() else {
+            return Vec::new();
+        };
+        let Ok(bytes) = std::fs::read(dir.join("fluids.bin")) else {
+            return Vec::new();
+        };
+        if bytes.len() < 4 {
+            return Vec::new();
+        }
+        let n = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 4 + i * 8;
+            if off + 8 > bytes.len() {
+                break;
+            }
+            let start = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let end = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+            out.push((start, end));
+        }
+        out
+    })
+}
+
+/// 该 block-state 是否流体（水/岩浆）。
+pub fn is_fluid_state(state: u32) -> bool {
+    fluid_ranges().iter().any(|&(s, e)| state >= s && state <= e)
+}
+
 /// Absolute block Y of a section's bottom layer.
 pub fn section_y(si: usize) -> i32 {
     SECTION_Y_MIN + si as i32 * 16
@@ -178,10 +217,49 @@ fn quad_points(face: Face, w: usize, u: usize, v: usize, width: usize, height: u
     pts
 }
 
+/// 该 state 的某个面用哪个 tile：优先面表（E125 按面贴图），
+/// 面表缺失或没有该面时回落到 E124 的"整块一个 tile"。
+fn sprite_for_face(block: u32, face_code: u32) -> u16 {
+    faces::face_sprite(block, face_code).unwrap_or_else(|| {
+        // 回落：整块一个 tile（E124 行为）。
+        pack_sprite(block, face_code) as u16 & ((1 << SPRITE_BITS) - 1) as u16
+    })
+}
+
+/// 该面的群系染色倍率（E125）。不染色的面返回 `[1.0; 3]`。
+///
+/// 颜色来源链：`Biome.getGrassColor` → `GrassColor.get(temp,rain)` 查
+/// `colormap/grass.png`（`work/gen_biome_tints.py` 预求值），再按
+/// `ClientLevel.calculateBlockTint` 的 5×5 平均。
+fn face_tint(
+    chunk: &ChunkData,
+    world: &World,
+    si: usize,
+    cell: [usize; 3],
+    block: u32,
+    face_code: u32,
+) -> [f32; 3] {
+    let kind = faces::face_tint_kind(block, face_code);
+    if !kind.needs_biome_color() {
+        return [1.0, 1.0, 1.0];
+    }
+    let wx = chunk.x * 16 + cell[0] as i32;
+    let wy = section_y(si) + cell[1] as i32;
+    let wz = chunk.z * 16 + cell[2] as i32;
+    let c = faces::blended_biome_colors(world, wx, wy, wz);
+    let rgb = c.color_for(kind);
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_quad(
     mesh: &mut ChunkMesh,
     chunk: &ChunkData,
+    world: &World,
     si: usize,
     origin: [i32; 3],
     face: Face,
@@ -195,8 +273,14 @@ fn emit_quad(
 ) {
     let pts = quad_points(face, w, u, v, width, height);
     let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-    let sprite = pack_sprite(block, face.code());
-    let light_tint = face_light(chunk, si, cell[0], cell[1], cell[2], face.code());
+    // E125：按面取贴图（草方块顶/侧/底不同图、原木顶面=年轮）。
+    let sprite = (sprite_for_face(block, face.code()) as u32) | (face.code() << SPRITE_BITS);
+    let mut light_tint = face_light(chunk, si, cell[0], cell[1], cell[2], face.code());
+    // E125：群系染色（grass/foliage/dry_foliage/water）乘到光照上。
+    let tint = face_tint(chunk, world, si, cell, block, face.code());
+    light_tint[0] *= tint[0];
+    light_tint[1] *= tint[1];
+    light_tint[2] *= tint[2];
     let base = mesh.vertices.len() as u32;
     for i in 0..4 {
         let [x, y, z] = pts[i];
@@ -223,11 +307,138 @@ fn emit_quad(
     mesh.face_codes.push(face.code());
 }
 
+/// E127：把 state 的**显式四边形**（含斜置 element）发射进网格。
+///
+/// BSH2 的 4 角已经由生成器按 `FaceBakery` 烘焙（element 3×3 旋转先行、
+/// 模型级旋转后行），UV 是逐角绑定，绝不能再用 AABB + 矩形 UV 重算。
+/// 光照/染色方向用 quad 自己的 `light_dir()`（`shade_direction_override`），
+/// 绕序用**实际角法线**与 `dir` 的方向比较，而不是 plane_axes。
+fn emit_shape_quads(
+    mesh: &mut ChunkMesh,
+    chunk: &ChunkData,
+    world: &World,
+    si: usize,
+    origin: [i32; 3],
+    cell: [usize; 3],
+    state: u32,
+) {
+    let quads = crate::renderer::shapes::shape_quads(state, cell);
+    if quads.is_empty() {
+        return;
+    }
+    for q in quads {
+        // E129: `ModelBlockRenderer.java:161-167` → `Block.shouldRenderFace`
+        // (`Block.java:312-321`)。邻居的 `getFaceOcclusionShape` 是满块时
+        // 该 cullface 面完全被遮住，vanilla 不发射。这里按最小可证判据：
+        // 邻居是「走 greedy 整块路径的非空气非流体」方格 = 满块遮挡。
+        // 多盒 / 流体 / 未加载邻块保守保留（与整块路径的 visible 逻辑一致）。
+        if (1..=6).contains(&q.cull) && std::env::var("MC_NO_CULL").is_err() {
+            let face = Face::ALL[(q.cull - 1) as usize];
+            let nb = neighbour_block(chunk, world, si, cell, face.normal());
+            let full = nb != AIR && !is_fluid_state(nb)
+                && !crate::renderer::shapes::needs_boxes(nb);
+            if full {
+                continue;
+            }
+        }
+        let dir_code = q.dir as u32;
+        let light_code = q.light_dir();
+        // 每个面按自己的方向重算光照/染色。E129：
+        //   * 采样位置用**几何法线** `dir`（vanilla lightCoords 不看 shade 覆盖）；
+        //   * 面亮度倍率用 `light_dir()`（`shade_direction_override` 优先，
+        //     `BlockModelLighter.java:249-255`）；
+        //   * `light_emission` 在面阴影之前对两个通道取 max
+        //     （`LightCoordsUtil.lightCoordsWithEmission:63-69`）。
+        let mut lt = face_light_full(
+            chunk, si, cell[0], cell[1], cell[2], dir_code, light_code, q.light,
+        );
+        let tr = face_tint(chunk, world, si, cell, state, light_code);
+        lt[0] *= tr[0];
+        lt[1] *= tr[1];
+        lt[2] *= tr[2];
+        // per-corner UV 已经在 0..1（生成器按 0..16 纹理像素除以 16）。
+        let sprite = (q.tile as u32) | (dir_code << SPRITE_BITS);
+        let start = mesh.vertices.len() as u32;
+        for (i, [x, y, z]) in q.corners.iter().enumerate() {
+            mesh.vertices.push(BlockVertex {
+                pos_xy: [quantize_coord(*x), quantize_coord(*z)],
+                pos_z: quantize_coord(*y),
+                uv: pack_uv(q.uvs[i][0], q.uvs[i][1]),
+                sprite,
+                light_tint: lt,
+                origin,
+            });
+        }
+        // 绕序：vanilla FaceInfo 的 4 角保证 (p1-p0)×(p2-p0) 朝面法线；
+        // 但 closestDirection 可能只取到「最接近」的六向，斜置面仍需按
+        // 实际法线与该方向比较，避免 Back cull 把整面剔掉。
+        let a = [
+            q.corners[1][0] - q.corners[0][0],
+            q.corners[1][1] - q.corners[0][1],
+            q.corners[1][2] - q.corners[0][2],
+        ];
+        let b = [
+            q.corners[2][0] - q.corners[0][0],
+            q.corners[2][1] - q.corners[0][1],
+            q.corners[2][2] - q.corners[0][2],
+        ];
+        let normal = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        let face_enum = Face::ALL[(q.dir - 1) as usize];
+        let n = face_enum.normal();
+        let aligned = normal[0] * n[0] as f32 + normal[1] * n[1] as f32
+            + normal[2] * n[2] as f32;
+        if aligned < 0.0 {
+            mesh.indices.extend_from_slice(&[
+                start, start + 2, start + 1, start, start + 3, start + 2,
+            ]);
+        } else {
+            mesh.indices.extend_from_slice(&[
+                start, start + 1, start + 2, start, start + 2, start + 3,
+            ]);
+        }
+        mesh.face_codes.push(dir_code);
+    }
+}
+
 /// Greedy-mesh a single decoded chunk. `world` supplies cross-chunk neighbours.
 pub fn mesh_chunk(chunk: &ChunkData, world: &World) -> ChunkMesh {
-    let mut mesh = ChunkMesh::default();
+    mesh_chunk_filtered(chunk, world, false).0
+}
+
+/// 把区块网格拆成"不透明"和"流体"两份。
+///
+/// * 不透明面：非空气、非流体；相邻格是空气**或流体**时都要出（这样水下
+///   海床才看得见）。
+/// * 流体面：只在水/岩浆与其**空气**相邻时出（水-水之间不出面，水-固体之间
+///   也不出，和 vanilla 的流体渲染一致）。
+pub fn mesh_chunk_split(chunk: &ChunkData, world: &World) -> (ChunkMesh, ChunkMesh) {
+    mesh_chunk_filtered(chunk, world, true)
+}
+
+fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkMesh, ChunkMesh) {
+    let mut opaque = ChunkMesh::default();
+    let mut fluids = ChunkMesh::default();
     for si in 0..SECTION_COUNT.min(chunk.sections.len()) {
         let origin = [chunk.x * 16, section_y(si), chunk.z * 16];
+        // E126: 先把本 section 里需要"多盒形状"的方块单独发射（台阶/楼梯/栅栏…），
+        // 整块 greedy 路径随后会跳过它们（否则同一个方块会被画两遍）。
+        for y in 0..16usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let state = chunk.sections[si].block(x, y, z);
+                    if state == AIR || !crate::renderer::shapes::needs_boxes(state) {
+                        continue;
+                    }
+                    emit_shape_quads(
+                        &mut opaque, chunk, world, si, origin, [x, y, z], state,
+                    );
+                }
+            }
+        }
         for face in Face::ALL {
             let axis = face.axis();
             let (ua, va) = plane_axes(axis);
@@ -246,7 +457,21 @@ pub fn mesh_chunk(chunk: &ChunkData, world: &World) -> ChunkMesh {
                         if block == AIR {
                             continue;
                         }
-                        if neighbour_block(chunk, world, si, p, n) != AIR {
+                        // E126：多盒形状已单独发射，整块路径必须跳过，
+                        // 否则台阶/楼梯会被再画一个满块。
+                        if crate::renderer::shapes::needs_boxes(block) {
+                            continue;
+                        }
+                        let fluid = is_fluid_state(block);
+                        let nb = neighbour_block(chunk, world, si, p, n);
+                        // 不透明面：相邻是空气或流体都要出（水下海床可见）。
+                        // 流体面：只有相邻是空气才出（水-水、水-固体都不出）。
+                        let visible = if fluid {
+                            nb == AIR
+                        } else {
+                            nb == AIR || is_fluid_state(nb)
+                        };
+                        if !visible {
                             continue;
                         }
                         let (sky, bl) = light_at(chunk, si, p[0], p[1], p[2]);
@@ -277,8 +502,14 @@ pub fn mesh_chunk(chunk: &ChunkData, world: &World) -> ChunkMesh {
                         cell[axis] = w;
                         cell[ua] = u;
                         cell[va] = v;
+                        // 拆分模式：流体进 fluids，其余进 opaque。
+                        let dest = if split && is_fluid_state(key.0) {
+                            &mut fluids
+                        } else {
+                            &mut opaque
+                        };
                         emit_quad(
-                            &mut mesh, chunk, si, origin, face, cell, w, u, v,
+                            dest, chunk, world, si, origin, face, cell, w, u, v,
                             width, height, key.0,
                         );
                         for dv in 0..height {
@@ -292,7 +523,7 @@ pub fn mesh_chunk(chunk: &ChunkData, world: &World) -> ChunkMesh {
             }
         }
     }
-    mesh
+    (opaque, fluids)
 }
 
 #[cfg(test)]
@@ -326,6 +557,297 @@ mod tests {
 
     fn set_block(chunk: &mut ChunkData, si: usize, x: usize, y: usize, z: usize, id: u32) {
         chunk.sections[si].blocks[((y << 4) | z) << 4 | x] = id;
+    }
+
+    /// E125: 把一个 section 的所有生物群系单元设成 `biome`。
+    fn set_biome(chunk: &mut ChunkData, si: usize, biome: u32) {
+        for cell in chunk.sections[si].biomes.iter_mut() {
+            *cell = biome;
+        }
+    }
+
+    /// E125 核心端到端断言：草方块的**顶面与侧面必须拿到不同的 sprite**，
+    /// 而底面拿到的是泥土的 tile（三面三图）。
+    #[test]
+    fn mesher_emits_per_face_sprites_for_grass_block() {
+        if !faces::face_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 9); // grass_block snowy=false
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        let mut by_face = std::collections::BTreeMap::new();
+        for (q, &code) in mesh.face_codes.iter().enumerate() {
+            by_face.insert(code, mesh.vertices[q * 4].sprite & 8191);
+        }
+        let top = by_face[&4];
+        let side = by_face[&5];
+        let bottom = by_face[&3];
+        assert_ne!(top, side, "顶面与侧面必须不同 sprite");
+        assert_ne!(top, bottom, "顶面与底面必须不同 sprite");
+        assert_ne!(side, bottom, "侧面与底面必须不同 sprite");
+        // 与面表/生成脚本的钉值一致（grass_block_top=9、side=11、dirt=8）。
+        assert_eq!(top, 9, "草方块顶面 sprite");
+        assert_eq!(side, 11, "草方块侧面 sprite");
+        assert_eq!(bottom, 8, "草方块底面 sprite");
+    }
+
+    /// E126：台阶在网格里必须是**半块**（顶面在 y=0.5），而不是满块。
+    /// 这条同时钉住"整块 greedy 路径必须跳过有多盒形状的 state"。
+    #[test]
+    fn mesher_emits_a_half_height_slab_instead_of_a_full_cube() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 15180); // oak_slab（默认状态）
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert!(!mesh.is_empty(), "台阶必须产出几何");
+        // 顶面（code 4）的四个顶点 y 必须都是 0.5（section 内 y=8 → 8.5）
+        let mut top_seen = false;
+        for (q, &code) in mesh.face_codes.iter().enumerate() {
+            if code != 4 {
+                continue;
+            }
+            top_seen = true;
+            for i in 0..4 {
+                let v = decode_pos(&mesh.vertices[q * 4 + i]);
+                assert!(
+                    (v[1] - 8.5).abs() < 1e-4,
+                    "台阶顶面 y 必须是 8.5（半块），实际 {}",
+                    v[1]
+                );
+            }
+        }
+        assert!(top_seen, "台阶必须有顶面");
+        // 不能有满块才有的 16 高侧面：所有顶点的 y 都 ≤ 8.5
+        for v in &mesh.vertices {
+            let p = decode_pos(v);
+            assert!(p[1] <= 8.5 + 1e-4, "台阶不该有超过半块高的顶点: {}", p[1]);
+        }
+    }
+
+    /// E126：楼梯必须是**两块**（下半 + 上半后半），顶点 y 同时出现 8 与 16。
+    #[test]
+    fn mesher_emits_two_boxes_for_stairs() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 5474); // oak_stairs（默认状态）
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert!(!mesh.is_empty());
+        let mut ys: Vec<f32> = mesh.vertices.iter().map(|v| decode_pos(v)[1]).collect();
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let min = *ys.first().unwrap();
+        let max = *ys.last().unwrap();
+        // 方块在 section 内 y=8，盒子坐标是 0..16 的 1/16 单位：
+        //   from y=0  → 8.0 ；to y=16 → 8 + 16/16 = 9.0
+        assert!((min - 8.0).abs() < 1e-4, "楼梯底面在 y=8，实际 {min}");
+        assert!((max - 9.0).abs() < 1e-4, "楼梯顶面在 y=9（满一格），实际 {max}");
+        // 必须出现中间的 y=8.5（下半盒顶面，8 + 8/16）
+        assert!(
+            ys.iter().any(|y| (*y - 8.5).abs() < 1e-4),
+            "楼梯下半盒的顶面必须在 y=8.5，实际 ys={ys:?}"
+        );
+    }
+
+    /// E126：栅栏柱必须是 4×16×4（居中），而不是满块。
+    #[test]
+    fn mesher_emits_a_thin_fence_post() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 8666); // oak_fence（默认状态）
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert!(!mesh.is_empty());
+        // 所有顶点 x/z 必须落在 8+6/16 .. 8+10/16 之间（柱子在格内居中）
+        for v in &mesh.vertices {
+            let p = decode_pos(v);
+            assert!(
+                p[0] >= 8.375 - 1e-4 && p[0] <= 8.625 + 1e-4,
+                "栅栏柱 x 越界: {}",
+                p[0]
+            );
+            assert!(
+                p[2] >= 8.375 - 1e-4 && p[2] <= 8.625 + 1e-4,
+                "栅栏柱 z 越界: {}",
+                p[2]
+            );
+        }
+    }
+
+    /// E127：45° cross（树苗）必须是斜置薄片，且 tile / UV 按生成器原样进入顶点。
+    /// 这条钉住「BSH2 显式角 → 顶点」整条链，防止又回落到满块/错误贴图。
+    #[test]
+    fn mesher_emits_rotated_cross_quads_with_explicit_uv() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 30); // oak_sapling
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        let quads = mesh.quad_count();
+        assert!(quads >= 4, "cross 至少 4 个面，实际 {quads}");
+        // 4 个角都不是轴对齐满块：x/z 应落在 0.05..0.95 的斜线上。
+        let mut diagonal = false;
+        for q in 0..quads {
+            let v = &mesh.vertices[q * 4];
+            let p = decode_pos(v);
+            let (x, z) = (p[0] - 8.0, p[2] - 8.0);
+            if (x - 0.95).abs() < 0.02 && (z - 0.05).abs() < 0.02 {
+                diagonal = true;
+            }
+            assert!(v.sprite & 8191 == 29, "oak_sapling 必须用 tile 29，实际 {}",
+                    v.sprite & 8191);
+            // u 低 12 位、v 高 12 位；第一个角是 (0,0)
+            assert_eq!(v.uv & 4095, 0, "u0 = 0");
+            assert_eq!((v.uv >> 12) & 4095, 0, "v0 = 0");
+        }
+        assert!(diagonal, "必须有 45° 斜置角 (0.95, 0.05)");
+    }
+
+    /// E129：`cullface` 邻块剔除。台阶（5 个面带 cullface）悬空时
+    /// 6 个面全发；下方与北侧各放一块石头后，down 与 north 两个面
+    /// 必须被剔除（`Block.shouldRenderFace`：邻居满块遮挡）。
+    #[test]
+    fn cullface_drops_faces_whose_neighbour_is_a_full_block() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        // 只统计台阶那一格的 quad（石头邻居自己也有 greedy 面，要排除）。
+        // 判据：quad 的 4 个顶点都落在台阶格子 (8..9)^3 内（含 9.0 边界），
+        // `decode_pos` 返回 section-local 坐标；`set_block` 第 1 参是 section。
+        let slab_quads = |chunk: &ChunkData| -> usize {
+            let world = world_with(chunk.clone());
+            let mesh = mesh_chunk(chunk, &world);
+            let mut n = 0;
+            for q in mesh.vertices.chunks_exact(4) {
+                let inside = q.iter().all(|v| {
+                    let p = decode_pos(v);
+                    p[0] >= 8.0 - 1e-3 && p[0] <= 9.0 + 1e-3
+                        && p[1] >= 8.0 - 1e-3 && p[1] <= 9.0 + 1e-3
+                        && p[2] >= 8.0 - 1e-3 && p[2] <= 9.0 + 1e-3
+                });
+                if inside {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let mut lone = empty_chunk();
+        set_block(&mut lone, 4, 8, 8, 8, 15180); // oak_slab
+        assert_eq!(slab_quads(&lone), 6, "悬空台阶 6 个面");
+
+        let mut surrounded = empty_chunk();
+        set_block(&mut surrounded, 4, 8, 8, 8, 15180);
+        set_block(&mut surrounded, 4, 8, 7, 8, 1);  // stone below (-Y)
+        set_block(&mut surrounded, 4, 8, 8, 7, 1);  // stone north (-Z)
+        assert_eq!(slab_quads(&surrounded), 4,
+                   "down + north 被邻居挡住，应只剩 4 个面");
+    }
+
+    /// E129：`light_emission` 必须抬高顶点亮度（`open_eyeblossom` 35718，
+    /// emission 15 → 亮度至少 15/15 的可见下限）。
+    #[test]
+    fn light_emission_raises_the_vertex_brightness() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 35718); // open_eyeblossom (emission 15)
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert!(!mesh.is_empty(), "eyeblossom 必须有几何");
+        // 所有顶点亮度都必须 ≥ 0.05 + 0.95*(15/15) * 最小面阴影(0.5)
+        // = 0.5（down 面），即 emission 把暗面也抬到可见。
+        for v in &mesh.vertices {
+            assert!(v.light_tint[0] >= 0.5 - 1e-4,
+                    "emission 15 的顶点亮度应 >= 0.5，实际 {}", v.light_tint[0]);
+        }
+    }
+
+    /// E126：整块方块（石头）必须**仍然**走 greedy 路径 —— 6 个面、24 顶点，
+    /// 不能因为多盒路径的接入而被重复发射。
+    #[test]
+    fn full_cubes_still_take_the_greedy_path_after_the_multi_box_hook() {
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 1); // stone
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert_eq!(mesh.quad_count(), 6, "石头仍然只有 6 个面");
+        assert_eq!(mesh.vertices.len(), 24);
+        assert_eq!(mesh.indices.len(), 36);
+    }
+
+    /// E125: 原木的顶面（年轮）与侧面（树皮）在网格里必须是两个 sprite。
+    #[test]
+    fn mesher_emits_log_end_grain_on_the_top_face_only() {
+        if !faces::face_table_available() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 140); // oak_log axis=y（默认状态）
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        let mut by_face = std::collections::BTreeMap::new();
+        for (q, &code) in mesh.face_codes.iter().enumerate() {
+            by_face.insert(code, mesh.vertices[q * 4].sprite & 8191);
+        }
+        assert_eq!(by_face[&4], 61, "顶面是年轮 oak_log_top");
+        assert_eq!(by_face[&5], 62, "侧面是树皮 oak_log");
+        assert_ne!(by_face[&4], by_face[&5]);
+        assert_eq!(by_face[&3], 61, "底面也是年轮");
+    }
+
+    /// E125: 群系染色必须真的乘进 `light_tint` —— 同一个草方块顶面在
+    /// plains(id 1) 与 desert(id 5) 下的顶点颜色必须不同，且 desert 更偏黄
+    /// （红>绿）。资产缺失时跳过。
+    #[test]
+    fn biome_tint_reaches_the_vertex_colour() {
+        if !faces::face_table_available() || !faces::biome_tints_available() {
+            return;
+        }
+        let top_tint = |biome: u32| -> [f32; 4] {
+            let mut chunk = empty_chunk();
+            set_block(&mut chunk, 4, 8, 8, 8, 9); // grass_block
+            set_biome(&mut chunk, 4, biome);
+            let world = world_with(chunk.clone());
+            let mesh = mesh_chunk(&chunk, &world);
+            let q = mesh
+                .face_codes
+                .iter()
+                .position(|&c| c == 4)
+                .expect("grass block has a top face");
+            mesh.vertices[q * 4].light_tint
+        };
+        let plains = top_tint(1);
+        let desert = top_tint(5);
+        assert_ne!(plains, desert, "不同群系的草顶颜色必须不同（染色没生效）");
+        // desert 草色 #BFB755：红分量 > 绿分量；plains #91BD59：绿 > 红。
+        assert!(desert[0] > desert[1], "desert 草色应偏黄（R>G）: {desert:?}");
+        assert!(plains[1] > plains[0], "plains 草色应偏绿（G>R）: {plains:?}");
+        // 底面是泥土（不染色），两种群系下必须一致。
+        let bottom_tint = |biome: u32| -> [f32; 4] {
+            let mut chunk = empty_chunk();
+            set_block(&mut chunk, 4, 8, 8, 8, 9);
+            set_biome(&mut chunk, 4, biome);
+            let world = world_with(chunk.clone());
+            let mesh = mesh_chunk(&chunk, &world);
+            let q = mesh.face_codes.iter().position(|&c| c == 3).expect("bottom face");
+            mesh.vertices[q * 4].light_tint
+        };
+        assert_eq!(
+            bottom_tint(1),
+            bottom_tint(5),
+            "泥土底面不该受群系染色影响"
+        );
     }
 
     /// Decode a vertex back to section-local coords the way WGSL does.
@@ -368,6 +890,49 @@ mod tests {
     }
 
     #[test]
+    /// E124：水/岩浆必须认得出来（区间来自 `work/mc-assets/fluids.bin`）。
+    /// 资产缺失时跳过（此时没有流体判定，全部按不透明走）。
+    #[test]
+    fn fluid_states_come_from_the_generated_table() {
+        if fluid_ranges().is_empty() {
+            return;
+        }
+        assert!(is_fluid_state(89), "water[level=0] = 89 必须是流体");
+        assert!(is_fluid_state(104), "water 的最后一个 state 也是流体");
+        assert!(is_fluid_state(105), "lava 起点");
+        assert!(!is_fluid_state(1), "石头不是流体");
+        assert!(!is_fluid_state(0), "空气不是流体");
+    }
+
+    /// E124：拆分后水面进 `fluids`，实心块进 `opaque`；且水面下的实心顶面
+    /// 必须仍然生成（否则水下地形看不见）。
+    #[test]
+    fn split_puts_water_in_the_translucent_mesh_and_keeps_the_floor() {
+        if fluid_ranges().is_empty() {
+            return;
+        }
+        let mut chunk = empty_chunk();
+        // y=0 一层石头（section 4 的底层），y=1..3 灌水。
+        for x in 0..16 {
+            for z in 0..16 {
+                set_block(&mut chunk, 4, x, 0, z, 1);   // stone
+                for y in 1..4 {
+                    set_block(&mut chunk, 4, x, y, z, 89); // water
+                }
+            }
+        }
+        let world = world_with(chunk.clone());
+        let (opaque, fluids) = mesh_chunk_split(&chunk, &world);
+        assert!(opaque.quad_count() > 0, "石头必须还在不透明网格里");
+        assert!(fluids.quad_count() > 0, "水面必须在流体网格里");
+        // 水面：3 层水只有最上面那层顶面朝空气。
+        let water_tops = fluids.face_codes.iter().filter(|c| **c == 4).count();
+        assert_eq!(water_tops, 1, "水只有一层顶面（greedy 合并成 1 个 quad）");
+        // 石头顶面朝水 → 必须画出来。
+        let stone_tops = opaque.face_codes.iter().filter(|c| **c == 4).count();
+        assert_eq!(stone_tops, 1, "水下石头的顶面必须仍然生成");
+    }
+
     fn flat_plate_greedy_merges_top_face() {
         let mut chunk = empty_chunk();
         for x in 0..16 {

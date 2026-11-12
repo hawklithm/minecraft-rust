@@ -135,6 +135,74 @@ pub const BURN_IN_DAYLIGHT: [&str; 10] = [
     "zombie_horse", "zombie_villager", "drowned", "zombie_nautilus", "phantom",
 ];
 
+// ---- E120: the behavior layer (PanicGoal / MeleeAttackGoal / jump) --------
+
+/// `PanicGoal` speedModifier (PanicGoal.java:31) — panic runs at 2× the
+/// mob's base movement speed.
+pub const PANIC_SPEED_MODIFIER: f64 = 2.0;
+/// `PanicGoal#isPanic` duration roll: 60 + nextInt(50) ticks.
+pub const PANIC_DURATION_BASE: u32 = 60;
+pub const PANIC_DURATION_SPREAD: u32 = 50;
+/// Passive mobs that get `PanicGoal` (the ones this server spawns).
+pub const PANICS: [&str; 12] = [
+    "cow", "mooshroom", "pig", "sheep", "chicken", "rabbit", "villager",
+    "horse", "donkey", "mule", "cat", "wolf",
+];
+/// `Zombie#zombieAttack`: 20-tick melee interval (Zombie.java).
+pub const MELEE_ATTACK_INTERVAL: u32 = 20;
+/// `MeleeAttackGoal#getAttackReachSqr`: reach ≈ 1.0 block (width 0.6 mob).
+pub const MELEE_REACH_SQR: f64 = 1.0;
+/// `LivingEntity` jump power (Entity.java jumpFromGround → 0.42).
+pub const JUMP_POWER: f64 = 0.42;
+/// The `MOB_ATTACK` damage-sources name (damage_type registry).
+pub const DAMAGE_MOB_ATTACK: &str = "mob_attack";
+
+// ---- E122: breeding (Animal#setInLove / canMate / spawnChildFromBreeding) --
+
+/// `Animal#setInLove` → `inLoveTime = 600` ticks (Animal.java:90-96).
+pub const LOVE_TICKS: u32 = 600;
+/// `Animal#resetLove` / 生完后的 `setAge` 冷却 = 6000 ticks (Animal.java:60,150).
+pub const BREEDING_COOLDOWN: u32 = 6000;
+/// `AgeableMob#getBabyStartAge` = **-24000**：幼崽每 tick +1，到 0 成年。
+pub const BABY_AGE: i32 = -24000;
+/// `Animal#canMate` 的伙伴距离：8 格（`distanceToSqr(...) < 64.0`）。
+pub const BREED_RANGE_SQR: f64 = 64.0;
+/// `Mob#finalizeSpawn`/`AgeableMob#setAge` 的幼崽 HP 系数不建模，只记血量不变。
+
+/// 每种可繁殖生物的食物（`Animal#isFood` → `ItemTags.COW_FOOD` 等）。
+/// 只列本 server 会生成的种类；返回空表 = 不可用食物催情。
+pub fn breeding_food(path: &str) -> &'static [&'static str] {
+    match path {
+        "cow" | "mooshroom" | "sheep" | "goat" => &["wheat"],
+        "pig" => &["carrot", "potato", "beetroot"],
+        "chicken" => &["wheat_seeds", "melon_seeds", "pumpkin_seeds", "beetroot_seeds"],
+        "rabbit" => &["carrot", "golden_carrot", "dandelion"],
+        "horse" | "donkey" | "mule" => &["golden_apple", "golden_carrot", "apple"],
+        _ => &[],
+    }
+}
+
+/// 该生物是否吃这个物品（`isFood`）。
+pub fn is_breeding_food(path: &str, item: &str) -> bool {
+    breeding_food(path).iter().any(|f| *f == item)
+}
+
+/// Melee attack damage per difficulty (Zombie attribute attack 3.0 with the
+/// easy/hard difficulty multipliers; skeletons share the zombie values).
+pub fn melee_damage_for(difficulty: crate::food::Difficulty) -> f32 {
+    match difficulty {
+        crate::food::Difficulty::Peaceful => 0.0,
+        crate::food::Difficulty::Easy => 2.0,
+        crate::food::Difficulty::Normal => 3.0,
+        crate::food::Difficulty::Hard => 4.5,
+    }
+}
+
+/// PanicGoal membership: passive mobs only.
+pub fn panics_of(path: &str) -> bool {
+    PANICS.contains(&path)
+}
+
 /// Verified per-type `movement_speed` overrides (Java pins above); the rest
 /// fall back to the registered attribute default.
 pub fn movement_speed_of(path: &str) -> f64 {
@@ -266,6 +334,14 @@ pub struct MobBrain {
     pub stroll_hold: u32,
     pub yaw: f32,
     pub ticks: u32,
+    /// E120: PanicGoal panic countdown (ticks left to flee).
+    pub panic_ticks: u32,
+    /// E120: MeleeAttackGoal attack cooldown (ticks until next swing).
+    pub attack_cooldown: u32,
+    /// E122: `Animal#inLove` countdown（吃到催情食物后 600 tick）。
+    pub love_ticks: u32,
+    /// E122: 生完之后 6000 tick 内不能再次发情（`Animal#resetLove`）。
+    pub breed_cooldown: u32,
 }
 
 impl MobBrain {
@@ -282,6 +358,10 @@ impl MobBrain {
             stroll_hold: 0,
             yaw: 0.0,
             ticks: 0,
+            panic_ticks: 0,
+            attack_cooldown: 0,
+            love_ticks: 0,
+            breed_cooldown: 0,
         }
     }
 }
@@ -312,6 +392,17 @@ pub struct AiOutcome {
     /// CB 9 `block_update` (explosion destruction).
     pub block_updates: Vec<(Pos, u32)>,
     pub explosions: Vec<ExplosionInfo>,
+    /// E120 diagnostics: `(mob id, player key, damage)` melee hits landed.
+    pub melee_hits: Vec<(u32, u64, f32)>,
+    /// E120 diagnostics: mobs currently in panic.
+    pub panicking: u32,
+    /// E120 diagnostics: jump-assists emitted.
+    pub jumps: u32,
+    /// E122: 新生幼崽 `(baby id, entity type id, x, y, z)` —— 连接层据此发
+    /// CB 1 `add_entity`（客户端要先有实体才能渲染/收到后续移动）。
+    pub babies: Vec<(u32, u32, f64, f64, f64)>,
+    /// E122: 成功配对繁殖的次数（诊断 / 探针）。
+    pub breeding: u32,
     /// Diagnostics for probes/tests.
     pub fire_damage: u32,
     pub despawns: u32,
@@ -324,6 +415,8 @@ pub struct MobAi {
     pub game_time: u64,
     pub moves_sent: u64,
     pub explosions: u32,
+    /// E122: 成功繁殖次数（累计）。
+    pub breeding: u32,
 }
 
 impl Default for MobAi {
@@ -340,6 +433,7 @@ impl MobAi {
             game_time: 0,
             moves_sent: 0,
             explosions: 0,
+            breeding: 0,
         }
     }
 
@@ -421,12 +515,31 @@ impl MobAi {
             let speed = movement_speed_of(path);
             let mut dir: Option<(f64, f64)> = None;
             let mut target_y: Option<f64> = None;
+            let mut panic_speed = false;
+            // E120: PanicGoal has priority over every other movement goal.
+            if brain.panic_ticks > 0 {
+                brain.panic_ticks -= 1;
+                panic_speed = true;
+                dir = match nearest_player(&players, old_pos) {
+                    Some((px, pz, _)) => {
+                        // Flee directly away from the nearest player.
+                        let (dx, dz) = normalize(old_pos.0 - px, old_pos.2 - pz);
+                        Some((dx, dz))
+                    }
+                    None => Some((
+                        self.next_int(2001) as f64 / 1000.0 - 1.0,
+                        self.next_int(2001) as f64 / 1000.0 - 1.0,
+                    )),
+                };
+            }
             match behaviour {
                 Behaviour::Swell => {
                     if let Some((px, pz, d2)) = nearest_player(&players, old_pos) {
                         if d2 > SWELL_CANCEL_DISTANCE_SQR {
                             brain.fuse = -1;
-                            dir = Some(normalize(px - old_pos.0, pz - old_pos.2));
+                            if dir.is_none() {
+                                dir = Some(normalize(px - old_pos.0, pz - old_pos.2));
+                            }
                         } else if d2 < SWELL_START_DISTANCE_SQR {
                             brain.fuse += 1;
                             if brain.fuse >= CREEPER_MAX_SWELL {
@@ -440,7 +553,7 @@ impl MobAi {
                                 self.explosions += 1;
                                 continue;
                             }
-                        } else {
+                        } else if dir.is_none() {
                             dir = Some(normalize(px - old_pos.0, pz - old_pos.2));
                         }
                     } else {
@@ -450,7 +563,7 @@ impl MobAi {
                 Behaviour::Chase => {
                     let range = if path == "zombie" { FOLLOW_RANGE_ZOMBIE } else { FOLLOW_RANGE_DEFAULT };
                     if let Some((px, pz, d2)) = nearest_player(&players, old_pos) {
-                        if d2 <= range * range && d2 > 0.25 {
+                        if d2 <= range * range && d2 > 0.25 && dir.is_none() {
                             dir = Some(normalize(px - old_pos.0, pz - old_pos.2));
                         }
                     }
@@ -497,20 +610,35 @@ impl MobAi {
             }
 
             // ---- Physics ---------------------------------------------------
-            let stride = BASE_STRIDE * (speed / 0.25) * if in_water { WATER_DRAG } else { 1.0 };
+            let mut stride = BASE_STRIDE * (speed / 0.25) * if in_water { WATER_DRAG } else { 1.0 };
+            if panic_speed {
+                stride *= PANIC_SPEED_MODIFIER;
+            }
             let (mut nx, mut ny, mut nz) = old_pos;
             if let Some((dx, dz)) = dir {
                 let candidate_x = nx + dx * stride;
                 let candidate_z = nz + dz * stride;
                 let cx = (candidate_x.floor() as i32, ny.floor() as i32, nz.floor() as i32);
                 let cz = (nx.floor() as i32, ny.floor() as i32, candidate_z.floor() as i32);
-                if !is_blocking(world, cx) {
+                let blocked_x = is_blocking(world, cx);
+                let blocked_z = is_blocking(world, cz);
+                if !blocked_x {
                     nx = candidate_x;
                 }
-                if !is_blocking(world, cz) {
+                if !blocked_z {
                     nz = candidate_z;
                 }
                 brain.yaw = (dx.atan2(dz).to_degrees()) as f32;
+                // E120: jump-assist — a grounded mob whose horizontal path is
+                // blocked takes the vanilla ground-jump power to step up.
+                if (blocked_x || blocked_z) && brain.on_ground && !in_water {
+                    let head = (nx.floor() as i32, ny.floor() as i32 + 1, nz.floor() as i32);
+                    if !is_blocking(world, head) {
+                        brain.vel_y = JUMP_POWER;
+                        brain.on_ground = false;
+                        outcome.jumps += 1;
+                    }
+                }
             }
             if behaviour == Behaviour::Aquatic && in_water {
                 // `travelInWater`: vertical motion is bounded by the 0.04
@@ -572,7 +700,137 @@ impl MobAi {
                 outcome.teleports.push((id, next, brain.on_ground));
                 brain.base = next;
             }
+
+            // ---- E120: MeleeAttackGoal ------------------------------------
+            // Chase mobs within reach swing every 20 ticks; the damage scales
+            // with the difficulty and lands through the standard E74 pipeline
+            // (vitals + hurt animation + health sync).
+            if behaviour == Behaviour::Chase && brain.attack_cooldown > 0 {
+                brain.attack_cooldown -= 1;
+            }
+            if behaviour == Behaviour::Chase && brain.attack_cooldown == 0 {
+                let reach = MELEE_REACH_SQR;
+                if let Some((&key, &ppos)) = world
+                    .players
+                    .iter()
+                    .min_by_key(|(_, p)| {
+                        let (dx, dy, dz) = (p.0 - next.0, p.1 - next.1, p.2 - next.2);
+                        (dx * dx + dy * dy + dz * dz) as u128
+                    })
+                {
+                    let (dx, dy, dz) = (ppos.0 - next.0, ppos.1 - next.1, ppos.2 - next.2);
+                    if dx * dx + dy * dy + dz * dz <= reach
+                        && world.difficulty != crate::food::Difficulty::Peaceful
+                    {
+                        let damage = melee_damage_for(world.difficulty);
+                        let source =
+                            crate::damage::DamageSource::of_type(DAMAGE_MOB_ATTACK);
+                        if world.hurt_player(key, damage, &source).is_some() {
+                            outcome.melee_hits.push((id, key, damage));
+                        }
+                        brain.attack_cooldown = MELEE_ATTACK_INTERVAL;
+                    }
+                }
+            }
+
+            // ---- E120: PanicGoal trigger -----------------------------------
+            // A burning passive mob panics (60 + nextInt(50) ticks) and sprints
+            // away at 2× speed until the timer runs out.
+            if brain.fire_ticks > 0 && panics_of(path) && brain.panic_ticks == 0 {
+                brain.panic_ticks =
+                    PANIC_DURATION_BASE + self.next_int(PANIC_DURATION_SPREAD as i32) as u32;
+                brain.stroll_target = None;
+                outcome.panicking += 1;
+            }
+            if brain.panic_ticks > 0 {
+                outcome.panicking += 1;
+            }
+
+            // ---- E122: AgeableMob#aiStep + Animal love countdown -----------
+            // 幼崽每 tick +1，到 0 成年；发情窗口与繁殖冷却各自倒计时。
+            if brain.love_ticks > 0 {
+                brain.love_ticks -= 1;
+            }
+            if brain.breed_cooldown > 0 {
+                brain.breed_cooldown -= 1;
+            }
+            if let Some(m) = world.mobs.get_mut(&id) {
+                if m.age < 0 {
+                    m.age += 1;
+                    if m.age == 0 {
+                        // AgeableMob#setAge 跨 0 时 set(DATA_BABY_ID,false)，
+                        // 由 20Hz tick 的 pending_client_packets 冲刷到各连接。
+                        world.pending_client_packets.push((
+                            crate::game_packets_data::CB_SET_ENTITY_DATA,
+                            crate::e127::encode_baby(id, false),
+                        ));
+                    }
+                }
+            }
+
             self.brains.insert(id, brain);
+        }
+
+        // ---- E122: Animal#canMate → spawnChildFromBreeding ----------------
+        // 两头同类、都在发情窗口内、距离 < 8 格 → 生一只幼崽，双方进 6000
+        // tick 冷却（`Animal#spawnChildFromBreeding` → `resetLove`）。
+        let ids: Vec<u32> = world.mobs.keys().copied().collect();
+        let mut taken: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for i in 0..ids.len() {
+            let a = ids[i];
+            if taken.contains(&a) {
+                continue;
+            }
+            let (Some(ma), Some(ba)) = (world.mobs.get(&a).copied(), self.brains.get(&a).cloned())
+            else {
+                continue;
+            };
+            if ba.love_ticks == 0 || ba.breed_cooldown > 0 || ma.age < 0 {
+                continue;
+            }
+            for &b in &ids[i + 1..] {
+                if taken.contains(&b) || world.mobs.get(&b).map(|m| m.entity_type) != Some(ma.entity_type) {
+                    continue;
+                }
+                let Some(bb) = self.brains.get(&b).cloned() else { continue };
+                let Some(mb) = world.mobs.get(&b).copied() else { continue };
+                if bb.love_ticks == 0 || bb.breed_cooldown > 0 || mb.age < 0 {
+                    continue;
+                }
+                let d2 = (ma.x - mb.x).powi(2) + (ma.y - mb.y).powi(2) + (ma.z - mb.z).powi(2);
+                if d2 >= BREED_RANGE_SQR {
+                    continue;
+                }
+                // 幼崽落点 = 父母中点（vanilla `getBreedOffspring` 用随机 0.5
+                // 混合；这里取中点，位置可预测，便于探针断言）。
+                let baby_id = world.next_entity_id;
+                world.next_entity_id += 1;
+                let baby = crate::mob_spawn::Mob {
+                    id: baby_id,
+                    entity_type: ma.entity_type,
+                    category: ma.category,
+                    x: (ma.x + mb.x) / 2.0,
+                    y: (ma.y + mb.y) / 2.0,
+                    z: (ma.z + mb.z) / 2.0,
+                    age: BABY_AGE,
+                };
+                let (bx, by, bz) = baby.pos();
+                world.mobs.insert(baby_id, baby);
+                self.brains.insert(baby_id, MobBrain::new((bx, by, bz)));
+                for parent in [a, b] {
+                    if let Some(pb) = self.brains.get_mut(&parent) {
+                        pb.love_ticks = 0;
+                        pb.breed_cooldown = BREEDING_COOLDOWN;
+                    }
+                }
+                outcome.babies.push((baby_id, ma.entity_type, bx, by, bz));
+                outcome.breeding += 1;
+                self.breeding += 1;
+                taken.insert(a);
+                taken.insert(b);
+                taken.insert(baby_id);
+                break;
+            }
         }
         outcome
     }
@@ -683,7 +941,7 @@ mod tests {
     fn add_mob(w: &mut BlockWorld, id: u32, path: &str, x: f64, y: f64, z: f64) {
         let et = ENTITY_TYPES.id_of(path).unwrap() as u32;
         let cat = ENTITY_TYPES.by_id(et as usize).unwrap().category;
-        w.mobs.insert(id, Mob { id, entity_type: et, category: cat, x, y, z });
+        w.mobs.insert(id, Mob { id, entity_type: et, category: cat, x, y, z, age: 0 });
     }
 
     #[test]
@@ -807,11 +1065,99 @@ mod tests {
     }
 
     #[test]
-    fn behaviour_classification() {
-        assert_eq!(behaviour_of("creeper"), Behaviour::Swell);
+    fn behaviour_classification() {        assert_eq!(behaviour_of("creeper"), Behaviour::Swell);
         assert_eq!(behaviour_of("zombie"), Behaviour::Chase);
         assert_eq!(behaviour_of("cod"), Behaviour::Aquatic);
         assert_eq!(behaviour_of("cow"), Behaviour::Wander);
+    }
+
+    #[test]
+    fn e120_panic_pins_and_flee_speed() {
+        assert_eq!(PANIC_SPEED_MODIFIER, 2.0);
+        assert_eq!(PANIC_DURATION_BASE, 60);
+        assert_eq!(PANIC_DURATION_SPREAD, 50);
+        assert!(panics_of("cow"));
+        assert!(panics_of("villager"));
+        assert!(!panics_of("zombie"));
+        assert_eq!(JUMP_POWER, 0.42);
+        assert_eq!(MELEE_ATTACK_INTERVAL, 20);
+        assert_eq!(MELEE_REACH_SQR, 1.0);
+        // Melee damage by difficulty.
+        assert_eq!(melee_damage_for(crate::food::Difficulty::Peaceful), 0.0);
+        assert_eq!(melee_damage_for(crate::food::Difficulty::Easy), 2.0);
+        assert_eq!(melee_damage_for(crate::food::Difficulty::Normal), 3.0);
+        assert_eq!(melee_damage_for(crate::food::Difficulty::Hard), 4.5);
+    }
+
+    #[test]
+    fn e120_burning_cow_panics_and_flees_faster() {
+        let mut w = flat_world();
+        add_mob(&mut w, 3001, "cow", 8.0, 62.0, 8.0);
+        let mut ai = MobAi::new(11);
+        // Force the cow into fire so the PanicGoal trigger fires.
+        ai.brains.insert(
+            3001,
+            {
+                let mut b = MobBrain::new((8.0, 62.0, 8.0));
+                b.fire_ticks = 30;
+                b
+            },
+        );
+        let out = ai.tick(&mut w);
+        // The trigger re-arms while burning; panicking must be reported.
+        assert!(out.panicking > 0, "burning cow must panic");
+        assert!(ai.brains[&3001].panic_ticks >= PANIC_DURATION_BASE);
+    }
+
+    #[test]
+    fn e120_zombie_melee_hits_player_and_cooldowns() {
+        let mut w = flat_world();
+        w.difficulty = crate::food::Difficulty::Normal;
+        // Player within melee reach (1 block) of the zombie.
+        w.set_player_pos(1, (8.4, 62.0, 8.0));
+        add_mob(&mut w, 3002, "zombie", 8.0, 62.0, 8.0);
+        let mut ai = MobAi::new(3);
+        let out = ai.tick(&mut w);
+        assert_eq!(out.melee_hits.len(), 1, "first tick must swing");
+        assert_eq!(out.melee_hits[0], (3002, 1, 3.0));
+        assert_eq!(ai.brains[&3002].attack_cooldown, MELEE_ATTACK_INTERVAL);
+        // Cooldown blocks the immediate next swing.
+        let out2 = ai.tick(&mut w);
+        assert!(out2.melee_hits.is_empty(), "cooldown must gate the swing");
+        // The player actually lost health through the E74 pipeline.
+        let v = w.vitals.get(&1).unwrap();
+        assert!(v.health < 20.0, "melee damage must reach vitals");
+    }
+
+    #[test]
+    fn e120_zombie_does_not_swing_in_peaceful() {
+        let mut w = flat_world();
+        w.difficulty = crate::food::Difficulty::Peaceful;
+        w.set_player_pos(1, (8.4, 62.0, 8.0));
+        add_mob(&mut w, 3003, "zombie", 8.0, 62.0, 8.0);
+        let mut ai = MobAi::new(4);
+        let out = ai.tick(&mut w);
+        assert!(out.melee_hits.is_empty(), "peaceful must disable melee");
+    }
+
+    #[test]
+    fn e120_blocked_ground_mob_jumps() {
+        let mut w = flat_world();
+        // A one-block wall directly in front of the walking zombie.
+        let wall = (10i32, 62i32, 8i32);
+        w.set_block_with_props(wall, 1, &[]);
+        w.set_player_pos(1, (10.6, 62.0, 8.0));
+        add_mob(&mut w, 3004, "zombie", 8.0, 62.0, 8.0);
+        let mut ai = MobAi::new(5);
+        let mut jumped = false;
+        for _ in 0..120 {
+            let out = ai.tick(&mut w);
+            if out.jumps > 0 {
+                jumped = true;
+                break;
+            }
+        }
+        assert!(jumped, "blocked mob must jump toward the player");
     }
 
     #[test]
@@ -935,5 +1281,128 @@ mod tests {
         for (pos, _) in &out.block_updates {
             assert!(pos.1 >= MIN_Y && pos.1 < MIN_Y + HEIGHT);
         }
+    }
+}
+
+#[cfg(test)]
+mod breeding_tests {
+    use super::*;
+    use crate::entity_types::MobCategory;
+    use crate::mob_spawn::Mob;
+    use crate::worldgen::{AIR, STONE};
+
+    fn flat_world() -> BlockWorld {
+        let mut w = BlockWorld::new(42);
+        for x in 0..=20 {
+            for z in 0..=20 {
+                w.set_block_raw((x, 61, z), STONE);
+                for y in 62..=66 {
+                    w.set_block_raw((x, y, z), AIR);
+                }
+            }
+        }
+        w.set_player_pos(1, (30.0, 62.0, 30.0));
+        w
+    }
+
+    fn add(w: &mut BlockWorld, id: u32, path: &str, x: f64, z: f64) {
+        let et = ENTITY_TYPES.id_of(path).unwrap() as u32;
+        let cat = ENTITY_TYPES.by_id(et as usize).unwrap().category;
+        w.mobs.insert(id, Mob { id, entity_type: et, category: cat, x, y: 62.0, z, age: 0 });
+    }
+
+    #[test]
+    fn breeding_constants_match_vanilla_animal() {
+        // Animal.java:90 (600), Animal.java:60/150 (6000), AgeableMob (‑24000).
+        assert_eq!(LOVE_TICKS, 600);
+        assert_eq!(BREEDING_COOLDOWN, 6000);
+        assert_eq!(BABY_AGE, -24000);
+        assert_eq!(BREED_RANGE_SQR, 64.0);
+    }
+
+    #[test]
+    fn only_the_listed_food_starts_love() {
+        assert!(is_breeding_food("cow", "wheat"));
+        assert!(is_breeding_food("chicken", "wheat_seeds"));
+        assert!(is_breeding_food("pig", "carrot"));
+        assert!(!is_breeding_food("cow", "carrot"), "cow 不吃胡萝卜");
+        assert!(!is_breeding_food("zombie", "wheat"), "僵尸没有繁殖食物");
+        assert!(breeding_food("zombie").is_empty());
+    }
+
+    #[test]
+    fn feeding_sets_the_love_window_then_refuses_seconds_and_reports_cooling() {
+        let mut w = flat_world();
+        add(&mut w, 101, "cow", 5.0, 5.0);
+        assert_eq!(w.feed_mob(101, "carrot"), crate::block_interaction::FeedOutcome::NotFood);
+        assert_eq!(w.feed_mob(101, "wheat"), crate::block_interaction::FeedOutcome::Loved);
+        assert_eq!(w.mob_ai.brains[&101].love_ticks, LOVE_TICKS);
+        // 同一窗口里再喂不重复计数。
+        assert_eq!(
+            w.feed_mob(101, "wheat"),
+            crate::block_interaction::FeedOutcome::AlreadyInLove
+        );
+        assert_eq!(w.feed_mob(999, "wheat"), crate::block_interaction::FeedOutcome::NoSuchMob);
+        // 冷却中。
+        w.mob_ai.brains.get_mut(&101).unwrap().love_ticks = 0;
+        w.mob_ai.brains.get_mut(&101).unwrap().breed_cooldown = 1;
+        assert_eq!(w.feed_mob(101, "wheat"), crate::block_interaction::FeedOutcome::Cooling);
+    }
+
+    #[test]
+    fn two_lovers_within_eight_blocks_produce_one_baby_then_cooldown() {
+        let mut w = flat_world();
+        add(&mut w, 201, "cow", 5.0, 5.0);
+        add(&mut w, 202, "cow", 8.0, 5.0); // distance 3 < 8
+        assert_eq!(w.feed_mob(201, "wheat"), crate::block_interaction::FeedOutcome::Loved);
+        assert_eq!(w.feed_mob(202, "wheat"), crate::block_interaction::FeedOutcome::Loved);
+        let outcome = w.tick_ai();
+        assert_eq!(outcome.breeding, 1, "一次 tick 只应生一只");
+        assert_eq!(outcome.babies.len(), 1);
+        let (baby_id, et, bx, by, bz) = outcome.babies[0];
+        let baby = w.mobs.get(&baby_id).expect("baby must exist");
+        assert_eq!(baby.age, BABY_AGE, "幼崽以 -24000 起步");
+        assert!(baby.is_baby());
+        assert_eq!(baby.entity_type, et);
+        // 落点是双亲中点。
+        assert!((bx - 6.5).abs() < 1e-9 && (by - 62.0).abs() < 1e-9 && (bz - 5.0).abs() < 1e-9);
+        // 双亲进 6000 tick 冷却、love 清零。
+        for id in [201u32, 202] {
+            let b = &w.mob_ai.brains[&id];
+            assert_eq!(b.love_ticks, 0);
+            assert_eq!(b.breed_cooldown, BREEDING_COOLDOWN);
+        }
+        // 冷却期内再喂：被拒。
+        assert_eq!(w.feed_mob(201, "wheat"), crate::block_interaction::FeedOutcome::Cooling);
+    }
+
+    #[test]
+    fn lovers_too_far_apart_or_of_a_different_species_never_breed() {
+        let mut w = flat_world();
+        add(&mut w, 301, "cow", 2.0, 2.0);
+        add(&mut w, 302, "cow", 12.0, 2.0); // 10 格 > 8
+        add(&mut w, 303, "pig", 2.5, 2.5); // 不同种类
+        for id in [301u32, 302, 303] {
+            w.feed_mob(id, "wheat");
+        }
+        let outcome = w.tick_ai();
+        assert_eq!(outcome.breeding, 0, "距离/种类不满足时不能繁殖");
+        assert!(outcome.babies.is_empty());
+    }
+
+    #[test]
+    fn a_baby_grows_one_tick_at_a_time_and_can_be_speed_up_by_feeding() {
+        let mut w = flat_world();
+        add(&mut w, 401, "cow", 5.0, 5.0);
+        w.mobs.get_mut(&401).unwrap().age = -100;
+        // 幼崽吃到食物 → 减掉剩余成长的 10%。
+        assert_eq!(w.feed_mob(401, "wheat"), crate::block_interaction::FeedOutcome::BabyFed);
+        assert_eq!(w.mobs[&401].age, -90, "-100 -> -90 (10%)");
+        // 幼崽不能进入发情窗口。
+        assert_eq!(w.mob_ai.brains.get(&401).map(|b| b.love_ticks), None);
+        // tick 推进成长。
+        let before = w.mobs[&401].age;
+        w.tick_ai();
+        assert_eq!(w.mobs[&401].age, before + 1);
     }
 }

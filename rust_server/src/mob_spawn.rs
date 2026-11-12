@@ -331,11 +331,19 @@ pub struct Mob {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    /// E122: `AgeableMob#age` —— 负数 = 幼崽（-24000 起步），0 = 成年。
+    /// 每 tick +1（`AgeableMob#aiStep`），到 0 即成年。
+    pub age: i32,
 }
 
 impl Mob {
     pub fn pos(&self) -> (f64, f64, f64) {
         (self.x, self.y, self.z)
+    }
+
+    /// `AgeableMob#isBaby` = `age < 0`。
+    pub fn is_baby(&self) -> bool {
+        self.age < 0
     }
 
     pub fn block_pos(&self) -> Pos {
@@ -553,6 +561,7 @@ impl MobSpawner {
                     x: xx,
                     y: y_start as f64,
                     z: zz,
+                    age: 0,
                 };
                 world.mobs.insert(id, mob);
                 outcome.spawned.push(mob);
@@ -1071,6 +1080,7 @@ mod tests {
             x: 5000.0,
             y: 61.0,
             z: 5000.0,
+            age: 0,
         };
         w.mobs.insert(mob.id, mob);
         let outcome = w.tick_spawns(true);

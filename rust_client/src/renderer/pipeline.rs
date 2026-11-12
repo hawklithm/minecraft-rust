@@ -61,7 +61,9 @@ pub const TERRAIN_UV_BITS: u32 = 12;
 /// Low 13 bits of `sprite` hold the sprite id; the 3 above hold the face code.
 pub const SPRITE_BITS: u32 = 13;
 /// C3-3's procedural atlas is a fixed 16x16 grid of sprites.
-pub const ATLAS_GRID: u32 = 16;
+// E124: 图集从 16x16（256 tile）扩到 64x64（4096 tile）—— 255 个 tile 装不下
+// 1286 个方块，之前的"后面的方块全成了缺失贴图"。sprite 字段 13 位放得下 4096。
+pub const ATLAS_GRID: u32 = 64;
 
 /// Pomme `quantize_coord`: encode a section-local coordinate as unorm.
 pub fn quantize_coord(local: f32) -> f32 {
@@ -91,7 +93,7 @@ struct Camera {
 // SPRITE_BITS=13. C3-3's mesher must emit vertices with exactly this encoding.
 const POS_RANGE: f32 = 24.0;
 const POS_BIAS: f32 = 4.0;
-const ATLAS_GRID: f32 = 16.0;
+const ATLAS_GRID: f32 = 64.0;
 
 struct VertexIn {
     @location(0) pos_xy: vec2<f32>,
@@ -118,9 +120,16 @@ fn vs(input: VertexIn) -> VertexOut {
     out.clip = camera.view_proj * vec4<f32>(rel, 1.0);
     // 12 bits per axis (0..4095); bits 24..31 hold sky light in Pomme, which
     // we carry separately in light_tint instead.
-    let sprite_uv = vec2<f32>(f32((input.uv >> 12u) & 4095u), f32(input.uv & 4095u)) / 4095.0;
+    //
+    // E126 修正：`pipeline::pack_uv(u, v)` 把 **u 放在低 12 位**、v 放在高 12 位
+    // （`pack_sprite_uv(u) | (pack_sprite_uv(v) << 12)`）。这里原来写反了
+    // （x 取高位、y 取低位），等于把 UV 转置。整块方块的 UV 只有 0/1，
+    // 转置后看不出来；一旦引入 model 的**子矩形 UV**（台阶侧面 `[0,8,16,16]`、
+    // 火把 `[7,6,9,16]`），采样点就会跑到贴图外 —— 表现是火把被渲染成红色
+    // （采到图集里别的方块）。
+    let sprite_uv = vec2<f32>(f32(input.uv & 4095u), f32((input.uv >> 12u) & 4095u)) / 4095.0;
     let sprite = input.sprite & 8191u;
-    let cell = vec2<f32>(f32(sprite % 16u), f32(sprite / 16u));
+    let cell = vec2<f32>(f32(sprite % 64u), f32(sprite / 64u));
     out.atlas_uv = (cell + sprite_uv) / ATLAS_GRID;
     out.color = input.light_tint.xyz;
     return out;
@@ -141,6 +150,30 @@ struct VertexOut {
 fn fs(input: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(atlas_tex, atlas_sampler, input.atlas_uv);
     if (color.a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(color.rgb * input.color, color.a);
+}
+"#;
+
+/// E124：透明 pass 的片段着色器 —— 不丢弃半透明像素，把贴图 alpha 作为
+/// 不透明度交给固定功能混合（`SrcAlpha / OneMinusSrcAlpha`）。
+/// 水贴图 alpha = 180/255 ≈ 0.71，和前一张图"不透明水面"相比能看到水下地形。
+const FRAGMENT_SRC_BLEND: &str = r#"
+struct VertexOut {
+    @location(0) atlas_uv: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @builtin(position) clip: vec4<f32>,
+};
+
+@group(0) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(1) var atlas_sampler: sampler;
+
+@fragment
+fn fs(input: VertexOut) -> @location(0) vec4<f32> {
+    let color = textureSample(atlas_tex, atlas_sampler, input.atlas_uv);
+    // 贴图里 alpha 极低（<0.05）的像素仍按丢弃处理，避免全透明面写深度/混合。
+    if (color.a < 0.05) {
         discard;
     }
     return vec4<f32>(color.rgb * input.color, color.a);
@@ -171,8 +204,32 @@ impl BlockPipeline {
         width: u32,
         height: u32,
     ) -> Result<Self, vk::Error> {
+        Self::build(device, render_pass, width, height, false)
+    }
+
+    /// E124：流体用的透明管线（保留 alpha、开混合、关深度写）。
+    pub fn new_translucent(
+        device: &vk::Device,
+        render_pass: vk::RenderPass,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, vk::Error> {
+        Self::build(device, render_pass, width, height, true)
+    }
+
+    fn build(
+        device: &vk::Device,
+        render_pass: vk::RenderPass,
+        width: u32,
+        height: u32,
+        translucent: bool,
+    ) -> Result<Self, vk::Error> {
         let vert = compile_wgsl_to_spv(VERTEX_SRC, naga::ShaderStage::Vertex, "vs")?;
-        let frag = compile_wgsl_to_spv(FRAGMENT_SRC, naga::ShaderStage::Fragment, "fs")?;
+        let frag = compile_wgsl_to_spv(
+            if translucent { FRAGMENT_SRC_BLEND } else { FRAGMENT_SRC },
+            naga::ShaderStage::Fragment,
+            "fs",
+        )?;
 
         let vert_module = create_shader_module(device, &vert)?;
         let frag_module = create_shader_module(device, &frag)?;
@@ -278,7 +335,16 @@ impl BlockPipeline {
             rasterizer_discard_enable: vk::FALSE,
             polygon_mode: vk::PolygonMode::Fill,
             line_width: 1.0,
-            cull_mode: vk::CullModeFlags::Back,
+            cull_mode: if std::env::var("MC_NO_CULL").is_ok() {
+                vk::CullModeFlags::None
+            } else {
+                vk::CullModeFlags::Back
+            },
+            // E123: 保持 CCW。之前 `perspective_vk` 多了一次 Y 取反，把图像镜像
+            // 了 → 屏幕空间绕序整体反向 → 外向面全被判成背面剔掉（"垂直向下看
+            // 地面消失/发黑"就是这个），而截图读回的行翻转又把镜像掩盖了。
+            // 现在投影是 +Y 向上、绕序保持 CCW，两者自洽。
+            // `MC_NO_CULL=1` 可关掉剔除做对照（诊断用）。
             front_face: vk::FrontFace::CounterClockwise,
             ..Default::default()
         };
@@ -290,7 +356,8 @@ impl BlockPipeline {
 
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo {
             depth_test_enable: vk::TRUE,
-            depth_write_enable: vk::TRUE,
+            // 透明的流体不写深度：否则同一层水的前后片会互相裁剪。
+            depth_write_enable: if translucent { vk::FALSE } else { vk::TRUE },
             depth_compare_op: vk::CompareOp::Less,
             depth_bounds_test_enable: vk::FALSE,
             stencil_test_enable: vk::FALSE,
@@ -306,7 +373,14 @@ impl BlockPipeline {
                 | vk::ColorComponentFlags::G
                 | vk::ColorComponentFlags::B
                 | vk::ColorComponentFlags::A,
-            ..Default::default()
+            // E124：流体开 alpha 混合（普通方块保持关闭，写入即覆盖）。
+            blend_enable: if translucent { vk::TRUE } else { vk::FALSE },
+            src_color_blend_factor: vk::BlendFactor::SrcAlpha,
+            dst_color_blend_factor: vk::BlendFactor::OneMinusSrcAlpha,
+            color_blend_op: vk::BlendOp::Add,
+            src_alpha_blend_factor: vk::BlendFactor::One,
+            dst_alpha_blend_factor: vk::BlendFactor::OneMinusSrcAlpha,
+            alpha_blend_op: vk::BlendOp::Add,
         };
         let attachments = [color_blend];
         let color_blend_state = vk::PipelineColorBlendStateCreateInfo {
@@ -462,11 +536,11 @@ mod tests {
         assert_eq!(POS_BIAS, 4.0);
         assert_eq!(TERRAIN_UV_BITS, 12);
         assert_eq!(SPRITE_BITS, 13);
-        assert_eq!(ATLAS_GRID, 16);
+        assert_eq!(ATLAS_GRID, 64);
         for (name, value) in [
             ("POS_RANGE", "24.0"),
             ("POS_BIAS", "4.0"),
-            ("ATLAS_GRID", "16.0"),
+            ("ATLAS_GRID", "64.0"),
         ] {
             assert!(
                 VERTEX_SRC.contains(&format!("const {name}: f32 = {value};")),
@@ -482,6 +556,31 @@ mod tests {
         assert!((quantize_coord(16.0) - 20.0 / 24.0).abs() < 1e-6);
         assert_eq!(pack_uv(0.0, 0.0), 0);
         assert_eq!(pack_uv(1.0, 1.0), 4095 | (4095 << 12));
+    }
+
+    /// E126: `pack_uv(u, v)` 把 **u 放低 12 位、v 放高 12 位**，WGSL 必须按
+    /// 同一顺序解码。这条钉住轴向 —— 写反就是"UV 转置"，整块方块（UV 只有
+    /// 0/1）看不出来，但子矩形 UV（台阶/火把）会采样到图集里别的方块。
+    #[test]
+    fn wgsl_decodes_uv_axes_in_the_same_order_as_pack_uv() {
+        // Rust 侧：u 低、v 高。
+        let packed = pack_uv(0.25, 0.75);
+        assert_eq!(packed & 4095, pack_sprite_uv(0.25), "u 在低 12 位");
+        assert_eq!((packed >> 12) & 4095, pack_sprite_uv(0.75), "v 在高 12 位");
+        // WGSL 侧必须写成 `input.uv & 4095` 取 u、`>> 12` 取 v。
+        assert!(
+            VERTEX_SRC.contains("f32(input.uv & 4095u)"),
+            "WGSL 必须把 u 当作低 12 位"
+        );
+        assert!(
+            VERTEX_SRC.contains("f32((input.uv >> 12u) & 4095u)"),
+            "WGSL 必须把 v 当作高 12 位"
+        );
+        // 反例：旧写法（x 取高位）不能再出现。
+        assert!(
+            !VERTEX_SRC.contains("f32((input.uv >> 12u) & 4095u), f32(input.uv & 4095u)"),
+            "旧的反向解码（UV 转置）不能回来"
+        );
     }
 
     /// Evidence pin: the vertex attribute table must cover every WGSL

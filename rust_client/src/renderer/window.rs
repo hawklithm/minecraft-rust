@@ -28,7 +28,8 @@
 use crate::game::{GameSession, TICK_MS};
 use crate::renderer::atlas::{Atlas, ATLAS_PX};
 use crate::renderer::frame::{
-    camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities, make_buffer, make_image,
+    camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities,
+    collect_world_meshes_with_entities, make_buffer, make_image,
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
 use crate::renderer::hud::{build_hud_ex, HudPipeline, HudState, HudVertex, WindowPanel, MENU_ITEMS};
@@ -93,6 +94,8 @@ struct GpuState {
     swapchain: Swapchain,
     render_pass: vk::RenderPass,
     block: BlockPipeline,
+    /// E124: 流体用的透明管线（alpha 混合、不写深度）。
+    block_fluid: BlockPipeline,
     hud: HudPipeline,
     framebuffers: Vec<vk::Framebuffer>,
     atlas_image: vk::Image,
@@ -114,6 +117,12 @@ struct GpuState {
     ibo: vk::Buffer,
     ibo_mem: vk::DeviceMemory,
     index_count: usize,
+    // E124: 流体网格缓冲（不透明之后单独一趟画）
+    fluid_vbo: vk::Buffer,
+    fluid_vbo_mem: vk::DeviceMemory,
+    fluid_ibo: vk::Buffer,
+    fluid_ibo_mem: vk::DeviceMemory,
+    fluid_index_count: usize,
     // HUD buffers
     hud_vbo: vk::Buffer,
     hud_vbo_mem: vk::DeviceMemory,
@@ -226,10 +235,11 @@ impl GpuState {
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         // C4-3: append live entity geometry to the world mesh in the same
         // buffer pair (the single block draw call renders both).
-        let (mesh, _used) = {
+        let (mesh, fluids) = {
             let world = session.world.lock().unwrap();
             let entities = session.entities.lock().unwrap();
-            collect_world_mesh_with_entities(&world, &cam, aspect, &entities)
+            let m = collect_world_meshes_with_entities(&world, &cam, aspect, &entities);
+            (m.opaque, m.fluids)
         };
         let vert_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -263,6 +273,50 @@ impl GpuState {
         self.ibo = ibo;
         self.ibo_mem = ibo_mem;
         self.index_count = mesh.indices.len();
+
+        // E124：流体网格单独一组缓冲（透明 pass 用）。
+        let fvert_bytes = unsafe {
+            std::slice::from_raw_parts(
+                fluids.vertices.as_ptr().cast::<u8>(),
+                fluids.vertices.len()
+                    * std::mem::size_of::<crate::renderer::pipeline::BlockVertex>(),
+            )
+        };
+        let findex_bytes = unsafe {
+            std::slice::from_raw_parts(
+                fluids.indices.as_ptr().cast::<u8>(),
+                fluids.indices.len() * std::mem::size_of::<u32>(),
+            )
+        };
+        unsafe { self.ctx.device.destroy_buffer(self.fluid_vbo, None) };
+        self.ctx.device.free_memory(self.fluid_vbo_mem, None);
+        unsafe { self.ctx.device.destroy_buffer(self.fluid_ibo, None) };
+        self.ctx.device.free_memory(self.fluid_ibo_mem, None);
+        let (fvbo, fvbo_mem) = make_buffer(
+            &self.ctx.device,
+            &self.ctx.physical_device,
+            (fvert_bytes.len() as u64).max(1),
+            usage,
+            host,
+        )?;
+        if !fvert_bytes.is_empty() {
+            upload_host(&self.ctx.device, fvbo_mem, fvert_bytes)?;
+        }
+        let (fibo, fibo_mem) = make_buffer(
+            &self.ctx.device,
+            &self.ctx.physical_device,
+            (findex_bytes.len() as u64).max(1),
+            iusage,
+            host,
+        )?;
+        if !findex_bytes.is_empty() {
+            upload_host(&self.ctx.device, fibo_mem, findex_bytes)?;
+        }
+        self.fluid_vbo = fvbo;
+        self.fluid_vbo_mem = fvbo_mem;
+        self.fluid_ibo = fibo;
+        self.fluid_ibo_mem = fibo_mem;
+        self.fluid_index_count = fluids.indices.len();
         Ok(())
     }
 
@@ -381,6 +435,20 @@ impl GpuState {
             self.cmd.bind_vertex_buffers(0, &[self.vbo], &[0]);
             self.cmd.bind_index_buffer(self.ibo, 0, vk::IndexType::Uint32);
             self.cmd.draw_indexed(self.index_count as u32, 1, 0, 0, 0);
+        }
+        // E124：流体在**不透明之后**单独一趟，开 alpha 混合、不写深度。
+        if self.fluid_index_count > 0 {
+            self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.block_fluid.pipeline);
+            self.cmd.bind_descriptor_sets(
+                vk::PipelineBindPoint::Graphics,
+                self.block_fluid.pipeline_layout,
+                0,
+                &[self.desc_set],
+                &[],
+            );
+            self.cmd.bind_vertex_buffers(0, &[self.fluid_vbo], &[0]);
+            self.cmd.bind_index_buffer(self.fluid_ibo, 0, vk::IndexType::Uint32);
+            self.cmd.draw_indexed(self.fluid_index_count as u32, 1, 0, 0, 0);
         }
         if self.hud_index_count > 0 {
             self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.hud.pipeline);
@@ -549,9 +617,10 @@ impl GpuState {
         )?;
         let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), readback_size as usize) };
         let mut rgba = vec![0u8; readback_size as usize];
-        // Same orientation fix as frame.rs (pinned by `world_up_maps_to_image_top`).
+        // E123: swapchain 图像的第 0 行就是画面顶部（投影 +Y 向上），
+        // 不需要再翻转行序 —— 这一行原先的镜像会把屏幕上的颠倒"修"进 PNG。
         for y in 0..height {
-            let src_y = height - 1 - y;
+            let src_y = y;
             for x in 0..width {
                 let s = ((src_y * width + x) * 4) as usize;
                 let d = ((y * width + x) * 4) as usize;
@@ -911,6 +980,13 @@ impl PlayApp {
         let render_pass = create_render_pass(&ctx.device).map_err(|e| format!("render pass: {e:?}"))?;
         let block = BlockPipeline::new(&ctx.device, render_pass, swapchain.extent.width, swapchain.extent.height)
             .map_err(|e| format!("block pipeline: {e:?}"))?;
+        let block_fluid = BlockPipeline::new_translucent(
+            &ctx.device,
+            render_pass,
+            swapchain.extent.width,
+            swapchain.extent.height,
+        )
+        .map_err(|e| format!("fluid pipeline: {e:?}"))?;
         let hud = HudPipeline::new(&ctx.device, render_pass, swapchain.extent.width, swapchain.extent.height)
             .map_err(|e| format!("hud pipeline: {e:?}"))?;
 
@@ -1199,6 +1275,8 @@ impl PlayApp {
         // ── initial (empty) mesh + hud buffers ──
         let (vbo, vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
         let (ibo, ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
+        let (fluid_vbo, fluid_vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::VertexBuffer, host)?;
+        let (fluid_ibo, fluid_ibo_mem) = make_buffer(&ctx.device, &ctx.physical_device, 1, vk::BufferUsageFlags::IndexBuffer, host)?;
         // C4-2: fixed-capacity HUD buffers (never freed while a frame may be
         // in flight); ~220 KB of text quads fits comfortably in 1 MB / 256 KB.
         let (hud_vbo, hud_vbo_mem) = make_buffer(&ctx.device, &ctx.physical_device, HUD_VBO_CAPACITY, vk::BufferUsageFlags::VertexBuffer, host)?;
@@ -1211,6 +1289,7 @@ impl PlayApp {
             swapchain,
             render_pass,
             block,
+            block_fluid,
             hud,
             framebuffers: Vec::new(),
             atlas_image,
@@ -1230,6 +1309,11 @@ impl PlayApp {
             ibo,
             ibo_mem,
             index_count: 0,
+            fluid_vbo,
+            fluid_vbo_mem,
+            fluid_ibo,
+            fluid_ibo_mem,
+            fluid_index_count: 0,
             hud_vbo,
             hud_vbo_mem,
             hud_ibo,
@@ -1814,6 +1898,80 @@ impl ApplicationHandler for PlayApp {
 
     fn exiting(&mut self, _elwt: &ActiveEventLoop) {
         self.stop_net.store(true, Ordering::Relaxed);
+        // E123 诊断：`MC_LIGHT_DEBUG=1` 打印相机所在列的方块与光照，
+        // 用来解释"垂直向下看一片黑"到底是几何缺失还是 tint≈0。
+        if std::env::var("MC_LIGHT_DEBUG").is_ok() {
+            let world = self.session.world.lock().unwrap();
+            let cam = session_camera(&self.session);
+            let (cx, cz) = (
+                (cam.eye[0] / 16.0).floor() as i32,
+                (cam.eye[2] / 16.0).floor() as i32,
+            );
+            {
+                let aspect = self
+                    .state
+                    .as_ref()
+                    .map(|w| {
+                        w.swapchain.extent.width as f32 / w.swapchain.extent.height as f32
+                    })
+                    .unwrap_or(4.0 / 3.0);
+                let (mesh, used) = collect_world_mesh(&world, &cam, aspect);
+                let mut hist: std::collections::BTreeMap<u32, usize> =
+                    std::collections::BTreeMap::new();
+                let mut tints: std::collections::BTreeMap<u8, usize> =
+                    std::collections::BTreeMap::new();
+                for v in &mesh.vertices {
+                    *hist.entry(v.sprite & 8191).or_insert(0) += 1;
+                    let t = (v.light_tint[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    *tints.entry(t).or_insert(0) += 1;
+                }
+                eprintln!("[mesh] tints(hist)={:?}", tints);
+                // 正下方那几块 quad：把 section-local 还原成世界坐标后按距离筛。
+                let (ex, ez) = (cam.eye[0], cam.eye[2]);
+                for q in mesh.vertices.chunks_exact(4) {
+                    let mut wx = 0.0f32;
+                    let mut wz = 0.0f32;
+                    let mut wy = 0.0f32;
+                    for v in q {
+                        let local = [
+                            v.pos_xy[0] * 24.0 - 4.0,
+                            v.pos_z * 24.0 - 4.0,
+                            v.pos_xy[1] * 24.0 - 4.0,
+                        ];
+                        wx += (v.origin[0] as f32 + local[0]) / 4.0;
+                        wy += (v.origin[1] as f32 + local[1]) / 4.0;
+                        wz += (v.origin[2] as f32 + local[2]) / 4.0;
+                    }
+                    if (wx - ex).abs() < 1.5 && (wz - ez).abs() < 1.5 {
+                        eprintln!(
+                            "[quad] world=({wx:.1},{wy:.1},{wz:.1}) sprite={} tint={:.3} face={}",
+                            q[0].sprite & 8191,
+                            q[0].light_tint[0],
+                            q[0].sprite >> 13
+                        );
+                    }
+                }
+                eprintln!(
+                    "[mesh] chunks={used} quads={} sprites(hist)={:?}",
+                    mesh.vertices.len() / 4,
+                    hist
+                );
+            }
+            if let Some(chunk) = world.chunk(cx, cz) {
+                let x = (cam.eye[0].floor() as i32).rem_euclid(16) as usize;
+                let z = (cam.eye[2].floor() as i32).rem_euclid(16) as usize;
+                for wy in (38..=70).rev() {
+                    let si = ((wy - crate::renderer::mesher::SECTION_Y_MIN) / 16) as usize;
+                    if si >= chunk.sections.len() {
+                        continue;
+                    }
+                    let ly = (wy - crate::renderer::mesher::SECTION_Y_MIN).rem_euclid(16) as usize;
+                    let block = chunk.sections[si].block(x, ly, z);
+                    let (sky, blk) = crate::renderer::lighter::light_at(chunk, si, x, ly, z);
+                    eprintln!("[light] y={wy} block={block} sky={sky} block_light={blk}");
+                }
+            }
+        }
         if let Some(ws) = &self.state {
             let _ = ws.ctx.device.wait_idle();
             // Decisive evidence pair: swapchain readback vs the proven C3-4

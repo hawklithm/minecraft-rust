@@ -8,6 +8,8 @@ pub mod pipeline;
 pub mod atlas;
 pub mod lighter;
 pub mod mesher;
+pub mod faces;
+pub mod shapes;
 pub mod frame;
 pub mod hud;
 pub mod window;

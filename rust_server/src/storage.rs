@@ -436,6 +436,10 @@ pub struct WorldStorage {
     /// E72: `playerdata/*.dat` counters.
     pub players_loaded: u64,
     pub players_saved: u64,
+    /// E121: `open()` 时 `level.dat` **不存在**（= 这是一个刚生成的世界）。
+    /// vanilla 只在世界创建时用 `settings`（server.properties）初始化 level，
+    /// 之后的启动一律以 `level.dat` 为准，所以这个标志是区分两者的唯一依据。
+    pub level_created: bool,
 }
 
 impl WorldStorage {
@@ -445,6 +449,7 @@ impl WorldStorage {
         let root = root.as_ref().to_path_buf();
         let _ = std::fs::create_dir_all(region_dir(&root));
         let stored = Self::read_level(&root);
+        let level_created = stored.is_none();
         let level = stored.unwrap_or_default();
         let mut storage = WorldStorage {
             root,
@@ -456,12 +461,13 @@ impl WorldStorage {
             flushes: 0,
             players_loaded: 0,
             players_saved: 0,
+            level_created,
         };
         // Vanilla writes `level.dat` when the level is created, before the
         // first chunk is generated; pin it here so the seed on disk is the seed
         // the world is generated with (a later `save_level` rolls it to
         // `level.dat_old`).
-        if stored.is_none() {
+        if level_created {
             let _ = storage.save_level();
         }
         storage

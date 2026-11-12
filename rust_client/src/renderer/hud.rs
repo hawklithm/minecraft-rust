@@ -9,7 +9,7 @@
 //! (fps / position / chunk count). Full-screen menus are a later C4 item.
 //!
 //! Vertex format (24 bytes): `pos` in NDC (x: -1 left → +1 right,
-//! y: -1 top → +1 bottom — the same Vulkan Y-down NDC the world pipeline
+//! y: +1 top → -1 bottom — E123 实测：这个渲染目标 NDC +Y 在屏幕顶部）
 //! writes through its flipped projection) + per-vertex RGBA color. Built in
 //! pixel space and converted, so hotbar slots stay square regardless of the
 //! window aspect.
@@ -255,11 +255,17 @@ const HOTBAR_BOTTOM_OFFSET_PX: f32 = 48.0;
 const CROSSHAIR_LEN_PX: f32 = 16.0;
 const CROSSHAIR_THICK_PX: f32 = 2.0;
 
-/// Pixel → NDC (y flipped: pixel row 0 is NDC -1, the top of the image).
+/// Pixel → NDC。
+///
+/// **E123 修正**：这个渲染目标上 **NDC +1 落在图像第 0 行（屏幕顶部）**，
+/// 也就是 Y 轴朝上（与 Vulkan 文档里"NDC +Y 向下"相反；实测方式见
+/// `frame.rs::perspective_vk` 的注释）。
+/// 所以像素行 0（顶部）要映到 +1，而不是 -1 —— 原来的写法把整个 HUD
+/// 画成了上下颠倒、位置也翻到另一头。
 fn px_to_ndc(x: f32, y: f32, width: u32, height: u32) -> [f32; 2] {
     [
         2.0 * x / width as f32 - 1.0,
-        2.0 * y / height as f32 - 1.0,
+        1.0 - 2.0 * y / height as f32,
     ]
 }
 
@@ -831,8 +837,8 @@ mod tests {
     }
 
     /// Geometry: crosshair = 2 quads, hotbar = 1 backdrop + 9 slots = 12
-    /// quads total → 56 vertices, 84 indices. NDC y=-1 must be pixel row 0
-    /// (top), matching the world pipeline's flipped projection.
+    /// quads total → 56 vertices, 84 indices. 像素行 0（顶部）必须映到
+    /// **NDC y=+1** —— 这个渲染目标 NDC +Y 在图像顶部（E123 实测）。
     #[test]
     fn build_hud_quads_and_ndc_mapping() {
         let (verts, indices) = build_hud(1024, 768, 3);
@@ -847,7 +853,7 @@ mod tests {
             push_quad(&mut out, 0.0, 0.0, 10.0, 10.0, [1.0, 0.0, 0.0, 1.0], 100, 200);
             out
         };
-        assert_eq!(v[0].pos, [-1.0, -1.0], "pixel (0,0) must be NDC top-left");
+        assert_eq!(v[0].pos, [-1.0, 1.0], "pixel (0,0) must be NDC top-left");
         assert_eq!(v[2].pos[0], 2.0 * 10.0 / 100.0 - 1.0);
         // selected slot (index 3) is brighter than its neighbours
         let slot_v = |i: usize| verts[(2 + 1 + i) * 4]; // 2 crosshair + backdrop offset
@@ -863,15 +869,21 @@ mod tests {
         let (w, h) = (800u32, 600u32);
         let (verts, _) = build_hud(w, h, 0);
         let slot0 = &verts[12..16]; // 2 crosshair quads + backdrop = 12 verts before slots
-        let back_px = |ndc: f32, full: u32| (ndc + 1.0) * 0.5 * full as f32;
-        let x0 = back_px(slot0[0].pos[0], w);
-        let y0 = back_px(slot0[0].pos[1], h);
-        let x1 = back_px(slot0[2].pos[0], w);
-        let y1 = back_px(slot0[2].pos[1], h);
+        // 逆映射：像素 = (1 - ndc) * 0.5 * full（顶部是 +1）。
+        let back_px_x = |ndc: f32, full: u32| (ndc + 1.0) * 0.5 * full as f32;
+        let back_px_y = |ndc: f32, full: u32| (1.0 - ndc) * 0.5 * full as f32;
+        let x0 = back_px_x(slot0[0].pos[0], w);
+        let y0 = back_px_y(slot0[0].pos[1], h);
+        let x1 = back_px_x(slot0[2].pos[0], w);
+        let y1 = back_px_y(slot0[2].pos[1], h);
         assert!(((x1 - x0) - SLOT_PX).abs() < 0.01, "slot width {x1}-{x0}");
-        assert!(((y1 - y0) - SLOT_PX).abs() < 0.01, "slot height {y1}-{y0}");
-        // bottom-anchored: bottom edge at height - offset
-        assert!((y1 - (h as f32 - HOTBAR_BOTTOM_OFFSET_PX + SLOT_PX)).abs() < 0.01);
+        assert!(((y1 - y0).abs() - SLOT_PX).abs() < 0.01, "slot height {y1}-{y0}");
+        // 快捷栏贴着窗口底部：整条至少有一半落在下半屏。
+        assert!(y0.max(y1) > h as f32 * 0.5, "hotbar must sit near the bottom");
+        // 槽位纵向从 (h - offset) 到 (h - offset + SLOT_PX)。
+        let expect_bottom = h as f32 - HOTBAR_BOTTOM_OFFSET_PX + SLOT_PX;
+        assert!((y0.max(y1) - expect_bottom).abs() < 0.01,
+                "hotbar bottom edge {} vs {}", y0.max(y1), expect_bottom);
     }
 
     // ---- C4-2 (E61) ------------------------------------------------------

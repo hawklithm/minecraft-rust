@@ -53,6 +53,13 @@ impl ServerState {
             .get("status-heartbeat-interval")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // E121: 新世界用 `server.properties` 的 `difficulty` 初始化 `level.dat`
+        // （已有世界以磁盘值为准，与原版 `PrimaryLevelData` 的加载顺序一致）。
+        // 必须在 `properties` 被 move 进结构体之前取出来。
+        let difficulty_name = properties
+            .get("difficulty")
+            .cloned()
+            .unwrap_or_else(|| "easy".to_string());
         Arc::new(Self {
             properties,
             players_mutex: Mutex::new(Vec::new()),
@@ -66,10 +73,14 @@ impl ServerState {
             // E65: the world is persisted under `world/` (Anvil region files +
             // level.dat). `MC_WORLD_DIR` overrides the directory, which the
             // probes use to keep a throwaway world per run.
-            world: Mutex::new(crate::block_interaction::BlockWorld::with_storage(
-                42,
-                world_directory(),
-            )),
+            world: Mutex::new({
+                let mut world = crate::block_interaction::BlockWorld::with_storage(
+                    42,
+                    world_directory(),
+                );
+                world.seed_fresh_level_difficulty(&difficulty_name);
+                world
+            }),
         })
     }
 

@@ -82,6 +82,18 @@ impl Difficulty {
             Difficulty::Hard => "hard",
         }
     }
+
+    /// E121: `server.properties` 的 `difficulty` 字面值 → 难度。
+    /// 也接受数字写法（`difficulty=1`），与 vanilla 的命令行/属性解析一致。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "peaceful" | "0" => Some(Difficulty::Peaceful),
+            "easy" | "1" => Some(Difficulty::Easy),
+            "normal" | "2" => Some(Difficulty::Normal),
+            "hard" | "3" => Some(Difficulty::Hard),
+            _ => None,
+        }
+    }
 }
 
 /// 一次 `FoodData#tick` 的结果。血量变化由 `sync_vitals` 的 diff 负责发 CB 95，

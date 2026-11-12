@@ -734,6 +734,11 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     // Configuration stage (documented approximation: brand + features + known
     // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
     let player_key = player_key(&name);
+    // E127: 记住登录玩家的真实 UUID（驯服 owner metadata 要写回 16 字节）。
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.player_uuids.insert(player_key, profile_uuid);
+    }
     configuration_stage(conn, state.clone(), player_key, &name).await?;
     // Connection dropped: PlayerList.disconnect.
     state.remove_player(&name);
@@ -933,16 +938,24 @@ async fn configuration_stage(
                 // inside `tick_fluids_at` keeps the world at 20 TPS total even
                 // with several connections; every connection still receives the
                 // resulting block updates for its own view.
-                let fluid_updates = {
+                // S2 (E56): advance the shared world's fluid runtime. CB 9
+                // carries the **wire state id**, so resolve it inside the lock
+                // (`state_at` folds in the out-of-band fluid level).
+                let fluid_payloads: Vec<Vec<u8>> = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_fluids_at(std::time::Instant::now())
-                };
-                if !fluid_updates.is_empty() {
-                    let effects: Vec<crate::block_interaction::Effect> = fluid_updates
+                    world
+                        .tick_fluids_at(std::time::Instant::now())
                         .into_iter()
-                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
-                        .collect();
-                    send_effects(conn, &effects).await;
+                        .map(|(pos, _block_id)| {
+                            let state = world.state_at(pos);
+                            crate::block_interaction::encode_block_update_state(pos, state)
+                        })
+                        .collect()
+                };
+                for payload in fluid_payloads {
+                    let _ = conn
+                        .write_packet_plain(CB_BLOCK_UPDATE, &payload)
+                        .await;
                 }
                 // S3 (E57): advance the natural-spawn cycle (same 20 Hz gate)
                 // and stream the entity lifecycle packets.
@@ -1071,13 +1084,13 @@ async fn configuration_stage(
                     }
                 }
                 // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次）。
-                let (time_packet, weather_events) = {
+                let (time_packet, weather_events): (Option<Vec<u8>>, Vec<(u8, f32)>) = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.tick_world_at(std::time::Instant::now());
                     // `/time set|add` → 立刻发一条带 clock 记录的全量同步
                     // （原版 `ServerClockManager#modifyClock`）；否则每 20 tick
                     // 发一条空 map（原版 `forceGameTimeSynchronization`）。
-                    let packet = match world.take_time_update() {
+                    let packet: Option<Vec<u8>> = match world.take_time_update() {
                         Some((game_time, total_ticks, rate)) => {
                             last_time_sync = std::time::Instant::now();
                             Some(crate::worldclock::encode_set_time(
@@ -1772,6 +1785,138 @@ async fn configuration_stage(
                     }
                 }
             }
+            // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
+            // E127 同一入口补驯服（wolf/cat）与村民交易。
+            Ok(Ok(Some((SB_INTERACT, payload)))) if game_entered => {
+                if let Some((entity, _hand, _loc, _secondary)) =
+                    crate::block_interaction::decode_interact(&payload)
+                {
+                    let eid = entity.max(0) as u32;
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let inv = w.join_inventory(player_key);
+                    let selected = inv.selected();
+                    let held = inv.slot(selected);
+                    let item_id = held.item;
+                    let item_path = item_id
+                        .and_then(|i| crate::items::item_registry().name_of(i as usize))
+                        .unwrap_or("")
+                        .to_string();
+                    let mob_path = w.mob_path(eid).unwrap_or("").to_string();
+                    let player_uuid = w.player_uuids.get(&player_key).copied()
+                        .unwrap_or(crypt::offline_player_uuid("Player"));
+                    let tick = w.mob_ai.game_time;
+
+                    // ── E127 驯服（TamableAnimal#mobInteract）────────────────
+                    if mob_path == "wolf" || mob_path == "cat" {
+                        let (outcome, consume) = crate::e127::tame_interact(
+                            &mob_path, eid, Some(&item_path), player_uuid,
+                            w.tame_states.get(&eid).copied(), w.seed, tick,
+                        );
+                        if consume {
+                            if let Some(item) = item_id {
+                                let left = held.count.saturating_sub(1);
+                                let inv = w.join_inventory(player_key);
+                                inv.set_slot(selected, if left == 0 {
+                                    crate::inventory::Stack::EMPTY
+                                } else {
+                                    crate::inventory::Stack::of(item, left)
+                                });
+                                inv.dirty = true;
+                            }
+                        }
+                        match outcome {
+                            crate::e127::TameOutcome::Tamed(state)
+                            | crate::e127::TameOutcome::ToggleSit(state) => {
+                                w.tame_states.insert(eid, state);
+                                w.pending_client_packets.push((
+                                    CB_SET_ENTITY_DATA,
+                                    crate::e127::encode_tame(eid, state.flags,
+                                                             state.owner.as_ref()),
+                                ));
+                                w.pending_client_packets.push((
+                                    CB_ENTITY_EVENT,
+                                    crate::death::encode_entity_event(eid as i32, 7),
+                                ));
+                            }
+                            crate::e127::TameOutcome::Failed => {
+                                w.pending_client_packets.push((
+                                    CB_ENTITY_EVENT,
+                                    crate::death::encode_entity_event(eid as i32, 6),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    // ── E127 村民交易（Merchant#openTradingScreen）───────────
+                    } else if mob_path == "villager" {
+                        let is_baby = w.mobs.get(&eid).map(|m| m.is_baby()).unwrap_or(false);
+                        if !is_baby {
+                            let profession = w.villager_professions.get(&eid).copied()
+                                .unwrap_or_else(|| crate::e127::profession_for_entity(eid));
+                            let container = 1u32;
+                            // vanilla 顺序：CB 60 open_screen → CB 53 merchant_offers
+                            w.pending_client_packets.push((
+                                CB_OPEN_SCREEN,
+                                crate::e127::encode_open_merchant_screen(container),
+                            ));
+                            w.pending_client_packets.push((
+                                CB_MERCHANT_OFFERS,
+                                crate::e127::encode_villager_offers(container, profession),
+                            ));
+                        }
+                    // ── E122 喂食繁殖（Animal#mobInteract）──────────────────
+                    } else if let Some(item) = item_id {
+                        match w.feed_mob(eid, &item_path) {
+                            crate::block_interaction::FeedOutcome::Loved => {
+                                let left = held.count.saturating_sub(1);
+                                let inv = w.join_inventory(player_key);
+                                inv.set_slot(
+                                    selected,
+                                    if left == 0 {
+                                        crate::inventory::Stack::EMPTY
+                                    } else {
+                                        crate::inventory::Stack::of(item, left)
+                                    },
+                                );
+                                inv.dirty = true;
+                                if let Some(pos) = w.mobs.get(&eid).map(|m| m.pos()) {
+                                    let payload = crate::game_packets_extra::encode_level_particles(
+                                        &crate::game_packets_extra::simple_particle(
+                                            crate::sound_particle::particle_id("heart").unwrap_or(0),
+                                        ),
+                                        false,
+                                        false,
+                                        pos,
+                                        (0.3, 0.3, 0.3),
+                                        (0.0, 0.0, 0.0),
+                                        3,
+                                        0,
+                                    );
+                                    w.pending_client_packets
+                                        .push((crate::game_packets_data::CB_LEVEL_PARTICLES, payload));
+                                }
+                            }
+                            other => {
+                                if std::env::var("MC_DEBUG_INTERACT").is_ok() {
+                                    println!("[interact] mob {eid} item {item_path} -> {}",
+                                              other.name());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // E127: serverbound `select_trade` (SB 52) = 单个 varint offer 下标。
+            // `MerchantMenu#setSelectionHint` 只校验范围、把背包物品挪进支付槽，
+            // 不在这里扣款成交（成交走 container_click）。
+            Ok(Ok(Some((SB_SELECT_TRADE, payload)))) if game_entered => {
+                let mut off = 0usize;
+                let index = p::read_varint(&payload, &mut off);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                // 每个职业固定 2 条 offer（见 e127::TRADES）
+                if index < crate::e127::TRADES.first().map(|(_, t)| t.len()).unwrap_or(0) as u32 {
+                    world.selected_trades.insert(player_key, index);
+                }
+            }
             // E77: serverbound `player_command` (SB 37) =
             // `[varint entityId][varint Action][varint data]`。
             // `Action`：0 STOP_SLEEPING / 1 START_SPRINTING / 2 STOP_SPRINTING /
@@ -2104,6 +2249,48 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
 /// base; absolute resyncs use `teleport_entity`; despawns use
 /// `remove_entities`; creeper destruction reuses the S1 block-update effect.
 async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiOutcome) {
+    // E122: 新生幼崽先发 CB 1 add_entity（客户端必须先有这个实体），
+    // 再补心形粒子 —— vanilla `Animal#spawnChildFromBreeding` 在双亲位置
+    // 各放一波 `ParticleTypes.HEART`。
+    for (baby_id, entity_type, x, y, z) in &outcome.babies {
+        let mut buf = Vec::new();
+        crate::entity_packets::AddEntityPacket {
+            id: *baby_id,
+            uuid: mob_uuid(*baby_id),
+            entity_type_id: *entity_type,
+            x: *x,
+            y: *y,
+            z: *z,
+            movement: (0.0, 0.0, 0.0),
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
+        // E127: `ServerEntity` 首次同步发 `getNonDefaultValues()`，
+        // 幼崽的 `AgeableMob.DATA_BABY_ID`(16, BOOLEAN=8) 是唯一非默认项。
+        // 26.3 的 set_entity_data 是 CB 101（旧文档的 CB 90 是历史号）。
+        let _ = conn.write_packet_plain(
+            CB_SET_ENTITY_DATA, &crate::e127::encode_baby(*baby_id, true),
+        ).await;
+        let payload = crate::game_packets_extra::encode_level_particles(
+            &crate::game_packets_extra::simple_particle(
+                crate::sound_particle::particle_id("heart").unwrap_or(0),
+            ),
+            false,
+            false,
+            (*x, *y, *z),
+            (0.3, 0.3, 0.3),
+            (0.0, 0.0, 0.0),
+            5,
+            0,
+        );
+        let _ = conn
+            .write_packet_plain(crate::game_packets_data::CB_LEVEL_PARTICLES, &payload)
+            .await;
+    }
     for m in &outcome.moves {
         let payload = crate::movement_packets::encode_move_entity_pos(m.id, m.on_ground, &m.delta);
         let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
@@ -2270,6 +2457,23 @@ async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interac
                 let Some(item_id) = item_id_of(item) else { continue };
                 let _ = conn.write_packet_plain(CB_ADD_ENTITY, &encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2)).await;
                 let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &encode_item_entity_data(*entity_id, item_id as u32, *count)).await;
+            }
+            Effect::LevelEvent { event, pos, data } => {
+                // E109: CB 47 (2001 = block break particles + client-side sound).
+                let _ = conn.write_packet_plain(
+                    crate::game_packets_data::CB_LEVEL_EVENT,
+                    &crate::game_packets_extra::encode_level_event(*event, *pos, *data, false),
+                ).await;
+            }
+            Effect::Sound { sound, pos, volume, pitch, seed } => {
+                // E109: CB 119 positioned sound, SoundSource BLOCKS (ordinal 4).
+                let Some(wire_id) = crate::sound_particle::sound_holder_wire_id(sound) else {
+                    continue;
+                };
+                let _ = conn.write_packet_plain(
+                    crate::game_packets_data::CB_SOUND,
+                    &crate::game_packets_extra::encode_sound(wire_id, 4, *pos, *volume, *pitch, *seed),
+                ).await;
             }
         }
     }
@@ -2539,7 +2743,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             }
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
-        | "mobs" | "mobhurt" | "spawnmob"
+        | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
+        | "tame" | "baby" | "trade" | "select_trade"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2958,6 +3163,15 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     match difficulty {
                         Some(d) => {
                             w.difficulty = d;
+                            // E118: the difficulty change now also reaches the
+                            // client as CB 10 (E107 encoder, real send site).
+                            w.pending_client_packets.push((
+                                crate::game_packets_data::CB_CHANGE_DIFFICULTY,
+                                crate::game_packets_extra::encode_change_difficulty(
+                                    d.id() as u32,
+                                    false,
+                                ),
+                            ));
                             lines.push(format!("difficulty {}", d.name()));
                         }
                         None => lines.push(
@@ -2983,15 +3197,30 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         .map(|t| t.category)
                         .unwrap_or(crate::entity_types::MobCategory::Monster);
                     let id = w.take_entity_id();
+                    // E120:  — with the
+                    //  flag, place a stone block under the mob first so
+                    // it stands on ground instead of splashing into the
+                    // world's water (which stirs fluid/light storms).
+                    let solid = parts.iter().any(|s| *s == "solid");
+                    let spawn_pos = (base.0 + dx, base.1 + dy, base.2 + dz);
+                    if solid {
+                        let floor = (
+                            spawn_pos.0.floor() as i32,
+                            spawn_pos.1.floor() as i32 - 1,
+                            spawn_pos.2.floor() as i32,
+                        );
+                        w.set_block_with_props(floor, 1, &[]);
+                    }
                     w.mobs.insert(
                         id,
                         crate::mob_spawn::Mob {
                             id,
                             entity_type: type_id as u32,
                             category,
-                            x: base.0 + dx,
-                            y: base.1 + dy,
-                            z: base.2 + dz,
+                            x: spawn_pos.0,
+                            y: spawn_pos.1,
+                            z: spawn_pos.2,
+                            age: 0,
                         },
                     );
                     let hp = w.mob_health(id).unwrap_or(0.0);
@@ -3029,6 +3258,120 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             hit.died, hit.drops
                         )),
                         None => lines.push(format!("mobhurt {id} ignored (no such mob/prone)")),
+                    }
+                }
+                "feed" => {
+                    // E122 debug: `feed <id> [item]` —— 走与 SB 26 `interact`
+                    // 完全相同的 `BlockWorld::feed_mob` 路径（探针用，免得为了
+                    // 一只牛去摆弄背包）。不给 item 时按生物的食物表取第一种。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let item = match parts.get(2).copied() {
+                        Some(name) => name.to_string(),
+                        None => w
+                            .mob_path(id)
+                            .and_then(|path| crate::mob_ai::breeding_food(path).first().copied())
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    let outcome = w.feed_mob(id, &item);
+                    let love = w.mob_ai.brains.get(&id).map(|b| b.love_ticks).unwrap_or(0);
+                    let age = w.mobs.get(&id).map(|m| m.age).unwrap_or(0);
+                    lines.push(format!(
+                        "feed {id} {item} -> {} (love {love} age {age})",
+                        outcome.name()
+                    ));
+                }
+                "tame" => {
+                    // E127 debug: `tame <id>` —— 与 SB 26 同一条
+                    // `e127::tame_interact` 路径，但绕过 1/3 随机（探针要稳定）。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let owner = w.player_uuids.get(&keys[0]).copied()
+                        .unwrap_or(crypt::offline_player_uuid("Player"));
+                    let state = crate::e127::TameState {
+                        flags: crate::e127::TAME_FLAG | crate::e127::SIT_FLAG,
+                        owner: Some(owner),
+                    };
+                    w.tame_states.insert(id, state);
+                    w.pending_client_packets.push((
+                        CB_SET_ENTITY_DATA,
+                        crate::e127::encode_tame(id, state.flags, state.owner.as_ref()),
+                    ));
+                    w.pending_client_packets.push((
+                        CB_ENTITY_EVENT,
+                        crate::death::encode_entity_event(id as i32, 7),
+                    ));
+                    lines.push(format!("tamed {id} flags {:#04x}", state.flags));
+                }
+                "baby" => {
+                    // E127 debug: `baby <id> <0|1>` —— 直接补发一条 CB 101。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let is_baby = parts.get(2).map(|v| *v != "0").unwrap_or(true);
+                    if let Some(m) = w.mobs.get_mut(&id) {
+                        m.age = if is_baby { -24000 } else { 0 };
+                    }
+                    w.pending_client_packets.push((
+                        CB_SET_ENTITY_DATA, crate::e127::encode_baby(id, is_baby),
+                    ));
+                    lines.push(format!("baby {id} {is_baby}"));
+                }
+                "trade" => {
+                    // E127 debug: `trade <id> [profession]` —— 顺序发 CB 60 + CB 53。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let profession = match parts.get(2).copied() {
+                        Some(p) if crate::e127::profession_id(p) != 0 || p == "none" => p,
+                        _ => crate::e127::profession_for_entity(id),
+                    };
+                    let chosen = if profession == "none" { "farmer" } else { profession };
+                    let p: &'static str = match chosen {
+                        "librarian" => "librarian",
+                        "cleric" => "cleric",
+                        _ => "farmer",
+                    };
+                    w.villager_professions.insert(id, p);
+                    w.pending_client_packets.push((
+                        CB_OPEN_SCREEN, crate::e127::encode_open_merchant_screen(1),
+                    ));
+                    w.pending_client_packets.push((
+                        CB_MERCHANT_OFFERS, crate::e127::encode_villager_offers(1, p),
+                    ));
+                    lines.push(format!("trade {id} {p}"));
+                }
+                "select_trade" => {
+                    // E127 debug: `select_trade <index>` —— 与 SB 52 同语义。
+                    let idx: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    w.selected_trades.insert(keys[0], idx);
+                    lines.push(format!("selected_trade {idx}"));
+                }
+                "ignite" => {
+                    // E120 debug: `ignite <id>` — set the mob on fire, which                    // arms the PanicGoal trigger inside the AI tick.
+                    // E121: brains 是首次 AI tick **惰性创建**的（`tick_ai_at`
+                    // 里的 `entry(id).or_insert_with`），所以刚 spawnmob 出来、
+                    // 还没过 tick 的生物查不到 brain —— 以前这里静默回
+                    // "ignored (no brain)"，探针的 ignite 于是无效。这里补上
+                    // 同样的惰性创建，语义与 AI tick 完全一致。
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let pos = w.mobs.get(&id).map(|m| m.pos());
+                    match pos {
+                        Some(pos) => {
+                            let brain = w
+                                .mob_ai
+                                .brains
+                                .entry(id)
+                                .or_insert_with(|| crate::mob_ai::MobBrain::new(pos));
+                            brain.fire_ticks = 40;
+                            lines.push(format!("ignite {id} fire_ticks=40"));
+                        }
+                        None => lines.push(format!("ignite {id} ignored (no such mob)")),
+                    }
+                }
+                "mobpos" => {                    // E120 debug: `mobpos <id>` — current mob position.
+                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match w.mobs.get(&id) {
+                        Some(m) => lines.push(format!(
+                            "mobpos {id} {:.2} {:.2} {:.2}",
+                            m.x, m.y, m.z
+                        )),
+                        None => lines.push(format!("mobpos {id} no such mob")),
                     }
                 }
                 "kill" => {
@@ -3075,6 +3418,22 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             }
                             None => lines.push("hurtat ignored (immune/cooldown)".to_string()),
                         }
+                    }
+                }
+                "vitals" => {
+                    // `vitals` - read the player vitals (probe surface).
+                    for k in &keys {
+                        let v = w.player_vitals(*k).unwrap_or_default();
+                        lines.push(format!(
+                            "health {:.1}/{} food {} sat {:.2} xp level {} total {} mode {}",
+                            v.health,
+                            crate::vitals::MAX_HEALTH,
+                            v.food,
+                            v.saturation,
+                            v.xp_level,
+                            v.xp_total,
+                            v.game_mode.name()
+                        ));
                     }
                 }
                 "heal" => {
@@ -3165,6 +3524,1380 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             w.pending_client_packets
                 .push((crate::game_packets_data::CB_BLOCK_EVENT, payload));
             format!("block_event at {x} {y} {z} (b0 {b0}, b1 {b1}, block {block_id})")
+        }
+        // E109: `particle <name> <x> <y> <z> [count] [dist]` — CB 48 with a
+        // simple (no-payload) particle type from the dumped registry order.
+        "particle" => {
+            let Some(name) = parts.get(1).copied() else {
+                return "Usage: particle <name> <x> <y> <z> [count] [dist]".into();
+            };
+            let x = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let y = parts.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let z = parts.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let count = parts.get(5).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let dist = parts.get(6).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let Some(particle_id) = crate::sound_particle::particle_id(name) else {
+                return format!("unknown particle {name}");
+            };
+            let payload = crate::game_packets_extra::encode_level_particles(
+                &crate::game_packets_extra::simple_particle(particle_id),
+                false,
+                false,
+                (x, y, z),
+                (dist, dist, dist),
+                (0.0, 0.0, 0.0),
+                count,
+                0,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_LEVEL_PARTICLES, payload));
+            format!("level_particles {name}({particle_id}) at {x} {y} {z} count {count}")
+        }
+        // E109: `explode <x> <y> <z> [radius] [kbx kby kbz]` — CB 36 with the
+        // vanilla explosion particle + sound. World destruction stays M3 scope.
+        "explode" => {
+            let x = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let y = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let z = parts.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let radius = parts.get(4).and_then(|s| s.parse::<f32>().ok()).unwrap_or(4.0);
+            let knockback = match (
+                parts.get(5).and_then(|s| s.parse::<f64>().ok()),
+                parts.get(6).and_then(|s| s.parse::<f64>().ok()),
+                parts.get(7).and_then(|s| s.parse::<f64>().ok()),
+            ) {
+                (Some(kx), Some(ky), Some(kz)) => Some((kx, ky, kz)),
+                _ => None,
+            };
+            let Some(particle_id) = crate::sound_particle::particle_id("explosion") else {
+                return "explosion particle missing from registry dump".into();
+            };
+            let Some(sound_id) = crate::sound_particle::sound_holder_wire_id("entity.generic.explode") else {
+                return "entity.generic.explode missing from registry dump".into();
+            };
+            let payload = crate::game_packets_extra::encode_explode(
+                (x, y, z),
+                radius,
+                0,
+                knockback,
+                &crate::game_packets_extra::simple_particle(particle_id),
+                sound_id,
+                &[],
+                true,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_EXPLODE, payload));
+            format!(
+                "explode at {x} {y} {z} radius {radius} kb {}",
+                knockback.map(|k| format!("{:?}", k)).unwrap_or_else(|| "none".into())
+            )
+        }
+        // E109: `soundentity <sound> <entityId> [volume] [pitch]` — CB 118.
+        "soundentity" => {
+            let Some(name) = parts.get(1).copied() else {
+                return "Usage: soundentity <sound> <entityId> [volume] [pitch]".into();
+            };
+            let entity_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let volume = parts.get(3).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
+            let pitch = parts.get(4).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
+            let Some(wire_id) = crate::sound_particle::sound_holder_wire_id(name) else {
+                return format!("unknown sound {name}");
+            };
+            let payload = crate::game_packets_extra::encode_sound_entity(
+                wire_id, 4, entity_id, volume, pitch, 0,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SOUND_ENTITY, payload));
+            format!("sound_entity {name} on entity {entity_id} (vol {volume}, pitch {pitch})")
+        }
+        // E110: `objectives add <name> <criterion> [display]` — CB 108 method 0.
+        "objectives" => {
+            let sub = parts.get(1).copied().unwrap_or("");
+            if sub == "add" {
+                let Some(name) = parts.get(2).copied() else {
+                    return "Usage: objectives add <name> <criterion> [display]".into();
+                };
+                let criterion = parts.get(3).copied().unwrap_or("dummy");
+                let display = parts.get(4).copied().unwrap_or(name);
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = w.scoreboard.add_objective(name, criterion) {
+                    return format!("error: {e}");
+                }
+                // RenderType follows the criterion default: health → HEARTS(1).
+                let render = if criterion == "health" { 1 } else { 0 };
+                let payload = crate::game_packets_extra::encode_set_objective(name, 0, display, render);
+                w.pending_client_packets
+                    .push((crate::game_packets_data::CB_SET_OBJECTIVE, payload));
+                format!("objective {name} ({criterion}) added")
+            } else if sub == "setdisplay" {
+                let slot = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(1); // SIDEBAR
+                let Some(name) = parts.get(3).copied() else {
+                    return "Usage: objectives setdisplay <slot> <objective>".into();
+                };
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if !w.scoreboard.objectives.contains_key(name) {
+                    return format!("error: unknown objective {name}");
+                }
+                w.scoreboard.displays.insert(slot, name.to_string());
+                let payload = crate::game_packets_extra::encode_set_display_objective(slot as u32, name);
+                w.pending_client_packets
+                    .push((crate::game_packets_data::CB_SET_DISPLAY_OBJECTIVE, payload));
+                format!("display slot {slot} -> {name}")
+            } else {
+                "Usage: objectives add <name> <criterion> [display] | objectives setdisplay <slot> <objective>".into()
+            }
+        }
+        // E110: `score <holder> <objective> <value>` — CB 112.
+        "score" => {
+            let (Some(holder), Some(objective), Some(value)) = (
+                parts.get(1).copied(),
+                parts.get(2).copied(),
+                parts.get(3).and_then(|s| s.parse::<i32>().ok()),
+            ) else {
+                return "Usage: score <holder> <objective> <value>".into();
+            };
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if !w.scoreboard.objectives.contains_key(objective) {
+                return format!("error: unknown objective {objective}");
+            }
+            let value = w.scoreboard.set_score(holder, objective, value);
+            let payload = crate::game_packets_extra::encode_set_score(holder, objective, value);
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_SCORE, payload));
+            format!("score {holder} {objective} = {value}")
+        }
+        // E110: `title <title|subtitle|actionbar> <text...>` — CB 116/114/89.
+        "title" => {
+            let Some(kind) = parts.get(1).copied() else {
+                return "Usage: title <title|subtitle|actionbar> <text...>".into();
+            };
+            let text = parts[2..].join(" ");
+            if text.is_empty() {
+                return "Usage: title <title|subtitle|actionbar> <text...>".into();
+            }
+            let label = match kind {
+                "title" | "subtitle" | "actionbar" => kind,
+                other => return format!("unknown title kind {other}"),
+            };
+            let payload = crate::game_packets_extra::encode_title_text(&text);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            // Literal pushes keep the cb_coverage send-site accounting honest.
+            match kind {
+                "title" => w
+                    .pending_client_packets
+                    .push((crate::game_packets_data::CB_SET_TITLE_TEXT, payload)),
+                "subtitle" => w
+                    .pending_client_packets
+                    .push((crate::game_packets_data::CB_SET_SUBTITLE_TEXT, payload)),
+                _ => w
+                    .pending_client_packets
+                    .push((crate::game_packets_data::CB_SET_ACTION_BAR_TEXT, payload)),
+            }
+            format!("{label} set: {text}")
+        }
+        // E110: `titletimes <fadeIn> <stay> <fadeOut>` — CB 117 (ticks).
+        "titletimes" => {
+            let fade_in = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(10);
+            let stay = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(70);
+            let fade_out = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(20);
+            let payload =
+                crate::game_packets_extra::encode_titles_animation(fade_in, stay, fade_out);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_TITLES_ANIMATION, payload));
+            format!("title times {fade_in}/{stay}/{fade_out}")
+        }
+        // E111: `recipes_sync` — CB 136 (empty item sets + empty stonecutter)
+        // + CB 77 (all-false recipe book settings). The T2 vanilla client
+        // expects both to exist; the full recipe book rides on CB 75 later.
+        "recipes_sync" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets.push((
+                crate::game_packets_data::CB_UPDATE_RECIPES,
+                crate::game_packets_extra::encode_update_recipes_minimal(),
+            ));
+            w.pending_client_packets.push((
+                crate::game_packets_data::CB_RECIPE_BOOK_SETTINGS,
+                crate::game_packets_extra::encode_recipe_book_settings(
+                    false, false, false, false, false, false, false, false,
+                ),
+            ));
+            "update_recipes (minimal) + recipe_book_settings queued".into()
+        }
+        // E111: `recipebook_remove <index>...` — CB 76.
+        "recipebook_remove" => {
+            let indices: Vec<u32> = parts[1..].iter().filter_map(|s| s.parse().ok()).collect();
+            if indices.is_empty() {
+                return "Usage: recipebook_remove <index>...".into();
+            }
+            let payload = crate::game_packets_extra::encode_recipe_book_remove(&indices);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_RECIPE_BOOK_REMOVE, payload));
+            format!("recipe_book_remove {} entries", indices.len())
+        }
+        // E111: `advancement <id> <x> <y>` — CB 133 with one undisplayed
+        // advancement (empty requirements, no progress). The display form
+        // needs a real advancement tree; the probe asserts the wire shape.
+        "advancement" => {
+            let Some(id) = parts.get(1).copied() else {
+                return "Usage: advancement <id> [x] [y]".into();
+            };
+            let x = parts.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let y = parts.get(3).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let entry = crate::game_packets_extra::AdvancementAdd {
+                id,
+                parent: None,
+                display: None,
+                x,
+                y,
+                requirements: &[],
+                progress: &[],
+            };
+            let payload = crate::game_packets_extra::encode_update_advancements(
+                true, &[entry], &[], false,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_UPDATE_ADVANCEMENTS, payload));
+            format!("update_advancements {id} at {x} {y} (undisplayed)")
+        }
+        // E111: `advtab <id|none>` — CB 87.
+        "advtab" => match parts.get(1).copied() {
+            Some("none") | None => {
+                let payload = crate::game_packets_extra::encode_select_advancements_tab(None);
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.pending_client_packets
+                    .push((crate::game_packets_data::CB_SELECT_ADVANCEMENTS_TAB, payload));
+                "select_advancements_tab closed".into()
+            }
+            Some(id) => {
+                let payload = crate::game_packets_extra::encode_select_advancements_tab(Some(id));
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.pending_client_packets
+                    .push((crate::game_packets_data::CB_SELECT_ADVANCEMENTS_TAB, payload));
+                format!("select_advancements_tab {id}")
+            }
+        }
+        // E112: `commands_sync` — CB 16, the Brigadier tree built from the
+        // 87-root registry (`commands_data::ROOT_COMMANDS`).
+        "commands_sync" => {
+            let payload =
+                crate::game_packets_extra::encode_commands_tree(&crate::commands_data::ROOT_COMMANDS);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_COMMANDS, payload));
+            format!("commands tree: {} roots", crate::commands_data::ROOT_COMMANDS.len())
+        }
+        // E112: `gamerules_sync` — CB 40, the full GAME_RULE map. The dumped
+        // defaults are overridden by the world's live rule state.
+        "gamerules_sync" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rules: Vec<(String, String)> =
+                crate::game_rule_data::GAME_RULE_DEFAULTS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            // Live overrides for the rules the world actually tracks. The
+            // natural-regeneration key is the 26.3 name (see gamerules.tsv).
+            for (key, value) in rules.iter_mut() {
+                if key == "minecraft:natural_health_regeneration" {
+                    *value = w.natural_regen.to_string();
+                }
+            }
+            let borrowed: Vec<(&str, &str)> =
+                rules.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let payload = crate::game_packets_extra::encode_game_rule_values(&borrowed);
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_GAME_RULE_VALUES, payload));
+            format!("game_rule_values: {} rules", rules.len())
+        }
+        // E113: `bundle` — CB 0, the bare bundle delimiter.
+        "bundle" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_BUNDLE_DELIMITER, Vec::new()));
+            "bundle_delimiter queued".into()
+        }
+        // E113: `cookiereq <key>` — CB 21.
+        "cookiereq" => {
+            let Some(key) = parts.get(1).copied() else {
+                return "Usage: cookiereq <key>".into();
+            };
+            let payload = crate::game_packets_extra::encode_cookie_request(key);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_COOKIE_REQUEST, payload));
+            format!("cookie_request {key}")
+        }
+        // E113: `brand [name]` — CB 24 with the minecraft:brand channel.
+        "brand" => {
+            let name = parts.get(1).copied().unwrap_or("re_minecraft");
+            let payload = crate::game_packets_extra::encode_custom_payload_brand(name);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_CUSTOM_PAYLOAD, payload));
+            format!("custom_payload brand {name}")
+        }
+        // E113: `disconnectmsg <reason...>` — CB 32 (packet only; the
+        // connection is NOT closed by this debug command).
+        "disconnectmsg" => {
+            let reason = parts[1..].join(" ");
+            if reason.is_empty() {
+                return "Usage: disconnectmsg <reason...>".into();
+            }
+            let payload = crate::game_packets_extra::encode_disconnect(&reason);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_DISCONNECT, payload));
+            format!("disconnect packet queued: {reason}")
+        }
+        // E113: `ping <id>` — CB 62.
+        "ping" => {
+            let id = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_ping(id);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PING, payload));
+            format!("ping {id}")
+        }
+        // E113: `openbook [hand]` — CB 59 (0 mainhand / 1 offhand).
+        "openbook" => {
+            let hand = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            if hand > 1 {
+                return "Usage: openbook [0 mainhand|1 offhand]".into();
+            }
+            let payload = crate::game_packets_extra::encode_open_book(hand);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_OPEN_BOOK, payload));
+            format!("open_book hand {hand}")
+        }
+        // E113: `equipment <entity> <slot> <item|empty> [count]` — CB 104.
+        "equipment" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let slot = parts.get(2).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            let Some(item) = parts.get(3).copied() else {
+                return "Usage: equipment <entity> <slot 0..5> <item|empty> [count]".into();
+            };
+            let count = parts.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let slots = if item == "empty" {
+                vec![crate::game_packets_extra::EquipmentSlot {
+                    slot,
+                    item: None,
+                    count: 0,
+                }]
+            } else {
+                let Some(id) = crate::items::item_registry().id_of(item) else {
+                    return format!("unknown item {item}");
+                };
+                vec![crate::game_packets_extra::EquipmentSlot {
+                    slot,
+                    item: Some((item, id as u32)),
+                    count,
+                }]
+            };
+            let payload = crate::game_packets_extra::encode_set_equipment(entity, &slots);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_EQUIPMENT, payload));
+            format!("set_equipment entity {entity} slot {slot} {item} x{count}")
+        }
+        // E113: `mapdata <id> <scale> <locked> <w> <h> <x> <y> <hex colors>` — CB 52.
+        "mapdata" => {
+            let num = |i: usize| parts.get(i).and_then(|s| s.parse::<i32>().ok());
+            let (Some(id), Some(scale), Some(locked), Some(width), Some(height), Some(start_x), Some(start_y)) =
+                (num(1).map(|v| v as u32), num(2).map(|v| v as u8), num(3), num(4).map(|v| v as u8), num(5).map(|v| v as u8), num(6).map(|v| v as u8), num(7).map(|v| v as u8))
+            else {
+                return "Usage: mapdata <id> <scale> <locked 0|1> <w> <h> <x> <y> <hex colors>".into();
+            };
+            let hex = parts.get(8).copied().unwrap_or("");
+            let mut colors = Vec::with_capacity(hex.len() / 2);
+            let bytes = hex.as_bytes();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                let hi = (bytes[i] as char).to_digit(16);
+                let lo = (bytes[i + 1] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => colors.push((h * 16 + l) as u8),
+                    _ => return format!("bad hex at byte {i}"),
+                }
+                i += 2;
+            }
+            if colors.len() != (width as usize) * (height as usize) {
+                return format!(
+                    "hex length {} does not match {}x{}={}",
+                    colors.len(),
+                    width,
+                    height,
+                    (width as usize) * (height as usize)
+                );
+            }
+            let payload = crate::game_packets_extra::encode_map_item_data(
+                id,
+                scale,
+                locked != 0,
+                Some((width, height, start_x, start_y, &colors)),
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MAP_ITEM_DATA, payload));
+            format!("map_item_data id {id} scale {scale} locked {locked} patch {width}x{height}")
+        }
+        // E114: `attributes <entity> <attrId> <base>` — CB 134 with a single
+        // undecorated snapshot. The full attribute set rides on the mob system.
+        "attributes" => {
+            let Some(entity) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: attributes <entity> <attrId> <base>".into();
+            };
+            let attr_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(16);
+            let base = parts.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
+            let snapshots = [crate::game_packets_extra::AttributeSnapshotWire {
+                attribute_id: attr_id,
+                base,
+                modifiers: &[],
+            }];
+            let payload = crate::game_packets_extra::encode_update_attributes(entity, &snapshots);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_UPDATE_ATTRIBUTES, payload));
+            format!("update_attributes entity {entity} attr {attr_id} base {base}")
+        }
+        // E114: `effect <entity> <effectId> <amplifier> <duration> [flags]` — CB 135.
+        "effect" => {
+            let Some(entity) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: effect <entity> <effectId> <amplifier> <duration> [flags]".into();
+            };
+            let effect_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let amplifier = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let duration = parts.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(400);
+            let flags = parts
+                .get(5)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0b111); // ambient | visible | show icon
+            let payload = crate::game_packets_extra::encode_update_mob_effect(
+                entity, effect_id, amplifier, duration, flags,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_UPDATE_MOB_EFFECT, payload));
+            format!("update_mob_effect entity {entity} effect {effect_id} amp {amplifier} dur {duration}")
+        }
+        // E114: `remove_effect <entity> <effectId>` — CB 79.
+        "remove_effect" => {
+            let Some(entity) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: remove_effect <entity> <effectId>".into();
+            };
+            let effect_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload =
+                crate::game_packets_extra::encode_remove_mob_effect(entity, effect_id);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_REMOVE_MOB_EFFECT, payload));
+            format!("remove_mob_effect entity {entity} effect {effect_id}")
+        }
+        // E114: `passengers <vehicle> <ids comma separated>` — CB 109.
+        "passengers" => {
+            let Some(vehicle) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: passengers <vehicle> <id,id,...>".into();
+            };
+            let ids: Vec<u32> = parts
+                .get(2)
+                .map(|s| s.split(',').filter_map(|p| p.parse().ok()).collect())
+                .unwrap_or_default();
+            let payload = crate::game_packets_extra::encode_set_passengers(vehicle, &ids);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_PASSENGERS, payload));
+            format!("set_passengers vehicle {vehicle} n {}", ids.len())
+        }
+        // E114: `link <source> <dest|0>` — CB 102.
+        "link" => {
+            let source = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let dest = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_set_entity_link(source, dest);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_ENTITY_LINK, payload));
+            format!("set_entity_link {source} -> {dest}")
+        }
+        // E114: `motion <entity> <dx> <dy> <dz>` — CB 103 (LpVec3).
+        "motion" => {
+            let Some(entity) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: motion <entity> <dx> <dy> <dz>".into();
+            };
+            let f = |i: usize| parts.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_set_entity_motion(
+                entity,
+                (f(2), f(3), f(4)),
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_ENTITY_MOTION, payload));
+            format!("set_entity_motion entity {entity}")
+        }
+        // E114: `tp_entity <entity> <x> <y> <z> [yRot] [xRot]` — CB 128.
+        "tp_entity" => {
+            let Some(entity) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "Usage: tp_entity <entity> <x> <y> <z> [yRot] [xRot]".into();
+            };
+            let f = |i: usize| parts.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let pos = (f(2), f(3), f(4));
+            let y_rot = parts.get(5).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let x_rot = parts.get(6).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_teleport_entity(
+                entity,
+                pos,
+                (0.0, 0.0, 0.0),
+                y_rot,
+                x_rot,
+                0,
+                false,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TELEPORT_ENTITY, payload));
+            format!("teleport_entity entity {entity} to {:?}", pos)
+        }
+        // E115: the small-packet batch. Each maps 1:1 onto a debug command.
+        "chunkcenter" => {
+            let x = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let z = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_set_chunk_cache_center(x, z);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_CHUNK_CACHE_CENTER, payload));
+            format!("chunk_cache_center {x} {z}")
+        }
+        "chunkradius" => {
+            let r = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(5);
+            let payload = crate::game_packets_extra::encode_set_chunk_cache_radius(r);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_CHUNK_CACHE_RADIUS, payload));
+            format!("chunk_cache_radius {r}")
+        }
+        "simdistance" => {
+            let d = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(10);
+            let payload = crate::game_packets_extra::encode_set_simulation_distance(d);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_SIMULATION_DISTANCE, payload));
+            format!("simulation_distance {d}")
+        }
+        "camera" => {
+            let e = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_set_camera(e);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_CAMERA, payload));
+            format!("set_camera {e}")
+        }
+        "tickingstate" => {
+            let rate = parts.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
+            let frozen = parts.get(2).map(|s| *s == "1" || *s == "true").unwrap_or(false);
+            let payload = crate::game_packets_extra::encode_ticking_state(rate, frozen);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TICKING_STATE, payload));
+            format!("ticking_state rate {rate} frozen {frozen}")
+        }
+        "tickingstep" => {
+            let n = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload = crate::game_packets_extra::encode_ticking_step(n);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TICKING_STEP, payload));
+            format!("ticking_step {n}")
+        }
+        "cooldown" => {
+            let group = parts.get(1).copied().unwrap_or("minecraft:ender_pearl");
+            let duration = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(20);
+            let payload = crate::game_packets_extra::encode_cooldown(group, duration);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_COOLDOWN, payload));
+            format!("cooldown {group} {duration}")
+        }
+        "stopsound" => {
+            let source = parts.get(1).and_then(|s| s.parse::<u32>().ok());
+            let name = parts.get(2).copied();
+            let payload = crate::game_packets_extra::encode_stop_sound(source, name);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_STOP_SOUND, payload));
+            "stop_sound queued".into()
+        }
+        "tablist" => {
+            let header = parts.get(1).copied().unwrap_or("");
+            let footer = parts.get(2).copied().unwrap_or("");
+            let payload = crate::game_packets_extra::encode_tab_list(header, footer);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TAB_LIST, payload));
+            format!("tab_list {header} / {footer}")
+        }
+        "cleartitles" => {
+            let reset = parts.get(1).map(|s| *s == "1" || *s == "true").unwrap_or(false);
+            let payload = crate::game_packets_extra::encode_clear_titles(reset);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_CLEAR_TITLES, payload));
+            format!("clear_titles reset {reset}")
+        }
+        "storecookie" => {
+            let key = parts.get(1).copied().unwrap_or("minecraft:probe");
+            let payload = crate::game_packets_extra::encode_store_cookie(key, &[1, 2, 3]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_STORE_COOKIE, payload));
+            format!("store_cookie {key}")
+        }
+        "transfer" => {
+            let host = parts.get(1).copied().unwrap_or("localhost");
+            let port = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(25565);
+            let payload = crate::game_packets_extra::encode_transfer(host, port);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TRANSFER, payload));
+            format!("transfer {host}:{port}")
+        }
+        "abilities" => {
+            let flags = parts.get(1).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_player_abilities(
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 4 != 0,
+                flags & 8 != 0,
+                0.05,
+                0.1,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_ABILITIES, payload));
+            format!("player_abilities flags {flags}")
+        }
+        "opensign" => {
+            let i = |n: usize| parts.get(n).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let pos = (i(1), i(2), i(3));
+            let slot = parts.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_open_sign_editor(pos, slot);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_OPEN_SIGN_EDITOR, payload));
+            format!("open_sign_editor at {pos:?} slot {slot}")
+        }
+        "swing" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let hand = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let animation = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload =
+                crate::game_packets_extra::encode_swing_animation(entity, hand, animation);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SWING_ANIMATION, payload));
+            format!("swing_animation entity {entity} hand {hand} type {animation}")
+        }
+        "inforemove" => {
+            // `inforemove <uuid high> <uuid low>` — one entry per two args is
+            // overkill for a probe; send a single deterministic uuid.
+            let uuid = parts
+                .get(1)
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+            let payload = crate::game_packets_extra::encode_player_info_remove(&[uuid]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_INFO_REMOVE, payload));
+            format!("player_info_remove 1 entry")
+        }
+        "move_rot" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let on_ground = parts.get(2).map(|s| *s == "1").unwrap_or(false);
+            let y = parts.get(3).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let x = parts.get(4).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let payload =
+                crate::game_packets_extra::encode_move_entity_rot(entity, on_ground, y, x);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MOVE_ENTITY_ROT, payload));
+            format!("move_entity_rot entity {entity}")
+        }
+        "move_pos_rot" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let f = |n: usize| parts.get(n).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let base = (f(2), f(3), f(4));
+            let target = (f(5), f(6), f(7));
+            let payload = crate::game_packets_extra::encode_move_entity_pos_rot(
+                entity, false, base, target, 0, 0.0, 0.0,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MOVE_ENTITY_POS_ROT, payload));
+            format!("move_entity_pos_rot entity {entity}")
+        }
+        "pong" => {
+            let id = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_pong_response(id);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PONG_RESPONSE, payload));
+            format!("pong_response {id}")
+        }
+        "cursoritem" => {
+            match parts.get(1).and_then(|s| crate::items::item_registry().id_of(s)) {
+                Some(id) => {
+                    let count = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                    let payload =
+                        crate::game_packets_extra::encode_set_cursor_item(Some(id as u32), count);
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.pending_client_packets
+                        .push((crate::game_packets_data::CB_SET_CURSOR_ITEM, payload));
+                    format!("set_cursor_item {} x{count}", parts.get(1).unwrap())
+                }
+                None if parts.get(1).map(|s| *s == "empty").unwrap_or(false) => {
+                    let payload = crate::game_packets_extra::encode_set_cursor_item(None, 0);
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.pending_client_packets
+                        .push((crate::game_packets_data::CB_SET_CURSOR_ITEM, payload));
+                    "set_cursor_item empty".into()
+                }
+                _ => "Usage: cursoritem <item|empty> [count]".into(),
+            }
+        }
+        // E116: the medium-packet batch.
+        "bossadd" => {
+            let name = parts.get(1).copied().unwrap_or("Wither");
+            let progress = parts
+                .get(2)
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.5);
+            let payload = crate::game_packets_extra::encode_boss_event_add(
+                0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+                name,
+                progress,
+                2, // RED
+                0, // PROGRESS
+                true, false, false,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_BOSS_EVENT, payload));
+            format!("boss_event add {name} {progress}")
+        }
+        "bossremove" => {
+            let payload = crate::game_packets_extra::encode_boss_event_remove(
+                0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_BOSS_EVENT, payload));
+            "boss_event remove".into()
+        }
+        "awardstats" => {
+            let payload = crate::game_packets_extra::encode_award_stats(&[(7, 3), (9, 1)]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_AWARD_STATS, payload));
+            "award_stats 2 entries".into()
+        }
+        "tagquery" => {
+            let tx = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload = crate::game_packets_extra::encode_tag_query(tx, "probe");
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TAG_QUERY, payload));
+            format!("tag_query tx {tx}")
+        }
+        "lookat" => {
+            let f = |n: usize| parts.get(n).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_player_look_at(
+                0,
+                (f(1), f(2), f(3)),
+                None,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_LOOK_AT, payload));
+            "player_look_at pos".into()
+        }
+        "packpush" => {
+            let url = parts.get(1).copied().unwrap_or("http://localhost/pack.zip");
+            let payload =
+                crate::game_packets_extra::encode_resource_pack_push(1, url, "deadbeef", false);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_RESOURCE_PACK_PUSH, payload));
+            format!("resource_pack_push {url}")
+        }
+        "packpop" => {
+            let payload = crate::game_packets_extra::encode_resource_pack_pop(None);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_RESOURCE_PACK_POP, payload));
+            "resource_pack_pop".into()
+        }
+        "chatcompletions" => {
+            let action = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let entries: Vec<&str> = parts[2..].to_vec();
+            let payload =
+                crate::game_packets_extra::encode_custom_chat_completions(action, &entries);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_CUSTOM_CHAT_COMPLETIONS, payload));
+            format!("custom_chat_completions action {action} n {}", entries.len())
+        }
+        "deletechat" => {
+            let id = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_delete_chat(id);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_DELETE_CHAT, payload));
+            format!("delete_chat sig {id}")
+        }
+        "combatend" => {
+            let duration = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(40);
+            let payload = crate::game_packets_extra::encode_player_combat_end(duration);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_COMBAT_END, payload));
+            format!("player_combat_end {duration}")
+        }
+        "combatenter" => {
+            let payload = crate::game_packets_extra::encode_player_combat_enter();
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_COMBAT_ENTER, payload));
+            "player_combat_enter".into()
+        }
+        "combatkill" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let message = parts.get(2).copied().unwrap_or("slain");
+            let payload = crate::game_packets_extra::encode_player_combat_kill(entity, message);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_COMBAT_KILL, payload));
+            format!("player_combat_kill entity {entity}")
+        }
+        "forchunk" => {
+            let cx = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let cz = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_forget_level_chunk(cx, cz);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_FORGET_LEVEL_CHUNK, payload));
+            format!("forget_level_chunk {cx} {cz}")
+        }
+        "sectionblocks" => {
+            let section = parts
+                .get(1)
+                .and_then(|s| i64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_section_blocks_update(
+                section,
+                &[(0x123, 45)],
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SECTION_BLOCKS_UPDATE, payload));
+            format!("section_blocks_update 1 change")
+        }
+        "teamremove" => {
+            let name = parts.get(1).copied().unwrap_or("red");
+            let payload = crate::game_packets_extra::encode_set_player_team_team_remove(name);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_PLAYER_TEAM, payload));
+            format!("set_player_team remove {name}")
+        }
+        "teamjoin" => {
+            let name = parts.get(1).copied().unwrap_or("red");
+            let players: Vec<&str> = parts[2..].to_vec();
+            let payload =
+                crate::game_packets_extra::encode_set_player_team_members(3, name, &players);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_PLAYER_TEAM, payload));
+            format!("set_player_team join {name} n {}", players.len())
+        }
+        // E117: border family + rotation/hurt/mount/vehicle/merchant.
+        "borderinit" => {
+            let payload = crate::game_packets_extra::encode_initialize_border(
+                (0.0, 0.0),
+                100.0,
+                100.0,
+                0,
+                29999984,
+                5,
+                15,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_INITIALIZE_BORDER, payload));
+            "initialize_border queued".into()
+        }
+        "bordercenter" => {
+            let f = |n: usize| parts.get(n).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_set_border_center((f(1), f(2)));
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_BORDER_CENTER, payload));
+            format!("set_border_center {} {}", f(1), f(2))
+        }
+        "bordersize" => {
+            let size = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(100.0);
+            let payload = crate::game_packets_extra::encode_set_border_size(size);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_BORDER_SIZE, payload));
+            format!("set_border_size {size}")
+        }
+        "borderlerp" => {
+            let old = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(100.0);
+            let new = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(200.0);
+            let time = parts.get(3).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1000);
+            let payload = crate::game_packets_extra::encode_set_border_lerp_size(old, new, time);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_BORDER_LERP_SIZE, payload));
+            format!("set_border_lerp_size {old}->{new} over {time}")
+        }
+        "borderwarn" => {
+            let delay = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(5);
+            let blocks = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(10);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets.push((
+                crate::game_packets_data::CB_SET_BORDER_WARNING_DELAY,
+                crate::game_packets_extra::encode_set_border_warning_delay(delay),
+            ));
+            w.pending_client_packets.push((
+                crate::game_packets_data::CB_SET_BORDER_WARNING_DISTANCE,
+                crate::game_packets_extra::encode_set_border_warning_distance(blocks),
+            ));
+            format!("border warnings delay {delay} blocks {blocks}")
+        }
+        "playerrotation" => {
+            let y = parts.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let x = parts.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_player_rotation(y, false, x, false);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_ROTATION, payload));
+            format!("player_rotation {y} {x}")
+        }
+        "hurtanim" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let yaw = parts.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_hurt_animation(entity, yaw);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_HURT_ANIMATION, payload));
+            format!("hurt_animation entity {entity} yaw {yaw}")
+        }
+        "mountscreen" => {
+            let container = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let columns = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(2);
+            let entity = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload =
+                crate::game_packets_extra::encode_mount_screen_open(container, columns, entity);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MOUNT_SCREEN_OPEN, payload));
+            format!("mount_screen_open container {container}")
+        }
+        "vehiclemove" => {
+            let f = |n: usize| parts.get(n).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_move_vehicle(
+                (f(1), f(2), f(3)),
+                parts.get(4).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                parts.get(5).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MOVE_VEHICLE, payload));
+            "move_vehicle queued".into()
+        }
+        "merchantoffers" => {
+            let offer = crate::game_packets_extra::MerchantOfferWire {
+                cost_a: (339, 1), // emerald
+                cost_b: None,
+                result: (7788, 2),
+                out_of_stock: false,
+                uses: 0,
+                max_uses: 4,
+                xp: 2,
+                special_price_diff: 0,
+                price_multiplier: 0.05,
+                demand: 0,
+            };
+            let payload = crate::game_packets_extra::encode_merchant_offers(
+                1, &[offer], 2, 10, false, false,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_MERCHANT_OFFERS, payload));
+            "merchant_offers 1 offer (emerald -> 2x#7788)".into()
+        }
+        // E118: the tail batch.
+        "resetscore" => {
+            let owner = parts.get(1).copied().unwrap_or("S1Probe");
+            let objective = parts.get(2).copied();
+            let payload = crate::game_packets_extra::encode_reset_score(owner, objective);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_RESET_SCORE, payload));
+            match objective {
+                Some(obj) => format!("reset_score {owner} obj {obj}"),
+                None => format!("reset_score {owner} all"),
+            }
+        }
+        "serverlinks" => {
+            let payload = crate::game_packets_extra::encode_server_links(&[(
+                0, // known type BUG_REPORT
+                "http://localhost/bug",
+            )]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SERVER_LINKS, payload));
+            "server_links 1 entry".into()
+        }
+        "reportdetails" => {
+            let payload = crate::game_packets_extra::encode_custom_report_details(&[
+                ("server", "re_minecraft"),
+            ]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_CUSTOM_REPORT_DETAILS, payload));
+            "custom_report_details 1 entry".into()
+        }
+        "lowdisk" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_LOW_DISK_SPACE_WARNING, Vec::new()));
+            "low_disk_space_warning queued".into()
+        }
+        "posteffects" => {
+            let payload = crate::game_packets_extra::encode_post_effects(&["minecraft:speed"]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_POST_EFFECTS, payload));
+            "post_effects speed".into()
+        }
+        "projectilepower" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let accel = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(3.0);
+            let payload = crate::game_packets_extra::encode_projectile_power(entity, accel);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PROJECTILE_POWER, payload));
+            format!("projectile_power entity {entity} accel {accel}")
+        }
+        "gametesthighlight" => {
+            let i = |n: usize| parts.get(n).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let payload = crate::game_packets_extra::encode_game_test_highlight_pos(
+                (i(1), i(2), i(3)),
+                (i(4), i(5), i(6)),
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_GAME_TEST_HIGHLIGHT_POS, payload));
+            "game_test_highlight_pos queued".into()
+        }
+        "teststatus" => {
+            let status = parts.get(1).copied().unwrap_or("ok");
+            let size = parts.get(2).and_then(|s| s.parse::<i32>().ok()).map(|x| {
+                (
+                    x,
+                    parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
+                    parts.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
+                )
+            });
+            let payload = crate::game_packets_extra::encode_test_instance_block_status(status, size);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_TEST_INSTANCE_BLOCK_STATUS, payload));
+            format!("test_instance_block_status {status}")
+        }
+        "transientblock" => {
+            let i = |n: usize| parts.get(n).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let state_id = parts.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let payload = crate::game_packets_extra::encode_add_transient_block(
+                (i(1), i(2), i(3)),
+                state_id,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_ADD_TRANSIENT_BLOCK, payload));
+            format!("add_transient_block state {state_id}")
+        }
+        "possync" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let f = |n: usize| parts.get(n).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_entity_position_sync(
+                entity,
+                (f(2), f(3), f(4)),
+                parts.get(5).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                parts.get(6).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                true,
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_ENTITY_POSITION_SYNC, payload));
+            format!("entity_position_sync entity {entity}")
+        }
+        "playerchat" => {
+            let content = parts[1..].join(" ");
+            if content.is_empty() {
+                return "Usage: playerchat <message...>".into();
+            }
+            let payload = crate::game_packets_extra::encode_player_chat(
+                1,
+                0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+                1,
+                &content,
+                0, // CHAT
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLAYER_CHAT, payload));
+            format!("player_chat {content}")
+        }
+        "disguisedchat" => {
+            let message = parts[1..].join(" ");
+            if message.is_empty() {
+                return "Usage: disguisedchat <message...>".into();
+            }
+            let payload = crate::game_packets_extra::encode_disguised_chat(&message, 0);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_DISGUISED_CHAT, payload));
+            format!("disguised_chat {message}")
+        }
+        "teamadd" => {
+            let name = parts.get(1).copied().unwrap_or("red");
+            let payload = crate::game_packets_extra::encode_set_player_team_add(
+                name,
+                name,
+                "[",
+                "]",
+                0, // always
+                0, // always
+                14, // RED
+                3, // friendly fire + see invisible
+            );
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_SET_PLAYER_TEAM, payload));
+            format!("set_player_team add {name}")
+        }
+        // E118: real send sites for the E107-era encoders that only had tests.
+        "rotatehead" => {
+            let entity = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let yaw = parts.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let payload = crate::game_packets_extra::encode_rotate_head(entity, yaw);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_ROTATE_HEAD, payload));
+            format!("rotate_head entity {entity} yaw {yaw}")
+        }
+        "bedata" => {
+            let i = |n: usize| parts.get(n).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let pos = (i(1), i(2), i(3));
+            let text = parts.get(4).copied().unwrap_or("");
+            // A sign's front text as a block-entity NBT payload (TAG compound
+            // with two string fields would be the full form; the probe asserts
+            // the header, so keep the payload deterministic but minimal).
+            let mut nbt = Vec::new();
+            nbt.push(10); // TAG_Compound
+            nbt.extend_from_slice(&0u16.to_be_bytes()); // empty root name
+            nbt.push(8); // TAG_String
+            nbt.extend_from_slice(&0u16.to_be_bytes()); // empty field name
+            crate::protocol::write_string(&mut nbt, text);
+            nbt.push(0); // compound end
+            let payload = crate::game_packets_extra::encode_block_entity_data(pos, 9, &nbt);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_BLOCK_ENTITY_DATA, payload));
+            format!("block_entity_data at {pos:?}")
+        }
+        // E119: `recipebook` — CB 75 with every crafting_data recipe mapped to
+        // a RecipeDisplayEntry (shaped/shapeless → crafting_misc, cooking →
+        // furnace-family categories by kind).
+        "recipebook" => {
+            let mut entries: Vec<(u32, crate::game_packets_extra::RecipeBookEntryWire, u32)> =
+                Vec::new();
+            let mut id = 0u32;
+            for recipe in crate::crafting_data::SHAPED {
+                let mut cells = Vec::with_capacity(recipe.cells.len());
+                for &cell in recipe.cells {
+                    if cell == 0xFFFF {
+                        cells.push(None);
+                    } else {
+                        let item =
+                            crate::crafting_data::CELL_SETS[cell as usize][0] as u32;
+                        cells.push(Some((item, 1)));
+                    }
+                }
+                entries.push((
+                    id,
+                    crate::game_packets_extra::RecipeBookEntryWire {
+                        display: crate::game_packets_extra::RecipeDisplayWire::Shaped {
+                            width: recipe.width as u32,
+                            height: recipe.height as u32,
+                            cells,
+                            result: (recipe.result, recipe.count),
+                            station: crate::items::item_registry().id_of("crafting_table").unwrap_or(0) as u32,
+                        },
+                        notification: true,
+                        highlight: false,
+                    },
+                    crate::game_packets_extra::RCAT_CRAFTING_MISC,
+                ));
+                id += 1;
+            }
+            for recipe in crate::crafting_data::SHAPELESS {
+                let ingredients: Vec<(u32, u32)> = recipe
+                    .ingredients
+                    .iter()
+                    .map(|&cell| {
+                        (crate::crafting_data::CELL_SETS[cell as usize][0] as u32, 1)
+                    })
+                    .collect();
+                entries.push((
+                    id,
+                    crate::game_packets_extra::RecipeBookEntryWire {
+                        display: crate::game_packets_extra::RecipeDisplayWire::Shapeless {
+                            ingredients,
+                            result: (recipe.result, recipe.count),
+                            station: crate::items::item_registry().id_of("crafting_table").unwrap_or(0) as u32,
+                        },
+                        notification: true,
+                        highlight: false,
+                    },
+                    crate::game_packets_extra::RCAT_CRAFTING_MISC,
+                ));
+                id += 1;
+            }
+            let station_for = |kind: u8| -> u32 {
+                let name = match kind {
+                    1 => "blast_furnace",
+                    2 => "smoker",
+                    _ => "furnace",
+                };
+                crate::items::item_registry().id_of(name).unwrap_or(0) as u32
+            };
+            for recipe in crate::crafting_data::COOKING {
+                let category = match recipe.kind {
+                    1 => crate::game_packets_extra::RCAT_BLAST_MISC,
+                    2 => crate::game_packets_extra::RCAT_SMOKER_FOOD,
+                    3 => crate::game_packets_extra::RCAT_CAMPFIRE,
+                    _ => crate::game_packets_extra::RCAT_FURNACE_MISC,
+                };
+                entries.push((
+                    id,
+                    crate::game_packets_extra::RecipeBookEntryWire {
+                        display: crate::game_packets_extra::RecipeDisplayWire::Furnace {
+                            ingredient: (
+                                crate::crafting_data::CELL_SETS[recipe.ingredient as usize][0] as u32,
+                                1,
+                            ),
+                            result: (recipe.result, recipe.count),
+                            station: station_for(recipe.kind),
+                            duration: recipe.cooking_time,
+                            experience: recipe.experience,
+                        },
+                        notification: true,
+                        highlight: false,
+                    },
+                    category,
+                ));
+                id += 1;
+            }
+            let n = entries.len();
+            let refs: Vec<(u32, &crate::game_packets_extra::RecipeBookEntryWire, u32)> =
+                entries.iter().map(|(i, e, c)| (*i, e, *c)).collect();
+            let payload = crate::game_packets_extra::encode_recipe_book_add(&refs, true);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_RECIPE_BOOK_ADD, payload));
+            format!("recipe_book_add {n} entries (replace)")
+        }
+        // E119: `ghostrecipe <containerId> <shaped|furnace>` — CB 64 with a
+        // representative display (first shaped recipe / first furnace recipe).
+        "ghostrecipe" => {
+            let container = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let kind = parts.get(2).copied().unwrap_or("shaped");
+            let display = if kind == "furnace" {
+                let recipe = &crate::crafting_data::COOKING[0];
+                crate::game_packets_extra::RecipeDisplayWire::Furnace {
+                    ingredient: (
+                        crate::crafting_data::CELL_SETS[recipe.ingredient as usize][0] as u32,
+                        1,
+                    ),
+                    result: (recipe.result, recipe.count),
+                    station: crate::items::item_registry().id_of("furnace").unwrap_or(0) as u32,
+                    duration: recipe.cooking_time,
+                    experience: recipe.experience,
+                }
+            } else {
+                let recipe = &crate::crafting_data::SHAPED[0];
+                let mut cells = Vec::with_capacity(recipe.cells.len());
+                for &cell in recipe.cells {
+                    if cell == 0xFFFF {
+                        cells.push(None);
+                    } else {
+                        let item = crate::crafting_data::CELL_SETS[cell as usize][0] as u32;
+                        cells.push(Some((item, 1)));
+                    }
+                }
+                crate::game_packets_extra::RecipeDisplayWire::Shaped {
+                    width: recipe.width as u32,
+                    height: recipe.height as u32,
+                    cells,
+                    result: (recipe.result, recipe.count),
+                    station: crate::items::item_registry().id_of("crafting_table").unwrap_or(0) as u32,
+                }
+            };
+            let payload = crate::game_packets_extra::encode_place_ghost_recipe(container, &display);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_PLACE_GHOST_RECIPE, payload));
+            format!("place_ghost_recipe container {container} {kind}")
+        }
+        // E119: `startconfig` — CB 120 (empty; asks the client to switch to
+        // the configuration phase).
+        "startconfig" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_START_CONFIGURATION, Vec::new()));
+            "start_configuration queued".into()
+        }
+        // E119: `cleardialog` — CB 142 (empty).
+        "cleardialog" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_CLEAR_DIALOG, Vec::new()));
+            "clear_dialog queued".into()
+        }
+        // E119: `updatetags` — CB 137 with one representative block tag
+        // (minecraft:logs = [oak_log, spruce_log] registry ids).
+        "updatetags" => {
+            let oak = crate::block_interaction::block_registry().id_of("oak_log").unwrap_or(0);
+            let spruce = crate::block_interaction::block_registry().id_of("spruce_log").unwrap_or(0);
+            let registries = vec![(
+                "minecraft:block",
+                vec![("minecraft:logs", vec![oak as u32, spruce as u32])],
+            )];
+            let payload = crate::game_packets_extra::encode_update_tags(&registries);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            w.pending_client_packets
+                .push((crate::game_packets_data::CB_UPDATE_TAGS, payload));
+            "update_tags 1 registry 1 tag".into()
         }
         // E102: inspect the dropped-item entities (used by the canSurvive probe
         // to prove a block that lost its support actually drops its loot).

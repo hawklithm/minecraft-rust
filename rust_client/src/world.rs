@@ -136,6 +136,22 @@ impl World {
             .map(|c| c.block((x as u32 & 15) as usize, y, (z as u32 & 15) as usize))
     }
 
+    /// E125: biome registry id at absolute block coords (the section's 4×4×4
+    /// biome cell). Unloaded chunks / out-of-range Y fall back to 0 (`the_void`),
+    /// matching `BiomeColors`' "no chunk → no tint" behaviour closely enough for
+    /// terrain rendering (chunk borders are inside the loaded view anyway).
+    pub fn biome(&self, x: i32, y: i32, z: i32) -> u32 {
+        let Some(si) = ChunkData::section_index(y) else { return 0 };
+        let Some(chunk) = self.chunks.get(&(x >> 4, z >> 4)) else { return 0 };
+        match chunk.sections.get(si) {
+            Some(sec) => {
+                let ly = ((y + 64) & 15) as usize;
+                sec.biome((x & 15) as usize, ly, (z & 15) as usize)
+            }
+            None => 0,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
@@ -601,7 +617,10 @@ fn read_palette(buf: &[u8], off: &mut usize, entry_count: usize) -> (u32, Vec<u3
     // no count prefix and no long array (matches the live 26.3 server).
     if bits == 0 {
         let id = p::read_varint(buf, off);
-        return (0, vec![id], vec![0; entry_count]);
+        // E123 修正：单值容器 = **整个 section 都是这一个 id**。原来返回
+        // `vec![0; n]`，于是"整段石头/整段水"的 section 被解码成纯空气，
+        // 几何整体消失（垂直向下看一片黑的主要来源）。
+        return (0, vec![id], vec![id; entry_count]);
     }
     let count = p::read_varint(buf, off) as usize;
     let mut ids = Vec::with_capacity(count);
@@ -618,7 +637,27 @@ fn read_palette(buf: &[u8], off: &mut usize, entry_count: usize) -> (u32, Vec<u3
         .chunks(8)
         .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
         .collect();
-    let values = unpack_palette_bits(&data, bits, entry_count);
+    // E123 修正：`unpack_palette_bits` 给的是**调色板索引**，必须再过一次
+    // `ids` 才拿到全局 block-state id。原来直接把索引当 id 返回，导致
+    // `sprite_for_block()` 按索引取图集 → 方块贴图全错位。
+    let indices = unpack_palette_bits(&data, bits, entry_count);
+    let mut oob = 0usize;
+    let values: Vec<u32> = indices
+        .iter()
+        .map(|&i| match ids.get(i as usize) {
+            Some(&v) => v,
+            None => {
+                oob += 1;
+                0
+            }
+        })
+        .collect();
+    if oob > 0 && std::env::var("MC_LIGHT_DEBUG").is_ok() {
+        eprintln!(
+            "[palette] {oob}/{entry_count} indices out of range (bits={bits}, ids={})",
+            ids.len()
+        );
+    }
     (bits, ids, values)
 }
 
@@ -894,6 +933,48 @@ mod tests {
     }
 
     #[test]
+    /// E123：调色板必须把**索引**映射回全局 state id；单值容器必须展开成
+    /// 那个 id（不是 0）。这两条是"地面消失/贴图全错"的回归闸门。
+    #[test]
+    fn palette_maps_indices_to_state_ids_and_expands_single_value() {
+        // 单值容器：bits=0 + varint id=89（水）。整段都该是 89。
+        let mut buf = Vec::new();
+        buf.push(0u8);
+        crate::protocol::write_varint(&mut buf, 89);
+        let mut off = 0usize;
+        let (bits, ids, values) = read_palette(&buf, &mut off, 16);
+        assert_eq!(bits, 0);
+        assert_eq!(ids, vec![89]);
+        assert!(values.iter().all(|&v| v == 89), "single-value section must be all 89");
+        assert_eq!(off, buf.len());
+
+        // 索引容器：bits=1，调色板 [7, 42]，4096 格里交替取值。
+        let ids = [7u32, 42];
+        let mut buf = Vec::new();
+        buf.push(1u8); // bits
+        crate::protocol::write_varint(&mut buf, 2); // entry count
+        crate::protocol::write_varint(&mut buf, 7);
+        crate::protocol::write_varint(&mut buf, 42);
+        // valuesPerLong = 64/1 = 64 → 4096 格需要 64 个 long，奇数格 = 索引 1。
+        for _ in 0..64 {
+            let mut word = 0u64;
+            for i in 0..64 {
+                if i % 2 == 1 {
+                    word |= 1u64 << i;
+                }
+            }
+            buf.extend_from_slice(&word.to_be_bytes());
+        }
+        let mut off = 0usize;
+        let (_, got_ids, blocks) = read_palette(&buf, &mut off, 4096);
+        assert_eq!(got_ids, ids.to_vec());
+        assert_eq!(blocks[0], 7, "index 0 -> id 7");
+        assert_eq!(blocks[1], 42, "index 1 -> id 42");
+        assert_eq!(blocks[4095], 42);
+        assert_eq!(off, buf.len());
+    }
+
+    #[test]
     fn unpack_palette_bits_cell_layout() {
         // 5 block states -> 4 bits (min for block containers, E39).
         let values: Vec<u32> = (0..4096).map(|i| (i * 7) % 5).collect();
@@ -983,13 +1064,19 @@ mod tests {
         }
         let payload = build_cb42_payload(&sections, &[]);
         let chunk = decode_level_chunk_with_light(&payload);
-        // section 0 has 5 block states
+        // section 0 has 5 block states. E123：这里断言的是**全局 state id**
+        // （调色板 [0,1,8,9,37] 的查表结果），不是调色板索引。
+        // 旧版断言写的是索引（`block(4,0,0) == 4`），把"没做索引→id 映射"
+        // 这个 bug 一起钉死了。
         assert_eq!(chunk.sections[0].blocks[0], 0);
         assert_eq!(chunk.sections[0].blocks[1], 1);
+        assert_eq!(chunk.sections[0].blocks[2], 8);
+        assert_eq!(chunk.sections[0].blocks[3], 9);
+        assert_eq!(chunk.sections[0].blocks[4], 37);
         assert_eq!(chunk.sections[0].blocks[4095], 0); // 4095 % 5 = 0
         assert_eq!(chunk.sections[0].block(0, 0, 0), 0);
         assert_eq!(chunk.sections[0].block(1, 0, 0), 1);
-        assert_eq!(chunk.sections[0].block(4, 0, 0), 4);
+        assert_eq!(chunk.sections[0].block(4, 0, 0), 37, "index 4 -> palette entry 37");
         // biome cell 0..4 cycle
         assert_eq!(chunk.sections[0].biome(0, 0, 0), 0);
         assert_eq!(chunk.sections[0].biome(4, 0, 0), 1);

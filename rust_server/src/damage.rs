@@ -46,7 +46,9 @@ pub const DAMAGE_COOLDOWN: f32 = 20.0;
 pub const COOLDOWN_GATE: f32 = 10.0;
 /// `dealDefaultKnockback` 的功率（`:1259`）。
 pub const KNOCKBACK_POWER: f64 = 0.4;
-/// `Vec3.LP_STREAM_CODEC` 的定点比例。
+/// `Vec3.LP_STREAM_CODEC` 的定点比例（**仅历史参考**：E121 起击退改走
+/// `game_packets_extra::write_lp_vec3`，不再是 3×i16 定点）。
+#[allow(dead_code)]
 pub const LP_SCALE: f64 = 4096.0;
 
 /// 伤害类型注册 id = `combat::DAMAGE_TYPES` 的下标。
@@ -358,15 +360,18 @@ pub fn encode_damage_event(
     out
 }
 
-/// CB 92 `set_entity_motion`：`[varint entityId][3×i16 LpVec3]`（1:4096）。
+/// CB 103 `set_entity_motion`：`[varint entityId][LpVec3]`。
+///
+/// **E121 修正**：26.3 的 motion 是 `Vec3.LP_STREAM_CODEC`（LpVec3：6 字节
+/// 定长 buffer + 仅在 `markers & 4` 时追加的 scale varint），不是 1.21 的
+/// 3×i16 定点。旧实现在 `knockback` 上写着首字节 bit2 置位时（如 `x=0.379`
+/// → `0x0614`），vanilla 客户端会**多读一个 varint**，把下一帧的长度前缀当
+/// 成 scale 吃掉 → 整条流错位。复用 `game_packets_extra::write_lp_vec3`
+/// 保证与 CB 103 的唯一实现一致。
 pub fn encode_set_entity_motion(entity_id: i32, velocity: (f64, f64, f64)) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(10);
     p::write_varint(&mut out, entity_id.max(0) as u32);
-    for value in [velocity.0, velocity.1, velocity.2] {
-        let scaled = (value * LP_SCALE).round();
-        let clamped = scaled.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-        out.extend_from_slice(&clamped.to_be_bytes());
-    }
+    crate::game_packets_extra::write_lp_vec3(&mut out, velocity.0, velocity.1, velocity.2);
     out
 }
 
@@ -589,13 +594,59 @@ mod tests {
         assert_eq!(f64::from_be_bytes(bytes[21..29].try_into().unwrap()), -2.0);
     }
 
+    /// E121：击退的 motion 必须与 CB 103 同一个编码器（LpVec3），逐字节相等。
     #[test]
-    fn entity_motion_packet_is_lpvec3_at_4096() {
-        let bytes = encode_set_entity_motion(3, (-0.4, 0.4, 0.0));
+    fn entity_motion_matches_the_cb103_lpvec3_encoder() {
+        let v = (-0.4, 0.4, 0.0);
+        let bytes = encode_set_entity_motion(3, v);
+        let mut direct = Vec::new();
+        p::write_varint(&mut direct, 3);
+        crate::game_packets_extra::write_lp_vec3(&mut direct, v.0, v.1, v.2);
+        assert_eq!(bytes, direct, "CB 103 必须复用 write_lp_vec3");
+        // scale = 1 → is_partial 为假 → 6 字节 buffer、无 scale varint。
         assert_eq!(bytes.len(), 1 + 6);
         assert_eq!(bytes[0], 3);
-        assert_eq!(i16::from_be_bytes([bytes[1], bytes[2]]), (-0.4 * 4096.0f64).round() as i16);
-        assert_eq!(i16::from_be_bytes([bytes[3], bytes[4]]), 1638);
-        assert_eq!(i16::from_be_bytes([bytes[5], bytes[6]]), 0);
+        // 0 速度走 LpVec3 的「单字节 0」短形式，不能退化成 6 字节。
+        let zero = encode_set_entity_motion(7, (0.0, 0.0, 0.0));
+        assert_eq!(zero, vec![7, 0]);
+    }
+
+    /// 解码回读：LpVec3 的 markers 低 2 位 = scale，bit2 = 后面是否跟 scale varint。
+    /// 这条断言直接盯住「首字节 bit2 被当成 partial 标志」的那个坑。
+    #[test]
+    fn entity_motion_round_trips_through_lpvec3() {
+        fn decode(buf: &[u8], mut off: usize) -> ((f64, f64, f64), usize) {
+            // 线序：buffer 低 16 位 LE，再 buffer>>16 的 4 字节 BE。
+            let lo = (buf[off] as i64) | ((buf[off + 1] as i64) << 8);
+            let hi = i32::from_be_bytes([buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5]]);
+            off += 6;
+            let buffer = lo | (((hi as i64) & 0xFFFF_FFFF) << 16);
+            if buffer == 0 {
+                return ((0.0, 0.0, 0.0), off);
+            }
+            let markers = buffer & 3;
+            let scale = if (buffer & 4) == 4 {
+                let mut o = off;
+                let s = p::read_varint(buf, &mut o) as i64;
+                off = o;
+                (s << 2) | markers
+            } else {
+                markers
+            };
+            let unpack = |v: i64| -> f64 { ((v as f64 / 32766.0) - 0.5) * 2.0 * scale as f64 };
+            let x = unpack((buffer >> 3) & 0x7FFF);
+            let y = unpack((buffer >> 18) & 0x7FFF);
+            let z = unpack((buffer >> 33) & 0x7FFF);
+            ((x, y, z), off)
+        }
+        for v in [(-0.4, 0.4, 0.0), (1.2, -3.7, 0.05), (0.0, 0.42, 0.0)] {
+            let bytes = encode_set_entity_motion(9, v);
+            assert_eq!(bytes[0], 9);
+            let ((x, y, z), used) = decode(&bytes, 1);
+            assert_eq!(used, bytes.len(), "解码必须正好吃掉整帧（v={v:?}）");
+            assert!((x - v.0).abs() < 0.01, "x {x} vs {}", v.0);
+            assert!((y - v.1).abs() < 0.01, "y {y} vs {}", v.1);
+            assert!((z - v.2).abs() < 0.01, "z {z} vs {}", v.2);
+        }
     }
 }

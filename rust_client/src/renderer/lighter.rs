@@ -164,17 +164,45 @@ fn outside_cell(
 /// normal before smoothing. Side faces of buried blocks stay dark (correct),
 /// while top faces see daylight.
 pub fn face_light(chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize, face_code: u32) -> [f32; 4] {
-    let n = face_normal(face_code);
-    let l = match outside_cell(si, x, y, z, n) {
+    face_light_full(chunk, si, x, y, z, face_code, face_code, 0)
+}
+
+/// E129: 完整的逐面光照。
+///
+/// * `sample_face` —— 采样**哪个方向的外侧空气格**（几何法线 `dir`）。
+/// * `shade_face` —— `CardinalLighting.byFace` 的颜色倍率方向。
+///   `BlockModelLighter.java:249-255` 的 `getDirectionalBrightness` 只在
+///   `shade_direction_override != null` 时改这个倍率，**不改采样位置**
+///   （`BlockModelLighter.java:155,168` 的 lightCoords 仍按真实面）。
+/// * `emission` —— element `light_emission`（0..15）。vanilla
+///   `LightCoordsUtil.lightCoordsWithEmission:63-69` 对 sky 与 block
+///   **两个通道都取 `max(channel, emission)`**（不是加法），在面阴影之前。
+pub fn face_light_full(
+    chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize,
+    sample_face: u32, shade_face: u32, emission: u8,
+) -> [f32; 4] {
+    let n = face_normal(sample_face);
+    let mut l = match outside_cell(si, x, y, z, n) {
         // Border face: the neighbour chunk is unloaded, so the mesher emitted
         // this face as exposed to air → full daylight.
         None => 1.0,
         Some((os, ox, oy, oz)) => smooth_light(chunk, os, ox, oy, oz),
     };
+    if emission > 0 {
+        l = l.max(emission as f32 / MAX_LIGHT);
+    }
     // Small ambient floor so a fully unlit face is not pure black; the rest
     // is the vanilla per-face shade.
-    let bright = (0.05 + 0.95 * l) * face_shade(face_code);
+    let bright = (0.05 + 0.95 * l) * face_shade(shade_face);
     [bright, bright, bright, 1.0]
+}
+
+/// E129: `light_emission` 的便捷入口（采样面 = 阴影面 = `face_code`）。
+pub fn face_light_with_emission(
+    chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize,
+    face_code: u32, emission: u8,
+) -> [f32; 4] {
+    face_light_full(chunk, si, x, y, z, face_code, face_code, emission)
 }
 
 #[cfg(test)]
