@@ -4,7 +4,7 @@
 Input : work/client-26.3.jar  (assets/minecraft/textures/block/*.png)
         rust_server/src/blocks_data.rs  (block registry order == the ids we
         put on the wire)
-Output: work/mc-assets/atlas_blocks.png   256x256 RGBA (16x16 tiles of 16px)
+Output: work/mc-assets/atlas_blocks.png   1024x1024 RGBA (64x64 tiles of 16px)
         work/mc-assets/sprites.json       {"tile_count":16,"tile_px":16,
                                            "sprites":[[block ids per tile]]}
 
@@ -28,7 +28,10 @@ OUT_DIR = os.path.join(HERE, "mc-assets")
 BLOCKS_RS = os.path.join(HERE, "..", "rust_server", "src", "blocks_data.rs")
 
 TILE_PX = 16
-GRID = 16
+# E124: 16x16 = 256 个 tile 只能覆盖 255 个方块，而注册表有 1286 个方块
+# （35321 个 state）→ 后面的方块全落到"缺失贴图"。改成 64x64 = 4096 个 tile
+# （图集 1024x1024），sprite 字段 13 位（8191）装得下。
+GRID = 64
 MAX_TILES = GRID * GRID
 
 # Block name → texture name fallbacks (vanilla keeps several block textures
