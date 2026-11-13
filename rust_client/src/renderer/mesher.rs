@@ -265,6 +265,98 @@ fn face_tint(
     ]
 }
 
+/// `BlockBehaviour#getShadeBrightness` for a section-local cell: a full
+/// collision block occludes (0.2), anything else is open (1.0).
+fn occludes(chunk: &ChunkData, si: usize, x: i32, y: i32, z: i32) -> bool {
+    if !(0..16).contains(&x) || !(0..16).contains(&y) || !(0..16).contains(&z) {
+        return false;
+    }
+    let state = chunk.sections[si].block(x as usize, y as usize, z as usize);
+    state != AIR && !is_fluid_state(state)
+        && !crate::renderer::shapes::needs_boxes(state)
+}
+
+/// The two in-plane axes of a face, as unit offsets from the outside cell.
+fn face_plane_offsets(face: Face) -> ([i32; 3], [i32; 3]) {
+    match face.axis() {
+        0 => ([0, -1, 0], [0, 0, -1]), // -X / +X: plane YZ
+        1 => ([-1, 0, 0], [0, 0, -1]), // -Y / +Y: plane XZ
+        _ => ([-1, 0, 0], [0, -1, 0]), // -Z / +Z: plane XY
+    }
+}
+
+/// 4-bit occlusion signature of one greedy cell's face: bit `i` is set when
+/// vertex `i` of the quad has an occluder at either of its two edge
+/// neighbours or on the diagonal.
+///
+/// Cells with different signatures must not merge — otherwise one quad would
+/// have to carry two different AO gradients, and the merged corner average
+/// would be wrong. vanilla reaches the same conclusion by only taking the
+/// four-term average branch for cubic faces
+/// (`BlockModelLighter#prepareQuadAmbientOcclusion`).
+fn greedy_ao_signature(chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face) -> u8 {
+    let n = face.normal();
+    let base = [
+        cell[0] as i32 + n[0],
+        cell[1] as i32 + n[1],
+        cell[2] as i32 + n[2],
+    ];
+    let (da, db) = face_plane_offsets(face);
+    let at = |a: i32, b: i32| -> bool {
+        occludes(
+            chunk,
+            si,
+            base[0] + da[0] * a + db[0] * b,
+            base[1] + da[1] * a + db[1] * b,
+            base[2] + da[2] * a + db[2] * b,
+        )
+    };
+    // Corners in quad order: (-1,-1) (1,-1) (1,1) (-1,1).
+    let corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+    let mut sig = 0u8;
+    for (i, (a, b)) in corners.iter().enumerate() {
+        let edge_a = at(*a, 0);
+        let edge_b = at(0, *b);
+        let diag = at(*a, *b);
+        if edge_a || edge_b || diag {
+            sig |= 1 << i;
+        }
+    }
+    sig
+}
+
+/// Per-vertex brightness for a greedy quad, evaluated at the quad's own four
+/// corners. `sig` is the shared occlusion signature of the merged cells.
+fn greedy_ao_tint(
+    chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face, sig: u8,
+) -> [[f32; 4]; 4] {
+    let face_lt = face_light(chunk, si, cell[0], cell[1], cell[2], face.code());
+    let shade = crate::renderer::lighter::face_shade(face.code());
+    let base = face_lt[0] / shade.max(1e-6);
+    // `getShadeBrightness`: occluded 0.2, open 1.0. With a uniform signature
+    // every vertex sees the same two edge terms and the same diagonal, so the
+    // four-term average only differs by which corners are occluded.
+    const OCC: f32 = 0.2;
+    const OPEN: f32 = 1.0;
+    let mut out = [[0.0f32; 4]; 4];
+    for v in 0..4 {
+        let occluded = (sig >> v) & 1 == 1;
+        // Two edge neighbours + diagonal + centre. An unoccluded corner sees
+        // OPEN for all four; an occluded one averages in OCC for the terms it
+        // touches (3 of 4, the centre stays open because the quad's own cell
+        // is the solid one).
+        let avg = if occluded {
+            (OPEN + OPEN + OCC + OPEN) * 0.25
+        } else {
+            OPEN
+        };
+        let bright = (0.05 + 0.95 * base * avg) * shade;
+        out[v] = [bright, bright, bright, 1.0];
+    }
+    out
+}
+
+
 #[allow(clippy::too_many_arguments)]
 fn emit_quad(
     mesh: &mut ChunkMesh,
@@ -280,17 +372,23 @@ fn emit_quad(
     width: usize,
     height: usize,
     block: u32,
+    ao_sig: u8,
 ) {
     let pts = quad_points(face, w, u, v, width, height);
     let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     // E125：按面取贴图（草方块顶/侧/底不同图、原木顶面=年轮）。
     let sprite = (sprite_for_face(block, face.code()) as u32) | (face.code() << SPRITE_BITS);
-    let mut light_tint = face_light(chunk, si, cell[0], cell[1], cell[2], face.code());
+    // E130: per-vertex AO for the greedy path (the signature says
+    // which corners see an occluder, so the merged quad is uniform).
+    let ao = greedy_ao_tint(chunk, si, cell, face, ao_sig);
     // E125：群系染色（grass/foliage/dry_foliage/water）乘到光照上。
     let tint = face_tint(chunk, world, si, cell, block, face.code());
-    light_tint[0] *= tint[0];
-    light_tint[1] *= tint[1];
-    light_tint[2] *= tint[2];
+    let mut ao = ao;
+    for c in ao.iter_mut() {
+        c[0] *= tint[0];
+        c[1] *= tint[1];
+        c[2] *= tint[2];
+    }
     let base = mesh.vertices.len() as u32;
     for i in 0..4 {
         let [x, y, z] = pts[i];
@@ -300,7 +398,7 @@ fn emit_quad(
             pos_z: quantize_coord(y),
             uv: pack_uv(uvs[i].0, uvs[i].1),
             sprite,
-            light_tint,
+            light_tint: ao[i],
             origin,
         });
     }
@@ -463,7 +561,7 @@ fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkM
             for w in 0..16 {
                 // Mask key = (block state, sky light, block light). Quads only
                 // merge when all three match, so a light seam stays visible.
-                let mut mask: Vec<Option<(u32, u8, u8)>> = vec![None; 16 * 16];
+                let mut mask: Vec<Option<(u32, u8, u8, u8)>> = vec![None; 16 * 16];
                 for v in 0..16 {
                     for u in 0..16 {
                         let mut p = [0usize; 3];
@@ -492,7 +590,8 @@ fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkM
                             continue;
                         }
                         let (sky, bl) = light_at(chunk, si, p[0], p[1], p[2]);
-                        mask[v * 16 + u] = Some((block, sky, bl));
+                        let sig = greedy_ao_signature(chunk, si, p, face);
+                        mask[v * 16 + u] = Some((block, sky, bl, sig));
                     }
                 }
                 for v in 0..16 {
@@ -527,7 +626,7 @@ fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkM
                         };
                         emit_quad(
                             dest, chunk, world, si, origin, face, cell, w, u, v,
-                            width, height, key.0,
+                            width, height, key.0, key.3,
                         );
                         for dv in 0..height {
                             for du in 0..width {
@@ -1110,6 +1209,43 @@ mod tests {
         }
         assert!(saw_top, "expected the slab's top quad");
         assert!(top_varied, "AO must vary across the top quad's four vertices");
+    }
+
+
+    /// E130: the greedy (plain cube) path must also carry per-vertex AO.
+    /// A stone floor with one stone block on top darkens the floor quad's
+    /// corner that touches the block.
+    #[test]
+    fn greedy_quads_get_per_vertex_ao() {
+        let mut chunk = empty_chunk();
+        // 3x3 stone floor at y = 8, plus one block on top at (8, 9, 8).
+        for x in 7..=9 {
+            for z in 7..=9 {
+                set_block(&mut chunk, 4, x, 8, z, 1);
+            }
+        }
+        set_block(&mut chunk, 4, 8, 9, 8, 1);
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+
+        let mut saw_top = false;
+        let mut varied = false;
+        for q in mesh.vertices.chunks_exact(4) {
+            let ps: Vec<[f32; 3]> = q.iter().map(decode_pos).collect();
+            // Top faces of the floor live at y = 9.0.
+            let is_top = ps.iter().all(|p| (p[1] - 9.0).abs() < 1e-3);
+            if !is_top {
+                continue;
+            }
+            saw_top = true;
+            let b0 = q[0].light_tint[0];
+            if q.iter().any(|v| (v.light_tint[0] - b0).abs() > 1e-4) {
+                varied = true;
+                break;
+            }
+        }
+        assert!(saw_top, "expected floor top quads");
+        assert!(varied, "greedy AO must vary across a quad's four vertices");
     }
 
 }
