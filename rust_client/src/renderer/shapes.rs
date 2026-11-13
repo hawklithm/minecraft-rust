@@ -223,6 +223,82 @@ pub fn shape_count() -> usize {
     table().map(|t| t.quad_start.len().saturating_sub(1)).unwrap_or(0)
 }
 
+/// The 2D extent covered by the quads of `state` that sit on the **outermost**
+/// plane of `face`, in model units (0.0..1.0), as `[u0, v0, u1, v1]`.
+///
+/// Stands in for vanilla's `getFaceOcclusionShape`, which our shape table does
+/// not store: every quad is axis-aligned, so the union of the ones on the
+/// face's outermost plane is exactly the area that blocks light and can cull a
+/// neighbour.
+///
+/// The plane is the shape's **extent** on the face axis — a slab's `+Y` plane
+/// is `y = 0.5`, not `y = 1.0`. Returns `None` when the shape has no quad on
+/// that plane (e.g. a full cube has none, because it is greedy-rendered).
+pub fn face_rect(state: u32, face: u32) -> Option<[f32; 4]> {
+    let quads = shape_of(state);
+    if quads.is_empty() {
+        return None;
+    }
+    let (axis, positive) = match face {
+        1 => (0usize, false), // -X
+        2 => (0, true),       // +X
+        3 => (1, false),      // -Y
+        4 => (1, true),       // +Y
+        5 => (2, false),      // -Z
+        6 => (2, true),       // +Z
+        _ => return None,
+    };
+    let (ua, va) = match axis {
+        0 => (1usize, 2usize),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    // The outermost plane on this axis across the whole shape.
+    let mut plane = if positive { f32::NEG_INFINITY } else { f32::INFINITY };
+    for q in quads {
+        for c in &q.corners {
+            if positive {
+                plane = plane.max(c[axis]);
+            } else {
+                plane = plane.min(c[axis]);
+            }
+        }
+    }
+    if !plane.is_finite() {
+        return None;
+    }
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    let mut found = false;
+    for q in quads {
+        if !q.corners.iter().all(|c| (c[axis] - plane).abs() < 1e-4) {
+            continue;
+        }
+        found = true;
+        for c in &q.corners {
+            lo[0] = lo[0].min(c[ua]);
+            hi[0] = hi[0].max(c[ua]);
+            lo[1] = lo[1].min(c[va]);
+            hi[1] = hi[1].max(c[va]);
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some([lo[0], lo[1], hi[0], hi[1]])
+}
+
+/// `Shapes.joinIsNotEmpty(a, b, ONLY_FIRST)` reduced to the case that matters
+/// for culling: does `a` fully cover `b`?
+///
+/// `ONLY_FIRST` keeps the part of `a` **not** inside `b`, so the join is empty
+/// (the face is fully hidden) exactly when `b` is a subset of `a`.
+pub fn covers(a: [f32; 4], b: [f32; 4]) -> bool {
+    const EPS: f32 = 1e-3;
+    a[0] <= b[0] + EPS && a[1] <= b[1] + EPS && a[2] >= b[2] - EPS && a[3] >= b[3] - EPS
+}
+
+
 /// 一个位置上的多盒方块产出多少个四边形（测试/诊断用）。
 pub fn quads_at(world: &World, chunk: &ChunkData, x: usize, y: usize, z: usize) -> usize {
     let _ = world;

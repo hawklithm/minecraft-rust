@@ -285,16 +285,13 @@ fn face_plane_offsets(face: Face) -> ([i32; 3], [i32; 3]) {
     }
 }
 
-/// 4-bit occlusion signature of one greedy cell's face: bit `i` is set when
-/// vertex `i` of the quad has an occluder at either of its two edge
-/// neighbours or on the diagonal.
+/// 12-bit occlusion signature of one greedy cell's face: 3 bits per corner
+/// (edge A, edge B, diagonal). Two cells may only merge when all 12 bits
+/// match, otherwise one quad would have to carry two different AO gradients.
 ///
-/// Cells with different signatures must not merge — otherwise one quad would
-/// have to carry two different AO gradients, and the merged corner average
-/// would be wrong. vanilla reaches the same conclusion by only taking the
-/// four-term average branch for cubic faces
-/// (`BlockModelLighter#prepareQuadAmbientOcclusion`).
-fn greedy_ao_signature(chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face) -> u8 {
+/// Bit layout for corner `c` (0..3): `c*3 + 0` = edge A, `+1` = edge B,
+/// `+2` = diagonal.
+fn greedy_ao_signature(chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face) -> u16 {
     let n = face.normal();
     let base = [
         cell[0] as i32 + n[0],
@@ -313,43 +310,57 @@ fn greedy_ao_signature(chunk: &ChunkData, si: usize, cell: [usize; 3], face: Fac
     };
     // Corners in quad order: (-1,-1) (1,-1) (1,1) (-1,1).
     let corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
-    let mut sig = 0u8;
+    let mut sig = 0u16;
     for (i, (a, b)) in corners.iter().enumerate() {
-        let edge_a = at(*a, 0);
-        let edge_b = at(0, *b);
-        let diag = at(*a, *b);
-        if edge_a || edge_b || diag {
-            sig |= 1 << i;
+        if at(*a, 0) {
+            sig |= 1 << (i * 3);
+        }
+        if at(0, *b) {
+            sig |= 1 << (i * 3 + 1);
+        }
+        if at(*a, *b) {
+            sig |= 1 << (i * 3 + 2);
         }
     }
     sig
 }
 
-/// Per-vertex brightness for a greedy quad, evaluated at the quad's own four
-/// corners. `sig` is the shared occlusion signature of the merged cells.
+/// Per-vertex brightness for a greedy quad, using vanilla's four-term average
+/// with the diagonal fallback.
+///
+/// For each corner we average `(edgeA + edgeB + diagonal + centre)` where
+/// `diagonal` falls back to `edgeA` when **both** edges are opaque — that is
+/// what makes a doubly-occluded corner darker than a singly-occluded one.
+///
+/// `sig` is the shared 12-bit signature of the merged cells; `cell` is the
+/// quad's origin cell (its light is the face light).
 fn greedy_ao_tint(
-    chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face, sig: u8,
+    chunk: &ChunkData, si: usize, cell: [usize; 3], face: Face, sig: u16,
 ) -> [[f32; 4]; 4] {
     let face_lt = face_light(chunk, si, cell[0], cell[1], cell[2], face.code());
     let shade = crate::renderer::lighter::face_shade(face.code());
     let base = face_lt[0] / shade.max(1e-6);
-    // `getShadeBrightness`: occluded 0.2, open 1.0. With a uniform signature
-    // every vertex sees the same two edge terms and the same diagonal, so the
-    // four-term average only differs by which corners are occluded.
+    // `BlockBehaviour#getShadeBrightness`: full block 0.2, otherwise 1.0.
     const OCC: f32 = 0.2;
     const OPEN: f32 = 1.0;
+    // The quad's own cell is the solid one, so the centre term is open.
+    const CENTRE: f32 = OPEN;
+
     let mut out = [[0.0f32; 4]; 4];
     for v in 0..4 {
-        let occluded = (sig >> v) & 1 == 1;
-        // Two edge neighbours + diagonal + centre. An unoccluded corner sees
-        // OPEN for all four; an occluded one averages in OCC for the terms it
-        // touches (3 of 4, the centre stays open because the quad's own cell
-        // is the solid one).
-        let avg = if occluded {
-            (OPEN + OPEN + OCC + OPEN) * 0.25
+        let bits = (sig >> (v * 3)) & 0b111;
+        let edge_a = if bits & 0b001 != 0 { OCC } else { OPEN };
+        let edge_b = if bits & 0b010 != 0 { OCC } else { OPEN };
+        // vanilla: `corner = (lightPermeableA || lightPermeableB) ? shade(diag)
+        // : shade0`. In brightness terms: if either edge is open the diagonal
+        // is sampled; otherwise the diagonal collapses to the first edge.
+        let diag_bit = bits & 0b100 != 0;
+        let diagonal = if edge_a == OPEN || edge_b == OPEN {
+            if diag_bit { OCC } else { OPEN }
         } else {
-            OPEN
+            edge_a
         };
+        let avg = (edge_a + edge_b + diagonal + CENTRE) * 0.25;
         let bright = (0.05 + 0.95 * base * avg) * shade;
         out[v] = [bright, bright, bright, 1.0];
     }
@@ -372,7 +383,7 @@ fn emit_quad(
     width: usize,
     height: usize,
     block: u32,
-    ao_sig: u8,
+    ao_sig: u16,
 ) {
     let pts = quad_points(face, w, u, v, width, height);
     let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
@@ -443,9 +454,27 @@ fn emit_shape_quads(
         if (1..=6).contains(&q.cull) && std::env::var("MC_NO_CULL").is_err() {
             let face = Face::ALL[(q.cull - 1) as usize];
             let nb = neighbour_block(chunk, world, si, cell, face.normal());
-            let full = nb != AIR && !is_fluid_state(nb)
-                && !crate::renderer::shapes::needs_boxes(nb);
-            if full {
+            // `Block.shouldRenderFace`: the neighbour's face occlusion shape
+            // decides. A full cube always culls; otherwise we compare the
+            // neighbour's occlusion rect against our own face rect
+            // (`Shapes.joinIsNotEmpty(..., ONLY_FIRST)`).
+            let neighbour_culls = if nb == AIR || is_fluid_state(nb) {
+                false
+            } else if !crate::renderer::shapes::needs_boxes(nb) {
+                true // full cube: occluder == Shapes.block()
+            } else {
+                // Opposite direction: the neighbour's face pointing at us.
+                // Codes are paired (1/2, 3/4, 5/6): flip the low bit.
+                let opposite = (face.code() ^ 1) as u32;
+                match (
+                    crate::renderer::shapes::face_rect(nb, opposite),
+                    crate::renderer::shapes::face_rect(state, q.cull as u32),
+                ) {
+                    (Some(occ), Some(ours)) => crate::renderer::shapes::covers(occ, ours),
+                    _ => false,
+                }
+            };
+            if neighbour_culls {
                 continue;
             }
         }
@@ -561,7 +590,7 @@ fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkM
             for w in 0..16 {
                 // Mask key = (block state, sky light, block light). Quads only
                 // merge when all three match, so a light seam stays visible.
-                let mut mask: Vec<Option<(u32, u8, u8, u8)>> = vec![None; 16 * 16];
+                let mut mask: Vec<Option<(u32, u8, u8, u16)>> = vec![None; 16 * 16];
                 for v in 0..16 {
                     for u in 0..16 {
                         let mut p = [0usize; 3];
@@ -1246,6 +1275,105 @@ mod tests {
         }
         assert!(saw_top, "expected floor top quads");
         assert!(varied, "greedy AO must vary across a quad's four vertices");
+    }
+
+
+    /// E131: a corner with **two** occluders must be darker than one with a
+    /// single occluder. The E130 shortcut (`occluded ? 0.8 : 1.0`) could not
+    /// express this.
+    #[test]
+    /// E131: a corner with **two** occluders must be darker than one with a
+    /// single occluder. The E130 shortcut (`occluded ? 0.8 : 1.0`) could not
+    /// express this.
+    ///
+    /// UP face of the cell (8, 8, 8): the outside cell is (8, 9, 8), and its
+    /// two in-plane axes are -X and -Z, so corner 0 looks at (7, 9, 8) and
+    /// (8, 9, 7), with the diagonal at (7, 9, 7).
+    #[test]
+    /// E131: a corner with **two** occluders must be darker than one with a
+    /// single occluder. The E130 shortcut (`occluded ? 0.8 : 1.0`) could not
+    /// express this.
+    ///
+    /// UP face of cell (8, 8, 8): outside cell (8, 9, 8), in-plane axes -X and
+    /// -Z. The four corners' edge pairs are
+    ///   0: (9,9,8) (8,9,9)   1: (7,9,8) (8,9,9)
+    ///   2: (7,9,8) (8,9,7)   3: (9,9,8) (8,9,7)
+    /// so corner 2 is the one that (7,9,8) + (8,9,7) both touch.
+    #[test]
+    fn two_occluders_darken_more_than_one() {
+        let up = Face::PosY;
+        const CORNER: usize = 2;
+        let corner = |chunk: &ChunkData| -> f32 {
+            let sig = greedy_ao_signature(chunk, 4, [8, 8, 8], up);
+            greedy_ao_tint(chunk, 4, [8, 8, 8], up, sig)[CORNER][0]
+        };
+
+        let mut open = empty_chunk();
+        set_block(&mut open, 4, 8, 8, 8, 1);
+        let none = corner(&open);
+
+        let mut one = empty_chunk();
+        set_block(&mut one, 4, 8, 8, 8, 1);
+        set_block(&mut one, 4, 7, 9, 8, 1);
+        let single = corner(&one);
+
+        let mut two = empty_chunk();
+        set_block(&mut two, 4, 8, 8, 8, 1);
+        set_block(&mut two, 4, 7, 9, 8, 1);
+        set_block(&mut two, 4, 8, 9, 7, 1);
+        let double = corner(&two);
+
+        assert!(single < none - 1e-4,
+                "one occluder ({single}) must be darker than none ({none})");
+        assert!(double < single - 1e-4,
+                "two occluders ({double}) must be darker than one ({single})");
+    }
+
+
+    /// E131: `Block.shouldRenderFace` also culls when the neighbour is **not**
+    /// a full cube but its face occlusion rect covers ours
+    /// (`Shapes.joinIsNotEmpty(..., ONLY_FIRST)`).
+    #[test]
+    fn a_covering_neighbour_rect_culls_the_face() {
+        // `covers` is the ONLY_FIRST reduction: an occluder that fully covers
+        // the face hides it; a partial one leaves it visible.
+        let ours = [0.0f32, 0.0, 1.0, 1.0];
+        assert!(crate::renderer::shapes::covers([0.0, 0.0, 1.0, 1.0], ours),
+                "an equal rect covers");
+        assert!(crate::renderer::shapes::covers([-0.1, -0.1, 1.1, 1.1], ours),
+                "a larger rect covers");
+        assert!(!crate::renderer::shapes::covers([0.0, 0.0, 1.0, 0.5], ours),
+                "half height does not cover");
+        assert!(!crate::renderer::shapes::covers([0.5, 0.5, 1.0, 1.0], ours),
+                "a quadrant does not cover");
+    }
+
+    /// A slab's top face rect is the full 16x16 square; its bottom face rect is
+    /// also full. A fence post's face rect is a thin strip, so it must not cull
+    /// a full face.
+    #[test]
+    fn face_rect_reflects_the_shape_extent() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        let slab = 15180u32; // oak_slab
+        let top = crate::renderer::shapes::face_rect(slab, 4);
+        assert!(top.is_some(), "slab must have a +Y face rect");
+        let top = top.unwrap();
+        assert!((top[2] - top[0] - 1.0).abs() < 1e-3
+                    && (top[3] - top[1] - 1.0).abs() < 1e-3,
+                "slab top covers the whole face: {top:?}");
+
+        // A fence post has a narrow profile, so its side rect is thinner than
+        // the full face and must not cover one.
+        let post = crate::renderer::shapes::shape_of(4926).len(); // torch
+        if post > 0 {
+            if let Some(r) = crate::renderer::shapes::face_rect(4926, 2) {
+                let full = [0.0f32, 0.0, 1.0, 1.0];
+                assert!(!crate::renderer::shapes::covers(r, full),
+                        "a torch post must not cover a full side face: {r:?}");
+            }
+        }
     }
 
 }
