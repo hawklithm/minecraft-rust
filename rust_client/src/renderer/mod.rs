@@ -10,6 +10,7 @@ pub mod lighter;
 pub mod mesher;
 pub mod faces;
 pub mod shapes;
+pub mod skip;
 pub mod frame;
 pub mod hud;
 pub mod window;

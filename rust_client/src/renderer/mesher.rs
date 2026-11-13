@@ -458,7 +458,8 @@ fn emit_shape_quads(
             // decides. A full cube always culls; otherwise we compare the
             // neighbour's occlusion rect against our own face rect
             // (`Shapes.joinIsNotEmpty(..., ONLY_FIRST)`).
-            let neighbour_culls = if nb == AIR || is_fluid_state(nb) {
+            let neighbour_culls = if !crate::renderer::skip::blocks_face(nb) {
+                // 空气 / 流体 / noOcclusion 满块（玻璃、冰…）：遮挡形状为空。
                 false
             } else if !crate::renderer::shapes::needs_boxes(nb) {
                 true // full cube: occluder == Shapes.block()
@@ -474,7 +475,11 @@ fn emit_shape_quads(
                     _ => false,
                 }
             };
-            if neighbour_culls {
+            // E137: `Block.shouldRenderFace` 的第二条 —— `skipRendering`
+            // （同种玻璃/栏杆族竖直面/细雪…）。
+            if neighbour_culls
+                || crate::renderer::skip::skip_rendering(state, nb, face.code() as u8)
+            {
                 continue;
             }
         }
@@ -608,14 +613,20 @@ fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkM
                         }
                         let fluid = is_fluid_state(block);
                         let nb = neighbour_block(chunk, world, si, p, n);
-                        // 不透明面：相邻是空气或流体都要出（水下海床可见）。
+                        // 不透明面：相邻是空气、流体或不遮挡的满块（玻璃/冰…）
+                        // 都要出（`Block.shouldRenderFace` 先看邻居的
+                        // `getFaceOcclusionShape`）。
                         // 流体面：只有相邻是空气才出（水-水、水-固体都不出）。
                         let visible = if fluid {
                             nb == AIR
                         } else {
-                            nb == AIR || is_fluid_state(nb)
+                            nb == AIR || !crate::renderer::skip::blocks_face(nb)
                         };
-                        if !visible {
+                        // E137: `state.skipRendering(neighbor, dir)` —— 同种半透明
+                        // 方块（玻璃/冰/黏液…）之间的内面不出。
+                        if !visible
+                            || crate::renderer::skip::skip_rendering(block, nb, face.code() as u8)
+                        {
                             continue;
                         }
                         let (sky, bl) = light_at(chunk, si, p[0], p[1], p[2]);
@@ -896,6 +907,29 @@ mod tests {
         set_block(&mut surrounded, 4, 8, 8, 7, 1);  // stone north (-Z)
         assert_eq!(slab_quads(&surrounded), 4,
                    "down + north 被邻居挡住，应只剩 4 个面");
+    }
+
+    /// E137：`skipRendering` + `noOcclusion`。同种玻璃之间的内面互不渲染
+    /// （两块同 state 会被 greedy 合并成 6 个面）；玻璃和冰是不同方块，
+    /// 不合并、两个内面都画（12）——这正是
+    /// `HalfTransparentBlock#skipRendering` 的 `is(this)` 语义。
+    #[test]
+    fn glass_culls_only_against_the_same_block() {
+        if !crate::renderer::skip::table_available() {
+            return;
+        }
+        let quads = |chunk: &ChunkData| {
+            let world = world_with(chunk.clone());
+            mesh_chunk(chunk, &world).quad_count()
+        };
+        let mut same = empty_chunk();
+        set_block(&mut same, 4, 8, 8, 8, 661); // glass
+        set_block(&mut same, 4, 9, 8, 8, 661);
+        assert_eq!(quads(&same), 6, "same block: shared face culled + greedy merge");
+        let mut diff = empty_chunk();
+        set_block(&mut diff, 4, 8, 8, 8, 661); // glass
+        set_block(&mut diff, 4, 9, 8, 8, 8597); // ice
+        assert_eq!(quads(&diff), 12, "different translucent blocks keep both faces");
     }
 
     /// E129：`light_emission` 必须抬高顶点亮度（`open_eyeblossom` 35718，
