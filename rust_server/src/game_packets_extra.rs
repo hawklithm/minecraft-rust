@@ -1852,6 +1852,72 @@ pub fn encode_update_tags(
     out
 }
 
+// ---------------------------------------------------------------- E139 ----
+
+/// CB 88 `server_data` (from `ClientboundServerDataPacket`):
+/// `[Component motd][Optional<byte[]> iconBytes]`.
+///
+/// 26.3 dropped the old `enforcesSecureChat` boolean: the payload is exactly
+/// the MOTD plus the optional 64×64 PNG icon (`ByteBufCodecs.BYTE_ARRAY
+/// .apply(optional)` = `1` + varint length + bytes, or a single `0`).
+pub fn encode_server_data(motd: &str, icon: Option<&[u8]>) -> Vec<u8> {
+    let mut out = text_component(motd);
+    match icon {
+        Some(bytes) => {
+            out.push(1);
+            p::write_varint(&mut out, bytes.len() as u32);
+            out.extend_from_slice(bytes);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+/// CB 110 `set_player_inventory` (from `ClientboundSetPlayerInventoryPacket`):
+/// `[varint slot][ItemStack.OPTIONAL_STREAM_CODEC contents]`.
+///
+/// The stack codec is the same `[varint count=0 | count][id+1][components]`
+/// form the container packets use (`inventory::write_stack`).
+pub fn encode_set_player_inventory(slot: u32, stack: &crate::inventory::Stack) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    p::write_varint(&mut out, slot);
+    crate::inventory::write_stack(&mut out, stack);
+    out
+}
+
+/// CB 13 `chunks_biomes` (from `ClientboundChunksBiomesPacket`):
+/// `[varint count]{[i64 packed ChunkPos][varint len][biome buffer]}`.
+///
+/// `ChunkPos.STREAM_CODEC` = `FriendlyByteBuf.writeChunkPos` = one BE i64
+/// (`pack` = x in the low 32 bits, z in the high 32). The buffer is
+/// `ChunkBiomeData.extractChunkData`: every section's `PalettedContainer
+/// <Biome>.write`, i.e. the concatenation of the biome palettes.
+pub fn encode_chunks_biomes(chunks: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + chunks.len() * 32);
+    p::write_varint(&mut out, chunks.len() as u32);
+    for (cx, cz, buffer) in chunks {
+        let packed = ((*cx as i64) & 0xFFFF_FFFF) | (((*cz as i64) & 0xFFFF_FFFF) << 32);
+        out.extend_from_slice(&packed.to_be_bytes());
+        p::write_varint(&mut out, buffer.len() as u32);
+        out.extend_from_slice(buffer);
+    }
+    out
+}
+
+/// CB 56 `move_minecart_along_track` (from `ClientboundMoveMinecartPacket`):
+/// `[varint entityId][varint stepCount]{LpVec3 pos, LpVec3 movement, f32 yRot,
+/// f32 xRot, ...}`.
+///
+/// This server has no minecart entities (the minecart step codec is not
+/// modelled), so the only honest send is an empty step list — the client
+/// accepts it and simply keeps the entity's current position.
+pub fn encode_move_minecart_along_track(entity_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    p::write_varint(&mut out, entity_id);
+    p::write_varint(&mut out, 0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,6 +1925,54 @@ mod tests {
     /// `Y12@0 | Z26@12 | X26@38`, big-endian on the wire.
     fn packed(x: i32, y: i32, z: i32) -> u64 {
         (y as u64 & 0xFFF) | ((z as u64 & 0x3FF_FFFF) << 12) | ((x as u64 & 0x3FF_FFFF) << 38)
+    }
+
+    /// E139: `server_data` = MOTD component + optional icon (26.3 dropped the
+    /// secure-chat boolean).
+    #[test]
+    fn server_data_layout() {
+        let out = encode_server_data("Hello", None);
+        // TAG_String(8) + u16 len(5) + "Hello" + overlay(0) + optional-empty(0)
+        assert_eq!(out[0], 8);
+        assert_eq!(&out[1..3], &5u16.to_be_bytes());
+        assert_eq!(&out[3..8], b"Hello");
+        assert_eq!(out[8], 0, "overlay");
+        assert_eq!(out[9], 0, "no icon");
+        assert_eq!(out.len(), 10);
+        let with_icon = encode_server_data("", Some(&[0xAA, 0xBB]));
+        assert_eq!(with_icon[with_icon.len() - 4], 1, "icon present");
+        assert_eq!(&with_icon[with_icon.len() - 3..], &[2, 0xAA, 0xBB]);
+    }
+
+    /// E139: `set_player_inventory` = varint slot + optional ItemStack.
+    #[test]
+    fn set_player_inventory_layout() {
+        use crate::inventory::Stack;
+        let empty = encode_set_player_inventory(3, &Stack::EMPTY);
+        assert_eq!(empty, vec![3, 0], "empty stack is a single 0");
+        let stack = encode_set_player_inventory(4, &Stack::of(5, 7));
+        assert_eq!(stack[0], 4);
+        assert_eq!(stack[1], 7, "count");
+        assert_eq!(stack[2], 6, "item id + 1");
+    }
+
+    /// E139: `chunks_biomes` = varint count + {BE i64 ChunkPos, byte array}.
+    #[test]
+    fn chunks_biomes_layout() {
+        let out = encode_chunks_biomes(&[(2, -3, vec![1, 2, 3])]);
+        assert_eq!(out[0], 1, "one chunk");
+        let packed = u64::from_be_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(packed as u32, 2, "x is the low word");
+        assert_eq!((packed >> 32) as u32, (-3i32) as u32, "z is the high word");
+        assert_eq!(out[9], 3, "buffer length");
+        assert_eq!(&out[10..], &[1, 2, 3]);
+    }
+
+    /// E139: `move_minecart_along_track` with the only honest payload (no
+    /// minecart entities): entity id + empty step list.
+    #[test]
+    fn move_minecart_is_an_empty_step_list() {
+        assert_eq!(encode_move_minecart_along_track(1001), vec![0xE9, 0x07, 0]);
     }
 
     #[test]

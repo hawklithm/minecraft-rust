@@ -1482,6 +1482,34 @@ async fn configuration_stage(
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.set_player_pos(player_key, (pos.x, pos.y, pos.z));
                 }
+                // E139: `server_data` (MOTD; 26.3 dropped the secure-chat flag).
+                let motd = state.motd();
+                let _ = conn
+                    .write_packet_plain(
+                        crate::game_packets_data::CB_SERVER_DATA,
+                        &crate::game_packets_extra::encode_server_data(&motd, None),
+                    )
+                    .await;
+                // E139: authoritative contents of the held slot
+                // (`RemoteSlotSynchronizer`; the client starts from an empty
+                // hotbar, so a restored stack must be pushed explicitly).
+                let held_stack = {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world
+                        .inventories
+                        .get(&player_key)
+                        .map(|inv| (inv.selected() as u32, inv.slot(inv.selected())))
+                };
+                if let Some((slot, stack)) = held_stack {
+                    let _ = conn
+                        .write_packet_plain(
+                            crate::game_packets_data::CB_SET_PLAYER_INVENTORY,
+                            &crate::game_packets_extra::encode_set_player_inventory(
+                                slot, &stack,
+                            ),
+                        )
+                        .await;
+                }
                 game_entered = true;
             }
             Ok(Ok(Some((pid, payload)))) if game_entered && (SB_MOVE_PLAYER_POS..=SB_MOVE_PLAYER_STATUS_ONLY).contains(&pid) => {
@@ -2260,6 +2288,14 @@ async fn sync_chunk_view(
                 &cs::encode_chunk_batch_finished(payloads.len()),
             )
             .await;
+        // E139: biome data for the chunks that just entered the view.
+        let biomes = {
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            chunks_biomes_payload(&mut world, &add)
+        };
+        let _ = conn
+            .write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
+            .await;
     }
     for key in &remove {
         let _ = conn
@@ -2318,7 +2354,39 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
         p::write_varint(&mut finished, region.len() as u32);
         conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
     }
+    // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla sends
+    // biome data alongside the initial chunk load).
+    let biomes = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        chunks_biomes_payload(&mut world, &keys)
+    };
+    conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
+        .await?;
     Ok(())
+}
+
+/// E139: `ClientboundChunksBiomesPacket` entries for `keys`.
+///
+/// `ChunkBiomeData.extractChunkData` = every section's
+/// `PalettedContainer<Biome>.write`, so the buffer is exactly the biome
+/// palette stream of the chunk (same bytes the level-chunk packet carries).
+fn chunks_biomes_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    keys: &[(i32, i32)],
+) -> Vec<u8> {
+    let mut entries = Vec::with_capacity(keys.len());
+    for &(cx, cz) in keys {
+        world.get_or_generate(cx, cz);
+        let Some(chunk) = world.chunk(cx, cz) else { continue };
+        let mut buf = Vec::new();
+        for si in 0..chunk.sections.len() {
+            let (_, _, _, _, _, biomes) = chunk.section_palettes(si);
+            crate::chunk_packet::write_section_palette(&mut buf, &biomes);
+        }
+        entries.push((cx, cz, buf));
+    }
+    crate::game_packets_extra::encode_chunks_biomes(&entries)
 }
 
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
