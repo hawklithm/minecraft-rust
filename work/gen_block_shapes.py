@@ -421,6 +421,13 @@ def when_matches(cond, props):
     return True
 
 
+def is_multipart(bs):
+    """True when the blockstate uses `multipart` (entries stack) rather than
+    `variants` (entries are random alternatives)."""
+    return bool(bs) and bool(bs.get("multipart"))
+
+
+
 def model_refs(bs, props):
     """返回 `(model, x, y, z, uvlock)`；E128 起读取 `uvlock` 标志。"""
     if not bs:
@@ -662,35 +669,51 @@ def main():
                 state_shape.append(0xFFFFFFFF)
                 stats["empty"] += 1
                 continue
-            ref, rx, ry, rz, uvlock = refs[0]
-            els = pack.elements(ref)
-            if not els:
-                state_shape.append(0xFFFFFFFF)
-                stats["empty"] += 1
-                continue
-            has_rot = any(el.get("rotation") for el in els)
-            if is_full_cube(pack, ref, rx, ry, rz):
+            # E132: `multipart` entries **stack** (walls, fences, panes...),
+            # while several `variants` entries are **alternatives** picked at
+            # random by vanilla (`stone` has 4). Only multipart unions.
+            if not is_multipart(bs) and is_full_cube(pack, refs[0][0], refs[0][1],
+                                                     refs[0][2], refs[0][3]):
                 state_shape.append(0xFFFFFFFF)
                 stats["full"] += 1
+                has_rot = any(el.get("rotation")
+                              for el in (pack.elements(refs[0][0]) or []))
                 if has_rot:
                     rot_stats["states"] += 1
                 continue
-            quads = build_quads(pack, ref, rx, ry, rz, tile_map, uvlock)
-            if quads is None:
+            quads = []
+            any_rot = False
+            multi_ok = True
+            for ref, rx, ry, rz, uvlock in refs:
+                els = pack.elements(ref)
+                if not els:
+                    continue
+                if any(el.get("rotation") for el in els) or rx or ry or rz:
+                    any_rot = True
+                part = build_quads(pack, ref, rx, ry, rz, tile_map, uvlock)
+                if part is None:
+                    multi_ok = False
+                    break
+                quads.extend(part)
+            if not multi_ok or not quads:
                 state_shape.append(0xFFFFFFFF)
                 stats["empty"] += 1
                 continue
+            has_rot = any_rot
             if has_rot:
                 rot_stats["states"] += 1
                 rot_stats["quads"] += len(quads)
-                for el in els:
-                    r = el.get("rotation")
-                    if not r:
-                        continue
-                    if r.get("rescale"):
-                        rot_stats["rescale"] += 1
-                    if "axis" not in r and "angle" not in r:
-                        rot_stats["euler"] += 1
+                # Walk **every** ref's elements: with multipart merged, `els`
+                # alone only covers the last ref.
+                for ref, rx, ry, rz, _uv in refs:
+                    for el in (pack.elements(ref) or []):
+                        r = el.get("rotation")
+                        if not r:
+                            continue
+                        if r.get("rescale"):
+                            rot_stats["rescale"] += 1
+                        if "axis" not in r and "angle" not in r:
+                            rot_stats["euler"] += 1
                 stats["rot"] += 1
             else:
                 stats["boxes"] += 1

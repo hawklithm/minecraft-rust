@@ -401,8 +401,10 @@ mod tests {
     #[test]
     fn shape_table_has_the_expected_size() {
         if !available() { return; }
-        assert_eq!(shape_count(), 6167, "形状数（含 2996 个斜置 state）");
-        assert_eq!(box_count(), 70969, "显式四边形数");
+        // E132: multipart blocks (walls/fences/panes/fire/vines...) now merge all
+        // of their refs instead of only `refs[0]`, so both counts grew.
+        assert_eq!(shape_count(), 12197, "形状数（含 multipart 合并）");
+        assert_eq!(box_count(), 176270, "显式四边形数");
     }
 
     /// 面方向码必须与 `mesher::Face::code()` 一致。
@@ -593,4 +595,29 @@ mod tests {
         assert!((side.uvs[0][1] - 0.5).abs() < 1e-4, "v0 = 8/16");
         assert!((side.uvs[2][1] - 1.0).abs() < 1e-4, "v1 = 16/16");
     }
+
+    /// E132: `multipart` entries must **stack**. A fence connected on all four
+    /// sides carries the post plus four arms; an isolated post is just the
+    /// centre column.
+    #[test]
+    fn multipart_refs_are_merged_not_truncated() {
+        if !available() { return; }
+        // `oak_fence`: states 8635..8666 (32), all-connections first,
+        // none-connections last.
+        let all_ways = shape_of(8635).len();
+        let isolated = shape_of(8666).len();
+        assert!(all_ways > isolated * 3,
+                "4-way fence ({all_ways}) must carry far more quads than an                  isolated post ({isolated})");
+
+        // Glass panes behave the same way.
+        let pane_all = shape_of(10034).len();
+        let pane_single = shape_of(10065).len();
+        assert!(pane_all > pane_single,
+                "4-way pane ({pane_all}) vs single ({pane_single})");
+
+        // A plain cube stays on the greedy path (NO_SHAPE).
+        assert_eq!(shape_id(1), NO_SHAPE, "stone must stay a greedy cube");
+        assert_eq!(shape_id(9), NO_SHAPE, "dirt must stay a greedy cube");
+    }
+
 }
