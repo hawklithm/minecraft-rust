@@ -1001,6 +1001,21 @@ async fn configuration_stage(
                         .write_packet_plain(crate::game_packets_data::CB_WAYPOINT, &payload)
                         .await;
                 }
+                // E144: 矿车沿直轨移动 → CB 56 `move_minecart_along_track`。
+                let minecart_steps = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_minecarts_at(std::time::Instant::now())
+                };
+                for (id, steps) in minecart_steps {
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    let payload =
+                        crate::game_packets_extra::encode_move_minecart_along_track(id, &steps);
+                    let _ = conn
+                        .write_packet_plain(crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK, &payload)
+                        .await;
+                }
                 // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
                 // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
                 // 计划任务 / 空闲）。本服只测得完整 tick 的墙钟，另两维固定 0，
@@ -2589,7 +2604,7 @@ async fn send_projectile_outcome(
         crate::entity_packets::AddEntityPacket {
             id: a.id,
             uuid: arrow_uuid(a.id),
-            entity_type_id: crate::projectile::ARROW_ENTITY_TYPE_ID,
+            entity_type_id: crate::projectile::arrow_entity_type_id(),
             x: a.x,
             y: a.y,
             z: a.z,
@@ -3073,6 +3088,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         | "shoot" | "arrows"
         | "debug"
         | "dialog"
+        | "minecart"
         | "tame" | "baby" | "trade" | "select_trade"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
@@ -3798,6 +3814,74 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 SUBSCRIPTIONS.len()
                             ));
                         }
+                    }
+                }
+                "minecart" => {
+                    // E144 debug：`minecart <x> <y> <z> [vx vz]` 在直轨上方生成
+                    // 矿车；`minecart stop <id>` / `minecart remove <id>`。
+                    match parts.get(1).copied() {
+                        Some("stop") => {
+                            let id = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            lines.push(if w.stop_minecart(id) {
+                                format!("minecart {id} stopped")
+                            } else {
+                                format!("minecart {id} not found")
+                            });
+                        }
+                        Some("remove") => {
+                            let id = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            if w.remove_minecart(id) {
+                                let mut buf = Vec::new();
+                                crate::protocol::write_varint(&mut buf, 1);
+                                crate::protocol::write_varint(&mut buf, id);
+                                w.pending_client_packets
+                                    .push((crate::game_packets_data::CB_REMOVE_ENTITIES, buf));
+                                lines.push(format!("minecart {id} removed"));
+                            } else {
+                                lines.push(format!("minecart {id} not found"));
+                            }
+                        }
+                        Some(_) => {
+                            let num = |i: usize| parts.get(i).and_then(|s| s.parse::<i32>().ok());
+                            let (Some(x), Some(y), Some(z)) = (num(1), num(2), num(3)) else {
+                                lines.push(
+                                    "usage: minecart <x> <y> <z> [vx vz] | stop <id> | remove <id>"
+                                        .to_string(),
+                                );
+                                return lines.join("\n");
+                            };
+                            let vx = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                            let vz = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                            let id = w.spawn_minecart((x, y, z), vx, vz);
+                            let (px, py, pz) =
+                                w.minecart_pos(id).unwrap_or((x as f64 + 0.5, y as f64 + 0.1, z as f64 + 0.5));
+                            let yaw = crate::minecart::cart_yaw(vx, vz);
+                            let mut buf = Vec::new();
+                            crate::entity_packets::AddEntityPacket {
+                                id,
+                                uuid: mob_uuid(id),
+                                entity_type_id: crate::minecart::minecart_entity_type_id(),
+                                x: px,
+                                y: py,
+                                z: pz,
+                                movement: (vx, 0.0, vz),
+                                x_rot: 0,
+                                y_rot: crate::entity_packets::pack_degrees(yaw),
+                                y_head_rot: crate::entity_packets::pack_degrees(yaw),
+                                data: 0,
+                            }
+                            .encode(&mut buf);
+                            w.pending_client_packets
+                                .push((crate::game_packets_data::CB_ADD_ENTITY, buf));
+                            lines.push(format!(
+                                "minecart {id} at {:.2} {:.2} {:.2} v {vx} {vz}",
+                                px, py, pz
+                            ));
+                        }
+                        None => lines.push(
+                            "usage: minecart <x> <y> <z> [vx vz] | stop <id> | remove <id>"
+                                .to_string(),
+                        ),
                     }
                 }
                 "dialog" => {

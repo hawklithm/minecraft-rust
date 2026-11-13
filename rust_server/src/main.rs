@@ -33,6 +33,7 @@ mod projectile;
 mod debug_sub;
 mod waypoint;
 mod dialog;
+mod minecart;
 mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;

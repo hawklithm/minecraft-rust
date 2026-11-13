@@ -17,8 +17,11 @@
 use crate::block_interaction::BlockWorld;
 use crate::entity_types::ENTITY_TYPES;
 
-/// `EntityType.ARROW` 在 26.3 实体注册表中的 id（`entity_types_data.rs`）。
-pub const ARROW_ENTITY_TYPE_ID: u32 = 7;
+/// `EntityType.ARROW` 的注册表 id。E144 修正：此前硬编码的 7 是错的——注册顺序
+/// 是 acacia_boat=0 … armor_stand=5、**arrow=6**（`entity_types_data.rs`）。
+pub fn arrow_entity_type_id() -> u32 {
+    crate::entity_types::ENTITY_TYPES.id_of("arrow").unwrap_or(6) as u32
+}
 pub const ARROW_GRAVITY: f64 = 0.05;
 pub const ARROW_AIR_DRAG: f64 = 0.99;
 pub const ARROW_WATER_DRAG: f64 = 0.6;

@@ -1904,17 +1904,38 @@ pub fn encode_chunks_biomes(chunks: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// CB 56 `move_minecart_along_track` (from `ClientboundMoveMinecartPacket`):
-/// `[varint entityId][varint stepCount]{LpVec3 pos, LpVec3 movement, f32 yRot,
-/// f32 xRot, ...}`.
+/// E144: `NewMinecartBehavior.MinecartStep`（CB 56 的列表元素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinecartStep {
+    pub position: (f64, f64, f64),
+    pub movement: (f64, f64, f64),
+    pub y_rot: f32,
+    pub x_rot: f32,
+    pub weight: f32,
+}
+
+/// CB 56 `move_minecart_along_track`（`ClientboundMoveMinecartPacket`）：
+/// `[varint entityId][varint count]{[Vec3 position][Vec3 movement]
+/// [byte yRot][byte xRot][f32 weight]}`。
 ///
-/// This server has no minecart entities (the minecart step codec is not
-/// modelled), so the only honest send is an empty step list — the client
-/// accepts it and simply keeps the entity's current position.
-pub fn encode_move_minecart_along_track(entity_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
+/// 依据 `NewMinecartBehavior.MinecartStep.STREAM_CODEC`：Vec3 = 3 个 big-endian
+/// double，旋转是 `ByteBufCodecs.ROTATION_BYTE`（`Mth.packDegrees`），weight 是
+/// f32。E139 的空列表版本（当时没有矿车实体）由本函数取代。
+pub fn encode_move_minecart_along_track(entity_id: u32, steps: &[MinecartStep]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + steps.len() * 65);
     p::write_varint(&mut out, entity_id);
-    p::write_varint(&mut out, 0);
+    p::write_varint(&mut out, steps.len() as u32);
+    for s in steps {
+        for v in [s.position.0, s.position.1, s.position.2] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [s.movement.0, s.movement.1, s.movement.2] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.push(crate::entity_packets::pack_degrees(s.y_rot));
+        out.push(crate::entity_packets::pack_degrees(s.x_rot));
+        out.extend_from_slice(&s.weight.to_be_bytes());
+    }
     out
 }
 
@@ -1971,8 +1992,28 @@ mod tests {
     /// E139: `move_minecart_along_track` with the only honest payload (no
     /// minecart entities): entity id + empty step list.
     #[test]
-    fn move_minecart_is_an_empty_step_list() {
-        assert_eq!(encode_move_minecart_along_track(1001), vec![0xE9, 0x07, 0]);
+    fn move_minecart_step_layout() {
+        // 空列表：entity id + count 0。
+        assert_eq!(encode_move_minecart_along_track(1001, &[]), vec![0xE9, 0x07, 0]);
+        let step = MinecartStep {
+            position: (1.5, 62.1, 8.5),
+            movement: (0.5, 0.0, 0.0),
+            y_rot: 270.0,
+            x_rot: 0.0,
+            weight: 1.0,
+        };
+        let out = encode_move_minecart_along_track(7, &[step]);
+        assert_eq!(&out[0..2], &[7, 1], "id + count");
+        assert_eq!(f64::from_be_bytes(out[2..10].try_into().unwrap()), 1.5);
+        assert_eq!(f64::from_be_bytes(out[10..18].try_into().unwrap()), 62.1);
+        assert_eq!(f64::from_be_bytes(out[18..26].try_into().unwrap()), 8.5);
+        assert_eq!(f64::from_be_bytes(out[26..34].try_into().unwrap()), 0.5);
+        assert_eq!(f64::from_be_bytes(out[34..42].try_into().unwrap()), 0.0);
+        assert_eq!(f64::from_be_bytes(out[42..50].try_into().unwrap()), 0.0);
+        assert_eq!(out[50], 192, "packDegrees(270)");
+        assert_eq!(out[51], 0);
+        assert_eq!(f32::from_be_bytes(out[52..56].try_into().unwrap()), 1.0);
+        assert_eq!(out.len(), 56);
     }
 
     #[test]

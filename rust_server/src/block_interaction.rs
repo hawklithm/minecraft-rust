@@ -899,6 +899,8 @@ pub struct BlockWorld {
     /// E142: 已发给每个接收者的航点状态 `(receiver, source) -> 上次值`。
     pub waypoint_state:
         std::collections::BTreeMap<(u64, u64), crate::waypoint::SentWaypoint>,
+    /// E144: 轨道上的矿车，id -> 状态。
+    pub minecarts: std::collections::BTreeMap<u32, crate::minecart::Cart>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -907,6 +909,7 @@ pub struct BlockWorld {
     last_redstone_tick: Option<std::time::Instant>,
     last_block_entity_tick: Option<std::time::Instant>,
     pub last_projectile_tick: Option<std::time::Instant>,
+    pub last_minecart_tick: Option<std::time::Instant>,
     dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
     light_dirty: std::collections::BTreeSet<(i32, i32)>,
     last_save: Option<std::time::Instant>,
@@ -940,6 +943,7 @@ impl BlockWorld {
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
             last_projectile_tick: None,
+            last_minecart_tick: None,
             storage: None,
             dirty_chunks: std::collections::BTreeSet::new(),
             light_dirty: std::collections::BTreeSet::new(),
@@ -989,6 +993,7 @@ impl BlockWorld {
             pending_debug: Vec::new(),
             locator_bar: true,
             waypoint_state: std::collections::BTreeMap::new(),
+            minecarts: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }
