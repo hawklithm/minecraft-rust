@@ -197,6 +197,162 @@ pub fn face_light_full(
     [bright, bright, bright, 1.0]
 }
 
+/// `BlockBehaviour#getShadeBrightness` (`BlockBehaviour.java`): a full
+/// collision block contributes 0.2, anything else 1.0.
+const OCCLUDED_SHADE: f32 = 0.2;
+const OPEN_SHADE: f32 = 1.0;
+
+/// Corner adjacency for one face: the two edge neighbours and the diagonal,
+/// expressed as unit offsets from the **outside** cell.
+///
+/// `Direction` order matches `face_normal` (1..6 = -X, +X, -Y, +Y, -Z, +Z).
+fn corner_offsets(face_code: u32) -> ([[i32; 3]; 2], [[i32; 3]; 2], [[i32; 3]; 4]) {
+    // For a face, the two in-plane axes are the other two directions.
+    // edge_a / edge_b are the two side neighbours; diag_00..diag_11 are the
+    // four diagonals combining them (vanilla's corners[0..4] pairs).
+    match face_code {
+        // -X / +X face: plane is YZ
+        1 | 2 => (
+            [[0, -1, 0], [0, 1, 0]],
+            [[0, 0, -1], [0, 0, 1]],
+            [[0, -1, -1], [0, -1, 1], [0, 1, -1], [0, 1, 1]],
+        ),
+        // -Y / +Y face: plane is XZ
+        3 | 4 => (
+            [[-1, 0, 0], [1, 0, 0]],
+            [[0, 0, -1], [0, 0, 1]],
+            [[-1, 0, -1], [-1, 0, 1], [1, 0, -1], [1, 0, 1]],
+        ),
+        // -Z / +Z face: plane is XY
+        5 | 6 => (
+            [[-1, 0, 0], [1, 0, 0]],
+            [[0, -1, 0], [0, 1, 0]],
+            [[-1, -1, 0], [-1, 1, 0], [1, -1, 0], [1, 1, 0]],
+        ),
+        _ => (
+            [[0, 0, 0], [0, 0, 0]],
+            [[0, 0, 0], [0, 0, 0]],
+            [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+        ),
+    }
+}
+
+/// Shade brightness at an in-chunk offset from `base`, using the caller's
+/// `is_full` predicate. Out-of-chunk cells are treated as open (the mesher
+/// already renders those faces as exposed).
+fn shade_at<F: Fn(usize, usize, usize) -> bool>(
+    si: usize, base: (usize, usize, usize), off: [i32; 3], is_full: F,
+) -> f32 {
+    let (bx, by, bz) = base;
+    let nx = bx as i32 + off[0];
+    let ny = by as i32 + off[1];
+    let nz = bz as i32 + off[2];
+    if !(0..16).contains(&nx) || !(0..16).contains(&ny) || !(0..16).contains(&nz) {
+        return OPEN_SHADE;
+    }
+    let _ = si;
+    if is_full(nx as usize, ny as usize, nz as usize) {
+        OCCLUDED_SHADE
+    } else {
+        OPEN_SHADE
+    }
+}
+
+/// Per-vertex light for a quad face, with ambient occlusion.
+///
+/// Returns `[[r,g,b,a]; 4]` in **corner order** (`q.corners` order). The
+/// caller writes each vertex with its own value instead of a single face
+/// colour.
+///
+/// `is_full(x, y, z)` must answer `isCollisionShapeFullBlock` for a
+/// section-local cell.
+pub fn face_light_ao<F>(
+    chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize,
+    sample_face: u32, shade_face: u32, emission: u8, is_full: F,
+) -> [[f32; 4]; 4]
+where
+    F: Fn(usize, usize, usize) -> bool + Copy,
+{
+    // The face's own light (already includes emission + smooth light).
+    let face_lt = face_light_full(chunk, si, x, y, z, sample_face, shade_face, emission);
+    let base_bright = face_lt[0] / face_shade(shade_face).max(1e-6);
+
+    let n = face_normal(sample_face);
+    // vanilla: basePosition = pos + direction for a cubic face.
+    let base = (
+        (x as i32 + n[0]) as usize,
+        (y as i32 + n[1]) as usize,
+        (z as i32 + n[2]) as usize,
+    );
+    // If the outside cell fell out of the chunk the base is meaningless; fall
+    // back to a flat face (all four corners equal).
+    let in_chunk = (0..16).contains(&(x as i32 + n[0]))
+        && (0..16).contains(&(y as i32 + n[1]))
+        && (0..16).contains(&(z as i32 + n[2]));
+
+    if !in_chunk {
+        return [face_lt; 4];
+    }
+
+    let (edge_a, edge_b, diag) = corner_offsets(sample_face);
+    let center_shade = if is_full(base.0, base.1, base.2) {
+        OCCLUDED_SHADE
+    } else {
+        OPEN_SHADE
+    };
+
+    let s_a0 = shade_at(si, base, edge_a[0], is_full);
+    let s_a1 = shade_at(si, base, edge_a[1], is_full);
+    let s_b0 = shade_at(si, base, edge_b[0], is_full);
+    let s_b1 = shade_at(si, base, edge_b[1], is_full);
+    let d00 = shade_at(si, base, diag[0], is_full);
+    let d01 = shade_at(si, base, diag[1], is_full);
+    let d10 = shade_at(si, base, diag[2], is_full);
+    let d11 = shade_at(si, base, diag[3], is_full);
+
+    // vanilla's four vertex averages (`lightLevel1..4`):
+    //   v0 = (shade3 + shade0 + corner03 + center) / 4
+    //   v1 = (shade2 + shade0 + corner02 + center) / 4
+    //   v2 = (shade2 + shade1 + corner12 + center) / 4
+    //   v3 = (shade3 + shade1 + corner13 + center) / 4
+    // with corners[0]=edge_b[0], [1]=edge_b[1], [2]=edge_a[0], [3]=edge_a[1]
+    // and corner02 = diag combining corners[0]+corners[2], etc.
+    let shade0 = s_b0;
+    let shade1 = s_b1;
+    let shade2 = s_a0;
+    let shade3 = s_a1;
+    let corner02 = d00; // corners[0] + corners[2]
+    let corner03 = d01; // corners[0] + corners[3]
+    let corner12 = d10; // corners[1] + corners[2]
+    let corner13 = d11; // corners[1] + corners[3]
+
+    let v0 = (shade3 + shade0 + corner03 + center_shade) * 0.25;
+    let v1 = (shade2 + shade0 + corner02 + center_shade) * 0.25;
+    let v2 = (shade2 + shade1 + corner12 + center_shade) * 0.25;
+    let v3 = (shade3 + shade1 + corner13 + center_shade) * 0.25;
+
+    // vanilla remaps the corner order per face (`AmbientVertexRemap`).
+    let remap: [usize; 4] = match sample_face {
+        3 => [0, 1, 2, 3], // DOWN
+        4 => [2, 3, 0, 1], // UP
+        5 => [3, 0, 1, 2], // NORTH
+        6 => [0, 1, 2, 3], // SOUTH
+        1 => [3, 0, 1, 2], // WEST
+        2 => [1, 2, 3, 0], // EAST
+        _ => [0, 1, 2, 3],
+    };
+    let shades = [v0, v1, v2, v3];
+    let mut out = [[0.0f32; 4]; 4];
+    for corner in 0..4 {
+        let s = shades[remap[corner]];
+        // AO scales the sampled brightness; the face shade is applied once.
+        let bright = (0.05 + 0.95 * base_bright * s) * face_shade(shade_face);
+        out[corner] = [bright, bright, bright, 1.0];
+    }
+    out
+}
+
+
 /// E129: `light_emission` 的便捷入口（采样面 = 阴影面 = `face_code`）。
 pub fn face_light_with_emission(
     chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize,
@@ -371,4 +527,53 @@ mod tests {
         assert!((down[0] - top_bright[0] * 0.5).abs() < 1e-5);
         assert_eq!(top_bright[3], 1.0);
     }
+
+    #[test]
+    fn ao_uses_the_vanilla_occluded_shade_of_point_two() {
+        assert_eq!(OCCLUDED_SHADE, 0.2);
+        assert_eq!(OPEN_SHADE, 1.0);
+    }
+
+    #[test]
+    fn an_unoccluded_face_keeps_a_uniform_brightness() {
+        let sky = vec![vec![0i8; 2048]; 1];
+        let blk = vec![vec![0i8; 2048]; 1];
+        let chunk = chunk_with_light(1, 1, sky, blk);
+        // Nothing around the face: every corner sees OPEN_SHADE.
+        let ao = face_light_ao(&chunk, 0, 4, 4, 4, 4, 4, 0, |_, _, _| false);
+        let first = ao[0][0];
+        for c in &ao {
+            assert!((c[0] - first).abs() < 1e-5, "uniform: {ao:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_block_next_to_the_face_darkens_the_touching_corners() {
+        let sky = vec![vec![0i8; 2048]; 1];
+        let blk = vec![vec![0i8; 2048]; 1];
+        let chunk = chunk_with_light(1, 1, sky, blk);
+        // UP face at (4,4,4): the outside cell is (4,5,4); block its -X edge.
+        let ao_open = face_light_ao(&chunk, 0, 4, 4, 4, 4, 4, 0, |_, _, _| false);
+        let ao_blocked = face_light_ao(&chunk, 0, 4, 4, 4, 4, 4, 0, |x, y, z| {
+            x == 3 && y == 5 && z == 4
+        });
+        assert!(
+            ao_blocked.iter().any(|c| c[0] < ao_open[0][0] - 1e-4),
+            "an occluder must darken at least one corner: open={ao_open:?} blocked={ao_blocked:?}"
+        );
+    }
+
+    #[test]
+    fn ao_leaves_an_out_of_chunk_face_flat() {
+        let sky = vec![vec![0i8; 2048]; 1];
+        let blk = vec![vec![0i8; 2048]; 1];
+        let chunk = chunk_with_light(1, 1, sky, blk);
+        // x = 0, UP face: outside cell is (0,1,0) which is inside, so use the
+        // -X face at x=0 where the outside cell falls out of the chunk.
+        let ao = face_light_ao(&chunk, 0, 0, 4, 4, 1, 1, 0, |_, _, _| true);
+        for c in &ao {
+            assert!((c[0] - ao[0][0]).abs() < 1e-5, "flat fallback: {ao:?}");
+        }
+    }
+
 }

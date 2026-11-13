@@ -25,7 +25,7 @@
 
 use crate::renderer::atlas::pack_sprite;
 use crate::renderer::faces;
-use crate::renderer::lighter::{face_light, face_light_full, light_at};
+use crate::renderer::lighter::{face_light, face_light_ao, face_light_full, light_at};
 use crate::renderer::pipeline::{BlockVertex, SPRITE_BITS, pack_uv, quantize_coord};
 use crate::world::{ChunkData, SectionData, World};
 
@@ -199,6 +199,16 @@ fn neighbour_block(chunk: &ChunkData, world: &World, si: usize, p: [usize; 3], n
     world.block(wx, wy, wz).unwrap_or(AIR)
 }
 
+/// `BlockBehaviour#getShadeBrightness` needs `isCollisionShapeFullBlock`.
+/// A state is treated as a full collision block when it renders as a plain
+/// cube (no `needs_boxes` boxes) and is not a fluid — the same predicate the
+/// cullface pass uses, so AO and culling agree on what "solid" means.
+fn is_full_block_at(chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize) -> bool {
+    let state = chunk.sections[si].block(x, y, z);
+    state != AIR && !is_fluid_state(state) && !crate::renderer::shapes::needs_boxes(state)
+}
+
+
 /// Quad corner positions in section-local block coords (may be 16.0 at a
 /// positive-axis boundary — `quantize_coord(16)` is valid, see E51).
 fn quad_points(face: Face, w: usize, u: usize, v: usize, width: usize, height: usize) -> [[f32; 3]; 4] {
@@ -349,13 +359,20 @@ fn emit_shape_quads(
         //     `BlockModelLighter.java:249-255`）；
         //   * `light_emission` 在面阴影之前对两个通道取 max
         //     （`LightCoordsUtil.lightCoordsWithEmission:63-69`）。
-        let mut lt = face_light_full(
+        // E129: per-vertex ambient occlusion
+        // (`BlockModelLighter#prepareQuadAmbientOcclusion`). `is_full`
+        // answers `isCollisionShapeFullBlock` for a section-local cell.
+        let ao = face_light_ao(
             chunk, si, cell[0], cell[1], cell[2], dir_code, light_code, q.light,
+            |ax, ay, az| is_full_block_at(chunk, si, ax, ay, az),
         );
         let tr = face_tint(chunk, world, si, cell, state, light_code);
-        lt[0] *= tr[0];
-        lt[1] *= tr[1];
-        lt[2] *= tr[2];
+        let mut ao = ao;
+        for c in ao.iter_mut() {
+            c[0] *= tr[0];
+            c[1] *= tr[1];
+            c[2] *= tr[2];
+        }
         // per-corner UV 已经在 0..1（生成器按 0..16 纹理像素除以 16）。
         let sprite = (q.tile as u32) | (dir_code << SPRITE_BITS);
         let start = mesh.vertices.len() as u32;
@@ -365,7 +382,7 @@ fn emit_shape_quads(
                 pos_z: quantize_coord(*y),
                 uv: pack_uv(q.uvs[i][0], q.uvs[i][1]),
                 sprite,
-                light_tint: lt,
+                light_tint: ao[i],
                 origin,
             });
         }
@@ -1052,4 +1069,47 @@ mod tests {
         }
         eprintln!("real chunk mesh: {} quads, {} vertices", mesh.quad_count(), mesh.vertices.len());
     }
+
+    #[test]
+    fn ao_makes_a_floor_quad_shade_towards_its_occluder() {
+        if !crate::renderer::shapes::shape_table_available() {
+            return;
+        }
+        // Plain cubes take the greedy path (no per-vertex AO), so use an
+        // explicit shape block. The stone sits on the slab's *west* side so
+        // the slab's TOP quad has exactly one occluded corner pair.
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 15180); // oak_slab
+        set_block(&mut chunk, 4, 7, 9, 8, 1);     // stone beside the top face
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+
+        // Collect every quad that belongs to the slab cell and has a
+        // horizontal top (all four y equal to 8.5).
+        let mut top_varied = false;
+        let mut saw_top = false;
+        for q in mesh.vertices.chunks_exact(4) {
+            let ps: Vec<[f32; 3]> = q.iter().map(decode_pos).collect();
+            let in_cell = ps.iter().all(|p| {
+                p[0] >= 8.0 - 1e-3 && p[0] <= 9.0 + 1e-3
+                    && p[2] >= 8.0 - 1e-3 && p[2] <= 9.0 + 1e-3
+            });
+            if !in_cell {
+                continue;
+            }
+            let is_top = ps.iter().all(|p| (p[1] - 8.5).abs() < 1e-3);
+            if !is_top {
+                continue;
+            }
+            saw_top = true;
+            let b0 = q[0].light_tint[0];
+            if q.iter().any(|v| (v.light_tint[0] - b0).abs() > 1e-4) {
+                top_varied = true;
+                break;
+            }
+        }
+        assert!(saw_top, "expected the slab's top quad");
+        assert!(top_varied, "AO must vary across the top quad's four vertices");
+    }
+
 }

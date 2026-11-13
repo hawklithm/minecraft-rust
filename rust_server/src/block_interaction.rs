@@ -1331,54 +1331,60 @@ impl BlockWorld {
             .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
         self.open_merchant(villager, profession);
         let offer = *self.merchants.get(&villager)?.offers.get(selected as usize)?;
-        let need_a = offer.cost_a_count();
-        let need_b = offer.cost_b.map(|(_, n)| n).unwrap_or(0);
-        if need_b > 0 {
-            // costB sourcing is not implemented: refuse instead of
-            // trading silently with only half the price paid.
+        if offer.is_out_of_stock() {
             return None;
         }
-        let have_a: u32 = {
+
+        // `MerchantResultSlot#mayPickup` -> `satisfiedBy(buyA, buyB)`.
+        // Count what the inventory can supply for each payment slot before
+        // touching anything, so a failed check leaves the inventory intact.
+        let need_a = offer.cost_a_count();
+        let (have_a, have_b) = {
             let inv = self.join_inventory(player_key);
-            (0..crate::inventory::SLOT_COUNT)
-                .map(|s| {
-                    let st = inv.slot(s);
-                    if st.item == Some(offer.cost_a.0) { st.count } else { 0 }
-                })
-                .sum()
+            let count_of = |item: u32| -> u32 {
+                (0..crate::inventory::SLOT_COUNT)
+                    .map(|s| {
+                        let st = inv.slot(s);
+                        if st.item == Some(item) { st.count } else { 0 }
+                    })
+                    .sum()
+            };
+            let a = count_of(offer.cost_a.0);
+            let b = offer.cost_b.map(|(id, _)| count_of(id)).unwrap_or(0);
+            (a, b)
         };
         if have_a < need_a {
             return None;
         }
-        {
-            // Deduct costA across as many slots as needed, then grant the result.
-            let inv = self.join_inventory(player_key);
-            let mut left = need_a;
-            for slot in 0..crate::inventory::SLOT_COUNT {
-                if left == 0 { break; }
-                let st = inv.slot(slot);
-                if st.item != Some(offer.cost_a.0) || st.count == 0 { continue; }
-                let take = st.count.min(left);
-                let remain = st.count - take;
-                inv.set_slot(slot, if remain == 0 {
-                    crate::inventory::Stack::EMPTY
-                } else {
-                    crate::inventory::Stack::of(offer.cost_a.0, remain)
-                });
-                left -= take;
+        if let Some((_, n)) = offer.cost_b {
+            if have_b < n {
+                return None;
             }
-            inv.dirty = true;
+        }
+
+        // `offer.take(...)`: re-validates and advances uses/demand.
+        let (spent_a, spent_b) = {
+            let m = self.merchants.get_mut(&villager)?;
+            let o = m.offers.get_mut(selected as usize)?;
+            let held_a = o.cost_a.0;
+            let held_b = o.cost_b.map(|(id, _)| id);
+            o.try_take(Some(held_a), have_a, held_b, have_b)?
+        };
+
+        // Only now mutate the inventory: deduct A, then B, then grant result.
+        {
+            let inv = self.join_inventory(player_key);
+            take_from_inventory(inv, offer.cost_a.0, spent_a);
+            if let Some((id, _)) = offer.cost_b {
+                take_from_inventory(inv, id, spent_b);
+            }
             inv.add(offer.result.0, offer.result.1);
             inv.dirty = true;
         }
-        // Advance the offer state and villager xp
-        // (overrideXp(xp + offer.getXp())).
+
+        // `merchant.overrideXp(xp + offer.getXp())` + the re-sent CB 53.
         let xp_gain = offer.xp;
         if let Some(m) = self.merchants.get_mut(&villager) {
-            if let Some(o) = m.offers.get_mut(selected as usize) {
-                o.uses += 1;
-                o.update_demand();
-            }
             m.villager_xp += xp_gain;
             m.villager_level = (1 + m.villager_xp / 10).min(5);
             let payload = crate::game_packets_extra::encode_merchant_offers(
@@ -1388,7 +1394,7 @@ impl BlockWorld {
                 crate::game_packets_data::CB_MERCHANT_OFFERS, payload,
             ));
         }
-        Some((need_a, need_b, offer.result.0, offer.result.1, xp_gain))
+        Some((spent_a, spent_b, offer.result.0, offer.result.1, xp_gain))
     }
     /// E122: right-click
 /// feeding (`Animal#mobInteract` + `setInLove`).
@@ -1853,6 +1859,34 @@ impl BlockWorld {
         });
         id
     }
+
+    /// E129: open the `MerchantMenu` for `villager` (CB 56 with
+    /// `MenuType.MERCHANT`). Unlike `open_container` there is no block entity
+    /// behind it — the three trade slots live in `merchant_slots`.
+    pub fn open_merchant_menu(&mut self, key: u64, villager: u32) -> u32 {
+        let profession = self.villager_professions.get(&villager).copied()
+            .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
+        self.open_merchant(villager, profession);
+        let id = self.next_container_id;
+        self.next_container_id += 1;
+        self.menus.insert(key, crate::containers::OpenMenu {
+            container_id: id,
+            kind: crate::containers::MenuKind::Merchant,
+            // The menu is not positional; the villager id rides in `pos.x`
+            // so the click handler can find it back.
+            pos: (villager as i32, 0, 0),
+            state_id: 1,
+            carried: crate::inventory::Stack::EMPTY,
+        });
+        self.trading_with.insert(key, villager);
+        id
+    }
+
+    /// E129: which villager this player is trading with, if any.
+    pub fn trading_villager(&self, key: u64) -> Option<u32> {
+        self.trading_with.get(&key).copied()
+    }
+
 
     pub fn open_menu(&self, key: u64) -> Option<&crate::containers::OpenMenu> {
         self.menus.get(&key)
@@ -4911,4 +4945,31 @@ mod e71_tests {
     }
 }
 
+}
+
+/// Remove up to `count` of `item` from the inventory, spilling across
+/// slots (`PlayerInventory#removeItem`-like). Used by the E129 trade
+/// settlement so cost A / cost B are paid from wherever they sit.
+fn take_from_inventory(inv: &mut crate::inventory::PlayerInventory, item: u32, count: u32) {
+    let mut left = count;
+    for slot in 0..crate::inventory::SLOT_COUNT {
+        if left == 0 {
+            break;
+        }
+        let st = inv.slot(slot);
+        if st.item != Some(item) || st.count == 0 {
+            continue;
+        }
+        let take = st.count.min(left);
+        let remain = st.count - take;
+        inv.set_slot(
+            slot,
+            if remain == 0 {
+                crate::inventory::Stack::EMPTY
+            } else {
+                crate::inventory::Stack::of(item, remain)
+            },
+        );
+        left -= take;
+    }
 }

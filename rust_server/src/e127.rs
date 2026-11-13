@@ -99,6 +99,9 @@ pub struct TameState {
     /// `TamableAnimal.DATA_FLAGS_ID` 的低两位：0x04 tame / 0x01 sitting。
     pub flags: u8,
     pub owner: Option<[u8; 16]>,
+    /// `Wolf.DATA_COLLAR_COLOR` (index 20, BYTE). Only the
+    /// low 4 bits are meaningful (`DyeColor` ordinal 0..15).
+    pub collar: u8,
 }
 
 impl TameState {
@@ -121,6 +124,10 @@ pub enum TameOutcome {
     /// 已驯服且主人空手 → 切换坐/站，不消耗物品。
     ToggleSit(TameState),
     /// 不是可驯服物种。
+    /// `Wolf#mobInteract`: a dye recoloured the collar.
+    CollarChanged(TameState),
+    /// A tame animal ate its food and healed (amount in the payload).
+    Healed(TameState, u32),
     NotTamable,
     NoSuchMob,
 }
@@ -144,6 +151,65 @@ fn taming_roll(seed: u64, mob_id: u32, tick: u64) -> u32 {
     x ^= x >> 27;
     (x % 3) as u32
 }
+
+/// `DyeColor` ordinals in registry order (`DyeColor.java`).
+pub fn collar_dye_ordinal(item: &str) -> Option<u8> {
+    let name = item.strip_suffix("_dye")?;
+    let ord = match name {
+        "white" => 0,
+        "orange" => 1,
+        "magenta" => 2,
+        "light_blue" => 3,
+        "yellow" => 4,
+        "lime" => 5,
+        "pink" => 6,
+        "gray" => 7,
+        "light_gray" => 8,
+        "cyan" => 9,
+        "purple" => 10,
+        "blue" => 11,
+        "brown" => 12,
+        "green" => 13,
+        "red" => 14,
+        "black" => 15,
+        _ => return None,
+    };
+    Some(ord)
+}
+
+/// `TamableAnimal#mobInteract` healing: a tame animal fed its own food heals
+/// `getMaxHealth() / 2` and clears the breeding cooldown. Returns the heal
+/// amount (0 when the item is not food).
+pub fn tame_heal_amount(path: &str, item: &str, max_health: f32) -> f32 {
+    if !is_tame_food(path, item) {
+        return 0.0;
+    }
+    (max_health / 2.0).max(1.0)
+}
+
+/// `Wolf#followOwner`: a sitting wolf never follows; otherwise it starts
+/// walking once the owner is farther than 10 blocks and stops inside 3.
+pub fn follow_target(
+    sitting: bool,
+    mob: (f64, f64, f64),
+    owner: (f64, f64, f64),
+) -> Option<(f64, f64, f64)> {
+    if sitting {
+        return None;
+    }
+    let dx = owner.0 - mob.0;
+    let dy = owner.1 - mob.1;
+    let dz = owner.2 - mob.2;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq <= 10.0 * 10.0 {
+        return None;
+    }
+    // Aim at a point 3 blocks short of the owner so the wolf does not crowd.
+    let dist = dist_sq.sqrt();
+    let k = ((dist - 3.0) / dist).max(0.0);
+    Some((mob.0 + dx * k, mob.1 + dy * k, mob.2 + dz * k))
+}
+
 
 /// 一次右键驯服交互。`seed`/`tick` 只用于 1/3 判定。
 #[allow(clippy::too_many_arguments)]
@@ -170,6 +236,21 @@ pub fn tame_interact(
             state.flags ^= SIT_FLAG;
             return (TameOutcome::ToggleSit(state), false);
         }
+        // `Wolf#mobInteract`: a dye item recolours the collar.
+        if let Some(color) = collar_dye_ordinal(held) {
+            if state.collar != color {
+                state.collar = color;
+                return (TameOutcome::CollarChanged(state), true);
+            }
+            return (TameOutcome::NotTameFood, false);
+        }
+        // `TamableAnimal#mobInteract`: the animal's own food heals it.
+        if is_tame_food(path, held) {
+            let heal = tame_heal_amount(path, held, WOLF_MAX_HEALTH) as u32;
+            if heal > 0 {
+                return (TameOutcome::Healed(state, heal), true);
+            }
+        }
         return (TameOutcome::NotTameFood, false);
     }
     if !is_tame_food(path, held) {
@@ -179,6 +260,7 @@ pub fn tame_interact(
         return (TameOutcome::Failed, true);
     }
     (TameOutcome::Tamed(TameState {
+        collar: 0,
         flags: TAME_FLAG | SIT_FLAG,
         owner: Some(owner_uuid),
     }), true)
@@ -236,6 +318,14 @@ pub fn profession_id(name: &str) -> u32 {
 
 /// 本实现没有村民 NBT 的职业字段：按 entity id 确定性选一个 level-1 样本职业，
 /// RCON `trade <id> <profession>` 可显式覆盖（见 `villager_professions`）。
+/// `Villager#getVillagerType`: this reduced implementation only
+/// models the plains biome, so every villager reports
+/// `VILLAGER_TYPE_PLAINS` (id 2). Kept as a function so the
+/// biome-aware version can slot in without touching call sites.
+pub fn villager_type_for_entity(_entity_id: u32) -> u32 {
+    VILLAGER_TYPE_PLAINS
+}
+
 pub fn profession_for_entity(entity_id: u32) -> &'static str {
     match entity_id % 3 {
         0 => "farmer", 1 => "librarian", _ => "cleric",
@@ -430,6 +520,16 @@ impl MerchantState {
 }
 
 /// `VillagerData.STREAM_CODEC` 的完整 CB 101 payload（村民 metadata）。
+/// `Wolf.DATA_COLLAR_COLOR` = index 20, serializer 0 (`BYTE`).
+pub const DATA_COLLAR_COLOR: u8 = 20;
+pub const WOLF_MAX_HEALTH: f32 = 20.0;
+
+/// CB 101 payload carrying only the collar colour.
+pub fn encode_collar(entity_id: u32, color: u8) -> Vec<u8> {
+    encode_metadata(entity_id, &[(DATA_COLLAR_COLOR, SER_BYTE, vec![color])])
+}
+
+
 pub fn encode_villager_metadata(
     entity_id: u32, villager_type: u32, profession: u32, level: u32,
 ) -> Vec<u8> {
@@ -506,12 +606,13 @@ mod tests {
     #[test]
     fn tamed_owner_toggles_sitting_without_consuming() {
         let owner = [7u8; 16];
-        let state = TameState { flags: TAME_FLAG | SIT_FLAG, owner: Some(owner) };
+        let state = TameState { flags: TAME_FLAG | SIT_FLAG, owner: Some(owner), collar: 0 };
         let (outcome, consume) =
             tame_interact("wolf", 3, None, owner, Some(state), 0, 0);
         assert!(!consume);
         assert_eq!(outcome, TameOutcome::ToggleSit(TameState {
             flags: TAME_FLAG, owner: Some(owner),
+            collar: 0,
         }));
     }
 
@@ -631,4 +732,139 @@ mod tests {
         assert!(!wire[0].out_of_stock);
         assert!(MerchantState::for_profession("nitwit").offers.is_empty());
     }
+
+    #[test]
+    fn collar_dye_maps_to_the_registry_ordinal() {
+        assert_eq!(collar_dye_ordinal("red_dye"), Some(14));
+        assert_eq!(collar_dye_ordinal("white_dye"), Some(0));
+        assert_eq!(collar_dye_ordinal("light_blue_dye"), Some(3));
+        assert_eq!(collar_dye_ordinal("black_dye"), Some(15));
+        assert_eq!(collar_dye_ordinal("bone"), None);
+        assert_eq!(collar_dye_ordinal("redstone"), None);
+    }
+
+    #[test]
+    fn a_tame_wolf_accepts_a_dye_and_reports_the_new_colour() {
+        let owner = [3u8; 16];
+        let state = TameState { flags: TAME_FLAG, owner: Some(owner), collar: 0 };
+        let (outcome, consume) =
+            tame_interact("wolf", 9, Some("red_dye"), owner, Some(state), 0, 0);
+        assert!(consume, "dyeing consumes one item");
+        assert_eq!(outcome, TameOutcome::CollarChanged(TameState {
+            flags: TAME_FLAG,
+            owner: Some(owner),
+            collar: 14,
+        }));
+    }
+
+    #[test]
+    fn dyeing_with_the_same_colour_is_a_no_op() {
+        let owner = [3u8; 16];
+        let state = TameState { flags: TAME_FLAG, owner: Some(owner), collar: 14 };
+        let (outcome, consume) =
+            tame_interact("wolf", 9, Some("red_dye"), owner, Some(state), 0, 0);
+        assert!(!consume, "vanilla returns CONSUME without using the item");
+        assert_eq!(outcome, TameOutcome::NotTameFood);
+    }
+
+    #[test]
+    fn feeding_a_tame_wolf_heals_half_its_health() {
+        let owner = [4u8; 16];
+        let state = TameState { flags: TAME_FLAG, owner: Some(owner), collar: 0 };
+        let (outcome, consume) =
+            tame_interact("wolf", 11, Some("bone"), owner, Some(state), 0, 0);
+        assert!(consume);
+        assert_eq!(outcome, TameOutcome::Healed(state, 10));
+        // A cat heals from fish, not from bone.
+        let (cat_outcome, _) =
+            tame_interact("cat", 12, Some("bone"), owner, Some(state), 0, 0);
+        assert_eq!(cat_outcome, TameOutcome::NotTameFood);
+    }
+
+    #[test]
+    fn a_sitting_wolf_never_follows() {
+        let mob = (0.0, 64.0, 0.0);
+        let owner = (100.0, 64.0, 0.0);
+        assert_eq!(follow_target(true, mob, owner), None);
+        assert!(follow_target(false, mob, owner).is_some());
+        // Within 10 blocks nothing happens.
+        assert_eq!(follow_target(false, mob, (5.0, 64.0, 0.0)), None);
+    }
+
+    #[test]
+    fn collar_metadata_uses_index_20_and_the_byte_serializer() {
+        let buf = encode_collar(9, 14);
+        assert_eq!(buf[0], 9, "entity id");
+        assert_eq!(buf[1], 20, "Wolf.DATA_COLLAR_COLOR");
+        assert_eq!(buf[2], 0, "BYTE serializer");
+        assert_eq!(buf[3], 14, "red");
+        assert_eq!(buf[4], 0xFF, "EOF");
+    }
+
+    #[test]
+    fn an_out_of_stock_offer_refuses_even_with_the_items() {
+        let spec = TradeSpec {
+            cost_a: "wheat",
+            count_a: 20,
+            result: "bread",
+            count_result: 1,
+            max_uses: 2,
+            xp: 1,
+            price_multiplier: 0.05,
+        };
+        let mut offer = OfferState::new(&spec, (1, 20), (2, 1));
+        assert!(!offer.is_out_of_stock());
+        assert!(offer.try_take(Some(1), 20, None, 0).is_some());
+        assert!(offer.try_take(Some(1), 20, None, 0).is_some());
+        assert!(offer.is_out_of_stock(), "uses reached max_uses");
+        assert_eq!(offer.try_take(Some(1), 20, None, 0), None);
+    }
+
+    #[test]
+    fn cost_b_must_be_supplied_exactly() {
+        let spec = TradeSpec {
+            cost_a: "emerald",
+            count_a: 1,
+            result: "book",
+            count_result: 1,
+            max_uses: 12,
+            xp: 2,
+            price_multiplier: 0.05,
+        };
+        let mut offer = OfferState::new(&spec, (1, 1), (2, 1));
+        offer.cost_b = Some((3, 2));
+        // Missing costB entirely -> refused (`satisfiedBy` requires it).
+        assert_eq!(offer.try_take(Some(1), 1, None, 0), None);
+        // Wrong item -> refused.
+        assert_eq!(offer.try_take(Some(1), 1, Some(4), 2), None);
+        // Not enough -> refused.
+        assert_eq!(offer.try_take(Some(1), 1, Some(3), 1), None);
+        // Exact -> accepted, reports both spends.
+        assert_eq!(offer.try_take(Some(1), 1, Some(3), 2), Some((1, 2)));
+    }
+
+    #[test]
+    fn cost_b_absent_requires_an_empty_second_slot() {
+        let spec = TradeSpec {
+            cost_a: "wheat",
+            count_a: 20,
+            result: "bread",
+            count_result: 1,
+            max_uses: 16,
+            xp: 1,
+            price_multiplier: 0.05,
+        };
+        let mut offer = OfferState::new(&spec, (1, 20), (2, 1));
+        assert_eq!(offer.try_take(Some(1), 20, Some(9), 1), None,
+                   "costB absent -> buyB must be empty");
+        assert_eq!(offer.try_take(Some(1), 20, None, 0), Some((20, 0)));
+    }
+
+    #[test]
+    fn merchant_menu_id_matches_the_menu_type_registry() {
+        assert_eq!(crate::containers::MENU_MERCHANT, 19);
+        assert_eq!(crate::containers::MERCHANT_SLOTS, 3);
+        assert_eq!(crate::containers::MENU_HOPPER, 16);
+    }
+
 }

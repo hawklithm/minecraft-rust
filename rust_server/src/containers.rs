@@ -50,6 +50,16 @@ pub const MENU_HOPPER: u32 = 16;
 pub const CHEST_SLOTS: usize = 27;
 /// `HopperMenu` container slots.
 pub const HOPPER_SLOTS: usize = 5;
+/// `MenuType.MERCHANT` registry id. `MenuType` registers in declaration order
+/// (`generic_9x1` = 0 … `loom` = 18), so `merchant` = 19. Cross-checked
+/// against the already-pinned `hopper` = 16.
+pub const MENU_MERCHANT: u32 = 19;
+/// `MerchantMenu`: PAYMENT1(0) + PAYMENT2(1) + RESULT(2).
+pub const MERCHANT_SLOTS: usize = 3;
+/// `MerchantMenu.PAYMENT1_SLOT` / `PAYMENT2_SLOT` / `RESULT_SLOT`.
+pub const MERCHANT_PAYMENT1_SLOT: i16 = 0;
+pub const MERCHANT_PAYMENT2_SLOT: i16 = 1;
+pub const MERCHANT_RESULT_SLOT: i16 = 2;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 
@@ -67,6 +77,8 @@ pub const INPUT_PICKUP_ALL: u32 = 6;
 pub enum MenuKind {
     Chest,
     Hopper,
+    /// E129: `MerchantMenu` — 3 trade slots (pay A, pay B, result) + 36 player.
+    Merchant,
 }
 
 impl MenuKind {
@@ -74,6 +86,8 @@ impl MenuKind {
         match self {
             MenuKind::Chest => CHEST_SLOTS,
             MenuKind::Hopper => HOPPER_SLOTS,
+            // `MerchantMenu`: PAYMENT1(0) + PAYMENT2(1) + RESULT(2).
+            MenuKind::Merchant => MERCHANT_SLOTS,
         }
     }
 
@@ -81,6 +95,8 @@ impl MenuKind {
         match self {
             MenuKind::Chest => MENU_GENERIC_9X3,
             MenuKind::Hopper => MENU_HOPPER,
+            // `MenuType.MERCHANT` is the 20th registration (`generic_9x1` = 0).
+            MenuKind::Merchant => MENU_MERCHANT,
         }
     }
 
@@ -89,14 +105,18 @@ impl MenuKind {
         match self {
             MenuKind::Chest => "Chest",
             MenuKind::Hopper => "Item Hopper",
+            MenuKind::Merchant => "Merchant",
         }
     }
 
-    /// The block entity kind this menu reads/writes.
+    /// The block entity kind this menu reads/writes. The merchant menu is not
+    /// backed by a block entity; it uses the in-memory trade slots.
     pub fn container_kind(self) -> ContainerKind {
         match self {
             MenuKind::Chest => ContainerKind::Chest,
             MenuKind::Hopper => ContainerKind::Hopper,
+            // Not a block entity: callers must special-case `Merchant`.
+            MenuKind::Merchant => ContainerKind::Chest,
         }
     }
 

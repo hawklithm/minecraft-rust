@@ -1844,11 +1844,64 @@ async fn configuration_stage(
                                     crate::death::encode_entity_event(eid as i32, 6),
                                 ));
                             }
+                            crate::e127::TameOutcome::CollarChanged(state) => {
+                                w.tame_states.insert(eid, state);
+                                w.pending_client_packets.push((
+                                    CB_SET_ENTITY_DATA,
+                                    crate::e127::encode_collar(eid, state.collar),
+                                ));
+                            }
+                            crate::e127::TameOutcome::Healed(state, amount) => {
+                                w.tame_states.insert(eid, state);
+                                if let Some(v) = w.mob_vitals.get_mut(&eid) {
+                                    v.heal(amount as f32);
+                                }
+                                w.pending_client_packets.push((
+                                    CB_ENTITY_EVENT,
+                                    crate::death::encode_entity_event(eid as i32, 7),
+                                ));
+                            }
                             _ => {}
                         }
                     // ── E127 村民交易（Merchant#openTradingScreen）───────────
                     } else if mob_path == "villager" {
                         let is_baby = w.mobs.get(&eid).map(|m| m.is_baby()).unwrap_or(false);
+                        if !is_baby {
+                            // `Merchant#openTradingScreen`: CB 60 open_screen
+                            // -> CB 101 villager data -> CB 53 merchant_offers.
+                            let container = w.open_merchant_menu(player_key, eid);
+                            let profession = w.villager_professions.get(&eid).copied()
+                                .unwrap_or_else(|| crate::e127::profession_for_entity(eid));
+                            let (level, xp) = {
+                                let m = w.open_merchant(eid, profession);
+                                (m.villager_level, m.villager_xp)
+                            };
+                            w.pending_client_packets.push((
+                                CB_OPEN_SCREEN,
+                                crate::e127::encode_open_merchant_screen(container),
+                            ));
+                            // CB 101: `DATA_VILLAGER_DATA` (type / profession /
+                            // level) — the client needs it for the trade UI.
+                            w.pending_client_packets.push((
+                                CB_SET_ENTITY_DATA,
+                                crate::e127::encode_villager_metadata(
+                                    eid,
+                                    crate::e127::villager_type_for_entity(eid),
+                                    crate::e127::profession_id(profession),
+                                    level,
+                                ),
+                            ));
+                            let offers = {
+                                let m = w.open_merchant(eid, profession);
+                                m.wire_offers()
+                            };
+                            w.pending_client_packets.push((
+                                CB_MERCHANT_OFFERS,
+                                crate::game_packets_extra::encode_merchant_offers(
+                                    container, &offers, level, xp, true, true,
+                                ),
+                            ));
+                        }
                         if !is_baby {
                             let profession = w.villager_professions.get(&eid).copied()
                                 .unwrap_or_else(|| crate::e127::profession_for_entity(eid));
@@ -1978,6 +2031,42 @@ async fn configuration_stage(
                             continue;
                         }
                     }
+                    // E129: a merchant window click on RESULT (slot 2)
+                    // settles the trade (`MerchantResultSlot#onTake`).
+                    let merchant_villager = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        match world.open_menu(player_key) {
+                            Some(m) if m.kind == crate::containers::MenuKind::Merchant => {
+                                Some((m.container_id, m.pos.0 as u32))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some((container_id, villager)) = merchant_villager {
+                        if click.container_id == container_id
+                            && click.slot == crate::containers::MERCHANT_RESULT_SLOT
+                        {
+                            let selected = {
+                                let world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                world.selected_trades.get(&player_key).copied().unwrap_or(0)
+                            };
+                            let traded = {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                world.try_trade(player_key, villager, selected)
+                            };
+                            // The refreshed CB 53 (uses / demand / sold-out) was
+                            // queued by `try_trade`; the window contents and the
+                            // player inventory both change, so re-sync both.
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                            if traded.is_some() {
+                                continue;
+                            }
+                        }
+                    }
+
                     let outcome = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.click_menu(player_key, &click)
@@ -2782,6 +2871,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         }
                     }
                 }
+
                 "inv" => {
                     for k in &keys {
                         if let Some(inv) = w.inventories.get(k) {
@@ -2875,6 +2965,121 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         }
                     }
                 }
+                "trade" => {
+                    // `trade show|select <idx>|do|profession <name>`
+                    let key = *keys.first().unwrap_or(&0);
+                    let sub = parts.get(1).copied().unwrap_or("show");
+                    // Legacy `trade <id> [profession]` (E127 probe): an
+                    // open-trading-screen request, not an E129 sub-command.
+                    if sub.parse::<u32>().is_ok() {
+                        // E127 debug: `trade <id> [profession]` —— 顺序发 CB 60 + CB 53。
+                        let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let profession = match parts.get(2).copied() {
+                            Some(p) if crate::e127::profession_id(p) != 0 || p == "none" => p,
+                            _ => crate::e127::profession_for_entity(id),
+                        };
+                        let chosen = if profession == "none" { "farmer" } else { profession };
+                        let p: &'static str = match chosen {
+                            "librarian" => "librarian",
+                            "cleric" => "cleric",
+                            _ => "farmer",
+                        };
+                        w.villager_professions.insert(id, p);
+                        w.pending_client_packets.push((
+                            CB_OPEN_SCREEN, crate::e127::encode_open_merchant_screen(1),
+                        ));
+                        w.pending_client_packets.push((
+                            CB_MERCHANT_OFFERS, crate::e127::encode_villager_offers(1, p),
+                        ));
+                        lines.push(format!("trade {id} {p}"));
+                    } else {
+                    match sub {
+                        "select" => {
+                            let idx: u32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            w.selected_trades.insert(key, idx);
+                            lines.push(format!("trade select {idx}"));
+                        }
+                        "profession" => {
+                            let name = parts.get(2).copied().unwrap_or("farmer");
+                            let Some(villager) = w.trading_villager(key) else {
+                                lines.push("trade profession: no open merchant".into());
+                                return lines.join("\n");
+                            };
+                            let p: &'static str = match name {
+                                "librarian" => "librarian",
+                                "cleric" => "cleric",
+                                _ => "farmer",
+                            };
+                            w.villager_professions.insert(villager, p);
+                            // Rebuild the cached offers so the new
+                            // profession's price ladder takes effect.
+                            w.merchants.remove(&villager);
+                            let offers = w.open_merchant(villager, p).wire_offers();
+                            lines.push(format!("trade profession {p} ({} offers)", offers.len()));
+                        }
+                        "do" => {
+                            let Some(villager) = w.trading_villager(key) else {
+                                lines.push("trade do: no open merchant".into());
+                                return lines.join("\n");
+                            };
+                            let selected = w.selected_trades.get(&key).copied().unwrap_or(0);
+                            match w.try_trade(key, villager, selected) {
+                                Some((a, b, item, count, xp)) => {
+                                    let name = crate::items::item_registry()
+                                        .name_of(item as usize)
+                                        .unwrap_or("air")
+                                        .to_string();
+                                    lines.push(format!(
+                                        "trade ok spent_a {a} spent_b {b} -> {name} x{count} xp {xp}"
+                                    ));
+                                }
+                                None => lines.push("trade refused".into()),
+                            }
+                        }
+                        _ => {
+                            let Some(villager) = w.trading_villager(key) else {
+                                lines.push("trade: no open merchant".into());
+                                return lines.join("\n");
+                            };
+                            let profession = w.villager_professions.get(&villager).copied()
+                                .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
+                            let (level, xp, rows) = {
+                                let m = w.open_merchant(villager, profession);
+                                let rows: Vec<(u32, u32, u32, u32, i32, u32, bool)> = m
+                                    .offers
+                                    .iter()
+                                    .map(|o| {
+                                        (
+                                            o.cost_a.0,
+                                            o.cost_a_count(),
+                                            o.uses,
+                                            o.max_uses,
+                                            o.demand,
+                                            o.xp,
+                                            o.is_out_of_stock(),
+                                        )
+                                    })
+                                    .collect();
+                                (m.villager_level, m.villager_xp, rows)
+                            };
+                            let selected = w.selected_trades.get(&key).copied().unwrap_or(0);
+                            let mut text = format!(
+                                "trade villager {villager} profession {profession} level {level} xp {xp} selected {selected}"
+                            );
+                            for (i, (cost_a, need_a, uses, max_uses, demand, xp, out)) in
+                                rows.iter().enumerate()
+                            {
+                                text.push_str(&format!(
+                                    "\n  [{i}] cost_a {cost_a}x{need_a} uses {uses}/{max_uses} demand {demand} xp {xp} stock {}",
+                                    if *out { "out" } else { "in" },
+                                ));
+                            }
+                            lines.push(text);
+                        }
+                    }
+                    }
+                }
+
                 "furnace" => {
                     let key = *keys.first().unwrap_or(&0);
                     let sub = parts.get(1).copied().unwrap_or("show");
@@ -3290,6 +3495,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     let state = crate::e127::TameState {
                         flags: crate::e127::TAME_FLAG | crate::e127::SIT_FLAG,
                         owner: Some(owner),
+                        collar: 0,
                     };
                     w.tame_states.insert(id, state);
                     w.pending_client_packets.push((
@@ -3313,28 +3519,6 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         CB_SET_ENTITY_DATA, crate::e127::encode_baby(id, is_baby),
                     ));
                     lines.push(format!("baby {id} {is_baby}"));
-                }
-                "trade" => {
-                    // E127 debug: `trade <id> [profession]` —— 顺序发 CB 60 + CB 53。
-                    let id: u32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let profession = match parts.get(2).copied() {
-                        Some(p) if crate::e127::profession_id(p) != 0 || p == "none" => p,
-                        _ => crate::e127::profession_for_entity(id),
-                    };
-                    let chosen = if profession == "none" { "farmer" } else { profession };
-                    let p: &'static str = match chosen {
-                        "librarian" => "librarian",
-                        "cleric" => "cleric",
-                        _ => "farmer",
-                    };
-                    w.villager_professions.insert(id, p);
-                    w.pending_client_packets.push((
-                        CB_OPEN_SCREEN, crate::e127::encode_open_merchant_screen(1),
-                    ));
-                    w.pending_client_packets.push((
-                        CB_MERCHANT_OFFERS, crate::e127::encode_villager_offers(1, p),
-                    ));
-                    lines.push(format!("trade {id} {p}"));
                 }
                 "select_trade" => {
                     // E127 debug: `select_trade <index>` —— 与 SB 52 同语义。
@@ -5035,6 +5219,19 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 }
                 _ => "sim commands: install | toggle <0..15> | state".into(),
             }
+        }
+        "invclear" => {
+            // Empty every online player's inventory (probe / debug helper).
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<u64> = w.inventories.keys().copied().collect();
+            for k in &keys {
+                let inv = w.join_inventory(*k);
+                for slot in 0..crate::inventory::SLOT_COUNT {
+                    inv.set_slot(slot, crate::inventory::Stack::EMPTY);
+                }
+                inv.dirty = true;
+            }
+            format!("invclear {} player(s)", keys.len())
         }
         "help" => "Available commands: list, say, stop, sim, help".into(),
         _ => format!("Unknown command: {}", head),
