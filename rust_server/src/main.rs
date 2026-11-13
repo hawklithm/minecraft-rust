@@ -29,6 +29,7 @@ mod fluids;
 mod fluid_dynamics;
 mod mob_spawn;
 mod mob_ai;
+mod projectile;
 mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;

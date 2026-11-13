@@ -885,6 +885,10 @@ pub struct BlockWorld {
     pub merchants: std::collections::BTreeMap<u32, crate::e127::MerchantState>,
     /// E136: `MerchantContainer` per villager (PAYMENT1 / PAYMENT2 / RESULT).
     pub merchant_slots: std::collections::BTreeMap<u32, Vec<crate::block_entities::ItemStack>>,
+    /// E140: 飞行中的箭（`AbstractArrow`），id -> 状态。
+    pub projectiles: std::collections::BTreeMap<u32, crate::projectile::Arrow>,
+    /// E140: 本 tick 新生成、等待连接层发 CB 2 的箭。
+    pub pending_arrow_spawns: Vec<u32>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -892,6 +896,7 @@ pub struct BlockWorld {
     last_ai_tick: Option<std::time::Instant>,
     last_redstone_tick: Option<std::time::Instant>,
     last_block_entity_tick: Option<std::time::Instant>,
+    pub last_projectile_tick: Option<std::time::Instant>,
     dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
     light_dirty: std::collections::BTreeSet<(i32, i32)>,
     last_save: Option<std::time::Instant>,
@@ -924,6 +929,7 @@ impl BlockWorld {
             pending_client_packets: Vec::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
             last_block_entity_tick: None,
+            last_projectile_tick: None,
             storage: None,
             dirty_chunks: std::collections::BTreeSet::new(),
             light_dirty: std::collections::BTreeSet::new(),
@@ -967,6 +973,8 @@ impl BlockWorld {
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
             merchant_slots: std::collections::BTreeMap::new(),
+            projectiles: std::collections::BTreeMap::new(),
+            pending_arrow_spawns: Vec::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }

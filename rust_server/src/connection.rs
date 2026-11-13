@@ -973,6 +973,13 @@ async fn configuration_stage(
                     world.tick_ai_at(std::time::Instant::now())
                 };
                 send_ai_outcome(conn, &ai_outcome).await;
+                // E140: 投射物（箭）—— 20 Hz 物理，CB 2 生成 / CB 50 位移 /
+                // CB 73 消失 / CB 43 受击。
+                let projectile_outcome = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.tick_projectiles_at(std::time::Instant::now())
+                };
+                send_projectile_outcome(conn, &projectile_outcome).await;
                 // S5 (E59): scheduled redstone ticks. POWER-only changes are
                 // reported as CB 9 with the unchanged block id (S2 lesson).
                 let redstone_outcome = {
@@ -2501,6 +2508,84 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
     }
 }
 
+/// E140: 投射物 tick 的包面：CB 2 `add_entity`（type 7 = arrow）、CB 50
+/// `move_entity_pos`（VecDelta 1:4096）、CB 43 `hurt_animation`、死亡时
+/// CB 37 `entity_event` + CB 73 `remove_entities`。掉落实体由 `pending_item_spawns`
+/// 走既有的 CB 1 + CB 92 通道。
+async fn send_projectile_outcome(
+    conn: &mut GameConnection,
+    outcome: &crate::projectile::ProjectileOutcome,
+) {
+    for a in &outcome.spawned {
+        let (vx, vy, vz) = a.velocity();
+        let horiz = (vx * vx + vz * vz).sqrt();
+        let yaw = vx.atan2(vz).to_degrees() as f32;
+        let pitch = vy.atan2(horiz).to_degrees() as f32;
+        let mut buf = Vec::new();
+        crate::entity_packets::AddEntityPacket {
+            id: a.id,
+            uuid: arrow_uuid(a.id),
+            entity_type_id: crate::projectile::ARROW_ENTITY_TYPE_ID,
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            movement: (vx, vy, vz),
+            x_rot: crate::entity_packets::pack_degrees(pitch),
+            y_rot: crate::entity_packets::pack_degrees(yaw),
+            y_head_rot: crate::entity_packets::pack_degrees(yaw),
+            data: 0,
+        }
+        .encode(&mut buf);
+        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
+    }
+    for (id, dx, dy, dz) in &outcome.moves {
+        let d = crate::movement_packets::AxisDeltas {
+            x: crate::movement_packets::vec_delta_encode(*dx),
+            y: crate::movement_packets::vec_delta_encode(*dy),
+            z: crate::movement_packets::vec_delta_encode(*dz),
+        };
+        let payload = crate::movement_packets::encode_move_entity_pos(*id, false, &d);
+        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
+    }
+    for hit in &outcome.hits {
+        let source = crate::damage::DamageSource::of_type("arrow");
+        let payload = crate::damage::encode_damage_event(
+            hit.victim as i32, &source, Some(hit.pos),
+        );
+        let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
+        let payload = crate::damage::encode_hurt_animation(hit.victim as i32, hit.hurt_yaw);
+        let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
+        if hit.died {
+            let payload = crate::death::encode_entity_event(
+                hit.victim as i32,
+                crate::death::ENTITY_EVENT_DEATH,
+            );
+            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
+            let mut buf = Vec::new();
+            p::write_varint(&mut buf, 1);
+            p::write_varint(&mut buf, hit.victim);
+            let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+        }
+    }
+    if !outcome.removed.is_empty() {
+        let mut buf = Vec::new();
+        p::write_varint(&mut buf, outcome.removed.len() as u32);
+        for id in &outcome.removed {
+            p::write_varint(&mut buf, *id);
+        }
+        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+    }
+}
+
+/// E140: 投射物的确定性 uuid（与 `mob_uuid` 同一思路，marker 0x5B）。
+fn arrow_uuid(id: u32) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    uuid[0..4].copy_from_slice(&id.to_be_bytes());
+    uuid[4] = 0x5B;
+    uuid[15] = 0x01;
+    uuid
+}
+
 /// E66: flush a changed inventory as one `container_set_content` (CB 19).
 /// The client mirrors container 0 in `InventoryMenu` order, so the whole menu is
 /// re-sent whenever any slot changed (`PlayerInventory::dirty`).
@@ -2921,6 +3006,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
         | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
+        | "shoot" | "arrows"
         | "tame" | "baby" | "trade" | "select_trade"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
@@ -3535,6 +3621,62 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             entries.push(format!("{id}:{path}:{hp:.2}"));
                         }
                         lines.push(format!("mobs {}", entries.join(" ")));
+                    }
+                }
+                "shoot" => {
+                    // E140 debug: `shoot [vx vy vz | speed]` —— 从玩家眼位发射一支箭。
+                    // 三个分量按「格/tick」直接作为初速度（探针要确定性）；只给一个数
+                    // 时按玩家朝向 × 该速度（默认 3.0 ≈ 满蓄力弓）。
+                    let base = w.players.get(&keys[0]).copied().unwrap_or((0.0, 64.0, 0.0));
+                    let (vx, vy, vz) = if parts.len() >= 4 {
+                        (
+                            parts[1].parse::<f64>().unwrap_or(0.0),
+                            parts[2].parse::<f64>().unwrap_or(0.0),
+                            parts[3].parse::<f64>().unwrap_or(0.0),
+                        )
+                    } else {
+                        let speed = parts
+                            .get(1)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(3.0);
+                        let (yaw, pitch) =
+                            w.player_rot.get(&keys[0]).copied().unwrap_or((0.0, 0.0));
+                        let yaw = (yaw as f64).to_radians();
+                        let pitch = (pitch as f64).to_radians();
+                        (
+                            -yaw.sin() * pitch.cos() * speed,
+                            -pitch.sin() * speed,
+                            yaw.cos() * pitch.cos() * speed,
+                        )
+                    };
+                    // `AbstractArrow(type, mob, level, ...)`：`mob.getEyeY() - 0.1`。
+                    let origin = (base.0, base.1 + 1.62 - 0.1, base.2);
+                    let id = w.shoot_arrow(Some(keys[0]), origin, (vx, vy, vz));
+                    lines.push(format!(
+                        "shot arrow {id} at {:.2} {:.2} {:.2} v {:.3} {:.3} {:.3}",
+                        origin.0, origin.1, origin.2, vx, vy, vz
+                    ));
+                }
+                "arrows" => {
+                    // `arrows` —— 飞行/插地中的箭（探针用来确认物理状态）。
+                    let entries: Vec<String> = w
+                        .projectiles
+                        .values()
+                        .map(|a| {
+                            format!(
+                                "{}:{:.2},{:.2},{:.2}:{}",
+                                a.id,
+                                a.x,
+                                a.y,
+                                a.z,
+                                if a.in_ground { "ground" } else { "air" }
+                            )
+                        })
+                        .collect();
+                    if entries.is_empty() {
+                        lines.push("arrows".to_string());
+                    } else {
+                        lines.push(format!("arrows {}", entries.join(" ")));
                     }
                 }
                 "mobhurt" => {

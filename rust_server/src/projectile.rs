@@ -1,0 +1,520 @@
+//! E140：战斗投射物（`AbstractArrow`）运行时。
+//!
+//! 反编译依据 `work/jadx-out/sources/net/minecraft/world/entity/projectile/arrow/AbstractArrow.java`：
+//!  - `ARROW_BASE_DAMAGE = 2.0`（L114）；
+//!  - `getAirDrag() = 0.99`（L271-274）、`getDefaultGravity() = 0.05`（L330-333）；
+//!  - `WATER_INERTIA = 0.6`（L117），水中每 tick 先乘该惯性；
+//!  - 每 tick 顺序：先按 `deltaMovement` 位移（带碰撞裁剪），再乘空气阻力，最后加重力（L236-268）；
+//!  - 命中方块：`pos -= sign(v) * 0.05`、`deltaMovement = ZERO`、`inGround = true`（L544-551）；
+//!  - 命中实体：`damage = ceil(clamp(|v| * baseDamage, 0, i32::MAX))`，穿透等级 0 时立即
+//!    `discard()`（L413-427 / L486-489）；
+//!  - `tickDespawn`：插地后 `life++`，到 1200 tick 移除（L367-372）。
+//!
+//! 边界（与 FINDINGS_LEDGER.md E140 一致）：服务端没有逐方块碰撞形状表，命中判定用
+//! 「非空气/非流体 = 实心立方体」的近似，并以 0.1 格步进采样扫掠；实体碰撞盒取
+//! `entity_types` 里的 width/height，按 `ProjectileUtil` 的 0.3 格膨胀。
+
+use crate::block_interaction::BlockWorld;
+use crate::entity_types::ENTITY_TYPES;
+
+/// `EntityType.ARROW` 在 26.3 实体注册表中的 id（`entity_types_data.rs`）。
+pub const ARROW_ENTITY_TYPE_ID: u32 = 7;
+pub const ARROW_GRAVITY: f64 = 0.05;
+pub const ARROW_AIR_DRAG: f64 = 0.99;
+pub const ARROW_WATER_DRAG: f64 = 0.6;
+pub const ARROW_BASE_DAMAGE: f32 = 2.0;
+/// `tickDespawn`：插地后 1200 tick 消失。
+pub const ARROW_LIFETIME: u32 = 1200;
+/// `EntityType.ARROW` 的尺寸（0.5 × 0.5）。
+pub const ARROW_WIDTH: f64 = 0.5;
+pub const ARROW_HEIGHT: f64 = 0.5;
+/// `ProjectileUtil.getEntityHitResult` 把实体碰撞盒向外膨胀 0.3。
+pub const ARROW_HIT_INFLATE: f64 = 0.3;
+/// 扫掠判定步长（格）。
+const SWEEP_STEP: f64 = 0.1;
+
+/// 一支飞行中的箭（`AbstractArrow` 的服务端状态）。
+#[derive(Debug, Clone)]
+pub struct Arrow {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    /// 发射者（连接 key）；`None` = 无主（例如发射者已离线）。
+    pub owner: Option<u64>,
+    pub in_ground: bool,
+    pub in_ground_time: u32,
+    /// 上一 tick 已广播给客户端的坐标（`ServerEntity` 的 lastSentPos）。
+    pub last_sent: (f64, f64, f64),
+    /// 刚生成：本 tick 只入队 CB 2，不参与物理（vanilla 下一 tick 才 tick）。
+    pub spawn_tick_pending: bool,
+}
+
+impl Arrow {
+    pub fn pos(&self) -> (f64, f64, f64) {
+        (self.x, self.y, self.z)
+    }
+
+    pub fn velocity(&self) -> (f64, f64, f64) {
+        (self.vx, self.vy, self.vz)
+    }
+
+    fn speed(&self) -> f64 {
+        (self.vx * self.vx + self.vy * self.vy + self.vz * self.vz).sqrt()
+    }
+}
+
+/// 命中一个生物。
+#[derive(Debug, Clone)]
+pub struct ArrowHit {
+    pub arrow: u32,
+    pub victim: u32,
+    /// `ceil(|v| * 2.0)`（`AbstractArrow#onHitEntity`）。
+    pub amount: f32,
+    pub died: bool,
+    pub pos: (f64, f64, f64),
+    pub drops: Vec<(u32, u32)>,
+    pub hurt_yaw: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct ProjectileOutcome {
+    /// 本 tick 新生成的箭（连接层发 CB 2 `add_entity`）。
+    pub spawned: Vec<Arrow>,
+    /// 位移：`(id, dx, dy, dz)`，相对 `last_sent` 的增量。
+    pub moves: Vec<(u32, f64, f64, f64)>,
+    pub removed: Vec<u32>,
+    pub hits: Vec<ArrowHit>,
+}
+
+impl ProjectileOutcome {
+    pub fn merge(&mut self, other: ProjectileOutcome) {
+        self.spawned.extend(other.spawned);
+        self.moves.extend(other.moves);
+        self.removed.extend(other.removed);
+        self.hits.extend(other.hits);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spawned.is_empty()
+            && self.moves.is_empty()
+            && self.removed.is_empty()
+            && self.hits.is_empty()
+    }
+}
+
+/// `Mth.ceil(clamp(speed * ARROW_BASE_DAMAGE, 0, i32::MAX))`。
+pub fn arrow_damage(speed: f64) -> f32 {
+    (speed * ARROW_BASE_DAMAGE as f64).clamp(0.0, i32::MAX as f64).ceil() as f32
+}
+
+fn is_solid_at(world: &BlockWorld, pos: (i32, i32, i32)) -> bool {
+    world
+        .block(pos)
+        .is_some_and(crate::worldgen::is_solid)
+}
+
+fn is_water_at(world: &BlockWorld, pos: (f64, f64, f64)) -> bool {
+    let p = (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32);
+    matches!(world.block(p), Some(id) if id == crate::worldgen::WATER)
+}
+
+/// 箭的 0.5×0.5 碰撞盒是否与实心方块相交。采样 8 个角点；一个角落在实心块里
+/// 就算命中（服务端没有精确 VoxelShape，见模块注释的边界说明）。
+fn arrow_hits_block(world: &BlockWorld, pos: (f64, f64, f64)) -> bool {
+    let hx = ARROW_WIDTH * 0.5;
+    for &dx in &[-hx, hx] {
+        for &dy in &[0.0, ARROW_HEIGHT] {
+            for &dz in &[-hx, hx] {
+                let p = (
+                    (pos.0 + dx).floor() as i32,
+                    (pos.1 + dy).floor() as i32,
+                    (pos.2 + dz).floor() as i32,
+                );
+                if is_solid_at(world, p) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 点是否落在某个生物的碰撞盒（按 0.3 膨胀）内。
+fn point_hits_mob(world: &BlockWorld, id: u32, point: (f64, f64, f64)) -> bool {
+    let Some(mob) = world.mobs.get(&id) else { return false };
+    let Some(t) = ENTITY_TYPES.by_id(mob.entity_type as usize) else { return false };
+    let hw = t.width as f64 * 0.5 + ARROW_HIT_INFLATE;
+    let h = t.height as f64 + ARROW_HIT_INFLATE;
+    point.0 >= mob.x - hw
+        && point.0 <= mob.x + hw
+        && point.1 >= mob.y - ARROW_HIT_INFLATE
+        && point.1 <= mob.y + h
+        && point.2 >= mob.z - hw
+        && point.2 <= mob.z + hw
+}
+
+impl BlockWorld {
+    /// `Projectile#shoot` + `AbstractArrow(level, owner, x, eyeY - 0.1, z)`：
+    /// 从 `origin` 以 `velocity`（格/tick）发射一支箭，返回实体 id。
+    pub fn shoot_arrow(
+        &mut self,
+        owner: Option<u64>,
+        origin: (f64, f64, f64),
+        velocity: (f64, f64, f64),
+    ) -> u32 {
+        let id = self.take_entity_id();
+        self.projectiles.insert(
+            id,
+            Arrow {
+                id,
+                x: origin.0,
+                y: origin.1,
+                z: origin.2,
+                vx: velocity.0,
+                vy: velocity.1,
+                vz: velocity.2,
+                owner,
+                in_ground: false,
+                in_ground_time: 0,
+                last_sent: origin,
+                spawn_tick_pending: true,
+            },
+        );
+        self.pending_arrow_spawns.push(id);
+        id
+    }
+
+    pub fn arrow_count(&self) -> usize {
+        self.projectiles.len()
+    }
+
+    pub fn arrow_pos(&self, id: u32) -> Option<(f64, f64, f64)> {
+        self.projectiles.get(&id).map(|a| a.pos())
+    }
+
+    pub fn arrow_in_ground(&self, id: u32) -> Option<bool> {
+        self.projectiles.get(&id).map(|a| a.in_ground)
+    }
+
+    /// 20 Hz 门控（与 fluid/spawn/AI/redstone 相同的模式）。
+    pub fn tick_projectiles_at(&mut self, now: std::time::Instant) -> ProjectileOutcome {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        const MAX_CATCH_UP: u32 = 4;
+        let mut outcome = ProjectileOutcome::default();
+        let Some(mut last) = self.last_projectile_tick else {
+            self.last_projectile_tick = Some(now);
+            return outcome;
+        };
+        let mut ran = 0;
+        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            outcome.merge(self.tick_projectiles());
+            last += STEP;
+            ran += 1;
+        }
+        if ran > 0 {
+            self.last_projectile_tick = Some(last);
+        }
+        outcome
+    }
+
+    pub fn tick_projectiles(&mut self) -> ProjectileOutcome {
+        let mut out = ProjectileOutcome::default();
+        // 本 tick 新生成的箭：只上报 CB 2，物理从下一 tick 开始。
+        let pending: Vec<u32> = std::mem::take(&mut self.pending_arrow_spawns);
+        for id in pending {
+            if let Some(a) = self.projectiles.get(&id) {
+                out.spawned.push(a.clone());
+            }
+        }
+        let ids: Vec<u32> = self.projectiles.keys().copied().collect();
+        for id in ids {
+            let Some(mut a) = self.projectiles.get(&id).cloned() else { continue };
+            if a.spawn_tick_pending {
+                a.spawn_tick_pending = false;
+                self.projectiles.insert(id, a);
+                continue;
+            }
+            let mut removed = false;
+            if a.in_ground {
+                // `tickDespawn`：插地后只累计计时，不再移动。
+                a.in_ground_time += 1;
+                if a.in_ground_time >= ARROW_LIFETIME {
+                    self.projectiles.remove(&id);
+                    out.removed.push(id);
+                    removed = true;
+                }
+            } else if let Some(hit) = self.step_arrow(&mut a) {
+                if let Some(h) = hit.entity {
+                    let source = crate::damage::DamageSource {
+                        position: Some(h.1),
+                        ..crate::damage::DamageSource::of_type("arrow")
+                    };
+                    if let Some(mob_hit) = self.hurt_mob(h.0, h.2, &source) {
+                        // `Mob#dropAllDeathLoot`：掉落实体立刻建好，交给连接层
+                        // 既有的 CB 1 + CB 92 队列（`pending_item_spawns`）。
+                        if mob_hit.died {
+                            for (index, (item, count)) in mob_hit.drops.iter().enumerate() {
+                                let drop_id = self.take_entity_id();
+                                let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                                let pos = (
+                                    mob_hit.pos.0 + offset,
+                                    mob_hit.pos.1 + 0.25,
+                                    mob_hit.pos.2 - offset,
+                                );
+                                self.dropped_items.insert(
+                                    drop_id,
+                                    crate::inventory::DroppedItem::new(
+                                        drop_id, pos, *item, *count,
+                                    ),
+                                );
+                                self.pending_item_spawns.push(drop_id);
+                            }
+                        }
+                        out.hits.push(ArrowHit {
+                            arrow: id,
+                            victim: h.0,
+                            amount: h.2,
+                            died: mob_hit.died,
+                            pos: mob_hit.pos,
+                            drops: mob_hit.drops.clone(),
+                            hurt_yaw: mob_hit.outcome.hurt_yaw,
+                        });
+                        // 箭插在命中点（vanilla `setPos(hit.getLocation())`）。
+                        a.x = h.1 .0;
+                        a.y = h.1 .1;
+                        a.z = h.1 .2;
+                    }
+                    self.projectiles.remove(&id);
+                    out.removed.push(id);
+                    removed = true;
+                }
+            }
+            if removed {
+                continue;
+            }
+            // 出界（`Entity#checkOutOfWorld` 的近似）。
+            if a.y < -128.0 || a.x.abs() > 3.0e7 || a.z.abs() > 3.0e7 {
+                self.projectiles.remove(&id);
+                out.removed.push(id);
+                continue;
+            }
+            // 位移广播（`ServerEntity#sendChanges` 的 VecDelta 基准）。
+            let (dx, dy, dz) = (a.x - a.last_sent.0, a.y - a.last_sent.1, a.z - a.last_sent.2);
+            let moved = (dx * 4096.0).round().abs() >= 1.0
+                || (dy * 4096.0).round().abs() >= 1.0
+                || (dz * 4096.0).round().abs() >= 1.0;
+            if moved {
+                a.last_sent = a.pos();
+                out.moves.push((id, dx, dy, dz));
+            }
+            self.projectiles.insert(id, a);
+        }
+        out
+    }
+
+    /// 单支箭的一 tick 物理。返回 `None` 表示继续飞行；返回 `EntityHit` 表示命中
+    /// 实体（由调用方结算伤害），方块命中则原地把箭设为 inGround。
+    fn step_arrow(&mut self, a: &mut Arrow) -> Option<StepHit> {
+        // vanilla 先看箭当前所在方块是否已经包含它（生成在实体方块里）。
+        if arrow_hits_block(self, (a.x, a.y, a.z)) {
+            land(a);
+            return None;
+        }
+        let in_water = is_water_at(self, (a.x, a.y, a.z));
+        let mut vx = a.vx;
+        let mut vy = a.vy;
+        let mut vz = a.vz;
+        if in_water {
+            vx *= ARROW_WATER_DRAG;
+            vy *= ARROW_WATER_DRAG;
+            vz *= ARROW_WATER_DRAG;
+        }
+        let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+        let steps = ((dist / SWEEP_STEP).ceil() as u32).max(1);
+        let (ox, oy, oz) = (a.x, a.y, a.z);
+        let mut hit: Option<StepHit> = None;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let p = (ox + vx * t, oy + vy * t, oz + vz * t);
+            // 实体优先（`ProjectileUtil` 取最近命中）。
+            let mut nearest: Option<(f64, u32)> = None;
+            for (&mid, _) in self.mobs.iter() {
+                if !point_hits_mob(self, mid, p) {
+                    continue;
+                }
+                let d = self
+                    .mobs
+                    .get(&mid)
+                    .map(|m| {
+                        let dx = m.x - p.0;
+                        let dy = m.y - p.1;
+                        let dz = m.z - p.2;
+                        dx * dx + dy * dy + dz * dz
+                    })
+                    .unwrap_or(f64::MAX);
+                if nearest.map_or(true, |(bd, _)| d < bd) {
+                    nearest = Some((d, mid));
+                }
+            }
+            if let Some((_, mid)) = nearest {
+                let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+                hit = Some(StepHit {
+                    entity: Some((mid, p, arrow_damage(speed))),
+                });
+                break;
+            }
+            if i > 0 && arrow_hits_block(self, p) {
+                // 命中方块：回退到命中点再按 vanilla 往反方向缩 0.05。
+                let back = (p.0 - ox, p.1 - oy, p.2 - oz);
+                a.x = ox + back.0 * ((i - 1) as f64 / steps as f64);
+                a.y = oy + back.1 * ((i - 1) as f64 / steps as f64);
+                a.z = oz + back.2 * ((i - 1) as f64 / steps as f64);
+                land(a);
+                return None;
+            }
+        }
+        if hit.is_some() {
+            return hit;
+        }
+        a.x = ox + vx;
+        a.y = oy + vy;
+        a.z = oz + vz;
+        a.vx = vx;
+        a.vy = vy;
+        a.vz = vz;
+        if !in_water {
+            a.vx *= ARROW_AIR_DRAG;
+            a.vy *= ARROW_AIR_DRAG;
+            a.vz *= ARROW_AIR_DRAG;
+        }
+        a.vy -= ARROW_GRAVITY;
+        None
+    }
+}
+
+struct StepHit {
+    /// `(victim, hit_point, damage)`
+    entity: Option<(u32, (f64, f64, f64), f32)>,
+}
+
+/// `AbstractArrow#onHitBlock`：回缩 0.05、清零速度、插地。
+fn land(a: &mut Arrow) {
+    let sign = |v: f64| v.signum();
+    a.x -= sign(a.vx) * 0.05;
+    a.y -= sign(a.vy) * 0.05;
+    a.z -= sign(a.vz) * 0.05;
+    a.vx = 0.0;
+    a.vy = 0.0;
+    a.vz = 0.0;
+    a.in_ground = true;
+    a.in_ground_time = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mob_spawn::Mob;
+
+    fn air_world() -> BlockWorld {
+        let mut w = BlockWorld::new(11);
+        w.get_or_generate(0, 0);
+        w
+    }
+
+    fn spawn_test_mob(w: &mut BlockWorld, path: &str, pos: (f64, f64, f64)) -> u32 {
+        let id = w.take_entity_id();
+        let t = ENTITY_TYPES.id_of(path).expect("entity type");
+        let category = ENTITY_TYPES.by_id(t).expect("type").category;
+        w.mobs.insert(
+            id,
+            Mob {
+                id,
+                entity_type: t as u32,
+                category,
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                age: 0,
+            },
+        );
+        id
+    }
+
+    #[test]
+    fn arrow_damage_is_ceil_of_speed_times_two() {
+        assert_eq!(arrow_damage(3.0), 6.0);
+        assert_eq!(arrow_damage(0.1), 1.0);
+        assert_eq!(arrow_damage(0.0), 0.0);
+    }
+
+    #[test]
+    fn arrow_applies_drag_then_gravity() {
+        let mut w = air_world();
+        let id = w.shoot_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0));
+        let first = w.tick_projectiles();
+        assert_eq!(first.spawned.len(), 1, "生成 tick 只上报 CB 2");
+        assert_eq!(w.arrow_pos(id), Some((0.0, 100.0, 0.0)), "生成 tick 不移动");
+        let second = w.tick_projectiles();
+        assert_eq!(second.moves.len(), 1);
+        let a = w.projectiles.get(&id).expect("arrow");
+        assert!((a.x - 1.0).abs() < 1e-9, "位移用未衰减速度: {}", a.x);
+        assert!((a.vx - 0.99).abs() < 1e-9, "空气阻力 0.99: {}", a.vx);
+        assert!((a.vy - -0.05).abs() < 1e-9, "重力 0.05: {}", a.vy);
+        assert_eq!(a.in_ground, false);
+    }
+
+    #[test]
+    fn arrow_hits_mob_and_deals_speed_damage() {
+        let mut w = air_world();
+        let victim = spawn_test_mob(&mut w, "zombie", (2.0, 100.0, 0.0));
+        let arrow = w.shoot_arrow(Some(1), (0.0, 101.0, 0.0), (3.0, 0.0, 0.0));
+        w.tick_projectiles(); // 生成 tick
+        let out = w.tick_projectiles();
+        assert_eq!(out.hits.len(), 1, "应命中一次: {out:?}");
+        let hit = &out.hits[0];
+        assert_eq!(hit.victim, victim);
+        assert_eq!(hit.amount, 6.0, "ceil(3.0 * 2.0)");
+        assert!(!hit.died);
+        assert_eq!(w.mob_health(victim), Some(14.0));
+        assert!(out.removed.contains(&arrow), "非穿透箭命中即移除");
+        assert_eq!(w.arrow_count(), 0);
+    }
+
+    #[test]
+    fn arrow_lands_in_ground_and_stops() {
+        let mut w = air_world();
+        w.set_block((3, 100, 0), 1); // stone
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (3.0, 0.0, 0.0));
+        w.tick_projectiles(); // 生成
+        w.tick_projectiles(); // 飞行 → 撞墙
+        let a = w.projectiles.get(&id).expect("arrow still there");
+        assert!(a.in_ground, "撞墙后插地");
+        assert_eq!((a.vx, a.vy, a.vz), (0.0, 0.0, 0.0));
+        assert!(a.x < 3.0, "回到方块表面前: {}", a.x);
+        // 插地后不再移动。
+        let out = w.tick_projectiles();
+        assert!(out.moves.is_empty());
+    }
+
+    #[test]
+    fn arrow_despawns_after_1200_ground_ticks() {
+        let mut w = air_world();
+        let id = w.shoot_arrow(Some(1), (0.0, 100.0, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        {
+            let a = w.projectiles.get_mut(&id).expect("arrow");
+            a.in_ground = true;
+        }
+        let out = w.tick_projectiles_at(std::time::Instant::now());
+        assert!(out.is_empty());
+        // 直接跑满 1200 tick 的插地计时。
+        for _ in 0..ARROW_LIFETIME {
+            w.tick_projectiles();
+        }
+        assert_eq!(w.arrow_count(), 0, "1200 tick 后移除");
+    }
+}
