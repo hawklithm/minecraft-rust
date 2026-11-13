@@ -883,6 +883,8 @@ pub struct BlockWorld {
     pub villager_professions: std::collections::BTreeMap<u32, &'static str>,
     /// E129: stateful offers per villager (uses / demand / sold out).
     pub merchants: std::collections::BTreeMap<u32, crate::e127::MerchantState>,
+    /// E136: `MerchantContainer` per villager (PAYMENT1 / PAYMENT2 / RESULT).
+    pub merchant_slots: std::collections::BTreeMap<u32, Vec<crate::block_entities::ItemStack>>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -964,6 +966,7 @@ impl BlockWorld {
             selected_trades: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
+            merchant_slots: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }
@@ -1436,6 +1439,163 @@ impl BlockWorld {
             .entry(villager)
             .or_insert_with(|| crate::e127::MerchantState::for_profession(profession))
     }
+
+    // ---- E136: MerchantContainer (PAYMENT1 / PAYMENT2 / RESULT) ----------
+
+    /// The villager's `MerchantContainer`. It lives for the whole villager, not
+    /// per window (vanilla `MerchantMenu` shares `tradeContainer`).
+    fn merchant_container(&mut self, villager: u32) -> &mut Vec<crate::block_entities::ItemStack> {
+        self.merchant_slots.entry(villager).or_insert_with(|| {
+            vec![
+                crate::block_entities::ItemStack { item: 0, count: 0 };
+                crate::containers::MERCHANT_SLOTS
+            ]
+        })
+    }
+
+    fn item_pair(
+        stack: crate::block_entities::ItemStack,
+    ) -> (Option<u32>, u32) {
+        if stack.count == 0 {
+            (None, 0)
+        } else {
+            (Some(stack.item), stack.count)
+        }
+    }
+
+    /// `MerchantOffers#getRecipeFor` (`:31-51`): the selected offer wins when it
+    /// fits, otherwise the first fitting offer.
+    fn merchant_active_offer_index(
+        &self,
+        villager: u32,
+        selected: u32,
+        buy_a: crate::block_entities::ItemStack,
+        buy_b: crate::block_entities::ItemStack,
+    ) -> Option<usize> {
+        let offers = &self.merchants.get(&villager)?.offers;
+        let a = Self::item_pair(buy_a);
+        let b = Self::item_pair(buy_b);
+        let fits = |o: &crate::e127::OfferState| o.satisfied_by(a, b) && !o.is_out_of_stock();
+        if let Some(o) = offers.get(selected as usize) {
+            if fits(o) {
+                return Some(selected as usize);
+            }
+        }
+        offers.iter().position(fits)
+    }
+
+    /// `MerchantContainer#updateSellItem` (`:85-118`): recompute the RESULT
+    /// slot from the two payment slots and return the preview stack.
+    pub fn refresh_merchant_result(
+        &mut self,
+        villager: u32,
+        selected: u32,
+    ) -> crate::inventory::Stack {
+        let (buy_a, buy_b) = {
+            let slots = self.merchant_container(villager);
+            if slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count == 0 {
+                (
+                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+                    crate::block_entities::ItemStack { item: 0, count: 0 },
+                )
+            } else {
+                (
+                    slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize],
+                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+                )
+            }
+        };
+        let result = if buy_a.count == 0 {
+            (0, 0)
+        } else {
+            self.merchant_active_offer_index(villager, selected, buy_a, buy_b)
+                .and_then(|i| self.merchants.get(&villager)?.offers.get(i))
+                .map(|o| o.assemble())
+                .unwrap_or((0, 0))
+        };
+        self.merchant_container(villager)[crate::containers::MERCHANT_RESULT_SLOT as usize] =
+            crate::block_entities::ItemStack { item: result.0, count: result.1 };
+        if result.1 == 0 {
+            crate::inventory::Stack::EMPTY
+        } else {
+            crate::inventory::Stack::of(result.0, result.1)
+        }
+    }
+
+    /// `MerchantResultSlot#onTake` (`:60-73`): settle the trade from the two
+    /// payment slots (not from the player inventory) and hand out the result.
+    pub fn take_merchant_result(
+        &mut self,
+        player_key: u64,
+    ) -> Option<(u32, u32, u32, u32, u32)> {
+        let villager = self.trading_with.get(&player_key).copied()?;
+        let selected = self.selected_trades.get(&player_key).copied().unwrap_or(0);
+        let profession = self.villager_profession(villager);
+        self.open_merchant(villager, profession);
+        // The preview was refreshed by the last click/selection; recompute so a
+        // stale RESULT slot can never be taken.
+        self.refresh_merchant_result(villager, selected);
+        let slots = self.merchant_container(villager).clone();
+        if slots[crate::containers::MERCHANT_RESULT_SLOT as usize].count == 0 {
+            return None; // `mayPickup` -> false
+        }
+        let (buy_a, buy_b) = if slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count == 0 {
+            (
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+                crate::block_entities::ItemStack { item: 0, count: 0 },
+            )
+        } else {
+            (
+                slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize],
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+            )
+        };
+        let index = self.merchant_active_offer_index(villager, selected, buy_a, buy_b)?;
+        let offer = *self.merchants.get(&villager)?.offers.get(index)?;
+        let (spent_a, spent_b) = {
+            let m = self.merchants.get_mut(&villager)?;
+            let o = m.offers.get_mut(index)?;
+            o.try_take(
+                Self::item_pair(buy_a).0,
+                buy_a.count,
+                Self::item_pair(buy_b).0,
+                buy_b.count,
+            )?
+        };
+        // Consume exactly the payment slots the preview was built from.
+        let mut slots = slots;
+        if slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count == 0 {
+            slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].count =
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].count.saturating_sub(spent_a);
+        } else {
+            slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count =
+                slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count.saturating_sub(spent_a);
+            slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].count =
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].count.saturating_sub(spent_b);
+        }
+        self.merchant_slots.insert(villager, slots);
+        // The result goes straight to the player inventory (vanilla puts it on
+        // the cursor and the client drops it into the inventory afterwards).
+        {
+            let inv = self.join_inventory(player_key);
+            inv.add(offer.result.0, offer.result.1);
+            inv.dirty = true;
+        }
+        let xp_gain = offer.xp;
+        if let Some(m) = self.merchants.get_mut(&villager) {
+            m.villager_xp += xp_gain;
+            m.villager_level = (1 + m.villager_xp / 10).min(5);
+            let payload = crate::game_packets_extra::encode_merchant_offers(
+                1, &m.wire_offers(), m.villager_level, m.villager_xp, true, true,
+            );
+            self.pending_client_packets.push((
+                crate::game_packets_data::CB_MERCHANT_OFFERS, payload,
+            ));
+        }
+        self.refresh_merchant_result(villager, selected);
+        Some((spent_a, spent_b, offer.result.0, offer.result.1, xp_gain))
+    }
+
     /// E129: one trade
 /// execution (`MerchantResultSlot#onTake` +
     /// `MerchantOffer#take`).
@@ -1998,6 +2158,9 @@ impl BlockWorld {
             carried: crate::inventory::Stack::EMPTY,
         });
         self.trading_with.insert(key, villager);
+        // E136: the RESULT slot preview follows the remembered selection.
+        let selected = self.selected_trades.get(&key).copied().unwrap_or(0);
+        self.refresh_merchant_result(villager, selected);
         id
     }
 
@@ -2015,7 +2178,16 @@ impl BlockWorld {
 /// for an open menu (CB 19).
     pub fn menu_content_payload(&self, key: u64) -> Option<Vec<u8>> {
         let menu = self.menus.get(&key)?;
-        let container = self.block_entities.slots_of(menu.pos).unwrap_or_default();
+        // E136: the merchant window reads the villager's `MerchantContainer`
+        // (there is no block entity behind it).
+        let container = if menu.kind == crate::containers::MenuKind::Merchant {
+            self.merchant_slots
+                .get(&(menu.pos.0 as u32))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.block_entities.slots_of(menu.pos).unwrap_or_default()
+        };
         let inv = self.inventories.get(&key).cloned().unwrap_or_default();
         let stacks = crate::containers::menu_content(menu.kind, &container, &inv);
         Some(crate::inventory::encode_set_content(
@@ -2044,7 +2216,15 @@ impl BlockWorld {
             }
             (menu.kind, menu.pos)
         };
-        let mut slots = self.block_entities.slots_of(pos).unwrap_or_default();
+        let merchant = kind == crate::containers::MenuKind::Merchant;
+        let villager = pos.0 as u32;
+        // E136: the merchant window's 3 slots live in `merchant_slots`; other
+        // menus are backed by the block entity at `pos`.
+        let mut slots = if merchant {
+            self.merchant_container(villager).clone()
+        } else {
+            self.block_entities.slots_of(pos).unwrap_or_default()
+        };
         let mut inv = self.inventories.remove(&key).unwrap_or_default();
         let (changed, carried, state_id) = {
             let menu = self.menus.get_mut(&key)?;
@@ -2053,12 +2233,40 @@ impl BlockWorld {
                     kind,
                     container: &mut slots,
                     inventory: &mut inv,
+                    // `MerchantResultSlot#mayPlace` = false.
+                    no_place_slots: if merchant {
+                        &[crate::containers::MERCHANT_RESULT_SLOT]
+                    } else {
+                        &[]
+                    },
                 };
                 crate::containers::apply_click(&mut view, &mut menu.carried, click)
             };
             menu.state_id = menu.state_id.wrapping_add(1);
             (changed, menu.carried, menu.state_id)
         };
+        if merchant {
+            self.merchant_slots.insert(villager, slots.clone());
+            // `MerchantMenu#slotsChanged` -> `MerchantContainer#updateSellItem`.
+            let selected = self.selected_trades.get(&key).copied().unwrap_or(0);
+            self.refresh_merchant_result(villager, selected);
+            let mut changed = changed;
+            if !changed.contains(&crate::containers::MERCHANT_RESULT_SLOT) {
+                changed.push(crate::containers::MERCHANT_RESULT_SLOT);
+            }
+            slots = self.merchant_slots.get(&villager).cloned().unwrap_or(slots);
+            inv.dirty = true;
+            self.inventories.insert(key, inv);
+            let inv = self.inventories.get(&key).expect("just inserted");
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed
+                .iter()
+                .map(|&slot| {
+                    (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot))
+                })
+                .collect();
+            let _ = carried;
+            return Some((state_id, updates));
+        }
         self.block_entities.set_slots(pos, &slots);
         inv.dirty = true;
         self.inventories.insert(key, inv);
@@ -2096,6 +2304,40 @@ impl BlockWorld {
                     }
                 }
             }
+        }
+        // E136: `MerchantMenu#removed` — the payment slots go back to the
+        // player (vanilla drops them for a dead player; we always place them
+        // back in the inventory and drop the overflow).
+        if menu.kind == crate::containers::MenuKind::Merchant {
+            let villager = menu.pos.0 as u32;
+            if let Some(slots) = self.merchant_slots.remove(&villager) {
+                for slot in slots
+                    .iter()
+                    .take(crate::containers::MERCHANT_RESULT_SLOT as usize)
+                {
+                    if slot.count == 0 {
+                        continue;
+                    }
+                    let leftover = self
+                        .inventories
+                        .get_mut(&key)
+                        .map(|inv| inv.add(slot.item, slot.count))
+                        .unwrap_or(slot.count);
+                    if leftover > 0 {
+                        let id = self.take_entity_id();
+                        self.dropped_items.insert(
+                            id,
+                            crate::inventory::DroppedItem::new(
+                                id,
+                                (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64, menu.pos.2 as f64 + 0.5),
+                                slot.item,
+                                leftover,
+                            ),
+                        );
+                    }
+                }
+            }
+            self.trading_with.remove(&key);
         }
         Some(menu)
     }
@@ -5350,6 +5592,115 @@ mod e71_tests {
         assert_eq!(m.offers[0].demand, -3, "demand survives");
         assert_eq!(w2.mob_health(id), Some(20.0), "health restored");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- E136: MerchantContainer 三槽 --------------------------------------
+
+    fn merchant_world() -> (BlockWorld, u64, u32) {
+        let mut w = BlockWorld::new(42);
+        let key = 7;
+        let villager = 1001;
+        w.villager_professions.insert(villager, "fletcher");
+        w.open_merchant_menu(key, villager);
+        // fletcher offer 2 = 10 gravel + 1 emerald -> 10 flint.
+        w.selected_trades.insert(key, 2);
+        (w, key, villager)
+    }
+
+    fn payment(item: &str, count: u32) -> crate::block_entities::ItemStack {
+        crate::block_entities::ItemStack { item: item_id(item) as u32, count }
+    }
+
+    #[test]
+    fn merchant_container_preview_needs_both_payments() {
+        let (mut w, _key, villager) = merchant_world();
+        let empty = crate::block_entities::ItemStack { item: 0, count: 0 };
+        w.merchant_slots.insert(
+            villager,
+            vec![payment("gravel", 10), payment("emerald", 0), empty],
+        );
+        assert!(
+            w.refresh_merchant_result(villager, 2).is_empty(),
+            "costB missing -> no result"
+        );
+        w.merchant_slots.get_mut(&villager).unwrap()[1] = payment("emerald", 1);
+        let preview = w.refresh_merchant_result(villager, 2);
+        assert_eq!((preview.item, preview.count), (Some(item_id("flint") as u32), 10));
+        // Not enough cost A either.
+        w.merchant_slots.get_mut(&villager).unwrap()[0] = payment("gravel", 9);
+        assert!(w.refresh_merchant_result(villager, 2).is_empty());
+    }
+
+    #[test]
+    fn merchant_container_refuses_a_wrong_second_item() {
+        let (mut w, _key, villager) = merchant_world();
+        w.merchant_slots.insert(
+            villager,
+            vec![payment("gravel", 10), payment("stick", 1), crate::block_entities::ItemStack { item: 0, count: 0 }],
+        );
+        assert!(
+            w.refresh_merchant_result(villager, 2).is_empty(),
+            "buyB must be the offer's costB item"
+        );
+    }
+
+    #[test]
+    fn taking_the_result_consumes_the_payment_slots_not_the_inventory() {
+        let (mut w, key, villager) = merchant_world();
+        w.merchant_slots.insert(
+            villager,
+            vec![
+                payment("gravel", 12),
+                payment("emerald", 3),
+                crate::block_entities::ItemStack { item: 0, count: 0 },
+            ],
+        );
+        w.refresh_merchant_result(villager, 2);
+        let out = w.take_merchant_result(key).expect("settles from the slots");
+        assert_eq!(out, (10, 1, item_id("flint") as u32, 10, 1));
+        let slots = &w.merchant_slots[&villager];
+        assert_eq!((slots[0].item, slots[0].count), (item_id("gravel") as u32, 2));
+        assert_eq!((slots[1].item, slots[1].count), (item_id("emerald") as u32, 2));
+        assert_eq!(slots[2].count, 0, "preview cleared");
+        assert_eq!(w.merchants[&villager].offers[2].uses, 1, "uses advanced");
+        assert_eq!(w.merchants[&villager].villager_xp, 1, "offer xp awarded");
+        let flint = item_id("flint") as u32;
+        let gained: u32 = (0..crate::inventory::SLOT_COUNT)
+            .map(|s| {
+                let st = w.inventories[&key].slot(s);
+                if st.item == Some(flint) { st.count } else { 0 }
+            })
+            .sum();
+        assert_eq!(gained, 10, "result went to the player inventory");
+    }
+
+    #[test]
+    fn closing_a_merchant_window_returns_the_payment_slots() {
+        let (mut w, key, villager) = merchant_world();
+        w.merchant_slots.insert(
+            villager,
+            vec![
+                payment("gravel", 5),
+                payment("emerald", 2),
+                crate::block_entities::ItemStack { item: 0, count: 0 },
+            ],
+        );
+        w.join_inventory(key);
+        w.close_container(key).expect("menu closed");
+        assert!(!w.merchant_slots.contains_key(&villager), "slots cleared");
+        let gravel = item_id("gravel") as u32;
+        let emerald = item_id("emerald") as u32;
+        let total = |item: u32| -> u32 {
+            (0..crate::inventory::SLOT_COUNT)
+                .map(|s| {
+                    let st = w.inventories[&key].slot(s);
+                    if st.item == Some(item) { st.count } else { 0 }
+                })
+                .sum()
+        };
+        assert_eq!(total(gravel), 5);
+        assert_eq!(total(emerald), 2);
+        assert_eq!(w.trading_villager(key), None);
     }
 
     #[test]

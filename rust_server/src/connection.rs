@@ -1962,10 +1962,32 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_SELECT_TRADE, payload)))) if game_entered => {
                 let mut off = 0usize;
                 let index = p::read_varint(&payload, &mut off);
-                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                // 每个职业固定 2 条 offer（见 e127::TRADES）
-                if index < crate::e127::TRADES.first().map(|(_, t)| t.len()).unwrap_or(0) as u32 {
-                    world.selected_trades.insert(player_key, index);
+                let updated = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let menu = world
+                        .open_menu(player_key)
+                        .map(|m| (m.kind, m.pos.0 as u32));
+                    match menu {
+                        Some((crate::containers::MenuKind::Merchant, villager)) => {
+                            // E136: validate against this villager's actual
+                            // offer list (professions have 2–3 offers).
+                            let profession = world.villager_profession(villager);
+                            let offers = world.open_merchant(villager, profession).offers.len() as u32;
+                            if index < offers {
+                                world.selected_trades.insert(player_key, index);
+                                // `MerchantContainer#setSelectionHint` ->
+                                // `updateSellItem`.
+                                world.refresh_merchant_result(villager, index);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if updated {
+                    sync_menu(conn, &state, player_key).await;
                 }
             }
             // E77: serverbound `player_command` (SB 37) =
@@ -2040,28 +2062,28 @@ async fn configuration_stage(
                             _ => None,
                         }
                     };
-                    if let Some((container_id, villager)) = merchant_villager {
+                    if let Some((container_id, _villager)) = merchant_villager {
                         if click.container_id == container_id
                             && click.slot == crate::containers::MERCHANT_RESULT_SLOT
                         {
-                            let selected = {
-                                let world =
-                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
-                                world.selected_trades.get(&player_key).copied().unwrap_or(0)
-                            };
+                            // E136: settle from the MerchantContainer payment
+                            // slots (`MerchantResultSlot#onTake`), not from the
+                            // player inventory.
                             let traded = {
                                 let mut world =
                                     state.world.lock().unwrap_or_else(|e| e.into_inner());
-                                world.try_trade(player_key, villager, selected)
+                                world.take_merchant_result(player_key)
                             };
                             // The refreshed CB 53 (uses / demand / sold-out) was
-                            // queued by `try_trade`; the window contents and the
-                            // player inventory both change, so re-sync both.
+                            // queued by the settlement; the window contents and
+                            // the player inventory both change, so re-sync both.
                             sync_menu(conn, &state, player_key).await;
                             sync_inventory(conn, &state, player_key).await;
-                            if traded.is_some() {
-                                continue;
-                            }
+                            // RESULT is never handlable by the generic click
+                            // path (`MerchantResultSlot#mayPlace`/`mayPickup`),
+                            // so this click is fully consumed here.
+                            let _ = traded;
+                            continue;
                         }
                     }
 
@@ -2977,11 +2999,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             _ => crate::e127::profession_for_entity(id),
                         };
                         let chosen = if profession == "none" { "farmer" } else { profession };
-                        let p: &'static str = match chosen {
-                            "librarian" => "librarian",
-                            "cleric" => "cleric",
-                            _ => "farmer",
-                        };
+                        let p: &'static str =
+                            crate::e127::profession_by_name(chosen).unwrap_or("farmer");
                         w.villager_professions.insert(id, p);
                         w.pending_client_packets.push((
                             CB_OPEN_SCREEN, crate::e127::encode_open_merchant_screen(1),
@@ -3003,15 +3022,15 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 lines.push("trade profession: no open merchant".into());
                                 return lines.join("\n");
                             };
-                            let p: &'static str = match name {
-                                "librarian" => "librarian",
-                                "cleric" => "cleric",
-                                _ => "farmer",
-                            };
+                            let p: &'static str =
+                                crate::e127::profession_by_name(name).unwrap_or("farmer");
                             w.villager_professions.insert(villager, p);
                             // Rebuild the cached offers so the new
                             // profession's price ladder takes effect.
                             w.merchants.remove(&villager);
+                            // E136: the payment slots of the old offer list no
+                            // longer apply.
+                            w.merchant_slots.remove(&villager);
                             let offers = w.open_merchant(villager, p).wire_offers();
                             lines.push(format!("trade profession {p} ({} offers)", offers.len()));
                         }
@@ -5274,12 +5293,28 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 return format!("villager: no villager with id {id}");
             }
             let profession = w.villager_profession(id);
-            let m = w.open_merchant(id, profession);
+            let (level, xp, offers) = {
+                let m = w.open_merchant(id, profession);
+                (m.villager_level, m.villager_xp, m.offers.len())
+            };
+            // E136: the `MerchantContainer` slots (PAYMENT1 / PAYMENT2 / RESULT).
+            let slots = w.merchant_slots.get(&id).cloned().unwrap_or_default();
+            let slots: Vec<String> = slots
+                .iter()
+                .map(|s| {
+                    if s.count == 0 {
+                        "empty".to_string()
+                    } else {
+                        let name = crate::items::item_registry()
+                            .name_of(s.item as usize)
+                            .unwrap_or("?");
+                        format!("{name}x{}", s.count)
+                    }
+                })
+                .collect();
             format!(
-                "villager {id} profession {profession} level {} xp {} offers {}",
-                m.villager_level,
-                m.villager_xp,
-                m.offers.len()
+                "villager {id} profession {profession} level {level} xp {xp} offers {offers} slots [{}]",
+                slots.join(",")
             )
         }
 

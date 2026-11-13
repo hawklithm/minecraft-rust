@@ -280,6 +280,8 @@ pub struct MenuView<'a> {
     pub kind: MenuKind,
     pub container: &'a mut Vec<ItemStack>,
     pub inventory: &'a mut crate::inventory::PlayerInventory,
+    /// E136: slots that refuse placement (`MerchantResultSlot#mayPlace` = false).
+    pub no_place_slots: &'a [i16],
 }
 
 impl MenuView<'_> {
@@ -303,6 +305,8 @@ impl MenuView<'_> {
     }
 
     fn set(&mut self, menu_slot: i16, stack: Stack) {
+        // `no_place_slots` only blocks *placement* (`Slot#mayPlace`); picking a
+        // result stack up must still clear it.
         if menu_slot < 0 {
             return;
         }
@@ -401,10 +405,13 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
         INPUT_PICKUP => {
             let slot = click.slot;
             let current = view.get(slot);
+            // E136: `Slot#mayPlace` = false -> never accept items (the carried
+            // stack stays untouched).
+            let place_forbidden = view.no_place_slots.contains(&slot);
             if click.button == 0 {
                 // Left click: whole stack.
                 if current.is_empty() {
-                    if !carried.is_empty() {
+                    if !carried.is_empty() && !place_forbidden {
                         view.set(slot, *carried);
                         touch(slot, &mut changed);
                         *carried = Stack::EMPTY;
@@ -413,7 +420,7 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                     *carried = current;
                     view.set(slot, Stack::EMPTY);
                     touch(slot, &mut changed);
-                } else if current.item == carried.item {
+                } else if current.item == carried.item && !place_forbidden {
                     let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(current.count);
                     let moved = space.min(carried.count);
                     if moved > 0 {
@@ -424,7 +431,7 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                             *carried = Stack::EMPTY;
                         }
                     }
-                } else {
+                } else if !place_forbidden {
                     view.set(slot, *carried);
                     touch(slot, &mut changed);
                     *carried = current;
@@ -432,7 +439,7 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
             } else {
                 // Right click: one item / half a stack.
                 if current.is_empty() {
-                    if !carried.is_empty() {
+                    if !carried.is_empty() && !place_forbidden {
                         let one = Stack::of(carried.item.unwrap_or(0), 1);
                         view.set(slot, one);
                         touch(slot, &mut changed);
@@ -447,7 +454,10 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                     let rest = current.count - half;
                     view.set(slot, if rest == 0 { Stack::EMPTY } else { Stack::of(current.item.unwrap_or(0), rest) });
                     touch(slot, &mut changed);
-                } else if current.item == carried.item && current.count < DEFAULT_MAX_STACK_SIZE {
+                } else if current.item == carried.item
+                    && current.count < DEFAULT_MAX_STACK_SIZE
+                    && !place_forbidden
+                {
                     view.set(slot, Stack::of(current.item.unwrap_or(0), current.count + 1));
                     touch(slot, &mut changed);
                     carried.count -= 1;
@@ -466,7 +476,11 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
             if stack.is_empty() {
                 return changed;
             }
-            let targets = view.opposite_slots(from);
+            let targets: Vec<i16> = view
+                .opposite_slots(from)
+                .into_iter()
+                .filter(|s| !view.no_place_slots.contains(s))
+                .collect();
             let mut remaining = stack.count;
             let item = stack.item.unwrap_or(0);
             // Merge into matching stacks first (`moveItemStackTo`).
@@ -513,7 +527,7 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                 return changed;
             }
             let from = click.slot;
-            if from < 0 {
+            if from < 0 || view.no_place_slots.contains(&from) {
                 return changed;
             }
             let a = view.get(from);
@@ -545,7 +559,12 @@ mod tests {
         carried: &mut Stack,
         c: &Click,
     ) -> Vec<i16> {
-        let mut view = MenuView { kind, container, inventory: inv };
+        let mut view = MenuView {
+            kind,
+            container,
+            inventory: inv,
+            no_place_slots: &[],
+        };
         apply_click(&mut view, carried, c)
     }
 
@@ -588,6 +607,41 @@ mod tests {
         assert_eq!(MenuKind::Hopper.player_inventory_slot(5), Some(9));
         assert_eq!(MenuKind::Hopper.player_inventory_slot(32), Some(0));
         assert_eq!(MenuKind::Hopper.menu_slot_of_inventory(0), Some(32));
+    }
+
+    /// E136: `MerchantResultSlot#mayPlace` = false — a forbidden slot never
+    /// accepts items (and the carried stack is not lost), but picking up still
+    /// works.
+    #[test]
+    fn no_place_slots_refuse_items_without_eating_the_carried_stack() {
+        let (mut container, mut inv) = chest_view(MenuKind::Merchant);
+        container[2] = ItemStack { item: 7, count: 4 };
+        let mut carried = Stack::of(3, 5);
+        let changed = {
+            let mut view = MenuView {
+                kind: MenuKind::Merchant,
+                container: &mut container,
+                inventory: &mut inv,
+                no_place_slots: &[2],
+            };
+            apply_click(&mut view, &mut carried, &pickup(2, 0, INPUT_PICKUP))
+        };
+        assert!(changed.is_empty(), "nothing changed");
+        assert_eq!(container[2], ItemStack { item: 7, count: 4 });
+        assert_eq!((carried.item, carried.count), (Some(3), 5), "carried kept");
+        // Picking the slot up is allowed (`mayPickup` is a trade-time check).
+        let mut empty_carried = Stack::EMPTY;
+        {
+            let mut view = MenuView {
+                kind: MenuKind::Merchant,
+                container: &mut container,
+                inventory: &mut inv,
+                no_place_slots: &[2],
+            };
+            apply_click(&mut view, &mut empty_carried, &pickup(2, 0, INPUT_PICKUP));
+        }
+        assert_eq!((empty_carried.item, empty_carried.count), (Some(7), 4));
+        assert_eq!(container[2].count, 0);
     }
 
     #[test]

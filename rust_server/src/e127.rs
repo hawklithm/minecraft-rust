@@ -268,12 +268,14 @@ pub fn tame_interact(
 
 // ── 村民交易 ───────────────────────────────────────────────────────────────
 
-/// 三个职业的 level-1 样本（`VillagerTrades.java`）。
-/// `(cost_a, count_a, result, count_result, max_uses, xp, price_multiplier)`，
+/// 四个职业的 level-1 样本（`data/minecraft/villager_trade/<profession>/1/*.json`）。
+/// `(cost_a, cost_b, result, max_uses, xp, price_multiplier)`，
 /// 物品名在接线时通过 `items::item_registry().id_of()` 解析。
 pub struct TradeSpec {
     pub cost_a: &'static str,
     pub count_a: u32,
+    /// E136: vanilla `additional_wants`（MerchantOffer 的 `buyB`）。
+    pub cost_b: Option<(&'static str, u32)>,
     pub result: &'static str,
     pub count_result: u32,
     pub max_uses: u32,
@@ -283,21 +285,40 @@ pub struct TradeSpec {
 
 pub const TRADES: &[(&str, &[TradeSpec])] = &[
     ("farmer", &[
-        TradeSpec { cost_a: "wheat", count_a: 20, result: "emerald", count_result: 1,
+        TradeSpec { cost_a: "wheat", count_a: 20, cost_b: None,
+                    result: "emerald", count_result: 1,
                     max_uses: 16, xp: 2, price_multiplier: 0.05 },
-        TradeSpec { cost_a: "emerald", count_a: 1, result: "bread", count_result: 6,
+        TradeSpec { cost_a: "emerald", count_a: 1, cost_b: None,
+                    result: "bread", count_result: 6,
                     max_uses: 16, xp: 1, price_multiplier: 0.05 },
     ]),
     ("librarian", &[
-        TradeSpec { cost_a: "paper", count_a: 24, result: "emerald", count_result: 1,
+        TradeSpec { cost_a: "paper", count_a: 24, cost_b: None,
+                    result: "emerald", count_result: 1,
                     max_uses: 16, xp: 2, price_multiplier: 0.05 },
-        TradeSpec { cost_a: "emerald", count_a: 9, result: "bookshelf", count_result: 1,
+        TradeSpec { cost_a: "emerald", count_a: 9, cost_b: None,
+                    result: "bookshelf", count_result: 1,
                     max_uses: 12, xp: 1, price_multiplier: 0.05 },
     ]),
     ("cleric", &[
-        TradeSpec { cost_a: "rotten_flesh", count_a: 32, result: "emerald", count_result: 1,
+        TradeSpec { cost_a: "rotten_flesh", count_a: 32, cost_b: None,
+                    result: "emerald", count_result: 1,
                     max_uses: 16, xp: 2, price_multiplier: 0.05 },
-        TradeSpec { cost_a: "emerald", count_a: 1, result: "redstone", count_result: 2,
+        TradeSpec { cost_a: "emerald", count_a: 1, cost_b: None,
+                    result: "redstone", count_result: 2,
+                    max_uses: 12, xp: 1, price_multiplier: 0.05 },
+    ]),
+    // 26.3 `fletcher/1/gravel_and_emerald_flint.json`：10 gravel + 1 emerald
+    // -> 10 flint —— 唯一落进建模职业集合的 `additional_wants` 配方。
+    ("fletcher", &[
+        TradeSpec { cost_a: "stick", count_a: 32, cost_b: None,
+                    result: "emerald", count_result: 1,
+                    max_uses: 16, xp: 2, price_multiplier: 0.05 },
+        TradeSpec { cost_a: "emerald", count_a: 1, cost_b: None,
+                    result: "arrow", count_result: 16,
+                    max_uses: 12, xp: 1, price_multiplier: 0.05 },
+        TradeSpec { cost_a: "gravel", count_a: 10, cost_b: Some(("emerald", 1)),
+                    result: "flint", count_result: 10,
                     max_uses: 12, xp: 1, price_multiplier: 0.05 },
     ]),
 ];
@@ -312,7 +333,11 @@ pub fn profession_trades(profession: &str) -> &'static [TradeSpec] {
 pub const VILLAGER_TYPE_PLAINS: u32 = 2;
 pub fn profession_id(name: &str) -> u32 {
     match name {
-        "cleric" => 4, "farmer" => 5, "librarian" => 9, _ => 0,
+        "cleric" => 4,
+        "farmer" => 5,
+        "fletcher" => 7,
+        "librarian" => 9,
+        _ => 0,
     }
 }
 
@@ -327,8 +352,8 @@ pub fn villager_type_for_entity(_entity_id: u32) -> u32 {
 }
 
 pub fn profession_for_entity(entity_id: u32) -> &'static str {
-    match entity_id % 3 {
-        0 => "farmer", 1 => "librarian", _ => "cleric",
+    match entity_id % 4 {
+        0 => "farmer", 1 => "librarian", 2 => "cleric", _ => "fletcher",
     }
 }
 
@@ -337,7 +362,9 @@ pub fn profession_for_entity(entity_id: u32) -> &'static str {
 /// `None` = unknown / `minecraft:none` — the caller keeps its fallback.
 pub fn profession_by_name(name: &str) -> Option<&'static str> {
     let path = name.strip_prefix("minecraft:").unwrap_or(name);
-    ["farmer", "librarian", "cleric"].into_iter().find(|p| *p == path)
+    ["farmer", "librarian", "cleric", "fletcher"]
+        .into_iter()
+        .find(|p| *p == path)
 }
 
 /// E135: `VillagerData.type` registry name (`VillagerType` holder name).
@@ -367,7 +394,9 @@ pub fn encode_villager_offers(container_id: u32, profession: &str) -> Vec<u8> {
         let result = registry.id_of(t.result).unwrap_or(0) as u32;
         offers.push(crate::game_packets_extra::MerchantOfferWire {
             cost_a: (cost, t.count_a),
-            cost_b: None,
+            cost_b: t
+                .cost_b
+                .map(|(name, n)| (registry.id_of(name).unwrap_or(0) as u32, n)),
             result: (result, t.count_result),
             out_of_stock: false,
             uses: 0,
@@ -412,10 +441,15 @@ pub struct OfferState {
 }
 
 impl OfferState {
-    pub fn new(spec: &TradeSpec, cost_a: (u32, u32), result: (u32, u32)) -> Self {
+    pub fn new(
+        spec: &TradeSpec,
+        cost_a: (u32, u32),
+        cost_b: Option<(u32, u32)>,
+        result: (u32, u32),
+    ) -> Self {
         OfferState {
             cost_a,
-            cost_b: None,
+            cost_b,
             result,
             uses: 0,
             max_uses: spec.max_uses,
@@ -424,6 +458,24 @@ impl OfferState {
             price_multiplier: spec.price_multiplier,
             demand: 0,
         }
+    }
+
+    /// `MerchantOffer#satisfiedBy` (L183-191): the payment slots must hold the
+    /// right items and enough of them; with no `costB` the second slot must be
+    /// empty.
+    pub fn satisfied_by(&self, buy_a: (Option<u32>, u32), buy_b: (Option<u32>, u32)) -> bool {
+        if buy_a.0 != Some(self.cost_a.0) || buy_a.1 < self.cost_a_count() {
+            return false;
+        }
+        match self.cost_b {
+            Some((id, n)) => buy_b.0 == Some(id) && buy_b.1 >= n,
+            None => buy_b.0.is_none() || buy_b.1 == 0,
+        }
+    }
+
+    /// `MerchantOffer#assemble` = a copy of the result stack.
+    pub fn assemble(&self) -> (u32, u32) {
+        self.result
     }
 
     /// `MerchantOffer.java:91-95`。
@@ -505,6 +557,8 @@ impl MerchantState {
                 OfferState::new(
                     t,
                     (registry.id_of(t.cost_a).unwrap_or(0) as u32, t.count_a),
+                    t.cost_b
+                        .map(|(name, n)| (registry.id_of(name).unwrap_or(0) as u32, n)),
                     (registry.id_of(t.result).unwrap_or(0) as u32, t.count_result),
                 )
             })
@@ -746,6 +800,24 @@ mod tests {
         assert!(MerchantState::for_profession("nitwit").offers.is_empty());
     }
 
+    /// E136: `fletcher/1/gravel_and_emerald_flint.json` —— 10 gravel + 1
+    /// emerald -> 10 flint（带 `additional_wants`/`buyB` 的配方）。
+    #[test]
+    fn fletcher_gravel_trade_carries_the_second_cost() {
+        let m = MerchantState::for_profession("fletcher");
+        assert_eq!(m.offers.len(), 3);
+        let gravel = crate::items::item_registry().id_of("gravel").unwrap() as u32;
+        let emerald = crate::items::item_registry().id_of("emerald").unwrap() as u32;
+        let flint = crate::items::item_registry().id_of("flint").unwrap() as u32;
+        let o = m.offers[2];
+        assert_eq!(o.cost_a, (gravel, 10));
+        assert_eq!(o.cost_b, Some((emerald, 1)));
+        assert_eq!(o.result, (flint, 10));
+        assert_eq!(o.max_uses, 12);
+        assert_eq!(profession_id("fletcher"), 7);
+        assert_eq!(profession_by_name("minecraft:fletcher"), Some("fletcher"));
+    }
+
     #[test]
     fn collar_dye_maps_to_the_registry_ordinal() {
         assert_eq!(collar_dye_ordinal("red_dye"), Some(14));
@@ -819,13 +891,14 @@ mod tests {
         let spec = TradeSpec {
             cost_a: "wheat",
             count_a: 20,
+            cost_b: None,
             result: "bread",
             count_result: 1,
             max_uses: 2,
             xp: 1,
             price_multiplier: 0.05,
         };
-        let mut offer = OfferState::new(&spec, (1, 20), (2, 1));
+        let mut offer = OfferState::new(&spec, (1, 20), None, (2, 1));
         assert!(!offer.is_out_of_stock());
         assert!(offer.try_take(Some(1), 20, None, 0).is_some());
         assert!(offer.try_take(Some(1), 20, None, 0).is_some());
@@ -838,13 +911,14 @@ mod tests {
         let spec = TradeSpec {
             cost_a: "emerald",
             count_a: 1,
+            cost_b: None,
             result: "book",
             count_result: 1,
             max_uses: 12,
             xp: 2,
             price_multiplier: 0.05,
         };
-        let mut offer = OfferState::new(&spec, (1, 1), (2, 1));
+        let mut offer = OfferState::new(&spec, (1, 1), None, (2, 1));
         offer.cost_b = Some((3, 2));
         // Missing costB entirely -> refused (`satisfiedBy` requires it).
         assert_eq!(offer.try_take(Some(1), 1, None, 0), None);
@@ -861,13 +935,14 @@ mod tests {
         let spec = TradeSpec {
             cost_a: "wheat",
             count_a: 20,
+            cost_b: None,
             result: "bread",
             count_result: 1,
             max_uses: 16,
             xp: 1,
             price_multiplier: 0.05,
         };
-        let mut offer = OfferState::new(&spec, (1, 20), (2, 1));
+        let mut offer = OfferState::new(&spec, (1, 20), None, (2, 1));
         assert_eq!(offer.try_take(Some(1), 20, Some(9), 1), None,
                    "costB absent -> buyB must be empty");
         assert_eq!(offer.try_take(Some(1), 20, None, 0), Some((20, 0)));
