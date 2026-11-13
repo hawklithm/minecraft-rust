@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 pub const MOUSE_SENSITIVITY: f32 = 0.15;
 /// Vanilla standing eye height above the feet (27.3 `Player` eye offset,
 /// unchanged in 26.3; decompiled `Entity.getEyeHeight`).
-pub const EYE_HEIGHT: f64 = 1.62;
+
 
 /// Keyboard + accumulated mouse state for the current frame/tick.
 #[derive(Debug, Default, Clone)]
@@ -215,6 +215,7 @@ impl GameSession {
             forward,
             strafe,
             self.yaw,
+            self.pitch,
             self.input.jump,
             self.input.sneak,
         );
@@ -233,13 +234,14 @@ impl GameSession {
         self.ticks += 1;
     }
 
-    /// The FPS camera for the renderer: eye at feet + 1.62, looking along
-    /// the view direction. `frame.rs`'s `Camera` is eye/target based, so the
-    /// target is eye + dir.
+    /// The FPS camera for the renderer: eye at feet + the **pose** eye height
+    /// (1.62 standing / 1.27 crouching / 0.4 swimming, `Avatar.POSES`),
+    /// looking along the view direction. `frame.rs`'s `Camera` is eye/target
+    /// based, so the target is eye + dir.
     pub fn camera_eye_target(&self) -> ([f32; 3], [f32; 3]) {
         let eye = [
             self.player.position.x as f32,
-            (self.player.position.y + EYE_HEIGHT) as f32,
+            (self.player.position.y + self.player.eye_height()) as f32,
             self.player.position.z as f32,
         ];
         let dir = self.view_dir();

@@ -58,6 +58,18 @@ const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 const PLAYER_HALF_WIDTH: f64 = 0.3;
 pub const STANDING_HEIGHT: f64 = 1.8;
 pub const CROUCH_HEIGHT: f64 = 1.5;
+// Avatar.POSES（`Avatar.java:23`，26.3）：
+//   STANDING  0.6 × 1.8  eye 1.62
+//   CROUCHING 0.6 × 1.5  eye 1.27
+//   SWIMMING / FALL_FLYING / SPIN_ATTACK 0.6 × 0.6  eye 0.4
+pub const SWIMMING_HEIGHT: f64 = 0.6;
+pub const STANDING_EYE_HEIGHT: f64 = 1.62;
+pub const CROUCHING_EYE_HEIGHT: f64 = 1.27;
+pub const SWIMMING_EYE_HEIGHT: f64 = 0.4;
+/// `Entity#updateSwimming` 的起泳条件：`lookAngleY < -0.2` 用 0.085，否则 0.06
+/// （`Player#travel` L1342-1348）。
+const SWIM_TILT_STRONG: f64 = 0.085;
+const SWIM_TILT_WEAK: f64 = 0.06;
 // Air ids / fluid ids (26.3 block registry, see ledger E46/E33).
 const AIR: u32 = 0;
 const WATER: u32 = 37;
@@ -224,9 +236,31 @@ impl PlayerPhysics {
             crouching: false,
         }
     }
-    /// The player's standing bounding box.
+    /// Pose height (`Avatar.POSES`): 0.6 swimming, 1.5 crouching, 1.8 standing.
+    pub fn pose_height(&self) -> f64 {
+        if self.swimming {
+            SWIMMING_HEIGHT
+        } else if self.crouching {
+            CROUCH_HEIGHT
+        } else {
+            STANDING_HEIGHT
+        }
+    }
+
+    /// Eye height for the current pose (`Avatar.POSES`): 0.4 / 1.27 / 1.62.
+    pub fn eye_height(&self) -> f64 {
+        if self.swimming {
+            SWIMMING_EYE_HEIGHT
+        } else if self.crouching {
+            CROUCHING_EYE_HEIGHT
+        } else {
+            STANDING_EYE_HEIGHT
+        }
+    }
+
+    /// The player's bounding box for the current pose.
     pub fn bounding_box(&self) -> Aabb {
-        Aabb::player(self.position, STANDING_HEIGHT)
+        Aabb::player(self.position, self.pose_height())
     }
 }
 
@@ -559,10 +593,12 @@ pub fn tick(
     forward: f32,
     strafe: f32,
     yaw: f32,
+    pitch: f32,
     jump_held: bool,
     sneak_held: bool,
 ) {
-    p.under_water = p.eyes_in_water();
+    // Input flags first: the pose drives water state / eye height this tick.
+    p.crouching = sneak_held && !p.flying();
     p.update_water_state(world);
     if p.no_jump_delay > 0 {
         p.no_jump_delay -= 1;
@@ -579,48 +615,88 @@ pub fn tick(
     } else {
         p.no_jump_delay = 0;
     }
+    // `Player#travel` L1342-1348：游泳时把垂直速度拉向视线方向。
+    if p.swimming {
+        let look_y = -((pitch * DEG_TO_RAD).sin()) as f64;
+        let multiplier = if look_y < -0.2 {
+            SWIM_TILT_STRONG
+        } else {
+            SWIM_TILT_WEAK
+        };
+        let head_y = (p.position.y + 1.0 - 0.1).floor() as i32;
+        let fluid_above = matches!(
+            world.block(
+                p.position.x.floor() as i32,
+                head_y,
+                p.position.z.floor() as i32
+            ),
+            Some(WATER) | Some(LAVA)
+        );
+        if look_y <= 0.0 || jump_held || fluid_above {
+            p.velocity.y += (look_y - p.velocity.y) * multiplier;
+        }
+    }
     if p.in_water {
         tick_water(p, world, forward, strafe, sin, cos);
     } else {
         tick_land(p, world, forward, strafe, sin, cos);
     }
-    p.crouching = sneak_held && !p.flying();
 }
 
 impl PlayerPhysics {
-    /// Fluid check at the eyes (feet + eye height, standing 1.62 / crouch 1.5).
-    pub fn eyes_in_water(&self) -> bool {
+    /// `Entity#isUnderWater` = `isEyeInFluid(WATER)` (`Player#updateIsUnderwater`
+    /// L307-309): the eye block, at the **pose** eye height.
+    pub fn eyes_in_water(&self, world: &World) -> bool {
         let x = self.position.x.floor() as i32;
-        let eye_y = (self.position.y + if self.crouching { 1.5 } else { 1.62 }).floor() as i32;
+        let eye_y = (self.position.y + self.eye_height()).floor() as i32;
         let z = self.position.z.floor() as i32;
-        matches!(self.world_block(x, eye_y, z), Some(WATER) | Some(LAVA))
+        matches!(world.block(x, eye_y, z), Some(WATER))
     }
+
+    /// `Entity#updateFluidInteraction` + `Entity#updateSwimming`
+    /// (Entity.java L1667-1673):
+    ///
+    /// ```text
+    /// swimming = isSwimming()
+    ///     ? sprinting && inWater && !passenger
+    ///     : sprinting && underWater && feetBlock is water
+    /// ```
+    ///
+    /// `in_water` here still covers lava (this client uses one travel path);
+    /// the swim flag uses water only, like vanilla.
     pub fn update_water_state(&mut self, world: &World) {
-        self.in_water = feet_is_fluid(self, world);
-        self.swimming = self.in_water && !self.under_water && !self.crouching;
+        let feet_water = feet_is_water(self, world);
+        self.in_water = feet_water || feet_is_lava(self, world);
+        self.under_water = self.eyes_in_water(world);
+        self.swimming = if self.swimming {
+            self.sprinting && self.in_water
+        } else {
+            self.sprinting && self.under_water && feet_water
+        };
     }
+    /// `Entity#getFluidHeight` reduced to "the feet cell is a fluid" (boundary:
+    /// no per-block fluid height, so it is 1.0 or 0.0).
     pub fn fluid_height(&self) -> f64 {
         if self.in_water { 1.0 } else { 0.0 }
     }
     pub fn flying(&self) -> bool {
         false // creative/spectator flight not modeled (boundary)
     }
-    /// Helper for eyes_in_water (no world stored, so a separate path).
-    #[inline]
-    fn world_block(&self, _x: i32, _y: i32, _z: i32) -> Option<u32> {
-        // Placeholder: eyes_in_water is not used by tick (it reads
-        // update_water_state's in_water instead); kept for the public API.
-        None
-    }
 }
 
-/// Direct world fluid check used by update_water_state: true if the block at
-/// the player's feet is water/lava.
-fn feet_is_fluid(p: &PlayerPhysics, world: &World) -> bool {
+/// Fluid check at the player's feet.
+fn feet_is_water(p: &PlayerPhysics, world: &World) -> bool {
     let x = p.position.x.floor() as i32;
     let y = p.position.y.floor() as i32;
     let z = p.position.z.floor() as i32;
-    matches!(world.block(x, y, z), Some(WATER) | Some(LAVA))
+    matches!(world.block(x, y, z), Some(WATER))
+}
+
+fn feet_is_lava(p: &PlayerPhysics, world: &World) -> bool {
+    let x = p.position.x.floor() as i32;
+    let y = p.position.y.floor() as i32;
+    let z = p.position.z.floor() as i32;
+    matches!(world.block(x, y, z), Some(LAVA))
 }
 
 #[cfg(test)]
@@ -641,6 +717,110 @@ mod tests {
                         for x in 0..16usize {
                             blocks[((local << 4) | z) << 4 | x] = block_id;
                         }
+                    }
+                }
+            }
+            sections.push(SectionData { blocks, biomes: vec![0u32; 64] });
+        }
+        world.insert_chunk(ChunkData {
+            x: 0,
+            z: 0,
+            sections,
+            heightmaps: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
+        });
+        world
+    }
+
+    /// E138：`Avatar.POSES`（`Avatar.java:23`）的三种玩家姿态。
+    #[test]
+    fn pose_eye_heights_match_avatar() {
+        let mut p = PlayerPhysics::new(Vec3::new(0.0, 64.0, 0.0));
+        assert!((p.eye_height() - 1.62).abs() < 1e-9);
+        assert!((p.pose_height() - 1.8).abs() < 1e-9);
+        p.crouching = true;
+        assert!((p.eye_height() - 1.27).abs() < 1e-9, "CROUCHING eye");
+        assert!((p.pose_height() - 1.5).abs() < 1e-9, "CROUCHING height");
+        p.crouching = false;
+        p.swimming = true;
+        assert!((p.eye_height() - 0.4).abs() < 1e-9, "SWIMMING eye");
+        assert!((p.pose_height() - 0.6).abs() < 1e-9, "SWIMMING height");
+        // The swimming hitbox is 0.6 high, so the player fists under 1-block gaps.
+        assert!((p.bounding_box().max.y - p.position.y - 0.6).abs() < 1e-9);
+    }
+
+    /// E138：`Entity#updateSwimming`（Entity.java L1667-1673）—— 起泳需要
+    /// 冲刺 + 眼睛在水下 + 脚下是水；已经在游泳时只要停止冲刺就退出。
+    #[test]
+    fn swim_flag_requires_sprint_and_eyes_underwater() {
+        let deep = water_world(64, 67);
+        let mut p = PlayerPhysics::new(Vec3::new(8.0, 64.0, 8.0));
+        assert!(!p.swimming, "not sprinting -> not swimming");
+        p.sprinting = true;
+        p.update_water_state(&deep);
+        assert!(p.in_water && p.under_water);
+        assert!(p.swimming, "sprint + underwater starts swimming");
+        p.sprinting = false;
+        p.update_water_state(&deep);
+        assert!(!p.swimming, "stop sprinting -> stop swimming");
+
+        // Feet in water but the eyes are above the surface.
+        let shallow = water_world(64, 65);
+        let mut s = PlayerPhysics::new(Vec3::new(8.0, 64.0, 8.0));
+        s.sprinting = true;
+        s.update_water_state(&shallow);
+        assert!(s.in_water);
+        assert!(!s.under_water, "eyes above the surface");
+        assert!(!s.swimming, "underwater is required to start swimming");
+    }
+
+    /// E138：`Player#travel` L1342-1348 —— 游泳时视角向下会把垂直速度拉下去，
+    /// 向上则拉上去。
+    #[test]
+    fn swimming_pulls_vertical_velocity_towards_the_look_direction() {
+        let world = water_world(64, 67);
+        let mut down = PlayerPhysics::new(Vec3::new(8.0, 64.0, 8.0));
+        down.sprinting = true;
+        tick(&mut down, &world, 0.0, 0.0, 0.0, 45.0, false, false);
+        let mut up = PlayerPhysics::new(Vec3::new(8.0, 64.0, 8.0));
+        up.sprinting = true;
+        tick(&mut up, &world, 0.0, 0.0, 0.0, -45.0, false, false);
+        assert!(down.swimming && up.swimming);
+        assert!(
+            down.velocity.y < up.velocity.y,
+            "looking down must sink faster: down={} up={}",
+            down.velocity.y,
+            up.velocity.y
+        );
+    }
+
+    /// Stone below `water_bottom`, water in `[water_bottom, water_top)`, air above.
+    fn water_world(water_bottom: i32, water_top: i32) -> World {
+        let mut world = World::new();
+        let mut sections = Vec::with_capacity(24);
+        for si in 0..24usize {
+            let y0 = -64 + si as i32 * 16;
+            let mut blocks = vec![0u32; 4096];
+            for local in 0..16usize {
+                let y = y0 + local as i32;
+                let id = if y < water_bottom {
+                    1 // stone
+                } else if y < water_top {
+                    WATER
+                } else {
+                    AIR
+                };
+                if id == AIR {
+                    continue;
+                }
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        blocks[((local << 4) | z) << 4 | x] = id;
                     }
                 }
             }
@@ -707,7 +887,7 @@ mod tests {
         // player moves fast; keep it to 3 ticks so it never reaches the chunk
         // edge at z=15, where world.block returns None and reads as air.)
         for _ in 0..3 {
-            tick(&mut p, &world, 1.0, 0.0, 0.0, false, false);
+            tick(&mut p, &world, 1.0, 0.0, 0.0, 0.0, false, false);
             z = p.position.z;
             assert!(p.position.y >= 63.999, "sank: y={}", p.position.y);
         }
@@ -723,7 +903,7 @@ mod tests {
         p.on_ground = true;
         let mut peak = f64::MIN;
         for t in 0..40usize {
-            tick(&mut p, &world, 0.0, 0.0, 0.0, t < 1, false);
+            tick(&mut p, &world, 0.0, 0.0, 0.0, 0.0, t < 1, false);
             peak = peak.max(p.position.y);
         }
         assert!(peak > 64.0, "jump did not rise: peak={}", peak);
@@ -741,7 +921,7 @@ mod tests {
         // first tick with vy=0 does not move; gravity accumulates over ticks.
         let y0 = p.position.y;
         for _ in 0..5 {
-            tick(&mut p, &world, 0.0, 0.0, 0.0, false, false);
+            tick(&mut p, &world, 0.0, 0.0, 0.0, 0.0, false, false);
         }
         assert!(p.velocity.y < 0.0, "gravity did not build a fall velocity");
         assert!(p.position.y < y0, "did not fall over 5 ticks");
