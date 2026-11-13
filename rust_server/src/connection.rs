@@ -887,6 +887,8 @@ async fn configuration_stage(
     // trigger — `tick_world_at` catches up in steps of up to 4, so a
     // `game_time % N == 0` window can be stepped straight over.
     let mut last_keep_alive = std::time::Instant::now();
+    // E141: CB 30 `debug_sample`（TICK_TIME）的 1 s 采样计时。
+    let mut last_debug_sample = std::time::Instant::now();
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -980,6 +982,30 @@ async fn configuration_stage(
                     world.tick_projectiles_at(std::time::Instant::now())
                 };
                 send_projectile_outcome(conn, &projectile_outcome).await;
+                // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
+                // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
+                // 计划任务 / 空闲）。本服只测得完整 tick 的墙钟，另两维固定 0，
+                // 空闲 = 50 ms 预算的余量。
+                if last_debug_sample.elapsed().as_millis() >= 1000 {
+                    let elapsed = last_debug_sample.elapsed();
+                    last_debug_sample = std::time::Instant::now();
+                    let subscribed = {
+                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.debug_subscribed(
+                            player_key,
+                            crate::debug_sub::SUB_DEDICATED_SERVER_TICK_TIME,
+                        )
+                    };
+                    if subscribed {
+                        let full = (elapsed.as_nanos() as i64) / 20;
+                        let idle = (50_000_000i64 - full).max(0);
+                        let sample = [full, full, 0, idle];
+                        let payload = crate::debug_sub::encode_debug_sample(&sample, 0);
+                        let _ = conn
+                            .write_packet_plain(crate::game_packets_data::CB_DEBUG_SAMPLE, &payload)
+                            .await;
+                    }
+                }
                 // S5 (E59): scheduled redstone ticks. POWER-only changes are
                 // reported as CB 9 with the unchanged block id (S2 lesson).
                 let redstone_outcome = {
@@ -1240,6 +1266,17 @@ async fn configuration_stage(
                     w.take_client_packets()
                 };
                 for (packet_id, payload) in queued {
+                    let _ = conn.write_packet_plain(packet_id, &payload).await;
+                }
+                // E141: debug 订阅包——只把本连接订阅了的 subscription 发出去。
+                let debug_packets = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let all = w.take_debug_packets();
+                    all.into_iter()
+                        .filter(|(sub, _, _)| w.debug_subscribed(player_key, *sub))
+                        .collect::<Vec<_>>()
+                };
+                for (_sub, packet_id, payload) in debug_packets {
                     let _ = conn.write_packet_plain(packet_id, &payload).await;
                 }
                 // E107/E108: keep-alive every ~5 s of wall clock. The vanilla
@@ -2202,6 +2239,14 @@ async fn configuration_stage(
                     let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &answer).await;
                 }
             }
+            Ok(Ok(Some((SB_DEBUG_SUBSCRIPTION_REQUEST, payload)))) if game_entered => {
+                // E141: debug 订阅请求（SB 23）→ 保存集合并补发当前值
+                // （vanilla `startTrackingChunk` / `startTrackingEntity`）。
+                let subs = crate::debug_sub::decode_subscription_request(&payload);
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                w.set_debug_subscriptions(player_key, subs);
+                w.queue_initial_debug_values(player_key);
+            }
             Ok(Ok(Some((id, _)))) => {
                 // E78: 未知/暂不实现的入站包——静默收下（T2 的关键：原版客户端
                 // 会发很多我们还没实现的包，绝不能断连），但计数供诊断。
@@ -3007,6 +3052,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
         | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
         | "shoot" | "arrows"
+        | "debug"
         | "tame" | "baby" | "trade" | "select_trade"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
@@ -3603,6 +3649,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     if path == "villager" {
                         w.villager_profession(id);
                     }
+                    // E141: 订阅了 `brains` 的玩家在实体生成时收到一条调试值。
+                    w.queue_entity_debug_values(id);
                     let hp = w.mob_health(id).unwrap_or(0.0);
                     lines.push(format!("spawned {path} id {id} hp {hp:.1} at {:.1} {:.1} {:.1}",
                         base.0 + dx, base.1 + dy, base.2 + dz));
@@ -3677,6 +3725,51 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         lines.push("arrows".to_string());
                     } else {
                         lines.push(format!("arrows {}", entries.join(" ")));
+                    }
+                }
+                "debug" => {
+                    // E141 debug：`debug [sub <name...>|unsub|subs]` —— 与 SB 23
+                    // 完全相同的订阅集合，方便 RCON 侧调试。
+                    use crate::debug_sub::{id_of, name_of, SUBSCRIPTIONS};
+                    match parts.get(1).copied() {
+                        Some("sub") => {
+                            let mut subs = w
+                                .debug_subscriptions
+                                .get(&keys[0])
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut added = Vec::new();
+                            for name in &parts[2..] {
+                                match id_of(name) {
+                                    Some(id) => {
+                                        subs.insert(id);
+                                        added.push(*name);
+                                    }
+                                    None => lines.push(format!("unknown subscription {name}")),
+                                }
+                            }
+                            w.set_debug_subscriptions(keys[0], subs);
+                            w.queue_initial_debug_values(keys[0]);
+                            lines.push(format!("debug subscribed {}", added.join(",")));
+                        }
+                        Some("unsub") | Some("clear") => {
+                            w.set_debug_subscriptions(keys[0], Default::default());
+                            lines.push("debug subscriptions cleared".to_string());
+                        }
+                        _ => {
+                            let subs = w
+                                .debug_subscriptions
+                                .get(&keys[0])
+                                .cloned()
+                                .unwrap_or_default();
+                            let names: Vec<&str> =
+                                subs.iter().filter_map(|id| name_of(*id)).collect();
+                            lines.push(format!(
+                                "debug subs [{}] ({} registered)",
+                                names.join(","),
+                                SUBSCRIPTIONS.len()
+                            ));
+                        }
                     }
                 }
                 "mobhurt" => {

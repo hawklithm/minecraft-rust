@@ -889,6 +889,11 @@ pub struct BlockWorld {
     pub projectiles: std::collections::BTreeMap<u32, crate::projectile::Arrow>,
     /// E140: 本 tick 新生成、等待连接层发 CB 2 的箭。
     pub pending_arrow_spawns: Vec<u32>,
+    /// E141: 每个玩家的 debug 订阅集合（`ServerBoundDebugSubscriptionRequest`）。
+    pub debug_subscriptions: std::collections::BTreeMap<u64, std::collections::BTreeSet<u32>>,
+    /// E141: 等待连接层按订阅者过滤发送的 debug 包
+    /// `(subscription id, packet id, payload)`。
+    pub pending_debug: Vec<(u32, u32, Vec<u8>)>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -975,6 +980,8 @@ impl BlockWorld {
             merchant_slots: std::collections::BTreeMap::new(),
             projectiles: std::collections::BTreeMap::new(),
             pending_arrow_spawns: Vec::new(),
+            debug_subscriptions: std::collections::BTreeMap::new(),
+            pending_debug: Vec::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }
@@ -2902,6 +2909,33 @@ impl BlockWorld {
         ];
         let new_state = crate::state_props::state_id_or_default(id, &props);
         self.store_connection_state(pos, id, current, new_state);
+        // E141: `ExperimentalRedstoneWireEvaluator#causeNeighborUpdates` 的
+        // debug 分支 —— 形状变化时发 `redstone_wire_orientations`（BlockPos +
+        // `Orientation` index）。vanilla 用"incoming orientation"的 front；本服
+        // 取第一个仍连接的边（north→south→west→east），up 恒为 UP、sideBias 恒为 LEFT。
+        if new_state != current && self.has_debug_subscriber(crate::debug_sub::SUB_REDSTONE_WIRE_ORIENTATIONS) {
+            let front = ["north", "south", "west", "east"]
+                .iter()
+                .enumerate()
+                .find(|(i, _)| sides[*i] != "none")
+                .map(|(_, d)| *d)
+                .unwrap_or("north");
+            let mut value = Vec::new();
+            crate::protocol::write_varint(
+                &mut value,
+                crate::debug_sub::wire_orientation_index(front),
+            );
+            let payload = crate::debug_sub::encode_block_value(
+                pos,
+                crate::debug_sub::SUB_REDSTONE_WIRE_ORIENTATIONS,
+                Some(&value),
+            );
+            self.queue_debug(
+                crate::debug_sub::SUB_REDSTONE_WIRE_ORIENTATIONS,
+                crate::game_packets_data::CB_DEBUG_BLOCK_VALUE,
+                payload,
+            );
+        }
     }
 
     /// otherwise the default state plus the out-of-band crop `age` (E96).
@@ -3336,6 +3370,20 @@ impl BlockWorld {
     /// `LiquidBlock.neighborChanged` / `updateShape` (schedule a fluid tick) and
     /// `LiquidBlock.shouldSpreadLiquid` (the lava + water conversions).
     pub fn notify_block_change(&mut self, pos: Pos) {
+        // E141: `ServerLevel.tick` 的 debug listener —— 每次邻居更新广播一条
+        // `neighbor_updates`（`DebugSubscription.Event`，值就是更新的方块坐标）。
+        if self.has_debug_subscriber(crate::debug_sub::SUB_NEIGHBOR_UPDATES) {
+            let value = crate::debug_sub::pack_block_pos(pos).to_be_bytes();
+            let payload = crate::debug_sub::encode_event(
+                crate::debug_sub::SUB_NEIGHBOR_UPDATES,
+                &value,
+            );
+            self.queue_debug(
+                crate::debug_sub::SUB_NEIGHBOR_UPDATES,
+                crate::game_packets_data::CB_DEBUG_EVENT,
+                payload,
+            );
+        }
         use crate::fluid_dynamics::{offset, Dir};
         self.apply_lava_water_interaction(pos);
         let mut due: Vec<(Pos, crate::fluids::FluidKind)> = Vec::new();
