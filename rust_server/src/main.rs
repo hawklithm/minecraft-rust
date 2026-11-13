@@ -31,6 +31,7 @@ mod mob_spawn;
 mod mob_ai;
 mod projectile;
 mod debug_sub;
+mod waypoint;
 mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;

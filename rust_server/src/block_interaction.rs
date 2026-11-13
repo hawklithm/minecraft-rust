@@ -894,6 +894,11 @@ pub struct BlockWorld {
     /// E141: 等待连接层按订阅者过滤发送的 debug 包
     /// `(subscription id, packet id, payload)`。
     pub pending_debug: Vec<(u32, u32, Vec<u8>)>,
+    /// E142: `GameRules.LOCATOR_BAR`（默认 true）。
+    pub locator_bar: bool,
+    /// E142: 已发给每个接收者的航点状态 `(receiver, source) -> 上次值`。
+    pub waypoint_state:
+        std::collections::BTreeMap<(u64, u64), crate::waypoint::SentWaypoint>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -982,6 +987,8 @@ impl BlockWorld {
             pending_arrow_spawns: Vec::new(),
             debug_subscriptions: std::collections::BTreeMap::new(),
             pending_debug: Vec::new(),
+            locator_bar: true,
+            waypoint_state: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }

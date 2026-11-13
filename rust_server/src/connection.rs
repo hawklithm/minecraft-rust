@@ -735,14 +735,23 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
     let player_key = player_key(&name);
     // E127: 记住登录玩家的真实 UUID（驯服 owner metadata 要写回 16 字节）。
+    // E142: 新会话的客户端没有旧航点，清掉上一会话的航点同步状态。
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.player_uuids.insert(player_key, profile_uuid);
+        world.clear_waypoints_for(player_key);
     }
-    configuration_stage(conn, state.clone(), player_key, &name).await?;
+    let result = configuration_stage(conn, state.clone(), player_key, &name).await;
+    // E142: `ServerWaypointManager.removePlayer` —— 断线后其他客户端收到
+    // UNTRACK；本连接作为接收者的航点状态一并清理。
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.remove_player_pos(player_key);
+        world.clear_waypoints_for(player_key);
+    }
     // Connection dropped: PlayerList.disconnect.
     state.remove_player(&name);
-    Ok(())
+    result
 }
 
 /// ServerConfigurationPacketListenerImpl.startConfiguration (L65-78) approximation.
@@ -982,6 +991,16 @@ async fn configuration_stage(
                     world.tick_projectiles_at(std::time::Instant::now())
                 };
                 send_projectile_outcome(conn, &projectile_outcome).await;
+                // E142: 航点（CB 141）—— 其他玩家的 locator bar 标记。
+                let waypoint_payloads = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.sync_waypoints_for(player_key)
+                };
+                for payload in waypoint_payloads {
+                    let _ = conn
+                        .write_packet_plain(crate::game_packets_data::CB_WAYPOINT, &payload)
+                        .await;
+                }
                 // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
                 // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
                 // 计划任务 / 空闲）。本服只测得完整 tick 的墙钟，另两维固定 0，
@@ -3524,6 +3543,14 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             w.natural_regen,
                             w.difficulty.name()
                         )),
+                        // E142: `GameRules.LOCATOR_BAR`（CB 141 的总开关）。
+                        ("locatorBar" | "locator_bar", Some(on)) => {
+                            w.locator_bar = on;
+                            lines.push(format!("locatorBar = {on}"));
+                        }
+                        ("locatorBar" | "locator_bar", None) => {
+                            lines.push(format!("locatorBar = {}", w.locator_bar));
+                        }
                         _ => lines.push(format!("unknown gamerule: {name}")),
                     }
                 }
