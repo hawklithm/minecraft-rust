@@ -120,14 +120,42 @@ pub fn base_state(block_id: u32) -> Option<u32> {
         .copied()
 }
 
-/// `(block, props)` → wire state id. `props` must cover **every** property of
-/// the block; otherwise the default state is used (`state_of(block)`).
+/// `(block, props)` -> wire state id. Properties missing from `props` are
+/// filled from the block's **default** state, so a partial list like
+/// `oak_fence[north=true,south=true]` still resolves — matching vanilla's
+/// `BlockState#setValue`, where you name only what you change.
+///
+/// Returns `None` when the block has no property table, when a supplied
+/// property name does not exist on the block, or when a supplied value is not
+/// one of that property's allowed values.
 pub fn state_id(block_id: u32, props: &[(&str, &str)]) -> Option<u32> {
     let def = block_props(block_id)?;
-    if def.props.len() != props.len() {
-        return None;
+    // Defaults for every declared property, in declaration order.
+    let defaults: Vec<(&'static str, &'static str)> =
+        state_values(crate::block_states::state_of(block_id))
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+    // Reject property names the block does not have.
+    for (n, _) in props {
+        if !def.props.iter().any(|(dn, _)| dn == n) {
+            return None;
+        }
     }
-    let index = prop_index(def, props)?;
+    // Same cartesian fold as `prop_index`, but with per-property fallback.
+    let mut index = 0u32;
+    for (name, values) in def.props.iter() {
+        let value: &str = match props.iter().find(|(n, _)| *n == *name) {
+            Some((_, v)) => {
+                if !values.contains(v) {
+                    return None;
+                }
+                v
+            }
+            None => *defaults.iter().find(|(n, _)| *n == *name).map(|(_, v)| v)?,
+        };
+        let pos = values.iter().position(|v| *v == value)? as u32;
+        index = index * values.len() as u32 + pos;
+    }
     Some(base_state(block_id)? + index)
 }
 
@@ -239,13 +267,50 @@ mod tests {
     }
 
     #[test]
-    fn bad_props_fall_back_to_the_default_state() {
+    fn missing_props_are_filled_from_the_default_state() {
         let b = wall_torch();
         let dflt = crate::block_states::state_of(b);
-        // Missing property, unknown value, partial list -> default.
-        assert_eq!(state_id(b, &[]), None);
+        // An empty list resolves to the default state (every prop defaulted).
+        assert_eq!(state_id(b, &[]), Some(dflt));
+        // A bad *value* is still rejected, and `_or_default` falls back.
+        assert_eq!(state_id(b, &[("facing", "up")]), None);
         assert_eq!(state_id_or_default(b, &[("facing", "up")]), dflt);
+        // A bogus *name* is rejected too.
+        assert_eq!(state_id(b, &[("bogus", "north")]), None);
         assert_eq!(state_id_or_default(b, &[("bogus", "north")]), dflt);
+    }
+
+    /// E133: a partial list must resolve to the state it describes, not fall
+    /// back to the default. This is what made fences lose their arms:
+    /// `oak_fence[north=true,south=true,east=false,west=false]` names 4 of the
+    /// 5 properties, so the old `props.len() == def.props.len()` check failed.
+    #[test]
+    fn partial_prop_lists_resolve_instead_of_falling_back() {
+        let fence = crate::worldgen::block_id("oak_fence").expect("oak_fence");
+        let dflt = crate::block_states::state_of(fence);
+
+        let none = state_id(fence, &[
+            ("north", "false"), ("south", "false"),
+            ("east", "false"), ("west", "false"),
+        ]).expect("all-false fence");
+        assert_eq!(none, dflt, "all-false is the default state");
+
+        let ns = state_id(fence, &[("north", "true"), ("south", "true")])
+            .expect("north+south fence");
+        assert_ne!(ns, dflt, "a partial list must not fall back");
+        let (_, pairs) = state_values(ns).expect("props of the resolved state");
+        assert!(pairs.contains(&("north", "true")), "{pairs:?}");
+        assert!(pairs.contains(&("south", "true")), "{pairs:?}");
+        assert!(pairs.contains(&("east", "false")), "{pairs:?}");
+        // `waterlogged` was not supplied, so it must come from the default.
+        assert!(pairs.contains(&("waterlogged", "false")), "{pairs:?}");
+
+        // Four-way connection differs from the two-way one.
+        let all = state_id(fence, &[
+            ("north", "true"), ("south", "true"),
+            ("east", "true"), ("west", "true"),
+        ]).expect("four-way fence");
+        assert_ne!(all, ns, "four-way must differ from two-way");
     }
 
     #[test]

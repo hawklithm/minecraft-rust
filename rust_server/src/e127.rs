@@ -332,6 +332,19 @@ pub fn profession_for_entity(entity_id: u32) -> &'static str {
     }
 }
 
+/// E135: reverse of [`profession_id`] for the modelled professions.
+///
+/// `None` = unknown / `minecraft:none` — the caller keeps its fallback.
+pub fn profession_by_name(name: &str) -> Option<&'static str> {
+    let path = name.strip_prefix("minecraft:").unwrap_or(name);
+    ["farmer", "librarian", "cleric"].into_iter().find(|p| *p == path)
+}
+
+/// E135: `VillagerData.type` registry name (`VillagerType` holder name).
+pub fn villager_type_name(_entity_id: u32) -> &'static str {
+    "minecraft:plains"
+}
+
 /// CB 60 `open_screen` 的 merchant 分支（menu type 19）。
 /// `encode_open_screen` 只支持 Chest/Hopper，这里按同一 wire 写标题。
 pub fn encode_open_merchant_screen(container_id: u32) -> Vec<u8> {

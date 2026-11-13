@@ -1870,8 +1870,7 @@ async fn configuration_stage(
                             // `Merchant#openTradingScreen`: CB 60 open_screen
                             // -> CB 101 villager data -> CB 53 merchant_offers.
                             let container = w.open_merchant_menu(player_key, eid);
-                            let profession = w.villager_professions.get(&eid).copied()
-                                .unwrap_or_else(|| crate::e127::profession_for_entity(eid));
+                            let profession = w.villager_profession(eid);
                             let (level, xp) = {
                                 let m = w.open_merchant(eid, profession);
                                 (m.villager_level, m.villager_xp)
@@ -1903,8 +1902,7 @@ async fn configuration_stage(
                             ));
                         }
                         if !is_baby {
-                            let profession = w.villager_professions.get(&eid).copied()
-                                .unwrap_or_else(|| crate::e127::profession_for_entity(eid));
+                            let profession = w.villager_profession(eid);
                             let container = 1u32;
                             // vanilla 顺序：CB 60 open_screen → CB 53 merchant_offers
                             w.pending_client_packets.push((
@@ -3041,8 +3039,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 lines.push("trade: no open merchant".into());
                                 return lines.join("\n");
                             };
-                            let profession = w.villager_professions.get(&villager).copied()
-                                .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
+                            let profession = w.villager_profession(villager);
                             let (level, xp, rows) = {
                                 let m = w.open_merchant(villager, profession);
                                 let rows: Vec<(u32, u32, u32, u32, i32, u32, bool)> = m
@@ -3428,6 +3425,11 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             age: 0,
                         },
                     );
+                    // E135: materialise the profession now (`VillagerData`), so
+                    // it is real state from this point on.
+                    if path == "villager" {
+                        w.villager_profession(id);
+                    }
                     let hp = w.mob_health(id).unwrap_or(0.0);
                     lines.push(format!("spawned {path} id {id} hp {hp:.1} at {:.1} {:.1} {:.1}",
                         base.0 + dx, base.1 + dy, base.2 + dz));
@@ -5233,6 +5235,54 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             }
             format!("invclear {} player(s)", keys.len())
         }
+        "stateid" => {
+            // `stateid <x> <y> <z>` - the wire state id at a position plus its
+            // property list (probe surface for client/server id agreement).
+            let nums: Vec<i32> = parts
+                .iter()
+                .skip(1)
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if nums.len() < 3 {
+                return "usage: stateid <x> <y> <z>".into();
+            }
+            let pos = (nums[0], nums[1], nums[2]);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(id) = w.block(pos) else {
+                return format!("stateid: no chunk at {pos:?}");
+            };
+            let sid = w.state_at(pos);
+            let name = crate::worldgen::block_name(id);
+            let props = crate::state_props::state_values(sid)
+                .map(|(_, v)| {
+                    v.iter()
+                        .map(|(k, val)| format!("{k}={val}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            format!("stateid {sid} block {name} props [{props}]")
+        }
+        "villager" => {
+            // E135: `villager <id>` — the persisted `VillagerData` / `Xp` /
+            // `Offers` readback (probe surface for the restart round trip).
+            let Some(id) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                return "usage: villager <id>".into();
+            };
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.mob_path(id) != Some("villager") {
+                return format!("villager: no villager with id {id}");
+            }
+            let profession = w.villager_profession(id);
+            let m = w.open_merchant(id, profession);
+            format!(
+                "villager {id} profession {profession} level {} xp {} offers {}",
+                m.villager_level,
+                m.villager_xp,
+                m.offers.len()
+            )
+        }
+
         "help" => "Available commands: list, say, stop, sim, help".into(),
         _ => format!("Unknown command: {}", head),
     }

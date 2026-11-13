@@ -421,6 +421,213 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// E135: villager entity NBT (`villagers.dat`)
+// ---------------------------------------------------------------------------
+
+/// One `MerchantOffer` in the vanilla `Offers.Recipes` list.
+///
+/// `MerchantOffer.CODEC` (MerchantOffer.java L13-37): `buy` / `sell` are
+/// `ItemCost` (`{id, count}`), `buyB` is optional, and the runtime counters are
+/// lenient-optional with the vanilla defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredOffer {
+    pub cost_a: (u32, u32),
+    pub cost_b: Option<(u32, u32)>,
+    pub result: (u32, u32),
+    pub uses: u32,
+    pub max_uses: u32,
+    pub reward_exp: bool,
+    pub special_price: i32,
+    pub demand: i32,
+    pub price_multiplier: f32,
+    pub xp: u32,
+}
+
+/// The persisted slice of a villager entity.
+///
+/// Vanilla keys (verified against the decompiled tree):
+///  - `Entity`: `id`, `Pos`, `Health`
+///  - `AgeableMob`: `Age`
+///  - `Villager#addAdditionalSaveData` (L413-423): `VillagerData`
+///    (`VillagerData.CODEC` L29-43: `type` / `profession` / `level`), `Xp`
+///  - `AbstractVillager#addAdditionalSaveData` (L173-179): `Offers`
+///    (`MerchantOffers.CODEC` L15: `{Recipes:[...]}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredVillager {
+    /// Runtime entity id. **Not serialized**: vanilla also assigns fresh ids
+    /// when a chunk's `Entities` list is loaded. `0` = unassigned (load path).
+    pub id: u32,
+    pub pos: (f64, f64, f64),
+    pub health: f32,
+    pub age: i32,
+    pub villager_type: String,
+    pub profession: String,
+    pub level: u32,
+    pub xp: u32,
+    /// `None` = the offers were never materialised (vanilla writes `Offers`
+    /// only when `this.offers != null`).
+    pub offers: Option<Vec<StoredOffer>>,
+}
+
+fn item_name(id: u32) -> String {
+    let path = crate::items::item_registry()
+        .name_of(id as usize)
+        .unwrap_or("air");
+    format!("minecraft:{path}")
+}
+
+fn item_id(name: &str) -> u32 {
+    let path = name.split(':').nth(1).unwrap_or(name);
+    crate::items::item_registry().id_of(path).unwrap_or(0) as u32
+}
+
+fn item_cost_nbt(item: (u32, u32)) -> Compound {
+    let mut c = Compound::new();
+    c.put_string("id", &item_name(item.0));
+    c.put_int("count", item.1 as i32);
+    c
+}
+
+fn item_cost_from_nbt(c: &Compound) -> Option<(u32, u32)> {
+    let name = c.get_string("id")?;
+    let count = int_or(c, "count", 1).max(0) as u32;
+    Some((item_id(name), count))
+}
+
+/// `Villager#addAdditionalSaveData` + `AbstractVillager#addAdditionalSaveData`
+/// for one entity.
+pub fn villager_to_nbt(v: &StoredVillager) -> Compound {
+    let mut root = Compound::new();
+    root.put_string("id", "minecraft:villager");
+    root.put_list("Pos", vec![
+        Tag::Double(v.pos.0),
+        Tag::Double(v.pos.1),
+        Tag::Double(v.pos.2),
+    ]);
+    root.put_float("Health", v.health);
+    root.put_int("Age", v.age);
+    let mut data = Compound::new();
+    data.put_string("type", &v.villager_type);
+    data.put_string("profession", &v.profession);
+    data.put_int("level", v.level as i32);
+    root.put_compound("VillagerData", data);
+    root.put_int("Xp", v.xp as i32);
+    if let Some(offers) = &v.offers {
+        let mut recipes = Vec::with_capacity(offers.len());
+        for o in offers {
+            let mut recipe = Compound::new();
+            recipe.put_compound("buy", item_cost_nbt(o.cost_a));
+            if let Some(cost_b) = o.cost_b {
+                recipe.put_compound("buyB", item_cost_nbt(cost_b));
+            }
+            // `sell` is an `ItemStack` (`{id, count}` only; no components).
+            let mut sell = Compound::new();
+            sell.put_string("id", &item_name(o.result.0));
+            sell.put_int("count", o.result.1 as i32);
+            recipe.put_compound("sell", sell);
+            recipe.put_int("uses", o.uses as i32);
+            recipe.put_int("maxUses", o.max_uses as i32);
+            recipe.put_bool("rewardExp", o.reward_exp);
+            recipe.put_int("specialPrice", o.special_price);
+            recipe.put_int("demand", o.demand);
+            recipe.put_float("priceMultiplier", o.price_multiplier);
+            recipe.put_int("xp", o.xp as i32);
+            recipes.push(Tag::Compound(recipe));
+        }
+        let mut offers_tag = Compound::new();
+        offers_tag.put_list("Recipes", recipes);
+        root.put_compound("Offers", offers_tag);
+    }
+    root
+}
+
+fn string_or<'a>(c: &'a Compound, key: &str, default: &'a str) -> &'a str {
+    c.get_string(key).unwrap_or(default)
+}
+
+pub fn villager_from_nbt(root: &Compound) -> Option<StoredVillager> {
+    let pos = match root.get("Pos") {
+        Some(Tag::List(v)) if v.len() == 3 => {
+            let d = |i: usize| match v[i] {
+                Tag::Double(x) => Some(x),
+                Tag::Float(x) => Some(x as f64),
+                _ => None,
+            };
+            match (d(0), d(1), d(2)) {
+                (Some(x), Some(y), Some(z)) => (x, y, z),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let data = root.get_compound("VillagerData")?;
+    let offers = root.get_compound("Offers").map(|offers| {
+        let mut out = Vec::new();
+        if let Some(Tag::List(recipes)) = offers.get("Recipes") {
+            for tag in recipes {
+                let Tag::Compound(recipe) = tag else { continue };
+                let (Some(cost_a), Some(result)) = (
+                    recipe.get_compound("buy").and_then(item_cost_from_nbt),
+                    recipe.get_compound("sell").and_then(item_cost_from_nbt),
+                ) else {
+                    continue;
+                };
+                out.push(StoredOffer {
+                    cost_a,
+                    cost_b: recipe.get_compound("buyB").and_then(item_cost_from_nbt),
+                    result,
+                    uses: int_or(recipe, "uses", 0).max(0) as u32,
+                    max_uses: int_or(recipe, "maxUses", 4).max(0) as u32,
+                    reward_exp: recipe.get_bool("rewardExp").unwrap_or(true),
+                    special_price: int_or(recipe, "specialPrice", 0),
+                    demand: int_or(recipe, "demand", 0),
+                    price_multiplier: float_or(recipe, "priceMultiplier", 0.0),
+                    xp: int_or(recipe, "xp", 1).max(0) as u32,
+                });
+            }
+        }
+        out
+    });
+    Some(StoredVillager {
+        id: 0,
+        pos,
+        health: float_or(root, "Health", crate::mob_spawn::max_health("villager")),
+        age: int_or(root, "Age", 0),
+        villager_type: string_or(data, "type", "minecraft:plains").to_string(),
+        profession: string_or(data, "profession", "minecraft:none").to_string(),
+        level: int_or(data, "level", 1).max(1) as u32,
+        xp: int_or(root, "Xp", 0).max(0) as u32,
+        offers,
+    })
+}
+
+/// Root compound for `<world>/villagers.dat`: `{Villagers:[...]}`.
+///
+/// Vanilla stores entities inside each chunk's `Entities` list; this server
+/// keeps mobs in a level-global table instead, so the same per-entity
+/// compounds are written to a level sidecar (documented deviation, E135).
+pub fn villager_data_to_nbt(villagers: &[StoredVillager]) -> Compound {
+    let mut root = Compound::new();
+    root.put_list(
+        "Villagers",
+        villagers.iter().map(|v| Tag::Compound(villager_to_nbt(v))).collect(),
+    );
+    root
+}
+
+pub fn villager_data_from_nbt(root: &Compound) -> Vec<StoredVillager> {
+    let Some(Tag::List(list)) = root.get("Villagers") else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|tag| match tag {
+            Tag::Compound(c) => villager_from_nbt(c),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Anvil-backed chunk store: one `RegionFile` image per 32×32 chunk region,
 /// kept in memory and written back on `flush`.
 pub struct WorldStorage {
@@ -557,6 +764,40 @@ impl WorldStorage {
     /// Probe diagnostic: `(loaded, saved)` player files.
     pub fn player_file_counts(&self) -> (u64, u64) {
         (self.players_loaded, self.players_saved)
+    }
+
+    /// E135: write `<world>/villagers.dat` (gzipped NBT, same safe-save
+    /// pattern as `playerdata`).
+    pub fn save_villagers(&mut self, villagers: &[StoredVillager]) -> Result<(), String> {
+        let root = villager_data_to_nbt(villagers);
+        let raw = crate::nbt::to_bytes(&root, "");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
+        let gz = encoder.finish().map_err(|e| e.to_string())?;
+        let path = self.root().join("villagers.dat");
+        if path.exists() {
+            let _ = std::fs::rename(&path, self.root().join("villagers.dat_old"));
+        }
+        std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// E135: read the sidecar written by [`save_villagers`]; a missing or
+    /// corrupt file yields an empty list (fresh world).
+    pub fn load_villagers(root: &Path) -> Vec<StoredVillager> {
+        let Ok(raw) = std::fs::read(root.join("villagers.dat")) else {
+            return Vec::new();
+        };
+        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut decoder, &mut buf).is_err() {
+            return Vec::new();
+        }
+        let Ok((_name, root)) = crate::nbt::from_bytes(&buf) else {
+            return Vec::new();
+        };
+        villager_data_from_nbt(&root)
     }
 
     /// Load a region image from disk on first touch.
@@ -704,6 +945,58 @@ mod tests {
         let Some(Tag::Compound(gen)) = data.get("WorldGenSettings") else { panic!("no settings") };
         assert_eq!(gen.get_long("seed"), Some(42));
         assert_eq!(data.get_int("version"), Some(LEVEL_VERSION));
+    }
+
+    /// E135: the villager compound keeps the vanilla tag names
+    /// (`VillagerData.type/profession/level`, `Xp`, `Offers.Recipes[...]`).
+    #[test]
+    fn villager_nbt_round_trips_with_vanilla_keys() {
+        let offer = StoredOffer {
+            cost_a: (crate::items::item_registry().id_of("paper").unwrap() as u32, 24),
+            cost_b: Some((crate::items::item_registry().id_of("emerald").unwrap() as u32, 1)),
+            result: (crate::items::item_registry().id_of("bookshelf").unwrap() as u32, 1),
+            uses: 5,
+            max_uses: 12,
+            reward_exp: true,
+            special_price: -2,
+            demand: 3,
+            price_multiplier: 0.05,
+            xp: 2,
+        };
+        let v = StoredVillager {
+            id: 1012,
+            pos: (8.5, 64.0, -3.25),
+            health: 17.5,
+            age: -1200,
+            villager_type: "minecraft:plains".into(),
+            profession: "minecraft:librarian".into(),
+            level: 3,
+            xp: 42,
+            offers: Some(vec![offer]),
+        };
+        let root = villager_to_nbt(&v);
+        assert_eq!(root.get_string("id"), Some("minecraft:villager"));
+        assert_eq!(root.get_int("Age"), Some(-1200));
+        let data = root.get_compound("VillagerData").expect("VillagerData");
+        assert_eq!(data.get_string("type"), Some("minecraft:plains"));
+        assert_eq!(data.get_string("profession"), Some("minecraft:librarian"));
+        assert_eq!(data.get_int("level"), Some(3));
+        let recipes = root
+            .get_compound("Offers")
+            .and_then(|o| o.get_list("Recipes"))
+            .expect("Offers.Recipes");
+        assert_eq!(recipes.len(), 1);
+        let back = villager_from_nbt(&root).expect("round trip");
+        assert_eq!(back.id, 0, "entity ids are reassigned on load");
+        assert_eq!(back.pos, v.pos);
+        assert_eq!(back.age, v.age);
+        assert_eq!(back.health, v.health);
+        assert_eq!(back.profession, v.profession);
+        assert_eq!((back.level, back.xp), (v.level, v.xp));
+        assert_eq!(back.offers, v.offers);
+        // Whole-file container.
+        let file = villager_data_to_nbt(std::slice::from_ref(&v));
+        assert_eq!(villager_data_from_nbt(&file).len(), 1);
     }
 
     #[test]

@@ -264,6 +264,114 @@ fn complete_props(
 /// Props for side-mounted blocks (`wall_torch` etc.): they stick to
 /// the clicked face, so `facing` is the face normal (pointing at the
 /// player). Mirrors `WallTorchBlock.getStateForPlacement`.
+/// E133: blocks whose `north|south|east|west` properties come from neighbours.
+///
+/// vanilla `FenceBlock`, `IronBarsBlock` and `WallBlock` share this shape; the
+/// gate and the same-family rule are folded into `connects_toward`.
+pub fn connects_by_neighbours(block_name: &str) -> bool {
+    let n = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    n.ends_with("_fence")
+        || n == "nether_brick_fence"
+        || n.ends_with("_wall")
+        || n.ends_with("_pane")
+        || n == "iron_bars"
+        || n.ends_with("_bars")
+}
+
+/// Whether `self_name` connects toward a neighbour named `other`.
+///
+/// `solid` is `true` when the neighbour's face toward us is a full block, which
+/// is what `FenceBlock#connectsTo` checks first.
+fn connects_toward(self_name: &str, other: &str, solid: bool) -> bool {
+    if solid {
+        return true;
+    }
+    let a = self_name.strip_prefix("minecraft:").unwrap_or(self_name);
+    let b = other.strip_prefix("minecraft:").unwrap_or(other);
+    if b == a {
+        return true;
+    }
+    let family = |n: &str| -> &'static str {
+        if n.ends_with("_fence") || n == "nether_brick_fence" {
+            "fence"
+        } else if n.ends_with("_wall") {
+            "wall"
+        } else if n.ends_with("_pane") || n == "iron_bars" || n.ends_with("_bars") {
+            "pane"
+        } else {
+            "other"
+        }
+    };
+    if family(a) == family(b) && family(a) != "other" {
+        return true;
+    }
+    // Fences connect to gates, panes/bars connect to each other.
+    if family(a) == "fence" && (b.ends_with("_fence_gate")) {
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// E134: redstone wire shape (`none|side|up`)
+// ---------------------------------------------------------------------------
+
+const REDSTONE_WIRE: &str = "redstone_wire";
+
+/// `BlockState#isRedstoneConductor` / `isFaceSturdy` reduction.
+///
+/// Documented approximation (same as E133): the server has no collision-shape
+/// table, so "not air and not fluid" stands in for "collision shape is a full
+/// cube". Redstone wire itself is excluded even though `is_solid` says
+/// otherwise, because `canSurviveOn(wire)` must be false in
+/// `RedStoneWireBlock#getConnectingSide`.
+fn is_redstone_conductor(id: u32) -> bool {
+    if id == crate::worldgen::AIR || crate::worldgen::is_fluid(id) {
+        return false;
+    }
+    block_name_of(id) != REDSTONE_WIRE
+}
+
+/// `BlockBehaviour#shouldRedstoneWireConnectTo` default is
+/// `state.isSignalSource() && direction != null`; `RedStoneWireBlock`
+/// overrides it to always `true` (handled by the caller).
+fn is_wire_signal_source(name: &str) -> bool {
+    matches!(
+        name,
+        "redstone_torch"
+            | "redstone_wall_torch"
+            | "lever"
+            | "repeater"
+            | "comparator"
+            | "observer"
+            | "detector_rail"
+            | "daylight_detector"
+            | "target"
+            | "tripwire_hook"
+            | "trapped_chest"
+            | "lightning_rod"
+            | "redstone_block"
+            | "sculk_sensor"
+            | "calibrated_sculk_sensor"
+    ) || name.ends_with("_button")
+        || name.ends_with("_pressure_plate")
+}
+
+/// `RedStoneWireBlock#canSurviveOn`: `isFaceSturdy(UP) || is(HOPPER)`.
+fn wire_can_survive_on(id: u32, name: &str) -> bool {
+    is_redstone_conductor(id) || name == "hopper"
+}
+
+/// `RedStoneWireBlock#isDot`.
+fn wire_is_dot(sides: [&str; 4]) -> bool {
+    sides.iter().all(|s| *s == "none")
+}
+
+/// One wire side property of `state` (`none` when absent).
+fn side_value(state: u32, prop: &str) -> &'static str {
+    crate::state_props::state_value(state, prop).unwrap_or("none")
+}
+
 fn placement_props(
     block_name: &str,
     hit_dir: u8,
@@ -1308,6 +1416,19 @@ impl BlockWorld {
         Some(entry.health)
     }
 
+    /// E135: `Villager#getVillagerData().profession()` — materialise the
+    /// profession **once** per entity so it is real state (overridable by RCON
+    /// and persisted through `villagers.dat`) instead of being re-derived from
+    /// the entity id at every call site.
+    pub fn villager_profession(&mut self, villager: u32) -> &'static str {
+        if let Some(p) = self.villager_professions.get(&villager) {
+            return *p;
+        }
+        let profession = crate::e127::profession_for_entity(villager);
+        self.villager_professions.insert(villager, profession);
+        profession
+    }
+
     pub fn open_merchant(&mut self, villager: u32, profession: &'static str)
         -> &crate::e127::MerchantState
     {
@@ -1327,8 +1448,7 @@ impl BlockWorld {
     pub fn try_trade(
         &mut self, player_key: u64, villager: u32, selected: u32,
     ) -> Option<(u32, u32, u32, u32, u32)> {
-        let profession = self.villager_professions.get(&villager).copied()
-            .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
+        let profession = self.villager_profession(villager);
         self.open_merchant(villager, profession);
         let offer = *self.merchants.get(&villager)?.offers.get(selected as usize)?;
         if offer.is_out_of_stock() {
@@ -1864,8 +1984,7 @@ impl BlockWorld {
     /// `MenuType.MERCHANT`). Unlike `open_container` there is no block entity
     /// behind it — the three trade slots live in `merchant_slots`.
     pub fn open_merchant_menu(&mut self, key: u64, villager: u32) -> u32 {
-        let profession = self.villager_professions.get(&villager).copied()
-            .unwrap_or_else(|| crate::e127::profession_for_entity(villager));
+        let profession = self.villager_profession(villager);
         self.open_merchant(villager, profession);
         let id = self.next_container_id;
         self.next_container_id += 1;
@@ -2012,6 +2131,61 @@ impl BlockWorld {
             .into_iter()
             .map(|(x, y, z, state)| ((x, y, z), state))
             .collect();
+        // E135: bring back the villagers with their VillagerData / Xp / Offers.
+        // Entity ids are reassigned here, exactly like vanilla assigns fresh
+        // ids when a chunk's `Entities` list is loaded.
+        let villager_type_id =
+            crate::entity_types::ENTITY_TYPES.id_of("villager").unwrap_or(0) as u32;
+        let villager_category = crate::entity_types::ENTITY_TYPES
+            .by_id(villager_type_id as usize)
+            .map(|t| t.category)
+            .unwrap_or(crate::entity_types::MobCategory::Creature);
+        for saved in crate::storage::WorldStorage::load_villagers(storage.root()) {
+            let id = world.take_entity_id();
+            world.mobs.insert(
+                id,
+                crate::mob_spawn::Mob {
+                    id,
+                    entity_type: villager_type_id,
+                    category: villager_category,
+                    x: saved.pos.0,
+                    y: saved.pos.1,
+                    z: saved.pos.2,
+                    age: saved.age,
+                },
+            );
+            let profession = crate::e127::profession_by_name(&saved.profession)
+                .unwrap_or_else(|| crate::e127::profession_for_entity(id));
+            world.villager_professions.insert(id, profession);
+            if let Some(offers) = saved.offers {
+                world.merchants.insert(
+                    id,
+                    crate::e127::MerchantState {
+                        offers: offers
+                            .into_iter()
+                            .map(|o| crate::e127::OfferState {
+                                cost_a: o.cost_a,
+                                cost_b: o.cost_b,
+                                result: o.result,
+                                uses: o.uses,
+                                max_uses: o.max_uses,
+                                xp: o.xp,
+                                special_price_diff: o.special_price,
+                                price_multiplier: o.price_multiplier,
+                                demand: o.demand,
+                            })
+                            .collect(),
+                        villager_xp: saved.xp,
+                        villager_level: saved.level,
+                    },
+                );
+            }
+            let mut vitals = crate::vitals::Vitals::default();
+            vitals.health = saved
+                .health
+                .clamp(0.0, crate::mob_spawn::max_health("villager"));
+            world.mob_vitals.insert(id, vitals);
+        }
         world.storage = Some(storage);
         world
     }
@@ -2104,6 +2278,59 @@ impl BlockWorld {
         if let Err(e) = storage.save_state_overrides(&overrides) {
             eprintln!("state_overrides: {e}");
         }
+        // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
+        // compounds for every live villager (mobs are level-global here, so the
+        // per-entity NBT lives in a sidecar instead of the chunk `Entities`
+        // list; documented deviation).
+        let villager_type_id =
+            crate::entity_types::ENTITY_TYPES.id_of("villager").map(|i| i as u32);
+        let villagers: Vec<crate::storage::StoredVillager> = self
+            .mobs
+            .values()
+            .filter(|m| Some(m.entity_type) == villager_type_id)
+            .map(|m| {
+                let profession = self
+                    .villager_professions
+                    .get(&m.id)
+                    .copied()
+                    .unwrap_or_else(|| crate::e127::profession_for_entity(m.id));
+                let merchant = self.merchants.get(&m.id);
+                crate::storage::StoredVillager {
+                    id: m.id,
+                    pos: (m.x, m.y, m.z),
+                    health: self
+                        .mob_vitals
+                        .get(&m.id)
+                        .map(|v| v.health)
+                        .unwrap_or_else(|| crate::mob_spawn::max_health("villager")),
+                    age: m.age,
+                    villager_type: crate::e127::villager_type_name(m.id).to_string(),
+                    profession: format!("minecraft:{profession}"),
+                    level: merchant.map_or(1, |s| s.villager_level),
+                    xp: merchant.map_or(0, |s| s.villager_xp),
+                    offers: merchant.map(|s| {
+                        s.offers
+                            .iter()
+                            .map(|o| crate::storage::StoredOffer {
+                                cost_a: o.cost_a,
+                                cost_b: o.cost_b,
+                                result: o.result,
+                                uses: o.uses,
+                                max_uses: o.max_uses,
+                                reward_exp: true,
+                                special_price: o.special_price_diff,
+                                demand: o.demand,
+                                price_multiplier: o.price_multiplier,
+                                xp: o.xp,
+                            })
+                            .collect()
+                    }),
+                }
+            })
+            .collect();
+        if let Err(e) = storage.save_villagers(&villagers) {
+            eprintln!("villagers: {e}");
+        }
         storage.flush()?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
@@ -2186,6 +2413,9 @@ impl BlockWorld {
         // E97: a plain `set_block` returns to the default state, clearing any
         // property override.
         self.states.remove(&pos);
+        // E133: fences / panes / walls take their four connection
+        // properties from the neighbours, so recompute on every change.
+        self.refresh_connections(pos);
         // E96: crops register with `age` = 0; everything else clears it.
         if crate::crop_growth::crop_index(id).is_some() {
             self.crops.plant(pos);
@@ -2257,6 +2487,171 @@ impl BlockWorld {
 /// commands.
     pub fn take_client_packets(&mut self) -> Vec<(u32, Vec<u8>)> {
         std::mem::take(&mut self.pending_client_packets)
+    }
+
+    /// E133: recompute `north|south|east|west` for `pos` and its four
+    /// horizontal neighbours when they are fences / panes / walls.
+    ///
+    /// vanilla runs `getStateForPlacement` on place and `updateShape` on a
+    /// neighbour change; doing both here keeps a whole cluster consistent after
+    /// a single `set_block`.
+    pub fn refresh_connections(&mut self, pos: Pos) {
+        // E134: a wire's shape samples the cell above itself (`canConnectUp`),
+        // the four horizontal neighbours, and — for the `up` / lower-wire
+        // rules — the cells above and below each of those neighbours
+        // (`RedStoneWireBlock#updateIndirectNeighbourShapes`). Refresh that
+        // whole 14-cell set; non wire/fence cells are skipped immediately.
+        let mut cells: Vec<Pos> = Vec::with_capacity(14);
+        cells.push(pos);
+        cells.push((pos.0, pos.1 - 1, pos.2));
+        for (dx, dz) in [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)] {
+            cells.push((pos.0 + dx, pos.1, pos.2 + dz));
+            cells.push((pos.0 + dx, pos.1 - 1, pos.2 + dz));
+            cells.push((pos.0 + dx, pos.1 + 1, pos.2 + dz));
+        }
+        for cell in cells {
+            self.refresh_connection_at(cell);
+        }
+    }
+
+    fn refresh_connection_at(&mut self, pos: Pos) {
+        let Some(id) = self.block(pos) else { return };
+        let name = block_name_of(id);
+        if name == REDSTONE_WIRE {
+            self.refresh_wire_shape_at(pos, id);
+            return;
+        }
+        if !connects_by_neighbours(name) {
+            return;
+        }
+        let mut props: Vec<(&str, &str)> = Vec::with_capacity(4);
+        for (dir, dx, dz) in [
+            ("north", 0i32, -1i32),
+            ("south", 0, 1),
+            ("west", -1, 0),
+            ("east", 1, 0),
+        ] {
+            let n = (pos.0 + dx, pos.1, pos.2 + dz);
+            let (other_name, solid) = match self.block(n) {
+                None => ("air", false),
+                Some(nid) => {
+                    let nm = block_name_of(nid);
+                    // No collision-shape table on the server: "not air and not
+                    // fluid" is the right reduction of `connectsTo`'s
+                    // "solid full face" for every full cube.
+                    let solid = nid != crate::worldgen::AIR
+                        && !crate::worldgen::is_fluid(nid);
+                    (nm, solid)
+                }
+            };
+            let on = connects_toward(name, other_name, solid);
+            props.push((dir, if on { "true" } else { "false" }));
+        }
+        // Preserve `waterlogged` when the block declares it.
+        if let Some((_, existing)) = crate::state_props::state_values(self.state_at(pos)) {
+            if let Some((_, v)) = existing.iter().find(|(k, _)| *k == "waterlogged") {
+                props.push(("waterlogged", v));
+            }
+        }
+        let new_state = crate::state_props::state_id_or_default(id, &props);
+        let old_state = self.state_at(pos);
+        self.store_connection_state(pos, id, old_state, new_state);
+    }
+
+    /// Store a computed connection state; broadcast only when it changed
+    /// (vanilla `Level#setBlock` sends a block update only for a new state).
+    fn store_connection_state(&mut self, pos: Pos, id: u32, old_state: u32, new_state: u32) {
+        if new_state == old_state {
+            return;
+        }
+        if new_state != crate::block_states::state_of(id) {
+            self.states.insert(pos, new_state);
+        } else {
+            self.states.remove(&pos);
+        }
+        self.prop_broadcast.push((pos, self.state_at(pos)));
+    }
+
+    /// Whether the block at `pos` is a full cube for `isRedstoneConductor`.
+    fn is_conductor_at(&self, pos: Pos) -> bool {
+        self.block(pos).map(is_redstone_conductor).unwrap_or(false)
+    }
+
+    fn is_wire_at(&self, pos: Pos) -> bool {
+        self.block(pos)
+            .map(|id| block_name_of(id) == REDSTONE_WIRE)
+            .unwrap_or(false)
+    }
+
+    /// `RedStoneWireBlock#getConnectingSide` (three-valued `none|side|up`).
+    fn wire_connecting_side(&self, pos: Pos, dir: (i32, i32), can_connect_up: bool) -> &'static str {
+        let rel = (pos.0 + dir.0, pos.1, pos.2 + dir.1);
+        let Some(rel_id) = self.block(rel) else {
+            return "none";
+        };
+        let rel_name = block_name_of(rel_id);
+        if can_connect_up {
+            let is_placeable_above = rel_name.ends_with("_trapdoor")
+                || wire_can_survive_on(rel_id, rel_name);
+            if is_placeable_above && self.is_wire_at((rel.0, rel.1 + 1, rel.2)) {
+                return if is_redstone_conductor(rel_id) { "up" } else { "side" };
+            }
+        }
+        // `shouldConnectTo(relativeState, ..., direction)`: wire always, other
+        // blocks only when they are signal sources.
+        if rel_name == REDSTONE_WIRE || is_wire_signal_source(rel_name) {
+            return "side";
+        }
+        // `!relativeState.isRedstoneConductor && shouldConnectTo(below)`; with a
+        // `null` direction only wire answers true.
+        if !is_redstone_conductor(rel_id) && self.is_wire_at((rel.0, rel.1 - 1, rel.2)) {
+            return "side";
+        }
+        "none"
+    }
+
+    /// `RedStoneWireBlock#getConnectionState`: recompute all four sides from the
+    /// neighbours while keeping the existing POWER.
+    fn refresh_wire_shape_at(&mut self, pos: Pos, id: u32) {
+        let current = self.state_at(pos);
+        let power = crate::state_props::state_value(current, "power").unwrap_or("0");
+        let was_dot = wire_is_dot([
+            side_value(current, "north"),
+            side_value(current, "south"),
+            side_value(current, "west"),
+            side_value(current, "east"),
+        ]);
+        let can_connect_up = !self.is_conductor_at((pos.0, pos.1 + 1, pos.2));
+        let mut sides: [&'static str; 4] = ["none"; 4];
+        for (i, dir) in [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)].iter().enumerate() {
+            sides[i] = self.wire_connecting_side(pos, *dir, can_connect_up);
+        }
+        if !(was_dot && wire_is_dot(sides)) {
+            let connected = |s: &str| s != "none";
+            let north_south_empty = !(connected(sides[0]) || connected(sides[1]));
+            let east_west_empty = !(connected(sides[2]) || connected(sides[3]));
+            if !connected(sides[2]) && north_south_empty {
+                sides[2] = "side";
+            }
+            if !connected(sides[3]) && north_south_empty {
+                sides[3] = "side";
+            }
+            if !connected(sides[0]) && east_west_empty {
+                sides[0] = "side";
+            }
+            if !connected(sides[1]) && east_west_empty {
+                sides[1] = "side";
+            }
+        }
+        let props = [
+            ("north", sides[0]),
+            ("south", sides[1]),
+            ("west", sides[2]),
+            ("east", sides[3]),
+            ("power", power),
+        ];
+        let new_state = crate::state_props::state_id_or_default(id, &props);
+        self.store_connection_state(pos, id, current, new_state);
     }
 
     /// otherwise the default state plus the out-of-band crop `age` (E96).
@@ -4897,6 +5292,66 @@ mod e71_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// E135: villagers.dat keeps the profession / level / xp / offer counters
+    /// across a restart (mobs themselves are level-global, so the entity is
+    /// re-created from the sidecar with a fresh entity id).
+    #[test]
+    fn villagers_survive_a_restart_with_profession_and_offers() {
+        let dir = std::env::temp_dir().join(format!("mc_villagers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let villager_type = crate::entity_types::ENTITY_TYPES
+            .id_of("villager")
+            .expect("villager entity type") as u32;
+        let category = crate::entity_types::ENTITY_TYPES
+            .by_id(villager_type as usize)
+            .expect("villager type")
+            .category;
+        let mob_id;
+        {
+            let mut w = BlockWorld::with_storage(42, &dir);
+            mob_id = w.take_entity_id();
+            w.mobs.insert(
+                mob_id,
+                crate::mob_spawn::Mob {
+                    id: mob_id,
+                    entity_type: villager_type,
+                    category,
+                    x: 8.5,
+                    y: 64.0,
+                    z: -3.25,
+                    age: 0,
+                },
+            );
+            w.villager_professions.insert(mob_id, "librarian");
+            let m = w.merchants.entry(mob_id).or_insert_with(|| {
+                crate::e127::MerchantState::for_profession("librarian")
+            });
+            m.villager_level = 3;
+            m.villager_xp = 42;
+            m.offers[0].uses = 5;
+            m.offers[0].demand = -3;
+            w.save_world().expect("save");
+        }
+        let mut w2 = BlockWorld::with_storage(42, &dir);
+        let restored: Vec<u32> = w2
+            .mobs
+            .values()
+            .filter(|m| m.entity_type == villager_type)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(restored.len(), 1, "the villager is re-created");
+        let id = restored[0];
+        let mob = w2.mobs[&id];
+        assert_eq!((mob.x, mob.y, mob.z), (8.5, 64.0, -3.25));
+        assert_eq!(w2.villager_professions.get(&id), Some(&"librarian"));
+        let m = w2.merchants.get(&id).expect("Offers restored");
+        assert_eq!((m.villager_level, m.villager_xp), (3, 42));
+        assert_eq!(m.offers[0].uses, 5, "uses survive");
+        assert_eq!(m.offers[0].demand, -3, "demand survives");
+        assert_eq!(w2.mob_health(id), Some(20.0), "health restored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wall_forms_drop_their_standing_counterpart() {        assert_eq!(bare_block_form("wall_torch"), "torch");
         assert_eq!(bare_block_form("soul_wall_torch"), "soul_torch");
@@ -4942,6 +5397,91 @@ mod e71_tests {
             crate::state_props::state_id_or_default(id as u32, &props),
             4930
         );
+    }
+
+    // ---- E134: redstone wire shape (`none|side|up`) -------------------------
+
+    fn wire_world() -> (BlockWorld, u32) {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        let wire = block_registry().id_of(REDSTONE_WIRE).expect("redstone_wire") as u32;
+        (w, wire)
+    }
+
+    fn wire_sides(w: &BlockWorld, pos: Pos) -> [&'static str; 4] {
+        let state = w.state_at(pos);
+        [
+            side_value(state, "north"),
+            side_value(state, "south"),
+            side_value(state, "west"),
+            side_value(state, "east"),
+        ]
+    }
+
+    #[test]
+    fn isolated_wire_is_a_dot() {
+        let (mut w, wire) = wire_world();
+        assert!(w.set_block((5, 70, 5), wire));
+        // `isDot`: no side is connected.
+        assert_eq!(wire_sides(&w, (5, 70, 5)), ["none"; 4]);
+        assert_eq!(crate::state_props::state_value(w.state_at((5, 70, 5)), "power"), Some("0"));
+    }
+
+    #[test]
+    fn adjacent_wires_connect_side_to_side() {
+        let (mut w, wire) = wire_world();
+        w.set_block((5, 70, 5), wire);
+        w.set_block((6, 70, 5), wire);
+        // The pair turns into one straight west-east line (the empty N/S pair
+        // gets the vanilla dot arms).
+        assert_eq!(wire_sides(&w, (5, 70, 5)), ["none", "none", "side", "side"]);
+        assert_eq!(wire_sides(&w, (6, 70, 5)), ["none", "none", "side", "side"]);
+    }
+
+    #[test]
+    fn wire_climbs_up_when_a_wire_sits_on_the_neighbour() {
+        let (mut w, wire) = wire_world();
+        w.set_block((5, 70, 5), wire);
+        w.set_block((6, 70, 5), crate::worldgen::STONE);
+        w.set_block((6, 71, 5), wire);
+        // east = UP: the neighbour is a full cube with a wire on top.
+        assert_eq!(wire_sides(&w, (5, 70, 5))[3], "up");
+    }
+
+    #[test]
+    fn wire_connects_sideways_to_a_lower_wire() {
+        let (mut w, wire) = wire_world();
+        w.set_block((5, 70, 5), wire);
+        w.set_block((6, 69, 5), wire);
+        // The neighbour is not a conductor and the cell under it is a wire.
+        assert_eq!(wire_sides(&w, (5, 70, 5))[3], "side");
+    }
+
+    #[test]
+    fn a_block_under_the_wire_recomputes_its_shape() {
+        let (mut w, wire) = wire_world();
+        w.set_block((6, 70, 5), wire);
+        w.set_block((6, 71, 5), wire);
+        // A wire sits above the neighbour of (5,70,5) -> east turns UP.
+        w.set_block((6, 70, 5), crate::worldgen::STONE);
+        w.set_block((5, 70, 5), wire);
+        assert_eq!(wire_sides(&w, (5, 70, 5))[3], "up");
+    }
+
+    #[test]
+    fn wire_shape_refresh_keeps_power() {
+        let (mut w, wire) = wire_world();
+        w.get_or_generate(0, 0);
+        w.set_block_with_props((5, 70, 5), wire, &[("power", "9")]);
+        assert_eq!(
+            crate::state_props::state_value(w.state_at((5, 70, 5)), "power"),
+            Some("9")
+        );
+        w.set_block((6, 70, 5), wire);
+        // The neighbour refresh must keep the existing POWER while adding the arm.
+        let state = w.state_at((5, 70, 5));
+        assert_eq!(crate::state_props::state_value(state, "power"), Some("9"));
+        assert_eq!(wire_sides(&w, (5, 70, 5))[3], "side");
     }
 }
 
