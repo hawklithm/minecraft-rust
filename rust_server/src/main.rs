@@ -32,6 +32,7 @@ mod mob_ai;
 mod projectile;
 mod debug_sub;
 mod waypoint;
+mod dialog;
 mod redstone_runtime;
 mod block_entities;
 mod chunk_streaming;

@@ -3072,6 +3072,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
         | "shoot" | "arrows"
         | "debug"
+        | "dialog"
         | "tame" | "baby" | "trade" | "select_trade"
         | "food" | "eat" | "difficulty" | "exhaust" | "gamerule" | "session" | "rotate"
         | "pos" | "craft" | "craft3" | "furnace" | "inv" | "container" => {
@@ -3797,6 +3798,30 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 SUBSCRIPTIONS.len()
                             ));
                         }
+                    }
+                }
+                "dialog" => {
+                    // E143 debug：`dialog <title...>` / `dialog clear` ——
+                    // `/dialog show|clear` 的测试面。show 走 CB 143
+                    // （Holder.direct + NBT NoticeDialog）。
+                    match parts.get(1).copied() {
+                        Some("clear") => {
+                            w.pending_client_packets.push((
+                                crate::game_packets_data::CB_CLEAR_DIALOG,
+                                Vec::new(),
+                            ));
+                            lines.push("dialog cleared".to_string());
+                        }
+                        Some(_) => {
+                            let title = parts[1..].join(" ");
+                            let payload = crate::dialog::encode_show_dialog(&title);
+                            w.pending_client_packets.push((
+                                crate::game_packets_data::CB_SHOW_DIALOG,
+                                payload,
+                            ));
+                            lines.push(format!("dialog shown: {title}"));
+                        }
+                        None => lines.push("usage: dialog <title...> | dialog clear".to_string()),
                     }
                 }
                 "mobhurt" => {
