@@ -3454,6 +3454,16 @@ mod e153_player_entity_tests {
     }
 
     #[test]
+    fn item_entities_use_the_registered_six_chunk_tracking_range() {
+        let item_type = crate::block_interaction::item_entity_type_id();
+        let kind = crate::entity_types::ENTITY_TYPES.by_id(item_type as usize).unwrap();
+        assert_eq!(kind.path, "item");
+        assert_eq!(kind.client_tracking_range, 6);
+        assert_eq!(entity_range(item_type), 96.0);
+        assert_eq!(kind.update_interval, 20);
+    }
+
+    #[test]
     fn player_pairing_obeys_spectator_broadcast_filter() {
         let mut world = crate::block_interaction::BlockWorld::new(155);
         for key in [10u64, 20] {

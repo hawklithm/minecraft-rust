@@ -43,7 +43,11 @@ pub const MENU_SLOTS: usize = 46;
 /// `Item.DEFAULT_MAX_STACK_SIZE`.
 pub const DEFAULT_MAX_STACK_SIZE: u32 = 64;
 /// `ItemEntity` pickup delay in ticks (`ItemEntity.java`: `pickupDelay = 10`).
-pub const PICKUP_DELAY_TICKS: u32 = 10;
+pub const DEFAULT_PICKUP_DELAY_TICKS: u32 = 10;
+pub const INFINITE_PICKUP_DELAY_TICKS: u32 = 32_767;
+pub const ITEM_ENTITY_LIFETIME_TICKS: u32 = 6_000;
+/// Kept for existing probe/test callers; this is the spawnAtLocation default.
+pub const PICKUP_DELAY_TICKS: u32 = DEFAULT_PICKUP_DELAY_TICKS;
 /// Player inventory container id (`InventoryMenu.CONTAINER_ID` is 0).
 pub const PLAYER_CONTAINER_ID: u32 = 0;
 
@@ -402,9 +406,10 @@ impl PlayerInventory {
 pub struct DroppedItem {
     pub entity_id: u32,
     pub pos: (f64, f64, f64),
-    /// Seconds-scale tick counter: the entity becomes collectable after
-    /// `PICKUP_DELAY_TICKS`.
+    /// `ItemEntity.age`; expires after `ITEM_ENTITY_LIFETIME_TICKS`.
     pub age: u32,
+    /// `ItemEntity.pickupDelay`, independent from lifetime age.
+    pub pickup_delay: u32,
     pub item: u32,
     pub count: u32,
     /// E84: 竖直速度（`ItemEntity.tick` 的重力积分）。落地后归零。
@@ -424,6 +429,9 @@ impl DroppedItem {
             entity_id,
             pos,
             age: 0,
+            // Programmatic gameplay drops use Entity#spawnAtLocation / Block.popResource,
+            // both of which call ItemEntity#setDefaultPickUpDelay.
+            pickup_delay: DEFAULT_PICKUP_DELAY_TICKS,
             item,
             count,
             vy: 0.2,

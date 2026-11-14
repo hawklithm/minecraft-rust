@@ -2109,15 +2109,100 @@ impl BlockWorld {
 
     /// stack by one tick, then
 /// let the nearest player inside
-    /// `PICKUP_RADIUS_SQR` collect
-/// it (merging into a matching stack or an empty
-    /// slot; the entity is removed when its count reaches zero).
-    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {
+    /// `PICKUP_RADIUS_SQR` collect it after its per-entity pickup delay.
+    /// Nearby compatible item entities merge before player pickup.
+    fn merge_dropped_items(&mut self) -> crate::inventory::PickupOutcome {
         use crate::inventory::PickupOutcome;
         let mut outcome = PickupOutcome::default();
-        if self.dropped_items.is_empty() || self.inventories.is_empty() {
-            for item in self.dropped_items.values_mut() {
-                item.age = item.age.saturating_add(1);
+        let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
+        if ids.len() < 2 {
+            return outcome;
+        }
+        let items = crate::items::ItemRegistry::builtin();
+        let mut removed = std::collections::BTreeSet::new();
+        for (index, &left_id) in ids.iter().enumerate() {
+            if removed.contains(&left_id) {
+                continue;
+            }
+            let Some(mut left) = self.dropped_items.get(&left_id).copied() else { continue };
+            let max_stack = items.by_id(left.item as usize)
+                .map(|item| item.max_stack_size as u32)
+                .unwrap_or(64);
+            if left.count == 0
+                || left.count >= max_stack
+                || left.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                || left.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
+            {
+                continue;
+            }
+            for &right_id in ids.iter().skip(index + 1) {
+                if removed.contains(&right_id) {
+                    continue;
+                }
+                let Some(mut right) = self.dropped_items.get(&right_id).copied() else { continue };
+                if right.item != left.item
+                    || right.count == 0
+                    || right.count >= max_stack
+                    || right.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                    || right.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
+                    || left.count.saturating_add(right.count) > max_stack
+                {
+                    continue;
+                }
+                // ItemEntity.mergeWithNeighbours inflates a 0.25-block box by
+                // 0.5 horizontally; stack components/target UUID are not yet modeled.
+                let dx = (left.pos.0 - right.pos.0).abs();
+                let dy = (left.pos.1 - right.pos.1).abs();
+                let dz = (left.pos.2 - right.pos.2).abs();
+                if dx > 0.75 || dy > 0.25 || dz > 0.75 {
+                    continue;
+                }
+                let (target_id, mut target, source_id) = if left.count >= right.count {
+                    (left_id, left, right_id)
+                } else {
+                    (right_id, right, left_id)
+                };
+                let source = if source_id == left_id { left } else { right };
+                target.count += source.count;
+                target.age = target.age.min(source.age);
+                target.pickup_delay = target.pickup_delay.max(source.pickup_delay);
+                self.dropped_items.insert(target_id, target);
+                self.dropped_items.remove(&source_id);
+                removed.insert(source_id);
+                outcome.removed.push(source_id);
+                outcome.updated.push(target);
+                if source_id == left_id {
+                    break;
+                }
+                left = target;
+            }
+        }
+        outcome
+    }
+
+    /// Advance ItemEntity age and pickup delay, then merge and collect stacks.
+    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {
+        let mut outcome = self.merge_dropped_items();
+        if self.dropped_items.is_empty() {
+            return outcome;
+        }
+        if self.inventories.is_empty() {
+            let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
+            for id in ids {
+                if let Some(item) = self.dropped_items.get_mut(&id) {
+                    item.age = item.age.saturating_add(1);
+                    if item.pickup_delay > 0
+                        && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
+                    {
+                        item.pickup_delay -= 1;
+                    }
+                }
+                if self.dropped_items.get(&id).is_some_and(|item|
+                    item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS)
+                {
+                    self.dropped_items.remove(&id);
+                    outcome.removed.push(id);
+                }
             }
             return outcome;
         }
@@ -2131,7 +2216,17 @@ impl BlockWorld {
         for id in keys {
             let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
             item.age = item.age.saturating_add(1);
-            if item.age < crate::inventory::PICKUP_DELAY_TICKS {
+            if item.pickup_delay > 0
+                && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
+            {
+                item.pickup_delay -= 1;
+            }
+            if item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS {
+                self.dropped_items.remove(&id);
+                outcome.removed.push(id);
+                continue;
+            }
+            if item.pickup_delay > 0 {
                 self.dropped_items.insert(id, item);
                 continue;
             }
@@ -3411,6 +3506,7 @@ impl BlockWorld {
                                     entity_id,
                                     pos: stack_pos,
                                     age: 0,
+                                    pickup_delay: crate::inventory::DEFAULT_PICKUP_DELAY_TICKS,
                                     item: item_id as u32,
                                     count,
                                     vy: 0.0,
@@ -5318,7 +5414,10 @@ mod e66_tests {
     }
 
     fn drop_at(world: &mut BlockWorld, id: u32, pos: (f64, f64, f64), item: u32, count: u32) {
-        world.dropped_items.insert(id, DroppedItem::new(id, pos, item, count));
+        let mut dropped = DroppedItem::new(id, pos, item, count);
+        // Test drops model Entity#spawnAtLocation, which calls setDefaultPickUpDelay.
+        dropped.pickup_delay = crate::inventory::DEFAULT_PICKUP_DELAY_TICKS;
+        world.dropped_items.insert(id, dropped);
     }
 
     #[test]
@@ -5335,6 +5434,66 @@ mod e66_tests {
         assert_eq!(world.inventories[&key].slot(0).item, Some(3));
         assert_eq!(world.inventories[&key].slot(0).count, 2);
         assert!(world.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn pickup_delay_is_independent_from_age_and_infinite_delay_is_honored() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        let mut ready = DroppedItem::new(503, (8.5, 62.5, 8.5), 3, 1);
+        ready.age = 200;
+        ready.pickup_delay = 1;
+        world.dropped_items.insert(503, ready);
+        let mut locked = DroppedItem::new(504, (8.5, 62.5, 8.5), 4, 1);
+        locked.pickup_delay = crate::inventory::INFINITE_PICKUP_DELAY_TICKS;
+        world.dropped_items.insert(504, locked);
+
+        let out = world.tick_pickup();
+        assert!(out.removed.contains(&503), "one remaining delay tick decrements before touch");
+        assert!(world.dropped_items.contains_key(&504));
+        assert_eq!(world.dropped_items[&504].pickup_delay,
+            crate::inventory::INFINITE_PICKUP_DELAY_TICKS);
+        assert_eq!(world.inventories[&key].total_items(), 1);
+    }
+
+    #[test]
+    fn nearby_compatible_item_entities_merge_and_keep_the_longer_pickup_delay() {
+        let (mut world, _) = world_with_player((100.0, 62.0, 100.0));
+        let mut smaller = DroppedItem::new(600, (8.5, 62.5, 8.5), 9, 12);
+        smaller.age = 20;
+        smaller.pickup_delay = 2;
+        let mut larger = DroppedItem::new(601, (9.2, 62.5, 8.5), 9, 20);
+        larger.age = 10;
+        larger.pickup_delay = 7;
+        world.dropped_items.insert(600, smaller);
+        world.dropped_items.insert(601, larger);
+
+        let out = world.tick_pickup();
+        assert_eq!(out.removed, vec![600]);
+        assert_eq!(world.dropped_items.len(), 1);
+        let merged = world.dropped_items[&601];
+        assert_eq!(merged.count, 32);
+        assert_eq!(merged.age, 11, "older source age is preserved, then advances once");
+        assert_eq!(merged.pickup_delay, 6, "merged delay is max before this tick's decrement");
+        assert!(out.updated.iter().any(|item| item.entity_id == 601 && item.count == 32));
+    }
+
+    #[test]
+    fn items_do_not_merge_across_distance_stack_limit_or_infinite_pickup_lock() {
+        let (mut world, _) = world_with_player((100.0, 62.0, 100.0));
+        world.dropped_items.insert(610, DroppedItem::new(610, (8.5, 62.5, 8.5), 9, 50));
+        world.dropped_items.insert(611, DroppedItem::new(611, (8.5, 62.5, 8.5), 9, 20));
+        world.dropped_items.insert(612, DroppedItem::new(612, (10.0, 62.5, 8.5), 9, 1));
+        let mut locked = DroppedItem::new(613, (8.5, 62.5, 8.5), 9, 1);
+        locked.pickup_delay = crate::inventory::INFINITE_PICKUP_DELAY_TICKS;
+        world.dropped_items.insert(613, locked);
+
+        let out = world.tick_pickup();
+        assert!(out.removed.is_empty());
+        assert_eq!(world.dropped_items.len(), 4);
+        assert_eq!(world.dropped_items[&610].count, 50);
+        assert_eq!(world.dropped_items[&611].count, 20);
+        assert_eq!(world.dropped_items[&612].count, 1);
+        assert_eq!(world.dropped_items[&613].count, 1);
     }
 
     #[test]
