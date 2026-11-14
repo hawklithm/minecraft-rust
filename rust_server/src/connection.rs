@@ -742,6 +742,8 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         world.clear_waypoints_for(player_key);
         // E145: 从当前广播日志末尾开始收看世界级包。
         world.register_broadcast_listener(player_key);
+        // E149: 初始 chunk 视图 = 出生区块（`send_chunk_batch` 的 5×5）。
+        world.set_player_chunk_view(player_key, (0, 0));
     }
     let result = configuration_stage(conn, state.clone(), player_key, &name).await;
     // E142: `ServerWaypointManager.removePlayer` —— 断线后其他客户端收到
@@ -2355,6 +2357,11 @@ async fn sync_chunk_view(
     let new_center = cs::chunk_center_of(pos);
     if *center == Some(new_center) {
         return;
+    }
+    // E149: 实体广播的 chunk-map 视图随玩家移动更新。
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.set_player_chunk_view(player_key, new_center);
     }
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
     let (add, remove) = cs::diff(sent, &next);

@@ -197,6 +197,16 @@ impl EntityRegistry {
 
 pub static ENTITY_TYPES: LazyLock<EntityRegistry> = LazyLock::new(EntityRegistry::builtin);
 
+/// E149：`EntityType#updateInterval`（`u32::MAX` = `noUpdateInterval()`）。
+/// 未知路径退回 `EntityType.Builder` 的默认值 3。
+pub fn update_interval_of(path: &str) -> u32 {
+    ENTITY_TYPES
+        .id_of(path)
+        .and_then(|id| ENTITY_TYPES.by_id(id))
+        .map(|t| t.update_interval)
+        .unwrap_or(3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

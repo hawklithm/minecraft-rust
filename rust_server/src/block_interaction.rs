@@ -921,6 +921,16 @@ pub struct BlockWorld {
     pub broadcast_log: Vec<crate::block_interaction::BroadcastEntry>,
     /// E145: 每个连接的广播游标（index into `broadcast_log`）。
     pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
+    /// E149: 每个连接已跟踪的 chunk 视图中心（`ChunkMap.isChunkTracked`
+    /// 的近似；半径 = `chunk_streaming::VIEW_RADIUS`）。实体包只有在
+    /// 接收者的视图矩形内才投递。
+    pub player_chunk_views: std::collections::BTreeMap<u64, (i32, i32)>,
+    /// E149: 矿车步骤的未发送缓冲（vanilla `ServerEntity` 的 `lerpSteps`
+    /// 在 `update_interval` 到期时整批发出）。
+    pub minecart_pending_steps:
+        std::collections::BTreeMap<u32, Vec<crate::game_packets_extra::MinecartStep>>,
+    /// E149: 矿车同步的 20 Hz 计数（`tick % update_interval == 0` 时 flush）。
+    pub minecart_sync_ticks: u32,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -1016,6 +1026,9 @@ impl BlockWorld {
             minecarts: std::collections::BTreeMap::new(),
             broadcast_log: Vec::new(),
             broadcast_cursors: std::collections::BTreeMap::new(),
+            player_chunk_views: std::collections::BTreeMap::new(),
+            minecart_pending_steps: std::collections::BTreeMap::new(),
+            minecart_sync_ticks: 0,
             trading_with: std::collections::BTreeMap::new(),
         }
     }
@@ -2115,6 +2128,8 @@ impl BlockWorld {
     fn step_items(&mut self) -> Vec<(u32, f64)> {
         let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
         let mut moves = Vec::new();
+        // E149：`EntityType.ITEM.update_interval = 20`。
+        let interval = crate::entity_types::update_interval_of("item");
         for id in ids {
             let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
             if item.on_ground {
@@ -2134,11 +2149,16 @@ impl BlockWorld {
                 item.pos.1 = top;
                 item.vy = 0.0;
                 item.on_ground = true;
-                moves.push((id, top - prev_y));
             } else {
                 item.pos.1 = next_y;
-                moves.push((id, next_y - prev_y));
             }
+            // 只有到期 tick 才发 CB 50；中间 tick 的高度差累积到基准上。
+            let due = interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
+            if due {
+                moves.push((id, item.pos.1 - item.last_sent_y));
+                item.last_sent_y = item.pos.1;
+            }
+            item.sync_ticks = item.sync_ticks.wrapping_add(1);
             self.dropped_items.insert(id, item);
         }
         moves
@@ -2790,7 +2810,13 @@ impl BlockWorld {
 
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
+        self.player_chunk_views.remove(&key);
         self.trim_broadcast();
+    }
+
+    /// E149：记录连接当前跟踪的 chunk 视图中心（`ChunkTrackingView`）。
+    pub fn set_player_chunk_view(&mut self, key: u64, center: (i32, i32)) {
+        self.player_chunk_views.insert(key, center);
     }
 
     /// 追加一条世界级包（所有在线连接都会收到）。
@@ -2841,28 +2867,46 @@ impl BlockWorld {
         });
     }
 
-    /// 取走本连接游标之后的包，并推进游标。E146：实体包按接收者位置过滤。
+    /// 取走本连接游标之后的包，并推进游标。E146：实体包按接收者位置过滤；
+    /// E149：再按接收者的 chunk 视图（`ChunkMap.isChunkTracked`）过滤。
     pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
         let cursor = self
             .broadcast_cursors
             .entry(key)
             .or_insert(self.broadcast_log.len());
         let receiver = self.players.get(&key).copied();
+        let view = self.player_chunk_views.get(&key).copied();
         let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[*cursor..]
             .iter()
             .filter(|e| {
                 if e.except == Some(key) {
                     return false;
                 }
-                match (e.origin, receiver) {
-                    (Some(origin), Some(pos)) => {
+                let Some(origin) = e.origin else {
+                    // 没有位置信息（方块/时间/天气）→ 所有人可见。
+                    return true;
+                };
+                // E149: `ChunkMap.TrackedEntity.updatePlayer` 要求
+                // `isChunkTracked(player, entityChunk)` —— 接收者视图矩形
+                // （中心 ± VIEW_RADIUS 区块）内才可见。视图在登录时注册，
+                // 与接收者是否发过移动包无关。
+                if let Some((vcx, vcz)) = view {
+                    let r = crate::chunk_streaming::VIEW_RADIUS;
+                    let ecx = (origin.0 / 16.0).floor() as i32;
+                    let ecz = (origin.2 / 16.0).floor() as i32;
+                    if (ecx - vcx).abs() > r || (ecz - vcz).abs() > r {
+                        return false;
+                    }
+                }
+                // E146: 接收者位置未知时只做视图过滤，不做距离过滤。
+                match receiver {
+                    Some(pos) => {
                         let dx = origin.0 - pos.0;
                         let dy = origin.1 - pos.1;
                         let dz = origin.2 - pos.2;
                         dx * dx + dy * dy + dz * dz <= e.range * e.range
                     }
-                    // 没有位置信息（方块/时间/天气）或接收者位置未知 → 不过滤。
-                    _ => true,
+                    None => true,
                 }
             })
             .map(|e| (e.packet_id, e.payload.clone()))
@@ -3141,6 +3185,8 @@ impl BlockWorld {
                                     count,
                                     vy: 0.0,
                                     on_ground: false,
+                                    last_sent_y: stack_pos.1,
+                                    sync_ticks: 0,
                                 },
                             );
                             self.pending_item_spawns.push(entity_id);
@@ -6120,6 +6166,22 @@ mod broadcast_tests {
         w.broadcast_entity_except(47, vec![1], (0.0, 64.0, 0.0), 64.0, Some(1));
         assert!(w.take_broadcast(1).is_empty());
         assert_eq!(w.take_broadcast(2), vec![(47, vec![1])]);
+    }
+
+    #[test]
+    fn entity_broadcast_is_chunk_view_filtered() {
+        let mut w = BlockWorld::new(36);
+        w.register_broadcast_listener(1);
+        // E149: 视图中心 (0,0)、半径 2 → chunk -2..=2。
+        w.set_player_chunk_view(1, (0, 0));
+        w.set_player_pos(1, (0.0, 64.0, 0.0));
+        w.broadcast_entity(1, vec![9], (30.0, 64.0, 0.0), 128.0); // chunk 1：可见
+        w.broadcast_entity(1, vec![10], (60.0, 64.0, 0.0), 128.0); // chunk 3：视图外
+        assert_eq!(w.take_broadcast(1), vec![(1, vec![9])]);
+        // 视图跟随玩家移动后可再次看见 chunk 3。
+        w.set_player_chunk_view(1, (3, 0));
+        w.broadcast_entity(1, vec![11], (60.0, 64.0, 0.0), 128.0);
+        assert_eq!(w.take_broadcast(1), vec![(1, vec![11])]);
     }
 
     #[test]

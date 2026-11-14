@@ -466,6 +466,12 @@ impl MobAi {
                 .by_id(mob.entity_type as usize)
                 .map(|t| t.path)
                 .unwrap_or("");
+            // E149：`ServerEntity.sendChanges` 的 updateInterval 门控
+            // （默认 3；`u32::MAX` = noUpdateInterval，永不周期性同步）。
+            let update_interval = ENTITY_TYPES
+                .by_id(mob.entity_type as usize)
+                .map(|t| t.update_interval)
+                .unwrap_or(3);
             let behaviour = behaviour_of(path);
             let mut brain = self
                 .brains
@@ -682,7 +688,12 @@ impl MobAi {
                     let world_len_sqr = len_sqr / (crate::movement_packets::TRUNCATION_STEPS
                         * crate::movement_packets::TRUNCATION_STEPS);
                     let forced = brain.ticks % FORCED_POS_UPDATE_PERIOD == 0;
-                    if world_len_sqr >= TOLERANCE_LEVEL_POSITION || forced {
+                    // E149：未到期时不推进 `base`，位移在下一个到期 tick
+                    // 累积成更大的 VecDelta（与 vanilla 一致）。
+                    let interval_due = update_interval == 1
+                        || (update_interval != u32::MAX
+                            && brain.ticks % update_interval == 0);
+                    if interval_due && (world_len_sqr >= TOLERANCE_LEVEL_POSITION || forced) {
                         outcome.moves.push(AiMove { id, on_ground: brain.on_ground, delta: d });
                         self.moves_sent += 1;
                         brain.base = next;

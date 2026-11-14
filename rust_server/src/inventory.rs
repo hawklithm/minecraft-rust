@@ -411,12 +411,26 @@ pub struct DroppedItem {
     pub vy: f64,
     /// E84: 已经落地（落地后不再积分重力，也不再发 CB 50）。
     pub on_ground: bool,
+    /// E149: 上次同步给客户端的 y（CB 50 VecDelta 基准）与 tick 计数
+    /// （`EntityType.ITEM.update_interval = 20`）。
+    pub last_sent_y: f64,
+    pub sync_ticks: u32,
 }
 
 impl DroppedItem {
     pub fn new(entity_id: u32, pos: (f64, f64, f64), item: u32, count: u32) -> Self {
         // `Block.popResource` 给物品一个向上的初速度 0.2。
-        DroppedItem { entity_id, pos, age: 0, item, count, vy: 0.2, on_ground: false }
+        DroppedItem {
+            entity_id,
+            pos,
+            age: 0,
+            item,
+            count,
+            vy: 0.2,
+            on_ground: false,
+            last_sent_y: pos.1,
+            sync_ticks: 0,
+        }
     }
 }
 

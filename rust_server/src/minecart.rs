@@ -161,6 +161,7 @@ impl BlockWorld {
     }
 
     pub fn remove_minecart(&mut self, id: u32) -> bool {
+        self.minecart_pending_steps.remove(&id);
         self.minecarts.remove(&id).is_some()
     }
 
@@ -245,6 +246,10 @@ impl BlockWorld {
     }
 
     /// 20 Hz 门控（与其他运行时相同的补帧模式）。
+    ///
+    /// E149：按 `EntityType.MINECART.update_interval`（默认 3）整批 flush ——
+    /// vanilla `ServerEntity.sendChanges` 只在 `updateInterval.test(tickCount)`
+    /// 时把累积的 `lerpSteps` 一次发出，中间 tick 的 step 不丢。
     pub fn tick_minecarts_at(&mut self, now: std::time::Instant) -> Vec<(u32, Vec<MinecartStep>)> {
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
         const MAX_CATCH_UP: u32 = 4;
@@ -253,12 +258,20 @@ impl BlockWorld {
             self.last_minecart_tick = Some(now);
             return out;
         };
+        let interval = crate::entity_types::update_interval_of("minecart");
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+            let due = interval == 1 || self.minecart_sync_ticks % interval == 0;
+            self.minecart_sync_ticks = self.minecart_sync_ticks.wrapping_add(1);
             for (id, step) in self.tick_minecarts() {
-                match out.iter_mut().find(|(existing, _)| *existing == id) {
-                    Some((_, steps)) => steps.push(step),
-                    None => out.push((id, vec![step])),
+                self.minecart_pending_steps.entry(id).or_default().push(step);
+            }
+            if due {
+                for (id, steps) in std::mem::take(&mut self.minecart_pending_steps) {
+                    match out.iter_mut().find(|(existing, _)| *existing == id) {
+                        Some((_, merged)) => merged.extend(steps),
+                        None => out.push((id, steps)),
+                    }
                 }
             }
             last += STEP;
@@ -680,6 +693,24 @@ mod tests {
         assert!(speeds.len() <= 2, "{speeds:?}");
         assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
         assert!(w.tick_minecarts().is_empty());
+    }
+
+    #[test]
+    fn cart_steps_are_flushed_every_update_interval() {
+        let mut w = flat_rails(8..=13, 62, 8);
+        let id = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        let t0 = std::time::Instant::now();
+        assert!(w.tick_minecarts_at(t0).is_empty()); // 初始化计时
+        // 3 个 tick：tick1 到期（发放 1 步），tick2/3 只累积。
+        let out = w.tick_minecarts_at(t0 + std::time::Duration::from_millis(150));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, id);
+        assert_eq!(out[0].1.len(), 1);
+        // tick4 到期：把 tick2..4 的 3 步一次发出。
+        let out = w.tick_minecarts_at(t0 + std::time::Duration::from_millis(200));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.len(), 3);
+        assert!(out[0].1.iter().all(|s| s.position.0 > 8.0));
     }
 
     #[test]

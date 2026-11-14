@@ -54,6 +54,8 @@ pub struct Arrow {
     pub last_sent: (f64, f64, f64),
     /// 刚生成：本 tick 只入队 CB 2，不参与物理（vanilla 下一 tick 才 tick）。
     pub spawn_tick_pending: bool,
+    /// E149: 存活 tick 计数，用于 `update_interval`（箭 = 20）门控。
+    pub sync_ticks: u32,
 }
 
 impl Arrow {
@@ -185,6 +187,7 @@ impl BlockWorld {
                 in_ground_time: 0,
                 last_sent: origin,
                 spawn_tick_pending: true,
+                sync_ticks: 0,
             },
         );
         self.pending_arrow_spawns.push(id);
@@ -306,14 +309,19 @@ impl BlockWorld {
                 continue;
             }
             // 位移广播（`ServerEntity#sendChanges` 的 VecDelta 基准）。
+            // E149：`EntityType.ARROW.update_interval = 20` —— 只有到期 tick
+            // 才发 CB 50；中间 tick 的位移累积在 `last_sent` 基准上。
+            let interval = crate::entity_types::update_interval_of("arrow");
+            let due = interval == 1 || (interval != u32::MAX && a.sync_ticks % interval == 0);
             let (dx, dy, dz) = (a.x - a.last_sent.0, a.y - a.last_sent.1, a.z - a.last_sent.2);
             let moved = (dx * 4096.0).round().abs() >= 1.0
                 || (dy * 4096.0).round().abs() >= 1.0
                 || (dz * 4096.0).round().abs() >= 1.0;
-            if moved {
+            if moved && due {
                 a.last_sent = a.pos();
                 out.moves.push((id, dx, dy, dz));
             }
+            a.sync_ticks = a.sync_ticks.wrapping_add(1);
             self.projectiles.insert(id, a);
         }
         out
