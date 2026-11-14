@@ -1,11 +1,11 @@
-//! E96 (M4-3): `RandomTick` for crops — wheat / carrots / potatoes / beetroots.
+//! E96/E160: `RandomTick` state for crops and cactus growth.
 //!
 //! Vanilla path: `ServerLevel.tickChunk` rolls `randomTickSpeed` positions per
 //! section, and `CropBlock.randomTick` does
 //! `if (random.nextInt((int)(25.0F / getGrowthSpeed(...)) + 1) == 0) grow()`.
 //!
 //! Boundaries (documented):
-//! * only the four `CropBlock` subclasses above are handled;
+//! * only the four `CropBlock` subclasses plus cactus AGE are stored here;
 //! * the growth-speed term is pinned to `1.0F` (the slowest case — bare dirt /
 //!   no light bonuses), so the roll is `nextInt(26) == 0`;
 //! * crops are sampled per *section that actually contains a crop*, not every
@@ -14,7 +14,7 @@
 //! The `age` lives in `BlockWorld.crops.ages` because the world stores plain
 //! block ids; the wire state id is `state_of(block) + age` (each of these blocks
 //! has a single `age` property, verified against `work/block_states.tsv`:
-//! wheat/carrots/potatoes 8 states, beetroots 4).
+//! wheat/carrots/potatoes 8 states, beetroots 4, cactus 16).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -65,7 +65,9 @@ pub fn crop_def(block_id: u32) -> Option<&'static CropDef> {
 #[derive(Debug, Clone)]
 pub struct CropRuntime {
     pub ages: HashMap<Pos, u8>,
-    /// Section coordinates (`pos >> 4`) that contain at least one crop.
+    /// Positions that participate in random ticks, including age-less blocks.
+    active: BTreeSet<Pos>,
+    /// Section coordinates (`pos >> 4`) that contain a random-tick block.
     pub sections: BTreeSet<(i32, i32, i32)>,
     /// `GameRules.RANDOM_TICK_SPEED`, default 3.
     pub random_tick_speed: u32,
@@ -76,6 +78,7 @@ impl Default for CropRuntime {
     fn default() -> Self {
         CropRuntime {
             ages: HashMap::new(),
+            active: BTreeSet::new(),
             sections: BTreeSet::new(),
             random_tick_speed: 3,
             rng: 0x2545_F491_4F6C_DD1D,
@@ -104,25 +107,27 @@ impl CropRuntime {
     /// Register a freshly placed crop (`age = 0`).
     pub fn plant(&mut self, pos: Pos) {
         self.ages.insert(pos, 0);
+        self.active.insert(pos);
         self.sections.insert(Self::section_of(pos));
     }
 
-    /// E106: 只登记 section，**不写 age**。
+    /// E106: register section without writing an `age` property.
     ///
-    /// 用于 `grass_block` / `sugar_cane` / `cactus` 这类"要参与 RandomTick 但
-    /// 没有 `age` 属性"的方块 —— 给它们插 age 会让 `state_at` 算错 state id。
+    /// Used for age-less `grass_block` and `sugar_cane`; adding an age would
+    /// make `state_at` compute the wrong wire state id.
     pub fn activate(&mut self, pos: Pos) {
+        self.active.insert(pos);
         self.sections.insert(Self::section_of(pos));
     }
 
     /// Forget a position that is no longer a crop.
     pub fn remove(&mut self, pos: Pos) {
-        if self.ages.remove(&pos).is_some() {
-            let sec = Self::section_of(pos);
-            // Only drop the section when it truly has no crops left.
-            if !self.ages.keys().any(|p| Self::section_of(*p) == sec) {
-                self.sections.remove(&sec);
-            }
+        self.ages.remove(&pos);
+        self.active.remove(&pos);
+        let sec = Self::section_of(pos);
+        // Sections also contain age-less random-tick blocks such as grass.
+        if !self.active.iter().any(|p| Self::section_of(*p) == sec) {
+            self.sections.remove(&sec);
         }
     }
 
@@ -176,5 +181,19 @@ mod tests {
         rt.set_age((5, 70, 5), 3);
         assert_eq!(rt.age_at((5, 70, 5)), Some(3));
         assert_eq!(rt.age_at((0, 0, 0)), None);
+    }
+
+    #[test]
+    fn removing_one_active_block_keeps_its_section_until_all_are_removed() {
+        let mut rt = CropRuntime::new();
+        let grass = (1, 66, 1);
+        let cactus = (2, 66, 2);
+        rt.activate(grass);
+        rt.plant(cactus);
+        assert_eq!(rt.sections.len(), 1);
+        rt.remove(cactus);
+        assert!(rt.sections.contains(&(0, 4, 0)), "grass still random-ticks");
+        rt.remove(grass);
+        assert!(rt.sections.is_empty());
     }
 }
