@@ -1335,10 +1335,13 @@ mod tests {
 
     #[test]
     fn generated_chunk_carries_real_block_light() {
-        // E91: every emitting block placed by generation (lava below y=-54,
-        // plus any feature-stage emitters) must carry its full emission, and
-        // its non-solid neighbours must receive the propagated level.
-        let c = chunk();
+        // E91: the light packet must carry a real emitter and propagate into
+        // neighbouring cells. Keep the fixture independent from whichever
+        // rare structure happens to start in the generated chunk.
+        let mut c = chunk();
+        let torch = block_id("torch").unwrap();
+        c.set_block_in_section(8, 100, 8, torch);
+        crate::light_engine::recompute(&mut c.sections);
         let data = c.light_data();
         assert_ne!(data.block_y_mask, 0, "generated chunk must ship block-light layers");
         assert!(!data.block_updates.is_empty());

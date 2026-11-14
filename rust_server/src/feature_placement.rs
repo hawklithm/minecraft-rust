@@ -27,14 +27,15 @@
 //!    `data/minecraft/structure/igloo/bottom.nbt` (gzip NBT, block `nbt` tags).
 //!
 //! Bounded surfaces (documented, not silently implied): only the 14 ore
-//! placed-features, one oak tree shape and one structure template are wired;
-//! the full biome `featuresPerStep` sorting, carvers, `BlockPredicate`s,
-//! structure-set placement (salt/frequency/separation), processor lists,
+//! placed-features, one oak tree shape and the igloo/bottom template are wired;
+//! igloo random-spread spacing is exact, but biome gating, rotation, top/middle
+//! pieces and full surface alignment are not. Full biome `featuresPerStep`
+//! sorting, carvers, `BlockPredicate`s, other structure sets, processor lists,
 //! entity spawning and light updates after placement are not replicated.
 //! `Mth.sin` is approximated with `f64::sin`.
 
 use crate::blocks_data::BLOCK_DATA;
-use crate::core::Xoroshiro128PlusPlus;
+use crate::core::{LegacyRandom, Xoroshiro128PlusPlus};
 use crate::nbt::{self, Compound, Tag};
 use crate::structure_template::StructureTemplate;
 use crate::worldgen::{
@@ -49,6 +50,9 @@ const PACK_JSON: &str = include_str!("../data/feature_pack.json");
 pub const STEP_SURFACE_STRUCTURES: i32 = 4;
 pub const STEP_UNDERGROUND_ORES: i32 = 6;
 pub const STEP_VEGETAL_DECORATION: i32 = 9;
+const IGLOO_SPACING: i32 = 32;
+const IGLOO_SEPARATION: i32 = 8;
+const IGLOO_SALT: i64 = 14_357_618;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OreRule {
@@ -141,6 +145,24 @@ pub fn feature_seed(decoration: i64, index: i32, step: i32) -> i64 {
     decoration
         .wrapping_add(index as i64)
         .wrapping_add(10_000i64.wrapping_mul(step as i64))
+}
+
+/// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the 26.3
+/// igloo set (spacing 32, separation 8, linear spread, salt 14357618).
+pub fn igloo_candidate_chunk(seed: i64, source_chunk_x: i32, source_chunk_z: i32) -> (i32, i32) {
+    let grid_x = source_chunk_x.div_euclid(IGLOO_SPACING);
+    let grid_z = source_chunk_z.div_euclid(IGLOO_SPACING);
+    let mixed = (grid_x as i64)
+        .wrapping_mul(341_873_128_712)
+        .wrapping_add((grid_z as i64).wrapping_mul(132_897_987_541))
+        .wrapping_add(seed)
+        .wrapping_add(IGLOO_SALT);
+    let mut random = LegacyRandom::new(mixed);
+    let limit = IGLOO_SPACING - IGLOO_SEPARATION;
+    (
+        grid_x * IGLOO_SPACING + random.next_int_bounded_vanilla(limit),
+        grid_z * IGLOO_SPACING + random.next_int_bounded_vanilla(limit),
+    )
 }
 
 fn block_id(name: &str) -> Option<u32> {
@@ -354,13 +376,16 @@ fn place_structure(
     chunk_x: i32,
     chunk_z: i32,
 ) -> Vec<BlockEntity> {
+    if igloo_candidate_chunk(seed, chunk_x, chunk_z) != (chunk_x, chunk_z) {
+        return Vec::new();
+    }
     let Some(template) = load_structure_template() else { return Vec::new(); };
-    // Bounded stand-in for `StructureSet` placement: a deterministic offset
-    // inside the chunk, buried below the surface so it never changes the
-    // WORLD_SURFACE heightmap.
-    let ox = chunk_x * 16 + 2 + seed.rem_euclid(3) as i32;
-    let oz = chunk_z * 16 + 2 + seed.rem_euclid(5) as i32;
-    let oy = MIN_Y + 80;
+    // The extracted NBT is only igloo/bottom. Keep it below the local surface;
+    // top/middle pieces and full IglooStructure alignment are documented gaps.
+    let ox = chunk_x * 16 + 2;
+    let oz = chunk_z * 16 + 2;
+    let ground = top_solid(sections, chunk_x * 16 + 8, chunk_z * 16 + 8).unwrap_or(SEA_LEVEL);
+    let oy = (ground - 20).max(MIN_Y);
     let mut entities = Vec::new();
     for block in &template.blocks {
         let Some(state) = template.palette.get(block.state_id as usize) else { continue; };
@@ -525,7 +550,10 @@ mod tests {
     #[test]
     fn structure_pass_yields_block_entities() {
         let mut sections = stone_sections();
-        let entities = place_structure(&mut sections, 42, 0, 0);
+        assert!(place_structure(&mut sections, 42, 0, 0).is_empty(),
+            "non-candidate chunks must not place a structure");
+        let (chunk_x, chunk_z) = igloo_candidate_chunk(42, 0, 0);
+        let entities = place_structure(&mut sections, 42, chunk_x, chunk_z);
         assert!(!entities.is_empty(), "igloo/bottom.nbt has block entities");
         let tag = block_entities_nbt(&entities);
         if let Tag::List(items) = tag {
@@ -539,6 +567,27 @@ mod tests {
         } else {
             panic!("block_entities must be a list");
         }
+    }
+
+    #[test]
+    fn igloo_structure_set_uses_seeded_linear_spread_and_negative_floor_division() {
+        for seed in [0, 42, -1, 123_456_789] {
+            for (source_x, source_z) in [(0, 0), (31, 31), (32, 32), (-1, -1), (-33, 18)] {
+                let a = igloo_candidate_chunk(seed, source_x, source_z);
+                let b = igloo_candidate_chunk(seed, source_x, source_z);
+                assert_eq!(a, b);
+                let gx = source_x.div_euclid(IGLOO_SPACING);
+                let gz = source_z.div_euclid(IGLOO_SPACING);
+                assert!((gx * IGLOO_SPACING..gx * IGLOO_SPACING + 24).contains(&a.0));
+                assert!((gz * IGLOO_SPACING..gz * IGLOO_SPACING + 24).contains(&a.1));
+            }
+        }
+        let candidate = igloo_candidate_chunk(42, 0, 0);
+        assert!(candidate.0 >= 0 && candidate.1 >= 0);
+        assert!(candidate.0 < 24 && candidate.1 < 24);
+        assert_eq!(candidate, (1, 6), "pinned against work/igloo_spread_reference.py");
+        assert_eq!(igloo_candidate_chunk(42, -1, -1), (-32, -10));
+        assert_eq!(igloo_candidate_chunk(12345, 33, -2), (45, -10));
     }
 
     #[test]

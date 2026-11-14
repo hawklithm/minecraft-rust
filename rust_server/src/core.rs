@@ -438,7 +438,7 @@ pub struct LegacyRandom {
 }
 
 impl LegacyRandom {
-    const MASK: u64 = 0x0000_FFFF_FFFF; // 281474976710655
+    const MASK: u64 = 0x0000_FFFF_FFFF_FFFF; // (1 << 48) - 1 = 281474976710655
     const MULT: u64 = 25_214_903_917;
     const INC: u64 = 11;
 
@@ -472,6 +472,24 @@ impl LegacyRandom {
             let m = r % bound;
             if r - m + (bound - 1) >= 0 {
                 return m;
+            }
+        }
+    }
+    /// `BitRandomSource.nextInt(bound)` (L18-L35), which samples 31 bits and
+    /// uses multiply-high for powers of two. Kept separate from the older
+    /// bounded helper so random-spread placement follows vanilla exactly.
+    pub fn next_int_bounded_vanilla(&mut self, bound: i32) -> i32 {
+        if bound <= 0 {
+            return 0;
+        }
+        if bound & (bound - 1) == 0 {
+            return (((bound as i64) * (self.next_bits(31) as i64)) >> 31) as i32;
+        }
+        loop {
+            let sample = self.next_bits(31);
+            let modulo = sample % bound;
+            if sample.wrapping_sub(modulo).wrapping_add(bound - 1) >= 0 {
+                return modulo;
             }
         }
     }
