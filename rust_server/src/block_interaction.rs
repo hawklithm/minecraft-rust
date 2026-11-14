@@ -744,6 +744,9 @@ pub struct BlockWorld {
     /// keyed by connection
 /// id (uuid-derived) so a disconnect drops its entry.
     pub players: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    /// E153: live server-player entity ids, allocated from the same world
+    /// counter as mobs, minecarts, projectiles, and item entities.
+    pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
     ///
 /// S3 (E57): wall clock of the last global spawn tick (same 20 Hz gate as
     /// the fluid runtime).
@@ -966,6 +969,7 @@ impl BlockWorld {
             mobs: std::collections::BTreeMap::new(),
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
+            player_entity_ids: std::collections::BTreeMap::new(),
             last_spawn_tick: None,
             mob_ai: crate::mob_ai::MobAi::new(seed),
             last_ai_tick: None,
@@ -1049,6 +1053,24 @@ impl BlockWorld {
     /// `playerdata/<name>.dat` (the key alone is a one-way hash).
     pub fn register_player_name(&mut self, key: u64, name: &str) {
         self.player_names.insert(key, name.to_string());
+    }
+
+    /// E153: allocate one entity id for this live player connection. Reusing
+    /// the same key within a session is idempotent; a reconnect gets a fresh id.
+    pub fn join_player_entity(&mut self, key: u64) -> u32 {
+        if let Some(&id) = self.player_entity_ids.get(&key) {
+            return id;
+        }
+        let id = self.take_entity_id();
+        self.player_entity_ids.insert(key, id);
+        id
+    }
+
+    /// E153: forget a disconnected player's entity id and remove stale tracking.
+    pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
+        let id = self.player_entity_ids.remove(&key)?;
+        self.entity_seen_by.remove(&id);
+        Some(id)
     }
 
     /// `ServerPlayer`
@@ -1162,7 +1184,7 @@ impl BlockWorld {
         let outcome = crate::damage::apply(vitals, source, &ctx, amount, &mut rng)?;
         self.pending_damage.push(PendingDamage {
             victim: key,
-            entity_id: PLAYER_ENTITY_ID as i32,
+            entity_id: self.player_entity_ids.get(&key).copied().unwrap_or(PLAYER_ENTITY_ID) as i32,
             source: source.clone(),
             outcome: outcome.clone(),
         });
@@ -4285,6 +4307,12 @@ impl PlayerInteraction {
         }
     }
 
+    fn entity_id(&self, world: &BlockWorld) -> u32 {
+        self.player_key
+            .and_then(|key| world.player_entity_ids.get(&key).copied())
+            .unwrap_or(PLAYER_ENTITY_ID)
+    }
+
     /// E70: the selected hotbar stack's item
 /// name (`Inventory#getSelectedItem`).
     /// Tests pin it with `held_override`; live connections resolve it from the
@@ -4386,7 +4414,7 @@ impl PlayerInteraction {
                         self.destroying = None;
                         self.last_sent_state = -1;
                         effects.push(Effect::Destruction {
-                            breaker_id: PLAYER_ENTITY_ID,
+                            breaker_id: self.entity_id(world),
                             pos,
                             progress: 255,
                         });
@@ -4400,7 +4428,7 @@ impl PlayerInteraction {
             Action::AbortDestroyBlock => {
                 self.destroying = None;
                 self.last_sent_state = -1;
-                effects.push(Effect::Destruction { breaker_id: PLAYER_ENTITY_ID, pos, progress: 255 });
+                effects.push(Effect::Destruction { breaker_id: self.entity_id(world), pos, progress: 255 });
             }
             Action::StartDestroyBlock => {
                 let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
@@ -4425,7 +4453,7 @@ impl PlayerInteraction {
                 let state = (per_tick * 10.0) as i32;
                 self.last_sent_state = state;
                 effects.push(Effect::Destruction {
-                    breaker_id: PLAYER_ENTITY_ID,
+                    breaker_id: self.entity_id(world),
                     pos,
                     progress: state.clamp(0, 10) as u8,
                 });
@@ -4649,7 +4677,7 @@ impl PlayerInteraction {
             if name == "air" {
                 self.destroying = None;
                 self.last_sent_state = -1;
-                effects.push(Effect::Destruction { breaker_id: PLAYER_ENTITY_ID, pos, progress: 255 });
+                effects.push(Effect::Destruction { breaker_id: self.entity_id(world), pos, progress: 255 });
                 return effects;
             }
             let per_tick = self.destroy_progress(held, name, destroy_time_of(block_id));
@@ -4657,7 +4685,7 @@ impl PlayerInteraction {
             let state = (total * 10.0) as i32;
             if state != self.last_sent_state {
                 effects.push(Effect::Destruction {
-                    breaker_id: PLAYER_ENTITY_ID,
+                    breaker_id: self.entity_id(world),
                     pos,
                     progress: state.clamp(0, 10) as u8,
                 });

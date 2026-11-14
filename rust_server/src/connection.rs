@@ -734,10 +734,13 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     // Configuration stage (documented approximation: brand + features + known
     // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
     let player_key = player_key(&name);
+    let player_entity_id;
     // E127: 记住登录玩家的真实 UUID（驯服 owner metadata 要写回 16 字节）。
     // E142: 新会话的客户端没有旧航点，清掉上一会话的航点同步状态。
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.register_player_name(player_key, &name);
+        player_entity_id = world.join_player_entity(player_key);
         world.player_uuids.insert(player_key, profile_uuid);
         world.clear_waypoints_for(player_key);
         // E145: 从当前广播日志末尾开始收看世界级包。
@@ -745,12 +748,21 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         // E149: 初始 chunk 视图 = 出生区块（`send_chunk_batch` 的 5×5）。
         world.set_player_chunk_view(player_key, (0, 0));
     }
-    let result = configuration_stage(conn, state.clone(), player_key, &name).await;
+    let result = configuration_stage(conn, state.clone(), player_key, player_entity_id, &name).await;
     // E142: `ServerWaypointManager.removePlayer` —— 断线后其他客户端收到
     // UNTRACK；本连接作为接收者的航点状态一并清理。
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.remove_player_pos(player_key);
+        let seen = world.player_entity_ids.get(&player_key)
+            .map(|id| world.entity_seen_by.contains_key(id))
+            .unwrap_or(false);
+        if let Some(id) = world.leave_player_entity(player_key).filter(|_| seen) {
+            let mut payload = Vec::new();
+            p::write_varint(&mut payload, 1);
+            p::write_varint(&mut payload, id);
+            world.broadcast(CB_REMOVE_ENTITIES, payload);
+        }
         world.clear_waypoints_for(player_key);
         // E151: 断线下车。
         world.clear_minecart_rider(player_key);
@@ -766,6 +778,7 @@ async fn configuration_stage(
     conn: &mut GameConnection,
     state: Arc<ServerState>,
     player_key: u64,
+    player_entity_id: u32,
     player_name: &str,
 ) -> Result<(), std::io::Error> {
     // S3 (E57): `spawn-monsters` / difficulty gate for the natural-spawn
@@ -931,7 +944,9 @@ async fn configuration_stage(
                         if crate::simulation::needs_correction(&rep, &corrected) {
                             let pos = corrected;
                             let delta = Vec3::new(0.0, 0.0, 0.0);
-                            let payload = crate::entity_sync::encode_teleport_entity(1, &pos, &delta, 0.0, 0.0, 0, p.on_ground);
+                            let self_id = state.world.lock().unwrap_or_else(|e| e.into_inner())
+                                .player_entity_ids.get(&player_key).copied().unwrap_or(0);
+                            let payload = crate::entity_sync::encode_teleport_entity(self_id, &pos, &delta, 0.0, 0.0, 0, p.on_ground);
                             let _ = conn.write_packet_plain(CB_TELEPORT_ENTITY, &payload).await;
                         }
                     }
@@ -1142,7 +1157,9 @@ async fn configuration_stage(
                     }
                     let mut buf = Vec::new();
                     crate::protocol::write_varint(&mut buf, *item_entity);
-                    crate::protocol::write_varint(&mut buf, crate::block_interaction::PLAYER_ENTITY_ID as u32);
+                    let player_id = state.world.lock().unwrap_or_else(|e| e.into_inner())
+                        .player_entity_ids.get(&player_key).copied().unwrap_or(0);
+                    crate::protocol::write_varint(&mut buf, player_id);
                     crate::protocol::write_varint(&mut buf, *amount);
                     let _ = conn.write_packet_plain(CB_TAKE_ITEM_ENTITY, &buf).await;
                 }
@@ -1423,7 +1440,7 @@ async fn configuration_stage(
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66). Bounded-but-structurally-correct
                 // overworld values; see game_login.rs + ledger E45.
-                let _ = conn.write_packet_plain(CB_LOGIN, &crate::game_login::encode_login(1, 42)).await;
+                let _ = conn.write_packet_plain(CB_LOGIN, &crate::game_login::encode_login(player_entity_id as i32, 42)).await;
                 let _ = conn
                     .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &crate::game_login::encode_set_default_spawn_position())
                     .await;
@@ -1717,10 +1734,7 @@ async fn configuration_stage(
                         })
                     };
                     if let Some(pos) = cart_pos {
-                        let swing = crate::block_interaction::encode_animate(
-                            crate::block_interaction::PLAYER_ENTITY_ID as u32,
-                            0,
-                        );
+                        let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
                         let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                         if let Some(item_id) = crate::block_interaction::item_id_of("minecart") {
                             let stack_pos = (pos.0, pos.1 + 0.1, pos.2);
@@ -1775,10 +1789,7 @@ async fn configuration_stage(
                         w.hurt_mob(target, amount, &source).map(|h| (h, crit))
                     };
                     // 挥臂（CB 3 SWING_MAIN_HAND）
-                    let swing = crate::block_interaction::encode_animate(
-                        crate::block_interaction::PLAYER_ENTITY_ID as u32,
-                        0,
-                    );
+                    let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
                     let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                     if let Some((hit, crit)) = hit {
                         let eid = target as i32;
@@ -1973,9 +1984,7 @@ async fn configuration_stage(
                                     Some(Vec::new())
                                 } else {
                                     match w.seat_minecart(eid, player_key) {
-                                        Some(true) => Some(vec![
-                                            crate::block_interaction::PLAYER_ENTITY_ID,
-                                        ]),
+                                        Some(true) => Some(vec![player_entity_id]),
                                         _ => None,
                                     }
                                 };
@@ -2772,6 +2781,76 @@ fn queue_entity_tracking(
             world.send_to(player_key, CB_REMOVE_ENTITIES, buf);
         }
     }
+
+    // E153: players are entities too. The local player is created from CB 46
+    // and must not be re-added to itself; other live players need their profile
+    // before CB 2 so the client can resolve the player entity.
+    let player_range = crate::entity_types::ENTITY_TYPES
+        .id_of("player")
+        .map(|id| entity_range(id as u32))
+        .unwrap_or(128.0);
+    let players: Vec<(u64, u32, (f64, f64, f64), String, [u8; 16])> = world
+        .player_entity_ids
+        .iter()
+        .filter_map(|(&key, &id)| {
+            if key == player_key {
+                return None;
+            }
+            let pos = *world.players.get(&key)?;
+            let name = world.player_names.get(&key)?.clone();
+            let uuid = *world.player_uuids.get(&key)?;
+            Some((key, id, pos, name, uuid))
+        })
+        .collect();
+    for (_key, id, origin, name, uuid) in players {
+        let visible = world.entity_visible_to(player_key, origin, player_range);
+        let seen = world.is_entity_seen_by(id, player_key);
+        if visible && !seen {
+            world.set_entity_seen_by(id, player_key, true);
+            let profile = crate::player_sync::PlayerProfile {
+                name,
+                properties: Vec::new(),
+            };
+            let info = crate::player_sync::encode_player_info_update(&[(
+                u64::from_be_bytes(uuid[..8].try_into().unwrap()),
+                u64::from_be_bytes(uuid[8..].try_into().unwrap()),
+                &profile,
+                crate::player_sync::PlayerEntryData {
+                    game_mode: 0,
+                    listed: true,
+                    latency: 0,
+                    list_order: 0,
+                    show_hat: false,
+                },
+                None,
+            )]);
+            world.send_to(player_key, CB_PLAYER_INFO_UPDATE, info);
+            let mut add = Vec::new();
+            AddEntityPacket {
+                id,
+                uuid,
+                entity_type_id: crate::entity_types::ENTITY_TYPES
+                    .id_of("player")
+                    .unwrap_or(0) as u32,
+                x: origin.0,
+                y: origin.1,
+                z: origin.2,
+                movement: (0.0, 0.0, 0.0),
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            }
+            .encode(&mut add);
+            world.send_to(player_key, CB_ADD_ENTITY, add);
+        } else if !visible && seen {
+            world.set_entity_seen_by(id, player_key, false);
+            let mut buf = Vec::new();
+            p::write_varint(&mut buf, 1);
+            p::write_varint(&mut buf, id);
+            world.send_to(player_key, CB_REMOVE_ENTITIES, buf);
+        }
+    }
 }
 
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
@@ -3126,6 +3205,60 @@ fn mob_uuid(id: u32) -> [u8; 16] {
     uuid[4] = 0x5A; // "S3 mob" marker
     uuid[15] = 0x01;
     uuid
+}
+
+#[cfg(test)]
+mod e153_player_entity_tests {
+    use super::*;
+
+    #[test]
+    fn player_entities_are_added_removed_and_readded_per_view() {
+        let mut world = crate::block_interaction::BlockWorld::new(153);
+        for key in [10u64, 20] {
+            world.register_broadcast_listener(key);
+            world.register_player_name(key, if key == 10 { "First" } else { "Second" });
+            world.player_uuids.insert(key, [key as u8; 16]);
+            world.join_player_entity(key);
+            world.set_player_chunk_view(key, (0, 0));
+        }
+        let first = world.player_entity_ids[&10];
+        let second = world.player_entity_ids[&20];
+        assert_ne!(first, second);
+        world.set_player_pos(10, (8.0, 64.0, 8.0));
+        world.set_player_pos(20, (10.0, 64.0, 8.0));
+
+        queue_entity_tracking(&mut world, 10);
+        let packets = world.take_broadcast(10);
+        assert!(packets.iter().any(|(id, _)| *id == CB_PLAYER_INFO_UPDATE));
+        let added = packets.iter().find(|(id, _)| *id == CB_ADD_ENTITY).unwrap();
+        let mut off = 0;
+        assert_eq!(p::read_varint(&added.1, &mut off), second);
+        assert!(!world.is_entity_seen_by(first, 10));
+        assert!(world.is_entity_seen_by(second, 10));
+
+        queue_entity_tracking(&mut world, 20);
+        let packets = world.take_broadcast(20);
+        let added = packets.iter().find(|(id, _)| *id == CB_ADD_ENTITY).unwrap();
+        let mut off = 0;
+        assert_eq!(p::read_varint(&added.1, &mut off), first);
+
+        world.set_player_pos(10, (1000.0, 64.0, 1000.0));
+        queue_entity_tracking(&mut world, 20);
+        let packets = world.take_broadcast(20);
+        let removed = packets.iter().find(|(id, _)| *id == CB_REMOVE_ENTITIES).unwrap();
+        let mut off = 0;
+        assert_eq!(p::read_varint(&removed.1, &mut off), 1);
+        assert_eq!(p::read_varint(&removed.1, &mut off), first);
+        assert!(!world.is_entity_seen_by(first, 20));
+
+        world.set_player_pos(10, (8.0, 64.0, 8.0));
+        queue_entity_tracking(&mut world, 20);
+        let packets = world.take_broadcast(20);
+        let added = packets.iter().find(|(id, _)| *id == CB_ADD_ENTITY).unwrap();
+        let mut off = 0;
+        assert_eq!(p::read_varint(&added.1, &mut off), first);
+        assert!(world.is_entity_seen_by(first, 20));
+    }
 }
 
 
