@@ -90,9 +90,13 @@ pub fn lp_vec3_decode(buf: &[u8], off: &mut usize) -> (f64, f64, f64) {
 }
 
 /// Mth.packDegrees: degrees → 0..255 byte.
+///
+/// E148: 负数必须先转 `i32` 再 `& 0xFF`。Rust 的 `f32 as u16` 对负数是
+/// **饱和到 0**（不是 Java 的 byte 截断），会让矿车下坡的 `xRot = -45°`
+/// 在线上变成 0。
 #[inline]
 pub fn pack_degrees(degrees: f32) -> u8 {
-    ((degrees * 256.0 / 360.0) as u16 & 0xFF) as u8
+    ((degrees * 256.0 / 360.0) as i32 & 0xFF) as u8
 }
 
 /// Mth.unpackDegrees.
@@ -221,6 +225,13 @@ mod tests {
             let back = unpack_degrees(packed);
             assert!((back - deg).abs() < 2.0, "{back} vs {deg}");
         }
+    }
+
+    #[test]
+    fn negative_degrees_wrap_like_java_bytes() {
+        // E148：-45° → 224（矿车下坡的 xRot）。
+        assert_eq!(pack_degrees(-45.0), 224);
+        assert_eq!(pack_degrees(-90.0), 192);
     }
 
     #[test]

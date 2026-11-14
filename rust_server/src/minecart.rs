@@ -1,15 +1,26 @@
-//! E144：矿车（`AbstractMinecart` / `NewMinecartBehavior` 的最小直线轨道运行时）。
+//! E144/E148：矿车运行时（`AbstractMinecart` / `NewMinecartBehavior` 的有界复刻）。
 //!
 //! 反编译依据（`work/jadx-out/sources/net/minecraft/`，26.3）：
 //!  - `ServerEntity#handleMinecartPosRot`：矿车每 tick 把
 //!    `NewMinecartBehavior.lerpSteps` 打包成 CB 56；没有 step 时每 60 tick
 //!    补一条 `(position, deltaMovement, yRot, xRot, 1.0)`；
-//!  - `NewMinecartBehavior`：`ON_RAIL_Y_OFFSET = 0.1`；
-//!    朝向 `yRot = 180 - degrees(atan2(dz, dx))`（L297 / L379）；
-//!  - `MinecartStep.STREAM_CODEC`：Vec3 ×2 + ROTATION_BYTE ×2 + f32。
+//!  - `NewMinecartBehavior.tick / moveAlongTrack / calculateTrackSpeed`：
+//!    坡道下滑 `calculateSlopeSpeed`、未激活动力铁轨 `calculateHaltTrackSpeed`、
+//!    自然阻尼 `applyNaturalSlowdown`（空车 0.975）、限速 `getMaxSpeed`
+//!    （gamerule `maxMinecartSpeed` 8 → 0.4 格/tick）、动力铁轨
+//!    `calculateBoostTrackSpeed`（+0.06/tick，静止时按红石方向 +0.2）；
+//!  - `AbstractMinecart.EXITS`：10 种 `RailShape` 的两个出口向量（含坡道
+//!    的 ±1 y 偏移）；
+//!  - `ON_RAIL_Y_OFFSET = 0.1`；朝向 `yRot = 180 - degrees(atan2(dz, dx))`
+//!    （L297 / L379）；`xRot = 90 - degrees(atan2(horizontal, dy))`（L380）。
 //!
-//! 如实保留的边界：只支持**直轨**（`shape=north_south|east_west`）；
-//! 坡道 / 弯道 / 动力铁轨加速 / 碰撞 / 骑乘 / 掉落物都是后续工作。
+//! E148 覆盖：坡道（`ascending_*` 的 y 线性插值 + 下滑加速）、弯道
+//! （`south_east` 等 4 种对角出口）、动力铁轨加速/刹车、速度管线。
+//!
+//! 如实保留的边界：无碰撞/骑乘/掉落物；`powered` 只认方块状态（不模拟
+//! 红石网络，红石方向仅看四邻的实心方块）；不做 `restAtVShape` 的 V 形
+//! 坡道静止判定；`movementLeft` 的余量重分配只做单 tick 近似（每次迭代
+//! 最多 8 段）。
 
 use crate::block_interaction::BlockWorld;
 use crate::game_packets_extra::MinecartStep;
@@ -19,6 +30,23 @@ pub const ON_RAIL_Y_OFFSET: f64 = 0.1;
 /// `EntityType.MINECART` 的尺寸（0.98 × 0.7）。
 pub const MINECART_WIDTH: f64 = 0.98;
 pub const MINECART_HEIGHT: f64 = 0.7;
+
+/// `calculateSlopeSpeed`：坡道最小下滑加速度。
+const SLOPE_SLIDE_MIN: f64 = 0.0078125;
+/// `getSlowdownFactor`：空车每 tick 的自然阻尼。
+const NATURAL_SLOWDOWN: f64 = 0.975;
+/// `getMaxSpeed`：`maxMinecartSpeed` 8 格/秒 ÷ 20。
+const MAX_CART_SPEED: f64 = 8.0 / 20.0;
+/// `calculateBoostTrackSpeed`：每次迭代的加速度。
+const BOOST_PER_TICK: f64 = 0.06;
+/// `calculateHaltTrackSpeed`：低于该速度直接停住。
+const HALT_SPEED: f64 = 0.03;
+/// 静止时动力铁轨按红石方向给出的起步速度偏移。
+const BOOST_FROM_REST_EPS: f64 = 0.01;
+/// 位置/速度的数值零阈值。
+const MOVE_EPS: f64 = 1.0e-9;
+/// 跨过方块边界时的微小前推（vanilla `9.999999747378752E-6`）。
+const EXIT_EPS: f64 = 1.0e-6;
 
 /// `EntityType` 注册表里的 minecart（不硬编码 id）。
 pub fn minecart_entity_type_id() -> u32 {
@@ -37,6 +65,7 @@ pub struct Cart {
     pub vx: f64,
     pub vz: f64,
     pub y_rot: f32,
+    pub x_rot: f32,
     pub age: u32,
 }
 
@@ -46,17 +75,38 @@ impl Cart {
     }
 }
 
+/// 一个轨道方块的状态（`RailShape` + 动力铁轨的 `powered`）。
+#[derive(Debug, Clone, Copy)]
+struct Rail {
+    shape: &'static str,
+    powered_rail: bool,
+    powered: bool,
+}
+
 fn rail_name_ok(name: &str) -> bool {
     matches!(name, "rail" | "powered_rail" | "detector_rail" | "activator_rail")
 }
 
-/// `shape` → 移动轴（只认两条直轨）。
-fn shape_axis(shape: &str) -> Option<char> {
-    match shape {
-        "north_south" => Some('z'),
-        "east_west" => Some('x'),
-        _ => None,
-    }
+/// `AbstractMinecart.EXITS`（L62-72）：每个 `RailShape` 的两个出口矢量，
+/// 坡道的低端带 `y = -1`。返回 `(exit0, exit1)`。
+pub fn rail_exits(shape: &str) -> Option<((i32, i32, i32), (i32, i32, i32))> {
+    Some(match shape {
+        "north_south" => ((0, 0, -1), (0, 0, 1)),
+        "east_west" => ((-1, 0, 0), (1, 0, 0)),
+        "ascending_east" => ((-1, -1, 0), (1, 0, 0)),
+        "ascending_west" => ((-1, 0, 0), (1, -1, 0)),
+        "ascending_north" => ((0, 0, -1), (0, -1, 1)),
+        "ascending_south" => ((0, -1, -1), (0, 0, 1)),
+        "south_east" => ((0, 0, 1), (1, 0, 0)),
+        "south_west" => ((0, 0, 1), (-1, 0, 0)),
+        "north_west" => ((0, 0, -1), (-1, 0, 0)),
+        "north_east" => ((0, 0, -1), (1, 0, 0)),
+        _ => return None,
+    })
+}
+
+fn is_slope_shape(shape: &str) -> bool {
+    shape.starts_with("ascending_")
 }
 
 /// `180 - degrees(atan2(dz, dx))`（`NewMinecartBehavior` L297）。
@@ -66,19 +116,25 @@ pub fn cart_yaw(dx: f64, dz: f64) -> f32 {
 
 impl BlockWorld {
     /// 在 `pos`（轨道方块坐标）上方放一列矿车，`(vx, vz)` 是格/tick 初速度。
+    /// 坡道方块上按 y 插值取初始高度（中心 = 半坡）。
     pub fn spawn_minecart(&mut self, pos: (i32, i32, i32), vx: f64, vz: f64) -> u32 {
         let id = self.take_entity_id();
-        let y = pos.1 as f64 + ON_RAIL_Y_OFFSET;
+        let (cx, cz) = (pos.0 as f64 + 0.5, pos.2 as f64 + 0.5);
+        let y = match self.rail_at(pos) {
+            Some(rail) => self.rail_y_at(rail.shape, pos, cx, cz),
+            None => pos.1 as f64 + ON_RAIL_Y_OFFSET,
+        };
         self.minecarts.insert(
             id,
             Cart {
                 id,
-                x: pos.0 as f64 + 0.5,
+                x: cx,
                 y,
-                z: pos.2 as f64 + 0.5,
+                z: cz,
                 vx,
                 vz,
                 y_rot: cart_yaw(vx, vz),
+                x_rot: 0.0,
                 age: 0,
             },
         );
@@ -108,14 +164,84 @@ impl BlockWorld {
         self.minecarts.remove(&id).is_some()
     }
 
-    fn rail_shape_at(&self, pos: (i32, i32, i32)) -> Option<&'static str> {
+    fn rail_at(&self, pos: (i32, i32, i32)) -> Option<Rail> {
         let id = self.block(pos)?;
         let name = crate::worldgen::block_name(id);
         let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
         if !rail_name_ok(bare) {
             return None;
         }
-        crate::state_props::state_value(self.state_at(pos), "shape").or(Some("north_south"))
+        let state = self.state_at(pos);
+        let shape = crate::state_props::state_value(state, "shape").unwrap_or("north_south");
+        let powered_rail = bare == "powered_rail";
+        let powered = powered_rail
+            && crate::state_props::state_value(state, "powered")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+        Some(Rail { shape, powered_rail, powered })
+    }
+
+    /// `AbstractMinecart#getCurrentBlockPosOrRailBelow`：先看脚下（`y-1`），
+    /// 再看脚位所在方块。
+    fn rail_block_near(&self, x: f64, y: f64, z: f64) -> Option<((i32, i32, i32), Rail)> {
+        let bx = x.floor() as i32;
+        let by = y.floor() as i32;
+        let bz = z.floor() as i32;
+        if let Some(r) = self.rail_at((bx, by - 1, bz)) {
+            return Some(((bx, by - 1, bz), r));
+        }
+        self.rail_at((bx, by, bz)).map(|r| ((bx, by, bz), r))
+    }
+
+    /// 轨道平面高度：平轨/弯道 = 方块 y + 0.1；坡道按坡向线性插值。
+    fn rail_y_at(&self, shape: &str, block: (i32, i32, i32), x: f64, z: f64) -> f64 {
+        let (bx, by, bz) = (block.0 as f64, block.1 as f64, block.2 as f64);
+        let t = match shape {
+            "ascending_east" => x - bx,
+            "ascending_west" => bx + 1.0 - x,
+            "ascending_north" => bz + 1.0 - z,
+            "ascending_south" => z - bz,
+            _ => 0.0,
+        };
+        by + ON_RAIL_Y_OFFSET + t.clamp(0.0, 1.0)
+    }
+
+    /// `AbstractMinecart#isRedstoneConductor` 的近似：非空气/非铁轨/非流体。
+    fn is_redstone_conductor(&self, pos: (i32, i32, i32)) -> bool {
+        match self.block(pos) {
+            Some(id) => {
+                let name = crate::worldgen::block_name(id);
+                let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
+                bare != "air" && !rail_name_ok(bare) && bare != "water" && bare != "lava"
+            }
+            None => false,
+        }
+    }
+
+    /// `AbstractMinecart#getRedstoneDirection`：动力铁轨静止时由相邻实心
+    /// 方块决定起步方向（只认直线轨道）。
+    fn redstone_direction(&self, pos: (i32, i32, i32), shape: &str) -> Option<(f64, f64)> {
+        match shape {
+            "east_west" => {
+                if self.is_redstone_conductor((pos.0 - 1, pos.1, pos.2)) {
+                    Some((1.0, 0.0))
+                } else if self.is_redstone_conductor((pos.0 + 1, pos.1, pos.2)) {
+                    Some((-1.0, 0.0))
+                } else {
+                    None
+                }
+            }
+            "north_south" => {
+                if self.is_redstone_conductor((pos.0, pos.1, pos.2 - 1)) {
+                    Some((0.0, 1.0))
+                } else if self.is_redstone_conductor((pos.0, pos.1, pos.2 + 1)) {
+                    Some((0.0, -1.0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// 20 Hz 门控（与其他运行时相同的补帧模式）。
@@ -144,66 +270,19 @@ impl BlockWorld {
         out
     }
 
-    /// 单 tick：沿当前直轨前进；前方没有同轴直轨时停在当前方块中心。
+    /// 单 tick：速度管线 → 沿轨道线前进（坡道/弯道）。
     pub fn tick_minecarts(&mut self) -> Vec<(u32, MinecartStep)> {
         let ids: Vec<u32> = self.minecarts.keys().copied().collect();
         let mut out = Vec::new();
         for id in ids {
             let Some(mut cart) = self.minecarts.get(&id).cloned() else { continue };
             cart.age += 1;
-            let rail_y = (cart.y - ON_RAIL_Y_OFFSET).floor() as i32;
-            let cx = cart.x.floor() as i32;
-            let cz = cart.z.floor() as i32;
-            let Some(shape) = self.rail_shape_at((cx, rail_y, cz)) else {
-                // 不在轨道上：停住（vanilla 会掉落，本服无掉落物矿车）。
-                cart.vx = 0.0;
-                cart.vz = 0.0;
-                self.minecarts.insert(id, cart);
-                continue;
-            };
-            let Some(axis) = shape_axis(shape) else {
-                cart.vx = 0.0;
-                cart.vz = 0.0;
-                self.minecarts.insert(id, cart);
-                continue;
-            };
-            let mut moved = false;
-            if axis == 'x' {
-                cart.vz = 0.0;
-                if cart.vx != 0.0 {
-                    let nx = cart.x + cart.vx;
-                    let bx = nx.floor() as i32;
-                    if bx != cx && self.rail_shape_at((bx, rail_y, cz)).and_then(shape_axis) != Some('x') {
-                        cart.x = cx as f64 + 0.5;
-                        cart.vx = 0.0;
-                        moved = true;
-                    } else {
-                        cart.x = nx;
-                        moved = true;
-                    }
-                }
-            } else {
-                cart.vx = 0.0;
-                if cart.vz != 0.0 {
-                    let nz = cart.z + cart.vz;
-                    let bz = nz.floor() as i32;
-                    if bz != cz && self.rail_shape_at((cx, rail_y, bz)).and_then(shape_axis) != Some('z') {
-                        cart.z = cz as f64 + 0.5;
-                        cart.vz = 0.0;
-                        moved = true;
-                    } else {
-                        cart.z = nz;
-                        moved = true;
-                    }
-                }
-            }
-            cart.y = rail_y as f64 + ON_RAIL_Y_OFFSET;
-            cart.y_rot = cart_yaw(cart.vx, cart.vz);
+            let moved = self.tick_one_minecart(&mut cart);
             let step = MinecartStep {
                 position: cart.pos(),
                 movement: (cart.vx, 0.0, cart.vz),
                 y_rot: cart.y_rot,
-                x_rot: 0.0,
+                x_rot: cart.x_rot,
                 weight: 1.0,
             };
             self.minecarts.insert(id, cart);
@@ -213,18 +292,147 @@ impl BlockWorld {
         }
         out
     }
+
+    fn tick_one_minecart(&mut self, cart: &mut Cart) -> bool {
+        let old = cart.pos();
+        let Some((rail_pos, rail)) = self.rail_block_near(cart.x, cart.y, cart.z) else {
+            // 不在轨道上：停住（vanilla 会掉落，本服无掉落物矿车）。
+            cart.vx = 0.0;
+            cart.vz = 0.0;
+            return false;
+        };
+        // ---- `calculateTrackSpeed`：每 tick 一次的速度管线 ----------------
+        let mut vx = cart.vx;
+        let mut vz = cart.vz;
+        // 1. 坡道下滑（calculateSlopeSpeed，仅一次）。
+        let slide = f64::max(SLOPE_SLIDE_MIN, (vx * vx + vz * vz).sqrt() * 0.02);
+        match rail.shape {
+            "ascending_east" => vx -= slide,
+            "ascending_west" => vx += slide,
+            "ascending_north" => vz += slide,
+            "ascending_south" => vz -= slide,
+            _ => {}
+        }
+        // 2. 未激活动力铁轨刹车（calculateHaltTrackSpeed）。
+        if rail.powered_rail && !rail.powered {
+            let len = (vx * vx + vz * vz).sqrt();
+            if len < HALT_SPEED {
+                vx = 0.0;
+                vz = 0.0;
+            } else {
+                vx *= 0.5;
+                vz *= 0.5;
+            }
+        }
+        // 3. 自然阻尼 + 限速（applyNaturalSlowdown + getMaxSpeed）。
+        let raw = (vx * vx + vz * vz).sqrt();
+        if raw > 0.0 {
+            let len = (raw * NATURAL_SLOWDOWN).min(MAX_CART_SPEED);
+            let scale = len / raw;
+            vx *= scale;
+            vz *= scale;
+        }
+        // 4. 动力铁轨加速（calculateBoostTrackSpeed）。
+        if rail.powered_rail && rail.powered {
+            let len = (vx * vx + vz * vz).sqrt();
+            if len > BOOST_FROM_REST_EPS {
+                let scale = (len + BOOST_PER_TICK) / len;
+                vx *= scale;
+                vz *= scale;
+            } else if let Some((dx, dz)) = self.redstone_direction(rail_pos, rail.shape) {
+                vx = dx * 0.2;
+                vz = dz * 0.2;
+            }
+        }
+        cart.vx = vx;
+        cart.vz = vz;
+        let speed = (vx * vx + vz * vz).sqrt();
+        if speed < MOVE_EPS {
+            return false;
+        }
+        // ---- `stepAlongTrack`：沿当前轨道的出口线前进 ----------------------
+        let mut remaining = speed;
+        let mut iterations = 0;
+        while remaining > MOVE_EPS && iterations < 8 {
+            iterations += 1;
+            let Some((bpos, r)) = self.rail_block_near(cart.x, cart.y, cart.z) else { break };
+            let Some((e0, e1)) = rail_exits(r.shape) else { break };
+            // 出口矢量按 0.5 缩放到方块边界（vanilla `exit.scale(0.5)`）。
+            let dx = (e1.0 - e0.0) as f64 * 0.5;
+            let dz = (e1.2 - e0.2) as f64 * 0.5;
+            let line_len = (dx * dx + dz * dz).sqrt();
+            if line_len <= 0.0 {
+                break;
+            }
+            let (ox, oz) = (bpos.0 as f64 + 0.5, bpos.2 as f64 + 0.5);
+            let (x0, z0) = (ox + e0.0 as f64 * 0.5, oz + e0.2 as f64 * 0.5);
+            // 出口方向由速度与 exit0→exit1 的点积决定（vanilla `flip`）。
+            let flip = cart.vx * (e1.0 - e0.0) as f64 + cart.vz * (e1.2 - e0.2) as f64;
+            let forward = flip >= 0.0;
+            let p = if dx == 0.0 {
+                (cart.z - z0) / dz
+            } else if dz == 0.0 {
+                (cart.x - x0) / dx
+            } else {
+                ((cart.x - x0) * dx + (cart.z - z0) * dz) / (line_len * line_len)
+            };
+            let p = p.clamp(0.0, 1.0);
+            let p_far = if forward { 1.0 } else { 0.0 };
+            let dist = (p_far - p).abs() * line_len;
+            let dir_sign = if forward { 1.0 } else { -1.0 };
+            let ux = dx / line_len * dir_sign;
+            let uz = dz / line_len * dir_sign;
+            if dist <= MOVE_EPS {
+                // 已经在出口：前推一小步，交给下一轮查新方块。
+                cart.x = x0 + dx * p_far + ux * EXIT_EPS;
+                cart.z = z0 + dz * p_far + uz * EXIT_EPS;
+                cart.y = self.rail_y_at(r.shape, bpos, x0 + dx * p_far, z0 + dz * p_far);
+                break;
+            }
+            if remaining < dist {
+                let np = p + dir_sign * (remaining / line_len);
+                cart.x = x0 + dx * np;
+                cart.z = z0 + dz * np;
+                cart.y = self.rail_y_at(r.shape, bpos, cart.x, cart.z);
+                remaining = 0.0;
+            } else {
+                let ex = x0 + dx * p_far;
+                let ez = z0 + dz * p_far;
+                cart.y = self.rail_y_at(r.shape, bpos, ex, ez);
+                cart.x = ex + ux * EXIT_EPS;
+                cart.z = ez + uz * EXIT_EPS;
+                remaining -= dist;
+            }
+        }
+        // 实际位移决定朝向与俯仰（vanilla L378-381）。
+        let (mx, my, mz) = (cart.x - old.0, cart.y - old.1, cart.z - old.2);
+        let h = (mx * mx + mz * mz).sqrt();
+        if h > MOVE_EPS {
+            cart.y_rot = cart_yaw(mx, mz);
+            let sp = (cart.vx * cart.vx + cart.vz * cart.vz).sqrt();
+            // `setDeltaMovement(movement2)`：速度方向跟随轨道线。
+            cart.vx = mx / h * sp;
+            cart.vz = mz / h * sp;
+            cart.x_rot = (90.0 - h.atan2(my).to_degrees()) as f32;
+        }
+        (mx.abs() + my.abs() + mz.abs()) > MOVE_EPS
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rail_world() -> BlockWorld {
+    fn flat_rails(xs: std::ops::RangeInclusive<i32>, y: i32, z: i32) -> BlockWorld {
         let mut w = BlockWorld::new(21);
         w.get_or_generate(0, 0);
-        for x in 10..=13 {
-            w.set_block((x, 61, 8), 1); // stone
-            w.set_block_with_props((x, 62, 8), crate::worldgen::block_id("rail").unwrap(), &[("shape", "east_west")]);
+        for x in xs {
+            w.set_block((x, y - 1, z), 1); // stone
+            w.set_block_with_props(
+                (x, y, z),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
         }
         w
     }
@@ -245,39 +453,57 @@ mod tests {
     }
 
     #[test]
+    fn exits_match_the_vanilla_table() {
+        assert_eq!(rail_exits("north_south"), Some(((0, 0, -1), (0, 0, 1))));
+        assert_eq!(rail_exits("ascending_east"), Some(((-1, -1, 0), (1, 0, 0))));
+        assert_eq!(rail_exits("south_west"), Some(((0, 0, 1), (-1, 0, 0))));
+        assert_eq!(rail_exits("bogus"), None);
+    }
+
+    #[test]
     fn cart_moves_along_an_east_west_rail_and_stops_at_the_end() {
-        let mut w = rail_world();
+        let mut w = flat_rails(10..=13, 62, 8);
         let id = w.spawn_minecart((10, 62, 8), 0.5, 0.0);
-        // 10.5 -> 11.0 -> 11.5 -> 12.0 -> 12.5 -> 13.0 -> 13.5 -> 13.5（末端的
-        // 第 7 tick 被拦回方块中心并清零速度）。
+        // E148：0.5 → 自然阻尼 0.4875 → 限速 0.4；末端停在 13 号轨的东边界
+        // （x = 14.0），之后速度归零。
         let mut xs = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..10 {
             let steps = w.tick_minecarts();
-            let (_, step) = steps.iter().find(|(i, _)| *i == id).expect("step");
-            xs.push(step.position.0);
-            assert_eq!(step.position.1, 62.1);
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                xs.push(step.position.0);
+                assert_eq!(step.position.1, 62.1);
+            }
         }
-        assert_eq!(xs, vec![11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 13.5]);
-        // 末端速度归零，之后没有 step。
+        assert!(xs.len() >= 6, "{xs:?}");
+        assert!(xs.windows(2).all(|p| p[1] >= p[0]), "{xs:?}");
+        assert!((xs[0] - 10.9).abs() < 1e-9, "{xs:?}");
+        assert!((xs[xs.len() - 1] - 14.0).abs() < 1e-4, "{xs:?}");
+        // 离开轨道后的下一 tick 才归零（本服无掉落物矿车，如实保留）。
+        assert!(w.tick_minecarts().is_empty());
         assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
         assert!(w.tick_minecarts().is_empty());
     }
 
     #[test]
-    fn north_south_ignores_the_x_velocity() {
+    fn north_south_track_redirects_the_velocity_to_z() {
         let mut w = BlockWorld::new(22);
         w.get_or_generate(0, 0);
         for z in 8..=10 {
             w.set_block((5, 61, z), 1);
-            w.set_block_with_props((5, 62, z), crate::worldgen::block_id("rail").unwrap(), &[("shape", "north_south")]);
+            w.set_block_with_props(
+                (5, 62, z),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "north_south")],
+            );
         }
         let id = w.spawn_minecart((5, 62, 8), 1.0, 0.2);
         let steps = w.tick_minecarts();
         let step = &steps.iter().find(|(i, _)| *i == id).unwrap().1;
         assert_eq!(step.position.0, 5.5, "x 不变");
-        assert!((step.position.2 - 8.7).abs() < 1e-9, "沿 +z: {}", step.position.2);
+        // 速度管线把 |v| 限到 0.4，并全部投影到轨道轴。
+        assert!((step.position.2 - 8.9).abs() < 1e-9, "沿 +z: {}", step.position.2);
         assert_eq!(step.movement.0, 0.0);
-        assert_eq!(step.movement.2, 0.2);
+        assert!((step.movement.2 - 0.4).abs() < 1e-9, "{:?}", step.movement);
     }
 
     #[test]
@@ -287,5 +513,183 @@ mod tests {
         let id = w.spawn_minecart((3, 100, 3), 0.5, 0.0);
         assert!(w.tick_minecarts().is_empty());
         assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
+    }
+
+    fn slope_world() -> BlockWorld {
+        let mut w = BlockWorld::new(24);
+        w.get_or_generate(0, 0);
+        // 8..9 平轨，10 上坡，11..12 高台平轨。
+        for x in 8..=9 {
+            w.set_block((x, 61, 8), 1);
+            w.set_block_with_props(
+                (x, 62, 8),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
+        }
+        w.set_block((10, 61, 8), 1);
+        w.set_block_with_props(
+            (10, 62, 8),
+            crate::worldgen::block_id("rail").unwrap(),
+            &[("shape", "ascending_east")],
+        );
+        for x in 11..=12 {
+            w.set_block((x, 62, 8), 1);
+            w.set_block_with_props(
+                (x, 63, 8),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
+        }
+        w
+    }
+
+    #[test]
+    fn ascending_rail_raises_the_cart_one_block() {
+        let mut w = slope_world();
+        let id = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        let mut track = Vec::new();
+        for _ in 0..12 {
+            let steps = w.tick_minecarts();
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                track.push((step.position.0, step.position.1, step.x_rot));
+            }
+        }
+        let slope: Vec<_> = track.iter().filter(|p| p.0 >= 10.0 && p.0 < 11.0).collect();
+        assert!(!slope.is_empty(), "{track:?}");
+        // 坡上 y ∈ (62.1, 63.1)；首条 step 跨了平轨→坡道，俯仰从 0 渐到
+        // +45°，之后稳定在 +45°。
+        for p in &slope {
+            assert!(p.1 > 62.1 && p.1 < 63.1 + 1e-9, "{track:?}");
+            assert!((0.0..=45.0 + 1e-3).contains(&p.2), "{track:?}");
+        }
+        assert!(
+            slope.iter().filter(|p| (p.2 - 45.0).abs() < 1e-3).count() >= 2,
+            "{track:?}"
+        );
+        let top = track.iter().find(|p| p.0 > 11.0).expect("过坡顶");
+        assert!((top.1 - 63.1).abs() < 1e-9, "{track:?}");
+    }
+
+    #[test]
+    fn descending_the_same_slope_drops_the_cart() {
+        let mut w = slope_world();
+        let id = w.spawn_minecart((12, 63, 8), -0.4, 0.0);
+        let mut ys = Vec::new();
+        for _ in 0..14 {
+            let steps = w.tick_minecarts();
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                ys.push((step.position.0, step.position.1, step.x_rot));
+            }
+        }
+        // 下坡段 x ∈ [10,11)：y 递减且 xRot = -45°。
+        let slope: Vec<_> = ys.iter().filter(|p| p.0 > 10.0 && p.0 < 11.0).collect();
+        assert!(!slope.is_empty(), "{ys:?}");
+        for p in &slope {
+            assert!(p.2 < 0.0, "{ys:?}");
+        }
+        let bottom = ys.iter().find(|p| p.0 < 10.0).expect("过坡底");
+        assert!((bottom.1 - 62.1).abs() < 1e-9, "{ys:?}");
+    }
+
+    #[test]
+    fn corner_turns_the_cart_south() {
+        let mut w = BlockWorld::new(25);
+        w.get_or_generate(0, 0);
+        for x in 8..=9 {
+            w.set_block((x, 61, 8), 1);
+            w.set_block_with_props(
+                (x, 62, 8),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
+        }
+        w.set_block((10, 61, 8), 1);
+        w.set_block_with_props(
+            (10, 62, 8),
+            crate::worldgen::block_id("rail").unwrap(),
+            &[("shape", "south_west")],
+        );
+        for z in 9..=10 {
+            w.set_block((10, 61, z), 1);
+            w.set_block_with_props(
+                (10, 62, z),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "north_south")],
+            );
+        }
+        let id = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        let mut track = Vec::new();
+        for _ in 0..14 {
+            let steps = w.tick_minecarts();
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                track.push((step.position.0, step.position.2, step.y_rot));
+            }
+        }
+        let after: Vec<_> = track.iter().filter(|p| p.1 > 8.6).collect();
+        assert!(!after.is_empty(), "{track:?}");
+        // 转南后 x 停在 10.5 附近，朝向 ≤ 90°（南）。
+        let last = track.last().unwrap();
+        assert!((last.0 - 10.5).abs() < 0.2, "{track:?}");
+        assert!((last.2 - 90.0).abs() < 1.0, "{track:?}");
+    }
+
+    fn powered_rails(xs: std::ops::RangeInclusive<i32>, powered: bool, z: i32) -> BlockWorld {
+        let mut w = BlockWorld::new(26);
+        w.get_or_generate(0, 0);
+        let p = if powered { "true" } else { "false" };
+        for x in xs {
+            w.set_block((x, 61, z), 1);
+            w.set_block_with_props(
+                (x, 62, z),
+                crate::worldgen::block_id("powered_rail").unwrap(),
+                &[("shape", "east_west"), ("powered", p)],
+            );
+        }
+        w
+    }
+
+    #[test]
+    fn powered_rail_accelerates_the_cart() {
+        let mut w = powered_rails(8..=14, true, 8);
+        let id = w.spawn_minecart((8, 62, 8), 0.1, 0.0);
+        let mut speeds = Vec::new();
+        for _ in 0..4 {
+            let steps = w.tick_minecarts();
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                speeds.push(step.movement.0);
+            }
+        }
+        assert!(speeds.len() >= 3, "{speeds:?}");
+        assert!(speeds.windows(2).all(|p| p[1] > p[0]), "{speeds:?}");
+        assert!(speeds[speeds.len() - 1] > 0.2, "{speeds:?}");
+    }
+
+    #[test]
+    fn unpowered_rail_halts_the_cart() {
+        let mut w = powered_rails(8..=14, false, 8);
+        let id = w.spawn_minecart((8, 62, 8), 0.1, 0.0);
+        let mut speeds = Vec::new();
+        for _ in 0..4 {
+            let steps = w.tick_minecarts();
+            if let Some((_, step)) = steps.iter().find(|(i, _)| *i == id) {
+                speeds.push(step.movement.0);
+            }
+        }
+        // 0.1*0.5*0.975 = 0.04875 → 0.024 < 0.03 → 第二 tick 直接停住。
+        assert!(speeds.len() <= 2, "{speeds:?}");
+        assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
+        assert!(w.tick_minecarts().is_empty());
+    }
+
+    #[test]
+    fn slope_slide_pushes_a_resting_cart_downhill() {
+        let mut w = slope_world();
+        let id = w.spawn_minecart((10, 62, 8), 0.0, 0.0);
+        let steps = w.tick_minecarts();
+        let (_, step) = steps.iter().find(|(i, _)| *i == id).expect("下滑");
+        // ASCENDING_EAST 的下坡方向是 -x。
+        assert!(step.position.0 < 10.5, "{step:?}");
+        assert!(is_slope_shape("ascending_east"));
     }
 }
