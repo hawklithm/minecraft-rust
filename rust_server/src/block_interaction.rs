@@ -660,6 +660,17 @@ pub struct MobHit {
     pub drops: Vec<(u32, u32)>,
 }
 
+/// E145/E146: 世界级广播日志的一条。
+#[derive(Debug, Clone)]
+pub struct BroadcastEntry {
+    pub packet_id: u32,
+    pub payload: Vec<u8>,
+    /// 实体包的锚点位置；`None` = 所有人可见（方块/时间/天气）。
+    pub origin: Option<(f64, f64, f64)>,
+    /// 可见半径（格）；`origin = None` 时忽略。
+    pub range: f64,
+}
+
 pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), bool)> {
     let mut off = 0usize;
     let entity = read_varint(payload, &mut off) as i32;
@@ -903,8 +914,8 @@ pub struct BlockWorld {
     pub minecarts: std::collections::BTreeMap<u32, crate::minecart::Cart>,
     /// E145: 世界级包广播日志（实体/方块更新）。每个连接按自己的游标取走，
     /// 这样多个连接都能看到同一个 tick 产生的包（E57 遗留的"只有跑 tick 的
-    /// 连接收包"缺口）。
-    pub broadcast_log: Vec<(u32, Vec<u8>)>,
+    /// 连接收包"缺口）。E146：实体包带 (origin, range)，按接收者距离过滤。
+    pub broadcast_log: Vec<crate::block_interaction::BroadcastEntry>,
     /// E145: 每个连接的广播游标（index into `broadcast_log`）。
     pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
     /// E129: the villager each player is trading with (SB 17 target).
@@ -2781,16 +2792,52 @@ impl BlockWorld {
 
     /// 追加一条世界级包（所有在线连接都会收到）。
     pub fn broadcast(&mut self, packet_id: u32, payload: Vec<u8>) {
-        self.broadcast_log.push((packet_id, payload));
+        self.broadcast_log.push(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: None,
+            range: 0.0,
+        });
     }
 
-    /// 取走本连接游标之后的包，并推进游标。
+    /// E146：实体包带出生点/实体位置与 tracking range（格）；只有范围内的
+    /// 接收者会收到（`EntityType.client_tracking_range * 16`）。
+    pub fn broadcast_entity(
+        &mut self,
+        packet_id: u32,
+        payload: Vec<u8>,
+        origin: (f64, f64, f64),
+        range: f64,
+    ) {
+        self.broadcast_log.push(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: Some(origin),
+            range,
+        });
+    }
+
+    /// 取走本连接游标之后的包，并推进游标。E146：实体包按接收者位置过滤。
     pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
         let cursor = self
             .broadcast_cursors
             .entry(key)
             .or_insert(self.broadcast_log.len());
-        let out = self.broadcast_log[*cursor..].to_vec();
+        let receiver = self.players.get(&key).copied();
+        let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[*cursor..]
+            .iter()
+            .filter(|e| match (e.origin, receiver) {
+                (Some(origin), Some(pos)) => {
+                    let dx = origin.0 - pos.0;
+                    let dy = origin.1 - pos.1;
+                    let dz = origin.2 - pos.2;
+                    dx * dx + dy * dy + dz * dz <= e.range * e.range
+                }
+                // 没有位置信息（方块/时间/天气）或接收者位置未知 → 不过滤。
+                _ => true,
+            })
+            .map(|e| (e.packet_id, e.payload.clone()))
+            .collect();
         *cursor = self.broadcast_log.len();
         self.trim_broadcast();
         out
@@ -6018,6 +6065,19 @@ mod broadcast_tests {
         w.broadcast(9, vec![2]);
         assert_eq!(w.take_broadcast(2), vec![(9, vec![2])]);
         assert_eq!(w.take_broadcast(1).len(), 2);
+    }
+
+    #[test]
+    fn entity_broadcast_is_range_filtered() {
+        let mut w = BlockWorld::new(34);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.set_player_pos(1, (0.0, 64.0, 0.0));
+        w.set_player_pos(2, (200.0, 64.0, 0.0));
+        w.broadcast_entity(1, vec![9], (0.0, 64.0, 0.0), 128.0);
+        w.broadcast(2, vec![7]); // 无锚点 -> 所有人
+        assert_eq!(w.take_broadcast(1), vec![(1, vec![9]), (2, vec![7])]);
+        assert_eq!(w.take_broadcast(2), vec![(2, vec![7])]);
     }
 
     #[test]

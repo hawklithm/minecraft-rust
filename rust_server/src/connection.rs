@@ -1011,9 +1011,15 @@ async fn configuration_stage(
                         }
                         let payload =
                             crate::game_packets_extra::encode_move_minecart_along_track(id, &steps);
-                        world.broadcast(
+                        let origin = steps
+                            .last()
+                            .map(|s| s.position)
+                            .unwrap_or((0.0, 0.0, 0.0));
+                        world.broadcast_entity(
                             crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK,
                             payload,
+                            origin,
+                            entity_range(crate::minecart::minecart_entity_type_id()),
                         );
                     }
                 }
@@ -1094,7 +1100,17 @@ async fn configuration_stage(
                         let d = crate::movement_packets::AxisDeltas { x: 0.0, y: dy, z: 0.0 };
                         let payload =
                             crate::movement_packets::encode_move_entity_pos(entity_id, false, &d);
-                        world.broadcast(CB_MOVE_ENTITY_POS, payload);
+                        match world.dropped_items.get(&entity_id).map(|it| it.pos) {
+                            Some(pos) => {
+                                let range = entity_range(
+                                    crate::entity_types::ENTITY_TYPES
+                                        .id_of("item")
+                                        .unwrap_or(0) as u32,
+                                );
+                                world.broadcast_entity(CB_MOVE_ENTITY_POS, payload, pos, range);
+                            }
+                            None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
+                        }
                     }
                 }
                 // E66: item pickup (world-level 20 Hz gate) + inventory sync.
@@ -1308,11 +1324,12 @@ async fn configuration_stage(
                 {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     let ids = w.take_item_spawns();
-                    let packets: Vec<(Vec<u8>, Vec<u8>)> = ids
+                    let packets: Vec<((f64, f64, f64), Vec<u8>, Vec<u8>)> = ids
                         .into_iter()
                         .filter_map(|id| {
                             w.dropped_items.get(&id).map(|it| {
                                 (
+                                    it.pos,
                                     crate::block_interaction::encode_item_entity_add(
                                         id, it.pos.0, it.pos.1, it.pos.2,
                                     ),
@@ -1323,9 +1340,15 @@ async fn configuration_stage(
                             })
                         })
                         .collect();
-                    for (add, data) in packets {
-                        w.broadcast(CB_ADD_ENTITY, add);
-                        w.broadcast(CB_SET_ENTITY_DATA, data);
+                    for (pos, add, data) in packets {
+                        // 掉落实体的可见半径与普通实体一致（`item` = 10 区块）。
+                        let range = entity_range(
+                            crate::entity_types::ENTITY_TYPES
+                                .id_of("item")
+                                .unwrap_or(0) as u32,
+                        );
+                        w.broadcast_entity(CB_ADD_ENTITY, add, pos, range);
+                        w.broadcast_entity(CB_SET_ENTITY_DATA, data, pos, range);
                     }
                 }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
@@ -2461,6 +2484,14 @@ fn chunks_biomes_payload(
     crate::game_packets_extra::encode_chunks_biomes(&entries)
 }
 
+/// E146: 实体可见半径（`EntityType.client_tracking_range` 的单位是区块）。
+fn entity_range(entity_type: u32) -> f64 {
+    crate::entity_types::ENTITY_TYPES
+        .by_id(entity_type as usize)
+        .map(|t| t.client_tracking_range as f64 * 16.0)
+        .unwrap_or(160.0)
+}
+
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
 /// `add_entity` (CB 2) for new mobs, `remove_entities` (CB 73) for despawns.
 /// E145: 改为写入世界广播队列，所有在线连接都会收到。
@@ -2485,7 +2516,12 @@ fn queue_spawn_outcome(
             data: 0,
         }
         .encode(&mut buf);
-        world.broadcast(CB_ADD_ENTITY, buf);
+        world.broadcast_entity(
+            CB_ADD_ENTITY,
+            buf,
+            (mob.x, mob.y, mob.z),
+            entity_range(mob.entity_type),
+        );
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -2493,7 +2529,7 @@ fn queue_spawn_outcome(
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        world.broadcast(CB_REMOVE_ENTITIES, buf); // remove_entities
+        world.broadcast(CB_REMOVE_ENTITIES, buf); // 移除对所有人生效
     }
 }
 
@@ -2537,13 +2573,20 @@ fn queue_ai_outcome(
             data: 0,
         }
         .encode(&mut buf);
-        world.broadcast(CB_ADD_ENTITY, buf);
+        world.broadcast_entity(
+            CB_ADD_ENTITY,
+            buf,
+            (*x, *y, *z),
+            entity_range(*entity_type),
+        );
         // E127: `ServerEntity` 首次同步发 `getNonDefaultValues()`，
         // 幼崽的 `AgeableMob.DATA_BABY_ID`(16, BOOLEAN=8) 是唯一非默认项。
         // 26.3 的 set_entity_data 是 CB 101（旧文档的 CB 90 是历史号）。
-        world.broadcast(
+        world.broadcast_entity(
             CB_SET_ENTITY_DATA,
             crate::e127::encode_baby(*baby_id, true),
+            (*x, *y, *z),
+            entity_range(*entity_type),
         );
         let payload = crate::game_packets_extra::encode_level_particles(
             &crate::game_packets_extra::simple_particle(
@@ -2557,11 +2600,24 @@ fn queue_ai_outcome(
             5,
             0,
         );
-        world.broadcast(crate::game_packets_data::CB_LEVEL_PARTICLES, payload);
+        world.broadcast_entity(
+            crate::game_packets_data::CB_LEVEL_PARTICLES,
+            payload,
+            (*x, *y, *z),
+            entity_range(*entity_type),
+        );
     }
     for m in &outcome.moves {
         let payload = crate::movement_packets::encode_move_entity_pos(m.id, m.on_ground, &m.delta);
-        world.broadcast(CB_MOVE_ENTITY_POS, payload);
+        match world.mobs.get(&m.id) {
+            Some(mob) => world.broadcast_entity(
+                CB_MOVE_ENTITY_POS,
+                payload,
+                mob.pos(),
+                entity_range(mob.entity_type),
+            ),
+            None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
+        }
     }
     for (id, pos, on_ground) in &outcome.teleports {
         let p = Vec3::new(pos.0, pos.1, pos.2);
@@ -2569,7 +2625,12 @@ fn queue_ai_outcome(
         let payload = crate::entity_sync::encode_teleport_entity(
             *id, &p, &d, 0.0, 0.0, 0, *on_ground,
         );
-        world.broadcast(CB_TELEPORT_ENTITY, payload);
+        let range = world
+            .mobs
+            .get(id)
+            .map(|mob| entity_range(mob.entity_type))
+            .unwrap_or(160.0);
+        world.broadcast_entity(CB_TELEPORT_ENTITY, payload, *pos, range);
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -2612,7 +2673,12 @@ fn queue_projectile_outcome(
             data: 0,
         }
         .encode(&mut buf);
-        world.broadcast(CB_ADD_ENTITY, buf);
+        world.broadcast_entity(
+            CB_ADD_ENTITY,
+            buf,
+            (a.x, a.y, a.z),
+            entity_range(crate::projectile::arrow_entity_type_id()),
+        );
     }
     for (id, dx, dy, dz) in &outcome.moves {
         let d = crate::movement_packets::AxisDeltas {
@@ -2621,22 +2687,30 @@ fn queue_projectile_outcome(
             z: crate::movement_packets::vec_delta_encode(*dz),
         };
         let payload = crate::movement_packets::encode_move_entity_pos(*id, false, &d);
-        world.broadcast(CB_MOVE_ENTITY_POS, payload);
+        match world.projectiles.get(id) {
+            Some(arrow) => world.broadcast_entity(
+                CB_MOVE_ENTITY_POS,
+                payload,
+                arrow.pos(),
+                entity_range(crate::projectile::arrow_entity_type_id()),
+            ),
+            None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
+        }
     }
     for hit in &outcome.hits {
         let source = crate::damage::DamageSource::of_type("arrow");
         let payload = crate::damage::encode_damage_event(
             hit.victim as i32, &source, Some(hit.pos),
         );
-        world.broadcast(CB_DAMAGE_EVENT, payload);
+        world.broadcast_entity(CB_DAMAGE_EVENT, payload, hit.pos, 160.0);
         let payload = crate::damage::encode_hurt_animation(hit.victim as i32, hit.hurt_yaw);
-        world.broadcast(CB_HURT_ANIMATION, payload);
+        world.broadcast_entity(CB_HURT_ANIMATION, payload, hit.pos, 160.0);
         if hit.died {
             let payload = crate::death::encode_entity_event(
                 hit.victim as i32,
                 crate::death::ENTITY_EVENT_DEATH,
             );
-            world.broadcast(CB_ENTITY_EVENT, payload);
+            world.broadcast_entity(CB_ENTITY_EVENT, payload, hit.pos, 160.0);
             let mut buf = Vec::new();
             p::write_varint(&mut buf, 1);
             p::write_varint(&mut buf, hit.victim);
@@ -3868,8 +3942,13 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 data: 0,
                             }
                             .encode(&mut buf);
-                            w.pending_client_packets
-                                .push((crate::game_packets_data::CB_ADD_ENTITY, buf));
+                            // E146: 只发给 tracking range 内的连接。
+                            w.broadcast_entity(
+                                crate::game_packets_data::CB_ADD_ENTITY,
+                                buf,
+                                (px, py, pz),
+                                entity_range(crate::minecart::minecart_entity_type_id()),
+                            );
                             lines.push(format!(
                                 "minecart {id} at {:.2} {:.2} {:.2} v {vx} {vz}",
                                 px, py, pz
