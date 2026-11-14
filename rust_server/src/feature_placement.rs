@@ -23,13 +23,13 @@
 //!  - `feature/oak.json`: straight trunk (base_height 4 + rand 0..2),
 //!    blob foliage (radius 2, height 3); `trees_plains` uses a weighted count
 //!    of 0 (w=19) / 1 (w=1) and an OCEAN_FLOOR heightmap + would_survive.
-//!  - `StructureTemplate.save/load` (L614-660) with a real jar template
-//!    `data/minecraft/structure/igloo/bottom.nbt` (gzip NBT, block `nbt` tags).
+//!  - `StructureTemplate.save/load` (L614-660) with real jar igloo templates
+//!    (gzip NBT, block `nbt` tags).
 //!
 //! Bounded surfaces (documented, not silently implied): only the 14 ore
-//! placed-features, one oak tree shape and the igloo/bottom template are wired;
-//! igloo random-spread spacing and its center-biome gate are implemented, but
-//! rotation, top/middle pieces and full surface alignment are not. Full biome `featuresPerStep`
+//! placed-features, one oak tree shape and igloo's top/middle/bottom pieces are
+//! wired; igloo piece coordinates rotate around the vanilla pivots. Block-state
+//! rotation and cross-chunk piece collection are not yet replicated. Full biome `featuresPerStep`
 //! sorting, carvers, `BlockPredicate`s, other structure sets, processor lists,
 //! entity spawning and light updates after placement are not replicated.
 //! `Mth.sin` is approximated with `f64::sin`.
@@ -122,6 +122,8 @@ pub struct FeaturePack {
     pub ores: Vec<OreRule>,
     pub tree: TreeRule,
     pub structure: StructureRule,
+    #[serde(default)]
+    pub igloo_templates: Vec<StructureRule>,
 }
 
 pub fn pack() -> &'static FeaturePack {
@@ -186,10 +188,9 @@ pub fn igloo_candidate_chunk(seed: i64, source_chunk_x: i32, source_chunk_z: i32
     )
 }
 
-/// Basement decision/depth from `IglooStructure.generatePieces` and
-/// `IglooPieces.addPieces`. The structure RNG is seeded per candidate chunk;
-/// rotation consumes `nextInt(4)` before the 0.5 basement roll.
-pub fn igloo_basement_depth(seed: i64, chunk_x: i32, chunk_z: i32) -> Option<i32> {
+/// Rotation followed by optional basement depth (`IglooStructure.generatePieces`
+/// then `IglooPieces.addPieces`). Depth is in blocks, in multiples of three.
+pub fn igloo_piece_plan(seed: i64, chunk_x: i32, chunk_z: i32) -> (u8, Option<i32>) {
     let mut seed_rng = LegacyRandom::new(seed);
     let x_scale = seed_rng.next_long();
     let z_scale = seed_rng.next_long();
@@ -198,11 +199,18 @@ pub fn igloo_basement_depth(seed: i64, chunk_x: i32, chunk_z: i32) -> Option<i32
         ^ (chunk_z as i64).wrapping_mul(z_scale)
         ^ seed;
     let mut random = LegacyRandom::new(structure_seed);
-    let _rotation = random.next_int_bounded_vanilla(4);
+    let rotation = random.next_int_bounded_vanilla(4) as u8;
     if random.next_double() >= 0.5 {
-        return None;
+        return (rotation, None);
     }
-    Some((random.next_int_bounded_vanilla(8) + 4) * 3)
+    (rotation, Some((random.next_int_bounded_vanilla(8) + 4) * 3))
+}
+
+/// Basement decision/depth from `IglooStructure.generatePieces` and
+/// `IglooPieces.addPieces`. The structure RNG is seeded per candidate chunk;
+/// rotation consumes `nextInt(4)` before the 0.5 basement roll.
+pub fn igloo_basement_depth(seed: i64, chunk_x: i32, chunk_z: i32) -> Option<i32> {
+    igloo_piece_plan(seed, chunk_x, chunk_z).1
 }
 
 fn block_id(name: &str) -> Option<u32> {
@@ -410,6 +418,26 @@ pub fn load_structure_template() -> Option<StructureTemplate> {
     StructureTemplate::load(&root)
 }
 
+fn load_igloo_template(piece: &str) -> Option<StructureTemplate> {
+    use base64::Engine;
+    let rule = pack().igloo_templates.iter().find(|r| r.name == format!("igloo/{piece}.nbt"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&rule.nbt_base64).ok()?;
+    let (_, root) = nbt::from_bytes(&bytes).ok()?;
+    StructureTemplate::load(&root)
+}
+
+/// `StructureTemplate.transform(BlockPos, NONE, rotation, pivot)` from 26.3.
+fn rotate_igloo_pos(pos: (i32, i32, i32), rotation: u8, pivot: (i32, i32, i32)) -> (i32, i32, i32) {
+    let (x, y, z) = pos;
+    let (px, _, pz) = pivot;
+    match rotation {
+        1 => (px + pz - z, y, pz - px + x),
+        2 => (px + px - x, y, pz + pz - z),
+        3 => (px - pz + z, y, px + pz - x),
+        _ => pos,
+    }
+}
+
 fn place_structure(
     sections: &mut [WorldSection],
     seed: i64,
@@ -426,26 +454,47 @@ fn place_structure(
     if !chunk_center_biome_at_y(sections, ground).is_some_and(igloo_biome_allowed) {
         return Vec::new();
     }
-    let Some(basement_depth) = igloo_basement_depth(seed, chunk_x, chunk_z) else {
-        return Vec::new();
-    };
-    let Some(template) = load_structure_template() else { return Vec::new(); };
-    // IglooPieces.makePosition starts at y=90, applies the bottom offset -3
-    // and basement depth; postProcess adds (height - 90) - 1. With the local
-    // height approximation ground+1, the template origin is ground-3-depth.
-    // Rotation-specific entrance sampling and top/middle pieces remain gaps.
-    let ox = chunk_x * 16 + 2;
-    let oz = chunk_z * 16 + 2;
-    let oy = (ground - 3 - basement_depth).max(MIN_Y);
+    let (rotation, basement_depth) = igloo_piece_plan(seed, chunk_x, chunk_z);
+    let mut pieces: Vec<(&str, (i32, i32, i32), (i32, i32, i32), i32)> = Vec::new();
+    if let Some(depth) = basement_depth {
+        pieces.push(("bottom", (0, -3, -2), (3, 6, 7), depth));
+        for step in 0..(depth / 3 - 1) {
+            pieces.push(("middle", (2, -3, 4), (1, 3, 1), step * 3));
+        }
+    }
+    pieces.push(("top", (0, 0, 0), (3, 5, 5), 0));
     let mut entities = Vec::new();
-    for block in &template.blocks {
-        let Some(state) = template.palette.get(block.state_id as usize) else { continue; };
-        let Some(id) = block_id(&state.name) else { continue; };
-        let (bx, by, bz) = (ox + block.pos.0, oy + block.pos.1, oz + block.pos.2);
-        set_block(sections, bx, by, bz, id);
-        if let Some(data) = &block.nbt {
-            let be_id = data.get_string("id").unwrap_or("minecraft:chest").to_string();
-            entities.push(BlockEntity { x: bx, y: by, z: bz, id: be_id, data: data.clone() });
+    for (piece, offset, pivot, depth) in pieces {
+        let Some(template) = load_igloo_template(piece) else { continue; };
+        let entrance_local = (3 - offset.0, 0, -offset.2);
+        let entrance_rotated = rotate_igloo_pos(entrance_local, rotation, pivot);
+        let entrance_x = chunk_x * 16 + offset.0 + entrance_rotated.0;
+        let entrance_z = chunk_z * 16 + offset.2 + entrance_rotated.2;
+        let entrance_in_chunk = entrance_x.div_euclid(16) == chunk_x
+            && entrance_z.div_euclid(16) == chunk_z;
+        let surface_height = if entrance_in_chunk {
+            top_solid(sections, entrance_x, entrance_z).map(|y| y + 1).unwrap_or(ground + 1)
+        } else {
+            ground + 1
+        };
+        // IglooPiece.makePosition uses (chunkMin + offset, 90 + offsetY - depth);
+        // postProcess then adds (WORLD_SURFACE_WG height - 90) - 1.
+        let ox = chunk_x * 16 + offset.0;
+        let oz = chunk_z * 16 + offset.2;
+        let oy = (surface_height + offset.1 - depth - 1).max(MIN_Y);
+        for block in &template.blocks {
+            let Some(state) = template.palette.get(block.state_id as usize) else { continue; };
+            let Some(id) = block_id(&state.name) else { continue; };
+            let local = rotate_igloo_pos(block.pos, rotation, pivot);
+            let (bx, by, bz) = (ox + local.0, oy + local.1, oz + local.2);
+            // One invocation owns one chunk. Adjacent piece fragments are
+            // clipped here; cross-chunk structure-start collection is pending.
+            if bx.div_euclid(16) != chunk_x || bz.div_euclid(16) != chunk_z { continue; }
+            set_block(sections, bx, by, bz, id);
+            if let Some(data) = &block.nbt {
+                let be_id = data.get_string("id").unwrap_or("minecraft:chest").to_string();
+                entities.push(BlockEntity { x: bx, y: by, z: bz, id: be_id, data: data.clone() });
+            }
         }
     }
     entities
@@ -661,9 +710,22 @@ mod tests {
 
     #[test]
     fn igloo_basement_roll_and_depth_match_26_3_random_order() {
-        assert_eq!(igloo_basement_depth(42, 1, 6), Some(12));
+        assert_eq!(igloo_piece_plan(42, 1, 6), (3, Some(12)));
+        assert_eq!(igloo_piece_plan(0, 0, 0), (2, None));
         assert_eq!(igloo_basement_depth(1, 0, 0), Some(21));
         assert_eq!(igloo_basement_depth(12345, 13, 7), None);
+    }
+
+    #[test]
+    fn igloo_template_assets_and_rotation_transform_are_present() {
+        for piece in ["top", "middle", "bottom"] {
+            let template = load_igloo_template(piece).expect("extracted Igloo template");
+            assert!(!template.blocks.is_empty(), "{piece}");
+        }
+        assert_eq!(rotate_igloo_pos((3, 2, 5), 1, (3, 5, 5)), (3, 2, 5));
+        assert_eq!(rotate_igloo_pos((4, 7, 5), 1, (3, 5, 5)), (3, 7, 6));
+        assert_eq!(rotate_igloo_pos((4, 7, 5), 2, (3, 5, 5)), (2, 7, 5));
+        assert_eq!(rotate_igloo_pos((4, 7, 5), 3, (3, 5, 5)), (3, 7, 4));
     }
 
     #[test]

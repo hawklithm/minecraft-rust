@@ -34,7 +34,9 @@ ORE_PLACED = [
     "ore_lapis", "ore_copper", "ore_copper_large", "ore_emerald",
 ]
 
-STRUCTURE = "data/minecraft/structure/igloo/bottom.nbt"
+IGLOO_STRUCTURES = (
+    "top", "middle", "bottom",
+)
 
 
 def read_json(z, path):
@@ -133,24 +135,30 @@ def tree_rule(z):
 
 def main():
     z = zipfile.ZipFile(JAR)
-    raw = z.read(STRUCTURE)
-    nbt = gzip.decompress(raw)
+    igloo_templates = {}
+    for piece in IGLOO_STRUCTURES:
+        path = f"data/minecraft/structure/igloo/{piece}.nbt"
+        raw = z.read(path)
+        nbt = gzip.decompress(raw)
+        igloo_templates[piece] = {
+            "name": path.split("/structure/")[-1],
+            "compressed_bytes": len(raw),
+            "nbt_bytes": len(nbt),
+            "nbt_base64": base64.b64encode(nbt).decode("ascii"),
+        }
+    bottom = igloo_templates["bottom"]
     pack = {
         "jar": "server-26.3.jar",
         "ores": ore_rules(z),
         "tree": tree_rule(z),
-        "structure": {
-            "name": STRUCTURE.split("/structure/")[-1],
-            "compressed_bytes": len(raw),
-            "nbt_bytes": len(nbt),
-            "nbt_base64": base64.b64encode(nbt).decode("ascii"),
-        },
+        "structure": bottom,  # compatibility alias for existing consumers
+        "igloo_templates": list(igloo_templates.values()),
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(pack, separators=(",", ":")), encoding="utf-8")
     print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")
     print(f"ores={len(pack['ores'])} tree_weights={pack['tree']['count_weights']}")
-    print(f"structure nbt={len(nbt)} bytes")
+    print("igloo template nbt bytes=" + repr({k: v["nbt_bytes"] for k, v in igloo_templates.items()}))
     for r in pack["ores"][:4]:
         print("  ", r)
 
