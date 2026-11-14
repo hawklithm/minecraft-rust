@@ -2905,13 +2905,15 @@ impl BlockWorld {
         // properties from the neighbours, so recompute on every change.
         self.refresh_connections(pos);
         let block_name = block_name_of(id);
-        // E96/E160: CropBlock and cactus carry an out-of-band AGE property.
-        if crate::crop_growth::crop_index(id).is_some() || block_name == "cactus" {
+        // E96/E160/E161: CropBlock, cactus, and sugar cane carry AGE state.
+        if crate::crop_growth::crop_index(id).is_some()
+            || matches!(block_name, "cactus" | "sugar_cane")
+        {
             self.crops.plant(pos);
         } else {
             self.crops.remove(pos);
             // E106: age-less random-tick blocks still activate their section.
-            if matches!(block_name, "grass_block" | "sugar_cane") {
+            if block_name == "grass_block" {
                 self.crops.activate(pos);
             }
         }
@@ -3604,11 +3606,6 @@ impl BlockWorld {
                 {
                     return Vec::new();
                 }
-                if self.block((x, y + 1, z))
-                    .is_some_and(|t| block_name_of(t) == name)
-                {
-                    return Vec::new();
-                }
                 let mut height = 1;
                 let mut cur = (x, y - 1, z);
                 while self.block(cur).is_some_and(|t| block_name_of(t) == name) && height < 4 {
@@ -3618,13 +3615,23 @@ impl BlockWorld {
                 if height >= 3 {
                     return Vec::new();
                 }
-                let Some(new_id) = crate::worldgen::block_id(name) else {
-                    return Vec::new();
-                };
-                if self.set_block(above, new_id) {
-                    return vec![(above, crate::block_states::state_of(new_id))];
+                let age = self.crops.age_at(pos).unwrap_or(0);
+                if age == 15 {
+                    let Some(cane) = crate::worldgen::block_id("sugar_cane") else {
+                        return Vec::new();
+                    };
+                    if !self.set_block(above, cane) {
+                        return Vec::new();
+                    }
+                    self.crops.set_age(pos, 0);
+                    return vec![
+                        (above, crate::block_states::state_of(cane)),
+                        (pos, crate::block_states::state_of(id)),
+                    ];
                 }
-                Vec::new()
+                let new_age = age + 1;
+                self.crops.set_age(pos, new_age);
+                vec![(pos, crate::block_states::state_of(id) + new_age as u32)]
             }
             "cactus" => {
                 let above = (x, y + 1, z);
@@ -3682,6 +3689,27 @@ impl BlockWorld {
     pub fn can_survive(&self, id: u32, pos: Pos) -> bool {
         let name = block_name_of(id);
         let below = self.block((pos.0, pos.1 - 1, pos.2));
+        if name == "sugar_cane" {
+            if below.is_some_and(|b| block_name_of(b) == "sugar_cane") {
+                return true;
+            }
+            let below_supports_cane = below.is_some_and(|b| {
+                let below_name = block_name_of(b);
+                crate::blocks::is_soil(below_name)
+                    || matches!(below_name, "sand" | "red_sand")
+            });
+            if !below_supports_cane {
+                return false;
+            }
+            let (x, y, z) = (pos.0, pos.1 - 1, pos.2);
+            return [(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)]
+                .iter()
+                .any(|&side| {
+                    self.block(side).is_some_and(|side_id| {
+                        matches!(block_name_of(side_id), "water" | "frosted_ice")
+                    })
+                });
+        }
         if name == "cactus" {
             let (x, y, z) = pos;
             let below_is_support = below.is_some_and(|b| {
@@ -6763,5 +6791,47 @@ mod broadcast_tests {
         w.set_block((7, 100, 8), crate::worldgen::AIR);
         w.set_block((8, 101, 8), water);
         assert!(!w.can_survive(cactus, pos));
+    }
+
+    #[test]
+    fn sugar_cane_age_grows_and_caps_at_three_blocks() {
+        let mut w = BlockWorld::new(161);
+        w.get_or_generate(0, 0);
+        let cane = crate::worldgen::block_id("sugar_cane").unwrap();
+        let sand = crate::worldgen::block_id("sand").unwrap();
+        let pos = (8, 100, 8);
+        w.set_block((8, 98, 8), crate::worldgen::STONE);
+        w.set_block((8, 99, 8), sand);
+        w.set_block((7, 99, 8), crate::worldgen::WATER);
+        w.set_block(pos, cane);
+        assert!(w.can_survive(cane, pos));
+
+        w.crops.set_age(pos, 15);
+        assert_eq!(w.random_tick_other(pos, cane).len(), 2);
+        assert_eq!(w.block((8, 101, 8)), Some(cane));
+        assert_eq!(w.state_at(pos), crate::block_states::state_of(cane));
+        assert!(w.can_survive(cane, (8, 101, 8)));
+
+        let second = (8, 101, 8);
+        w.crops.set_age(second, 15);
+        assert_eq!(w.random_tick_other(second, cane).len(), 2);
+        let top = (8, 102, 8);
+        w.crops.set_age(top, 15);
+        assert!(w.random_tick_other(top, cane).is_empty());
+        assert_eq!(w.block((8, 103, 8)), Some(crate::worldgen::AIR));
+    }
+
+    #[test]
+    fn sugar_cane_base_requires_adjacent_water_or_frosted_ice() {
+        let mut w = BlockWorld::new(162);
+        w.get_or_generate(0, 0);
+        let cane = crate::worldgen::block_id("sugar_cane").unwrap();
+        let sand = crate::worldgen::block_id("sand").unwrap();
+        let pos = (8, 100, 8);
+        w.set_block((8, 99, 8), sand);
+        w.set_block(pos, cane);
+        assert!(!w.can_survive(cane, pos));
+        w.set_block((7, 99, 8), crate::worldgen::WATER);
+        assert!(w.can_survive(cane, pos));
     }
 }

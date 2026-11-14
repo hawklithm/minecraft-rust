@@ -1,4 +1,4 @@
-//! E96/E160: `RandomTick` state for crops and cactus growth.
+//! E96/E160/E161: `RandomTick` state for crops, cactus, and sugar cane.
 //!
 //! Vanilla path: `ServerLevel.tickChunk` rolls `randomTickSpeed` positions per
 //! section, and `CropBlock.randomTick` does
@@ -14,7 +14,7 @@
 //! The `age` lives in `BlockWorld.crops.ages` because the world stores plain
 //! block ids; the wire state id is `state_of(block) + age` (each of these blocks
 //! has a single `age` property, verified against `work/block_states.tsv`:
-//! wheat/carrots/potatoes 8 states, beetroots 4, cactus 16).
+//! wheat/carrots/potatoes 8 states, beetroots 4, cactus/sugar cane 16).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
