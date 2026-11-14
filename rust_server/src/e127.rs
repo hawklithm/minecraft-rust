@@ -30,13 +30,16 @@ use crate::protocol as p;
 
 pub const SER_BYTE: u32 = 0;
 pub const SER_INT: u32 = 1;
+pub const SER_FLOAT: u32 = 3;
 pub const SER_BOOLEAN: u32 = 8;
 pub const SER_OPTIONAL_LIVING_ENTITY_REFERENCE: u32 = 13;
 pub const SER_VILLAGER_DATA: u32 = 18;
 
 pub const DATA_BABY_ID: u8 = 16;
+pub const DATA_HEALTH_ID: u8 = 9;
 pub const DATA_TAME_FLAGS: u8 = 18;
 pub const DATA_OWNER_UUID: u8 = 19;
+pub const DATA_WOLF_COLLAR_COLOR: u8 = 20;
 pub const DATA_VILLAGER_DATA: u8 = 19;
 pub const DATA_UNHAPPY_COUNTER: u8 = 18;
 

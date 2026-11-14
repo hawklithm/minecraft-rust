@@ -747,6 +747,11 @@ pub struct BlockWorld {
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
+    /// E154: currently equipped entity slots, keyed by EquipmentSlot wire id.
+    /// Slot 7 is SADDLE in 26.3; stacks retain damage/components for pairing.
+    pub entity_equipment: std::collections::BTreeMap<u32, std::collections::BTreeMap<u8, crate::inventory::Stack>>,
+    /// E154: spectator camera target; absent means the player's own entity.
+    pub player_camera_entities: std::collections::BTreeMap<u64, u32>,
     ///
 /// S3 (E57): wall clock of the last global spawn tick (same 20 Hz gate as
     /// the fluid runtime).
@@ -970,6 +975,8 @@ impl BlockWorld {
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
+            entity_equipment: std::collections::BTreeMap::new(),
+            player_camera_entities: std::collections::BTreeMap::new(),
             last_spawn_tick: None,
             mob_ai: crate::mob_ai::MobAi::new(seed),
             last_ai_tick: None,
@@ -1070,7 +1077,47 @@ impl BlockWorld {
     pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
         let id = self.player_entity_ids.remove(&key)?;
         self.entity_seen_by.remove(&id);
+        self.player_camera_entities.remove(&key);
         Some(id)
+    }
+
+    /// E154: mirror `Entity.broadcastToPlayer` for player entities.
+    pub fn player_entity_broadcast_to(&self, entity_id: u32, viewer_key: u64) -> bool {
+        let Some((&subject_key, _)) = self.player_entity_ids.iter().find(|(_, id)| **id == entity_id) else {
+            return true;
+        };
+        let viewer_spectator = self.player_vitals(viewer_key)
+            .map(|v| v.game_mode == crate::vitals::GameMode::Spectator)
+            .unwrap_or(false);
+        let subject_spectator = self.player_vitals(subject_key)
+            .map(|v| v.game_mode == crate::vitals::GameMode::Spectator)
+            .unwrap_or(false);
+        if viewer_spectator {
+            let camera = self.player_camera_entities.get(&viewer_key)
+                .copied()
+                .or_else(|| self.player_entity_ids.get(&viewer_key).copied());
+            return camera == Some(entity_id);
+        }
+        !subject_spectator
+    }
+
+    /// E154: record an entity's current non-empty equipment slot for pairing.
+    pub fn set_entity_equipment(
+        &mut self,
+        entity_id: u32,
+        slot: u8,
+        stack: crate::inventory::Stack,
+    ) {
+        if stack.is_empty() {
+            if let Some(slots) = self.entity_equipment.get_mut(&entity_id) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.entity_equipment.remove(&entity_id);
+                }
+            }
+        } else {
+            self.entity_equipment.entry(entity_id).or_default().insert(slot, stack);
+        }
     }
 
     /// `ServerPlayer`

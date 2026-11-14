@@ -2639,7 +2639,7 @@ fn queue_entity_tracking(
         origin: (f64, f64, f64),
         range: f64,
         add: Vec<u8>,
-        data: Option<Vec<u8>>,
+        pairing_packets: Vec<(u32, Vec<u8>)>,
     }
     // E150：还没走完“延迟生成”广播的实体（箭/生物掉落物）先跳过 —— 它们的
     // CB 1 会在同一 tick 的 `tick_projectiles_at` / `take_item_spawns` 里入队
@@ -2651,8 +2651,9 @@ fn queue_entity_tracking(
         .chain(world.pending_item_spawns.iter().copied())
         .collect();
     let mut tracked: Vec<TrackedAdd> = Vec::new();
-    // 生物（含幼崽 metadata）。
-    for mob in world.mobs.values() {
+    // 生物（首包包含当前生命、幼崽/驯服状态、职业及已建模装备）。
+    let mobs: Vec<_> = world.mobs.values().copied().collect();
+    for mob in mobs {
         let yaw = world
             .mob_ai
             .brains
@@ -2674,16 +2675,19 @@ fn queue_entity_tracking(
             data: 0,
         }
         .encode(&mut buf);
+        let mut pairing_packets = Vec::new();
+        if let Some(data) = entity_pairing_metadata(world, mob.id, mob.entity_type, mob.is_baby()) {
+            pairing_packets.push((CB_SET_ENTITY_DATA, data));
+        }
+        if let Some(equipment) = encode_pairing_equipment(world, mob.id, None) {
+            pairing_packets.push((CB_SET_EQUIPMENT, equipment));
+        }
         tracked.push(TrackedAdd {
             id: mob.id,
             origin: mob.pos(),
             range: entity_range(mob.entity_type),
             add: buf,
-            data: if mob.is_baby() {
-                Some(crate::e127::encode_baby(mob.id, true))
-            } else {
-                None
-            },
+            pairing_packets,
         });
     }
     // 矿车。
@@ -2708,7 +2712,8 @@ fn queue_entity_tracking(
             origin: cart.pos(),
             range: entity_range(crate::minecart::minecart_entity_type_id()),
             add: buf,
-            data: None,
+            pairing_packets: encode_pairing_equipment(world, cart.id, None)
+                .map(|v| vec![(CB_SET_EQUIPMENT, v)]).unwrap_or_default(),
         });
     }
     // 箭。
@@ -2737,7 +2742,8 @@ fn queue_entity_tracking(
             origin: a.pos(),
             range: entity_range(crate::projectile::arrow_entity_type_id()),
             add: buf,
-            data: None,
+            pairing_packets: encode_pairing_equipment(world, a.id, None)
+                .map(|v| vec![(CB_SET_EQUIPMENT, v)]).unwrap_or_default(),
         });
     }
     // 掉落物（CB 1 + CB 101 item stack）。
@@ -2758,7 +2764,7 @@ fn queue_entity_tracking(
             origin: item.pos,
             range: entity_range(crate::block_interaction::item_entity_type_id()),
             add,
-            data: Some(data),
+            pairing_packets: vec![(CB_SET_ENTITY_DATA, data)],
         });
     }
     for t in tracked {
@@ -2770,8 +2776,8 @@ fn queue_entity_tracking(
         if visible && !seen {
             world.set_entity_seen_by(t.id, player_key, true);
             world.send_to(player_key, CB_ADD_ENTITY, t.add);
-            if let Some(data) = t.data {
-                world.send_to(player_key, CB_SET_ENTITY_DATA, data);
+            for (packet_id, payload) in t.pairing_packets {
+                world.send_to(player_key, packet_id, payload);
             }
         } else if !visible && seen {
             world.set_entity_seen_by(t.id, player_key, false);
@@ -2803,7 +2809,8 @@ fn queue_entity_tracking(
         })
         .collect();
     for (_key, id, origin, name, uuid) in players {
-        let visible = world.entity_visible_to(player_key, origin, player_range);
+        let visible = world.entity_visible_to(player_key, origin, player_range)
+            && world.player_entity_broadcast_to(id, player_key);
         let seen = world.is_entity_seen_by(id, player_key);
         if visible && !seen {
             world.set_entity_seen_by(id, player_key, true);
@@ -2843,6 +2850,18 @@ fn queue_entity_tracking(
             }
             .encode(&mut add);
             world.send_to(player_key, CB_ADD_ENTITY, add);
+            let mut metadata = Vec::new();
+            if let Some(vitals) = world.player_vitals(_key) {
+                metadata.push((crate::e127::DATA_HEALTH_ID, crate::e127::SER_FLOAT,
+                    vitals.health.to_be_bytes().to_vec()));
+            }
+            if !metadata.is_empty() {
+                world.send_to(player_key, CB_SET_ENTITY_DATA,
+                    crate::e127::encode_metadata(id, &metadata));
+            }
+            if let Some(equipment) = encode_pairing_equipment(world, id, Some(_key)) {
+                world.send_to(player_key, CB_SET_EQUIPMENT, equipment);
+            }
         } else if !visible && seen {
             world.set_entity_seen_by(id, player_key, false);
             let mut buf = Vec::new();
@@ -2851,6 +2870,81 @@ fn queue_entity_tracking(
             world.send_to(player_key, CB_REMOVE_ENTITIES, buf);
         }
     }
+}
+
+/// E154: the state a vanilla `ServerEntity.sendPairingData` snapshot exposes
+/// for entity kinds represented by this runtime.
+fn entity_pairing_metadata(
+    world: &mut crate::block_interaction::BlockWorld,
+    entity_id: u32,
+    entity_type: u32,
+    baby: bool,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::new();
+    if baby {
+        items.push((crate::e127::DATA_BABY_ID, crate::e127::SER_BOOLEAN, vec![1]));
+    }
+    if let Some(health) = world.mob_health(entity_id) {
+        items.push((crate::e127::DATA_HEALTH_ID, crate::e127::SER_FLOAT,
+            health.to_be_bytes().to_vec()));
+    }
+    if let Some(tame) = world.tame_states.get(&entity_id) {
+        let mut owner = Vec::with_capacity(17);
+        if let Some(uuid) = tame.owner {
+            owner.push(1);
+            owner.extend_from_slice(&uuid);
+        } else {
+            owner.push(0);
+        }
+        items.push((crate::e127::DATA_TAME_FLAGS, crate::e127::SER_BYTE,
+            vec![tame.flags]));
+        items.push((crate::e127::DATA_OWNER_UUID,
+            crate::e127::SER_OPTIONAL_LIVING_ENTITY_REFERENCE, owner));
+        items.push((crate::e127::DATA_WOLF_COLLAR_COLOR, crate::e127::SER_BYTE,
+            vec![tame.collar]));
+    }
+    if crate::entity_types::ENTITY_TYPES.by_id(entity_type as usize)
+        .map(|t| t.path == "villager").unwrap_or(false)
+    {
+        let profession = world.villager_profession(entity_id);
+        items.push((crate::e127::DATA_VILLAGER_DATA, crate::e127::SER_VILLAGER_DATA,
+            crate::e127::villager_data_value(
+                crate::e127::villager_type_for_entity(entity_id),
+                crate::e127::profession_id(profession),
+                1,
+            )));
+    }
+    (!items.is_empty()).then(|| crate::e127::encode_metadata(entity_id, &items))
+}
+
+/// E154: replay populated equipment slots, including the 26.3 saddle slot.
+/// Current player inventory models hands; entity_equipment carries any modeled
+/// armor/body/saddle slots. Empty slots are omitted as in ServerEntity.
+fn encode_pairing_equipment(
+    world: &crate::block_interaction::BlockWorld,
+    entity_id: u32,
+    inventory_key: Option<u64>,
+) -> Option<Vec<u8>> {
+    let mut slots = world.entity_equipment.get(&entity_id).cloned().unwrap_or_default();
+    if let Some(key) = inventory_key {
+        if let Some(inventory) = world.inventories.get(&key) {
+            let main = inventory.held();
+            let offhand = inventory.slot(crate::inventory::SLOT_OFFHAND);
+            if !main.is_empty() { slots.insert(0, main); }
+            if !offhand.is_empty() { slots.insert(5, offhand); }
+        }
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    let entries: Vec<_> = slots.into_iter().collect();
+    let mut out = Vec::new();
+    p::write_varint(&mut out, entity_id);
+    for (index, (slot, stack)) in entries.iter().enumerate() {
+        out.push(*slot | if index + 1 < entries.len() { 0x80 } else { 0 });
+        crate::inventory::write_stack(&mut out, stack);
+    }
+    Some(out)
 }
 
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
@@ -2883,6 +2977,12 @@ fn queue_spawn_outcome(
             (mob.x, mob.y, mob.z),
             entity_range(mob.entity_type),
         );
+        if let Some(data) = entity_pairing_metadata(world, mob.id, mob.entity_type, mob.is_baby()) {
+            world.broadcast_entity(CB_SET_ENTITY_DATA, data, mob.pos(), entity_range(mob.entity_type));
+        }
+        if let Some(equipment) = encode_pairing_equipment(world, mob.id, None) {
+            world.broadcast_entity(CB_SET_EQUIPMENT, equipment, mob.pos(), entity_range(mob.entity_type));
+        }
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -2944,12 +3044,12 @@ fn queue_ai_outcome(
         // E127: `ServerEntity` 首次同步发 `getNonDefaultValues()`，
         // 幼崽的 `AgeableMob.DATA_BABY_ID`(16, BOOLEAN=8) 是唯一非默认项。
         // 26.3 的 set_entity_data 是 CB 101（旧文档的 CB 90 是历史号）。
-        world.broadcast_entity(
-            CB_SET_ENTITY_DATA,
-            crate::e127::encode_baby(*baby_id, true),
-            (*x, *y, *z),
-            entity_range(*entity_type),
-        );
+        if let Some(data) = entity_pairing_metadata(world, *baby_id, *entity_type, true) {
+            world.broadcast_entity(CB_SET_ENTITY_DATA, data, (*x, *y, *z), entity_range(*entity_type));
+        }
+        if let Some(equipment) = encode_pairing_equipment(world, *baby_id, None) {
+            world.broadcast_entity(CB_SET_EQUIPMENT, equipment, (*x, *y, *z), entity_range(*entity_type));
+        }
         let payload = crate::game_packets_extra::encode_level_particles(
             &crate::game_packets_extra::simple_particle(
                 crate::sound_particle::particle_id("heart").unwrap_or(0),
@@ -3258,6 +3358,67 @@ mod e153_player_entity_tests {
         let mut off = 0;
         assert_eq!(p::read_varint(&added.1, &mut off), first);
         assert!(world.is_entity_seen_by(first, 20));
+    }
+
+    #[test]
+    fn entity_pairing_replays_villager_health_profession_and_saddle() {
+        let mut world = crate::block_interaction::BlockWorld::new(154);
+        let viewer = 10u64;
+        world.register_broadcast_listener(viewer);
+        world.set_player_pos(viewer, (0.5, 64.0, 0.5));
+        world.set_player_chunk_view(viewer, (0, 0));
+        let entity_type = crate::entity_types::ENTITY_TYPES.id_of("villager").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES.by_id(entity_type as usize).unwrap().category;
+        let id = world.take_entity_id();
+        world.mobs.insert(id, crate::mob_spawn::Mob {
+            id, entity_type, category, x: 2.0, y: 64.0, z: 2.0, age: 0,
+        });
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 7.5;
+        world.mob_vitals.insert(id, vitals);
+        world.villager_professions.insert(id, "librarian");
+        let saddle = crate::items::ItemRegistry::builtin().get("saddle").unwrap().id as u32;
+        world.set_entity_equipment(id, 7, crate::inventory::Stack::of(saddle, 1));
+
+        queue_entity_tracking(&mut world, viewer);
+        let packets = world.take_broadcast(viewer);
+        let metadata = packets.iter().find(|(pid, payload)|
+            *pid == CB_SET_ENTITY_DATA && !payload.is_empty()).unwrap();
+        let expected = crate::e127::encode_metadata(id, &[
+            (crate::e127::DATA_HEALTH_ID, crate::e127::SER_FLOAT, 7.5f32.to_be_bytes().to_vec()),
+            (crate::e127::DATA_VILLAGER_DATA, crate::e127::SER_VILLAGER_DATA,
+                crate::e127::villager_data_value(
+                    crate::e127::VILLAGER_TYPE_PLAINS,
+                    crate::e127::profession_id("librarian"), 1,
+                )),
+        ]);
+        assert_eq!(metadata.1, expected);
+        let equipment = packets.iter().find(|(pid, _)| *pid == CB_SET_EQUIPMENT).unwrap();
+        let mut expected_equipment = Vec::new();
+        p::write_varint(&mut expected_equipment, id);
+        expected_equipment.push(7); // EquipmentSlot.SADDLE (26.3)
+        crate::inventory::write_stack(&mut expected_equipment,
+            &crate::inventory::Stack::of(saddle, 1));
+        assert_eq!(equipment.1, expected_equipment);
+    }
+
+    #[test]
+    fn player_pairing_obeys_spectator_broadcast_filter() {
+        let mut world = crate::block_interaction::BlockWorld::new(155);
+        for key in [10u64, 20] {
+            world.join_vitals(key);
+            world.register_player_name(key, "Spectator");
+            world.join_player_entity(key);
+        }
+        let spectator_id = world.player_entity_ids[&10];
+        let target_id = world.player_entity_ids[&20];
+        world.set_player_game_mode(10, crate::vitals::GameMode::Spectator);
+        world.player_camera_entities.insert(10, target_id);
+        assert!(world.player_entity_broadcast_to(target_id, 10));
+        assert!(!world.player_entity_broadcast_to(spectator_id, 10));
+        assert!(!world.player_entity_broadcast_to(spectator_id, 20));
+        world.set_player_game_mode(20, crate::vitals::GameMode::Spectator);
+        assert!(world.player_entity_broadcast_to(target_id, 10));
     }
 }
 
