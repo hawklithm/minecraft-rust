@@ -931,10 +931,11 @@ pub struct BlockWorld {
     pub broadcast_log: Vec<crate::block_interaction::BroadcastEntry>,
     /// E145: 每个连接的广播游标（index into `broadcast_log`）。
     pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
-    /// E149: 每个连接已跟踪的 chunk 视图中心（`ChunkMap.isChunkTracked`
-    /// 的近似；半径 = `chunk_streaming::VIEW_RADIUS`）。实体包只有在
-    /// 接收者的视图矩形内才投递。
-    pub player_chunk_views: std::collections::BTreeMap<u64, (i32, i32)>,
+    /// E156: exact per-connection chunk tracking sets used by both chunk
+    /// streaming and entity/block visibility. Reverse index makes a chunk's
+    /// watcher set explicit, like `ServerChunkCache` tracking.
+    pub player_tracked_chunks: std::collections::BTreeMap<u64, std::collections::BTreeSet<(i32, i32)>>,
+    pub chunk_tracking_players: std::collections::BTreeMap<(i32, i32), std::collections::BTreeSet<u64>>,
     /// E149: 矿车步骤的未发送缓冲（vanilla `ServerEntity` 的 `lerpSteps`
     /// 在 `update_interval` 到期时整批发出）。
     pub minecart_pending_steps:
@@ -1044,7 +1045,8 @@ impl BlockWorld {
             minecarts: std::collections::BTreeMap::new(),
             broadcast_log: Vec::new(),
             broadcast_cursors: std::collections::BTreeMap::new(),
-            player_chunk_views: std::collections::BTreeMap::new(),
+            player_tracked_chunks: std::collections::BTreeMap::new(),
+            chunk_tracking_players: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
             minecart_sync_ticks: 0,
             entity_seen_by: std::collections::BTreeMap::new(),
@@ -2887,7 +2889,16 @@ impl BlockWorld {
 
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
-        self.player_chunk_views.remove(&key);
+        if let Some(chunks) = self.player_tracked_chunks.remove(&key) {
+            for chunk in chunks {
+                if let Some(players) = self.chunk_tracking_players.get_mut(&chunk) {
+                    players.remove(&key);
+                    if players.is_empty() {
+                        self.chunk_tracking_players.remove(&chunk);
+                    }
+                }
+            }
+        }
         // E150: 断线后从所有 seen_by 集合里移除。
         for set in self.entity_seen_by.values_mut() {
             set.remove(&key);
@@ -2896,21 +2907,48 @@ impl BlockWorld {
         self.trim_broadcast();
     }
 
-    /// E149：记录连接当前跟踪的 chunk 视图中心（`ChunkTrackingView`）。
+    /// E149 compatibility helper: set the same square streamed at login.
     pub fn set_player_chunk_view(&mut self, key: u64, center: (i32, i32)) {
-        self.player_chunk_views.insert(key, center);
+        let chunks = crate::chunk_streaming::view_for(center, crate::chunk_streaming::VIEW_RADIUS);
+        self.set_player_tracked_chunks(key, &chunks);
+    }
+
+    /// E156: update exact chunk watcher membership from the streamer's set.
+    pub fn set_player_tracked_chunks(
+        &mut self,
+        key: u64,
+        chunks: &std::collections::BTreeSet<(i32, i32)>,
+    ) {
+        let old = self.player_tracked_chunks.get(&key).cloned().unwrap_or_default();
+        for chunk in old.difference(chunks) {
+            if let Some(players) = self.chunk_tracking_players.get_mut(chunk) {
+                players.remove(&key);
+                if players.is_empty() {
+                    self.chunk_tracking_players.remove(chunk);
+                }
+            }
+        }
+        for chunk in chunks.difference(&old) {
+            self.chunk_tracking_players.entry(*chunk).or_default().insert(key);
+        }
+        self.player_tracked_chunks.insert(key, chunks.clone());
+    }
+
+    /// E156: missing membership means legacy/unregistered listener; registered
+    /// listeners are visible only for chunks in their exact watcher set.
+    fn is_chunk_tracked_by(&self, key: u64, chunk: (i32, i32)) -> bool {
+        match self.player_tracked_chunks.get(&key) {
+            Some(chunks) => chunks.contains(&chunk),
+            None => true,
+        }
     }
 
     /// E149/E150：一个连接当前是否应看到以 `origin` 为锚点、半径 `range`
     /// 的实体（chunk 视图 + 距离；位置未知时只做视图过滤）。
     pub fn entity_visible_to(&self, key: u64, origin: (f64, f64, f64), range: f64) -> bool {
-        if let Some((vcx, vcz)) = self.player_chunk_views.get(&key) {
-            let r = crate::chunk_streaming::VIEW_RADIUS;
-            let ecx = (origin.0 / 16.0).floor() as i32;
-            let ecz = (origin.2 / 16.0).floor() as i32;
-            if (ecx - *vcx).abs() > r || (ecz - *vcz).abs() > r {
-                return false;
-            }
+        let chunk = ((origin.0 / 16.0).floor() as i32, (origin.2 / 16.0).floor() as i32);
+        if !self.is_chunk_tracked_by(key, chunk) {
+            return false;
         }
         match self.players.get(&key) {
             Some(pos) => {
@@ -3065,11 +3103,11 @@ impl BlockWorld {
     pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
         let cursor = self
             .broadcast_cursors
-            .entry(key)
-            .or_insert(self.broadcast_log.len());
+            .get(&key)
+            .copied()
+            .unwrap_or(self.broadcast_log.len());
         let receiver = self.players.get(&key).copied();
-        let view = self.player_chunk_views.get(&key).copied();
-        let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[*cursor..]
+        let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[cursor..]
             .iter()
             .filter(|e| {
                 // E150: 定向包只发给目标连接。
@@ -3085,17 +3123,10 @@ impl BlockWorld {
                     // 没有位置信息（时间/天气/定向移除）→ 不受视图/距离限制。
                     return true;
                 };
-                // E149: `ChunkMap.TrackedEntity.updatePlayer` 要求
-                // `isChunkTracked(player, entityChunk)` —— 接收者视图矩形
-                // （中心 ± VIEW_RADIUS 区块）内才可见。视图在登录时注册，
-                // 与接收者是否发过移动包无关。
-                if let Some((vcx, vcz)) = view {
-                    let r = crate::chunk_streaming::VIEW_RADIUS;
-                    let ecx = (origin.0 / 16.0).floor() as i32;
-                    let ecz = (origin.2 / 16.0).floor() as i32;
-                    if (ecx - vcx).abs() > r || (ecz - vcz).abs() > r {
-                        return false;
-                    }
+                // E156: entity and block updates share the exact chunk watcher index.
+                let chunk = ((origin.0 / 16.0).floor() as i32, (origin.2 / 16.0).floor() as i32);
+                if !self.is_chunk_tracked_by(key, chunk) {
+                    return false;
                 }
                 // E146: 接收者位置未知时只做视图过滤，不做距离过滤。
                 match receiver {
@@ -3110,7 +3141,7 @@ impl BlockWorld {
             })
             .map(|e| (e.packet_id, e.payload.clone()))
             .collect();
-        *cursor = self.broadcast_log.len();
+        self.broadcast_cursors.insert(key, self.broadcast_log.len());
         self.trim_broadcast();
         out
     }
@@ -6387,6 +6418,35 @@ mod broadcast_tests {
         w.set_player_chunk_view(1, (3, 0));
         w.broadcast_entity(1, vec![11], (60.0, 64.0, 0.0), 128.0);
         assert_eq!(w.take_broadcast(1), vec![(1, vec![11])]);
+    }
+
+    #[test]
+    fn exact_chunk_watchers_drive_entity_and_block_visibility() {
+        let mut w = BlockWorld::new(361);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        let tracked = [(0, 0), (2, 0)].into_iter().collect();
+        w.set_player_tracked_chunks(1, &tracked);
+        w.set_player_tracked_chunks(2, &[ (2, 0) ].into_iter().collect());
+        w.set_player_pos(1, (0.0, 64.0, 0.0));
+
+        assert_eq!(w.chunk_tracking_players[&(0, 0)], [1].into_iter().collect());
+        assert_eq!(w.chunk_tracking_players[&(2, 0)], [1, 2].into_iter().collect());
+        assert!(w.entity_visible_to(1, (32.0, 64.0, 0.0), 128.0));
+        assert!(!w.entity_visible_to(1, (16.0, 64.0, 0.0), 128.0));
+        w.broadcast_entity(1, vec![9], (32.0, 64.0, 0.0), 128.0);
+        w.broadcast_block(8, vec![10], (32, 64, 0));
+        assert_eq!(w.take_broadcast(1), vec![(1, vec![9]), (8, vec![10])]);
+
+        // Changing the exact set removes former memberships in both indexes.
+        let moved = [(3, 0)].into_iter().collect();
+        w.set_player_tracked_chunks(1, &moved);
+        assert!(!w.chunk_tracking_players.contains_key(&(0, 0)));
+        assert_eq!(w.chunk_tracking_players[&(2, 0)], [2].into_iter().collect());
+        assert_eq!(w.chunk_tracking_players[&(3, 0)], [1].into_iter().collect());
+        w.drop_broadcast_listener(1);
+        assert!(!w.player_tracked_chunks.contains_key(&1));
+        assert!(!w.chunk_tracking_players.contains_key(&(3, 0)));
     }
 
     #[test]

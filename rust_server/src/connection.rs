@@ -926,8 +926,8 @@ async fn configuration_stage(
             // 20 TPS tick clock.
             if last_ka.elapsed().as_millis() >= 50 {
                 last_ka = std::time::Instant::now();
-                // E150: 进入/离开视图的实体补发（CB 1 + metadata / CB 73）。
-                // 放在 tick 开头，补发包会先于这一 tick 的位移包入队。
+                // E150: 补发进入视图的既有实体要在本 tick 的实体/掉落物更新之前处理，
+                // 让重入时序稳定；精确 chunk watcher 由上一轮 chunk 同步发布。
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     queue_entity_tracking(&mut world, player_key);
@@ -1657,7 +1657,39 @@ async fn configuration_stage(
                             );
                         }
                         player.report(p.clone(), on_ground);
+                        let previous_pos = world.players.get(&player_key).copied();
                         world.set_player_pos(player_key, (p.x, p.y, p.z));
+                        // E153/E156: a player-position packet changes that player's
+                        // entity visibility to every other viewer immediately, as
+                        // ChunkMap.move does; chunk watchers still gate each add.
+                        let viewers: Vec<u64> = world.player_entity_ids.keys().copied()
+                            .filter(|&viewer| viewer != player_key)
+                            .collect();
+                        for viewer in viewers {
+                            let player_range = crate::entity_types::ENTITY_TYPES
+                                .id_of("player")
+                                .map(|id| entity_range(id as u32))
+                                .unwrap_or(128.0);
+                            let now_visible = world.entity_visible_to(viewer, (p.x, p.y, p.z), player_range)
+                                && world.player_entity_ids.get(&player_key).copied()
+                                    .map(|id| world.player_entity_broadcast_to(id, viewer))
+                                    .unwrap_or(false);
+                            let was_visible = previous_pos
+                                .map(|old| world.entity_visible_to(viewer, old, player_range)
+                                    && world.player_entity_ids.get(&player_key).copied()
+                                        .map(|id| world.player_entity_broadcast_to(id, viewer))
+                                        .unwrap_or(false))
+                                .unwrap_or(false);
+                            // Reconcile a visibility edge from the movement packet
+                            // itself; this repairs stale seenBy state if a tick was
+                            // skipped while the player crossed chunk views.
+                            if !was_visible && now_visible {
+                                if let Some(&id) = world.player_entity_ids.get(&player_key) {
+                                    world.set_entity_seen_by(id, viewer, false);
+                                }
+                            }
+                            queue_player_entity_tracking(&mut world, viewer, player_key);
+                        }
                     }
                 }
                 if pos.is_none() {
@@ -2481,14 +2513,8 @@ async fn sync_chunk_view(
     if *center == Some(new_center) {
         return;
     }
-    // E149: 实体广播的 chunk-map 视图随玩家移动更新。
-    {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        world.set_player_chunk_view(player_key, new_center);
-    }
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
     let (add, remove) = cs::diff(sent, &next);
-
     let _ = conn
         .write_packet_plain(
             cs::ID_SET_CHUNK_CACHE_CENTER,
@@ -2531,6 +2557,12 @@ async fn sync_chunk_view(
             .await;
     }
     *sent = next;
+    // E156: publish membership only after the chunk batch/forget writes finish,
+    // matching `isChunkTracked`'s exclusion of chunks still pending delivery.
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.set_player_tracked_chunks(player_key, sent);
+    }
     *center = Some(new_center);
 }
 
@@ -2791,84 +2823,92 @@ fn queue_entity_tracking(
     // E153: players are entities too. The local player is created from CB 46
     // and must not be re-added to itself; other live players need their profile
     // before CB 2 so the client can resolve the player entity.
+    let player_keys: Vec<u64> = world.player_entity_ids.keys().copied()
+        .filter(|&key| key != player_key)
+        .collect();
+    for subject_key in player_keys {
+        queue_player_entity_tracking(world, player_key, subject_key);
+    }
+}
+
+/// E153/E156: update one moving player's visibility for one already-connected
+/// viewer. Called from both the normal tracker tick and the movement handler.
+fn queue_player_entity_tracking(
+    world: &mut crate::block_interaction::BlockWorld,
+    viewer_key: u64,
+    subject_key: u64,
+) {
+    use crate::entity_packets::AddEntityPacket;
+    if viewer_key == subject_key {
+        return;
+    }
+    let Some(&id) = world.player_entity_ids.get(&subject_key) else { return };
+    let Some(&origin) = world.players.get(&subject_key) else { return };
+    let Some(name) = world.player_names.get(&subject_key).cloned() else { return };
+    let Some(&uuid) = world.player_uuids.get(&subject_key) else { return };
     let player_range = crate::entity_types::ENTITY_TYPES
         .id_of("player")
         .map(|id| entity_range(id as u32))
         .unwrap_or(128.0);
-    let players: Vec<(u64, u32, (f64, f64, f64), String, [u8; 16])> = world
-        .player_entity_ids
-        .iter()
-        .filter_map(|(&key, &id)| {
-            if key == player_key {
-                return None;
-            }
-            let pos = *world.players.get(&key)?;
-            let name = world.player_names.get(&key)?.clone();
-            let uuid = *world.player_uuids.get(&key)?;
-            Some((key, id, pos, name, uuid))
-        })
-        .collect();
-    for (_key, id, origin, name, uuid) in players {
-        let visible = world.entity_visible_to(player_key, origin, player_range)
-            && world.player_entity_broadcast_to(id, player_key);
-        let seen = world.is_entity_seen_by(id, player_key);
-        if visible && !seen {
-            world.set_entity_seen_by(id, player_key, true);
-            let profile = crate::player_sync::PlayerProfile {
-                name,
-                properties: Vec::new(),
-            };
-            let info = crate::player_sync::encode_player_info_update(&[(
-                u64::from_be_bytes(uuid[..8].try_into().unwrap()),
-                u64::from_be_bytes(uuid[8..].try_into().unwrap()),
-                &profile,
-                crate::player_sync::PlayerEntryData {
-                    game_mode: 0,
-                    listed: true,
-                    latency: 0,
-                    list_order: 0,
-                    show_hat: false,
-                },
-                None,
-            )]);
-            world.send_to(player_key, CB_PLAYER_INFO_UPDATE, info);
-            let mut add = Vec::new();
-            AddEntityPacket {
-                id,
-                uuid,
-                entity_type_id: crate::entity_types::ENTITY_TYPES
-                    .id_of("player")
-                    .unwrap_or(0) as u32,
-                x: origin.0,
-                y: origin.1,
-                z: origin.2,
-                movement: (0.0, 0.0, 0.0),
-                x_rot: 0,
-                y_rot: 0,
-                y_head_rot: 0,
-                data: 0,
-            }
-            .encode(&mut add);
-            world.send_to(player_key, CB_ADD_ENTITY, add);
-            let mut metadata = Vec::new();
-            if let Some(vitals) = world.player_vitals(_key) {
-                metadata.push((crate::e127::DATA_HEALTH_ID, crate::e127::SER_FLOAT,
-                    vitals.health.to_be_bytes().to_vec()));
-            }
-            if !metadata.is_empty() {
-                world.send_to(player_key, CB_SET_ENTITY_DATA,
-                    crate::e127::encode_metadata(id, &metadata));
-            }
-            if let Some(equipment) = encode_pairing_equipment(world, id, Some(_key)) {
-                world.send_to(player_key, CB_SET_EQUIPMENT, equipment);
-            }
-        } else if !visible && seen {
-            world.set_entity_seen_by(id, player_key, false);
-            let mut buf = Vec::new();
-            p::write_varint(&mut buf, 1);
-            p::write_varint(&mut buf, id);
-            world.send_to(player_key, CB_REMOVE_ENTITIES, buf);
+    let visible = world.entity_visible_to(viewer_key, origin, player_range)
+        && world.player_entity_broadcast_to(id, viewer_key);
+    let seen = world.is_entity_seen_by(id, viewer_key);
+    if visible && !seen {
+        world.set_entity_seen_by(id, viewer_key, true);
+        let profile = crate::player_sync::PlayerProfile {
+            name,
+            properties: Vec::new(),
+        };
+        let info = crate::player_sync::encode_player_info_update(&[(
+            u64::from_be_bytes(uuid[..8].try_into().unwrap()),
+            u64::from_be_bytes(uuid[8..].try_into().unwrap()),
+            &profile,
+            crate::player_sync::PlayerEntryData {
+                game_mode: 0,
+                listed: true,
+                latency: 0,
+                list_order: 0,
+                show_hat: false,
+            },
+            None,
+        )]);
+        world.send_to(viewer_key, CB_PLAYER_INFO_UPDATE, info);
+        let mut add = Vec::new();
+        AddEntityPacket {
+            id,
+            uuid,
+            entity_type_id: crate::entity_types::ENTITY_TYPES
+                .id_of("player")
+                .unwrap_or(0) as u32,
+            x: origin.0,
+            y: origin.1,
+            z: origin.2,
+            movement: (0.0, 0.0, 0.0),
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
         }
+        .encode(&mut add);
+        world.send_to(viewer_key, CB_ADD_ENTITY, add);
+        let mut metadata = Vec::new();
+        if let Some(vitals) = world.player_vitals(subject_key) {
+            metadata.push((crate::e127::DATA_HEALTH_ID, crate::e127::SER_FLOAT,
+                vitals.health.to_be_bytes().to_vec()));
+        }
+        if !metadata.is_empty() {
+            world.send_to(viewer_key, CB_SET_ENTITY_DATA,
+                crate::e127::encode_metadata(id, &metadata));
+        }
+        if let Some(equipment) = encode_pairing_equipment(world, id, Some(subject_key)) {
+            world.send_to(viewer_key, CB_SET_EQUIPMENT, equipment);
+        }
+    } else if !visible && seen {
+        world.set_entity_seen_by(id, viewer_key, false);
+        let mut buf = Vec::new();
+        p::write_varint(&mut buf, 1);
+        p::write_varint(&mut buf, id);
+        world.send_to(viewer_key, CB_REMOVE_ENTITIES, buf);
     }
 }
 
