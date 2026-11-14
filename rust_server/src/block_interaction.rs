@@ -2913,7 +2913,9 @@ impl BlockWorld {
         } else {
             self.crops.remove(pos);
             // E106: age-less random-tick blocks still activate their section.
-            if matches!(block_name, "grass_block" | "snow") {
+            if matches!(block_name, "grass_block" | "snow")
+                || (block_name.ends_with("_sapling") && block_name != "bamboo_sapling")
+            {
                 self.crops.activate(pos);
             }
         }
@@ -3692,8 +3694,94 @@ impl BlockWorld {
                     Vec::new()
                 }
             }
+            name if name.ends_with("_sapling") && name != "bamboo_sapling" => {
+                let above = (x, y + 1, z);
+                if self.raw_brightness(above) < 9 || self.crops.next_u32() % 7 != 0 {
+                    return Vec::new();
+                }
+                let stage = self.crops.age_at(pos).unwrap_or(0);
+                if stage == 0 {
+                    self.crops.set_age(pos, 1);
+                    return vec![(pos, crate::block_states::state_of(id) + 1)];
+                }
+                self.grow_sapling_tree(pos, name)
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// Approximate TreeGrower/TreeFeature for single saplings. Vanilla checks
+    /// brightness >= 9 and a 1/7 random-tick chance, stages once, then places a
+    /// species-matched straight trunk and blob canopy. Mega-tree 2x2 features,
+    /// fancy oak variants, decorators, and exact foliage RNG remain out of scope.
+    fn grow_sapling_tree(&mut self, pos: Pos, sapling: &str) -> Vec<(Pos, u32)> {
+        let (log_name, leaves_name) = match sapling {
+            "oak_sapling" => ("oak_log", "oak_leaves"),
+            "spruce_sapling" => ("spruce_log", "spruce_leaves"),
+            "birch_sapling" => ("birch_log", "birch_leaves"),
+            "jungle_sapling" => ("jungle_log", "jungle_leaves"),
+            "acacia_sapling" => ("acacia_log", "acacia_leaves"),
+            "cherry_sapling" => ("cherry_log", "cherry_leaves"),
+            "azalea_sapling" => ("oak_log", "azalea_leaves"),
+            "poplar_sapling" => ("red_poplar_log", "red_poplar_leaves"),
+            _ => return Vec::new(),
+        };
+        if !self.can_survive(crate::worldgen::block_id(sapling).unwrap_or(0), pos) {
+            return Vec::new();
+        }
+        let Some(log) = crate::worldgen::block_id(log_name) else { return Vec::new() };
+        let Some(leaves) = crate::worldgen::block_id(leaves_name) else { return Vec::new() };
+        let height = 4 + (self.crops.next_u32() % 3) as i32;
+        let (x, y, z) = pos;
+
+        // TreeFeatures.createOak uses a 4 + [0,2] straight trunk and a radius-2
+        // blob foliage placer. Reserve the whole bounded footprint first so an
+        // obstruction keeps the staged sapling, as TreeGrower does on failure.
+        let mut canopy = Vec::new();
+        for (dy, radius) in [(height - 2, 2i32), (height - 1, 2), (height, 1)] {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs() == radius && dz.abs() == radius && radius == 2 {
+                        continue;
+                    }
+                    canopy.push((x + dx, y + dy, z + dz));
+                }
+            }
+        }
+        let trunk: Vec<Pos> = (0..height).map(|dy| (x, y + dy, z)).collect();
+        for p in trunk.iter().chain(canopy.iter()) {
+            let Some(existing) = self.block(*p) else { return Vec::new() };
+            if existing != crate::worldgen::AIR
+                && existing != crate::worldgen::block_id(sapling).unwrap_or(u32::MAX)
+                && !block_name_of(existing).ends_with("_leaves")
+            {
+                return Vec::new();
+            }
+        }
+
+        let log_state = crate::state_props::state_id_or_default(log, &[("axis", "y")]);
+        let leaves_state = crate::state_props::state_id_or_default(
+            leaves,
+            &[("distance", "1"), ("persistent", "false"), ("waterlogged", "false")],
+        );
+        let mut updates = Vec::new();
+        for p in trunk {
+            if self.set_block(p, log) {
+                if log_state != crate::block_states::state_of(log) {
+                    self.states.insert(p, log_state);
+                }
+                updates.push((p, log_state));
+            }
+        }
+        for p in canopy {
+            if self.block(p) == Some(crate::worldgen::AIR) && self.set_block(p, leaves) {
+                if leaves_state != crate::block_states::state_of(leaves) {
+                    self.states.insert(p, leaves_state);
+                }
+                updates.push((p, leaves_state));
+            }
+        }
+        updates
     }
 
     /// E95: `BlockState.canSurvive(LevelReader, BlockPos)`.
@@ -6880,5 +6968,56 @@ mod broadcast_tests {
         }
         assert_eq!(w.block(lit), Some(crate::worldgen::AIR));
         assert_eq!(w.block(dark), Some(snow));
+    }
+
+    #[test]
+    fn sapling_random_tick_stages_then_grows_a_species_matched_tree() {
+        let mut w = BlockWorld::new(164);
+        w.get_or_generate(0, 0);
+        let oak = crate::worldgen::block_id("oak_sapling").unwrap();
+        let log = crate::worldgen::block_id("oak_log").unwrap();
+        let leaves = crate::worldgen::block_id("oak_leaves").unwrap();
+        let pos = (8, 120, 8);
+        w.set_block((8, 119, 8), crate::worldgen::DIRT);
+        assert!(w.set_block(pos, oak));
+        assert!(w.raw_brightness((8, 121, 8)) >= 9);
+
+        // Exercise the vanilla 1/7 chance until the first successful random tick.
+        for _ in 0..64 {
+            w.random_tick_other(pos, oak);
+            if w.crops.age_at(pos) == Some(1) {
+                break;
+            }
+        }
+        assert_eq!(w.crops.age_at(pos), Some(1), "first growth tick advances STAGE");
+        assert_eq!(w.state_at(pos), crate::block_states::state_of(oak) + 1);
+
+        // A later successful tick grows the tree and replaces the sapling with a log.
+        for _ in 0..64 {
+            w.random_tick_other(pos, oak);
+            if w.block(pos) == Some(log) {
+                break;
+            }
+        }
+        assert_eq!(w.block(pos), Some(log));
+        assert!((122..=126).any(|y| w.block((8, y, 8)) == Some(log)));
+        assert!((122..=126).any(|y| w.block((9, y, 8)) == Some(leaves)), "grown oak must place foliage");
+    }
+
+    #[test]
+    fn sapling_needs_brightness_nine_to_advance_stage() {
+        let mut w = BlockWorld::new(165);
+        w.get_or_generate(0, 0);
+        let oak = crate::worldgen::block_id("oak_sapling").unwrap();
+        let pos = (1, 40, 1);
+        w.set_block((1, 39, 1), crate::worldgen::DIRT);
+        assert!(w.set_block(pos, oak));
+        assert!(w.raw_brightness((1, 41, 1)) < 9, "cave fixture must remain dark");
+        for _ in 0..64 {
+            w.random_tick_other(pos, oak);
+        }
+        assert_eq!(w.crops.age_at(pos), None, "default STAGE 0 is not stored out-of-band");
+        assert_eq!(w.state_at(pos), crate::block_states::state_of(oak));
+        assert_eq!(w.block(pos), Some(oak));
     }
 }
