@@ -71,6 +71,9 @@ pub struct Cart {
     pub age: u32,
     /// E151：骑乘者（连接 key）。vanilla `isVehicle` 时阻尼从 0.975 变 0.997。
     pub rider: Option<u64>,
+    /// E152：离开轨道后的竖直速度与落地标记（`comeOffTrack`）。
+    pub vy: f64,
+    pub on_ground: bool,
 }
 
 impl Cart {
@@ -141,6 +144,8 @@ impl BlockWorld {
                 x_rot: 0.0,
                 age: 0,
                 rider: None,
+                vy: 0.0,
+                on_ground: false,
             },
         );
         id
@@ -299,6 +304,18 @@ impl BlockWorld {
         }
     }
 
+    /// E152：落地判定用的“实心方块”（铁轨/有效轨道不参与）。
+    fn is_solid_block(&self, pos: (i32, i32, i32)) -> bool {
+        match self.block(pos) {
+            Some(id) => {
+                let name = crate::worldgen::block_name(id);
+                let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
+                bare != "air" && !rail_name_ok(bare) && bare != "water" && bare != "lava"
+            }
+            None => false,
+        }
+    }
+
     /// `AbstractMinecart#getRedstoneDirection`：动力铁轨静止时由相邻实心
     /// 方块决定起步方向（只认直线轨道）。
     fn redstone_direction(&self, pos: (i32, i32, i32), shape: &str) -> Option<(f64, f64)> {
@@ -371,9 +388,15 @@ impl BlockWorld {
             let Some(mut cart) = self.minecarts.get(&id).cloned() else { continue };
             cart.age += 1;
             let moved = self.tick_one_minecart(&mut cart);
+            // E152: 掉出世界（`Entity#checkOutOfWorld` 的近似）。
+            if cart.y < -128.0 {
+                self.minecarts.remove(&id);
+                self.minecart_pending_steps.remove(&id);
+                continue;
+            }
             let step = MinecartStep {
                 position: cart.pos(),
-                movement: (cart.vx, 0.0, cart.vz),
+                movement: (cart.vx, cart.vy, cart.vz),
                 y_rot: cart.y_rot,
                 x_rot: cart.x_rot,
                 weight: 1.0,
@@ -389,10 +412,56 @@ impl BlockWorld {
     fn tick_one_minecart(&mut self, cart: &mut Cart) -> bool {
         let old = cart.pos();
         let Some((rail_pos, rail)) = self.rail_block_near(cart.x, cart.y, cart.z) else {
-            // 不在轨道上：停住（vanilla 会掉落，本服无掉落物矿车）。
-            cart.vx = 0.0;
-            cart.vz = 0.0;
-            return false;
+            // E152: `AbstractMinecart.comeOffTrack` —— 重力 + 水平摩擦 + 落地。
+            let bx = (cart.x + cart.vx).floor() as i32;
+            let bz = (cart.z + cart.vz).floor() as i32;
+            cart.x += cart.vx;
+            cart.z += cart.vz;
+            cart.vy -= 0.04;
+            let next_y = cart.y + cart.vy;
+            let mut landed = false;
+            if cart.vy <= 0.0 {
+                // 从上往下扫：只接受“旧脚位在方块顶面之上、新脚位穿过顶面”
+                // 的落地，避免矿车卡在实心方块里时每 tick 被抬高 1 格。
+                let from = cart.y.floor() as i32;
+                let to = next_y.floor() as i32;
+                for by in (to..=from).rev() {
+                    let top = by as f64 + 1.0;
+                    if self.is_solid_block((bx, by, bz)) && cart.y >= top && next_y < top {
+                        cart.y = top;
+                        landed = true;
+                        break;
+                    }
+                }
+            }
+            if !landed {
+                cart.y = next_y;
+            }
+            if landed {
+                cart.vy = 0.0;
+                // 落地后水平速度减半（vanilla `onGround -> scale(0.5)`）。
+                cart.vx *= 0.5;
+                cart.vz *= 0.5;
+                cart.on_ground = true;
+                if cart.vx.abs() < 0.01 {
+                    cart.vx = 0.0;
+                }
+                if cart.vz.abs() < 0.01 {
+                    cart.vz = 0.0;
+                }
+            } else {
+                // 空中水平阻尼。
+                cart.vx *= 0.95;
+                cart.vz *= 0.95;
+                cart.on_ground = false;
+            }
+            let (mx, my, mz) = (cart.x - old.0, cart.y - old.1, cart.z - old.2);
+            let h = (mx * mx + mz * mz).sqrt();
+            if h > MOVE_EPS {
+                cart.y_rot = cart_yaw(mx, mz);
+                cart.x_rot = (90.0 - h.atan2(my).to_degrees()) as f32;
+            }
+            return (mx.abs() + my.abs() + mz.abs()) > MOVE_EPS;
         };
         // ---- `calculateTrackSpeed`：每 tick 一次的速度管线 ----------------
         let mut vx = cart.vx;
@@ -591,10 +660,38 @@ mod tests {
         assert!(xs.windows(2).all(|p| p[1] >= p[0]), "{xs:?}");
         assert!((xs[0] - 10.9).abs() < 1e-9, "{xs:?}");
         assert!((xs[xs.len() - 1] - 14.0).abs() < 1e-4, "{xs:?}");
-        // 离开轨道后的下一 tick 才归零（本服无掉落物矿车，如实保留）。
-        assert!(w.tick_minecarts().is_empty());
+        // E152: 轨道尽头 = `comeOffTrack`（不再原地冻结）。
+        let off = w.tick_minecarts();
+        assert!(off.iter().any(|(i, _)| *i == id), "离轨后仍应有 step");
+        for _ in 0..60 {
+            w.tick_minecarts();
+        }
+        // E152: 离轨后进入 `comeOffTrack`：水平速度被空气阻尼衰减；若落在
+        // 实心地面则归零，掉出世界则整辆车被移除。
+        if let Some((vx, vz)) = w.minecart_speed(id) {
+            assert!(vx.abs() < 0.05 && vz.abs() < 1e-9, "空中水平速度应衰减: {vx} {vz}");
+        }
+    }
+
+    #[test]
+    fn cart_without_rail_falls_and_lands() {
+        let mut w = BlockWorld::new(23);
+        w.get_or_generate(0, 0);
+        // 平台在 y=99（y=100 是空气），矿车从 100.1 落下。
+        w.set_block((3, 99, 3), 1);
+        let id = w.spawn_minecart((3, 100, 3), 0.0, 0.0);
+        let mut ys = Vec::new();
+        for _ in 0..40 {
+            for (i, step) in w.tick_minecarts() {
+                if i == id {
+                    ys.push(step.position.1);
+                }
+            }
+        }
+        assert!(!ys.is_empty(), "无轨道应坠落");
+        assert!(ys.iter().all(|y| *y >= 100.0 - 1e-9), "{ys:?}");
+        assert_eq!(*ys.last().unwrap(), 100.0, "{ys:?}");
         assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
-        assert!(w.tick_minecarts().is_empty());
     }
 
     #[test]
@@ -620,12 +717,15 @@ mod tests {
     }
 
     #[test]
-    fn no_rail_means_no_movement() {
+    fn no_rail_means_no_forward_movement() {
         let mut w = BlockWorld::new(23);
         w.get_or_generate(0, 0);
         let id = w.spawn_minecart((3, 100, 3), 0.5, 0.0);
-        assert!(w.tick_minecarts().is_empty());
-        assert_eq!(w.minecart_speed(id), Some((0.0, 0.0)));
+        // E152: 无轨道只受重力（comeOffTrack），水平初速被空气阻尼衰减。
+        let steps = w.tick_minecarts();
+        let (_, step) = steps.iter().find(|(i, _)| *i == id).expect("falls");
+        assert!(step.position.1 < 100.1);
+        assert!(w.minecart_speed(id).map(|(vx, _)| vx.abs() < 0.5).unwrap_or(true));
     }
 
     fn slope_world() -> BlockWorld {
