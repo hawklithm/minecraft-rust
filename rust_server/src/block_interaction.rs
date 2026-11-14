@@ -901,6 +901,12 @@ pub struct BlockWorld {
         std::collections::BTreeMap<(u64, u64), crate::waypoint::SentWaypoint>,
     /// E144: 轨道上的矿车，id -> 状态。
     pub minecarts: std::collections::BTreeMap<u32, crate::minecart::Cart>,
+    /// E145: 世界级包广播日志（实体/方块更新）。每个连接按自己的游标取走，
+    /// 这样多个连接都能看到同一个 tick 产生的包（E57 遗留的"只有跑 tick 的
+    /// 连接收包"缺口）。
+    pub broadcast_log: Vec<(u32, Vec<u8>)>,
+    /// E145: 每个连接的广播游标（index into `broadcast_log`）。
+    pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -994,6 +1000,8 @@ impl BlockWorld {
             locator_bar: true,
             waypoint_state: std::collections::BTreeMap::new(),
             minecarts: std::collections::BTreeMap::new(),
+            broadcast_log: Vec::new(),
+            broadcast_cursors: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }
@@ -2756,6 +2764,53 @@ impl BlockWorld {
 /// commands.
     pub fn take_client_packets(&mut self) -> Vec<(u32, Vec<u8>)> {
         std::mem::take(&mut self.pending_client_packets)
+    }
+
+    // ---- E145: 世界级广播（每连接游标）-----------------------------------
+
+    /// 新连接加入：从日志末尾开始收看（不回放历史包）。
+    pub fn register_broadcast_listener(&mut self, key: u64) {
+        let len = self.broadcast_log.len();
+        self.broadcast_cursors.insert(key, len);
+    }
+
+    pub fn drop_broadcast_listener(&mut self, key: u64) {
+        self.broadcast_cursors.remove(&key);
+        self.trim_broadcast();
+    }
+
+    /// 追加一条世界级包（所有在线连接都会收到）。
+    pub fn broadcast(&mut self, packet_id: u32, payload: Vec<u8>) {
+        self.broadcast_log.push((packet_id, payload));
+    }
+
+    /// 取走本连接游标之后的包，并推进游标。
+    pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
+        let cursor = self
+            .broadcast_cursors
+            .entry(key)
+            .or_insert(self.broadcast_log.len());
+        let out = self.broadcast_log[*cursor..].to_vec();
+        *cursor = self.broadcast_log.len();
+        self.trim_broadcast();
+        out
+    }
+
+    /// 所有游标都越过的前缀可以丢弃。
+    fn trim_broadcast(&mut self) {
+        let Some(&min) = self.broadcast_cursors.values().min() else {
+            if self.broadcast_cursors.is_empty() {
+                self.broadcast_log.clear();
+            }
+            return;
+        };
+        if min == 0 {
+            return;
+        }
+        self.broadcast_log.drain(..min);
+        for cursor in self.broadcast_cursors.values_mut() {
+            *cursor -= min;
+        }
     }
 
     /// E133: recompute `north|south|east|west` for `pos` and its four
@@ -5930,5 +5985,51 @@ fn take_from_inventory(inv: &mut crate::inventory::PlayerInventory, item: u32, c
             },
         );
         left -= take;
+    }
+}
+
+/// E145: 世界级广播队列（每连接游标）的单测。
+#[cfg(test)]
+mod broadcast_tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_reaches_every_listener_once() {
+        let mut w = BlockWorld::new(31);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.broadcast(9, vec![1]);
+        assert_eq!(w.take_broadcast(1), vec![(9, vec![1])]);
+        w.broadcast(9, vec![2]);
+        // 连接 2 还没取过，所以两条都在。
+        assert_eq!(w.take_broadcast(2), vec![(9, vec![1]), (9, vec![2])]);
+        // 连接 1 只拿到第二条。
+        assert_eq!(w.take_broadcast(1), vec![(9, vec![2])]);
+        // 两个游标都到末尾后日志被清空。
+        assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn new_listener_does_not_replay_history() {
+        let mut w = BlockWorld::new(32);
+        w.register_broadcast_listener(1);
+        w.broadcast(9, vec![1]);
+        w.register_broadcast_listener(2);
+        w.broadcast(9, vec![2]);
+        assert_eq!(w.take_broadcast(2), vec![(9, vec![2])]);
+        assert_eq!(w.take_broadcast(1).len(), 2);
+    }
+
+    #[test]
+    fn dropping_a_listener_releases_the_log() {
+        let mut w = BlockWorld::new(33);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.broadcast(9, vec![7]);
+        w.drop_broadcast_listener(2);
+        // 只剩连接 1 的游标（0）→ 还不能裁剪。
+        assert_eq!(w.broadcast_log.len(), 1);
+        assert_eq!(w.take_broadcast(1), vec![(9, vec![7])]);
+        assert!(w.broadcast_log.is_empty());
     }
 }

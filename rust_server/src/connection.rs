@@ -740,6 +740,8 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.player_uuids.insert(player_key, profile_uuid);
         world.clear_waypoints_for(player_key);
+        // E145: 从当前广播日志末尾开始收看世界级包。
+        world.register_broadcast_listener(player_key);
     }
     let result = configuration_stage(conn, state.clone(), player_key, &name).await;
     // E142: `ServerWaypointManager.removePlayer` —— 断线后其他客户端收到
@@ -748,6 +750,7 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.remove_player_pos(player_key);
         world.clear_waypoints_for(player_key);
+        world.drop_broadcast_listener(player_key);
     }
     // Connection dropped: PlayerList.disconnect.
     state.remove_player(&name);
@@ -936,15 +939,17 @@ async fn configuration_stage(
                 // vanilla only sends the layers that actually changed.
                 let light_updates = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.take_light_updates()
+                    let updates = world.take_light_updates();
+                    for (cx, cz, data) in &updates {
+                        let mut payload = Vec::new();
+                        p::write_varint(&mut payload, *cx as u32);
+                        p::write_varint(&mut payload, *cz as u32);
+                        crate::chunk_packet::write_light_data(&mut payload, data);
+                        world.broadcast(CB_LIGHT_UPDATE, payload);
+                    }
+                    updates
                 };
-                for (cx, cz, data) in light_updates {
-                    let mut payload = Vec::new();
-                    p::write_varint(&mut payload, cx as u32);
-                    p::write_varint(&mut payload, cz as u32);
-                    crate::chunk_packet::write_light_data(&mut payload, &data);
-                    let _ = conn.write_packet_plain(CB_LIGHT_UPDATE, &payload).await;
-                }
+                let _ = light_updates;
                 // S2 (E56): advance the shared world's fluid runtime. The gate
                 // inside `tick_fluids_at` keeps the world at 20 TPS total even
                 // with several connections; every connection still receives the
@@ -952,45 +957,41 @@ async fn configuration_stage(
                 // S2 (E56): advance the shared world's fluid runtime. CB 9
                 // carries the **wire state id**, so resolve it inside the lock
                 // (`state_at` folds in the out-of-band fluid level).
-                let fluid_payloads: Vec<Vec<u8>> = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world
+                    let payloads: Vec<Vec<u8>> = world
                         .tick_fluids_at(std::time::Instant::now())
                         .into_iter()
                         .map(|(pos, _block_id)| {
                             let state = world.state_at(pos);
                             crate::block_interaction::encode_block_update_state(pos, state)
                         })
-                        .collect()
-                };
-                for payload in fluid_payloads {
-                    let _ = conn
-                        .write_packet_plain(CB_BLOCK_UPDATE, &payload)
-                        .await;
+                        .collect();
+                    for payload in payloads {
+                        world.broadcast(CB_BLOCK_UPDATE, payload);
+                    }
                 }
                 // S3 (E57): advance the natural-spawn cycle (same 20 Hz gate)
                 // and stream the entity lifecycle packets.
-                let spawn_outcome = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_spawns_at(std::time::Instant::now(), spawn_enemies)
-                };
-                if !spawn_outcome.spawned.is_empty() || !spawn_outcome.removed.is_empty() {
-                    send_spawn_outcome(conn, &spawn_outcome).await;
+                    let out = world.tick_spawns_at(std::time::Instant::now(), spawn_enemies);
+                    queue_spawn_outcome(&mut world, &out);
                 }
                 // S4 (E58): mob AI — physics/goals/despawn/sunburn/creeper,
                 // broadcast as CB 50 / CB 73 / CB 115 / CB 9.
-                let ai_outcome = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_ai_at(std::time::Instant::now())
-                };
-                send_ai_outcome(conn, &ai_outcome).await;
+                    let out = world.tick_ai_at(std::time::Instant::now());
+                    queue_ai_outcome(&mut world, &out);
+                }
                 // E140: 投射物（箭）—— 20 Hz 物理，CB 2 生成 / CB 50 位移 /
                 // CB 73 消失 / CB 43 受击。
-                let projectile_outcome = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_projectiles_at(std::time::Instant::now())
-                };
-                send_projectile_outcome(conn, &projectile_outcome).await;
+                    let out = world.tick_projectiles_at(std::time::Instant::now());
+                    queue_projectile_outcome(&mut world, &out);
+                }
                 // E142: 航点（CB 141）—— 其他玩家的 locator bar 标记。
                 let waypoint_payloads = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,19 +1003,19 @@ async fn configuration_stage(
                         .await;
                 }
                 // E144: 矿车沿直轨移动 → CB 56 `move_minecart_along_track`。
-                let minecart_steps = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_minecarts_at(std::time::Instant::now())
-                };
-                for (id, steps) in minecart_steps {
-                    if steps.is_empty() {
-                        continue;
+                    for (id, steps) in world.tick_minecarts_at(std::time::Instant::now()) {
+                        if steps.is_empty() {
+                            continue;
+                        }
+                        let payload =
+                            crate::game_packets_extra::encode_move_minecart_along_track(id, &steps);
+                        world.broadcast(
+                            crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK,
+                            payload,
+                        );
                     }
-                    let payload =
-                        crate::game_packets_extra::encode_move_minecart_along_track(id, &steps);
-                    let _ = conn
-                        .write_packet_plain(crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK, &payload)
-                        .await;
                 }
                 // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
                 // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
@@ -1044,16 +1045,11 @@ async fn configuration_stage(
                 // reported as CB 9 with the unchanged block id (S2 lesson).
                 let redstone_outcome = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_redstone_at(std::time::Instant::now())
+                    let out = world.tick_redstone_at(std::time::Instant::now());
+                    queue_block_updates(&mut world, &out.block_updates);
+                    out
                 };
-                if !redstone_outcome.block_updates.is_empty() {
-                    let effects: Vec<crate::block_interaction::Effect> = redstone_outcome
-                        .block_updates
-                        .into_iter()
-                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
-                        .collect();
-                    send_effects(conn, &effects).await;
-                }
+                let _ = redstone_outcome;
                 // S6 (E60): chest/hopper container ticks (diagnostics only —
                 // the server has no inventory packets yet).
                 let be_outcome = {
@@ -1089,11 +1085,8 @@ async fn configuration_stage(
                 // E84: 掉落物物理（重力 + 落地）。位移走 CB 50，让客户端看到
                 // 物品从方块里掉到地面上，而不是凭空悬在半空。
                 {
-                    let moves = {
-                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        world.tick_items_at(std::time::Instant::now())
-                    };
-                    for (entity_id, dy) in moves {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    for (entity_id, dy) in world.tick_items_at(std::time::Instant::now()) {
                         // VecDeltaCodec 是 round(v * 4096)；小于半格的抖动直接跳过。
                         if (dy * 4096.0).round().abs() < 1.0 {
                             continue;
@@ -1101,7 +1094,7 @@ async fn configuration_stage(
                         let d = crate::movement_packets::AxisDeltas { x: 0.0, y: dy, z: 0.0 };
                         let payload =
                             crate::movement_packets::encode_move_entity_pos(entity_id, false, &d);
-                        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
+                        world.broadcast(CB_MOVE_ENTITY_POS, payload);
                     }
                 }
                 // E66: item pickup (world-level 20 Hz gate) + inventory sync.
@@ -1147,16 +1140,14 @@ async fn configuration_stage(
                         for id in &pickup.removed {
                             crate::protocol::write_varint(&mut buf, *id);
                         }
-                        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.broadcast(CB_REMOVE_ENTITIES, buf);
                     }
                 }
-                // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次）。
-                let (time_packet, weather_events): (Option<Vec<u8>>, Vec<(u8, f32)>) = {
+                // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次；E145 广播）。
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.tick_world_at(std::time::Instant::now());
-                    // `/time set|add` → 立刻发一条带 clock 记录的全量同步
-                    // （原版 `ServerClockManager#modifyClock`）；否则每 20 tick
-                    // 发一条空 map（原版 `forceGameTimeSynchronization`）。
                     let packet: Option<Vec<u8>> = match world.take_time_update() {
                         Some((game_time, total_ticks, rate)) => {
                             last_time_sync = std::time::Instant::now();
@@ -1171,14 +1162,13 @@ async fn configuration_stage(
                         }
                         None => None,
                     };
-                    (packet, world.take_game_events())
-                };
-                if let Some(packet) = time_packet {
-                    let _ = conn.write_packet_plain(CB_SET_TIME, &packet).await;
-                }
-                for (event, param) in weather_events {
-                    let payload = crate::worldclock::encode_game_event(event, param);
-                    let _ = conn.write_packet_plain(CB_GAME_EVENT, &payload).await;
+                    if let Some(packet) = packet {
+                        world.broadcast(CB_SET_TIME, packet);
+                    }
+                    for (event, param) in world.take_game_events() {
+                        let payload = crate::worldclock::encode_game_event(event, param);
+                        world.broadcast(CB_GAME_EVENT, payload);
+                    }
                 }
                 // E74: damage pipeline output — `damage_event`(24) →
                 // `hurt_animation`(40) → `set_entity_motion`(92), then the
@@ -1241,66 +1231,52 @@ async fn configuration_stage(
                     }
                 }
                 // E83: 重力方块下落 → CB 5 `block_update`。
-                let gravity_updates = {
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.tick_gravity_at(std::time::Instant::now())
-                };
-                if !gravity_updates.is_empty() {
-                    let effects: Vec<crate::block_interaction::Effect> = gravity_updates
-                        .into_iter()
-                        .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate { pos, block_id })
-                        .collect();
-                    send_effects(conn, &effects).await;
+                    let updates = w.tick_gravity_at(std::time::Instant::now());
+                    queue_block_updates(&mut w, &updates);
                 }
                 // E95 (M4-3): scheduled block ticks — a block that lost its
                 // support (`canSurvive` false) becomes air, broadcast as CB 5.
-                let support_updates = {
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.tick_block_ticks()
-                };
-                if !support_updates.is_empty() {
-                    {
-                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let support_updates = w.tick_block_ticks();
+                    if !support_updates.is_empty() {
                         w.session_counters.block_ticks_removed +=
                             support_updates.len() as u32;
+                        let updates: Vec<(crate::block_interaction::Pos, u32)> = support_updates
+                            .into_iter()
+                            .map(|(pos, _removed)| (pos, 0))
+                            .collect();
+                        queue_block_updates(&mut w, &updates);
                     }
-                    let effects: Vec<crate::block_interaction::Effect> = support_updates
-                        .into_iter()
-                        .map(|(pos, _removed)| crate::block_interaction::Effect::BlockUpdate {
-                            pos,
-                            block_id: 0,
-                        })
-                        .collect();
-                    send_effects(conn, &effects).await;
                 }
                 // E96 (M4-3): RandomTick 作物生长 → CB 5（显式 state id，含 age）。
-                let crop_updates = {
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.tick_random_ticks()
-                };
-                for (pos, state_id) in crop_updates {
-                    let payload =
-                        crate::block_interaction::encode_block_update_state(pos, state_id);
-                    let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
+                    for (pos, state_id) in w.tick_random_ticks() {
+                        let payload =
+                            crate::block_interaction::encode_block_update_state(pos, state_id);
+                        w.broadcast(CB_BLOCK_UPDATE, payload);
+                    }
                 }
                 // E98: state-aware placements (RCON `setblock ...[k=v]`) put the
                 // resolved state on the wire instead of the block's default one.
-                let prop_updates = {
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.take_prop_broadcast()
-                };
-                for (pos, state_id) in prop_updates {
-                    let payload =
-                        crate::block_interaction::encode_block_update_state(pos, state_id);
-                    let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &payload).await;
+                    for (pos, state_id) in w.take_prop_broadcast() {
+                        let payload =
+                            crate::block_interaction::encode_block_update_state(pos, state_id);
+                        w.broadcast(CB_BLOCK_UPDATE, payload);
+                    }
                 }
-                // E107: packets queued by RCON/debug commands (`levelevent`, …).
-                let queued = {
+                // E107: packets queued by RCON/debug commands (`levelevent`, …)
+                // are world events → broadcast (E145).
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.take_client_packets()
-                };
-                for (packet_id, payload) in queued {
-                    let _ = conn.write_packet_plain(packet_id, &payload).await;
+                    for (packet_id, payload) in w.take_client_packets() {
+                        w.broadcast(packet_id, payload);
+                    }
                 }
                 // E141: debug 订阅包——只把本连接订阅了的 subscription 发出去。
                 let debug_packets = {
@@ -1329,10 +1305,11 @@ async fn configuration_stage(
                 // E103: item entities spawned this tick (support loss drops) get
                 // CB 1 + CB 92 immediately; otherwise the client only notices
                 // them on the next entity sync.
-                let spawned: Vec<(Vec<u8>, Vec<u8>)> = {
+                {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     let ids = w.take_item_spawns();
-                    ids.into_iter()
+                    let packets: Vec<(Vec<u8>, Vec<u8>)> = ids
+                        .into_iter()
                         .filter_map(|id| {
                             w.dropped_items.get(&id).map(|it| {
                                 (
@@ -1345,11 +1322,11 @@ async fn configuration_stage(
                                 )
                             })
                         })
-                        .collect()
-                };
-                for (add, data) in spawned {
-                    let _ = conn.write_packet_plain(CB_ADD_ENTITY, &add).await;
-                    let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &data).await;
+                        .collect();
+                    for (add, data) in packets {
+                        w.broadcast(CB_ADD_ENTITY, add);
+                        w.broadcast(CB_SET_ENTITY_DATA, data);
+                    }
                 }
                 // E81: 熔炉属性变化 → CB 20 `container_set_data`。
                 let furnace_data = {
@@ -1370,6 +1347,15 @@ async fn configuration_stage(
                 if let Some((yaw, pitch)) = rotation {
                     let payload = crate::session::encode_player_rotation(yaw, false, pitch, false);
                     let _ = conn.write_packet_plain(CB_PLAYER_ROTATION, &payload).await;
+                }
+                // E145: 世界级广播（实体生命周期/移动、方块更新、时间/天气）
+                // ——把本连接游标之后的包全部发出去；多条连接各拿各的一份。
+                let world_packets = {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    w.take_broadcast(player_key)
+                };
+                for (packet_id, payload) in world_packets {
+                    let _ = conn.write_packet_plain(packet_id, &payload).await;
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
@@ -2477,7 +2463,11 @@ fn chunks_biomes_payload(
 
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
 /// `add_entity` (CB 2) for new mobs, `remove_entities` (CB 73) for despawns.
-async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spawn::SpawnOutcome) {
+/// E145: 改为写入世界广播队列，所有在线连接都会收到。
+fn queue_spawn_outcome(
+    world: &mut crate::block_interaction::BlockWorld,
+    outcome: &crate::mob_spawn::SpawnOutcome,
+) {
     use crate::entity_packets::AddEntityPacket;
     for mob in &outcome.spawned {
         let mut buf = Vec::new();
@@ -2495,7 +2485,7 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
             data: 0,
         }
         .encode(&mut buf);
-        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
+        world.broadcast(CB_ADD_ENTITY, buf);
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -2503,7 +2493,19 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await; // remove_entities
+        world.broadcast(CB_REMOVE_ENTITIES, buf); // remove_entities
+    }
+}
+
+/// E145: 方块更新 → CB 9（`send_effects` 的 BlockUpdate 分支的广播版本）。
+fn queue_block_updates(
+    world: &mut crate::block_interaction::BlockWorld,
+    updates: &[(crate::block_interaction::Pos, u32)],
+) {
+    for (pos, _block_id) in updates {
+        let state = world.state_at(*pos);
+        let payload = crate::block_interaction::encode_block_update_state(*pos, state);
+        world.broadcast(CB_BLOCK_UPDATE, payload);
     }
 }
 
@@ -2511,7 +2513,11 @@ async fn send_spawn_outcome(conn: &mut GameConnection, outcome: &crate::mob_spaw
 /// `move_entity_pos` carries the 1:4096 VecDelta from the last broadcast
 /// base; absolute resyncs use `teleport_entity`; despawns use
 /// `remove_entities`; creeper destruction reuses the S1 block-update effect.
-async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiOutcome) {
+/// E145: 写入世界广播队列。
+fn queue_ai_outcome(
+    world: &mut crate::block_interaction::BlockWorld,
+    outcome: &crate::mob_ai::AiOutcome,
+) {
     // E122: 新生幼崽先发 CB 1 add_entity（客户端必须先有这个实体），
     // 再补心形粒子 —— vanilla `Animal#spawnChildFromBreeding` 在双亲位置
     // 各放一波 `ParticleTypes.HEART`。
@@ -2531,13 +2537,14 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
             data: 0,
         }
         .encode(&mut buf);
-        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
+        world.broadcast(CB_ADD_ENTITY, buf);
         // E127: `ServerEntity` 首次同步发 `getNonDefaultValues()`，
         // 幼崽的 `AgeableMob.DATA_BABY_ID`(16, BOOLEAN=8) 是唯一非默认项。
         // 26.3 的 set_entity_data 是 CB 101（旧文档的 CB 90 是历史号）。
-        let _ = conn.write_packet_plain(
-            CB_SET_ENTITY_DATA, &crate::e127::encode_baby(*baby_id, true),
-        ).await;
+        world.broadcast(
+            CB_SET_ENTITY_DATA,
+            crate::e127::encode_baby(*baby_id, true),
+        );
         let payload = crate::game_packets_extra::encode_level_particles(
             &crate::game_packets_extra::simple_particle(
                 crate::sound_particle::particle_id("heart").unwrap_or(0),
@@ -2550,13 +2557,11 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
             5,
             0,
         );
-        let _ = conn
-            .write_packet_plain(crate::game_packets_data::CB_LEVEL_PARTICLES, &payload)
-            .await;
+        world.broadcast(crate::game_packets_data::CB_LEVEL_PARTICLES, payload);
     }
     for m in &outcome.moves {
         let payload = crate::movement_packets::encode_move_entity_pos(m.id, m.on_ground, &m.delta);
-        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
+        world.broadcast(CB_MOVE_ENTITY_POS, payload);
     }
     for (id, pos, on_ground) in &outcome.teleports {
         let p = Vec3::new(pos.0, pos.1, pos.2);
@@ -2564,7 +2569,7 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
         let payload = crate::entity_sync::encode_teleport_entity(
             *id, &p, &d, 0.0, 0.0, 0, *on_ground,
         );
-        let _ = conn.write_packet_plain(CB_TELEPORT_ENTITY, &payload).await;
+        world.broadcast(CB_TELEPORT_ENTITY, payload);
     }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
@@ -2572,27 +2577,19 @@ async fn send_ai_outcome(conn: &mut GameConnection, outcome: &crate::mob_ai::AiO
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+        world.broadcast(CB_REMOVE_ENTITIES, buf);
     }
     if !outcome.block_updates.is_empty() {
-        let effects: Vec<crate::block_interaction::Effect> = outcome
-            .block_updates
-            .iter()
-            .map(|(pos, block_id)| crate::block_interaction::Effect::BlockUpdate {
-                pos: *pos,
-                block_id: *block_id,
-            })
-            .collect();
-        send_effects(conn, &effects).await;
+        queue_block_updates(world, &outcome.block_updates);
     }
 }
 
-/// E140: 投射物 tick 的包面：CB 2 `add_entity`（type 7 = arrow）、CB 50
+/// E140: 投射物 tick 的包面：CB 2 `add_entity`（type 6 = arrow）、CB 50
 /// `move_entity_pos`（VecDelta 1:4096）、CB 43 `hurt_animation`、死亡时
 /// CB 37 `entity_event` + CB 73 `remove_entities`。掉落实体由 `pending_item_spawns`
-/// 走既有的 CB 1 + CB 92 通道。
-async fn send_projectile_outcome(
-    conn: &mut GameConnection,
+/// 走既有的 CB 1 + CB 92 通道。E145: 写入世界广播队列。
+fn queue_projectile_outcome(
+    world: &mut crate::block_interaction::BlockWorld,
     outcome: &crate::projectile::ProjectileOutcome,
 ) {
     for a in &outcome.spawned {
@@ -2615,7 +2612,7 @@ async fn send_projectile_outcome(
             data: 0,
         }
         .encode(&mut buf);
-        let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
+        world.broadcast(CB_ADD_ENTITY, buf);
     }
     for (id, dx, dy, dz) in &outcome.moves {
         let d = crate::movement_packets::AxisDeltas {
@@ -2624,26 +2621,26 @@ async fn send_projectile_outcome(
             z: crate::movement_packets::vec_delta_encode(*dz),
         };
         let payload = crate::movement_packets::encode_move_entity_pos(*id, false, &d);
-        let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
+        world.broadcast(CB_MOVE_ENTITY_POS, payload);
     }
     for hit in &outcome.hits {
         let source = crate::damage::DamageSource::of_type("arrow");
         let payload = crate::damage::encode_damage_event(
             hit.victim as i32, &source, Some(hit.pos),
         );
-        let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
+        world.broadcast(CB_DAMAGE_EVENT, payload);
         let payload = crate::damage::encode_hurt_animation(hit.victim as i32, hit.hurt_yaw);
-        let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
+        world.broadcast(CB_HURT_ANIMATION, payload);
         if hit.died {
             let payload = crate::death::encode_entity_event(
                 hit.victim as i32,
                 crate::death::ENTITY_EVENT_DEATH,
             );
-            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
+            world.broadcast(CB_ENTITY_EVENT, payload);
             let mut buf = Vec::new();
             p::write_varint(&mut buf, 1);
             p::write_varint(&mut buf, hit.victim);
-            let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+            world.broadcast(CB_REMOVE_ENTITIES, buf);
         }
     }
     if !outcome.removed.is_empty() {
@@ -2652,7 +2649,7 @@ async fn send_projectile_outcome(
         for id in &outcome.removed {
             p::write_varint(&mut buf, *id);
         }
-        let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+        world.broadcast(CB_REMOVE_ENTITIES, buf);
     }
 }
 
