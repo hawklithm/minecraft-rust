@@ -3701,16 +3701,17 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         let name = crate::worldgen::block_name(id);
                         match crate::state_props::state_values(state) {
                             Some((_, pairs)) if !pairs.is_empty() => format!(
-                                "{}[{}] state={}",
+                                "{}[{}] state={} block_light={}",
                                 name,
                                 pairs
                                     .iter()
                                     .map(|(k, v)| format!("{k}={v}"))
                                     .collect::<Vec<_>>()
                                     .join(","),
-                                state
+                                state,
+                                w.block_light_at(pos)
                             ),
-                            _ => format!("{} state={}", name, state),
+                            _ => format!("{} state={} block_light={}", name, state, w.block_light_at(pos)),
                         }
                     }
                     None => "outside the world".into(),

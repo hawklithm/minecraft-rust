@@ -2,7 +2,7 @@
 // TintedGlassBlock.getLightDampening -> 15 (L18-20). Everything else follows the base rule in
 // BlockBehaviour.getLightDampening (L302-306): isSolidRender ? 15 : propagatesSkylightDown ? 0 : 1.
 
-pub const DAMPENING_OVERRIDES: [(&str, u8); 15] = [
+pub const DAMPENING_OVERRIDES: [(&str, u8); 16] = [
     ("oak_leaves", 1),
     ("spruce_leaves", 1),
     ("birch_leaves", 1),
@@ -17,5 +17,6 @@ pub const DAMPENING_OVERRIDES: [(&str, u8); 15] = [
     ("yellow_poplar_leaves", 1),
     ("azalea_leaves", 1),
     ("flowering_azalea_leaves", 1),
+    ("snow", 1),
     ("tinted_glass", 15),
 ];

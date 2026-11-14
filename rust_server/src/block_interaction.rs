@@ -2913,7 +2913,7 @@ impl BlockWorld {
         } else {
             self.crops.remove(pos);
             // E106: age-less random-tick blocks still activate their section.
-            if block_name == "grass_block" {
+            if matches!(block_name, "grass_block" | "snow") {
                 self.crops.activate(pos);
             }
         }
@@ -3555,8 +3555,8 @@ impl BlockWorld {
                 );
                 let Some(id) = self.block(pos) else { continue };
                 let Some(def) = crate::crop_growth::crop_def(id) else {
-                    // E106: non-crop blocks run their own RandomTick rule
-                    // (grass spread / sugar cane / cactus growth).
+                    // E106+: non-crop random-tick blocks run their own rule
+                    // (grass spread, plant growth, and snow melting).
                     out.extend(self.random_tick_other(pos, id));
                     continue;
                 };
@@ -3680,6 +3680,17 @@ impl BlockWorld {
                     return vec![(pos, crate::block_states::state_of(id) + new_age as u32)];
                 }
                 Vec::new()
+            }
+            "snow" => {
+                // SnowLayerBlock.randomTick (SnowLayerBlock.java L90-L97):
+                // melt only when BLOCK-layer brightness at the snow itself
+                // exceeds 11. This uses the stored, recomputed chunk light;
+                // sky brightness is deliberately not part of this predicate.
+                if self.block_light_at(pos) > 11 && self.set_block(pos, crate::worldgen::AIR) {
+                    vec![(pos, crate::worldgen::AIR)]
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         }
@@ -4132,10 +4143,17 @@ impl BlockWorld {
         }
     }
 
-    /// computes block
-/// light (no light sources exist in the world model).
-    pub fn block_light_at(&self, _pos: Pos) -> u8 {
-        0
+    /// `Level#getBrightness(LightLayer.BLOCK, pos)` from the loaded chunk's
+    /// recomputed block-light nibble; unloaded/out-of-range positions are dark.
+    pub fn block_light_at(&self, pos: Pos) -> u8 {
+        let (x, y, z) = pos;
+        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+            return 0;
+        }
+        self.chunks
+            .get(&(x >> 4, z >> 4))
+            .map(|chunk| chunk.block_light_at((x & 15) as usize, y, (z & 15) as usize))
+            .unwrap_or(0)
     }
 
     /// `Level#getMaxLocalRawBrightness(pos)` with a sky darkening of 0.
@@ -6833,5 +6851,34 @@ mod broadcast_tests {
         assert!(!w.can_survive(cane, pos));
         w.set_block((7, 99, 8), crate::worldgen::WATER);
         assert!(w.can_survive(cane, pos));
+    }
+
+    #[test]
+    fn snow_layer_random_tick_uses_recomputed_block_light_threshold() {
+        let mut w = BlockWorld::new(163);
+        w.get_or_generate(0, 0);
+        let snow = crate::worldgen::block_id("snow").unwrap();
+        let torch = crate::worldgen::block_id("torch").unwrap();
+        let lit = (7, 120, 8);
+        let dark = (1, 120, 1);
+        w.set_block((7, 119, 8), crate::worldgen::STONE);
+        w.set_block((8, 119, 8), crate::worldgen::STONE);
+        w.set_block((1, 119, 1), crate::worldgen::STONE);
+        w.set_block((8, 120, 8), torch);
+        w.set_block(lit, snow);
+        w.set_block(dark, snow);
+        w.take_light_updates();
+
+        assert!(w.block_light_at(lit) > 11, "adjacent torch must light snow above 11");
+        assert!(w.block_light_at(dark) <= 11, "distant snow must stay below threshold");
+        w.crops.random_tick_speed = 4096;
+        for _ in 0..16 {
+            w.tick_random_ticks();
+            if w.block(lit) == Some(crate::worldgen::AIR) {
+                break;
+            }
+        }
+        assert_eq!(w.block(lit), Some(crate::worldgen::AIR));
+        assert_eq!(w.block(dark), Some(snow));
     }
 }

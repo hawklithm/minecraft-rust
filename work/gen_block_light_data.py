@@ -53,7 +53,8 @@ assert not missing, f"paths missing from block registry: {missing}"
 print("emission rows:", len(rows), "all paths verified in 1286 registry")
 
 # dampening overrides: LeavesBlock.getLightDampening -> 1 (14 leaf blocks, Blocks.java L221-260
-# all extend LeavesBlock via Tinted/UntintedParticleLeavesBlock), TintedGlassBlock -> 15 (L1641).
+# all extend LeavesBlock via Tinted/UntintedParticleLeavesBlock), snow -> 1 (Blocks.java L626
+# forceSolidOff), TintedGlassBlock.getLightDampening -> 15 (L1641).
 leaves = ["oak_leaves","spruce_leaves","birch_leaves","jungle_leaves","acacia_leaves","cherry_leaves",
           "dark_oak_leaves","pale_oak_leaves","mangrove_leaves","red_poplar_leaves","orange_poplar_leaves",
           "yellow_poplar_leaves","azalea_leaves","flowering_azalea_leaves"]
@@ -62,12 +63,13 @@ o2.append("// AUTO-GENERATED evidence: LeavesBlock.getLightDampening -> 1 (L86-8
 o2.append("// TintedGlassBlock.getLightDampening -> 15 (L18-20). Everything else follows the base rule in")
 o2.append("// BlockBehaviour.getLightDampening (L302-306): isSolidRender ? 15 : propagatesSkylightDown ? 0 : 1.")
 o2.append("")
-o2.append(f"pub const DAMPENING_OVERRIDES: [(&str, u8); {len(leaves)+1}] = [")
+o2.append(f"pub const DAMPENING_OVERRIDES: [(&str, u8); {len(leaves)+2}] = [")
 for p in leaves:
     o2.append(f'    ("{p}", 1),')
+o2.append('    ("snow", 1),')
 o2.append('    ("tinted_glass", 15),')
 o2.append("];")
 open(r"D:\workspace\re_minecraft\rust_server\src\light_dampening_data.rs", "w", encoding="utf-8").write("\n".join(o2) + "\n")
-for p in leaves + ["tinted_glass"]:
+for p in leaves + ["snow", "tinted_glass"]:
     assert p in reg, f"dampening path {p} missing from registry"
-print("dampening overrides:", len(leaves) + 1, "all paths verified")
+print("dampening overrides:", len(leaves) + 2, "all paths verified")
