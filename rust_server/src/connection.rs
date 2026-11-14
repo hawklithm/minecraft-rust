@@ -752,6 +752,8 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.remove_player_pos(player_key);
         world.clear_waypoints_for(player_key);
+        // E151: 断线下车。
+        world.clear_minecart_rider(player_key);
         world.drop_broadcast_listener(player_key);
     }
     // Connection dropped: PlayerList.disconnect.
@@ -911,6 +913,12 @@ async fn configuration_stage(
             // 20 TPS tick clock.
             if last_ka.elapsed().as_millis() >= 50 {
                 last_ka = std::time::Instant::now();
+                // E150: 进入/离开视图的实体补发（CB 1 + metadata / CB 73）。
+                // 放在 tick 开头，补发包会先于这一 tick 的位移包入队。
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    queue_entity_tracking(&mut world, player_key);
+                }
                 if let Some(e) = &mut sim_entity {
                     let d = crate::simulation::tick_entity(e);
                     let payload =
@@ -961,16 +969,20 @@ async fn configuration_stage(
                 // (`state_at` folds in the out-of-band fluid level).
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let payloads: Vec<Vec<u8>> = world
+                    let payloads: Vec<(crate::block_interaction::Pos, Vec<u8>)> = world
                         .tick_fluids_at(std::time::Instant::now())
                         .into_iter()
                         .map(|(pos, _block_id)| {
                             let state = world.state_at(pos);
-                            crate::block_interaction::encode_block_update_state(pos, state)
+                            (
+                                pos,
+                                crate::block_interaction::encode_block_update_state(pos, state),
+                            )
                         })
                         .collect();
-                    for payload in payloads {
-                        world.broadcast(CB_BLOCK_UPDATE, payload);
+                    for (pos, payload) in payloads {
+                        // E150: CB 9 只发给跟踪该区块的连接。
+                        world.broadcast_block(CB_BLOCK_UPDATE, payload, pos);
                     }
                 }
                 // S3 (E57): advance the natural-spawn cycle (same 20 Hz gate)
@@ -1024,6 +1036,8 @@ async fn configuration_stage(
                             entity_range(crate::minecart::minecart_entity_type_id()),
                         );
                     }
+                    // E151: 骑乘者的服务端位置跟随矿车。
+                    world.sync_minecart_riders();
                 }
                 // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
                 // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
@@ -1285,7 +1299,8 @@ async fn configuration_stage(
                     for (pos, state_id) in w.take_prop_broadcast() {
                         let payload =
                             crate::block_interaction::encode_block_update_state(pos, state_id);
-                        w.broadcast(CB_BLOCK_UPDATE, payload);
+                        // E150: 只发给视图内的连接。
+                        w.broadcast_block(CB_BLOCK_UPDATE, payload, pos);
                     }
                 }
                 // E107: packets queued by RCON/debug commands (`levelevent`, …)
@@ -1690,6 +1705,45 @@ async fn configuration_stage(
                     Some(crate::protocol::read_varint(&payload, &mut off))
                 };
                 if let Some(target) = target {
+                    // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
+                    let cart_pos = {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.destroy_minecart(target).map(|pos| {
+                            let mut buf = Vec::new();
+                            crate::protocol::write_varint(&mut buf, 1);
+                            crate::protocol::write_varint(&mut buf, target);
+                            w.broadcast(crate::game_packets_data::CB_REMOVE_ENTITIES, buf);
+                            pos
+                        })
+                    };
+                    if let Some(pos) = cart_pos {
+                        let swing = crate::block_interaction::encode_animate(
+                            crate::block_interaction::PLAYER_ENTITY_ID as u32,
+                            0,
+                        );
+                        let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
+                        if let Some(item_id) = crate::block_interaction::item_id_of("minecart") {
+                            let stack_pos = (pos.0, pos.1 + 0.1, pos.2);
+                            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            let entity_id = w.take_entity_id();
+                            let add = crate::block_interaction::encode_item_entity_add(
+                                entity_id, stack_pos.0, stack_pos.1, stack_pos.2,
+                            );
+                            let data = crate::block_interaction::encode_item_entity_data(
+                                entity_id, item_id as u32, 1,
+                            );
+                            w.dropped_items.insert(
+                                entity_id,
+                                crate::inventory::DroppedItem::new(
+                                    entity_id, stack_pos, item_id as u32, 1,
+                                ),
+                            );
+                            let range = entity_range(crate::block_interaction::item_entity_type_id());
+                            w.broadcast_entity(CB_ADD_ENTITY, add, stack_pos, range);
+                            w.broadcast_entity(CB_SET_ENTITY_DATA, data, stack_pos, range);
+                        }
+                        continue;
+                    }
                     // `Player#attack`：伤害 = 物品攻击力 × 强度系数 ×（暴击 1.5）。
                     let hit = {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1909,6 +1963,41 @@ async fn configuration_stage(
                     crate::block_interaction::decode_interact(&payload)
                 {
                     let eid = entity.max(0) as u32;
+                    // E151: 右击矿车 → 上车；再次右击 → 下车（CB 109）。
+                    let cart_action: Option<(Vec<u32>, (f64, f64, f64))> = {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        match w.minecart_pos(eid) {
+                            Some(pos) => {
+                                let passengers = if w.minecart_rider(eid) == Some(player_key) {
+                                    w.dismount_minecart(eid, player_key);
+                                    Some(Vec::new())
+                                } else {
+                                    match w.seat_minecart(eid, player_key) {
+                                        Some(true) => Some(vec![
+                                            crate::block_interaction::PLAYER_ENTITY_ID,
+                                        ]),
+                                        _ => None,
+                                    }
+                                };
+                                passengers.map(|p| (p, pos))
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some((passengers, pos)) = cart_action {
+                        let pkt = crate::game_packets_extra::encode_set_passengers(eid, &passengers);
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.broadcast_entity(
+                            crate::game_packets_data::CB_SET_PASSENGERS,
+                            pkt,
+                            pos,
+                            entity_range(crate::minecart::minecart_entity_type_id()),
+                        );
+                        if passengers.is_empty() {
+                            w.set_player_pos(player_key, pos);
+                        }
+                        continue;
+                    }
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     let inv = w.join_inventory(player_key);
                     let selected = inv.selected();
@@ -2105,6 +2194,31 @@ async fn configuration_stage(
                 };
                 if updated {
                     sync_menu(conn, &state, player_key).await;
+                }
+            }
+            // E151: serverbound `player_input` (SB 43) = `[u8 flags]`；
+            // `shift`(0x20) 按下时下车（vanilla `handlePlayerInput`）。
+            Ok(Ok(Some((SB_PLAYER_INPUT, payload)))) if game_entered => {
+                let shift = payload.first().map(|f| f & 0x20 != 0).unwrap_or(false);
+                if shift {
+                    let cart = {
+                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.cart_ridden_by(player_key)
+                    };
+                    if let Some(cart) = cart {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.dismount_minecart(cart, player_key);
+                        if let Some(pos) = w.minecart_pos(cart) {
+                            w.set_player_pos(player_key, pos);
+                            let pkt = crate::game_packets_extra::encode_set_passengers(cart, &[]);
+                            w.broadcast_entity(
+                                crate::game_packets_data::CB_SET_PASSENGERS,
+                                pkt,
+                                pos,
+                                entity_range(crate::minecart::minecart_entity_type_id()),
+                            );
+                        }
+                    }
                 }
             }
             // E77: serverbound `player_command` (SB 37) =
@@ -2499,6 +2613,167 @@ fn entity_range(entity_type: u32) -> f64 {
         .unwrap_or(160.0)
 }
 
+/// E150：`ChunkMap.TrackedEntity.updatePlayers` —— 玩家进入视图时补发
+/// CB 1 + metadata，离开视图时补发 CB 73。
+///
+/// 生成时的广播已经给“当时可见”的连接记入了 `seenBy`（
+/// `BlockInteraction::broadcast_entity`），所以本函数只处理两类缺口：
+///  * 实体在视图外生成、随后玩家走进视图；
+///  * 玩家登录/移动时，视图内已存在的实体（含登录前就在的）。
+fn queue_entity_tracking(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+) {
+    use crate::entity_packets::AddEntityPacket;
+    struct TrackedAdd {
+        id: u32,
+        origin: (f64, f64, f64),
+        range: f64,
+        add: Vec<u8>,
+        data: Option<Vec<u8>>,
+    }
+    // E150：还没走完“延迟生成”广播的实体（箭/生物掉落物）先跳过 —— 它们的
+    // CB 1 会在同一 tick 的 `tick_projectiles_at` / `take_item_spawns` 里入队
+    // 并记录 seenBy，否则这里会抢先补发一次，客户端收到两条 CB 1。
+    let pending: std::collections::BTreeSet<u32> = world
+        .pending_arrow_spawns
+        .iter()
+        .copied()
+        .chain(world.pending_item_spawns.iter().copied())
+        .collect();
+    let mut tracked: Vec<TrackedAdd> = Vec::new();
+    // 生物（含幼崽 metadata）。
+    for mob in world.mobs.values() {
+        let yaw = world
+            .mob_ai
+            .brains
+            .get(&mob.id)
+            .map(|b| b.yaw)
+            .unwrap_or(0.0);
+        let mut buf = Vec::new();
+        AddEntityPacket {
+            id: mob.id,
+            uuid: mob_uuid(mob.id),
+            entity_type_id: mob.entity_type,
+            x: mob.x,
+            y: mob.y,
+            z: mob.z,
+            movement: (0.0, 0.0, 0.0),
+            x_rot: 0,
+            y_rot: crate::entity_packets::pack_degrees(yaw),
+            y_head_rot: crate::entity_packets::pack_degrees(yaw),
+            data: 0,
+        }
+        .encode(&mut buf);
+        tracked.push(TrackedAdd {
+            id: mob.id,
+            origin: mob.pos(),
+            range: entity_range(mob.entity_type),
+            add: buf,
+            data: if mob.is_baby() {
+                Some(crate::e127::encode_baby(mob.id, true))
+            } else {
+                None
+            },
+        });
+    }
+    // 矿车。
+    for cart in world.minecarts.values() {
+        let mut buf = Vec::new();
+        AddEntityPacket {
+            id: cart.id,
+            uuid: mob_uuid(cart.id),
+            entity_type_id: crate::minecart::minecart_entity_type_id(),
+            x: cart.x,
+            y: cart.y,
+            z: cart.z,
+            movement: (cart.vx, 0.0, cart.vz),
+            x_rot: crate::entity_packets::pack_degrees(cart.x_rot),
+            y_rot: crate::entity_packets::pack_degrees(cart.y_rot),
+            y_head_rot: crate::entity_packets::pack_degrees(cart.y_rot),
+            data: 0,
+        }
+        .encode(&mut buf);
+        tracked.push(TrackedAdd {
+            id: cart.id,
+            origin: cart.pos(),
+            range: entity_range(crate::minecart::minecart_entity_type_id()),
+            add: buf,
+            data: None,
+        });
+    }
+    // 箭。
+    for a in world.projectiles.values() {
+        let (vx, vy, vz) = a.velocity();
+        let horiz = (vx * vx + vz * vz).sqrt();
+        let yaw = vx.atan2(vz).to_degrees() as f32;
+        let pitch = vy.atan2(horiz).to_degrees() as f32;
+        let mut buf = Vec::new();
+        AddEntityPacket {
+            id: a.id,
+            uuid: arrow_uuid(a.id),
+            entity_type_id: crate::projectile::arrow_entity_type_id(),
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            movement: (vx, vy, vz),
+            x_rot: crate::entity_packets::pack_degrees(pitch),
+            y_rot: crate::entity_packets::pack_degrees(yaw),
+            y_head_rot: crate::entity_packets::pack_degrees(yaw),
+            data: 0,
+        }
+        .encode(&mut buf);
+        tracked.push(TrackedAdd {
+            id: a.id,
+            origin: a.pos(),
+            range: entity_range(crate::projectile::arrow_entity_type_id()),
+            add: buf,
+            data: None,
+        });
+    }
+    // 掉落物（CB 1 + CB 101 item stack）。
+    for item in world.dropped_items.values() {
+        let add = crate::block_interaction::encode_item_entity_add(
+            item.entity_id,
+            item.pos.0,
+            item.pos.1,
+            item.pos.2,
+        );
+        let data = crate::block_interaction::encode_item_entity_data(
+            item.entity_id,
+            item.item,
+            item.count,
+        );
+        tracked.push(TrackedAdd {
+            id: item.entity_id,
+            origin: item.pos,
+            range: entity_range(crate::block_interaction::item_entity_type_id()),
+            add,
+            data: Some(data),
+        });
+    }
+    for t in tracked {
+        if pending.contains(&t.id) {
+            continue;
+        }
+        let visible = world.entity_visible_to(player_key, t.origin, t.range);
+        let seen = world.is_entity_seen_by(t.id, player_key);
+        if visible && !seen {
+            world.set_entity_seen_by(t.id, player_key, true);
+            world.send_to(player_key, CB_ADD_ENTITY, t.add);
+            if let Some(data) = t.data {
+                world.send_to(player_key, CB_SET_ENTITY_DATA, data);
+            }
+        } else if !visible && seen {
+            world.set_entity_seen_by(t.id, player_key, false);
+            let mut buf = Vec::new();
+            p::write_varint(&mut buf, 1);
+            p::write_varint(&mut buf, t.id);
+            world.send_to(player_key, CB_REMOVE_ENTITIES, buf);
+        }
+    }
+}
+
 /// S3 (E57): translate a spawn tick into the entity lifecycle packets:
 /// `add_entity` (CB 2) for new mobs, `remove_entities` (CB 73) for despawns.
 /// E145: 改为写入世界广播队列，所有在线连接都会收到。
@@ -2548,7 +2823,8 @@ fn queue_block_updates(
     for (pos, _block_id) in updates {
         let state = world.state_at(*pos);
         let payload = crate::block_interaction::encode_block_update_state(*pos, state);
-        world.broadcast(CB_BLOCK_UPDATE, payload);
+        // E150: CB 9 只发给跟踪该区块的连接。
+        world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
     }
 }
 
@@ -2880,7 +3156,7 @@ async fn send_effects(
                 // vanilla `sendBlockUpdated` → 所有跟踪该 chunk 的玩家。
                 let payload = encode_block_update(*pos, *block_id);
                 let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                world.broadcast(CB_BLOCK_UPDATE, payload);
+                world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
             }
             Effect::Ack { sequence } => {
                 let _ = conn.write_packet_plain(CB_BLOCK_CHANGED_ACK, &encode_block_changed_ack(*sequence)).await;

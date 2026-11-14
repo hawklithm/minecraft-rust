@@ -35,6 +35,8 @@ pub const MINECART_HEIGHT: f64 = 0.7;
 const SLOPE_SLIDE_MIN: f64 = 0.0078125;
 /// `getSlowdownFactor`：空车每 tick 的自然阻尼。
 const NATURAL_SLOWDOWN: f64 = 0.975;
+/// E151：`getSlowdownFactor` 的载人分支（`isVehicle ? 0.997 : 0.975`）。
+const RIDDEN_SLOWDOWN: f64 = 0.997;
 /// `getMaxSpeed`：`maxMinecartSpeed` 8 格/秒 ÷ 20。
 const MAX_CART_SPEED: f64 = 8.0 / 20.0;
 /// `calculateBoostTrackSpeed`：每次迭代的加速度。
@@ -67,6 +69,8 @@ pub struct Cart {
     pub y_rot: f32,
     pub x_rot: f32,
     pub age: u32,
+    /// E151：骑乘者（连接 key）。vanilla `isVehicle` 时阻尼从 0.975 变 0.997。
+    pub rider: Option<u64>,
 }
 
 impl Cart {
@@ -136,6 +140,7 @@ impl BlockWorld {
                 y_rot: cart_yaw(vx, vz),
                 x_rot: 0.0,
                 age: 0,
+                rider: None,
             },
         );
         id
@@ -163,6 +168,81 @@ impl BlockWorld {
     pub fn remove_minecart(&mut self, id: u32) -> bool {
         self.minecart_pending_steps.remove(&id);
         self.minecarts.remove(&id).is_some()
+    }
+
+    /// E151：当前骑乘者。
+    pub fn minecart_rider(&self, id: u32) -> Option<u64> {
+        self.minecarts.get(&id).and_then(|c| c.rider)
+    }
+
+    /// E151：该连接正在骑的矿车（下车时用）。
+    pub fn cart_ridden_by(&self, key: u64) -> Option<u32> {
+        self.minecarts
+            .values()
+            .find(|c| c.rider == Some(key))
+            .map(|c| c.id)
+    }
+
+    /// E151：`ServerPlayer#startRiding`。返回 `Some(true)` = 本次成功上车，
+    /// `Some(false)` = 已被别人占用，`None` = 没有这辆车。
+    pub fn seat_minecart(&mut self, id: u32, key: u64) -> Option<bool> {
+        let cart = self.minecarts.get_mut(&id)?;
+        match cart.rider {
+            Some(existing) => Some(existing == key),
+            None => {
+                cart.rider = Some(key);
+                Some(true)
+            }
+        }
+    }
+
+    /// E151：`Entity#stopRiding`（仅当骑乘者匹配）。
+    pub fn dismount_minecart(&mut self, id: u32, key: u64) -> bool {
+        match self.minecarts.get_mut(&id) {
+            Some(cart) if cart.rider == Some(key) => {
+                cart.rider = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// E151：断线时清掉该连接的骑乘状态。
+    pub fn clear_minecart_rider(&mut self, key: u64) {
+        for cart in self.minecarts.values_mut() {
+            if cart.rider == Some(key) {
+                cart.rider = None;
+            }
+        }
+    }
+
+    /// E151：被玩家破坏（`Minecart#destroy`）——移除并返回坐标（掉落物由
+    /// 连接层生成）。
+    pub fn destroy_minecart(&mut self, id: u32) -> Option<(f64, f64, f64)> {
+        self.minecart_pending_steps.remove(&id);
+        self.minecarts.remove(&id).map(|c| c.pos())
+    }
+
+    /// E151：`NewMinecartBehavior.pushAndPickupEntities` 的近似 —— 车身
+    /// AABB（0.98 × 0.7）膨胀 0.2 内的生物沿远离车心的方向被推开。
+    fn push_entities(&mut self, cart: &Cart) {
+        const PUSH: f64 = 0.1;
+        for mob in self.mobs.values_mut() {
+            let (dx, dz) = (mob.x - cart.x, mob.z - cart.z);
+            if dx.abs() > MINECART_WIDTH * 0.5 + 0.2 || dz.abs() > MINECART_WIDTH * 0.5 + 0.2 {
+                continue;
+            }
+            if (mob.y - cart.y).abs() > 1.2 {
+                continue;
+            }
+            let len = (dx * dx + dz * dz).sqrt();
+            if len < 1e-6 {
+                mob.x += PUSH;
+            } else {
+                mob.x += dx / len * PUSH;
+                mob.z += dz / len * PUSH;
+            }
+        }
     }
 
     fn rail_at(&self, pos: (i32, i32, i32)) -> Option<Rail> {
@@ -340,7 +420,8 @@ impl BlockWorld {
         // 3. 自然阻尼 + 限速（applyNaturalSlowdown + getMaxSpeed）。
         let raw = (vx * vx + vz * vz).sqrt();
         if raw > 0.0 {
-            let len = (raw * NATURAL_SLOWDOWN).min(MAX_CART_SPEED);
+            let slowdown = if cart.rider.is_some() { RIDDEN_SLOWDOWN } else { NATURAL_SLOWDOWN };
+            let len = (raw * slowdown).min(MAX_CART_SPEED);
             let scale = len / raw;
             vx *= scale;
             vz *= scale;
@@ -428,7 +509,26 @@ impl BlockWorld {
             cart.vz = mz / h * sp;
             cart.x_rot = (90.0 - h.atan2(my).to_degrees()) as f32;
         }
-        (mx.abs() + my.abs() + mz.abs()) > MOVE_EPS
+        let moved = (mx.abs() + my.abs() + mz.abs()) > MOVE_EPS;
+        if moved {
+            // E151: 车身推挤附近的生物（`pushAndPickupEntities`）。
+            self.push_entities(cart);
+        }
+        moved
+    }
+
+    /// E151：骑乘者的服务端位置跟随矿车（chunk 视图/实体跟踪随之移动）。
+    pub fn sync_minecart_riders(&mut self) {
+        let riders: Vec<(u64, (f64, f64, f64))> = self
+            .minecarts
+            .values()
+            .filter_map(|c| c.rider.map(|key| (key, c.pos())))
+            .collect();
+        for (key, pos) in riders {
+            if self.players.contains_key(&key) {
+                self.players.insert(key, pos);
+            }
+        }
     }
 }
 
@@ -711,6 +811,68 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1.len(), 3);
         assert!(out[0].1.iter().all(|s| s.position.0 > 8.0));
+    }
+
+    #[test]
+    fn riding_and_destroying_a_cart() {
+        let mut w = flat_rails(8..=13, 62, 8);
+        let id = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        assert_eq!(w.minecart_rider(id), None);
+        assert_eq!(w.seat_minecart(id, 7), Some(true));
+        assert_eq!(w.minecart_rider(id), Some(7));
+        assert_eq!(w.cart_ridden_by(7), Some(id));
+        // 别人再上同一辆车失败。
+        assert_eq!(w.seat_minecart(id, 8), Some(false));
+        assert!(w.dismount_minecart(id, 7));
+        assert_eq!(w.minecart_rider(id), None);
+        assert_eq!(w.destroy_minecart(id), Some((8.5, 62.1, 8.5)));
+        assert!(w.minecarts.is_empty());
+    }
+
+    #[test]
+    fn ridden_cart_keeps_more_speed_0975_vs_0997() {
+        let mut w = flat_rails(8..=13, 62, 8);
+        // 第二辆车在相邻轨道上。
+        for x in 8..=13 {
+            w.set_block((x, 61, 10), 1);
+            w.set_block_with_props(
+                (x, 62, 10),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
+        }
+        let ridden = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        let empty = w.spawn_minecart((8, 62, 10), 0.4, 0.0);
+        w.seat_minecart(ridden, 7);
+        for _ in 0..3 {
+            w.tick_minecarts();
+        }
+        let (rvx, _) = w.minecart_speed(ridden).unwrap();
+        let (evx, _) = w.minecart_speed(empty).unwrap();
+        assert!(rvx > evx, "载人 0.997 阻尼应更快: {rvx} vs {evx}");
+    }
+
+    #[test]
+    fn moving_cart_pushes_mobs_out_of_its_body() {
+        let mut w = flat_rails(8..=13, 62, 8);
+        let zombie_type = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+        w.mobs.insert(
+            9001,
+            crate::mob_spawn::Mob {
+                id: 9001,
+                entity_type: zombie_type,
+                category: crate::entity_types::MobCategory::Monster,
+                x: 9.0,
+                y: 62.1,
+                z: 8.5,
+                age: 0,
+            },
+        );
+        let id = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        w.tick_minecarts();
+        let mob = w.mobs.get(&9001).unwrap();
+        assert!(mob.x > 9.0, "矿车应把生物推开: {}", mob.x);
+        let _ = id;
     }
 
     #[test]

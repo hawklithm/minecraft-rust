@@ -672,6 +672,8 @@ pub struct BroadcastEntry {
     /// E147：vanilla `PlayerList.broadcast(except, ...)` 的 `except`
     /// ——动作发起者不重复收到自己触发的音效/粒子/破坏进度。
     pub except: Option<u64>,
+    /// E150：只发给指定连接（`ChunkMap.TrackedEntity` 的补发/移除）。
+    pub only: Option<u64>,
 }
 
 pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), bool)> {
@@ -931,6 +933,11 @@ pub struct BlockWorld {
         std::collections::BTreeMap<u32, Vec<crate::game_packets_extra::MinecartStep>>,
     /// E149: 矿车同步的 20 Hz 计数（`tick % update_interval == 0` 时 flush）。
     pub minecart_sync_ticks: u32,
+    /// E150: `ChunkMap.TrackedEntity.seenBy` —— 每个实体当前已跟踪它、
+    /// 并收到过 CB 1 的连接集合。用于进入视图时补发（CB 1 + metadata）
+    /// 和离开视图时补发 CB 73。
+    pub entity_seen_by:
+        std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
     /// E129: the villager each player is trading with (SB 17 target).
     pub trading_with: std::collections::BTreeMap<u64, u32>,
     last_fluid_tick: Option<std::time::Instant>,
@@ -1029,6 +1036,7 @@ impl BlockWorld {
             player_chunk_views: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
             minecart_sync_ticks: 0,
+            entity_seen_by: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }
     }
@@ -2811,6 +2819,11 @@ impl BlockWorld {
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
         self.player_chunk_views.remove(&key);
+        // E150: 断线后从所有 seen_by 集合里移除。
+        for set in self.entity_seen_by.values_mut() {
+            set.remove(&key);
+        }
+        self.entity_seen_by.retain(|_, set| !set.is_empty());
         self.trim_broadcast();
     }
 
@@ -2819,14 +2832,117 @@ impl BlockWorld {
         self.player_chunk_views.insert(key, center);
     }
 
+    /// E149/E150：一个连接当前是否应看到以 `origin` 为锚点、半径 `range`
+    /// 的实体（chunk 视图 + 距离；位置未知时只做视图过滤）。
+    pub fn entity_visible_to(&self, key: u64, origin: (f64, f64, f64), range: f64) -> bool {
+        if let Some((vcx, vcz)) = self.player_chunk_views.get(&key) {
+            let r = crate::chunk_streaming::VIEW_RADIUS;
+            let ecx = (origin.0 / 16.0).floor() as i32;
+            let ecz = (origin.2 / 16.0).floor() as i32;
+            if (ecx - *vcx).abs() > r || (ecz - *vcz).abs() > r {
+                return false;
+            }
+        }
+        match self.players.get(&key) {
+            Some(pos) => {
+                let dx = origin.0 - pos.0;
+                let dy = origin.1 - pos.1;
+                let dz = origin.2 - pos.2;
+                dx * dx + dy * dy + dz * dz <= range * range
+            }
+            None => true,
+        }
+    }
+
+    /// E150：`seenBy.contains(player)`。
+    pub fn is_entity_seen_by(&self, entity_id: u32, key: u64) -> bool {
+        self.entity_seen_by
+            .get(&entity_id)
+            .map(|set| set.contains(&key))
+            .unwrap_or(false)
+    }
+
+    /// E150：进入/离开视图时维护 `seenBy`。
+    pub fn set_entity_seen_by(&mut self, entity_id: u32, key: u64, seen: bool) {
+        if seen {
+            self.entity_seen_by.entry(entity_id).or_default().insert(key);
+        } else if let Some(set) = self.entity_seen_by.get_mut(&entity_id) {
+            set.remove(&key);
+            if set.is_empty() {
+                self.entity_seen_by.remove(&entity_id);
+            }
+        }
+    }
+
+    /// E150：实体被生成时，把所有当前可见的连接记入 `seenBy`
+    /// （它们会在同一条广播里收到 CB 1，后续不再补发）。
+    fn mark_entity_seen(&mut self, entity_id: u32, origin: (f64, f64, f64), range: f64) {
+        let keys: Vec<u64> = self.broadcast_cursors.keys().copied().collect();
+        let mut visible = Vec::new();
+        for key in keys {
+            if self.entity_visible_to(key, origin, range) {
+                visible.push(key);
+            }
+        }
+        if !visible.is_empty() {
+            self.entity_seen_by
+                .entry(entity_id)
+                .or_default()
+                .extend(visible);
+        }
+    }
+
+    /// E150：CB 73 广播后清掉对应实体的 `seenBy`。
+    fn forget_removed_entities(&mut self, payload: &[u8]) {
+        let mut off = 0usize;
+        let count = read_varint(payload, &mut off);
+        for _ in 0..count.min(4096) {
+            if off >= payload.len() {
+                break;
+            }
+            let id = read_varint(payload, &mut off);
+            self.entity_seen_by.remove(&id);
+        }
+    }
+
     /// 追加一条世界级包（所有在线连接都会收到）。
     pub fn broadcast(&mut self, packet_id: u32, payload: Vec<u8>) {
+        // E150: 实体移除后清掉 `seen_by`，避免陈旧集合。
+        if packet_id == crate::game_packets_data::CB_REMOVE_ENTITIES {
+            self.forget_removed_entities(&payload);
+        }
         self.broadcast_log.push(BroadcastEntry {
             packet_id,
             payload,
             origin: None,
             range: 0.0,
             except: None,
+            only: None,
+        });
+    }
+
+    /// E150：只发给一个连接的包（进入视图时补发 CB 1 / 离开时 CB 73）。
+    pub fn send_to(&mut self, key: u64, packet_id: u32, payload: Vec<u8>) {
+        self.broadcast_log.push(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: None,
+            range: 0.0,
+            except: None,
+            only: Some(key),
+        });
+    }
+
+    /// E150：方块更新按接收者 chunk 视图过滤（距离不设上限）。
+    /// 依据 `ServerChunkCache.blockChanged` —— 只有跟踪该区块的玩家收到 CB 9。
+    pub fn broadcast_block(&mut self, packet_id: u32, payload: Vec<u8>, pos: Pos) {
+        self.broadcast_log.push(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: Some((pos.0 as f64, pos.1 as f64, pos.2 as f64)),
+            range: f64::INFINITY,
+            except: None,
+            only: None,
         });
     }
 
@@ -2839,12 +2955,19 @@ impl BlockWorld {
         origin: (f64, f64, f64),
         range: f64,
     ) {
+        // E150: CB 1 的接收者记入 `seenBy`，避免进入视图时重复补发。
+        if packet_id == crate::game_packets_data::CB_ADD_ENTITY && !payload.is_empty() {
+            let mut off = 0usize;
+            let entity_id = read_varint(&payload, &mut off);
+            self.mark_entity_seen(entity_id, origin, range);
+        }
         self.broadcast_log.push(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
             range,
             except: None,
+            only: None,
         });
     }
 
@@ -2864,6 +2987,7 @@ impl BlockWorld {
             origin: Some(origin),
             range,
             except,
+            only: None,
         });
     }
 
@@ -2879,11 +3003,17 @@ impl BlockWorld {
         let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[*cursor..]
             .iter()
             .filter(|e| {
+                // E150: 定向包只发给目标连接。
+                if let Some(only) = e.only {
+                    if only != key {
+                        return false;
+                    }
+                }
                 if e.except == Some(key) {
                     return false;
                 }
                 let Some(origin) = e.origin else {
-                    // 没有位置信息（方块/时间/天气）→ 所有人可见。
+                    // 没有位置信息（时间/天气/定向移除）→ 不受视图/距离限制。
                     return true;
                 };
                 // E149: `ChunkMap.TrackedEntity.updatePlayer` 要求
@@ -6182,6 +6312,36 @@ mod broadcast_tests {
         w.set_player_chunk_view(1, (3, 0));
         w.broadcast_entity(1, vec![11], (60.0, 64.0, 0.0), 128.0);
         assert_eq!(w.take_broadcast(1), vec![(1, vec![11])]);
+    }
+
+    #[test]
+    fn seen_by_and_block_view_filtering() {
+        let mut w = BlockWorld::new(37);
+        w.register_broadcast_listener(1);
+        w.set_player_chunk_view(1, (0, 0));
+        w.set_player_pos(1, (0.0, 64.0, 0.0));
+        let add = crate::game_packets_data::CB_ADD_ENTITY;
+        // 视图内生成：CB 1 的接收者记入 seenBy。
+        w.broadcast_entity(add, vec![77], (10.0, 64.0, 0.0), 128.0);
+        assert!(w.is_entity_seen_by(77, 1));
+        assert_eq!(w.take_broadcast(1), vec![(add, vec![77])]);
+        // 视图外（chunk 3）不可见；定向补发只到目标连接。
+        assert!(!w.entity_visible_to(1, (60.0, 64.0, 0.0), 128.0));
+        w.send_to(1, 8, vec![1, 2]);
+        w.register_broadcast_listener(2);
+        w.send_to(1, 8, vec![3]);
+        assert_eq!(w.take_broadcast(1), vec![(8, vec![1, 2]), (8, vec![3])]);
+        assert!(w.take_broadcast(2).is_empty());
+        // E150: 方块更新按 chunk 视图过滤。
+        w.broadcast_block(8, vec![9], (60, 64, 0)); // chunk 3
+        w.broadcast_block(8, vec![10], (10, 64, 0)); // chunk 0
+        assert_eq!(w.take_broadcast(1), vec![(8, vec![10])]);
+        // CB 73 清掉 seenBy。
+        let mut rem = Vec::new();
+        crate::protocol::write_varint(&mut rem, 1);
+        crate::protocol::write_varint(&mut rem, 77);
+        w.broadcast(crate::game_packets_data::CB_REMOVE_ENTITIES, rem);
+        assert!(!w.is_entity_seen_by(77, 1));
     }
 
     #[test]
