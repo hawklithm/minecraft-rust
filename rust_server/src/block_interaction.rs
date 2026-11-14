@@ -615,7 +615,7 @@ fn item_entity_uuid(entity_id: u32) -> [u8; 16] {
     uuid
 }
 
-fn item_entity_type_id() -> u32 {
+pub fn item_entity_type_id() -> u32 {
     static ID: OnceLock<u32> = OnceLock::new();
     *ID.get_or_init(|| {
         EntityRegistry::builtin()
@@ -669,6 +669,9 @@ pub struct BroadcastEntry {
     pub origin: Option<(f64, f64, f64)>,
     /// 可见半径（格）；`origin = None` 时忽略。
     pub range: f64,
+    /// E147：vanilla `PlayerList.broadcast(except, ...)` 的 `except`
+    /// ——动作发起者不重复收到自己触发的音效/粒子/破坏进度。
+    pub except: Option<u64>,
 }
 
 pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), bool)> {
@@ -2797,6 +2800,7 @@ impl BlockWorld {
             payload,
             origin: None,
             range: 0.0,
+            except: None,
         });
     }
 
@@ -2814,6 +2818,26 @@ impl BlockWorld {
             payload,
             origin: Some(origin),
             range,
+            except: None,
+        });
+    }
+
+    /// E147：带锚点 + 排除者的广播（`PlayerList.broadcast(except, ...)`）。
+    /// 动作发起者已经做过客户端预测，vanilla 不再回发。
+    pub fn broadcast_entity_except(
+        &mut self,
+        packet_id: u32,
+        payload: Vec<u8>,
+        origin: (f64, f64, f64),
+        range: f64,
+        except: Option<u64>,
+    ) {
+        self.broadcast_log.push(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: Some(origin),
+            range,
+            except,
         });
     }
 
@@ -2826,15 +2850,20 @@ impl BlockWorld {
         let receiver = self.players.get(&key).copied();
         let out: Vec<(u32, Vec<u8>)> = self.broadcast_log[*cursor..]
             .iter()
-            .filter(|e| match (e.origin, receiver) {
-                (Some(origin), Some(pos)) => {
-                    let dx = origin.0 - pos.0;
-                    let dy = origin.1 - pos.1;
-                    let dz = origin.2 - pos.2;
-                    dx * dx + dy * dy + dz * dz <= e.range * e.range
+            .filter(|e| {
+                if e.except == Some(key) {
+                    return false;
                 }
-                // 没有位置信息（方块/时间/天气）或接收者位置未知 → 不过滤。
-                _ => true,
+                match (e.origin, receiver) {
+                    (Some(origin), Some(pos)) => {
+                        let dx = origin.0 - pos.0;
+                        let dy = origin.1 - pos.1;
+                        let dz = origin.2 - pos.2;
+                        dx * dx + dy * dy + dz * dz <= e.range * e.range
+                    }
+                    // 没有位置信息（方块/时间/天气）或接收者位置未知 → 不过滤。
+                    _ => true,
+                }
             })
             .map(|e| (e.packet_id, e.payload.clone()))
             .collect();
@@ -6078,6 +6107,19 @@ mod broadcast_tests {
         w.broadcast(2, vec![7]); // 无锚点 -> 所有人
         assert_eq!(w.take_broadcast(1), vec![(1, vec![9]), (2, vec![7])]);
         assert_eq!(w.take_broadcast(2), vec![(2, vec![7])]);
+    }
+
+    #[test]
+    fn broadcaster_is_skipped_but_others_receive() {
+        let mut w = BlockWorld::new(35);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.set_player_pos(1, (0.0, 64.0, 0.0));
+        w.set_player_pos(2, (3.0, 64.0, 0.0));
+        // E147: 动作发起者 1 不回发；2 在 64 格内收到。
+        w.broadcast_entity_except(47, vec![1], (0.0, 64.0, 0.0), 64.0, Some(1));
+        assert!(w.take_broadcast(1).is_empty());
+        assert_eq!(w.take_broadcast(2), vec![(47, vec![1])]);
     }
 
     #[test]

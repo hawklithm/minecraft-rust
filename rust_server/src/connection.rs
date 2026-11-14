@@ -932,7 +932,7 @@ async fn configuration_stage(
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     interaction.tick(&mut world)
                 };
-                send_effects(conn, &effects).await;
+                send_effects(conn, &state, player_key, &effects).await;
                 // E91 (M4-2): block changes recompute the chunk's block light
                 // and stream it as CB 49 `light_update` ([varint x][varint z]
                 // + ClientboundLightUpdatePacketData). Sky layers are omitted:
@@ -1640,7 +1640,7 @@ async fn configuration_stage(
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         interaction.handle_player_action(&mut world, action)
                     };
-                    send_effects(conn, &effects).await;
+                    send_effects(conn, &state, player_key, &effects).await;
                 }
             }
             Ok(Ok(Some((crate::block_interaction::SB_USE_ITEM_ON, payload)))) if game_entered => {
@@ -1672,7 +1672,7 @@ async fn configuration_stage(
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             interaction.handle_use_item_on(&mut world, hit)
                         };
-                        send_effects(conn, &effects).await;
+                        send_effects(conn, &state, player_key, &effects).await;
                     }
                 }
             }
@@ -2847,45 +2847,90 @@ fn mob_uuid(id: u32) -> [u8; 16] {
 
 
 /// S1 (E55): translate interaction effects into game-phase packets.
-async fn send_effects(conn: &mut GameConnection, effects: &[crate::block_interaction::Effect]) {
+///
+/// E147: 世界可见的效果（方块更新、破坏进度、破坏粒子、方块音效、掉落物）
+/// 改走世界广播队列，对齐 vanilla 的三条广播路径：
+///  - `Level.sendBlockUpdated` → 所有跟踪该位置的玩家（含发起者）；
+///  - `ServerLevel.destroyBlockProgress` → 32 格内、排除破坏者；
+///  - `ServerLevel.levelEvent` / `playSeededSound` →
+///    `PlayerList.broadcast(except, ..., range)`（64 格 / `SoundEvent#getRange`），
+///    排除动作发起者。`Ack`（CB 5）仍是 per-player。
+async fn send_effects(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+    effects: &[crate::block_interaction::Effect],
+) {
     use crate::block_interaction::{
         encode_block_changed_ack, encode_block_destruction, encode_block_update,
-        encode_item_entity_add, encode_item_entity_data, item_id_of, Effect,
+        encode_item_entity_add, encode_item_entity_data, item_entity_type_id, item_id_of, Effect,
         CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_DESTRUCTION, CB_BLOCK_UPDATE,
         CB_SET_ENTITY_DATA,
     };
     for e in effects {
         match e {
             Effect::BlockUpdate { pos, block_id } => {
-                let _ = conn.write_packet_plain(CB_BLOCK_UPDATE, &encode_block_update(*pos, *block_id)).await;
+                // vanilla `sendBlockUpdated` → 所有跟踪该 chunk 的玩家。
+                let payload = encode_block_update(*pos, *block_id);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.broadcast(CB_BLOCK_UPDATE, payload);
             }
             Effect::Ack { sequence } => {
                 let _ = conn.write_packet_plain(CB_BLOCK_CHANGED_ACK, &encode_block_changed_ack(*sequence)).await;
             }
             Effect::Destruction { breaker_id, pos, progress } => {
-                let _ = conn.write_packet_plain(CB_BLOCK_DESTRUCTION, &encode_block_destruction(*breaker_id, *pos, *progress)).await;
+                // `ServerLevel.destroyBlockProgress`: 32 格内、排除破坏者。
+                let payload = encode_block_destruction(*breaker_id, *pos, *progress);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.broadcast_entity_except(
+                    CB_BLOCK_DESTRUCTION,
+                    payload,
+                    (pos.0 as f64, pos.1 as f64, pos.2 as f64),
+                    32.0,
+                    Some(player_key),
+                );
             }
             Effect::SpawnItem { entity_id, pos, item, count } => {
                 let Some(item_id) = item_id_of(item) else { continue };
-                let _ = conn.write_packet_plain(CB_ADD_ENTITY, &encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2)).await;
-                let _ = conn.write_packet_plain(CB_SET_ENTITY_DATA, &encode_item_entity_data(*entity_id, item_id as u32, *count)).await;
+                // 掉落实体：item 的 tracking range（10 区块 = 160 格）。
+                let add = encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2);
+                let data = encode_item_entity_data(*entity_id, item_id as u32, *count);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                let range = entity_range(item_entity_type_id());
+                world.broadcast_entity(CB_ADD_ENTITY, add, *pos, range);
+                world.broadcast_entity(CB_SET_ENTITY_DATA, data, *pos, range);
             }
             Effect::LevelEvent { event, pos, data } => {
                 // E109: CB 47 (2001 = block break particles + client-side sound).
-                let _ = conn.write_packet_plain(
+                // E147: vanilla `levelEvent` → 64 格内、排除发起者。
+                let payload =
+                    crate::game_packets_extra::encode_level_event(*event, *pos, *data, false);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.broadcast_entity_except(
                     crate::game_packets_data::CB_LEVEL_EVENT,
-                    &crate::game_packets_extra::encode_level_event(*event, *pos, *data, false),
-                ).await;
+                    payload,
+                    (pos.0 as f64, pos.1 as f64, pos.2 as f64),
+                    64.0,
+                    Some(player_key),
+                );
             }
             Effect::Sound { sound, pos, volume, pitch, seed } => {
                 // E109: CB 119 positioned sound, SoundSource BLOCKS (ordinal 4).
                 let Some(wire_id) = crate::sound_particle::sound_holder_wire_id(sound) else {
                     continue;
                 };
-                let _ = conn.write_packet_plain(
+                // `SoundEvent#getRange(volume)`: volume > 1 ? 16*volume : 16。
+                let range = if *volume > 1.0 { 16.0 * volume } else { 16.0 };
+                let payload =
+                    crate::game_packets_extra::encode_sound(wire_id, 4, *pos, *volume, *pitch, *seed);
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.broadcast_entity_except(
                     crate::game_packets_data::CB_SOUND,
-                    &crate::game_packets_extra::encode_sound(wire_id, 4, *pos, *volume, *pitch, *seed),
-                ).await;
+                    payload,
+                    *pos,
+                    range as f64,
+                    Some(player_key),
+                );
             }
         }
     }
