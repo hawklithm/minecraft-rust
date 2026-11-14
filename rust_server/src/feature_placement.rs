@@ -438,6 +438,42 @@ fn rotate_igloo_pos(pos: (i32, i32, i32), rotation: u8, pivot: (i32, i32, i32)) 
     }
 }
 
+/// `IglooPiece.handleDataMarker("chest", pos)`: erase the data marker and
+/// attach the igloo loot table to its chest directly below. The structure
+/// post-process RNG is not represented here, so LootTableSeed remains vanilla's
+/// zero/default value instead of claiming a matching random stream.
+fn process_igloo_data_marker(
+    sections: &mut [WorldSection],
+    entities: &mut Vec<BlockEntity>,
+    marker: (i32, i32, i32),
+    marker_id: &str,
+) {
+    if marker_id != "chest" {
+        return;
+    }
+    set_block(sections, marker.0, marker.1, marker.2, AIR);
+    let chest_pos = (marker.0, marker.1 - 1, marker.2);
+    if block_id("chest") != Some(get_block(sections, chest_pos.0, chest_pos.1, chest_pos.2)) {
+        return;
+    }
+    if let Some(entity) = entities.iter_mut().find(|e| (e.x, e.y, e.z) == chest_pos) {
+        entity.data.put_string("LootTable", "minecraft:chests/igloo");
+        entity.data.put_long("LootTableSeed", 0);
+    } else {
+        let mut data = Compound::new();
+        data.put_string("id", "minecraft:chest");
+        data.put_string("LootTable", "minecraft:chests/igloo");
+        data.put_long("LootTableSeed", 0);
+        entities.push(BlockEntity {
+            x: chest_pos.0,
+            y: chest_pos.1,
+            z: chest_pos.2,
+            id: "minecraft:chest".to_string(),
+            data,
+        });
+    }
+}
+
 fn place_structure(
     sections: &mut [WorldSection],
     seed: i64,
@@ -482,6 +518,7 @@ fn place_structure(
         let ox = chunk_x * 16 + offset.0;
         let oz = chunk_z * 16 + offset.2;
         let oy = (surface_height + offset.1 - depth - 1).max(MIN_Y);
+        let mut data_markers = Vec::new();
         for block in &template.blocks {
             let Some(state) = template.palette.get(block.state_id as usize) else { continue; };
             let Some(id) = block_id(&state.name) else { continue; };
@@ -490,11 +527,22 @@ fn place_structure(
             // One invocation owns one chunk. Adjacent piece fragments are
             // clipped here; cross-chunk structure-start collection is pending.
             if bx.div_euclid(16) != chunk_x || bz.div_euclid(16) != chunk_z { continue; }
+            if state.name == "minecraft:structure_block" {
+                if let Some(nbt) = &block.nbt {
+                    if nbt.get_string("mode") == Some("DATA") {
+                        data_markers.push((bx, by, bz, nbt.get_string("metadata").unwrap_or("").to_string()));
+                    }
+                }
+                continue;
+            }
             set_block(sections, bx, by, bz, id);
             if let Some(data) = &block.nbt {
                 let be_id = data.get_string("id").unwrap_or("minecraft:chest").to_string();
                 entities.push(BlockEntity { x: bx, y: by, z: bz, id: be_id, data: data.clone() });
             }
+        }
+        for (x, y, z, marker_id) in data_markers {
+            process_igloo_data_marker(sections, &mut entities, (x, y, z), &marker_id);
         }
     }
     entities
@@ -726,6 +774,28 @@ mod tests {
         assert_eq!(rotate_igloo_pos((4, 7, 5), 1, (3, 5, 5)), (3, 7, 6));
         assert_eq!(rotate_igloo_pos((4, 7, 5), 2, (3, 5, 5)), (2, 7, 5));
         assert_eq!(rotate_igloo_pos((4, 7, 5), 3, (3, 5, 5)), (3, 7, 4));
+    }
+
+    #[test]
+    fn igloo_chest_data_marker_sets_loot_table_and_clears_marker() {
+        let mut sections = stone_sections();
+        let chest = block_id("chest").unwrap();
+        set_block(&mut sections, 5, 70, 5, chest);
+        let mut data = Compound::new();
+        data.put_string("id", "minecraft:chest");
+        let mut entities = vec![BlockEntity {
+            x: 5,
+            y: 70,
+            z: 5,
+            id: "minecraft:chest".into(),
+            data,
+        }];
+        process_igloo_data_marker(&mut sections, &mut entities, (5, 71, 5), "chest");
+        assert_eq!(get_block(&sections, 5, 71, 5), AIR);
+        assert_eq!(get_block(&sections, 5, 70, 5), chest);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].data.get_string("LootTable"), Some("minecraft:chests/igloo"));
+        assert_eq!(entities[0].data.get("LootTableSeed"), Some(&Tag::Long(0)));
     }
 
     #[test]
