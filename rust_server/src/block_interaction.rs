@@ -867,6 +867,8 @@ pub struct BlockWorld {
     last_world_tick: Option<std::time::Instant>,
     /// E76: deterministic RNG state for the weather re-roll.
     weather_seed: u64,
+    /// E159: per-Level `soundSeedGenerator` stream for ordinary playSound calls.
+    sound_seed_generator: crate::sound_particle::SoundSeedGenerator,
     /// E76: an immediate `set_time` after `/time set|add`.
     time_update_pending: bool,
     /// E78: session packet counters.
@@ -1014,6 +1016,7 @@ impl BlockWorld {
             pending_game_events: Vec::new(),
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
+            sound_seed_generator: crate::sound_particle::SoundSeedGenerator::new(),
             time_update_pending: false,
             session_counters: crate::session::SessionCounters::new(),
             pending_rotation: None,
@@ -4718,13 +4721,8 @@ impl PlayerInteraction {
             //
 // E109 (M4-3): `BlockItem.place` plays the block's place sound as a
             if let Some((sound, volume, pitch)) = crate::sound_particle::block_place_sound(block_name) {
-                // Deterministic seed: the vanilla value is `random.nextLong()`
-                // and no probe depends on
-// it.
-                let seed = (target.0 as i64)
-                    ^ ((target.1 as i64) << 16)
-                    ^ ((target.2 as i64) << 32)
-                    ^ (world.seed as i64);
+                // `Level.playSound` consumes the world's next soundSeedGenerator value.
+                let seed = world.sound_seed_generator.next_long();
                 fx.push(Effect::Sound {
                     sound,
                     pos: (target.0 as f64 + 0.5, target.1 as f64 + 0.5, target.2 as f64 + 0.5),
@@ -5275,6 +5273,8 @@ mod tests {
     #[test]
     fn placement_held_block_replaces_and_offsets() {
         let mut w = BlockWorld::new(42);
+        let mut expected_sounds = crate::sound_particle::SoundSeedGenerator::from_seed(0);
+        w.sound_seed_generator = crate::sound_particle::SoundSeedGenerator::from_seed(0);
         w.get_or_generate(0, 0);
         // Pin a solid clicked block and a solid east neighbour so the test
         // does not depend on where the seeded surface happens to
@@ -5303,7 +5303,7 @@ mod tests {
         it.held_override = Some("dirt");
         let fx = it.handle_use_item_on(&mut w, hit);
         assert_eq!(w.block((5, 71, 5)).unwrap(), DIRT);
-        let expected_seed = (5i64) ^ ((71i64) << 16) ^ ((5i64) << 32) ^ (w.seed as i64);
+        let expected_seed = expected_sounds.next_long();
         assert_eq!(fx, vec![
             Effect::BlockUpdate { pos: (5, 71, 5), block_id: crate::worldgen::DIRT },
             Effect::Sound {
@@ -5321,7 +5321,7 @@ mod tests {
         let hit_air = BlockHit { pos: (8, 80, 8), ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_air);
         assert_eq!(w.block((8, 80, 8)).unwrap(), DIRT);
-        let expected_seed = (8i64) ^ ((80i64) << 16) ^ ((8i64) << 32) ^ (w.seed as i64);
+        let expected_seed = expected_sounds.next_long();
         assert_eq!(fx, vec![
             Effect::BlockUpdate { pos: (8, 80, 8), block_id: crate::worldgen::DIRT },
             Effect::Sound {
@@ -5613,6 +5613,8 @@ mod e70_tests {
     fn placing_a_block_consumes_one_item_from_the_selected_slot() {
         let key = 11;
         let mut w = world_with(key, Stack::of(item_id("dirt"), 3));
+        let mut expected_sounds = crate::sound_particle::SoundSeedGenerator::from_seed(0);
+        w.sound_seed_generator = crate::sound_particle::SoundSeedGenerator::from_seed(0);
         w.set_block((5, 70, 5), crate::worldgen::STONE);
         let mut it = PlayerInteraction::new();
         it.player_key = Some(key);
@@ -5623,7 +5625,7 @@ mod e70_tests {
 
         for expected_left in [2, 1, 0] {
             let fx = it.handle_use_item_on(&mut w, hit((5, 70, 5), DIR_UP, 1));
-            let expected_seed = (5i64) ^ ((71i64) << 16) ^ ((5i64) << 32) ^ (w.seed as i64);
+            let expected_seed = expected_sounds.next_long();
             assert_eq!(
                 fx,
                 vec![

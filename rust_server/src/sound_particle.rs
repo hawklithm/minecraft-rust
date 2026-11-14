@@ -12,6 +12,61 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// `Level.soundSeedGenerator` (26.3) uses `ThreadSafeLegacyRandomSource` and
+/// consumes one `nextLong` per `playSound` call. The world mutex serializes
+/// accesses here, so the Java AtomicLong's CAS loop reduces to this state step.
+#[derive(Debug, Clone)]
+pub struct SoundSeedGenerator {
+    seed: u64,
+}
+
+impl SoundSeedGenerator {
+    const MASK: u64 = (1u64 << 48) - 1;
+    const MULTIPLIER: u64 = 25_214_903_917;
+    const INCREMENT: u64 = 11;
+
+    /// Java `RandomSupport.generateUniqueSeed()` supplies each Level RNG seed.
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEED_UNIQUIFIER: AtomicU64 = AtomicU64::new(8_682_522_807_148_012);
+        const UNIQUE_MULTIPLIER: u64 = 1_181_783_497_276_652_981;
+        let old = SEED_UNIQUIFIER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.wrapping_mul(UNIQUE_MULTIPLIER))
+            })
+            .expect("seed uniquifier update always succeeds");
+        let unique = old.wrapping_mul(UNIQUE_MULTIPLIER);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Self::from_seed((unique ^ nanos) as i64)
+    }
+
+    /// Seeded constructor used to pin Java's legacy LCG sequence in unit tests.
+    pub fn from_seed(seed: i64) -> Self {
+        Self { seed: ((seed as u64) ^ Self::MULTIPLIER) & Self::MASK }
+    }
+
+    fn next_bits(&mut self, bits: u32) -> u32 {
+        self.seed = self.seed.wrapping_mul(Self::MULTIPLIER)
+            .wrapping_add(Self::INCREMENT) & Self::MASK;
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    /// `BitRandomSource.nextLong`: two signed 32-bit draws combined by addition.
+    pub fn next_long(&mut self) -> i64 {
+        let upper = self.next_bits(32) as i32 as i64;
+        let lower = self.next_bits(32) as i32 as i64;
+        upper.wrapping_shl(32).wrapping_add(lower)
+    }
+}
+
+impl Default for SoundSeedGenerator {
+    fn default() -> Self { Self::new() }
+}
+
 /// Per-block dig/place sound: (`sound key`, `volume`, `pitch`) — `SoundType`
 /// of the block's default state.
 type DigSound = (&'static str, f32, f32);
@@ -133,5 +188,20 @@ mod tests {
     fn holder_wire_id_adds_one() {
         assert_eq!(sound_holder_wire_id("block.stone.break"), Some(1601));
         assert_eq!(sound_holder_wire_id("missing"), None);
+    }
+
+    #[test]
+    fn sound_seed_generator_matches_java_thread_safe_legacy_random() {
+        let mut rng = SoundSeedGenerator::from_seed(0);
+        assert_eq!(rng.next_long(), -4_962_768_465_676_381_896);
+        assert_eq!(rng.next_long(), 4_437_113_781_045_784_766);
+    }
+
+    #[test]
+    fn sound_seed_generators_are_independent() {
+        let mut left = SoundSeedGenerator::from_seed(7);
+        let mut right = SoundSeedGenerator::from_seed(7);
+        assert_eq!(left.next_long(), right.next_long());
+        assert_ne!(left.next_long(), SoundSeedGenerator::from_seed(8).next_long());
     }
 }
