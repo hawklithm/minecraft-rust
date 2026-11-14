@@ -186,6 +186,25 @@ pub fn igloo_candidate_chunk(seed: i64, source_chunk_x: i32, source_chunk_z: i32
     )
 }
 
+/// Basement decision/depth from `IglooStructure.generatePieces` and
+/// `IglooPieces.addPieces`. The structure RNG is seeded per candidate chunk;
+/// rotation consumes `nextInt(4)` before the 0.5 basement roll.
+pub fn igloo_basement_depth(seed: i64, chunk_x: i32, chunk_z: i32) -> Option<i32> {
+    let mut seed_rng = LegacyRandom::new(seed);
+    let x_scale = seed_rng.next_long();
+    let z_scale = seed_rng.next_long();
+    let structure_seed = (chunk_x as i64)
+        .wrapping_mul(x_scale)
+        ^ (chunk_z as i64).wrapping_mul(z_scale)
+        ^ seed;
+    let mut random = LegacyRandom::new(structure_seed);
+    let _rotation = random.next_int_bounded_vanilla(4);
+    if random.next_double() >= 0.5 {
+        return None;
+    }
+    Some((random.next_int_bounded_vanilla(8) + 4) * 3)
+}
+
 fn block_id(name: &str) -> Option<u32> {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     BLOCK_DATA.iter().position(|e| e.0 == short).map(|i| i as u32)
@@ -407,12 +426,17 @@ fn place_structure(
     if !chunk_center_biome_at_y(sections, ground).is_some_and(igloo_biome_allowed) {
         return Vec::new();
     }
+    let Some(basement_depth) = igloo_basement_depth(seed, chunk_x, chunk_z) else {
+        return Vec::new();
+    };
     let Some(template) = load_structure_template() else { return Vec::new(); };
-    // The extracted NBT is only igloo/bottom. Keep it below the local surface;
-    // top/middle pieces and full IglooStructure alignment are documented gaps.
+    // IglooPieces.makePosition starts at y=90, applies the bottom offset -3
+    // and basement depth; postProcess adds (height - 90) - 1. With the local
+    // height approximation ground+1, the template origin is ground-3-depth.
+    // Rotation-specific entrance sampling and top/middle pieces remain gaps.
     let ox = chunk_x * 16 + 2;
     let oz = chunk_z * 16 + 2;
-    let oy = (ground - 20).max(MIN_Y);
+    let oy = (ground - 3 - basement_depth).max(MIN_Y);
     let mut entities = Vec::new();
     for block in &template.blocks {
         let Some(state) = template.palette.get(block.state_id as usize) else { continue; };
@@ -633,6 +657,13 @@ mod tests {
         assert_eq!(candidate, (1, 6), "pinned against work/igloo_spread_reference.py");
         assert_eq!(igloo_candidate_chunk(42, -1, -1), (-32, -10));
         assert_eq!(igloo_candidate_chunk(12345, 33, -2), (45, -10));
+    }
+
+    #[test]
+    fn igloo_basement_roll_and_depth_match_26_3_random_order() {
+        assert_eq!(igloo_basement_depth(42, 1, 6), Some(12));
+        assert_eq!(igloo_basement_depth(1, 0, 0), Some(21));
+        assert_eq!(igloo_basement_depth(12345, 13, 7), None);
     }
 
     #[test]

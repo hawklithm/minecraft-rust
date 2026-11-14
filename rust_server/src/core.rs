@@ -454,7 +454,9 @@ impl LegacyRandom {
     }
     /// `nextLong` = next(32)<<32 + next(32) (BitRandomSource L35-39).
     pub fn next_long(&mut self) -> i64 {
-        ((self.next_bits(32) as u32 as u64) << 32 | self.next_bits(32) as u32 as u64) as i64
+        let upper = self.next_bits(32) as i64;
+        let lower = self.next_bits(32) as i64;
+        upper.wrapping_shl(32).wrapping_add(lower)
     }
     pub fn next_int(&mut self) -> i32 {
         self.next_bits(32)
@@ -567,6 +569,14 @@ mod tests {
         for _ in 0..100 {
             assert!((0..6).contains(&a.next_int_bounded(6)));
         }
+    }
+
+    #[test]
+    fn legacy_next_long_and_double_match_java_random() {
+        let mut long_rng = LegacyRandom::new(0);
+        assert_eq!(long_rng.next_long(), -4_962_768_465_676_381_896);
+        let mut double_rng = LegacyRandom::new(0);
+        assert!((double_rng.next_double() - 0.730_967_787_376_657).abs() < f64::EPSILON);
     }
 
     #[test]
