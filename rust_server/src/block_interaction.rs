@@ -940,8 +940,8 @@ pub struct BlockWorld {
     /// 在 `update_interval` 到期时整批发出）。
     pub minecart_pending_steps:
         std::collections::BTreeMap<u32, Vec<crate::game_packets_extra::MinecartStep>>,
-    /// E149: 矿车同步的 20 Hz 计数（`tick % update_interval == 0` 时 flush）。
-    pub minecart_sync_ticks: u32,
+    /// E157: 每辆矿车自己的 `ServerEntity.tickCount` 相位。
+    pub minecart_sync_ticks: std::collections::BTreeMap<u32, u32>,
     /// E150: `ChunkMap.TrackedEntity.seenBy` —— 每个实体当前已跟踪它、
     /// 并收到过 CB 1 的连接集合。用于进入视图时补发（CB 1 + metadata）
     /// 和离开视图时补发 CB 73。
@@ -1048,7 +1048,7 @@ impl BlockWorld {
             player_tracked_chunks: std::collections::BTreeMap::new(),
             chunk_tracking_players: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
-            minecart_sync_ticks: 0,
+            minecart_sync_ticks: std::collections::BTreeMap::new(),
             entity_seen_by: std::collections::BTreeMap::new(),
             trading_with: std::collections::BTreeMap::new(),
         }

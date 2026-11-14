@@ -172,6 +172,7 @@ impl BlockWorld {
 
     pub fn remove_minecart(&mut self, id: u32) -> bool {
         self.minecart_pending_steps.remove(&id);
+        self.minecart_sync_ticks.remove(&id);
         self.minecarts.remove(&id).is_some()
     }
 
@@ -225,6 +226,7 @@ impl BlockWorld {
     /// 连接层生成）。
     pub fn destroy_minecart(&mut self, id: u32) -> Option<(f64, f64, f64)> {
         self.minecart_pending_steps.remove(&id);
+        self.minecart_sync_ticks.remove(&id);
         self.minecarts.remove(&id).map(|c| c.pos())
     }
 
@@ -475,19 +477,28 @@ impl BlockWorld {
         let interval = crate::entity_types::update_interval_of("minecart");
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
-            let due = interval == 1 || self.minecart_sync_ticks % interval == 0;
-            self.minecart_sync_ticks = self.minecart_sync_ticks.wrapping_add(1);
+            // `ServerEntity.tickCount` is per entity, so carts spawned on
+            // different ticks flush their accumulated steps on different phases.
+            let mut due_ids = std::collections::BTreeSet::new();
+            for id in self.minecarts.keys().copied() {
+                let ticks = self.minecart_sync_ticks.entry(id).or_insert(0);
+                if interval != u32::MAX && (interval == 1 || *ticks % interval == 0) {
+                    due_ids.insert(id);
+                }
+                *ticks = ticks.wrapping_add(1);
+            }
             for (id, step) in self.tick_minecarts() {
                 self.minecart_pending_steps.entry(id).or_default().push(step);
             }
-            if due {
-                for (id, steps) in std::mem::take(&mut self.minecart_pending_steps) {
+            for id in due_ids {
+                if let Some(steps) = self.minecart_pending_steps.remove(&id) {
                     match out.iter_mut().find(|(existing, _)| *existing == id) {
                         Some((_, merged)) => merged.extend(steps),
                         None => out.push((id, steps)),
                     }
                 }
             }
+            self.minecart_sync_ticks.retain(|id, _| self.minecarts.contains_key(id));
             last += STEP;
             ran += 1;
         }
@@ -509,6 +520,7 @@ impl BlockWorld {
             if cart.y < -128.0 {
                 self.minecarts.remove(&id);
                 self.minecart_pending_steps.remove(&id);
+                self.minecart_sync_ticks.remove(&id);
                 continue;
             }
             let step = MinecartStep {
@@ -1088,6 +1100,33 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1.len(), 3);
         assert!(out[0].1.iter().all(|s| s.position.0 > 8.0));
+    }
+
+    #[test]
+    fn each_cart_uses_its_own_update_interval_phase() {
+        let mut w = flat_rails(8..=20, 62, 8);
+        for x in 8..=20 {
+            w.set_block((x, 61, 10), 1);
+            w.set_block_with_props(
+                (x, 62, 10),
+                crate::worldgen::block_id("rail").unwrap(),
+                &[("shape", "east_west")],
+            );
+        }
+        let first = w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        let t0 = std::time::Instant::now();
+        assert!(w.tick_minecarts_at(t0).is_empty());
+        let out = w.tick_minecarts_at(t0 + std::time::Duration::from_millis(50));
+        assert_eq!(out.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![first]);
+
+        let second = w.spawn_minecart((8, 62, 10), 0.4, 0.0);
+        let out = w.tick_minecarts_at(t0 + std::time::Duration::from_millis(100));
+        assert_eq!(out.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![second]);
+
+        assert!(w.tick_minecarts_at(t0 + std::time::Duration::from_millis(150)).is_empty());
+        let out = w.tick_minecarts_at(t0 + std::time::Duration::from_millis(200));
+        assert_eq!(out.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![first]);
+        assert_eq!(out[0].1.len(), 3);
     }
 
     #[test]

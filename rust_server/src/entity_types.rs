@@ -207,6 +207,16 @@ pub fn update_interval_of(path: &str) -> u32 {
         .unwrap_or(3)
 }
 
+/// Whether `ServerEntity` forwards velocity deltas for this registered type.
+/// Unknown paths retain EntityType.Builder's default (`trackDeltas = true`).
+pub fn track_deltas_of(path: &str) -> bool {
+    ENTITY_TYPES
+        .id_of(path)
+        .and_then(|id| ENTITY_TYPES.by_id(id))
+        .map(|t| t.track_deltas)
+        .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +269,14 @@ mod tests {
         assert_eq!(r.by_id(3).unwrap().update_interval, u32::MAX); // area_effect_cloud
         assert_eq!(r.by_id(1).unwrap().update_interval, 3); // default
         assert_eq!(r.by_id(0).unwrap().client_tracking_range, 10);
+    }
+
+    #[test]
+    fn track_deltas_matches_entity_type_builder_flag() {
+        assert!(track_deltas_of("zombie"));
+        assert!(!track_deltas_of("player"));
+        assert!(!track_deltas_of("bat"));
+        assert!(track_deltas_of("not_a_registered_entity"));
     }
 
     #[test]

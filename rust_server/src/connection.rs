@@ -1818,12 +1818,19 @@ async fn configuration_stage(
                             position: Some(ppos),
                             ..crate::damage::DamageSource::of_type("player_attack")
                         };
-                        w.hurt_mob(target, amount, &source).map(|h| (h, crit))
+                        let track_deltas = w.mobs
+                            .get(&target)
+                            .and_then(|mob| crate::entity_types::ENTITY_TYPES
+                                .by_id(mob.entity_type as usize))
+                            .map(|kind| kind.track_deltas)
+                            .unwrap_or(true);
+                        w.hurt_mob(target, amount, &source)
+                            .map(|h| (h, crit, track_deltas))
                     };
                     // 挥臂（CB 3 SWING_MAIN_HAND）
                     let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
                     let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
-                    if let Some((hit, crit)) = hit {
+                    if let Some((hit, crit, track_deltas)) = hit {
                         let eid = target as i32;
                         if crit {
                             let payload = crate::block_interaction::encode_animate(eid as u32, 4);
@@ -1839,10 +1846,14 @@ async fn configuration_stage(
                             let payload =
                                 crate::damage::encode_hurt_animation(eid, hit.outcome.hurt_yaw);
                             let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
-                            if let Some(v) = hit.outcome.knockback {
-                                let payload =
-                                    crate::damage::encode_set_entity_motion(eid, v);
-                                let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
+                            if track_deltas {
+                                if let Some(v) = hit.outcome.knockback {
+                                    let payload =
+                                        crate::damage::encode_set_entity_motion(eid, v);
+                                    let _ = conn
+                                        .write_packet_plain(CB_SET_ENTITY_MOTION, &payload)
+                                        .await;
+                                }
                             }
                         }
                         if hit.died {
