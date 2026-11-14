@@ -3583,22 +3583,46 @@ impl BlockWorld {
         let (x, y, z) = pos;
         match name {
             "grass_block" => {
-                let dirs = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
-                let (dx, dz) = dirs[(self.crops.next_u32() as usize) % 4];
-                let target = (x + dx, y, z + dz);
-                if self.block(target).is_some_and(|t| block_name_of(t) == "dirt")
-                    && self
-                        .block((target.0, target.1 + 1, target.2))
-                        .is_some_and(|t| block_name_of(t) == "air")
-                {
-                    let Some(grass) = crate::worldgen::block_id("grass_block") else {
-                        return Vec::new();
+                let Some(dirt) = crate::worldgen::block_id("dirt") else { return Vec::new() };
+                let Some(grass) = crate::worldgen::block_id("grass_block") else { return Vec::new() };
+                if !self.grass_can_stay_alive(pos) {
+                    return if self.set_block(pos, dirt) {
+                        vec![(pos, crate::block_states::state_of(dirt))]
+                    } else {
+                        Vec::new()
                     };
-                    if self.set_block(target, grass) {
-                        return vec![(target, crate::block_states::state_of(grass))];
-                    }
                 }
-                Vec::new()
+                if self.raw_brightness((x, y + 1, z)) < 9 {
+                    return Vec::new();
+                }
+
+                let mut changes = Vec::new();
+                for _ in 0..4 {
+                    // SpreadingSnowyBlock.randomTick: x/z in [-1,1], y in [-3,1].
+                    let target = (
+                        x + (self.crops.next_u32() % 3) as i32 - 1,
+                        y + (self.crops.next_u32() % 5) as i32 - 3,
+                        z + (self.crops.next_u32() % 3) as i32 - 1,
+                    );
+                    if self.block(target) != Some(dirt) || !self.grass_can_propagate(target) {
+                        continue;
+                    }
+                    let above = (target.0, target.1 + 1, target.2);
+                    let snowy = self.block(above).is_some_and(|block| {
+                        matches!(block_name_of(block), "snow" | "snow_block" | "powder_snow")
+                    });
+                    if !self.set_block(target, grass) {
+                        continue;
+                    }
+                    let props = if snowy { &[("snowy", "true")] as &[(&str, &str)] }
+                        else { &[("snowy", "false")] as &[(&str, &str)] };
+                    let state = crate::state_props::state_id_or_default(grass, props);
+                    if state != crate::block_states::state_of(grass) {
+                        self.states.insert(target, state);
+                    }
+                    changes.push((target, state));
+                }
+                changes
             }
             "sugar_cane" => {
                 let above = (x, y + 1, z);
@@ -3708,6 +3732,33 @@ impl BlockWorld {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// `SpreadingSnowyBlock.canStayAlive`: a one-layer snow cover is allowed;
+    /// full fluids and a fully occluding block above kill grass. The opacity
+    /// table uses this server's documented solid-shape approximation.
+    fn grass_can_stay_alive(&self, pos: Pos) -> bool {
+        let above = (pos.0, pos.1 + 1, pos.2);
+        let Some(above_id) = self.block(above) else { return false };
+        if block_name_of(above_id) == "snow"
+            && crate::state_props::state_value(self.state_at(above), "layers") == Some("1")
+        {
+            return true;
+        }
+        if self.fluid_state(above).is_some_and(|fluid| {
+            fluid.get_amount() >= crate::fluids::SOURCE_AMOUNT
+        }) {
+            return false;
+        }
+        crate::light_engine::opacity_for_block(above_id) < crate::lighting::MAX_LIGHT_LEVEL
+    }
+
+    /// `SpreadingSnowyBlock.canPropagate`: dirt must stay alive, and any water
+    /// fluid above it blocks spread (including non-source water).
+    fn grass_can_propagate(&self, pos: Pos) -> bool {
+        self.grass_can_stay_alive(pos)
+            && self.fluid_kind_at((pos.0, pos.1 + 1, pos.2))
+                != Some(crate::fluids::FluidKind::Water)
     }
 
     /// Approximate TreeGrower/TreeFeature for single saplings. Vanilla checks
@@ -6968,6 +7019,64 @@ mod broadcast_tests {
         }
         assert_eq!(w.block(lit), Some(crate::worldgen::AIR));
         assert_eq!(w.block(dark), Some(snow));
+    }
+
+    #[test]
+    fn grass_wilts_under_a_full_occluder_but_survives_one_snow_layer() {
+        let mut w = BlockWorld::new(166);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").unwrap();
+        let snow = crate::worldgen::block_id("snow").unwrap();
+        let dirt = crate::worldgen::block_id("dirt").unwrap();
+        let stone = crate::worldgen::STONE;
+        let covered = (4, 120, 4);
+        let snow_capped = (9, 120, 9);
+        w.set_block((covered.0, covered.1 - 1, covered.2), stone);
+        w.set_block(covered, grass);
+        w.set_block((covered.0, covered.1 + 1, covered.2), stone);
+        assert!(!w.grass_can_stay_alive(covered));
+        let changes = w.random_tick_other(covered, grass);
+        assert_eq!(w.block(covered), Some(dirt));
+        assert!(changes.iter().any(|(pos, state)| *pos == covered && *state == crate::block_states::state_of(dirt)));
+
+        w.set_block((snow_capped.0, snow_capped.1 - 1, snow_capped.2), dirt);
+        w.set_block(snow_capped, grass);
+        w.set_block((snow_capped.0, snow_capped.1 + 1, snow_capped.2), snow);
+        assert!(w.grass_can_stay_alive(snow_capped), "one snow layer does not smother grass");
+    }
+
+    #[test]
+    fn grass_random_tick_uses_vertical_spread_and_sets_snowy_property() {
+        let mut w = BlockWorld::new(167);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").unwrap();
+        let dirt = crate::worldgen::block_id("dirt").unwrap();
+        let snow = crate::worldgen::block_id("snow").unwrap();
+        let source = (8, 120, 8);
+        let target = (9, 120, 8);
+        w.set_block((8, 119, 8), crate::worldgen::STONE);
+        w.set_block(source, grass);
+        for dy in -3..=1 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let p = (source.0 + dx, source.1 + dy, source.2 + dz);
+                    if p != source && p != (source.0, source.1 + 1, source.2) {
+                        w.set_block(p, dirt);
+                    }
+                }
+            }
+        }
+        w.set_block((target.0, target.1 + 1, target.2), snow);
+        assert!(w.grass_can_propagate(target));
+
+        for _ in 0..512 {
+            w.random_tick_other(source, grass);
+            if w.block(target) == Some(grass) {
+                break;
+            }
+        }
+        assert_eq!(w.block(target), Some(grass), "one of four random offsets should spread into target");
+        assert_eq!(crate::state_props::state_value(w.state_at(target), "snowy"), Some("true"));
     }
 
     #[test]
