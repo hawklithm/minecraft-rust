@@ -28,8 +28,8 @@
 //!
 //! Bounded surfaces (documented, not silently implied): only the 14 ore
 //! placed-features, one oak tree shape and the igloo/bottom template are wired;
-//! igloo random-spread spacing is exact, but biome gating, rotation, top/middle
-//! pieces and full surface alignment are not. Full biome `featuresPerStep`
+//! igloo random-spread spacing and its center-biome gate are implemented, but
+//! rotation, top/middle pieces and full surface alignment are not. Full biome `featuresPerStep`
 //! sorting, carvers, `BlockPredicate`s, other structure sets, processor lists,
 //! entity spawning and light updates after placement are not replicated.
 //! `Mth.sin` is approximated with `f64::sin`.
@@ -53,6 +53,27 @@ pub const STEP_VEGETAL_DECORATION: i32 = 9;
 const IGLOO_SPACING: i32 = 32;
 const IGLOO_SEPARATION: i32 = 8;
 const IGLOO_SALT: i64 = 14_357_618;
+
+/// Vanilla `BiomeTagsProvider` HAS_IGLOO members (26.3). Biome ids here are
+/// global registry ids carried by the chunk biome container.
+fn igloo_biome_allowed(biome_id: u32) -> bool {
+    matches!(
+        crate::biome_registry::name(biome_id),
+        "snowy_taiga" | "snowy_plains" | "snowy_slopes"
+    )
+}
+
+fn chunk_center_biome_at_y(sections: &[WorldSection], y: i32) -> Option<u32> {
+    if !(MIN_Y..MIN_Y + HEIGHT).contains(&y) {
+        return None;
+    }
+    let yi = (y - MIN_Y) as usize;
+    sections
+        .get(yi / 16)?
+        .biomes
+        .get(WorldSection::biome_index(8, yi % 16, 8))
+        .copied()
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OreRule {
@@ -379,12 +400,18 @@ fn place_structure(
     if igloo_candidate_chunk(seed, chunk_x, chunk_z) != (chunk_x, chunk_z) {
         return Vec::new();
     }
+    let ground = top_solid(sections, chunk_x * 16 + 8, chunk_z * 16 + 8).unwrap_or(SEA_LEVEL);
+    // `Structure#validBiome` samples the structure's candidate biome. This
+    // model gates on the chunk-center surface biome; it does not scan the full
+    // vanilla structure bounding box.
+    if !chunk_center_biome_at_y(sections, ground).is_some_and(igloo_biome_allowed) {
+        return Vec::new();
+    }
     let Some(template) = load_structure_template() else { return Vec::new(); };
     // The extracted NBT is only igloo/bottom. Keep it below the local surface;
     // top/middle pieces and full IglooStructure alignment are documented gaps.
     let ox = chunk_x * 16 + 2;
     let oz = chunk_z * 16 + 2;
-    let ground = top_solid(sections, chunk_x * 16 + 8, chunk_z * 16 + 8).unwrap_or(SEA_LEVEL);
     let oy = (ground - 20).max(MIN_Y);
     let mut entities = Vec::new();
     for block in &template.blocks {
@@ -553,6 +580,14 @@ mod tests {
         assert!(place_structure(&mut sections, 42, 0, 0).is_empty(),
             "non-candidate chunks must not place a structure");
         let (chunk_x, chunk_z) = igloo_candidate_chunk(42, 0, 0);
+        let surface_section = ((319 - MIN_Y) / 16) as usize;
+        let center_biome = WorldSection::biome_index(8, 15, 8);
+        sections[surface_section].biomes[center_biome] =
+            crate::biome_registry::id("forest");
+        assert!(place_structure(&mut sections, 42, chunk_x, chunk_z).is_empty(),
+            "non-tag biomes must reject the igloo");
+        sections[surface_section].biomes[center_biome] =
+            crate::biome_registry::id("snowy_plains");
         let entities = place_structure(&mut sections, 42, chunk_x, chunk_z);
         assert!(!entities.is_empty(), "igloo/bottom.nbt has block entities");
         let tag = block_entities_nbt(&entities);
@@ -566,6 +601,16 @@ mod tests {
             }
         } else {
             panic!("block_entities must be a list");
+        }
+    }
+
+    #[test]
+    fn igloo_biome_tag_matches_the_26_3_members() {
+        for name in ["snowy_taiga", "snowy_plains", "snowy_slopes"] {
+            assert!(igloo_biome_allowed(crate::biome_registry::id(name)), "{name}");
+        }
+        for name in ["ice_spikes", "taiga", "snowy_beach", "forest"] {
+            assert!(!igloo_biome_allowed(crate::biome_registry::id(name)), "{name}");
         }
     }
 
