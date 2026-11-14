@@ -316,6 +316,123 @@ impl BlockWorld {
         }
     }
 
+    /// Resolve horizontal movement against the full-cube block approximation
+    /// using the minecart's 0.98 × 0.7 bounding box. Partial block shapes are
+    /// not represented by this server world model yet.
+    fn clip_minecart_horizontal(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        dx: f64,
+        dz: f64,
+    ) -> (f64, f64) {
+        let half = MINECART_WIDTH * 0.5;
+        let min_y = y.floor() as i32;
+        let max_y = (y + MINECART_HEIGHT - MOVE_EPS).floor() as i32;
+        let mut move_x = dx;
+        let min_x = (x - half).min(x - half + dx).floor() as i32;
+        let max_x = (x + half).max(x + half + dx).floor() as i32;
+        let min_z = (z - half).floor() as i32;
+        let max_z = (z + half - MOVE_EPS).floor() as i32;
+        for bx in min_x..=max_x {
+            for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    if !self.is_solid_block((bx, by, bz))
+                        || y + MINECART_HEIGHT <= by as f64
+                        || y >= by as f64 + 1.0
+                        || z + half <= bz as f64
+                        || z - half >= bz as f64 + 1.0
+                    {
+                        continue;
+                    }
+                    if move_x > 0.0
+                        && x + half <= bx as f64
+                        && x + half + move_x > bx as f64
+                    {
+                        move_x = move_x.min(bx as f64 - (x + half));
+                    } else if move_x < 0.0
+                        && x - half >= bx as f64 + 1.0
+                        && x - half + move_x < bx as f64 + 1.0
+                    {
+                        move_x = move_x.max(bx as f64 + 1.0 - (x - half));
+                    }
+                }
+            }
+        }
+
+        let moved_x = x + move_x;
+        let mut move_z = dz;
+        let min_x = (moved_x - half).floor() as i32;
+        let max_x = (moved_x + half - MOVE_EPS).floor() as i32;
+        let min_z = (z - half).min(z - half + dz).floor() as i32;
+        let max_z = (z + half).max(z + half + dz).floor() as i32;
+        for bx in min_x..=max_x {
+            for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    if !self.is_solid_block((bx, by, bz))
+                        || y + MINECART_HEIGHT <= by as f64
+                        || y >= by as f64 + 1.0
+                        || moved_x + half <= bx as f64
+                        || moved_x - half >= bx as f64 + 1.0
+                    {
+                        continue;
+                    }
+                    if move_z > 0.0
+                        && z + half <= bz as f64
+                        && z + half + move_z > bz as f64
+                    {
+                        move_z = move_z.min(bz as f64 - (z + half));
+                    } else if move_z < 0.0
+                        && z - half >= bz as f64 + 1.0
+                        && z - half + move_z < bz as f64 + 1.0
+                    {
+                        move_z = move_z.max(bz as f64 + 1.0 - (z - half));
+                    }
+                }
+            }
+        }
+        (move_x, move_z)
+    }
+
+    /// `Entity#isInWater` approximation: any water-fluid surface intersecting
+    /// the minecart AABB counts. Flowing-fluid height uses its stored amount.
+    fn minecart_in_water(&self, x: f64, y: f64, z: f64) -> bool {
+        let half = MINECART_WIDTH * 0.5;
+        let min_x = (x - half).floor() as i32;
+        let max_x = (x + half - MOVE_EPS).floor() as i32;
+        let min_y = y.floor() as i32;
+        let max_y = (y + MINECART_HEIGHT - MOVE_EPS).floor() as i32;
+        let min_z = (z - half).floor() as i32;
+        let max_z = (z + half - MOVE_EPS).floor() as i32;
+        for bx in min_x..=max_x {
+            for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    let pos = (bx, by, bz);
+                    let Some(state) = self.fluid_state(pos) else { continue };
+                    if state.kind != crate::fluids::FluidKind::Water {
+                        continue;
+                    }
+                    let mut height = state.own_height() as f64;
+                    if self
+                        .fluid_state((bx, by + 1, bz))
+                        .map(|above| above.kind == state.kind)
+                        .unwrap_or(false)
+                    {
+                        height = 1.0;
+                    }
+                    if y + MINECART_HEIGHT > by as f64
+                        && y < by as f64 + height
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+
     /// `AbstractMinecart#getRedstoneDirection`：动力铁轨静止时由相邻实心
     /// 方块决定起步方向（只认直线轨道）。
     fn redstone_direction(&self, pos: (i32, i32, i32), shape: &str) -> Option<(f64, f64)> {
@@ -413,10 +530,21 @@ impl BlockWorld {
         let old = cart.pos();
         let Some((rail_pos, rail)) = self.rail_block_near(cart.x, cart.y, cart.z) else {
             // E152: `AbstractMinecart.comeOffTrack` —— 重力 + 水平摩擦 + 落地。
-            let bx = (cart.x + cart.vx).floor() as i32;
-            let bz = (cart.z + cart.vz).floor() as i32;
-            cart.x += cart.vx;
-            cart.z += cart.vz;
+            let (move_x, move_z) = self.clip_minecart_horizontal(
+                cart.x,
+                cart.y,
+                cart.z,
+                cart.vx,
+                cart.vz,
+            );
+            let blocked_x = (move_x - cart.vx).abs() > MOVE_EPS;
+            let blocked_z = (move_z - cart.vz).abs() > MOVE_EPS;
+            cart.x += move_x;
+            cart.z += move_z;
+            if blocked_x { cart.vx = 0.0; }
+            if blocked_z { cart.vz = 0.0; }
+            let bx = cart.x.floor() as i32;
+            let bz = cart.z.floor() as i32;
             cart.vy -= 0.04;
             let next_y = cart.y + cart.vy;
             let mut landed = false;
@@ -489,7 +617,12 @@ impl BlockWorld {
         // 3. 自然阻尼 + 限速（applyNaturalSlowdown + getMaxSpeed）。
         let raw = (vx * vx + vz * vz).sqrt();
         if raw > 0.0 {
-            let slowdown = if cart.rider.is_some() { RIDDEN_SLOWDOWN } else { NATURAL_SLOWDOWN };
+            let mut slowdown = if cart.rider.is_some() { RIDDEN_SLOWDOWN } else { NATURAL_SLOWDOWN };
+            // `AbstractMinecart.applyNaturalSlowdown` multiplies by
+            // WATER_SLOWDOWN_FACTOR (0.949999988...) while `isInWater`.
+            if self.minecart_in_water(cart.x, cart.y, cart.z) {
+                slowdown *= 0.949_999_988_079_071;
+            }
             let len = (raw * slowdown).min(MAX_CART_SPEED);
             let scale = len / raw;
             vx *= scale;
@@ -726,6 +859,50 @@ mod tests {
         let (_, step) = steps.iter().find(|(i, _)| *i == id).expect("falls");
         assert!(step.position.1 < 100.1);
         assert!(w.minecart_speed(id).map(|(vx, _)| vx.abs() < 0.5).unwrap_or(true));
+    }
+
+    #[test]
+    fn off_track_horizontal_collision_uses_cart_aabb_and_stops_velocity() {
+        let mut w = BlockWorld::new(231);
+        w.get_or_generate(0, 0);
+        // Full-height wall just ahead of the 0.98-wide cart.
+        w.set_block((9, 65, 8), 1);
+        w.set_block((9, 66, 8), 1);
+        let id = w.spawn_minecart((8, 65, 8), 0.3, 0.0);
+        let steps = w.tick_minecarts();
+        let (_, step) = steps.iter().find(|(i, _)| *i == id).expect("gravity step");
+        assert!(step.position.0 <= 8.51 + 1.0e-6, "{step:?}");
+        assert_eq!(step.movement.0, 0.0, "blocked horizontal velocity is cleared");
+    }
+
+    #[test]
+    fn water_intersecting_the_cart_aabb_adds_natural_slowdown() {
+        let mut dry = flat_rails(8..=14, 62, 8);
+        let mut wet = flat_rails(8..=14, 62, 8);
+        // Adjacent water intersects the cart's 0.98-wide AABB while leaving
+        // the east-west rail in place.
+        dry.set_block((8, 62, 9), crate::worldgen::AIR);
+        wet.set_block((8, 62, 9), crate::worldgen::WATER);
+        let dry_id = dry.spawn_minecart((8, 62, 8), 0.2, 0.0);
+        let wet_id = wet.spawn_minecart((8, 62, 8), 0.2, 0.0);
+        // The rail remains centered in z=8; shifting within that block makes
+        // the 0.98-wide body overlap the neighboring water cell at z=9.
+        dry.minecarts.get_mut(&dry_id).unwrap().z = 8.9;
+        wet.minecarts.get_mut(&wet_id).unwrap().z = 8.9;
+        assert!(!dry.minecart_in_water(8.5, 62.1, 8.9));
+        assert!(wet.minecart_in_water(8.5, 62.1, 8.9));
+        dry.tick_minecarts();
+        wet.tick_minecarts();
+        let (dry_x, dry_z) = dry.minecart_speed(dry_id).unwrap();
+        let (wet_x, wet_z) = wet.minecart_speed(wet_id).unwrap();
+        let dry_speed = (dry_x * dry_x + dry_z * dry_z).sqrt();
+        let wet_speed = (wet_x * wet_x + wet_z * wet_z).sqrt();
+        assert!(wet_speed < dry_speed, "wet={wet_speed}, dry={dry_speed}");
+        assert!(
+            (dry_speed * 0.95 - wet_speed).abs() < 1.0e-6,
+            "wet={wet_speed}, dry={dry_speed}, expected={}",
+            dry_speed * 0.95
+        );
     }
 
     fn slope_world() -> BlockWorld {
