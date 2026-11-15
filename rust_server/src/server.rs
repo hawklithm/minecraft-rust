@@ -38,7 +38,8 @@ pub struct ServerState {
     pub stop_requested: std::sync::atomic::AtomicBool,
     pub status_heartbeat_interval: u64, // status-heartbeat-interval (seconds, 0=off)
     /// S1 (E55): the live server world — lazily generated chunks + block
-    /// edits, shared by every game-phase connection. Seed 42 (pinned).
+    /// edits, shared by every game-phase connection. Fresh-world seed comes
+    /// from `level-seed`; existing worlds keep the seed in level.dat.
     pub world: Mutex<crate::block_interaction::BlockWorld>,
 }
 
@@ -60,6 +61,7 @@ impl ServerState {
             .get("difficulty")
             .cloned()
             .unwrap_or_else(|| "easy".to_string());
+        let fresh_seed = parse_level_seed(properties.get("level-seed").map(String::as_str));
         Arc::new(Self {
             properties,
             players_mutex: Mutex::new(Vec::new()),
@@ -75,7 +77,7 @@ impl ServerState {
             // probes use to keep a throwaway world per run.
             world: Mutex::new({
                 let mut world = crate::block_interaction::BlockWorld::with_storage(
-                    42,
+                    fresh_seed as u64,
                     world_directory(),
                 );
                 world.seed_fresh_level_difficulty(&difficulty_name);
@@ -218,6 +220,21 @@ impl ServerState {
     }
 }
 
+/// Mirrors `WorldOptions.parseSeed` for explicit server.properties values.
+/// Empty/absent values retain the repository's reproducible seed-42 default.
+fn parse_level_seed(value: Option<&str>) -> i64 {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return 42;
+    };
+    if let Ok(seed) = value.parse::<i64>() {
+        return seed;
+    }
+    // Java String.hashCode uses UTF-16 code units and signed 32-bit wrapping.
+    value.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(unit as i32)
+    }) as i64
+}
+
 pub fn uuid_hex(uuid: &[u8; 16]) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
@@ -237,6 +254,15 @@ pub fn uuid_hex(uuid: &[u8; 16]) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn level_seed_property_matches_vanilla_numeric_and_string_forms() {
+        assert_eq!(parse_level_seed(Some("42")), 42);
+        assert_eq!(parse_level_seed(Some(" -987654321 ")), -987654321);
+        assert_eq!(parse_level_seed(Some("abc")), 96354); // Java String.hashCode
+        assert_eq!(parse_level_seed(Some("  ")), 42);
+        assert_eq!(parse_level_seed(None), 42);
+    }
 
     #[test]
     fn status_json_shape() {

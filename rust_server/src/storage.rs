@@ -653,11 +653,20 @@ impl WorldStorage {
     /// Open (or create) a world directory. A missing `level.dat` yields the
     /// pinned seed, which the caller can then write back with `save_level`.
     pub fn open(root: impl AsRef<Path>) -> Self {
+        Self::open_with_seed(root, 42)
+    }
+
+    /// Open (or create) a world directory using `fresh_seed` only when no
+    /// persisted `level.dat` exists. Existing worlds keep their stored seed.
+    pub fn open_with_seed(root: impl AsRef<Path>, fresh_seed: i64) -> Self {
         let root = root.as_ref().to_path_buf();
         let _ = std::fs::create_dir_all(region_dir(&root));
         let stored = Self::read_level(&root);
         let level_created = stored.is_none();
-        let level = stored.unwrap_or_default();
+        let level = stored.unwrap_or_else(|| LevelData {
+            seed: fresh_seed,
+            ..LevelData::default()
+        });
         let mut storage = WorldStorage {
             root,
             regions: BTreeMap::new(),
@@ -1006,6 +1015,20 @@ mod tests {
         assert_eq!(storage.level.seed, 42);
         assert_eq!(storage.level.spawn, (0, 0));
         assert!(storage.level_path().ends_with("level.dat"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_level_uses_configured_seed_and_reopen_keeps_persisted_seed() {
+        let dir = temp_dir("configured_seed");
+        let storage = WorldStorage::open_with_seed(&dir, -987654321);
+        assert!(storage.level_created);
+        assert_eq!(storage.level.seed, -987654321);
+        drop(storage);
+
+        let reopened = WorldStorage::open_with_seed(&dir, 123456789);
+        assert!(!reopened.level_created);
+        assert_eq!(reopened.level.seed, -987654321);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

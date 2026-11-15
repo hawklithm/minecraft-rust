@@ -2594,7 +2594,7 @@ impl BlockWorld {
 /// world.
     pub fn with_storage(seed: u64, dir: impl AsRef<std::path::Path>) -> Self {
         let mut world = BlockWorld::new(seed);
-        let storage = crate::storage::WorldStorage::open(dir);
+        let storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
         world.seed = storage.level.seed as u64;
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
         world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
