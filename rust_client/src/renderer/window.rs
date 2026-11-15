@@ -729,6 +729,61 @@ struct PlayApp {
     net_packets: Arc<std::sync::atomic::AtomicU64>,
 }
 
+fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pressed: bool) {
+    input.sneak = pressed;
+    *shift_held = pressed;
+}
+
+fn container_click_action(button: winit::event::MouseButton, shift_held: bool) -> Option<(u32, i8)> {
+    match button {
+        winit::event::MouseButton::Left if shift_held => {
+            Some((crate::inventory::INPUT_QUICK_MOVE, 0))
+        }
+        winit::event::MouseButton::Left => Some((crate::inventory::INPUT_PICKUP, 0)),
+        winit::event::MouseButton::Right => Some((crate::inventory::INPUT_PICKUP, 1)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod shift_input_tests {
+    use super::{container_click_action, set_shift_key};
+
+    #[test]
+    fn shift_press_release_and_focus_loss_keep_quick_move_and_sneak_in_sync() {
+        let mut input = crate::game::InputState::default();
+        let mut shift_held = false;
+
+        set_shift_key(&mut input, &mut shift_held, true);
+        assert!(input.sneak);
+        assert!(shift_held);
+
+        // Focus loss uses the same release transition so neither sneak nor
+        // container quick-move remains stuck after the window loses focus.
+        set_shift_key(&mut input, &mut shift_held, false);
+        assert!(!input.sneak);
+        assert!(!shift_held);
+    }
+
+    #[test]
+    fn shift_left_click_encodes_quick_move_and_other_clicks_keep_pickup() {
+        use winit::event::MouseButton;
+
+        assert_eq!(
+            container_click_action(MouseButton::Left, true),
+            Some((crate::inventory::INPUT_QUICK_MOVE, 0))
+        );
+        assert_eq!(
+            container_click_action(MouseButton::Left, false),
+            Some((crate::inventory::INPUT_PICKUP, 0))
+        );
+        assert_eq!(
+            container_click_action(MouseButton::Right, true),
+            Some((crate::inventory::INPUT_PICKUP, 1))
+        );
+    }
+}
+
 impl PlayApp {
     /// `Entity#getViewVector` → the first block within vanilla reach (4.5).
     /// `Level#clip`: walk the ray in 0.05 steps and return the block that was
@@ -907,13 +962,8 @@ impl PlayApp {
             };
             (w.container_id, w.state_id, slot, w.carried)
         };
-        let (input, button_num) = match button {
-            winit::event::MouseButton::Left if self.shift_held => {
-                (crate::inventory::INPUT_QUICK_MOVE, 0i8)
-            }
-            winit::event::MouseButton::Left => (crate::inventory::INPUT_PICKUP, 0i8),
-            winit::event::MouseButton::Right => (crate::inventory::INPUT_PICKUP, 1i8),
-            _ => return,
+        let Some((input, button_num)) = container_click_action(button, self.shift_held) else {
+            return;
         };
         let payload = crate::inventory::encode_click(
             cid,
@@ -1392,6 +1442,7 @@ impl ApplicationHandler for PlayApp {
             }
             WindowEvent::Focused(false) => {
                 self.session.input.clear_keys();
+                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                 if self.mouse_grabbed {
                     self.toggle_grab();
                 }
@@ -1576,16 +1627,14 @@ impl ApplicationHandler for PlayApp {
                     PhysicalKey::Code(KeyCode::Space) => inp.jump = event.state == ElementState::Pressed,
                     PhysicalKey::Code(KeyCode::ShiftLeft)
                     | PhysicalKey::Code(KeyCode::ShiftRight) => {
-                        inp.sneak = event.state == ElementState::Pressed
+                        set_shift_key(
+                            &mut self.session.input,
+                            &mut self.shift_held,
+                            event.state == ElementState::Pressed,
+                        );
                     }
                     PhysicalKey::Code(KeyCode::ControlLeft)
-                    | PhysicalKey::Code(KeyCode::ControlRight) => {
-                        inp.sprint = event.state == ElementState::Pressed
-                    }
-                    PhysicalKey::Code(KeyCode::ShiftLeft)
-                    | PhysicalKey::Code(KeyCode::ShiftRight) => {
-                        self.shift_held = event.state == ElementState::Pressed
-                    }
+                    | PhysicalKey::Code(KeyCode::ControlRight) => inp.sprint = event.state == ElementState::Pressed,
                     PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 0;
                         self.session
