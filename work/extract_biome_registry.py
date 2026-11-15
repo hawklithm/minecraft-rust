@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Extract the vanilla biome registry ordering (global registry ids) from the
-decompiled sources, and verify it matches the biome JSONs in server-26.3.jar.
+"""Extract Minecraft 26.3 biome registry wire IDs and verify the biome set.
 
-The biome registry order is *hard-coded* in `BiomeData.bootstrap` (the
-`context.register(Biomes.X, ...)` call order), and each constant's identifier
-lives in `Biomes.java` (`register("name")`). This means the global registry id
-of every biome can be recovered straight from the decompiled sources — no
-datapack registry sync required.
+`BiomeData.bootstrap` supplies the 67 biome keys. It is not the wire ID order:
+the official server's synchronized `minecraft:worldgen/biome` registry (captured
+from `RegistrySynchronization.packRegistry` / `ClientboundRegistryDataPacket`)
+is lexicographically ordered in 26.3. See
+`work/alignment/evidence/A03/biome_registry_wire_26_3.json`.
 
 Output: rust_server/data/biome_registry.json
   { "order": ["the_void", "plains", ...], "count": 67 }
@@ -40,7 +39,7 @@ def main():
     missing = [c for c in order if c not in ident]
     if missing:
         sys.exit(f"constants without identifiers: {missing}")
-    names = [ident[c] for c in order]
+    names = sorted(ident[c] for c in order)
 
     # Cross-check against the biome JSONs in the jar.
     z = zipfile.ZipFile(JAR)
@@ -58,8 +57,8 @@ def main():
     if extra_in_registry or missing_from_registry:
         sys.exit("registry order and jar biome set disagree")
 
-    # Print the full registry so the real ids can be read (hand-computed
-    # indices are error-prone).
+    # Match the official 26.3 synchronized registry list order, not bootstrap
+    # registration order. The wire biome palette indexes this client registry.
     for i, n in enumerate(names):
         print(f"  id {i:2d} = minecraft:{n}")
 

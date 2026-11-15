@@ -26,8 +26,8 @@
 //!    erosion / depth / ridges(=weirdness)` — all present in the density pack.
 //!
 //! This module only produces a biome **name** (the short identifier, e.g.
-//! "plains"); mapping that name to the global registry id (registration order
-//! in `BiomeData.bootstrap`, see `data/biome_registry.json`) is done by the
+//! "plains"); mapping that name to the global registry id (official 26.3
+//! synchronized wire order, see `data/biome_registry.json`) is done by the
 //! caller. That keeps the decision tree decoupled from registry ordering.
 
 /// `Climate.quantizeCoord`: the fixed-point scale (v × 10000).

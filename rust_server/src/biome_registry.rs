@@ -1,20 +1,20 @@
-//! The vanilla biome registry ordering (global registry ids), extracted from
-//! the decompiled `BiomeData.bootstrap` by `work/extract_biome_registry.py`
-//! and compiled in with `include_str!`.
+//! Minecraft 26.3 biome registry ordering used by the wire palette, extracted
+//! from biome keys in `BiomeData.bootstrap` and verified against the official
+//! `minecraft:worldgen/biome` registry sync packet by
+//! `work/extract_biome_registry.py`.
 //!
-//! The registration order is *hard-coded* in `BiomeData.bootstrap` (67 biome
-//! `context.register` calls), so every biome's global registry id is recoverable
-//! straight from the decompiled sources — no datapack registry sync required.
-//! The wire biome palette (`LevelChunkSection.write`) stores these global ids,
-//! and a vanilla client can resolve them against its own built-in biome
-//! registry (which is populated from the same hard-coded order).
+//! The source registration order is *not* the synchronized order. In 26.3 the
+//! official `RegistrySynchronization.packRegistry` emits biome entries in
+//! lexicographic identifier order; client biome palette IDs refer to that list.
+//! E180 captured the 67 entry order from an official configuration handshake
+//! and verified it against a fresh vanilla chunk's biome palette.
 //!
-//! Evidence (work/FINDINGS_LEDGER.md E46): `id 0 = the_void`,
-//! `id 1 = plains`, `id 8 = forest`, `id 46 = ocean`, `id 66 = end_barrens`.
+//! The former bootstrap-order IDs documented by E46 were superseded by E180's
+//! direct official wire-registry capture; use `biome_registry_wire_26_3.json`.
 
 use serde::Deserialize;
 
-/// `data/biome_registry.json` — `{"order": [...67 names...], "count": 67}`.
+/// `data/biome_registry.json` — official 26.3 wire order, not bootstrap order.
 const REGISTRY_JSON: &str = include_str!("../data/biome_registry.json");
 
 #[derive(Deserialize)]
@@ -32,8 +32,7 @@ fn registry() -> &'static Registry {
     })
 }
 
-/// Global registry id of a biome name (registration order in
-/// `BiomeData.bootstrap`). The first 67 names map to ids 0..66.
+/// Global registry id used by the official 26.3 synchronized biome registry.
 pub fn id(name: &str) -> u32 {
     let reg = registry();
     let idx = reg
@@ -59,14 +58,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_67_biomes_in_vanilla_order() {
+    fn registry_has_67_biomes_in_official_wire_order() {
         assert_eq!(count(), 67);
-        // Pinned against work/extract_biome_registry.py.
-        assert_eq!(name(0), "the_void");
-        assert_eq!(name(1), "plains");
-        assert_eq!(name(8), "forest");
-        assert_eq!(name(46), "ocean");
-        assert_eq!(name(66), "end_barrens");
+        // Pinned against E180's official RegistryData packet capture.
+        assert_eq!(name(0), "badlands");
+        assert_eq!(name(9), "dark_forest");
+        assert_eq!(name(31), "lush_caves");
+        assert_eq!(name(42), "river");
+        assert_eq!(name(66), "wooded_badlands");
+        let names: Vec<&str> = registry().order.iter().map(String::as_str).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "official 26.3 wire registry is lexicographic");
     }
 
     #[test]

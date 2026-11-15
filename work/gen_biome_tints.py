@@ -48,7 +48,7 @@ DRY_FOLIAGE_DEFAULT = 0xFF5C6B3C
 # `BiomeSpecialEffects.GrassColorModifier` 的枚举序（javap 常量池顺序）
 GRASS_MODIFIERS = {"none": 0, "dark_forest": 1, "swamp": 2}
 
-# 已知群系全局 id（`work/FINDINGS_LEDGER.md` E46：BiomeData.bootstrap 注册序）
+# 群系 id 使用官方 26.3 RegistryData 同步顺序；见 A03 E180 registry capture。
 BIOME_ORDER_JSON = os.path.join(HERE, "..", "rust_server", "data", "biome_registry.json")
 
 
@@ -86,7 +86,7 @@ def parse_hex_color(text, default):
 
 
 def biome_ids():
-    """群系名 → 全局注册 id（注册序来自 server 侧 BiomeData.bootstrap）。"""
+    """群系名 → 官方 26.3 客户端接收的 wire registry id。"""
     with io.open(BIOME_ORDER_JSON, encoding="utf-8") as fh:
         reg = json.load(fh)
     return {name: i for i, name in enumerate(reg["order"])}
