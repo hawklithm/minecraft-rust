@@ -32,7 +32,10 @@ use crate::renderer::frame::{
     collect_world_meshes_with_entities, make_buffer, make_image,
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
-use crate::renderer::hud::{build_hud_ex, HudPipeline, HudState, HudVertex, WindowPanel, MENU_ITEMS};
+use crate::renderer::hud::{
+    adjust_fov, build_hud_ex, menu_item_at, menu_item_count, HudPipeline, HudState, HudVertex,
+    WindowPanel,
+};
 use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -230,8 +233,8 @@ impl GpuState {
     }
 
     /// Rebuild the world mesh + vertex/index buffers from the session world.
-    fn rebuild_mesh(&mut self, session: &GameSession) -> Result<(), String> {
-        let cam = session_camera(session);
+    fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32) -> Result<(), String> {
+        let cam = session_camera(session, fov_degrees);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         // C4-3: append live entity geometry to the world mesh in the same
         // buffer pair (the single block draw call renders both).
@@ -391,7 +394,7 @@ impl GpuState {
         }
 
         // camera UBO
-        let cam = session_camera(session);
+        let cam = session_camera(session, self.hud_state.fov_degrees);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         let ubo_data = camera_ubo_bytes(&cam, aspect);
         upload_host(device, self.ubo_mem, &ubo_data)?;
@@ -669,14 +672,48 @@ fn waits2_ptr(signals: &[vk::Semaphore]) -> *const vk::Semaphore {
 }
 
 /// The session's FPS camera (frame.rs's eye/target `Camera`, vanilla FOV 70).
-fn session_camera(session: &GameSession) -> Camera {
+fn session_camera(session: &GameSession, fov_degrees: f32) -> Camera {
     let (eye, target) = session.camera_eye_target();
     Camera {
         eye,
         target,
-        fov_y_deg: 70.0,
+        fov_y_deg: fov_degrees,
         near: 0.05,
         far: 512.0,
+    }
+}
+
+/// Activate the currently selected pause-menu row. Returns true when the
+/// action resumes gameplay and therefore requires releasing the mouse grab.
+fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
+    match (hud.menu_page, hud.menu_index) {
+        (0, 0) => {
+            hud.paused = false;
+            hud.menu_page = 0;
+            hud.menu_index = 0;
+            (true, false)
+        }
+        (0, 1) => {
+            hud.menu_page = 1;
+            hud.menu_index = 0;
+            (false, false)
+        }
+        (0, 2) => {
+            hud.menu_page = 2;
+            hud.menu_index = 0;
+            (false, false)
+        }
+        (0, 3) => (false, true),
+        (1, 0) => {
+            hud.fov_degrees = adjust_fov(hud.fov_degrees, 1);
+            (false, false)
+        }
+        (1, 3) | (2, 2) => {
+            hud.menu_page = 0;
+            hud.menu_index = 0;
+            (false, false)
+        }
+        _ => (false, false),
     }
 }
 
@@ -781,6 +818,33 @@ mod shift_input_tests {
             container_click_action(MouseButton::Right, true),
             Some((crate::inventory::INPUT_PICKUP, 1))
         );
+    }
+}
+
+#[cfg(test)]
+mod menu_input_tests {
+    use super::activate_menu_item;
+    use crate::renderer::hud::HudState;
+
+    #[test]
+    fn main_menu_navigation_opens_pages_and_resumes() {
+        let mut hud = HudState { paused: true, menu_index: 1, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.menu_page, 1);
+        assert_eq!(hud.menu_index, 0);
+        hud.menu_index = 3;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.menu_page, 0);
+        hud.menu_index = 0;
+        assert_eq!(activate_menu_item(&mut hud), (true, false));
+        assert!(!hud.paused);
+    }
+
+    #[test]
+    fn options_menu_changes_camera_fov_instead_of_only_changing_label() {
+        let mut hud = HudState { paused: true, menu_page: 1, menu_index: 0, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.fov_degrees, 75.0);
     }
 }
 
@@ -1401,7 +1465,7 @@ impl ApplicationHandler for PlayApp {
                     elwt.exit();
                     return;
                 }
-                if let Err(e) = ws.rebuild_mesh(&self.session) {
+                if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
                     eprintln!("initial mesh failed: {e}");
                     elwt.exit();
                     return;
@@ -1449,8 +1513,49 @@ impl ApplicationHandler for PlayApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
+                if self.hud.paused {
+                    let size = ws.window.inner_size();
+                    if let Some(index) = menu_item_at(
+                        size.width,
+                        size.height,
+                        self.hud.menu_page,
+                        self.cursor,
+                    ) {
+                        if index != self.hud.menu_index {
+                            self.hud.menu_index = index;
+                        }
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.hud.paused {
+                    if state == ElementState::Pressed
+                        && matches!(button, winit::event::MouseButton::Left | winit::event::MouseButton::Right)
+                    {
+                        let size = ws.window.inner_size();
+                        if let Some(index) = menu_item_at(
+                            size.width,
+                            size.height,
+                            self.hud.menu_page,
+                            self.cursor,
+                        ) {
+                            self.hud.menu_index = index;
+                            if self.hud.menu_page == 1 && index == 0 {
+                                let steps = if button == winit::event::MouseButton::Left { 1 } else { -1 };
+                                self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
+                            } else if button == winit::event::MouseButton::Left {
+                                let (resume, quit) = activate_menu_item(&mut self.hud);
+                                if resume {
+                                    self.toggle_grab();
+                                }
+                                if quit {
+                                    elwt.exit();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 let has_window = self
                     .session
                     .inventory
@@ -1550,11 +1655,7 @@ impl ApplicationHandler for PlayApp {
                 }
                 if self.hud.paused {
                     if pressed {
-                        let count = match self.hud.menu_page {
-                            1 => 4,
-                            2 => 3,
-                            _ => MENU_ITEMS.len(),
-                        };
+                        let count = menu_item_count(self.hud.menu_page);
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
                                 self.hud.menu_index = (self.hud.menu_index + count - 1) % count;
@@ -1563,23 +1664,28 @@ impl ApplicationHandler for PlayApp {
                                 self.hud.menu_index = (self.hud.menu_index + 1) % count;
                             }
                             PhysicalKey::Code(KeyCode::Escape) => {
-                                self.hud.paused = false;
-                                self.hud.menu_page = 0;
-                                self.hud.menu_index = 0;
-                                self.toggle_grab();
+                                if self.hud.menu_page != 0 {
+                                    self.hud.menu_page = 0;
+                                    self.hud.menu_index = 0;
+                                } else {
+                                    self.hud.paused = false;
+                                    self.hud.menu_index = 0;
+                                    self.toggle_grab();
+                                }
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowLeft) | PhysicalKey::Code(KeyCode::ArrowRight)
+                                if self.hud.menu_page == 1 && self.hud.menu_index == 0 =>
+                            {
+                                let steps = if event.physical_key == PhysicalKey::Code(KeyCode::ArrowRight) { 1 } else { -1 };
+                                self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
                             }
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-                                match (self.hud.menu_page, self.hud.menu_index) {
-                                    (0, 0) | (1, 3) | (2, 2) => {
-                                        self.hud.paused = false;
-                                        self.hud.menu_page = 0;
-                                        self.hud.menu_index = 0;
-                                        self.toggle_grab();
-                                    }
-                                    (0, 1) => { self.hud.menu_page = 1; self.hud.menu_index = 0; }
-                                    (0, 2) => { self.hud.menu_page = 2; self.hud.menu_index = 0; }
-                                    (0, 3) => { elwt.exit(); }
-                                    _ => {}
+                                let (resume, quit) = activate_menu_item(&mut self.hud);
+                                if resume {
+                                    self.toggle_grab();
+                                }
+                                if quit {
+                                    elwt.exit();
                                 }
                             }
                             _ => {}
@@ -1831,11 +1937,16 @@ impl ApplicationHandler for PlayApp {
         // on every tick.
         let entity_due = self.frames_done % 10 == 0
             && self.session.entities_dirty.swap(false, Ordering::Relaxed);
-        let needs_mesh = self.session.world_dirty.swap(false, Ordering::Relaxed)
+        let fov_changed = self.hud.fov_degrees != ws.hud_state.fov_degrees;
+        if fov_changed {
+            ws.hud_state.fov_degrees = self.hud.fov_degrees;
+        }
+        let needs_mesh = fov_changed
+            || self.session.world_dirty.swap(false, Ordering::Relaxed)
             || cam_chunk != ws.last_cam_chunk
             || entity_due;
         if needs_mesh {
-            if let Err(e) = ws.rebuild_mesh(&self.session) {
+            if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
                 eprintln!("mesh rebuild failed: {e}");
                 elwt.exit();
                 return;
@@ -1941,7 +2052,7 @@ impl ApplicationHandler for PlayApp {
                         Err(e) => eprintln!("[c4debug] frame10 readback failed: {e}"),
                     }
                 }
-                let cam = session_camera(&self.session);
+                let cam = session_camera(&self.session, self.hud.fov_degrees);
                 let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
                 let (mesh, _) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
                 match crate::renderer::frame::render_rgba(&mesh.vertices, &mesh.indices, 256, 192, &cam) {
@@ -1963,7 +2074,7 @@ impl ApplicationHandler for PlayApp {
         // 用来解释"垂直向下看一片黑"到底是几何缺失还是 tint≈0。
         if std::env::var("MC_LIGHT_DEBUG").is_ok() {
             let world = self.session.world.lock().unwrap();
-            let cam = session_camera(&self.session);
+                let cam = session_camera(&self.session, self.hud.fov_degrees);
             let (cx, cz) = (
                 (cam.eye[0] / 16.0).floor() as i32,
                 (cam.eye[2] / 16.0).floor() as i32,
@@ -2037,7 +2148,7 @@ impl ApplicationHandler for PlayApp {
             let _ = ws.ctx.device.wait_idle();
             // Decisive evidence pair: swapchain readback vs the proven C3-4
             // offscreen path, same camera, same moment.
-            let cam = session_camera(&self.session);
+            let cam = session_camera(&self.session, self.hud.fov_degrees);
             let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
             let (mesh, used) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
             eprintln!(

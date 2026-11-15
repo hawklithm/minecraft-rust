@@ -357,6 +357,36 @@ fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>,
 /// `MENU_ITEMS` shown on the pause menu (selection driven by Up/Down + Enter).
 pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QUIT GAME"];
 
+pub fn menu_item_count(page: u8) -> usize {
+    match page {
+        1 => 4,
+        2 => 3,
+        _ => MENU_ITEMS.len(),
+    }
+}
+
+/// Return the menu row under a physical-pixel cursor position. Bounds match
+/// the highlight rectangles emitted by `build_hud_ex`.
+pub fn menu_item_at(width: u32, height: u32, page: u8, cursor: (f32, f32)) -> Option<usize> {
+    let cx = width as f32 / 2.0;
+    let panel_y = height as f32 / 2.0 - 140.0;
+    let x0 = cx - 170.0 + 12.0;
+    let x1 = cx + 158.0;
+    if !(x0..=x1).contains(&cursor.0) {
+        return None;
+    }
+    (0..menu_item_count(page)).find(|index| {
+        let y = panel_y + 64.0 + *index as f32 * 34.0;
+        (y..=y + 28.0).contains(&cursor.1)
+    })
+}
+
+/// Keep FOV controls in the same range and five-degree increments as the
+/// vanilla options slider.
+pub fn adjust_fov(current: f32, steps: i32) -> f32 {
+    ((current.round() as i32 + steps * 5).clamp(30, 110) / 5 * 5) as f32
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudState {
     pub selected_slot: usize,
@@ -375,6 +405,7 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
+    pub fov_degrees: f32,
     /// E68: the nine hotbar stacks (`(item id, count, damage)`), drawn as colour
     /// swatches because the client has no item textures. `damage` feeds the E71
     /// durability bar.
@@ -418,6 +449,7 @@ impl Default for HudState {
             paused: false,
             menu_page: 0,
             menu_index: 0,
+            fov_degrees: 70.0,
             hotbar: vec![None; 9],
             window: None,
             cursor: (0.0, 0.0),
@@ -638,7 +670,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
         let items: Vec<String> = match state.menu_page {
             1 => vec![
-                "FIELD OF VIEW 70".into(),
+                format!("FIELD OF VIEW {:.0}", state.fov_degrees),
                 "VIEW DISTANCE 8 CHUNKS".into(),
                 "VSYNC ON".into(),
                 "BACK".into(),
@@ -939,5 +971,23 @@ mod tests {
         let list = build_hud_ex(1024, 768, &s2);
         assert_ne!(opts.0.len(), list.0.len());
         assert_eq!(MENU_ITEMS.len(), 4);
+    }
+
+    #[test]
+    fn menu_hitboxes_match_drawn_rows_and_reject_outside_clicks() {
+        let (w, h) = (800, 600);
+        assert_eq!(menu_item_at(w, h, 0, (400.0, 230.0)), Some(0));
+        assert_eq!(menu_item_at(w, h, 1, (400.0, 264.0)), Some(1));
+        assert_eq!(menu_item_at(w, h, 2, (400.0, 298.0)), Some(2));
+        assert_eq!(menu_item_at(w, h, 0, (100.0, 230.0)), None);
+        assert_eq!(menu_item_at(w, h, 1, (400.0, 450.0)), None);
+    }
+
+    #[test]
+    fn fov_control_clamps_and_steps_in_five_degree_increments() {
+        assert_eq!(adjust_fov(70.0, 1), 75.0);
+        assert_eq!(adjust_fov(70.0, -1), 65.0);
+        assert_eq!(adjust_fov(110.0, 1), 110.0);
+        assert_eq!(adjust_fov(30.0, -1), 30.0);
     }
 }
