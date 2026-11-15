@@ -415,7 +415,9 @@ impl Xoroshiro128PlusPlus {
         (product >> 32) as i32
     }
     pub fn next_float(&mut self) -> f32 {
-        (self.next_long() as u32 >> 24) as f32 / 16777216.0
+        // XoroshiroRandomSource.nextFloat() consumes the highest 24 bits of
+        // nextLong(), not the top byte of its low 32-bit cast.
+        ((self.next_long() as u64 >> 40) as u32) as f32 * 5.960_464_5e-8f32
     }
     pub fn next_double(&mut self) -> f64 {
         ((self.next_long() as u64 & 0xFFFFFFFFFFFF8000) >> 11) as f64 / 9007199254740992.0
@@ -556,6 +558,20 @@ mod tests {
             seq.push(v);
         }
         assert_ne!(seq[0], seq[1], "no constant output");
+    }
+
+    #[test]
+    fn xoroshiro_next_float_uses_vanilla_high_24_bits() {
+        let mut rng = Xoroshiro128PlusPlus::new(42);
+        let values = [
+            0.745_432_1f32,
+            0.397_995_05f32,
+            0.591_107_55f32,
+            0.265_027_23f32,
+        ];
+        for expected in values {
+            assert_eq!(rng.next_float().to_bits(), expected.to_bits());
+        }
     }
 
     #[test]

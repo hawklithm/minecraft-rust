@@ -246,6 +246,43 @@ fn hash3(x: i32, y: i32, z: i32, seed: u64) -> u32 {
     h
 }
 
+/// `RandomState.getOrCreateRandomFactory("minecraft:bedrock_floor")` for the
+/// overworld's XOROSHIRO random source. Its useLegacyRandomSource flag is false.
+fn bedrock_floor_random_factory(seed: i64) -> (i64, i64) {
+    let mut random_state_factory = crate::core::Xoroshiro128PlusPlus::new(seed);
+    let (root_lo, root_hi) = random_state_factory.fork_positional();
+    let mut named_factory = crate::core::Xoroshiro128PlusPlus::from_hash_of(
+        "minecraft:bedrock_floor", root_lo, root_hi,
+    );
+    named_factory.fork_positional()
+}
+
+/// `Mth.getSeed(x,y,z)` used by XoroshiroPositionalRandomFactory.at.
+fn positional_seed(x: i32, y: i32, z: i32) -> i64 {
+    let seed = (x.wrapping_mul(3_129_871) as i64)
+        ^ (z as i64).wrapping_mul(116_129_781)
+        ^ y as i64;
+    seed.wrapping_mul(seed)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(seed.wrapping_mul(11))
+        >> 16
+}
+
+/// Vanilla `verticalGradient("bedrock_floor", bottom, aboveBottom(5))`.
+fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
+    if y <= MIN_Y {
+        return true;
+    }
+    if y >= MIN_Y + 5 {
+        return false;
+    }
+    let progress = (y - MIN_Y) as f64 / 5.0;
+    let probability = 1.0 - progress;
+    let positional = positional_seed(x, y, z) ^ seed_factory.0;
+    let mut random = crate::core::Xoroshiro128PlusPlus::from_seed_pair(positional, seed_factory.1);
+    (random.next_float() as f64) < probability
+}
+
 fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool) -> u32 {
     let top = top_y.unwrap_or(MIN_Y);
     if underwater || top < SEA_LEVEL - 2 {
@@ -451,6 +488,7 @@ fn generate_chunk_from_densities(
         .collect();
     let mut biome_map = [[BIOME_PLAINS; 16]; 16];
     let mut top_solid = [[MIN_Y - 1; 16]; 16];
+    let bedrock_floor_factory = bedrock_floor_random_factory(seed as i64);
 
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -487,9 +525,9 @@ fn generate_chunk_from_densities(
                     }
                 }
             }
-            column[0] = BEDROCK; // true_at_and_below bottom
-            for yi in 1..=5usize {
-                if hash3(wx, MIN_Y + yi as i32, wz, seed) % 5 < (5 - yi) as u32 {
+            for yi in 0..=5usize {
+                let by = MIN_Y + yi as i32;
+                if vanilla_bedrock_floor(bedrock_floor_factory, wx, by, wz) {
                     column[yi] = BEDROCK;
                 }
             }
@@ -1478,6 +1516,28 @@ mod tests {
                 for yi in 0..HEIGHT {
                     let value = values[volume.index_unchecked(x, yi, z)];
                     writer.write_all(&value.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        writer.flush().unwrap();
+    }
+
+    /// Export the exact vanilla vertical-gradient decision inputs' result for
+    /// comparison with the official post-buildSurface snapshot.
+    #[test]
+    #[ignore = "manual vanilla oracle export"]
+    fn export_seed42_chunk00_bedrock_floor_mask() {
+        use std::io::Write;
+        let output = std::env::var("MC_E184_BEDROCK_OUTPUT")
+            .expect("set MC_E184_BEDROCK_OUTPUT to an isolated evidence path");
+        let factory = bedrock_floor_random_factory(42);
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in MIN_Y..MIN_Y + 6 {
+                    writer.write_all(&[u8::from(vanilla_bedrock_floor(
+                        factory, x, y, z,
+                    ))]).unwrap();
                 }
             }
         }
