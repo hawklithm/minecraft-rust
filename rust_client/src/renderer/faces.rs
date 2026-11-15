@@ -456,22 +456,21 @@ mod tests {
         if !biome_tints_available() {
             return;
         }
-        // plains = id 1，草色 #91BD59（colormap grass.png 在 temp=0.8/rain=0.4 处）
-        let plains = biome_colors(1);
+        // 26.3 wire registry order: desert=15, forest=22, plains=41, swamp=56.
+        // (The earlier local-order IDs became stale when E180 aligned wire IDs.)
+        let plains = biome_colors(41);
         assert_eq!(plains.grass, [0x91, 0xBD, 0x59], "plains 草色");
         assert_eq!(plains.foliage, [0x77, 0xAB, 0x2F], "plains 叶色");
-        // forest = id 8
-        let forest = biome_colors(8);
+        let forest = biome_colors(22);
         assert_eq!(forest.grass, [0x79, 0xC0, 0x5A], "forest 草色");
-        // desert = id 5，草色明显偏黄
-        let desert = biome_colors(5);
+        let desert = biome_colors(15);
         assert_eq!(desert.grass, [0xBF, 0xB7, 0x55], "desert 草色");
         // 不同群系的草色必须不同（否则染色没生效）
         assert_ne!(plains.grass, desert.grass);
         assert_ne!(plains.grass, forest.grass);
         // 水的颜色：swamp 是 #617B64，其它是 #3F76E4
-        assert_eq!(biome_colors(6).water, [0x61, 0x7B, 0x64], "swamp 水色");
-        assert_eq!(biome_colors(1).water, [0x3F, 0x76, 0xE4], "plains 水色");
+        assert_eq!(biome_colors(56).water, [0x61, 0x7B, 0x64], "swamp 水色");
+        assert_eq!(biome_colors(41).water, [0x3F, 0x76, 0xE4], "plains 水色");
     }
 
     #[test]

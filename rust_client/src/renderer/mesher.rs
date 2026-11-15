@@ -986,7 +986,7 @@ mod tests {
     }
 
     /// E125: 群系染色必须真的乘进 `light_tint` —— 同一个草方块顶面在
-    /// plains(id 1) 与 desert(id 5) 下的顶点颜色必须不同，且 desert 更偏黄
+    /// 26.3 plains(id 41) 与 desert(id 15) 下的顶点颜色必须不同，且 desert 更偏黄
     /// （红>绿）。资产缺失时跳过。
     #[test]
     fn biome_tint_reaches_the_vertex_colour() {
@@ -1006,8 +1006,8 @@ mod tests {
                 .expect("grass block has a top face");
             mesh.vertices[q * 4].light_tint
         };
-        let plains = top_tint(1);
-        let desert = top_tint(5);
+        let plains = top_tint(41);
+        let desert = top_tint(15);
         assert_ne!(plains, desert, "不同群系的草顶颜色必须不同（染色没生效）");
         // desert 草色 #BFB755：红分量 > 绿分量；plains #91BD59：绿 > 红。
         assert!(desert[0] > desert[1], "desert 草色应偏黄（R>G）: {desert:?}");
@@ -1023,8 +1023,8 @@ mod tests {
             mesh.vertices[q * 4].light_tint
         };
         assert_eq!(
-            bottom_tint(1),
-            bottom_tint(5),
+            bottom_tint(41),
+            bottom_tint(15),
             "泥土底面不该受群系染色影响"
         );
     }
