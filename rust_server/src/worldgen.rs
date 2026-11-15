@@ -233,27 +233,12 @@ impl DensityModel {
     }
 }
 
-/// Deterministic positional hash (bounded stand-in for vanilla's
-/// `WorldgenRandom`/`vertical_gradient` random name).
-fn hash3(x: i32, y: i32, z: i32, seed: u64) -> u32 {
-    let mut h = (seed as u32)
-        ^ (x as u32).wrapping_mul(0x9E37_79B1)
-        ^ (y as u32).wrapping_mul(0x85EB_CA6B)
-        ^ (z as u32).wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h
-}
-
-/// `RandomState.getOrCreateRandomFactory("minecraft:bedrock_floor")` for the
-/// overworld's XOROSHIRO random source. Its useLegacyRandomSource flag is false.
-fn bedrock_floor_random_factory(seed: i64) -> (i64, i64) {
+/// `RandomState.getOrCreateRandomFactory(name)` for the overworld's XOROSHIRO
+/// random source. Its useLegacyRandomSource flag is false.
+fn material_rule_random_factory(seed: i64, name: &str) -> (i64, i64) {
     let mut random_state_factory = crate::core::Xoroshiro128PlusPlus::new(seed);
     let (root_lo, root_hi) = random_state_factory.fork_positional();
-    let mut named_factory = crate::core::Xoroshiro128PlusPlus::from_hash_of(
-        "minecraft:bedrock_floor", root_lo, root_hi,
-    );
+    let mut named_factory = crate::core::Xoroshiro128PlusPlus::from_hash_of(name, root_lo, root_hi);
     named_factory.fork_positional()
 }
 
@@ -268,19 +253,38 @@ fn positional_seed(x: i32, y: i32, z: i32) -> i64 {
         >> 16
 }
 
-/// Vanilla `verticalGradient("bedrock_floor", bottom, aboveBottom(5))`.
-fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
-    if y <= MIN_Y {
+/// Vanilla `VerticalGradientCondition.compute`, shared by the deepslate and
+/// bedrock material rules.
+fn vanilla_vertical_gradient(
+    seed_factory: (i64, i64),
+    x: i32,
+    y: i32,
+    z: i32,
+    true_at_and_below: i32,
+    false_at_and_above: i32,
+) -> bool {
+    if y <= true_at_and_below {
         return true;
     }
-    if y >= MIN_Y + 5 {
+    if y >= false_at_and_above {
         return false;
     }
-    let progress = (y - MIN_Y) as f64 / 5.0;
+    let progress = (y - true_at_and_below) as f64
+        / (false_at_and_above - true_at_and_below) as f64;
     let probability = 1.0 - progress;
     let positional = positional_seed(x, y, z) ^ seed_factory.0;
     let mut random = crate::core::Xoroshiro128PlusPlus::from_seed_pair(positional, seed_factory.1);
     (random.next_float() as f64) < probability
+}
+
+/// Vanilla `verticalGradient("bedrock_floor", bottom, aboveBottom(5))`.
+fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
+    vanilla_vertical_gradient(seed_factory, x, y, z, MIN_Y, MIN_Y + 5)
+}
+
+/// Vanilla `verticalGradient("deepslate", absolute(0), absolute(8))`.
+fn vanilla_deepslate_gradient(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
+    vanilla_vertical_gradient(seed_factory, x, y, z, 0, 8)
 }
 
 fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool) -> u32 {
@@ -488,7 +492,8 @@ fn generate_chunk_from_densities(
         .collect();
     let mut biome_map = [[BIOME_PLAINS; 16]; 16];
     let mut top_solid = [[MIN_Y - 1; 16]; 16];
-    let bedrock_floor_factory = bedrock_floor_random_factory(seed as i64);
+    let bedrock_floor_factory = material_rule_random_factory(seed as i64, "minecraft:bedrock_floor");
+    let deepslate_factory = material_rule_random_factory(seed as i64, "minecraft:deepslate");
 
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -518,9 +523,7 @@ fn generate_chunk_from_densities(
             for yi in 0..HEIGHT as usize {
                 let by = MIN_Y + yi as i32;
                 if column[yi] == STONE {
-                    if by <= 0 {
-                        column[yi] = DEEPSLATE;
-                    } else if by < 8 && hash3(wx, by, wz, seed) % 8 < (8 - by) as u32 {
+                    if vanilla_deepslate_gradient(deepslate_factory, wx, by, wz) {
                         column[yi] = DEEPSLATE;
                     }
                 }
@@ -1530,12 +1533,34 @@ mod tests {
         use std::io::Write;
         let output = std::env::var("MC_E184_BEDROCK_OUTPUT")
             .expect("set MC_E184_BEDROCK_OUTPUT to an isolated evidence path");
-        let factory = bedrock_floor_random_factory(42);
+        let factory = material_rule_random_factory(42, "minecraft:bedrock_floor");
         let mut writer = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
         for z in 0..16 {
             for x in 0..16 {
                 for y in MIN_Y..MIN_Y + 6 {
                     writer.write_all(&[u8::from(vanilla_bedrock_floor(
+                        factory, x, y, z,
+                    ))]).unwrap();
+                }
+            }
+        }
+        writer.flush().unwrap();
+    }
+
+    /// Export the exact deepslate vertical-gradient decisions for the eight
+    /// block layers checked against the official post-buildSurface snapshot.
+    #[test]
+    #[ignore = "manual vanilla oracle export"]
+    fn export_seed42_chunk00_deepslate_gradient_mask() {
+        use std::io::Write;
+        let output = std::env::var("MC_E185_DEEPSLATE_OUTPUT")
+            .expect("set MC_E185_DEEPSLATE_OUTPUT to an isolated evidence path");
+        let factory = material_rule_random_factory(42, "minecraft:deepslate");
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..8 {
+                    writer.write_all(&[u8::from(vanilla_deepslate_gradient(
                         factory, x, y, z,
                     ))]).unwrap();
                 }
