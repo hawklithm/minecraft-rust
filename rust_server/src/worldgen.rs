@@ -1457,6 +1457,33 @@ mod tests {
         }
     }
 
+    /// Export block-resolution `final_density` for a direct official doFill
+    /// comparison. Output order is z, x, then ascending absolute Y, f32 LE.
+    #[test]
+    #[ignore = "manual vanilla oracle export"]
+    fn export_seed42_chunk00_final_density() {
+        use crate::density_dag::DensityVolume;
+        use std::io::Write;
+        let output = std::env::var("MC_E182_DENSITY_OUTPUT")
+            .expect("set MC_E182_DENSITY_OUTPUT to an isolated evidence path");
+        let vanilla = VanillaDensity::new(42).expect("datapack compiles");
+        let volume = DensityVolume::blocks(16, HEIGHT, 16, 0, MIN_Y, 0)
+            .expect("valid block volume");
+        let values = vanilla.world.sample_volume_router("final_density", &volume)
+            .expect("final_density volume evaluates");
+        assert_eq!(values.len(), 98_304);
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
+        for z in 0..16 {
+            for x in 0..16 {
+                for yi in 0..HEIGHT {
+                    let value = values[volume.index_unchecked(x, yi, z)];
+                    writer.write_all(&value.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        writer.flush().unwrap();
+    }
+
     /// The switch really happened, and both terrain sources stay deterministic.
     #[test]
     fn dag_default_differs_from_bounded_model_and_is_deterministic() {
