@@ -276,14 +276,14 @@ impl PlayerInventory {
     }
 
     /// `Inventory.setSelectedSlot` — false for an out-of-range slot (vanilla
-    /// logs a warning and ignores the packet).
+    /// logs a warning and ignores the packet). Changing selection does not
+    /// dirty container contents; the client already tracks its selected slot.
     pub fn set_selected(&mut self, slot: usize) -> bool {
         if slot >= SELECTION_SIZE {
             return false;
         }
         if self.selected != slot {
             self.selected = slot;
-            self.dirty = true;
         }
         true
     }
@@ -549,6 +549,20 @@ mod tests {
             let inv = menu_slot_to_inventory(m).expect("modelled slot");
             assert_eq!(inventory_slot_to_menu(inv), Some(m));
         }
+    }
+
+    #[test]
+    fn selected_hotbar_slot_changes_without_dirtying_container_contents() {
+        let mut inventory = PlayerInventory::new();
+        inventory.dirty = false;
+
+        assert!(inventory.set_selected(3));
+        assert_eq!(inventory.selected(), 3);
+        assert!(!inventory.dirty, "selection does not change menu contents");
+
+        assert!(!inventory.set_selected(9));
+        assert_eq!(inventory.selected(), 3, "invalid slot is ignored");
+        assert!(!inventory.dirty);
     }
 
     #[test]

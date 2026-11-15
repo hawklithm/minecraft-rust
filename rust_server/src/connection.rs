@@ -2292,20 +2292,15 @@ async fn configuration_stage(
             // E66: serverbound `set_carried_item` (SB 47) = `[short slot]`.
             Ok(Ok(Some((SB_SET_CARRIED_ITEM, payload)))) if game_entered => {
                 if let Some(slot) = crate::inventory::decode_set_carried_item(&payload) {
-                    let accepted = {
+                    {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         match world.inventories.get_mut(&player_key) {
                             Some(inv) => inv.set_selected(slot),
                             None => false,
-                        }
-                    };
-                    // `ServerGamePacketListenerImpl.handleSetCarriedItem` echoes
-                    // the accepted slot back with `ClientboundSetHeldSlotPacket`.
-                    if accepted {
-                        let _ = conn
-                            .write_packet_plain(CB_SET_HELD_SLOT, &crate::inventory::encode_set_held_slot(slot))
-                            .await;
+                        };
                     }
+                    // Vanilla updates the selected slot silently; it does not
+                    // echo a clientbound `set_held_slot` packet here.
                 }
             }
             // E67: serverbound `container_click` (SB 17).
