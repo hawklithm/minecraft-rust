@@ -1506,9 +1506,21 @@ impl ApplicationHandler for PlayApp {
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
                                 if !self.hud.chat_input.trim().is_empty() {
-                                    self.hud.chat_lines.push(self.hud.chat_input.clone());
-                                    if self.hud.chat_lines.len() > 16 {
-                                        self.hud.chat_lines.remove(0);
+                                    let timestamp = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis() as i64;
+                                    let salt = rand::random::<i64>();
+                                    if let Some((packet, payload)) = crate::chat::encode_submission(
+                                        &self.hud.chat_input,
+                                        timestamp,
+                                        salt,
+                                    ) {
+                                        self.session.queue_packet(packet, payload);
+                                        self.hud.chat_lines.push(self.hud.chat_input.clone());
+                                        if self.hud.chat_lines.len() > 16 {
+                                            self.hud.chat_lines.remove(0);
+                                        }
                                     }
                                 }
                                 self.hud.chat_input.clear();
@@ -1524,8 +1536,8 @@ impl ApplicationHandler for PlayApp {
                             _ => {
                                 if let Some(t) = &event.text {
                                     for ch in t.as_str().chars() {
-                                        if (ch.is_ascii_graphic() || ch == ' ')
-                                            && self.hud.chat_input.len() < 64
+                                        if !ch.is_control()
+                                            && self.hud.chat_input.chars().count() < 256
                                         {
                                             self.hud.chat_input.push(ch);
                                         }

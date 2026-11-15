@@ -14,6 +14,7 @@
 
 pub mod cfb8;
 pub mod client;
+pub mod chat;
 pub mod game;
 pub mod packet_ids;
 pub mod inventory;
