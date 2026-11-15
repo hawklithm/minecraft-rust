@@ -1428,6 +1428,35 @@ mod tests {
         }
     }
 
+    /// Manual oracle export used by E181 to compare raw climate inputs before
+    /// biome selection. Run with `cargo test --release export_seed42_chunk00_climate_roots
+    /// -- --ignored --nocapture` and retain only E181_RUST_ROOT rows.
+    #[test]
+    #[ignore = "manual vanilla oracle export"]
+    fn export_seed42_chunk00_climate_roots() {
+        use crate::density_dag::DensityVolume;
+        let vanilla = VanillaDensity::new(42).expect("datapack compiles");
+        let volume = DensityVolume::new(4, HEIGHT / 4, 4, 0, MIN_Y, 0, 4, 4, 4)
+            .expect("valid quart volume");
+        let roots = ["temperature", "vegetation", "continents", "erosion", "depth", "ridges"];
+        let samples: Vec<Vec<f32>> = roots.iter().map(|root| {
+            vanilla.world.sample_volume_router(root, &volume)
+                .unwrap_or_else(|error| panic!("{root}: {error}"))
+        }).collect();
+        for zq in 0..4 {
+            for xq in 0..4 {
+                for y_index in 0..(HEIGHT / 4) {
+                    let index = volume.index_unchecked(xq, y_index, zq);
+                    let yq = MIN_Y / 4 + y_index;
+                    let bits: Vec<String> = samples.iter()
+                        .map(|root| format!("{:08x}", root[index].to_bits()))
+                        .collect();
+                    println!("E181_RUST_ROOT {xq} {yq} {zq} {}", bits.join(" "));
+                }
+            }
+        }
+    }
+
     /// The switch really happened, and both terrain sources stay deterministic.
     #[test]
     fn dag_default_differs_from_bounded_model_and_is_deterministic() {
