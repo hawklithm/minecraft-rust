@@ -31,11 +31,11 @@
 //! caller. That keeps the decision tree decoupled from registry ordering.
 
 /// `Climate.quantizeCoord`: the fixed-point scale (v × 10000).
-pub const QUANTIZATION: f64 = 10000.0;
+pub const QUANTIZATION: f32 = 10000.0;
 
 #[inline]
 pub fn quantize(v: f32) -> i64 {
-    (v as f64 * QUANTIZATION) as i64
+    (v * QUANTIZATION) as i64
 }
 
 /// A quantized `[min, max]` parameter span (`Climate.Parameter`).
@@ -608,6 +608,17 @@ mod tests {
             assert_eq!(c.biome(t, h, cc, e, d, w), want,
                 "climate ({t},{h},{cc},{e},{w},{d}) != {want}");
         }
+    }
+
+    #[test]
+    fn quantize_matches_vanilla_float_multiply_and_truncate() {
+        // Official Climate.quantizeCoord is fmul(10000.0f) then f2l.
+        assert_eq!(quantize(-1.05_f32), -10500);
+        assert_eq!(quantize(1.05_f32), 10500);
+        assert_eq!(quantize(-0.78_f32), -7799);
+        let c = BiomeClimate::new();
+        assert_eq!(c.entries[0].0.continentalness.max, -10500);
+        assert_eq!(c.entries[28].0.erosion.max, -7799);
     }
 
     #[test]
