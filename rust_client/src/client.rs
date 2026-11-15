@@ -24,6 +24,9 @@ use rand::Rng;
 use rsa::pkcs1v15::Pkcs1v15Encrypt;
 use rsa::RsaPublicKey;
 use sha1::{Digest, Sha1};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -67,9 +70,113 @@ struct Conn {
     enc_out: Option<Cfb8>,
     compressed: bool,
     threshold: i32,
+    trace_file: Option<File>,
+    trace_phase: &'static str,
+    trace_sequence: u64,
+}
+
+/// Packet names are taken from the checked-in 26.3 tables for play. Login and
+/// configuration ids use the vanilla measurements documented by the capture
+/// probes; unmapped ids remain explicit instead of being guessed from payloads.
+fn trace_packet_name(phase: &str, direction: &str, id: u32) -> String {
+    match phase {
+        "handshake" if direction == "serverbound" && id == 0 => "intention".into(),
+        "login" if direction == "clientbound" => match id {
+            0 => "login_disconnect",
+            1 => "hello",
+            2 => "login_finished",
+            3 => "login_compression",
+            _ => return format!("unknown_{id}"),
+        }
+        .into(),
+        "login" if direction == "serverbound" => match id {
+            0 => "hello",
+            1 => "key",
+            3 => "login_acknowledged",
+            _ => return format!("unknown_{id}"),
+        }
+        .into(),
+        "configuration" if direction == "clientbound" => match id {
+            0 => "cookie_request",
+            1 => "custom_payload",
+            2 => "disconnect",
+            3 => "finish_configuration",
+            4 => "keep_alive",
+            5 => "ping",
+            7 => "registry_data",
+            8 => "enabled_features",
+            13 => "update_enabled_features",
+            14 => "update_tags",
+            15 => "select_known_packs",
+            20 => "code_of_conduct",
+            _ => return format!("unknown_{id}"),
+        }
+        .into(),
+        "configuration" if direction == "serverbound" => match id {
+            3 => "finish_configuration",
+            4 => "keep_alive",
+            5 => "pong",
+            7 => "select_known_packs",
+            9 => "accept_code_of_conduct",
+            _ => return format!("unknown_{id}"),
+        }
+        .into(),
+        "play" if direction == "clientbound" => CLIENTBOUND_PACKETS
+            .get(id as usize)
+            .map(|name| (*name).to_owned())
+            .unwrap_or_else(|| format!("unknown_{id}")),
+        "play" if direction == "serverbound" => SERVERBOUND_PACKETS
+            .get(id as usize)
+            .map(|name| (*name).to_owned())
+            .unwrap_or_else(|| format!("unknown_{id}")),
+        _ => format!("unknown_{id}"),
+    }
+}
+
+fn trace_chunk_key(phase: &str, direction: &str, id: u32, payload: &[u8]) -> serde_json::Value {
+    if phase == "play"
+        && direction == "clientbound"
+        && id == CB_LEVEL_CHUNK_WITH_LIGHT
+        && payload.len() >= 8
+    {
+        let cx = i32::from_be_bytes(payload[0..4].try_into().unwrap());
+        let cz = i32::from_be_bytes(payload[4..8].try_into().unwrap());
+        serde_json::json!([cx, cz])
+    } else {
+        serde_json::Value::Null
+    }
 }
 
 impl Conn {
+    fn set_trace_phase(&mut self, phase: &'static str) {
+        self.trace_phase = phase;
+    }
+
+    fn trace_packet(&mut self, direction: &str, id: u32, payload: &[u8]) {
+        let Some(file) = self.trace_file.as_mut() else {
+            return;
+        };
+        self.trace_sequence += 1;
+        let name = trace_packet_name(self.trace_phase, direction, id);
+        let mut digest = Sha1::new();
+        digest.update(payload);
+        let event = serde_json::json!({
+            "sequence": self.trace_sequence,
+            "phase": self.trace_phase,
+            "direction": direction,
+            "packet_id": id,
+            "packet_name": name,
+            "payload_len": payload.len(),
+            "payload_sha1": hex::encode(digest.finalize()),
+            "field_hashes": {},
+            "tick": serde_json::Value::Null,
+            "entity_key": serde_json::Value::Null,
+            "chunk_key": trace_chunk_key(self.trace_phase, direction, id, payload),
+        });
+        // Trace collection is observational: disk errors must not alter the wire session.
+        let _ = writeln!(file, "{event}");
+    }
+
     /// Send one 26.3 framed packet, applying compression then outbound CFB8.
     /// Uncompressed content = `[varint id][payload]`; compressed content =
     /// `[varint uncompressed_len][zlib([varint id][payload])]` (or just
@@ -104,7 +211,9 @@ impl Conn {
             c.process(&mut frame);
         }
         self.stream.write_all(&frame).await?;
-        self.stream.flush().await
+        self.stream.flush().await?;
+        self.trace_packet("serverbound", id, payload);
+        Ok(())
     }
 
     /// Receive one 26.3 framed packet, applying inbound CFB8 then decompression.
@@ -137,7 +246,9 @@ impl Conn {
         if let Some(c) = self.enc_in.as_mut() {
             c.process(&mut body);
         }
-        p::unpack_frame(&body, self.compressed, self.threshold)
+        let packet = p::unpack_frame(&body, self.compressed, self.threshold)?;
+        self.trace_packet("clientbound", packet.0, &packet.1);
+        Some(packet)
     }
 }
 
@@ -158,7 +269,23 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
         Err(_) => return (r, None),
     };
     let _ = stream.set_nodelay(true);
-    let mut conn = Conn { stream, enc_in: None, enc_out: None, compressed: false, threshold: -1 };
+    let trace_file = std::env::var_os("MC_PACKET_TRACE").and_then(|path| {
+        let path = Path::new(&path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        OpenOptions::new().create(true).append(true).open(path).ok()
+    });
+    let mut conn = Conn {
+        stream,
+        enc_in: None,
+        enc_out: None,
+        compressed: false,
+        threshold: -1,
+        trace_file,
+        trace_phase: "handshake",
+        trace_sequence: 0,
+    };
     r.connected = true;
 
     // Handshake (id 0): `[varint 777][string addr][u16 port][varint intention]`.
@@ -175,6 +302,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     r.handshaked = true;
 
     // Login hello (id 0) = `ServerboundHelloPacket`（26.3）：
+    conn.set_trace_phase("login");
     // `[string name][uuid 16B]` —— 少了 UUID，原版会从缺字节处读崩。
     let mut hello = Vec::new();
     p::write_string(&mut hello, name);
@@ -294,6 +422,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     }
 
     // Configuration stage (26.3 `ConfigurationProtocols`):
+    conn.set_trace_phase("configuration");
     //   CB 0 cookie_request / 1 custom_payload(brand) / 3 finish_configuration /
     //   4 keep_alive / 5 ping / 7 registry_data / 13 update_enabled_features /
     //   14 update_tags / 15 select_known_packs / 20 code_of_conduct
@@ -344,6 +473,8 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     // 原版 `handleAcceptPlayerLoad` → `markClientLoaded()`；不发的话服务端
     // 一直认为客户端还没加载完，一个区块包都不会推。
     if r.finish_configuration {
+        // The acknowledgement completes configuration before player_loaded.
+        conn.set_trace_phase("play");
         // 实测序号（`work/probe_sb_table.py` 打原版服务端得到
         // `work/sb_table_vanilla.tsv`）：player_loaded = **44**，不是 39
         // （39 在 26.3 是 place_recipe，发过去原版直接解码失败断线）。
@@ -617,5 +748,38 @@ mod tests {
         let (id, payload) = p::unpack_frame(&content, true, 256).unwrap();
         assert_eq!(id, 3);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn trace_names_are_phase_and_direction_aware() {
+        assert_eq!(trace_packet_name("login", "clientbound", 1), "hello");
+        assert_eq!(
+            trace_packet_name("configuration", "serverbound", 7),
+            "select_known_packs"
+        );
+        assert_eq!(
+            trace_packet_name("play", "clientbound", CB_LEVEL_CHUNK_WITH_LIGHT),
+            "level_chunk_with_light"
+        );
+        assert_eq!(
+            trace_packet_name("play", "serverbound", SB_USE_ITEM_ON),
+            "use_item_on"
+        );
+        assert_eq!(trace_packet_name("play", "clientbound", 999), "unknown_999");
+    }
+
+    #[test]
+    fn trace_chunk_key_uses_wire_chunk_coordinates() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(-12i32).to_be_bytes());
+        payload.extend_from_slice(&37i32.to_be_bytes());
+        assert_eq!(
+            trace_chunk_key("play", "clientbound", CB_LEVEL_CHUNK_WITH_LIGHT, &payload),
+            serde_json::json!([-12, 37])
+        );
+        assert_eq!(
+            trace_chunk_key("play", "clientbound", CB_LEVEL_CHUNK_WITH_LIGHT, &[0; 7]),
+            serde_json::Value::Null
+        );
     }
 }
