@@ -346,6 +346,40 @@ mod e91_tests {
         for i in 0..n { buf.push(((bits >> (i * 8)) & 0xff) as u8); }
     }
 
+    fn light_payload(masks: [u64; 4], sky_layers: &[usize], block_layers: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for mask in masks { write_bitset(&mut out, mask); }
+        for layers in [sky_layers, block_layers] {
+            p::write_varint(&mut out, layers.len() as u32);
+            for &len in layers {
+                p::write_varint(&mut out, len as u32);
+                out.resize(out.len() + len, 0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn light_layer_masks_and_lengths_are_validated() {
+        let valid = light_payload([0, 1, 0, 0], &[], &[2048]);
+        let mut offset = 0;
+        let decoded = read_light_layers(&valid, &mut offset);
+        assert_eq!(decoded.1, 1);
+        assert_eq!(decoded.5.len(), 1);
+
+        for malformed in [
+            light_payload([0, 1, 0, 0], &[], &[]),
+            light_payload([0, 1, 0, 1], &[], &[2048]),
+            light_payload([0, 1, 0, 0], &[], &[2047]),
+        ] {
+            assert!(std::panic::catch_unwind(|| {
+                let mut offset = 0;
+                read_light_layers(&malformed, &mut offset)
+            })
+            .is_err());
+        }
+    }
+
     fn chunk(x: i32, z: i32) -> ChunkData {
         ChunkData {
             x, z,
@@ -676,8 +710,10 @@ fn read_section(buf: &[u8], off: &mut usize) -> SectionData {
 /// `ByteBufCodecs.BIT_SET`: varint byte count + little-endian bit array.
 fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
     let n = p::read_varint(buf, off) as usize;
+    assert!(n <= 8, "light mask exceeds 64 bits: {n} bytes");
+    assert!(off.saturating_add(n) <= buf.len(), "truncated light mask");
     let mut v = 0u64;
-    for i in 0..n.min(8) {
+    for i in 0..n {
         v |= (buf[*off + i] as u64) << (i * 8);
     }
     *off += n;
@@ -695,16 +731,22 @@ fn read_light_layers(
     let empty_sky_y_mask = read_bit_set(payload, off);
     let empty_block_y_mask = read_bit_set(payload, off);
     let n_sky = p::read_varint(payload, off) as usize;
+    assert_eq!(sky_y_mask.count_ones() as usize, n_sky, "sky mask/layer count mismatch");
+    assert_eq!(sky_y_mask & empty_sky_y_mask, 0, "overlapping sky light masks");
     let mut sky_light = Vec::with_capacity(n_sky);
     for _ in 0..n_sky {
         let len = p::read_varint(payload, off) as usize;
+        assert_eq!(len, 2048, "invalid sky light layer length: {len}");
         sky_light.push(payload[*off..*off + len].iter().map(|&b| b as i8).collect());
         *off += len;
     }
     let n_block = p::read_varint(payload, off) as usize;
+    assert_eq!(block_y_mask.count_ones() as usize, n_block, "block mask/layer count mismatch");
+    assert_eq!(block_y_mask & empty_block_y_mask, 0, "overlapping block light masks");
     let mut block_light = Vec::with_capacity(n_block);
     for _ in 0..n_block {
         let len = p::read_varint(payload, off) as usize;
+        assert_eq!(len, 2048, "invalid block light layer length: {len}");
         block_light.push(payload[*off..*off + len].iter().map(|&b| b as i8).collect());
         *off += len;
     }
@@ -906,10 +948,11 @@ mod tests {
         buf.extend_from_slice(sections);
         // block entities
         p::write_varint(&mut buf, 0);
-        // light data: 4 empty bitsets + sky + block
-        for _ in 0..4 {
-            p::write_varint(&mut buf, 0); // numBytes 0
-        }
+        // Light data masks describe the corresponding layer arrays.
+        write_bit_set(&mut buf, if sky_layers.is_empty() { 0 } else { 1 });
+        write_bit_set(&mut buf, 0);
+        write_bit_set(&mut buf, 0);
+        write_bit_set(&mut buf, 0);
         p::write_varint(&mut buf, sky_layers.len() as u32);
         for layer in sky_layers {
             // DATA_LAYER_STREAM_CODEC: varint len + bytes (E90).
@@ -920,6 +963,13 @@ mod tests {
         }
         p::write_varint(&mut buf, 0); // block light count
         buf
+    }
+
+    fn write_bit_set(buf: &mut Vec<u8>, value: u64) {
+        let bytes = value.to_le_bytes();
+        let len = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        p::write_varint(buf, len as u32);
+        buf.extend_from_slice(&bytes[..len]);
     }
 
     #[test]
@@ -1135,7 +1185,6 @@ mod tests {
                 assert_eq!(chunk.block_y_mask | chunk.empty_block_y_mask, (1u64 << 24) - 1);
                 assert_eq!(chunk.block_y_mask & chunk.empty_block_y_mask, 0);
                 assert!(chunk.block_light.iter().all(|l| l.len() == 2048));
-                assert!(!chunk.block_light.is_empty(), "lava/feature emitters must light the chunk");
                 // Every biome palette entry must be a valid global registry id
                 // (67 biomes in BiomeData.bootstrap, see ledger E46).
                 for sec in &chunk.sections {
@@ -1171,5 +1220,29 @@ mod tests {
             }
         }
         eprintln!("chunk_wire.bin not found; skipping real-server cross-check (run test_client_26.py first)");
+    }
+
+    /// Official 26.3 chunk capture from the E177 seed-42 oracle. Unlike the
+    /// Rust server's empty-light fixture above, this chunk carries three
+    /// non-empty block-light layers. Keep both fixtures: valid chunks may have
+    /// no block emitters, while vanilla can send real propagated block light.
+    #[test]
+    fn decode_official_lit_chunk_wire() {
+        let payload = include_bytes!("../../work/alignment/evidence/A03/vanilla_seed42_chunk00.bin");
+        let chunk = decode_level_chunk_with_light(payload);
+
+        assert_eq!(chunk.block_y_mask.count_ones() as usize, chunk.block_light.len());
+        assert_eq!(chunk.block_y_mask.count_ones(), 3);
+        assert!(chunk.block_light.iter().all(|layer| layer.len() == 2048));
+
+        let nibbles = chunk.block_light.iter().flat_map(|layer| {
+            layer.iter().flat_map(|byte| {
+                let value = *byte as u8;
+                [value & 0x0f, value >> 4]
+            })
+        });
+        let values: Vec<u8> = nibbles.collect();
+        assert_eq!(values.iter().filter(|&&value| value > 0).count(), 1326);
+        assert_eq!(values.iter().copied().max(), Some(14));
     }
 }
