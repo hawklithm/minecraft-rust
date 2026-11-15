@@ -36,6 +36,7 @@ use crate::renderer::hud::{
     adjust_fov, build_hud_ex, menu_item_at, menu_item_count, HudPipeline, HudState, HudVertex,
     WindowPanel,
 };
+use crate::renderer::options::{options_path, ClientOptions};
 use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -734,6 +735,8 @@ struct PlayApp {
     stats: RunStats,
     /// C4-2 (E61): in-frame HUD state (F3 / chat / menus / bars).
     hud: HudState,
+    options: ClientOptions,
+    options_path: PathBuf,
     /// E68: cursor position in physical pixels (container window hit-testing).
     cursor: (f32, f32),
     /// E68: shift held (quick-move clicks).
@@ -1939,6 +1942,10 @@ impl ApplicationHandler for PlayApp {
             && self.session.entities_dirty.swap(false, Ordering::Relaxed);
         let fov_changed = self.hud.fov_degrees != ws.hud_state.fov_degrees;
         if fov_changed {
+            self.options.fov_degrees = self.hud.fov_degrees;
+            if let Err(error) = self.options.save(&self.options_path) {
+                eprintln!("save client options failed: {error}");
+            }
             ws.hud_state.fov_degrees = self.hud.fov_degrees;
         }
         let needs_mesh = fov_changed
@@ -2193,6 +2200,8 @@ pub fn run_windowed(
     net_packets: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<RunStats, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
+    let options_path = options_path();
+    let options = ClientOptions::load(&options_path);
     let mut app = PlayApp {
         session,
         cfg,
@@ -2250,6 +2259,7 @@ pub fn run_windowed(
         // acceptance; default sessions keep the vanilla-style minimal HUD.
         hud: {
             let mut h = HudState::default();
+            h.fov_degrees = options.fov_degrees;
             match std::env::var("MC_C4_HUD").as_deref() {
                 Ok("1") => {
                     h.show_f3 = true;
@@ -2267,6 +2277,8 @@ pub fn run_windowed(
             }
             h
         },
+        options,
+        options_path,
         stop_net,
         net_packets,
     };
