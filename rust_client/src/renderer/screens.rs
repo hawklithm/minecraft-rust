@@ -80,6 +80,26 @@ pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOpt
     }).collect()
 }
 
+pub fn server_list_widgets(width: u32, height: u32, server_count: usize) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let x = cx - 260.0;
+    let mut widgets = vec![
+        Widget::text_field(0, Rect { x, y: cy - 150.0, width: 520.0, height: 28.0 }, "", 64),
+        Widget::text_field(1, Rect { x, y: cy - 116.0, width: 520.0, height: 28.0 }, "", 255),
+        Widget::button(2, Rect { x, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::button(3, Rect { x: x + 88.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::button(4, Rect { x: x + 176.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::button(5, Rect { x: x + 264.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::button(6, Rect { x: x + 352.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::button(7, Rect { x: x + 440.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+    ];
+    widgets.extend((0..server_count.min(6)).map(|index| {
+        Widget::button(1000 + index, Rect { x, y: cy - 77.0 + index as f32 * 32.0, width: 520.0, height: 28.0 })
+    }));
+    widgets
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetAction {
     Activate(usize),
@@ -109,6 +129,22 @@ impl ScreenManager {
     pub fn focus(&self) -> Option<usize> { self.focus }
     pub fn hover(&self) -> Option<usize> { self.hover }
     pub fn widgets(&self) -> &[Widget] { &self.widgets }
+
+    pub fn text_value(&self, id: usize) -> Option<&str> {
+        self.widget(id).and_then(|widget| match &widget.kind {
+            WidgetKind::TextField { value, .. } => Some(value.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn set_text_value(&mut self, id: usize, next: impl Into<String>) -> bool {
+        let Some(widget) = self.widgets.iter_mut().find(|widget| widget.id == id && widget.enabled) else { return false };
+        let WidgetKind::TextField { value, max_chars } = &mut widget.kind else { return false };
+        let mut next = next.into();
+        if next.chars().count() > *max_chars { next = next.chars().take(*max_chars).collect(); }
+        *value = next;
+        true
+    }
 
     pub fn set_focus(&mut self, id: usize) {
         if self.focusable(id) { self.focus = Some(id); }
@@ -292,5 +328,22 @@ mod tests {
         ui.insert_text("localhost:25565");
         ui.set_widgets(widgets);
         assert!(matches!(&ui.widgets()[0].kind, WidgetKind::TextField { value, .. } if value == "localhost:25565"));
+    }
+
+    #[test]
+    fn server_page_layout_exposes_name_address_actions_and_saved_rows() {
+        let widgets = server_list_widgets(1024, 768, 8);
+        assert_eq!(widgets.len(), 14); // eight controls + six visible saved rows
+        assert!(matches!(widgets[0].kind, WidgetKind::TextField { .. }));
+        assert!(matches!(widgets[1].kind, WidgetKind::TextField { .. }));
+        assert!(widgets.iter().any(|widget| widget.id == 1005));
+        assert!(!widgets.iter().any(|widget| widget.id == 1006));
+        let mut manager = ScreenManager::default();
+        manager.set_widgets(widgets);
+        manager.set_focus(0);
+        manager.insert_text("Server name");
+        assert_eq!(manager.text_value(0), Some("Server name"));
+        manager.set_text_value(0, "Edited");
+        assert_eq!(manager.text_value(0), Some("Edited"));
     }
 }

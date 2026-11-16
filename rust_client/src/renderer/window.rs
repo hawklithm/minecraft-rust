@@ -33,7 +33,7 @@ use crate::renderer::frame::{
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
 use crate::renderer::hud::{
-    adjust_fov, build_hud_ex, menu_item_count, HudPipeline, HudState, HudVertex,
+    adjust_fov, build_hud_ex, HudPipeline, HudState, HudVertex,
     WindowPanel,
 };
 use crate::renderer::options::{options_path, ClientOptions};
@@ -43,7 +43,7 @@ use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
 use pyronyx::vk;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// C4-2 (E61): fixed HUD vertex/index buffer capacities in bytes. The HUD
@@ -768,6 +768,97 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
     }
 }
 
+fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::renderer::screens::Widget> {
+    if hud.menu_page == 2 {
+        crate::renderer::screens::server_list_widgets(width, height, hud.servers.servers.len())
+    } else {
+        crate::renderer::screens::pause_menu_widgets(width, height, hud.menu_page, &hud.client_options)
+    }
+}
+
+fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, ping_result: &Arc<Mutex<Option<String>>>) {
+    match id {
+        0 | 1 => {}
+        2 => {
+            let name = hud.screen_manager.text_value(0).unwrap_or("").to_owned();
+            let address = hud.screen_manager.text_value(1).unwrap_or("").to_owned();
+            let result = match hud.selected_server {
+                Some(index) => hud.servers.edit(index, name, address),
+                None => hud.servers.add(name, address).map(|_| ()),
+            };
+            match result {
+                Ok(()) => {
+                    match hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
+                        Ok(()) => {
+                            hud.server_feedback = "SERVER SAVED".into();
+                            hud.selected_server = None;
+                            hud.screen_manager.set_text_value(0, "");
+                            hud.screen_manager.set_text_value(1, "");
+                        }
+                        Err(error) => hud.server_feedback = format!("SAVE FAILED: {error}"),
+                    }
+                }
+                Err(error) => hud.server_feedback = format!("INVALID SERVER: {error}"),
+            }
+        }
+        3 => {
+            if let Some(index) = hud.selected_server {
+                match hud.servers.remove(index) {
+                    Ok(_) => match hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
+                        Ok(()) => hud.server_feedback = "SERVER REMOVED".into(),
+                        Err(error) => hud.server_feedback = format!("SAVE FAILED: {error}"),
+                    },
+                    Err(error) => hud.server_feedback = error,
+                }
+                hud.selected_server = None;
+                hud.screen_manager.set_text_value(0, "");
+                hud.screen_manager.set_text_value(1, "");
+            } else {
+                hud.server_feedback = "SELECT A SERVER FIRST".into();
+            }
+        }
+        4 => {
+            let address = hud.screen_manager.text_value(1).unwrap_or("");
+            match crate::renderer::servers::parse_address(address) {
+                Ok((host, port)) => {
+                    hud.server_feedback = format!("PINGING {host}:{port}");
+                    let result = Arc::clone(ping_result);
+                    std::thread::spawn(move || {
+                        let message = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            Ok(runtime) => match runtime.block_on(crate::renderer::servers::ping_server(&host, port, std::time::Duration::from_secs(5))) {
+                                Ok(status) => format!("{} | {:?} | {}/{} | {} ms", status.description,
+                                    status.version_name, status.players_online.unwrap_or_default(),
+                                    status.players_max.unwrap_or_default(), status.latency_ms),
+                                Err(error) => format!("PING FAILED: {error}"),
+                            },
+                            Err(error) => format!("PING FAILED: cannot start runtime: {error}"),
+                        };
+                        if let Ok(mut slot) = result.lock() { *slot = Some(message); }
+                    });
+                }
+                Err(error) => hud.server_feedback = format!("INVALID ADDRESS: {error}"),
+            }
+        }
+        5 => hud.server_feedback = "CONNECT REQUIRES A LIVE SESSION RESTART".into(),
+        6 => hud.server_feedback = "DISCONNECTING".into(),
+        7 => {
+            hud.menu_page = 0;
+            hud.menu_index = 0;
+            hud.screen_manager.pop();
+        }
+        row_id if row_id >= 1000 => {
+            let index = row_id - 1000;
+            if let Some(entry) = hud.servers.servers.get(index).cloned() {
+                hud.selected_server = Some(index);
+                hud.screen_manager.set_text_value(0, entry.name);
+                hud.screen_manager.set_text_value(1, entry.address);
+                hud.server_feedback = "SERVER SELECTED FOR EDIT".into();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The winit application driving the windowed session.
 struct PlayApp {
     session: GameSession,
@@ -787,6 +878,7 @@ struct PlayApp {
     hud: HudState,
     options: ClientOptions,
     options_path: PathBuf,
+    server_ping_result: Arc<Mutex<Option<String>>>,
     /// E68: cursor position in physical pixels (container window hit-testing).
     cursor: (f32, f32),
     /// E68: shift held (quick-move clicks).
@@ -1661,8 +1753,7 @@ impl ApplicationHandler for PlayApp {
                 self.cursor = (position.x as f32, position.y as f32);
                 if self.hud.paused {
                     let size = ws.window.inner_size();
-                    self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                        size.width, size.height, self.hud.menu_page, &self.hud.client_options));
+                    self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
                     self.hud.screen_manager.pointer_move(self.cursor);
                     if let Some(index) = self.hud.screen_manager.hover() {
                         self.hud.menu_index = index;
@@ -1673,10 +1764,9 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.hud.paused {
                     let size = ws.window.inner_size();
-                    self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                        size.width, size.height, self.hud.menu_page, &self.hud.client_options));
+                    self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
                     if state == ElementState::Pressed
-                        && matches!(button, winit::event::MouseButton::Left | winit::event::MouseButton::Right)
+                        && (button == winit::event::MouseButton::Left || (self.hud.menu_page != 2 && button == winit::event::MouseButton::Right))
                     {
                         self.hud.screen_manager.pointer_move(self.cursor);
                         if let Some(index) = self.hud.screen_manager.hover() {
@@ -1690,12 +1780,13 @@ impl ApplicationHandler for PlayApp {
                                 }
                             } else if button == winit::event::MouseButton::Left {
                                 self.hud.screen_manager.pointer_down(self.cursor);
-                                let (resume, quit) = activate_menu_item(&mut self.hud);
-                                if resume {
-                                    self.toggle_grab();
-                                }
-                                if quit {
-                                    elwt.exit();
+                                if self.hud.menu_page == 2 {
+                                    activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
+                                    if index == 6 { elwt.exit(); }
+                                } else {
+                                    let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if resume { self.toggle_grab(); }
+                                    if quit { elwt.exit(); }
                                 }
                             }
                         }
@@ -1816,10 +1907,10 @@ impl ApplicationHandler for PlayApp {
                 }
                 if self.hud.paused {
                     if pressed {
-                        let count = menu_item_count(self.hud.menu_page);
                         let size = ws.window.inner_size();
-                        self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                            size.width, size.height, self.hud.menu_page, &self.hud.client_options));
+                        let widgets = widgets_for_menu(size.width, size.height, &self.hud);
+                        let count = widgets.len().max(1);
+                        self.hud.screen_manager.set_widgets(widgets);
                         self.hud.screen_manager.set_focus(self.hud.menu_index);
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
@@ -1854,12 +1945,14 @@ impl ApplicationHandler for PlayApp {
                                 adjust_option(&mut self.hud, steps);
                             }
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-                                let (resume, quit) = activate_menu_item(&mut self.hud);
-                                if resume {
-                                    self.toggle_grab();
-                                }
-                                if quit {
-                                    elwt.exit();
+                                if self.hud.menu_page == 2 {
+                                    let index = self.hud.menu_index;
+                                    activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
+                                    if index == 6 { elwt.exit(); }
+                                } else {
+                                    let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if resume { self.toggle_grab(); }
+                                    if quit { elwt.exit(); }
                                 }
                             }
                             _ => {
@@ -2015,6 +2108,8 @@ impl ApplicationHandler for PlayApp {
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         self.sync_inventory_hud();
+        let ping_feedback = self.server_ping_result.lock().ok().and_then(|mut result| result.take());
+        if let Some(feedback) = ping_feedback { self.hud.server_feedback = feedback; }
         if let Some((yaw, pitch)) = self.debug_look {
             self.session.yaw = yaw;
             self.session.pitch = pitch;
@@ -2388,6 +2483,7 @@ pub fn run_windowed(
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
     let options_path = options_path();
     let options = ClientOptions::load(&options_path);
+    let servers = crate::renderer::servers::ServerList::load(&crate::renderer::servers::server_list_path(&options_path));
     let mut app = PlayApp {
         session,
         cfg,
@@ -2452,6 +2548,7 @@ pub fn run_windowed(
             let mut h = HudState::default();
             h.fov_degrees = options.fov_degrees;
             h.client_options = options;
+            h.servers = servers;
             match std::env::var("MC_C4_HUD").as_deref() {
                 Ok("1") => {
                     h.show_f3 = true;
@@ -2471,6 +2568,7 @@ pub fn run_windowed(
         },
         options,
         options_path,
+        server_ping_result: Arc::new(Mutex::new(None)),
         stop_net,
         net_packets,
     };
