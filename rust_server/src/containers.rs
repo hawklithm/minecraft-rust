@@ -349,6 +349,22 @@ pub struct OpenMenu {
     /// Last menu-slot snapshot sent to this connection. Used by the per-tick
     /// broadcastChanges path when another player mutates a shared container.
     pub last_synced_slots: Option<Vec<Stack>>,
+    /// Cursor stack in the most recent authoritative menu snapshot.
+    pub last_synced_carried: Option<Stack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuClickResult {
+    Applied { state_id: i32, updates: Vec<(i16, Stack)> },
+    ResyncRequired,
+}
+
+impl OpenMenu {
+    /// `AbstractContainerMenu.incrementStateId()` keeps the wire id to 15 bits.
+    pub fn increment_state_id(&mut self) -> i32 {
+        self.state_id = (self.state_id + 1) & 0x7fff;
+        self.state_id
+    }
 }
 
 /// The full menu content in wire order (`container slots` then 36 player slots).
@@ -856,5 +872,20 @@ mod tests {
         }
         assert_eq!(container[0], ItemStack { item: 3, count: 1 });
         assert_eq!(carried, Stack::of(1, 1));
+    }
+
+    #[test]
+    fn menu_state_id_wraps_at_the_vanilla_15_bit_boundary() {
+        let mut menu = OpenMenu {
+            container_id: 1,
+            kind: MenuKind::Chest,
+            pos: (0, 64, 0),
+            state_id: 0x7fff,
+            carried: Stack::EMPTY,
+            last_synced_slots: None,
+            last_synced_carried: None,
+        };
+        assert_eq!(menu.increment_state_id(), 0);
+        assert_eq!(menu.state_id, 0);
     }
 }

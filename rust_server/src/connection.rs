@@ -2350,6 +2350,22 @@ async fn configuration_stage(
             // E67: serverbound `container_click` (SB 17).
             Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
+                    // E194/N08.2: an open menu accepts only the exact container
+                    // and state version most recently sent to this connection.
+                    // Stale or cross-menu clicks never reach crafting/trading or
+                    // the generic mutation path; return an authoritative snapshot.
+                    let open_menu_mismatch = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key).is_some_and(|menu| {
+                            menu.container_id != click.container_id
+                                || menu.state_id as u32 != click.state_id
+                        })
+                    };
+                    if open_menu_mismatch {
+                        sync_menu(conn, &state, player_key).await;
+                        sync_inventory(conn, &state, player_key).await;
+                        continue;
+                    }
                     // E80: container 0 的槽 0..4 是 2×2 合成格 + 结果槽。
                     if click.container_id == crate::inventory::PLAYER_CONTAINER_ID
                         && click.slot >= 0 && click.slot <= 4
@@ -2413,7 +2429,12 @@ async fn configuration_stage(
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.click_menu(player_key, &click)
                     };
-                    if let Some((state_id, updates)) = outcome {
+                    if let Some(crate::containers::MenuClickResult::ResyncRequired) = outcome {
+                        sync_menu(conn, &state, player_key).await;
+                        sync_inventory(conn, &state, player_key).await;
+                        continue;
+                    }
+                    if let Some(crate::containers::MenuClickResult::Applied { state_id, updates }) = outcome {
                         let container_id = {
                             let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             world.open_menu(player_key).map(|m| m.container_id).unwrap_or(0)

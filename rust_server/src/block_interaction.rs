@@ -2383,6 +2383,7 @@ impl BlockWorld {
             state_id: 1,
             carried: crate::inventory::Stack::EMPTY,
             last_synced_slots: None,
+            last_synced_carried: None,
         });
         id
     }
@@ -2404,6 +2405,7 @@ impl BlockWorld {
             state_id: 1,
             carried: crate::inventory::Stack::EMPTY,
             last_synced_slots: None,
+            last_synced_carried: None,
         });
         self.trading_with.insert(key, villager);
         // E136: the RESULT slot preview follows the remembered selection.
@@ -2444,6 +2446,7 @@ impl BlockWorld {
         let payload = crate::inventory::encode_set_content(container_id, state_id, &stacks, &carried);
         if let Some(menu) = self.menus.get_mut(&key) {
             menu.last_synced_slots = Some(stacks);
+            menu.last_synced_carried = Some(carried);
         }
         Some(payload)
     }
@@ -2479,10 +2482,11 @@ impl BlockWorld {
         let mut updates = Vec::with_capacity(changed.len());
         if let Some(menu) = self.menus.get_mut(&key) {
             for (slot, stack) in changed {
-                menu.state_id = menu.state_id.wrapping_add(1);
-                updates.push((container_id, menu.state_id, slot, stack));
+                let state_id = menu.increment_state_id();
+                updates.push((container_id, state_id, slot, stack));
             }
             menu.last_synced_slots = Some(current);
+            menu.last_synced_carried = Some(menu.carried);
         }
         updates
     }
@@ -2497,11 +2501,11 @@ impl BlockWorld {
         &mut self,
         key: u64,
         click: &crate::containers::Click,
-    ) -> Option<(i32, Vec<(i16, crate::inventory::Stack)>)> {
+    ) -> Option<crate::containers::MenuClickResult> {
         let (kind, pos) = {
             let menu = self.menus.get(&key)?;
-            if menu.container_id != click.container_id {
-                return None;
+            if menu.container_id != click.container_id || menu.state_id as u32 != click.state_id {
+                return Some(crate::containers::MenuClickResult::ResyncRequired);
             }
             (menu.kind, menu.pos)
         };
@@ -2531,8 +2535,8 @@ impl BlockWorld {
                 };
                 crate::containers::apply_click(&mut view, &mut menu.carried, click)
             };
-            menu.state_id = menu.state_id.wrapping_add(1);
-            (changed, menu.carried, menu.state_id)
+            let state_id = menu.increment_state_id();
+            (changed, menu.carried, state_id)
         };
         if merchant {
             self.merchant_slots.insert(villager, slots.clone());
@@ -2554,7 +2558,7 @@ impl BlockWorld {
                 })
                 .collect();
             let _ = carried;
-            return Some((state_id, updates));
+            return Some(crate::containers::MenuClickResult::Applied { state_id, updates });
         }
         self.block_entities.set_slots(pos, &slots);
         inv.dirty = true;
@@ -2565,7 +2569,7 @@ impl BlockWorld {
             .map(|&slot| (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot)))
             .collect();
         let _ = carried;
-        Some((state_id, updates))
+        Some(crate::containers::MenuClickResult::Applied { state_id, updates })
     }
 
     /// `ServerPlayer#doCloseContainer`:
@@ -5192,6 +5196,51 @@ pub fn block_registry() -> &'static crate::blocks::BlockRegistry {
 mod tests {
     use super::*;
     use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
+
+    #[test]
+    fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
+        let mut world = BlockWorld::new(166);
+        let key = 77;
+        let pos = (4, 64, 4);
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        let mut initial = vec![crate::block_entities::ItemStack { item: 0, count: 0 }; 27];
+        initial[0] = crate::block_entities::ItemStack { item: 5, count: 20 };
+        world.block_entities.set_slots(pos, &initial);
+        let container_id = world.open_container(key, pos, crate::containers::MenuKind::Chest);
+        let _initial_snapshot = world.menu_content_payload(key).expect("open menu snapshot");
+        let click = crate::containers::Click {
+            container_id,
+            state_id: 1,
+            slot: 0,
+            button: 0,
+            input: crate::containers::INPUT_PICKUP,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+        };
+
+        assert!(matches!(
+            world.click_menu(key, &click),
+            Some(crate::containers::MenuClickResult::Applied { state_id: 2, .. })
+        ));
+        assert_eq!(world.open_menu(key).unwrap().carried, crate::inventory::Stack::of(5, 20));
+
+        assert_eq!(
+            world.click_menu(key, &click),
+            Some(crate::containers::MenuClickResult::ResyncRequired),
+            "a replay using the previous state id must not mutate the menu twice"
+        );
+        let menu = world.open_menu(key).unwrap();
+        assert_eq!(menu.state_id, 2);
+        assert_eq!(menu.carried, crate::inventory::Stack::of(5, 20));
+        assert_eq!(world.block_entities.slots_of(pos).unwrap()[0].count, 0);
+        let correction = world.menu_content_payload(key).expect("authoritative correction snapshot");
+        let mut offset = 0;
+        assert_eq!(crate::protocol::read_varint(&correction, &mut offset), container_id);
+        assert_eq!(crate::protocol::read_varint(&correction, &mut offset), 2);
+        let confirmed = world.open_menu(key).unwrap();
+        assert_eq!(confirmed.last_synced_carried, Some(crate::inventory::Stack::of(5, 20)));
+        assert_eq!(confirmed.last_synced_slots.as_ref().unwrap()[0], crate::inventory::Stack::EMPTY);
+    }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
         PlayerAction { action: a, pos, direction: dir, sequence: seq }
