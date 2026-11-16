@@ -25,6 +25,7 @@
 //! an end-to-end "windowed present actually drew the world" artifact without
 //! needing a human at the keyboard.
 
+use crate::client::LiveClient;
 use crate::game::{GameSession, TICK_MS};
 use crate::renderer::atlas::{Atlas, ATLAS_PX};
 use crate::renderer::frame::{
@@ -44,6 +45,9 @@ use pyronyx::vk;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use std::time::Instant;
 
 /// C4-2 (E61): fixed HUD vertex/index buffer capacities in bytes. The HUD
@@ -839,7 +843,7 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
                 Err(error) => hud.server_feedback = format!("INVALID ADDRESS: {error}"),
             }
         }
-        5 => hud.server_feedback = "CONNECT REQUIRES A LIVE SESSION RESTART".into(),
+        5 => hud.server_feedback = "SELECT OR ENTER A SERVER ADDRESS".into(),
         6 => hud.server_feedback = "DISCONNECTING".into(),
         7 => {
             hud.menu_page = 0;
@@ -862,6 +866,9 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
 /// The winit application driving the windowed session.
 struct PlayApp {
     session: GameSession,
+    app_state: crate::renderer::session_state::ApplicationState,
+    player_name: String,
+    online: bool,
     cfg: PlayConfig,
     state: Option<GpuState>,
     mouse_grabbed: bool,
@@ -879,6 +886,8 @@ struct PlayApp {
     options: ClientOptions,
     options_path: PathBuf,
     server_ping_result: Arc<Mutex<Option<String>>>,
+    pending_connection: Option<PendingConnection>,
+    retired_threads: Vec<JoinHandle<()>>,
     /// E68: cursor position in physical pixels (container window hit-testing).
     cursor: (f32, f32),
     /// E68: shift held (quick-move clicks).
@@ -914,6 +923,8 @@ struct PlayApp {
     debug_look: Option<(f32, f32)>,
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
+    chunks_streamed: Arc<std::sync::atomic::AtomicU64>,
+    net_thread: Option<JoinHandle<()>>,
 }
 
 fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pressed: bool) {
@@ -930,6 +941,78 @@ fn container_click_action(button: winit::event::MouseButton, shift_held: bool) -
         winit::event::MouseButton::Right => Some((crate::inventory::INPUT_PICKUP, 1)),
         _ => None,
     }
+}
+
+struct ConnectedSession {
+    session: GameSession,
+    stop: Arc<AtomicBool>,
+    packets: Arc<std::sync::atomic::AtomicU64>,
+    chunks: Arc<std::sync::atomic::AtomicU64>,
+    net_thread: JoinHandle<()>,
+}
+
+enum ConnectionResult {
+    Connected(ConnectedSession),
+    Failed(String),
+}
+
+struct PendingConnection {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    result: Receiver<ConnectionResult>,
+    worker: JoinHandle<()>,
+}
+
+fn start_connection_worker(host: String, port: u16, name: String, online: bool) -> PendingConnection {
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let (result_tx, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = result_tx.send(ConnectionResult::Failed(format!("cannot start connection runtime: {error}")));
+                return;
+            }
+        };
+        let connection = runtime.block_on(async {
+            tokio::select! {
+                _ = cancel_rx => Err("connection cancelled".to_owned()),
+                result = tokio::time::timeout(Duration::from_secs(15), LiveClient::connect(&host, port, &name, online)) => match result {
+                    Err(_) => Err("connection timed out after 15 seconds".to_owned()),
+                    Ok((client_result, Some(live))) if client_result.finish_configuration => Ok((client_result, live)),
+                    Ok((_, _)) => Err("server closed before entering the game".to_owned()),
+                }
+            }
+        });
+        let (client_result, live) = match connection {
+            Ok(connection) => connection,
+            Err(error) => { let _ = result_tx.send(ConnectionResult::Failed(error)); return; }
+        };
+        let mut world = crate::world::World::new();
+        for payload in &client_result.chunk_payloads {
+            world.insert_chunk(crate::world::decode_level_chunk_with_light(payload));
+        }
+        if world.is_empty() {
+            let _ = result_tx.send(ConnectionResult::Failed("server entered the game without an initial world chunk".into()));
+            return;
+        }
+        let session = GameSession::new(world, crate::physics::Vec3::new(8.5, 88.0, 8.5));
+        let stop = Arc::new(AtomicBool::new(false));
+        let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let net_thread = crate::game::spawn_net_thread(
+            live, session.net_state(), session.world.clone(), session.world_dirty.clone(),
+            session.entities.clone(), session.entities_dirty.clone(), session.inventory.clone(),
+            session.mining.clone(), session.chat.clone(), stop.clone(), packets.clone(), chunks.clone(),
+        );
+        let connected = ConnectedSession { session, stop, packets, chunks, net_thread };
+        if let Err(error) = result_tx.send(ConnectionResult::Connected(connected)) {
+            if let ConnectionResult::Connected(connection) = error.0 {
+                connection.stop.store(true, Ordering::Release);
+                let _ = connection.net_thread.join();
+            }
+        }
+    });
+    PendingConnection { cancel: Some(cancel), result, worker }
 }
 
 #[cfg(test)]
@@ -1012,6 +1095,127 @@ mod menu_input_tests {
 }
 
 impl PlayApp {
+    fn set_application_state(&mut self, next: crate::renderer::session_state::ApplicationState) -> bool {
+        if self.app_state == next { return true; }
+        if !self.app_state.can_transition(next) {
+            eprintln!("rejected application state transition {:?} -> {:?}", self.app_state, next);
+            return false;
+        }
+        self.app_state = next;
+        true
+    }
+
+    fn reap_retired_threads(&mut self) {
+        let mut waiting = Vec::new();
+        for thread in self.retired_threads.drain(..) {
+            if thread.is_finished() { let _ = thread.join(); } else { waiting.push(thread); }
+        }
+        self.retired_threads = waiting;
+    }
+
+    fn join_retired_threads(&mut self) {
+        for thread in self.retired_threads.drain(..) { let _ = thread.join(); }
+    }
+
+    fn stop_current_network(&mut self) {
+        self.stop_net.store(true, Ordering::Release);
+        if let Some(thread) = self.net_thread.take() { self.retired_threads.push(thread); }
+        self.stop_net = Arc::new(AtomicBool::new(true));
+        self.net_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.chunks_streamed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.reap_retired_threads();
+    }
+
+    fn clear_session_state(&mut self) {
+        self.session = GameSession::new(crate::world::World::new(), crate::physics::Vec3::new(8.5, 88.0, 8.5));
+        self.hud.hotbar = vec![None; 9];
+        self.hud.window = None;
+        self.hud.chat_lines.clear(); self.hud.chat_suggestions.clear(); self.hud.chat_input.clear();
+        self.hud.chat_scroll = 0; self.hud.target_block = None; self.hud.mining_fraction = 0.0;
+        self.hud.selected_slot = 0; self.shift_held = false; self.left_down = false;
+        self.mining_target = None; self.mining_pending_break = None;
+        self.invalidate_chat_suggestions();
+    }
+
+    fn cancel_pending_connection(&mut self) {
+        if let Some(mut pending) = self.pending_connection.take() {
+            if let Some(cancel) = pending.cancel.take() { let _ = cancel.send(()); }
+            self.retired_threads.push(pending.worker);
+        }
+        self.reap_retired_threads();
+    }
+
+    fn disconnect_to_server_list(&mut self) {
+        if !self.set_application_state(crate::renderer::session_state::ApplicationState::Disconnecting) { return; }
+        self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
+        self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
+        self.hud.server_feedback = "DISCONNECTED".into();
+        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
+        self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+    }
+
+    fn connect_to_server_list_selection(&mut self) {
+        let address = self.hud.selected_server.and_then(|index| self.hud.servers.servers.get(index))
+            .map(|server| server.address.clone())
+            .or_else(|| self.hud.screen_manager.text_value(1).map(str::to_owned));
+        let Some(address) = address else { self.hud.server_feedback = "SELECT OR ENTER A SERVER ADDRESS".into(); return; };
+        let (host, port) = match crate::renderer::servers::parse_address(&address) {
+            Ok(address) => address,
+            Err(error) => { self.hud.server_feedback = format!("INVALID ADDRESS: {error}"); return; }
+        };
+        if !self.set_application_state(crate::renderer::session_state::ApplicationState::Connecting) { return; }
+        self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
+        self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
+        self.hud.server_feedback = format!("CONNECTING TO {host}:{port}");
+        self.pending_connection = Some(start_connection_worker(host, port, self.player_name.clone(), self.online));
+    }
+
+    fn cancel_connection_to_server_list(&mut self) {
+        self.cancel_pending_connection(); self.hud.server_feedback = "CONNECTION CANCELLED".into();
+        if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
+            self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+        }
+    }
+
+    fn close_server_list_screen(&mut self) {
+        let next = if self.net_thread.is_some() && !self.stop_net.load(Ordering::Acquire) {
+            crate::renderer::session_state::ApplicationState::Playing
+        } else { crate::renderer::session_state::ApplicationState::Title };
+        self.set_application_state(next);
+    }
+
+    fn poll_connection_result(&mut self) {
+        self.reap_retired_threads();
+        let result = match self.pending_connection.as_ref() {
+            Some(pending) => match pending.result.try_recv() {
+                Ok(result) => Some(result), Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+            }, None => None,
+        };
+        let Some(result) = result else { return };
+        if let Some(pending) = self.pending_connection.take() { self.retired_threads.push(pending.worker); }
+        match result {
+            ConnectionResult::Failed(error) => {
+                self.hud.server_feedback = format!("CONNECT FAILED: {error}");
+                if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
+                    self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
+                }
+            }
+            ConnectionResult::Connected(connection) => {
+                if self.app_state != crate::renderer::session_state::ApplicationState::Connecting {
+                    connection.stop.store(true, Ordering::Release); self.retired_threads.push(connection.net_thread); return;
+                }
+                self.session = connection.session; self.stop_net = connection.stop;
+                self.net_packets = connection.packets; self.chunks_streamed = connection.chunks;
+                self.net_thread = Some(connection.net_thread);
+                self.hud.paused = false; self.hud.menu_page = 0; self.hud.menu_index = 0;
+                self.hud.server_feedback = "CONNECTED".into();
+                self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Pause);
+                self.set_application_state(crate::renderer::session_state::ApplicationState::Playing);
+                self.toggle_grab();
+            }
+        }
+    }
+
     fn invalidate_chat_suggestions(&mut self) {
         self.chat_suggestion_index = None;
         self.chat_suggestion_pending = false;
@@ -1818,10 +2022,18 @@ impl ApplicationHandler for PlayApp {
                             } else if button == winit::event::MouseButton::Left {
                                 self.hud.screen_manager.pointer_down(self.cursor);
                                 if self.hud.menu_page == 2 {
-                                    activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
-                                    if index == 6 { elwt.exit(); }
+                                    match index {
+                                        5 => self.connect_to_server_list_selection(),
+                                        6 => self.disconnect_to_server_list(),
+                                        7 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
+                                        _ => {
+                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
+                                            if index == 7 { self.close_server_list_screen(); }
+                                        }
+                                    }
                                 } else {
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if self.hud.menu_page == 2 { self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList); }
                                     if resume { self.toggle_grab(); }
                                     if quit { elwt.exit(); }
                                 }
@@ -1964,10 +2176,14 @@ impl ApplicationHandler for PlayApp {
                             }
                             PhysicalKey::Code(KeyCode::Backspace) => self.hud.screen_manager.backspace(),
                             PhysicalKey::Code(KeyCode::Escape) => {
-                                if self.hud.menu_page != 0 {
+                                if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
+                                    self.cancel_connection_to_server_list();
+                                } else if self.hud.menu_page != 0 {
+                                    let was_server_list = self.hud.menu_page == 2;
                                     self.hud.menu_page = 0;
                                     self.hud.menu_index = 0;
                                     self.hud.screen_manager.pop();
+                                    if was_server_list { self.close_server_list_screen(); }
                                 } else {
                                     self.hud.paused = false;
                                     self.hud.menu_index = 0;
@@ -1984,10 +2200,18 @@ impl ApplicationHandler for PlayApp {
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
                                 if self.hud.menu_page == 2 {
                                     let index = self.hud.menu_index;
-                                    activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
-                                    if index == 6 { elwt.exit(); }
+                                    match index {
+                                        5 => self.connect_to_server_list_selection(),
+                                        6 => self.disconnect_to_server_list(),
+                                        7 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
+                                        _ => {
+                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
+                                            if index == 7 { self.close_server_list_screen(); }
+                                        }
+                                    }
                                 } else {
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if self.hud.menu_page == 2 { self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList); }
                                     if resume { self.toggle_grab(); }
                                     if quit { elwt.exit(); }
                                 }
@@ -2167,6 +2391,7 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        self.poll_connection_result();
         self.sync_inventory_hud();
         let ping_feedback = self.server_ping_result.lock().ok().and_then(|mut result| result.take());
         if let Some(feedback) = ping_feedback { self.hud.server_feedback = feedback; }
@@ -2417,7 +2642,9 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn exiting(&mut self, _elwt: &ActiveEventLoop) {
-        self.stop_net.store(true, Ordering::Relaxed);
+        self.cancel_pending_connection();
+        self.stop_current_network();
+        self.join_retired_threads();
         // E123 诊断：`MC_LIGHT_DEBUG=1` 打印相机所在列的方块与光照，
         // 用来解释"垂直向下看一片黑"到底是几何缺失还是 tint≈0。
         if std::env::var("MC_LIGHT_DEBUG").is_ok() {
@@ -2539,6 +2766,10 @@ pub fn run_windowed(
     cfg: PlayConfig,
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
+    chunks_streamed: Arc<std::sync::atomic::AtomicU64>,
+    net_thread: JoinHandle<()>,
+    player_name: String,
+    online: bool,
 ) -> Result<RunStats, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
     let options_path = options_path();
@@ -2546,6 +2777,9 @@ pub fn run_windowed(
     let servers = crate::renderer::servers::ServerList::load(&crate::renderer::servers::server_list_path(&options_path));
     let mut app = PlayApp {
         session,
+        app_state: crate::renderer::session_state::ApplicationState::Playing,
+        player_name,
+        online,
         cfg,
         state: None,
         mouse_grabbed: false,
@@ -2629,8 +2863,12 @@ pub fn run_windowed(
         options,
         options_path,
         server_ping_result: Arc::new(Mutex::new(None)),
+        pending_connection: None,
+        retired_threads: Vec::new(),
         stop_net,
         net_packets,
+        chunks_streamed,
+        net_thread: Some(net_thread),
     };
     event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
     Ok(app.stats)

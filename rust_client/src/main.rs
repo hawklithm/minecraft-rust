@@ -159,7 +159,7 @@ fn run_play(
     let stop = Arc::new(AtomicBool::new(false));
     let net_packets = Arc::new(AtomicU64::new(0));
     let chunks_streamed = Arc::new(AtomicU64::new(0));
-    mc_client::game::spawn_net_thread(
+    let net_thread = mc_client::game::spawn_net_thread(
         live,
         session.net_state(),
         session.world.clone(),
@@ -205,7 +205,16 @@ fn run_play(
                 .unwrap_or_else(|_| Path::new("work/c4_render.png").to_path_buf()),
         ),
     };
-    match mc_client::renderer::window::run_windowed(session, cfg, stop.clone(), net_packets.clone()) {
+    match mc_client::renderer::window::run_windowed(
+        session,
+        cfg,
+        stop.clone(),
+        net_packets.clone(),
+        chunks_streamed.clone(),
+        net_thread,
+        name.to_owned(),
+        online,
+    ) {
         Ok(stats) => {
             println!("gpu                    : {}", stats.gpu_name);
             println!("frames presented       : {}", stats.frames_presented);

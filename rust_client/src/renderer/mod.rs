@@ -16,4 +16,5 @@ pub mod hud;
 pub mod screens;
 pub mod options;
 pub mod servers;
+pub mod session_state;
 pub mod window;
