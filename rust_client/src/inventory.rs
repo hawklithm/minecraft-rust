@@ -29,6 +29,12 @@ pub const INPUT_PICKUP: u32 = 0;
 pub const INPUT_QUICK_MOVE: u32 = 1;
 pub const INPUT_SWAP: u32 = 2;
 
+/// Map a hovered-slot number-key action to the `SWAP` packet button. Number
+/// keys 1..9 address player hotbar slots 0..8 in `AbstractContainerMenu`.
+pub fn container_hotbar_swap_button(hotbar_slot: usize) -> Option<i8> {
+    (hotbar_slot < 9).then_some(hotbar_slot as i8)
+}
+
 /// `DataComponents.DAMAGE` component id (`data_components.rs`).
 pub const COMPONENT_DAMAGE: u32 = 3;
 
@@ -783,6 +789,15 @@ mod tests {
             assert_eq!(window.container_slots(), expected, "menu type {menu_type}");
             assert_eq!(window.slots.len(), expected + 36, "menu type {menu_type}");
         }
+    }
+
+    #[test]
+    fn number_key_swap_buttons_address_only_the_nine_hotbar_slots() {
+        for slot in 0..9 {
+            assert_eq!(container_hotbar_swap_button(slot), Some(slot as i8));
+        }
+        assert_eq!(container_hotbar_swap_button(9), None);
+        assert_eq!(container_hotbar_swap_button(usize::MAX), None);
     }
 
     #[test]

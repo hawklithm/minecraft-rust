@@ -1198,10 +1198,10 @@ impl PlayApp {
 
     /// E68: route a mouse click inside the container window to SB 17.
     ///
-    /// Left = PICKUP (button 0), right = PICKUP (button 1, one item), shift =
-    /// QUICK_MOVE. Vanilla's SWAP (number key while hovering) is left out —
-    /// see ledger E68 boundaries. The carried stack the client sends is its own
-    /// copy; the server re-syncs with CB 19 right after the click.
+    /// Left/right mouse clicks send PICKUP; Shift+left sends QUICK_MOVE.
+    /// Number-key SWAP is handled by `handle_window_hotbar_swap`. Other menu
+    /// click modes remain incomplete. The server re-syncs menu contents after
+    /// each click, so this client does not mutate its slot snapshot optimistically.
     fn handle_window_click(&mut self, button: winit::event::MouseButton) {
         let Some((extent_w, extent_h)) = self
             .state
@@ -1232,6 +1232,42 @@ impl PlayApp {
             button_num,
             input,
             carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count, damage: s.damage }),
+        );
+        self.session.queue_packet(17, payload);
+    }
+
+    /// Vanilla number-key action over a slot: swap it with the corresponding
+    /// hotbar item instead of changing the selected hotbar slot.
+    fn handle_window_hotbar_swap(&mut self, hotbar_slot: usize) {
+        let Some(button) = crate::inventory::container_hotbar_swap_button(hotbar_slot) else {
+            return;
+        };
+        let Some((extent_w, extent_h)) = self
+            .state
+            .as_ref()
+            .map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height))
+        else {
+            return;
+        };
+        let (cid, state_id, target, carried) = {
+            let inv = match self.session.inventory.lock() {
+                Ok(inv) => inv,
+                Err(_) => return,
+            };
+            let Some(window) = inv.window.as_ref() else { return };
+            let layout = crate::inventory::WindowLayout::new(window, (extent_w, extent_h));
+            let Some(slot) = layout.slot_at(self.cursor.0, self.cursor.1) else {
+                return;
+            };
+            (window.container_id, window.state_id, slot, window.carried)
+        };
+        let payload = crate::inventory::encode_click(
+            cid,
+            state_id,
+            target,
+            button,
+            crate::inventory::INPUT_SWAP,
+            carried,
         );
         self.session.queue_packet(17, payload);
     }
@@ -2008,6 +2044,29 @@ impl ApplicationHandler for PlayApp {
                             return;
                         }
                         _ => {}
+                    }
+                }
+                if pressed {
+                    let hotbar_slot = match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Digit1) => Some(0),
+                        PhysicalKey::Code(KeyCode::Digit2) => Some(1),
+                        PhysicalKey::Code(KeyCode::Digit3) => Some(2),
+                        PhysicalKey::Code(KeyCode::Digit4) => Some(3),
+                        PhysicalKey::Code(KeyCode::Digit5) => Some(4),
+                        PhysicalKey::Code(KeyCode::Digit6) => Some(5),
+                        PhysicalKey::Code(KeyCode::Digit7) => Some(6),
+                        PhysicalKey::Code(KeyCode::Digit8) => Some(7),
+                        PhysicalKey::Code(KeyCode::Digit9) => Some(8),
+                        _ => None,
+                    };
+                    if let Some(hotbar_slot) = hotbar_slot {
+                        let window_open = self.session.inventory.lock()
+                            .map(|inventory| inventory.window.is_some())
+                            .unwrap_or(false);
+                        if window_open {
+                            self.handle_window_hotbar_swap(hotbar_slot);
+                            return;
+                        }
                     }
                 }
                 let inp = &mut self.session.input;
