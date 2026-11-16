@@ -108,6 +108,8 @@ pub struct GameSession {
     pub inventory: Arc<Mutex<crate::inventory::InventoryState>>,
     /// E69: the block being broken (CB 6 `block_destruction` broadcasts).
     pub mining: Arc<Mutex<crate::mining::MiningState>>,
+    /// Decoded inbound chat history shared with the net thread and HUD.
+    pub chat: Arc<Mutex<crate::chat::ChatHistory>>,
     pub ticks: u64,
 }
 
@@ -171,6 +173,7 @@ impl GameSession {
             entities_dirty: Arc::new(AtomicBool::new(false)),
             inventory: Arc::new(Mutex::new(crate::inventory::InventoryState::default())),
             mining: Arc::new(Mutex::new(crate::mining::MiningState::default())),
+            chat: Arc::new(Mutex::new(crate::chat::ChatHistory::default())),
             ticks: 0,
         }
     }
@@ -263,6 +266,7 @@ pub fn spawn_net_thread(
     entities_dirty: Arc<AtomicBool>,
     inventory: Arc<Mutex<crate::inventory::InventoryState>>,
     mining: Arc<Mutex<crate::mining::MiningState>>,
+    chat: Arc<Mutex<crate::chat::ChatHistory>>,
     stop: Arc<AtomicBool>,
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
@@ -308,6 +312,9 @@ pub fn spawn_net_thread(
                             dirty.store(true, Ordering::Relaxed);
                         }
                         GameEvent::Packet { id, payload } => match id {
+                            CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
+                                chat.lock().unwrap().receive(id, &payload);
+                            }
                             // CB 9 block_update: mutate the decoded chunk and
                             // request a full remesh (S1 digging / S2 fluids /
                             // S4 explosions / S5 POWER changes).

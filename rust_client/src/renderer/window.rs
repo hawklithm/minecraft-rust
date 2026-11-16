@@ -1065,6 +1065,9 @@ impl PlayApp {
         self.hud.hotbar = hotbar;
         self.hud.selected_slot = selected;
         self.session.selected_slot = selected;
+        self.hud.chat_lines = self.session.chat.lock()
+            .map(|chat| chat.lines().into_iter().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect())
+            .unwrap_or_default();
         // The cursor only matters while a window is open; keeping it constant
         // otherwise avoids a HUD re-upload on every mouse move.
         self.hud.cursor = if panel.is_some() { self.cursor } else { (0.0, 0.0) };
@@ -1625,10 +1628,6 @@ impl ApplicationHandler for PlayApp {
                                         salt,
                                     ) {
                                         self.session.queue_packet(packet, payload);
-                                        self.hud.chat_lines.push(self.hud.chat_input.clone());
-                                        if self.hud.chat_lines.len() > 16 {
-                                            self.hud.chat_lines.remove(0);
-                                        }
                                     }
                                 }
                                 self.hud.chat_input.clear();

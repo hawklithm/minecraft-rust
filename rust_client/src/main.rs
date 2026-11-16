@@ -168,6 +168,7 @@ fn run_play(
         session.entities_dirty.clone(),
         session.inventory.clone(),
         session.mining.clone(),
+        session.chat.clone(),
         stop.clone(),
         net_packets.clone(),
         chunks_streamed.clone(),

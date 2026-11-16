@@ -2,14 +2,515 @@
 
 use crate::packet_ids::{SB_CHAT, SB_CHAT_COMMAND};
 
+use std::collections::{HashSet, VecDeque};
+
+const CB_DELETE_CHAT: u32 = crate::packet_ids::CB_DELETE_CHAT;
+const CB_DISGUISED_CHAT: u32 = crate::packet_ids::CB_DISGUISED_CHAT;
+const CB_COMMAND_SUGGESTIONS: u32 = crate::packet_ids::CB_COMMAND_SUGGESTIONS;
+const CB_PLAYER_CHAT: u32 = crate::packet_ids::CB_PLAYER_CHAT;
+const CB_SYSTEM_CHAT: u32 = crate::packet_ids::CB_SYSTEM_CHAT;
+const CHAT_HISTORY_LIMIT: usize = 100;
+const MESSAGE_SIGNATURE_CACHE: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub text: String,
+    pub overlay: bool,
+    pub source: ChatSource,
+    pub message_id: u64,
+    signature: Option<[u8; 256]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatSource {
+    Player([u8; 16]),
+    System,
+    Disguised,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSuggestion {
+    pub text: String,
+    pub tooltip: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSuggestions {
+    pub transaction_id: u32,
+    pub start: u32,
+    pub length: u32,
+    pub entries: Vec<CommandSuggestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MessageKey {
+    Player([u8; 16], u32),
+    Local(ChatSource, u64),
+}
+
+#[derive(Debug)]
+pub struct ChatHistory {
+    entries: VecDeque<ChatMessage>,
+    keys: HashSet<MessageKey>,
+    signatures: [Option<[u8; 256]>; MESSAGE_SIGNATURE_CACHE],
+    next_local_id: u64,
+    pub suggestions: Option<CommandSuggestions>,
+}
+
+impl Default for ChatHistory {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            keys: HashSet::new(),
+            signatures: std::array::from_fn(|_| None),
+            next_local_id: 0,
+            suggestions: None,
+        }
+    }
+}
+
+impl ChatHistory {
+    pub fn entries(&self) -> &VecDeque<ChatMessage> {
+        &self.entries
+    }
+    pub fn lines(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect()
+    }
+
+    pub fn receive(&mut self, packet_id: u32, payload: &[u8]) -> bool {
+        let mut r = ChatReader::new(payload);
+        match packet_id {
+            CB_SYSTEM_CHAT => {
+                let Some(text) = r.component() else {
+                    return false;
+                };
+                let Some(overlay) = r.byte() else {
+                    return false;
+                };
+                let id = self.local_id();
+                self.insert(
+                    ChatMessage {
+                        text,
+                        overlay: overlay != 0,
+                        source: ChatSource::System,
+                        message_id: id,
+                        signature: None,
+                    },
+                    MessageKey::Local(ChatSource::System, id),
+                );
+                true
+            }
+            CB_DISGUISED_CHAT => {
+                let Some(text) = r.component() else {
+                    return false;
+                };
+                let id = self.local_id();
+                self.insert(
+                    ChatMessage {
+                        text,
+                        overlay: false,
+                        source: ChatSource::Disguised,
+                        message_id: id,
+                        signature: None,
+                    },
+                    MessageKey::Local(ChatSource::Disguised, id),
+                );
+                true
+            }
+            CB_PLAYER_CHAT => self.receive_player(&mut r),
+            CB_DELETE_CHAT => self.receive_delete(&mut r),
+            CB_COMMAND_SUGGESTIONS => self.receive_suggestions(&mut r),
+            _ => false,
+        }
+    }
+
+    fn receive_player(&mut self, r: &mut ChatReader<'_>) -> bool {
+        let Some(_global_index) = r.varint() else {
+            return false;
+        };
+        let Some(uuid) = r.take(16) else { return false };
+        let mut sender = [0u8; 16];
+        sender.copy_from_slice(uuid);
+        let Some(message_id) = r.varint() else {
+            return false;
+        };
+        let key = MessageKey::Player(sender, message_id);
+        let signature = match r.byte() {
+            Some(0) => None,
+            Some(1) => {
+                let Some(bytes) = r.take(256) else {
+                    return false;
+                };
+                let mut sig = [0; 256];
+                sig.copy_from_slice(bytes);
+                Some(sig)
+            }
+            _ => return false,
+        };
+        let Some(signed_text) = r.string() else {
+            return false;
+        };
+        if r.take(16).is_none() {
+            return false;
+        } // timestamp + salt
+        let Some(count) = r.varint() else {
+            return false;
+        };
+        if count > 20 {
+            return false;
+        }
+        let mut last_seen = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let Some(packed_id) = r.varint() else {
+                return false;
+            };
+            if packed_id == 0 {
+                let Some(bytes) = r.take(256) else {
+                    return false;
+                };
+                let mut sig = [0; 256];
+                sig.copy_from_slice(bytes);
+                last_seen.push(sig);
+            } else if let Some(Some(sig)) = self.signatures.get((packed_id - 1) as usize) {
+                last_seen.push(*sig);
+            } else {
+                return false;
+            }
+        }
+        let unsigned = match r.byte() {
+            Some(0) => None,
+            Some(1) => match r.component() {
+                Some(v) => Some(v),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let Some(filter) = r.varint() else {
+            return false;
+        };
+        let bits = if filter == 2 {
+            let Some(n) = r.varint() else { return false };
+            if n > 1024 {
+                return false;
+            };
+            let Some(b) = r.take(n as usize) else {
+                return false;
+            };
+            b.to_vec()
+        } else {
+            Vec::new()
+        };
+        if filter > 2 {
+            return false;
+        }
+        self.push_signatures(last_seen, signature);
+        if filter == 1 {
+            return true;
+        }
+        let mut text = unsigned.unwrap_or(signed_text);
+        if filter == 2 {
+            text = apply_filter_mask(&text, &bits);
+        }
+        self.insert(
+            ChatMessage {
+                text,
+                overlay: false,
+                source: ChatSource::Player(sender),
+                message_id: message_id as u64,
+                signature,
+            },
+            key,
+        );
+        true
+    }
+
+    fn receive_delete(&mut self, r: &mut ChatReader<'_>) -> bool {
+        let Some(id) = r.varint() else { return false };
+        let sig = if id == 0 {
+            let Some(bytes) = r.take(256) else {
+                return false;
+            };
+            let mut s = [0; 256];
+            s.copy_from_slice(bytes);
+            s
+        } else if let Some(Some(s)) = self.signatures.get((id - 1) as usize) {
+            *s
+        } else {
+            return false;
+        };
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|m| m.signature.as_ref() == Some(&sig))
+        {
+            if let Some(old) = self.entries.remove(i) {
+                if let ChatSource::Player(uuid) = old.source {
+                    self.keys
+                        .remove(&MessageKey::Player(uuid, old.message_id as u32));
+                }
+            }
+        }
+        true
+    }
+
+    fn receive_suggestions(&mut self, r: &mut ChatReader<'_>) -> bool {
+        let Some(transaction_id) = r.varint() else {
+            return false;
+        };
+        let Some(start) = r.varint() else {
+            return false;
+        };
+        let Some(length) = r.varint() else {
+            return false;
+        };
+        let Some(count) = r.varint() else {
+            return false;
+        };
+        if count > 256 {
+            return false;
+        };
+        let mut entries = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let Some(text) = r.string() else { return false };
+            let tooltip = match r.byte() {
+                Some(0) => None,
+                Some(1) => match r.component() {
+                    Some(v) => Some(v),
+                    None => return false,
+                },
+                _ => return false,
+            };
+            entries.push(CommandSuggestion { text, tooltip });
+        }
+        self.suggestions = Some(CommandSuggestions {
+            transaction_id,
+            start,
+            length,
+            entries,
+        });
+        true
+    }
+
+    fn local_id(&mut self) -> u64 {
+        let id = self.next_local_id;
+        self.next_local_id = self.next_local_id.wrapping_add(1);
+        id
+    }
+    fn insert(&mut self, message: ChatMessage, key: MessageKey) {
+        if !self.keys.insert(key) {
+            return;
+        }
+        self.entries.push_back(message);
+        while self.entries.len() > CHAT_HISTORY_LIMIT {
+            if let Some(old) = self.entries.pop_front() {
+                match old.source {
+                    ChatSource::Player(uuid) => {
+                        self.keys
+                            .remove(&MessageKey::Player(uuid, old.message_id as u32));
+                    }
+                    source => {
+                        self.keys.remove(&MessageKey::Local(source, old.message_id));
+                    }
+                }
+            }
+        }
+    }
+    fn push_signatures(&mut self, last_seen: Vec<[u8; 256]>, current: Option<[u8; 256]>) {
+        let mut queue: VecDeque<[u8; 256]> = last_seen.into();
+        if let Some(sig) = current {
+            queue.push_back(sig);
+        }
+        let retained: HashSet<[u8; 256]> = queue.iter().copied().collect();
+        for slot in &mut self.signatures {
+            let old = slot.take();
+            *slot = queue.pop_back();
+            if let Some(old) = old {
+                if !retained.contains(&old) {
+                    queue.push_front(old);
+                }
+            }
+        }
+    }
+}
+
+fn apply_filter_mask(text: &str, bits: &[u8]) -> String {
+    let mut offset = 0usize;
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        let masked = (offset..offset + width)
+            .any(|i| bits.get(i / 8).map_or(false, |b| b & (1 << (i % 8)) != 0));
+        out.push(if masked { '#' } else { ch });
+        offset += width;
+    }
+    out
+}
+
+struct ChatReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+impl<'a> ChatReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.offset.checked_add(n)?;
+        let out = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        Some(out)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        Some(*self.take(1)?.first()?)
+    }
+    fn varint(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in (0..35).step_by(7) {
+            let b = self.byte()?;
+            value |= ((b & 127) as u32).checked_shl(shift)?;
+            if b & 128 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    fn string(&mut self) -> Option<String> {
+        let n = self.varint()? as usize;
+        if n > 1_048_576 {
+            return None;
+        };
+        Some(std::str::from_utf8(self.take(n)?).ok()?.to_owned())
+    }
+    fn nbt_string(&mut self) -> Option<String> {
+        let n = u16::from_be_bytes(self.take(2)?.try_into().ok()?) as usize;
+        Some(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
+    fn component(&mut self) -> Option<String> {
+        let kind = self.byte()?;
+        self.component_payload(kind, 0)
+    }
+    fn component_payload(&mut self, kind: u8, depth: u8) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        match kind {
+            8 => self.nbt_string(),
+            9 => {
+                let elem = self.byte()?;
+                let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                if !(0..=4096).contains(&n) {
+                    return None;
+                }
+                let mut s = String::new();
+                for _ in 0..n {
+                    s.push_str(&self.component_payload(elem, depth + 1)?)
+                }
+                Some(s)
+            }
+            10 => {
+                let (mut text, mut fallback, mut translate, mut extra) =
+                    (None, None, None, String::new());
+                loop {
+                    let t = self.byte()?;
+                    if t == 0 {
+                        break;
+                    }
+                    let name = self.nbt_string()?;
+                    match (name.as_str(), t) {
+                        ("text", 8) | ("keybind", 8) | ("selector", 8) => {
+                            text = Some(self.nbt_string()?)
+                        }
+                        ("fallback", 8) => fallback = Some(self.nbt_string()?),
+                        ("translate", 8) => translate = Some(self.nbt_string()?),
+                        ("extra", 9) | ("with", 9) => {
+                            let elem = self.byte()?;
+                            let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                            if !(0..=4096).contains(&n) {
+                                return None;
+                            }
+                            for _ in 0..n {
+                                extra.push_str(&self.component_payload(elem, depth + 1)?)
+                            }
+                        }
+                        (_, other) => self.skip(other, depth + 1)?,
+                    }
+                }
+                let mut s = text.or(fallback).or(translate).unwrap_or_default();
+                s.push_str(&extra);
+                Some(s)
+            }
+            other => {
+                self.skip(other, depth + 1)?;
+                Some(String::new())
+            }
+        }
+    }
+    fn skip(&mut self, t: u8, d: u8) -> Option<()> {
+        if d > 32 {
+            return None;
+        }
+        match t {
+            0 => {}
+            1 => {
+                self.take(1)?;
+            }
+            2 => {
+                self.take(2)?;
+            }
+            3 | 5 => {
+                self.take(4)?;
+            }
+            4 | 6 => {
+                self.take(8)?;
+            }
+            7 => {
+                let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                if !(0..=1_048_576).contains(&n) {
+                    return None;
+                }
+                self.take(n as usize)?;
+            }
+            8 => {
+                self.nbt_string()?;
+            }
+            9 => {
+                let e = self.byte()?;
+                let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                if !(0..=4096).contains(&n) {
+                    return None;
+                }
+                for _ in 0..n {
+                    self.skip(e, d + 1)?;
+                }
+            }
+            10 => loop {
+                let e = self.byte()?;
+                if e == 0 {
+                    break;
+                }
+                self.nbt_string()?;
+                self.skip(e, d + 1)?;
+            },
+            11 | 12 => {
+                let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                if !(0..=1_048_576).contains(&n) {
+                    return None;
+                }
+                self.take((n as usize).checked_mul(if t == 11 { 4 } else { 8 })?)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
 /// Encode a submitted chat line. Plain messages use the unsigned 26.3 chat
 /// packet with an empty LastSeenMessages update; slash-prefixed input uses the
 /// unsigned chat-command packet (without the leading slash).
-pub fn encode_submission(
-    input: &str,
-    timestamp_millis: i64,
-    salt: i64,
-) -> Option<(u32, Vec<u8>)> {
+pub fn encode_submission(input: &str, timestamp_millis: i64, salt: i64) -> Option<(u32, Vec<u8>)> {
     if input.trim().is_empty() || input.chars().count() > 256 {
         return None;
     }
@@ -56,17 +557,28 @@ mod tests {
     #[test]
     fn plain_unicode_chat_matches_vanilla_26_3_unsigned_layout() {
         let text = "你好 Minecraft 🌱";
-        let (packet, payload) = encode_submission(text, 1_800_000_123_456, 0x1122_3344_5566_7788).unwrap();
+        let (packet, payload) =
+            encode_submission(text, 1_800_000_123_456, 0x1122_3344_5566_7788).unwrap();
         assert_eq!(packet, SB_CHAT);
         let mut offset = 0;
         assert_eq!(read_string(&payload, &mut offset), text);
-        assert_eq!(i64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap()), 1_800_000_123_456);
+        assert_eq!(
+            i64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap()),
+            1_800_000_123_456
+        );
         offset += 8;
-        assert_eq!(i64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(
+            i64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
         offset += 8;
         assert_eq!(payload[offset], 0, "unsigned messages carry no signature");
         offset += 1;
-        assert_eq!(read_varint(&payload, &mut offset), 0, "empty last-seen offset");
+        assert_eq!(
+            read_varint(&payload, &mut offset),
+            0,
+            "empty last-seen offset"
+        );
         assert_eq!(&payload[offset..offset + 20], &[0; 20]);
         offset += 20;
         assert_eq!(payload[offset], 0, "empty last-seen checksum");
@@ -88,5 +600,87 @@ mod tests {
         assert!(encode_submission("   ", 0, 0).is_none());
         assert!(encode_submission("/", 0, 0).is_none());
         assert!(encode_submission(&"界".repeat(257), 0, 0).is_none());
+    }
+
+    fn nbt_string(value: &str, out: &mut Vec<u8>) {
+        out.push(8);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn player_packet(sender: [u8; 16], index: u32, signature: [u8; 256], text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::protocol::write_varint(&mut out, 0);
+        out.extend_from_slice(&sender);
+        crate::protocol::write_varint(&mut out, index);
+        out.push(1);
+        out.extend_from_slice(&signature);
+        write_string(&mut out, text);
+        out.extend_from_slice(&0i64.to_be_bytes());
+        out.extend_from_slice(&0i64.to_be_bytes());
+        crate::protocol::write_varint(&mut out, 0);
+        out.push(0);
+        crate::protocol::write_varint(&mut out, 0);
+        out
+    }
+
+    #[test]
+    fn decodes_system_disguised_and_command_suggestion_packets() {
+        let mut history = ChatHistory::default();
+        let mut system = Vec::new();
+        nbt_string("action bar", &mut system);
+        system.push(1);
+        assert!(history.receive(CB_SYSTEM_CHAT, &system));
+        assert!(history.entries()[0].overlay);
+        let mut disguised = Vec::new();
+        nbt_string("server message", &mut disguised);
+        assert!(history.receive(CB_DISGUISED_CHAT, &disguised));
+        assert_eq!(history.lines(), ["action bar", "server message"]);
+
+        let mut suggestions = Vec::new();
+        crate::protocol::write_varint(&mut suggestions, 19);
+        crate::protocol::write_varint(&mut suggestions, 1);
+        crate::protocol::write_varint(&mut suggestions, 3);
+        crate::protocol::write_varint(&mut suggestions, 2);
+        write_string(&mut suggestions, "help");
+        suggestions.push(0);
+        write_string(&mut suggestions, "hello");
+        suggestions.push(1);
+        nbt_string("greeting", &mut suggestions);
+        assert!(history.receive(CB_COMMAND_SUGGESTIONS, &suggestions));
+        let parsed = history.suggestions.as_ref().unwrap();
+        assert_eq!(
+            (parsed.transaction_id, parsed.start, parsed.length),
+            (19, 1, 3)
+        );
+        assert_eq!(parsed.entries[1].tooltip.as_deref(), Some("greeting"));
+    }
+
+    #[test]
+    fn player_chat_deduplicates_and_delete_resolves_cached_signature() {
+        let mut history = ChatHistory::default();
+        let signature = [0x5au8; 256];
+        let packet = player_packet([0xabu8; 16], 7, signature, "hello");
+        assert!(history.receive(CB_PLAYER_CHAT, &packet));
+        assert!(history.receive(CB_PLAYER_CHAT, &packet));
+        assert_eq!(history.lines(), ["hello"]);
+        let mut delete = Vec::new();
+        crate::protocol::write_varint(&mut delete, 1);
+        assert!(history.receive(CB_DELETE_CHAT, &delete));
+        assert!(history.entries().is_empty());
+        assert!(history.receive(CB_PLAYER_CHAT, &packet));
+        assert_eq!(history.lines(), ["hello"]);
+    }
+
+    #[test]
+    fn player_chat_filter_mask_respects_utf16_offsets_without_invalid_unicode() {
+        let mut packet = player_packet([2; 16], 1, [1; 256], "a🌱b");
+        packet.pop();
+        crate::protocol::write_varint(&mut packet, 2);
+        crate::protocol::write_varint(&mut packet, 1);
+        packet.push(0b0000_0010);
+        let mut history = ChatHistory::default();
+        assert!(history.receive(CB_PLAYER_CHAT, &packet));
+        assert_eq!(history.lines(), ["a#b"]);
     }
 }
