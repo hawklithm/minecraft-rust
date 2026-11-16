@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 pub const DEFAULT_PORT: u16 = 25565;
 
@@ -111,6 +114,114 @@ pub fn server_list_path(options_path: &Path) -> PathBuf {
     options_path.with_file_name("servers.json")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPingStatus {
+    pub description: String,
+    pub version_name: Option<String>,
+    pub version_protocol: Option<i64>,
+    pub players_online: Option<i64>,
+    pub players_max: Option<i64>,
+    pub latency_ms: u64,
+}
+
+/// Query the 26.3 status protocol, including the echo ping used for latency.
+/// `host` must already be normalized by [`parse_address`].
+pub async fn ping_server(host: &str, port: u16, timeout: Duration) -> Result<ServerPingStatus, String> {
+    tokio::time::timeout(timeout, ping_server_inner(host, port)).await
+        .map_err(|_| format!("status ping timed out after {} ms", timeout.as_millis()))?
+}
+
+async fn ping_server_inner(host: &str, port: u16) -> Result<ServerPingStatus, String> {
+    let mut stream = TcpStream::connect((host, port)).await.map_err(|e| format!("connect: {e}"))?;
+    let mut handshake = Vec::new();
+    crate::protocol::write_varint(&mut handshake, 777);
+    crate::protocol::write_string(&mut handshake, host);
+    handshake.extend_from_slice(&port.to_be_bytes());
+    crate::protocol::write_varint(&mut handshake, 1); // STATUS intention
+    stream.write_all(&crate::protocol::frame(0, &handshake)).await.map_err(|e| format!("send handshake: {e}"))?;
+    stream.write_all(&crate::protocol::frame(0, &[])).await.map_err(|e| format!("send status request: {e}"))?;
+
+    let (status_id, payload) = read_status_packet(&mut stream).await?;
+    if status_id != 0 { return Err(format!("expected status response packet 0, got {status_id}")); }
+    let mut offset = 0;
+    let json_text = read_protocol_string(&payload, &mut offset)?;
+    let json: serde_json::Value = serde_json::from_str(&json_text).map_err(|e| format!("invalid status JSON: {e}"))?;
+    let description = component_text(json.get("description").unwrap_or(&serde_json::Value::Null));
+    let version = json.get("version");
+    let players = json.get("players");
+
+    let started = Instant::now();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    stream.write_all(&crate::protocol::frame(1, &nonce.to_be_bytes())).await.map_err(|e| format!("send ping: {e}"))?;
+    let (pong_id, pong) = read_status_packet(&mut stream).await?;
+    if pong_id != 1 || pong.as_slice() != nonce.to_be_bytes() {
+        return Err("status ping received an invalid pong".into());
+    }
+    Ok(ServerPingStatus {
+        description,
+        version_name: version.and_then(|v| v.get("name")).and_then(serde_json::Value::as_str).map(str::to_owned),
+        version_protocol: version.and_then(|v| v.get("protocol")).and_then(serde_json::Value::as_i64),
+        players_online: players.and_then(|v| v.get("online")).and_then(serde_json::Value::as_i64),
+        players_max: players.and_then(|v| v.get("max")).and_then(serde_json::Value::as_i64),
+        latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    })
+}
+
+async fn read_status_packet(stream: &mut TcpStream) -> Result<(u32, Vec<u8>), String> {
+    let length = read_async_varint(stream).await? as usize;
+    if length == 0 || length > 2 * 1024 * 1024 { return Err(format!("invalid status packet length {length}")); }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.map_err(|e| format!("read status packet: {e}"))?;
+    let mut offset = 0;
+    let id = read_slice_varint(&body, &mut offset)?;
+    Ok((id, body[offset..].to_vec()))
+}
+
+async fn read_async_varint(stream: &mut TcpStream) -> Result<u32, String> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = stream.read_u8().await.map_err(|e| format!("read status length: {e}"))?;
+        value |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 { return Ok(value); }
+    }
+    Err("status packet length varint exceeds 5 bytes".into())
+}
+
+fn read_slice_varint(bytes: &[u8], offset: &mut usize) -> Result<u32, String> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*offset).ok_or_else(|| "truncated status packet id".to_owned())?;
+        *offset += 1;
+        value |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 { return Ok(value); }
+    }
+    Err("status packet id varint exceeds 5 bytes".into())
+}
+
+fn read_protocol_string(bytes: &[u8], offset: &mut usize) -> Result<String, String> {
+    let len = read_slice_varint(bytes, offset)? as usize;
+    let end = offset.checked_add(len).ok_or_else(|| "status string length overflow".to_owned())?;
+    let text = std::str::from_utf8(bytes.get(*offset..end).ok_or_else(|| "truncated status JSON string".to_owned())?)
+        .map_err(|e| format!("status JSON is not UTF-8: {e}"))?;
+    *offset = end;
+    Ok(text.to_owned())
+}
+
+fn component_text(component: &serde_json::Value) -> String {
+    match component {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(object) => {
+            let mut text = object.get("text").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+            if let Some(extra) = object.get("extra").and_then(serde_json::Value::as_array) {
+                for part in extra { text.push_str(&component_text(part)); }
+            }
+            text
+        }
+        serde_json::Value::Array(parts) => parts.iter().map(component_text).collect(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +267,33 @@ mod tests {
         list.save(&path).unwrap();
         assert_eq!(ServerList::load(&path).servers[0].address, "localhost");
         let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn status_ping_reads_metadata_and_verifies_pong() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (id, _handshake) = read_status_packet(&mut stream).await.unwrap();
+            assert_eq!(id, 0);
+            let (id, request) = read_status_packet(&mut stream).await.unwrap();
+            assert_eq!(id, 0);
+            assert!(request.is_empty());
+            let mut json = Vec::new();
+            crate::protocol::write_string(&mut json, r#"{"description":{"text":"Hello","extra":[" world"]},"version":{"name":"26.3","protocol":777},"players":{"online":2,"max":20}}"#);
+            stream.write_all(&crate::protocol::frame(0, &json)).await.unwrap();
+            let (id, payload) = read_status_packet(&mut stream).await.unwrap();
+            assert_eq!(id, 1);
+            stream.write_all(&crate::protocol::frame(1, &payload)).await.unwrap();
+        });
+        let result = ping_server("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(result.description, "Hello world");
+        assert_eq!(result.version_name.as_deref(), Some("26.3"));
+        assert_eq!(result.version_protocol, Some(777));
+        assert_eq!(result.players_online, Some(2));
+        assert_eq!(result.players_max, Some(20));
     }
 }
