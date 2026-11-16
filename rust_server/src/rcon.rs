@@ -6,8 +6,26 @@
 use crate::server::ServerState;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn trace_event(enabled: bool, connection_id: u64, started: Instant, stage: &str, detail: &str) {
+    if enabled {
+        eprintln!(
+            "RCON_TRACE pid={} connection_id={} thread={:?} elapsed_ms={} stage={} {}",
+            std::process::id(),
+            connection_id,
+            std::thread::current().id(),
+            started.elapsed().as_secs_f64() * 1000.0,
+            stage,
+            detail
+        );
+    }
+}
 
 const SERVERDATA_AUTH: i32 = 3;
 const SERVERDATA_EXECCOMMAND: i32 = 2;
@@ -32,6 +50,7 @@ pub async fn serve_rcon(state: Arc<ServerState>) {
         return;
     }
     let listener = listener.unwrap();
+    let trace_enabled = std::env::var("MC_RCON_SERVER_TRACE").map(|v| v == "1").unwrap_or(false);
     eprintln!("RCON running on {}:{}", "0.0.0.0", port);
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -39,7 +58,12 @@ pub async fn serve_rcon(state: Arc<ServerState>) {
         }
         match listener.accept().await {
             Ok((stream, addr)) => {
-                tokio::spawn(handle_client(state.clone(), stream, addr, password.clone()));
+                let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                let started = Instant::now();
+                trace_event(trace_enabled, connection_id, started, "accept", &format!("peer={}", addr));
+                tokio::spawn(handle_client(
+                    state.clone(), stream, addr, password.clone(), connection_id, started, trace_enabled,
+                ));
             }
             Err(e) => {
                 eprintln!("rcon accept: {}", e);
@@ -53,14 +77,27 @@ async fn handle_client(
     stream: TcpStream,
     addr: SocketAddr,
     password: String,
+    connection_id: u64,
+    started: Instant,
+    trace_enabled: bool,
 ) {
     let mut stream = stream;
     let mut authed = false;
     loop {
+        trace_event(trace_enabled, connection_id, started, "read_start", "");
         let (id, typ, payload) = match read_packet(&mut stream).await {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(_) => break,
+            Ok(Some(p)) => {
+                trace_event(trace_enabled, connection_id, started, "read_complete", &format!("request_id={} type={} payload_len={}", p.0, p.1, p.2.len()));
+                p
+            }
+            Ok(None) => {
+                trace_event(trace_enabled, connection_id, started, "close", "reason=eof");
+                break;
+            }
+            Err(e) => {
+                trace_event(trace_enabled, connection_id, started, "close", &format!("reason=read_error error={}", e));
+                break;
+            }
         };
         let mut resp: Option<(i32, i32, String)> = None;
         match typ {
@@ -68,23 +105,30 @@ async fn handle_client(
                 let pw = String::from_utf8_lossy(strip_trailing_nul(&payload)).into_owned();
                 if pw == password {
                     authed = true;
+                    trace_event(trace_enabled, connection_id, started, "auth_verified", &format!("request_id={} outcome=accepted", id));
                     resp = Some((SERVERDATA_AUTH_RESPONSE, id, String::new()));
                 } else {
+                    trace_event(trace_enabled, connection_id, started, "auth_verified", &format!("request_id={} outcome=rejected", id));
                     resp = Some((SERVERDATA_AUTH_FAILURE, id, String::new()));
                 }
             }
             SERVERDATA_EXECCOMMAND if authed => {
                 let cmd = String::from_utf8_lossy(strip_trailing_nul(&payload)).into_owned();
-                eprintln!("[{}] {}", addr, cmd);
+                trace_event(trace_enabled, connection_id, started, "command_start", &format!("request_id={} peer={}", id, addr));
                 let out = crate::connection::run_command(&state, &cmd);
                 resp = Some((SERVERDATA_RESPONSE_VALUE, id, out));
             }
-            _ => {}
+            _ => {
+                trace_event(trace_enabled, connection_id, started, "request_rejected", &format!("request_id={} type={} authenticated={}", id, typ, authed));
+            }
         }
         if let Some((rty, rid, body)) = resp {
-            if write_packet(&mut stream, rid, rty, &body).await.is_err() {
+            trace_event(trace_enabled, connection_id, started, "write_start", &format!("request_id={} response_type={} response_len={}", rid, rty, body.len()));
+            if let Err(e) = write_packet(&mut stream, rid, rty, &body).await {
+                trace_event(trace_enabled, connection_id, started, "write_done", &format!("request_id={} outcome=error error={}", rid, e));
                 break;
             }
+            trace_event(trace_enabled, connection_id, started, "write_done", &format!("request_id={} outcome=ok", rid));
         }
     }
 }
