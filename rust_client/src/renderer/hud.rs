@@ -422,6 +422,8 @@ pub struct HudState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowPanel {
     pub title: String,
+    /// 26.3 `MenuType` registry id used to select vanilla slot geometry.
+    pub menu_type: u32,
     /// Container slots (27 for a chest, 5 for a hopper).
     pub container_slots: usize,
     /// Menu slots in wire order (container… then the 36 player slots).
@@ -854,7 +856,7 @@ fn draw_window(
     panel: &WindowPanel,
     cursor: (f32, f32),
 ) {
-    let layout = crate::inventory::WindowLayout::for_panel(panel.container_slots, (w, h));
+    let layout = crate::inventory::WindowLayout::for_menu(panel.menu_type, panel.container_slots, (w, h));
     let p = layout.panel;
     push_quad(out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.20], w, h);
     push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);

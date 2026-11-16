@@ -102,11 +102,16 @@ pub struct Window {
 impl Window {
     /// `container slots` at the front of the menu (27 for a chest, 5 hopper).
     pub fn container_slots(&self) -> usize {
-        // `generic_9x3` = 27 slots; `hopper` = 5. Anything else falls back to
-        // `len - 36` so a future menu still lays out sanely.
+        // Registry ids from 26.3 MenuType. Menus that append the standard
+        // player inventory have a fixed container section; preserve the
+        // payload-derived fallback for other menus.
         match self.menu_type {
-            2 => 27,
+            0..=5 => 9 * (self.menu_type as usize + 1),
+            6 | 7 => 9,
+            12 => 10, // Crafting: result + 3x3 grid
+            14 => 3,  // Furnace: input, fuel, result
             16 => 5,
+            19 => 3,  // Merchant: two inputs + result
             _ => self.slots.len().saturating_sub(36),
         }
     }
@@ -206,7 +211,10 @@ impl InventoryState {
 
     pub fn open_window(&mut self, container_id: u32, menu_type: u32, title: String) {
         let slots = match menu_type {
-            2 => 27 + 36,
+            0..=5 => 9 * (menu_type as usize + 1) + 36,
+            6 | 7 => 9 + 36,
+            12 => 10 + 36,
+            14 | 19 => 3 + 36,
             16 => 5 + 36,
             _ => 36,
         };
@@ -432,79 +440,123 @@ pub const WINDOW_HOTBAR_GAP: f32 = 12.0;
 
 impl WindowLayout {
     pub fn new(window: &Window, screen: (u32, u32)) -> Self {
-        Self::for_panel(window.container_slots(), screen)
+        Self::for_menu(window.menu_type, window.container_slots(), screen)
     }
 
-    /// Layout from just the container slot count (the HUD keeps its own
-    /// snapshot and must produce pixel-identical geometry).
+    /// Layout using the menu-specific slot coordinates from the 26.3 client.
+    /// The server menu index is retained as the layout slot id, so pointer hit
+    /// testing and the packet's slot field always share the same mapping.
+    pub fn for_menu(menu_type: u32, container: usize, screen: (u32, u32)) -> Self {
+        let mut positions = Vec::<(i16, f32, f32)>::with_capacity(container + 36);
+        let mut add = |slot: usize, x: f32, y: f32| {
+            positions.push((slot as i16, x, y));
+        };
+
+        let player_top = match menu_type {
+            16 => 51.0, // HopperMenu.addStandardInventorySlots
+            0..=5 => 18.0 + (container / 9) as f32 * 18.0 + 13.0,
+            _ => 84.0, // CraftingMenu / AbstractFurnaceMenu
+        };
+
+        match menu_type {
+            12 => {
+                add(0, 124.0, 35.0); // result
+                for row in 0..3 {
+                    for col in 0..3 {
+                        add(1 + row * 3 + col, 30.0 + col as f32 * 18.0, 17.0 + row as f32 * 18.0);
+                    }
+                }
+            }
+            14 => {
+                add(0, 56.0, 17.0);
+                add(1, 56.0, 53.0);
+                add(2, 116.0, 35.0);
+            }
+            16 => {
+                for col in 0..5 {
+                    add(col, 44.0 + col as f32 * 18.0, 20.0);
+                }
+            }
+            19 => {
+                add(0, 136.0, 37.0);
+                add(1, 162.0, 37.0);
+                add(2, 220.0, 37.0);
+            }
+            _ => {
+                for slot in 0..container {
+                    let row = slot / 9;
+                    let col = slot % 9;
+                    add(slot, 8.0 + col as f32 * 18.0, 18.0 + row as f32 * 18.0);
+                }
+            }
+        }
+        let player_x = if menu_type == 19 { 108.0 } else { 8.0 };
+        let main_y = player_top;
+        for k in 0..27usize {
+            add(container + k, player_x + (k % 9) as f32 * 18.0, main_y + (k / 9) as f32 * 18.0);
+        }
+        for k in 0..9usize {
+            add(container + 27 + k, player_x + k as f32 * 18.0, player_top + 58.0);
+        }
+        Self::from_vanilla_positions(positions, screen)
+    }
+
+    /// Layout from just the container slot count for older HUD snapshots.
     pub fn for_panel(container: usize, screen: (u32, u32)) -> Self {
-        let pitch = WINDOW_SLOT_PX + WINDOW_SLOT_GAP;
-        let rows = container.div_ceil(9);
-        let cols = 9usize;
-        let grid_w = cols as f32 * WINDOW_SLOT_PX + (cols as f32 - 1.0) * WINDOW_SLOT_GAP;
-        let grid_h = rows as f32 * WINDOW_SLOT_PX + (rows.saturating_sub(1)) as f32 * WINDOW_SLOT_GAP;
-        let player_h = 3.0 * WINDOW_SLOT_PX + 2.0 * WINDOW_SLOT_GAP;
-        let hotbar_h = WINDOW_SLOT_PX;
+        Self::for_menu(2, container, screen)
+    }
+
+    fn from_vanilla_positions(positions: Vec<(i16, f32, f32)>, screen: (u32, u32)) -> Self {
+        let scale = WINDOW_SLOT_PX / 18.0;
         let pad = 10.0;
         let title_h = 20.0;
-        let panel_w = grid_w + pad * 2.0;
-        let panel_h = title_h + grid_h + WINDOW_HOTBAR_GAP + player_h + WINDOW_SLOT_GAP
-            + hotbar_h + pad * 2.0;
+        let min_x = positions.iter().map(|(_, x, _)| *x).fold(f32::INFINITY, f32::min);
+        let max_x = positions.iter().map(|(_, x, _)| *x).fold(f32::NEG_INFINITY, f32::max) + 18.0;
+        let min_y = positions.iter().map(|(_, _, y)| *y).fold(f32::INFINITY, f32::min);
+        let max_y = positions.iter().map(|(_, _, y)| *y).fold(f32::NEG_INFINITY, f32::max) + 18.0;
+        let content_w = (max_x - min_x) * scale;
+        let content_h = (max_y - min_y) * scale;
         let panel = Rect {
-            x: (screen.0 as f32 - panel_w) / 2.0,
-            y: (screen.1 as f32 - panel_h) / 2.0,
-            w: panel_w,
-            h: panel_h,
+            x: (screen.0 as f32 - content_w - pad * 2.0) / 2.0,
+            y: (screen.1 as f32 - content_h - title_h - pad * 2.0) / 2.0,
+            w: content_w + pad * 2.0,
+            h: content_h + title_h + pad * 2.0,
         };
-        let mut slots = Vec::with_capacity(container + 36);
-        let grid_x = panel.x + pad;
-        let grid_y = panel.y + pad + title_h;
-        // Container grid: 9 per row (a hopper's 5 slots stay on the left).
-        for i in 0..container {
-            let r = i / cols;
-            let c = i % cols;
-            slots.push((
-                i as i16,
-                Rect {
-                    x: grid_x + c as f32 * pitch,
-                    y: grid_y + r as f32 * pitch,
-                    w: WINDOW_SLOT_PX,
-                    h: WINDOW_SLOT_PX,
-                },
-            ));
-        }
-        // Player main inventory (3×9) then the hotbar.
-        let player_y = grid_y + grid_h + WINDOW_HOTBAR_GAP;
-        for k in 0..27usize {
-            let r = k / cols;
-            let c = k % cols;
-            slots.push((
-                (container + k) as i16,
-                Rect {
-                    x: grid_x + c as f32 * pitch,
-                    y: player_y + r as f32 * pitch,
-                    w: WINDOW_SLOT_PX,
-                    h: WINDOW_SLOT_PX,
-                },
-            ));
-        }
-        let hotbar_y = player_y + player_h + WINDOW_SLOT_GAP;
-        for k in 0..9usize {
-            slots.push((
-                (container + 27 + k) as i16,
-                Rect {
-                    x: grid_x + k as f32 * pitch,
-                    y: hotbar_y,
-                    w: WINDOW_SLOT_PX,
-                    h: WINDOW_SLOT_PX,
-                },
-            ));
-        }
+        let origin_x = panel.x + pad - min_x * scale;
+        let origin_y = panel.y + pad + title_h - min_y * scale;
+        let slots = positions.into_iter().map(|(slot, x, y)| (slot, Rect {
+            x: origin_x + x * scale,
+            y: origin_y + y * scale,
+            w: WINDOW_SLOT_PX,
+            h: WINDOW_SLOT_PX,
+        })).collect();
         WindowLayout {
             panel,
             slots,
-            title: Rect { x: grid_x, y: panel.y + pad, w: grid_w, h: title_h },
+            title: Rect { x: panel.x + pad, y: panel.y + pad, w: content_w, h: title_h },
         }
+    }
+
+    /// Vanilla `InventoryMenu` (the player E screen) slot order and geometry.
+    pub fn player_inventory(screen: (u32, u32)) -> Self {
+        let mut positions = Vec::with_capacity(PLAYER_MENU_SLOTS);
+        positions.push((0i16, 154.0, 28.0)); // crafting result
+        for row in 0..2 {
+            for col in 0..2 {
+                positions.push(((1 + row * 2 + col) as i16, 98.0 + col as f32 * 18.0, 18.0 + row as f32 * 18.0));
+            }
+        }
+        for i in 0..4 {
+            positions.push(((5 + i) as i16, 8.0, 8.0 + i as f32 * 18.0)); // armor
+        }
+        for k in 0..27usize {
+            positions.push(((9 + k) as i16, 8.0 + (k % 9) as f32 * 18.0, 84.0 + (k / 9) as f32 * 18.0));
+        }
+        for k in 0..9usize {
+            positions.push(((36 + k) as i16, 8.0 + k as f32 * 18.0, 142.0));
+        }
+        positions.push((45i16, 77.0, 62.0)); // offhand
+        Self::from_vanilla_positions(positions, screen)
     }
 
     /// Menu slot under the cursor.
@@ -720,6 +772,57 @@ mod tests {
         let layout = WindowLayout::new(w, (1280, 720));
         assert_eq!(layout.slots.len(), 41);
         assert_eq!(layout.slots[5].0, 5, "first player slot follows the container");
+    }
+
+    #[test]
+    fn menu_type_slot_counts_match_26_3_registry_menus() {
+        for (menu_type, expected) in [(0, 9), (1, 18), (2, 27), (5, 54), (6, 9), (7, 9), (12, 10), (14, 3), (16, 5), (19, 3)] {
+            let mut inv = InventoryState::default();
+            inv.open_window(1, menu_type, "menu".into());
+            let window = inv.window.as_ref().unwrap();
+            assert_eq!(window.container_slots(), expected, "menu type {menu_type}");
+            assert_eq!(window.slots.len(), expected + 36, "menu type {menu_type}");
+        }
+    }
+
+    #[test]
+    fn crafting_and_furnace_use_vanilla_slot_geometry_and_indices() {
+        let crafting = WindowLayout::for_menu(12, 10, (1280, 720));
+        assert_eq!(crafting.slots.len(), 46);
+        let at = |layout: &WindowLayout, slot| layout.slots.iter().find(|(s, _)| *s == slot).unwrap().1;
+        let result = at(&crafting, 0);
+        let input00 = at(&crafting, 1);
+        let input10 = at(&crafting, 2);
+        let input01 = at(&crafting, 4);
+        assert!((result.x - input00.x - (94.0 * WINDOW_SLOT_PX / 18.0)).abs() < 0.01);
+        assert!((input10.x - input00.x - WINDOW_SLOT_PX).abs() < 0.01);
+        assert!((input01.y - input00.y - WINDOW_SLOT_PX).abs() < 0.01);
+
+        let furnace = WindowLayout::for_menu(14, 3, (1280, 720));
+        let input = at(&furnace, 0);
+        let fuel = at(&furnace, 1);
+        let output = at(&furnace, 2);
+        assert!((fuel.y - input.y - 2.0 * WINDOW_SLOT_PX).abs() < 0.01);
+        assert!((output.x - input.x - (60.0 * WINDOW_SLOT_PX / 18.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn vanilla_menu_layouts_hit_test_every_server_slot() {
+        for screen in [(1280, 720), (854, 480)] {
+            for (menu_type, container) in [(2, 27), (12, 10), (14, 3), (16, 5), (19, 3)] {
+                let layout = WindowLayout::for_menu(menu_type, container, screen);
+                assert_eq!(layout.slots.len(), container + 36, "menu type {menu_type}");
+                for (slot, rect) in &layout.slots {
+                    assert_eq!(layout.slot_at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), Some(*slot), "menu {menu_type}, slot {slot}");
+                }
+                assert_eq!(layout.slot_at(2.0, 2.0), None);
+            }
+            let player = WindowLayout::player_inventory(screen);
+            assert_eq!(player.slots.len(), PLAYER_MENU_SLOTS);
+            for (slot, rect) in &player.slots {
+                assert_eq!(player.slot_at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), Some(*slot), "player slot {slot}");
+            }
+        }
     }
 
     #[test]

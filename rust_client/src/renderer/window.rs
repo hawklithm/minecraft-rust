@@ -1249,6 +1249,7 @@ impl PlayApp {
                 .collect();
             let panel = inv.window.as_ref().map(|w| WindowPanel {
                 title: w.title.clone(),
+                menu_type: w.menu_type,
                 container_slots: w.container_slots(),
                 slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count, s.damage))).collect(),
                 carried: w.carried.map(|s| (s.item, s.count, s.damage)),
