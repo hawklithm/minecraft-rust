@@ -13,5 +13,6 @@ pub mod shapes;
 pub mod skip;
 pub mod frame;
 pub mod hud;
+pub mod screens;
 pub mod options;
 pub mod window;

@@ -1,0 +1,236 @@
+//! Reusable screen and widget state for the in-game menus.
+//!
+//! This module owns input semantics (focus, navigation, hit testing, slider
+//! capture and text editing). Rendering remains in `hud.rs` so widgets can be
+//! migrated without changing the Vulkan HUD pipeline in one step.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenId {
+    Pause,
+    Options,
+    Servers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn contains(self, point: (f32, f32)) -> bool {
+        point.0 >= self.x && point.0 <= self.x + self.width
+            && point.1 >= self.y && point.1 <= self.y + self.height
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WidgetKind {
+    Button,
+    Slider { min: f32, max: f32, value: f32 },
+    TextField { value: String, max_chars: usize },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Widget {
+    pub id: usize,
+    pub bounds: Rect,
+    pub enabled: bool,
+    pub kind: WidgetKind,
+}
+
+impl Widget {
+    pub fn button(id: usize, bounds: Rect) -> Self {
+        Self { id, bounds, enabled: true, kind: WidgetKind::Button }
+    }
+
+    pub fn slider(id: usize, bounds: Rect, min: f32, max: f32, value: f32) -> Self {
+        Self { id, bounds, enabled: true, kind: WidgetKind::Slider { min, max, value } }
+    }
+
+    pub fn text_field(id: usize, bounds: Rect, value: impl Into<String>, max_chars: usize) -> Self {
+        Self { id, bounds, enabled: true, kind: WidgetKind::TextField { value: value.into(), max_chars } }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetAction {
+    Activate(usize),
+    Submit(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenManager {
+    stack: Vec<ScreenId>,
+    widgets: Vec<Widget>,
+    focus: Option<usize>,
+    hover: Option<usize>,
+    captured_slider: Option<usize>,
+    window_focused: bool,
+}
+
+impl Default for ScreenManager {
+    fn default() -> Self {
+        Self { stack: vec![ScreenId::Pause], widgets: Vec::new(), focus: None,
+            hover: None, captured_slider: None, window_focused: true }
+    }
+}
+
+impl ScreenManager {
+    pub fn current(&self) -> ScreenId { *self.stack.last().unwrap_or(&ScreenId::Pause) }
+    pub fn depth(&self) -> usize { self.stack.len() }
+    pub fn focus(&self) -> Option<usize> { self.focus }
+    pub fn hover(&self) -> Option<usize> { self.hover }
+    pub fn widgets(&self) -> &[Widget] { &self.widgets }
+
+    pub fn set_widgets(&mut self, widgets: Vec<Widget>) {
+        self.widgets = widgets;
+        if !self.focus.is_some_and(|id| self.focusable(id)) { self.focus = None; }
+        if !self.hover.is_some_and(|id| self.widget(id).is_some()) { self.hover = None; }
+        if !self.captured_slider.is_some_and(|id| self.widget(id).is_some()) { self.captured_slider = None; }
+    }
+
+    pub fn push(&mut self, screen: ScreenId) {
+        self.stack.push(screen);
+        self.focus = None;
+        self.hover = None;
+        self.captured_slider = None;
+    }
+
+    pub fn pop(&mut self) -> Option<ScreenId> {
+        if self.stack.len() <= 1 { return None; }
+        self.focus = None;
+        self.hover = None;
+        self.captured_slider = None;
+        self.stack.pop()
+    }
+
+    pub fn pointer_move(&mut self, point: (f32, f32)) {
+        self.hover = self.widgets.iter().find(|w| w.enabled && w.bounds.contains(point)).map(|w| w.id);
+        if let Some(id) = self.captured_slider { self.set_slider_from_pointer(id, point.0); }
+    }
+
+    pub fn pointer_down(&mut self, point: (f32, f32)) -> Option<WidgetAction> {
+        if !self.window_focused { return None; }
+        self.pointer_move(point);
+        let id = self.hover?;
+        self.focus = Some(id);
+        match self.widget(id).map(|w| &w.kind) {
+            Some(WidgetKind::Button) => Some(WidgetAction::Activate(id)),
+            Some(WidgetKind::Slider { .. }) => {
+                self.captured_slider = Some(id);
+                self.set_slider_from_pointer(id, point.0);
+                None
+            }
+            Some(WidgetKind::TextField { .. }) => None,
+            None => None,
+        }
+    }
+
+    pub fn pointer_up(&mut self) { self.captured_slider = None; }
+
+    pub fn focus_next(&mut self, reverse: bool) {
+        let ids: Vec<usize> = self.widgets.iter().filter(|w| w.enabled).map(|w| w.id).collect();
+        if ids.is_empty() { self.focus = None; return; }
+        let current = self.focus.and_then(|id| ids.iter().position(|candidate| *candidate == id));
+        let index = match (current, reverse) {
+            (Some(0), true) => ids.len() - 1,
+            (Some(i), true) => i - 1,
+            (Some(i), false) => (i + 1) % ids.len(),
+            (None, true) => ids.len() - 1,
+            (None, false) => 0,
+        };
+        self.focus = Some(ids[index]);
+    }
+
+    pub fn activate_focused(&self) -> Option<WidgetAction> {
+        let id = self.focus?;
+        match self.widget(id).map(|w| &w.kind) {
+            Some(WidgetKind::Button) => Some(WidgetAction::Activate(id)),
+            Some(WidgetKind::TextField { .. }) => Some(WidgetAction::Submit(id)),
+            _ => None,
+        }
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        let Some(id) = self.focus else { return };
+        let Some(widget) = self.widgets.iter_mut().find(|w| w.id == id && w.enabled) else { return };
+        if let WidgetKind::TextField { value, max_chars } = &mut widget.kind {
+            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                if value.chars().count() >= *max_chars { break; }
+                value.push(ch);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let Some(id) = self.focus else { return };
+        if let Some(Widget { kind: WidgetKind::TextField { value, .. }, .. }) = self.widgets.iter_mut().find(|w| w.id == id && w.enabled) {
+            value.pop();
+        }
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if !focused { self.captured_slider = None; self.hover = None; }
+    }
+
+    fn widget(&self, id: usize) -> Option<&Widget> { self.widgets.iter().find(|w| w.id == id) }
+    fn focusable(&self, id: usize) -> bool { self.widget(id).is_some_and(|w| w.enabled) }
+
+    fn set_slider_from_pointer(&mut self, id: usize, x: f32) {
+        let Some(widget) = self.widgets.iter_mut().find(|w| w.id == id && w.enabled) else { return };
+        if let WidgetKind::Slider { min, max, value } = &mut widget.kind {
+            let width = widget.bounds.width.max(f32::EPSILON);
+            let t = ((x - widget.bounds.x) / width).clamp(0.0, 1.0);
+            *value = *min + (*max - *min) * t;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect { Rect { x, y, width, height } }
+
+    #[test]
+    fn stack_push_and_back_restore_parent_screen() {
+        let mut ui = ScreenManager::default();
+        ui.push(ScreenId::Options);
+        assert_eq!(ui.current(), ScreenId::Options);
+        assert_eq!(ui.depth(), 2);
+        assert_eq!(ui.pop(), Some(ScreenId::Options));
+        assert_eq!(ui.current(), ScreenId::Pause);
+        assert_eq!(ui.pop(), None);
+    }
+
+    #[test]
+    fn pointer_hit_test_button_and_keyboard_focus_activate_widgets() {
+        let mut ui = ScreenManager::default();
+        ui.set_widgets(vec![Widget::button(4, rect(10.0, 10.0, 40.0, 20.0)), Widget::button(8, rect(60.0, 10.0, 40.0, 20.0))]);
+        assert_eq!(ui.pointer_down((20.0, 15.0)), Some(WidgetAction::Activate(4)));
+        ui.focus_next(false);
+        assert_eq!(ui.focus(), Some(8));
+        assert_eq!(ui.activate_focused(), Some(WidgetAction::Activate(8)));
+    }
+
+    #[test]
+    fn slider_drag_text_input_and_focus_loss_are_stateful() {
+        let mut ui = ScreenManager::default();
+        ui.set_widgets(vec![Widget::slider(1, rect(0.0, 0.0, 100.0, 10.0), 30.0, 110.0, 70.0), Widget::text_field(2, rect(0.0, 20.0, 100.0, 20.0), "", 5)]);
+        ui.pointer_down((100.0, 5.0));
+        assert!(matches!(ui.widgets()[0].kind, WidgetKind::Slider { value: 110.0, .. }));
+        ui.pointer_move((50.0, 5.0));
+        assert!(matches!(ui.widgets()[0].kind, WidgetKind::Slider { value: 70.0, .. }));
+        ui.pointer_up();
+        ui.pointer_down((10.0, 25.0));
+        ui.insert_text("ab\ncdef");
+        ui.backspace();
+        assert!(matches!(&ui.widgets()[1].kind, WidgetKind::TextField { value, .. } if value == "abcd"));
+        ui.set_window_focused(false);
+        assert_eq!(ui.pointer_down((10.0, 25.0)), None);
+    }
+}
