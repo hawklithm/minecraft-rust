@@ -542,7 +542,54 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                 touch(menu_slot, &mut changed);
             }
         }
-        // CLONE / THROW / QUICK_CRAFT / PICKUP_ALL are parsed but not applied.
+        INPUT_PICKUP_ALL => {
+            // `AbstractContainerMenu.canTakeItemForPickAll` is false for the
+            // merchant screen. Vanilla only starts collection when the clicked
+            // slot is empty (the second click of a double-click sequence).
+            if view.kind == MenuKind::Merchant
+                || !(0..view.kind.total_slots() as i16).contains(&click.slot)
+                || !view.get(click.slot).is_empty()
+                || carried.is_empty()
+                || !(0..=1).contains(&click.button)
+            {
+                return changed;
+            }
+            let total = view.kind.total_slots() as i16;
+            let mut candidates: Vec<i16> = (0..total).collect();
+            if click.button == 1 {
+                candidates.reverse();
+            }
+            for full_stack_pass in [false, true] {
+                for slot in &candidates {
+                    if carried.count >= DEFAULT_MAX_STACK_SIZE {
+                        break;
+                    }
+                    let stack = view.get(*slot);
+                    if stack.is_empty() || stack.item != carried.item {
+                        continue;
+                    }
+                    if !full_stack_pass && stack.count == DEFAULT_MAX_STACK_SIZE {
+                        continue;
+                    }
+                    let amount = stack.count.min(DEFAULT_MAX_STACK_SIZE - carried.count);
+                    if amount == 0 {
+                        continue;
+                    }
+                    let remaining = stack.count - amount;
+                    view.set(
+                        *slot,
+                        if remaining == 0 {
+                            Stack::EMPTY
+                        } else {
+                            Stack::of(stack.item.unwrap_or(0), remaining)
+                        },
+                    );
+                    touch(*slot, &mut changed);
+                    carried.count += amount;
+                }
+            }
+        }
+        // CLONE / THROW / QUICK_CRAFT are parsed but not applied yet.
         _ => {}
     }
     changed
@@ -737,6 +784,65 @@ mod tests {
         assert_eq!(container[0], ItemStack { item: 11, count: 5 });
         assert_eq!(inv.slot(0), Stack::of(7, 2));
         assert_eq!(changed, vec![0, 32], "hopper: hotbar 0 is menu slot 32");
+    }
+
+    #[test]
+    fn pickup_all_collects_partial_then_full_stacks_without_losing_items() {
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        container[0] = ItemStack { item: 5, count: 64 };
+        container[1] = ItemStack { item: 5, count: 16 };
+        inv.set_slot(9, Stack::of(5, 10));
+        let mut carried = Stack::of(5, 10);
+        let changed = click(
+            kind,
+            &mut container,
+            &mut inv,
+            &mut carried,
+            &pickup(2, 0, INPUT_PICKUP_ALL),
+        );
+        assert_eq!(carried, Stack::of(5, 64));
+        assert_eq!(container[0], ItemStack { item: 5, count: 36 });
+        assert_eq!(container[1], ItemStack { item: 0, count: 0 });
+        assert_eq!(inv.slot(9), Stack::EMPTY);
+        assert_eq!(changed, vec![1, 27, 0]);
+        let total = carried.count + container.iter().map(|s| s.count).sum::<u32>()
+            + (0..36).map(|slot| inv.slot(slot).count).sum::<u32>();
+        assert_eq!(total, 100, "item conservation across menu and player inventory");
+    }
+
+    #[test]
+    fn pickup_all_respects_reverse_direction_and_merchant_gate() {
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        container[0] = ItemStack { item: 5, count: 30 };
+        container[26] = ItemStack { item: 5, count: 30 };
+        let mut carried = Stack::of(5, 10);
+        let changed = click(
+            kind,
+            &mut container,
+            &mut inv,
+            &mut carried,
+            &pickup(1, 1, INPUT_PICKUP_ALL),
+        );
+        assert_eq!(carried, Stack::of(5, 64));
+        assert_eq!(container[26].count, 0, "reverse scan consumes the last container slot first");
+        assert_eq!(container[0].count, 6, "then takes only the remaining capacity");
+        assert_eq!(changed, vec![26, 0]);
+
+        let kind = MenuKind::Merchant;
+        let (mut merchant, mut inventory) = chest_view(kind);
+        merchant[0] = ItemStack { item: 5, count: 4 };
+        let mut carried = Stack::of(5, 10);
+        assert!(click(
+            kind,
+            &mut merchant,
+            &mut inventory,
+            &mut carried,
+            &pickup(2, 0, INPUT_PICKUP_ALL),
+        ).is_empty());
+        assert_eq!(merchant[0].count, 4);
+        assert_eq!(carried, Stack::of(5, 10));
     }
 
     #[test]
