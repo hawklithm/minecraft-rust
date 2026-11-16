@@ -2382,6 +2382,7 @@ impl BlockWorld {
             pos,
             state_id: 1,
             carried: crate::inventory::Stack::EMPTY,
+            last_synced_slots: None,
         });
         id
     }
@@ -2402,6 +2403,7 @@ impl BlockWorld {
             pos: (villager as i32, 0, 0),
             state_id: 1,
             carried: crate::inventory::Stack::EMPTY,
+            last_synced_slots: None,
         });
         self.trading_with.insert(key, villager);
         // E136: the RESULT slot preview follows the remembered selection.
@@ -2422,26 +2424,67 @@ impl BlockWorld {
 
     /// The content packet body
 /// for an open menu (CB 19).
-    pub fn menu_content_payload(&self, key: u64) -> Option<Vec<u8>> {
-        let menu = self.menus.get(&key)?;
+    pub fn menu_content_payload(&mut self, key: u64) -> Option<Vec<u8>> {
+        let (kind, pos, container_id, state_id, carried) = {
+            let menu = self.menus.get(&key)?;
+            (menu.kind, menu.pos, menu.container_id, menu.state_id, menu.carried)
+        };
         // E136: the merchant window reads the villager's `MerchantContainer`
         // (there is no block entity behind it).
-        let container = if menu.kind == crate::containers::MenuKind::Merchant {
+        let container = if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots
-                .get(&(menu.pos.0 as u32))
+                .get(&(pos.0 as u32))
                 .cloned()
                 .unwrap_or_default()
         } else {
-            self.block_entities.slots_of(menu.pos).unwrap_or_default()
+            self.block_entities.slots_of(pos).unwrap_or_default()
         };
         let inv = self.inventories.get(&key).cloned().unwrap_or_default();
-        let stacks = crate::containers::menu_content(menu.kind, &container, &inv);
-        Some(crate::inventory::encode_set_content(
-            menu.container_id,
-            menu.state_id,
-            &stacks,
-            &menu.carried,
-        ))
+        let stacks = crate::containers::menu_content(kind, &container, &inv);
+        let payload = crate::inventory::encode_set_content(container_id, state_id, &stacks, &carried);
+        if let Some(menu) = self.menus.get_mut(&key) {
+            menu.last_synced_slots = Some(stacks);
+        }
+        Some(payload)
+    }
+
+    /// `AbstractContainerMenu.broadcastChanges`: find slot changes since the
+    /// last state sent to this connection. Another player can mutate a shared
+    /// chest without touching this connection's menu handler.
+    pub fn take_menu_slot_changes(&mut self, key: u64) -> Vec<(u32, i32, i16, crate::inventory::Stack)> {
+        let (kind, pos, container_id, previous) = match self.menus.get(&key) {
+            Some(menu) => (menu.kind, menu.pos, menu.container_id, menu.last_synced_slots.clone()),
+            None => return Vec::new(),
+        };
+        let Some(previous) = previous else { return Vec::new() };
+        let container = if kind == crate::containers::MenuKind::Merchant {
+            self.merchant_slots.get(&(pos.0 as u32)).cloned().unwrap_or_default()
+        } else {
+            self.block_entities.slots_of(pos).unwrap_or_default()
+        };
+        let inv = self.inventories.get(&key).cloned().unwrap_or_default();
+        let current = crate::containers::menu_content(kind, &container, &inv);
+        let changed: Vec<(i16, crate::inventory::Stack)> = current
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(slot, stack)| {
+                (previous.get(slot).copied() != Some(stack)).then_some((slot as i16, stack))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Vec::new();
+        }
+
+        let mut updates = Vec::with_capacity(changed.len());
+        if let Some(menu) = self.menus.get_mut(&key) {
+            for (slot, stack) in changed {
+                menu.state_id = menu.state_id.wrapping_add(1);
+                updates.push((container_id, menu.state_id, slot, stack));
+            }
+            menu.last_synced_slots = Some(current);
+        }
+        updates
     }
 
     /// Apply one `container_click` to the open

@@ -346,6 +346,9 @@ pub struct OpenMenu {
     pub state_id: i32,
     /// `AbstractContainerMenu.getCarried()`.
     pub carried: Stack,
+    /// Last menu-slot snapshot sent to this connection. Used by the per-tick
+    /// broadcastChanges path when another player mutates a shared container.
+    pub last_synced_slots: Option<Vec<Stack>>,
 }
 
 /// The full menu content in wire order (`container slots` then 36 player slots).

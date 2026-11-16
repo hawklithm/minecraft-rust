@@ -1416,6 +1416,7 @@ async fn configuration_stage(
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
+                sync_menu_slot_changes(conn, &state, player_key).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -3307,11 +3308,31 @@ async fn sync_inventory(
 /// travels inside CB 19, so the client cannot converge without it.
 async fn sync_menu(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
     let payload = {
-        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.menu_content_payload(player_key)
     };
     if let Some(payload) = payload {
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_CONTENT, &payload).await;
+    }
+}
+
+async fn sync_menu_slot_changes(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+) {
+    let updates = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.take_menu_slot_changes(player_key)
+    };
+    for (container_id, state_id, slot, stack) in updates {
+        let payload = crate::inventory::encode_set_slot(
+            container_id,
+            state_id,
+            slot as i32,
+            &stack,
+        );
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
     }
 }
 
