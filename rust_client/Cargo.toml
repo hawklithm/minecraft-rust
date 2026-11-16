@@ -21,6 +21,7 @@ path = "src/lib.rs"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+idna = "1"
 sha1 = "0.10"
 rsa = { version = "0.9", features = ["pem"] }
 aes = "0.8"
