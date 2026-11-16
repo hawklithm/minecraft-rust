@@ -33,7 +33,7 @@ use crate::renderer::frame::{
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
 use crate::renderer::hud::{
-    adjust_fov, build_hud_ex, menu_item_at, menu_item_count, HudPipeline, HudState, HudVertex,
+    adjust_fov, build_hud_ex, menu_item_count, HudPipeline, HudState, HudVertex,
     WindowPanel,
 };
 use crate::renderer::options::{options_path, ClientOptions};
@@ -697,11 +697,13 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
         (0, 1) => {
             hud.menu_page = 1;
             hud.menu_index = 0;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Options);
             (false, false)
         }
         (0, 2) => {
             hud.menu_page = 2;
             hud.menu_index = 0;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Servers);
             (false, false)
         }
         (0, 3) => (false, true),
@@ -712,6 +714,7 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
         (1, 3) | (2, 2) => {
             hud.menu_page = 0;
             hud.menu_index = 0;
+            hud.screen_manager.pop();
             (false, false)
         }
         _ => (false, false),
@@ -1566,6 +1569,7 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.hud.screen_manager.set_window_focused(false);
                 ws.window.set_ime_allowed(false);
                 self.session.input.clear_keys();
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -1574,6 +1578,7 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.hud.screen_manager.set_window_focused(true);
                 ws.window.set_ime_allowed(self.hud.chat_open);
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1593,35 +1598,42 @@ impl ApplicationHandler for PlayApp {
                 self.cursor = (position.x as f32, position.y as f32);
                 if self.hud.paused {
                     let size = ws.window.inner_size();
-                    if let Some(index) = menu_item_at(
-                        size.width,
-                        size.height,
-                        self.hud.menu_page,
-                        self.cursor,
-                    ) {
-                        if index != self.hud.menu_index {
-                            self.hud.menu_index = index;
+                    self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
+                        size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
+                    self.hud.screen_manager.pointer_move(self.cursor);
+                    if let Some(index) = self.hud.screen_manager.hover() {
+                        self.hud.menu_index = index;
+                    }
+                    if let Some(crate::renderer::screens::WidgetKind::Slider { value, .. }) = self.hud.screen_manager.widgets().first().map(|w| &w.kind) {
+                        if self.hud.menu_page == 1 && self.hud.screen_manager.focus() == Some(0) {
+                            self.hud.fov_degrees = (*value / 5.0).round() * 5.0;
                         }
                     }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.hud.paused {
+                    let size = ws.window.inner_size();
+                    self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
+                        size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
                     if state == ElementState::Pressed
                         && matches!(button, winit::event::MouseButton::Left | winit::event::MouseButton::Right)
                     {
-                        let size = ws.window.inner_size();
-                        if let Some(index) = menu_item_at(
-                            size.width,
-                            size.height,
-                            self.hud.menu_page,
-                            self.cursor,
-                        ) {
+                        self.hud.screen_manager.pointer_move(self.cursor);
+                        if let Some(index) = self.hud.screen_manager.hover() {
                             self.hud.menu_index = index;
                             if self.hud.menu_page == 1 && index == 0 {
                                 let steps = if button == winit::event::MouseButton::Left { 1 } else { -1 };
-                                self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
+                                if button == winit::event::MouseButton::Left {
+                                    self.hud.screen_manager.pointer_down(self.cursor);
+                                    if let Some(crate::renderer::screens::WidgetKind::Slider { value, .. }) = self.hud.screen_manager.widgets().first().map(|w| &w.kind) {
+                                        self.hud.fov_degrees = (*value / 5.0).round() * 5.0;
+                                    }
+                                } else {
+                                    self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
+                                }
                             } else if button == winit::event::MouseButton::Left {
+                                self.hud.screen_manager.pointer_down(self.cursor);
                                 let (resume, quit) = activate_menu_item(&mut self.hud);
                                 if resume {
                                     self.toggle_grab();
@@ -1631,6 +1643,8 @@ impl ApplicationHandler for PlayApp {
                                 }
                             }
                         }
+                    } else if state == ElementState::Released {
+                        self.hud.screen_manager.pointer_up();
                     }
                     return;
                 }
@@ -1747,20 +1761,32 @@ impl ApplicationHandler for PlayApp {
                 if self.hud.paused {
                     if pressed {
                         let count = menu_item_count(self.hud.menu_page);
+                        let size = ws.window.inner_size();
+                        self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
+                            size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
+                        self.hud.screen_manager.set_focus(self.hud.menu_index);
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
-                                self.hud.menu_index = (self.hud.menu_index + count - 1) % count;
+                                self.hud.screen_manager.focus_next(true);
+                                self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + count - 1) % count);
                             }
                             PhysicalKey::Code(KeyCode::ArrowDown) => {
-                                self.hud.menu_index = (self.hud.menu_index + 1) % count;
+                                self.hud.screen_manager.focus_next(false);
+                                self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + 1) % count);
+                            }
+                            PhysicalKey::Code(KeyCode::Tab) => {
+                                self.hud.screen_manager.focus_next(false);
+                                self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or(self.hud.menu_index);
                             }
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 if self.hud.menu_page != 0 {
                                     self.hud.menu_page = 0;
                                     self.hud.menu_index = 0;
+                                    self.hud.screen_manager.pop();
                                 } else {
                                     self.hud.paused = false;
                                     self.hud.menu_index = 0;
+                                    self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Pause);
                                     self.toggle_grab();
                                 }
                             }
@@ -1809,6 +1835,7 @@ impl ApplicationHandler for PlayApp {
                             self.hud.paused = true;
                             self.hud.menu_page = 0;
                             self.hud.menu_index = 0;
+                            self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Pause);
                             if self.mouse_grabbed {
                                 self.toggle_grab();
                             }

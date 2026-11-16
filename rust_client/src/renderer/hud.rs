@@ -407,6 +407,7 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
+    pub screen_manager: super::screens::ScreenManager,
     pub fov_degrees: f32,
     /// E68: the nine hotbar stacks (`(item id, count, damage)`), drawn as colour
     /// swatches because the client has no item textures. `damage` feeds the E71
@@ -453,6 +454,7 @@ impl Default for HudState {
             paused: false,
             menu_page: 0,
             menu_index: 0,
+            screen_manager: super::screens::ScreenManager::default(),
             fov_degrees: 70.0,
             hotbar: vec![None; 9],
             window: None,

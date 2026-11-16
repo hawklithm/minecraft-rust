@@ -55,6 +55,23 @@ impl Widget {
     }
 }
 
+/// Build widgets aligned with the existing pause-menu panel. This lets the
+/// shared input model drive current menu rows before the renderer migration.
+pub fn pause_menu_widgets(width: u32, height: u32, page: u8, fov_degrees: f32) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let row_x = cx - 158.0;
+    let row_y = height as f32 / 2.0 - 76.0;
+    let count = match page { 1 => 4, 2 => 3, _ => 4 };
+    (0..count).map(|id| {
+        let bounds = Rect { x: row_x, y: row_y + id as f32 * 34.0, width: 316.0, height: 28.0 };
+        if page == 1 && id == 0 {
+            Widget::slider(id, bounds, 30.0, 110.0, fov_degrees)
+        } else {
+            Widget::button(id, bounds)
+        }
+    }).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetAction {
     Activate(usize),
@@ -84,6 +101,18 @@ impl ScreenManager {
     pub fn focus(&self) -> Option<usize> { self.focus }
     pub fn hover(&self) -> Option<usize> { self.hover }
     pub fn widgets(&self) -> &[Widget] { &self.widgets }
+
+    pub fn set_focus(&mut self, id: usize) {
+        if self.focusable(id) { self.focus = Some(id); }
+    }
+
+    pub fn reset(&mut self, screen: ScreenId) {
+        self.stack.clear();
+        self.stack.push(screen);
+        self.focus = None;
+        self.hover = None;
+        self.captured_slider = None;
+    }
 
     pub fn set_widgets(&mut self, widgets: Vec<Widget>) {
         self.widgets = widgets;
