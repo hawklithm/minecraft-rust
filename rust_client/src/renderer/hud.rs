@@ -368,17 +368,8 @@ pub fn menu_item_count(page: u8) -> usize {
 /// Return the menu row under a physical-pixel cursor position. Bounds match
 /// the highlight rectangles emitted by `build_hud_ex`.
 pub fn menu_item_at(width: u32, height: u32, page: u8, cursor: (f32, f32)) -> Option<usize> {
-    let cx = width as f32 / 2.0;
-    let panel_y = height as f32 / 2.0 - 140.0;
-    let x0 = cx - 170.0 + 12.0;
-    let x1 = cx + 158.0;
-    if !(x0..=x1).contains(&cursor.0) {
-        return None;
-    }
-    (0..menu_item_count(page)).find(|index| {
-        let y = panel_y + 64.0 + *index as f32 * 34.0;
-        (y..=y + 28.0).contains(&cursor.1)
-    })
+    super::screens::pause_menu_widgets(width, height, page, 70.0)
+        .into_iter().find(|widget| widget.bounds.contains(cursor)).map(|widget| widget.id)
 }
 
 /// Keep FOV controls in the same range and five-degree increments as the
@@ -688,19 +679,33 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 "BACK".into(),
             ],
             2 => vec![
-                "LOCAL RUST SERVER 25765".into(),
-                "MC MOCK SERVER 25865".into(),
+                state.screen_manager.widgets().iter().find_map(|widget| {
+                    if let super::screens::WidgetKind::TextField { value, .. } = &widget.kind { Some(format!("ADDRESS {}", if value.is_empty() { "<ENTER SERVER>" } else { value })) } else { None }
+                }).unwrap_or_else(|| "ADDRESS <ENTER SERVER>".into()),
+                "CONNECT".into(),
                 "BACK".into(),
             ],
             _ => MENU_ITEMS.iter().map(|s| s.to_string()).collect(),
         };
+        let widgets = super::screens::pause_menu_widgets(w, h, state.menu_page, state.fov_degrees);
         for (i, item) in items.iter().enumerate() {
-            let y = panel_y + 70.0 + i as f32 * 34.0;
+            let bounds = widgets.get(i).map(|widget| widget.bounds)
+                .unwrap_or(super::screens::Rect { x: panel_x + 12.0, y: panel_y + 64.0 + i as f32 * 34.0, width: 316.0, height: 28.0 });
+            let y = bounds.y + 6.0;
             if i == state.menu_index.min(items.len() - 1) {
-                push_quad(&mut out, panel_x + 12.0, y - 6.0, cx + 158.0, y + 22.0,
+                push_quad(&mut out, bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height,
                           [0.35, 0.35, 0.42, 0.85], w, h);
             }
             push_text(&mut out, panel_x + 20.0, y, item, 2.0, white, w, h);
+            if state.menu_page == 1 && i == 0 {
+                let track_left = bounds.x + 204.0;
+                let track_right = bounds.x + bounds.width - 12.0;
+                let track_y = bounds.y + bounds.height / 2.0;
+                push_quad(&mut out, track_left, track_y - 2.0, track_right, track_y + 2.0, [0.72, 0.72, 0.76, 0.95], w, h);
+                let t = ((state.fov_degrees.clamp(30.0, 110.0) - 30.0) / 80.0).clamp(0.0, 1.0);
+                let knob = track_left + (track_right - track_left) * t;
+                push_quad(&mut out, knob - 4.0, track_y - 6.0, knob + 4.0, track_y + 6.0, [0.95, 0.72, 0.22, 1.0], w, h);
+            }
         }
         push_text(&mut out, panel_x + 20.0, panel_y + 252.0,
                   "UP DOWN ENTER  ESC BACK", 1.5, [0.75, 0.75, 0.75, 0.9], w, h);

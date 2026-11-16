@@ -1594,6 +1594,9 @@ impl ApplicationHandler for PlayApp {
                 crate::chat::append_input_text(&mut self.hud.chat_input, &text);
                 self.invalidate_chat_suggestions();
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.paused => {
+                self.hud.screen_manager.insert_text(&text);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
                 if self.hud.paused {
@@ -1778,6 +1781,7 @@ impl ApplicationHandler for PlayApp {
                                 self.hud.screen_manager.focus_next(false);
                                 self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or(self.hud.menu_index);
                             }
+                            PhysicalKey::Code(KeyCode::Backspace) => self.hud.screen_manager.backspace(),
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 if self.hud.menu_page != 0 {
                                     self.hud.menu_page = 0;
@@ -1805,7 +1809,9 @@ impl ApplicationHandler for PlayApp {
                                     elwt.exit();
                                 }
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(text) = &event.text { self.hud.screen_manager.insert_text(text); }
+                            }
                         }
                     }
                     return;

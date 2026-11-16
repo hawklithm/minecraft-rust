@@ -66,6 +66,8 @@ pub fn pause_menu_widgets(width: u32, height: u32, page: u8, fov_degrees: f32) -
         let bounds = Rect { x: row_x, y: row_y + id as f32 * 34.0, width: 316.0, height: 28.0 };
         if page == 1 && id == 0 {
             Widget::slider(id, bounds, 30.0, 110.0, fov_degrees)
+        } else if page == 2 && id == 0 {
+            Widget::text_field(id, bounds, "", 255)
         } else {
             Widget::button(id, bounds)
         }
@@ -115,6 +117,13 @@ impl ScreenManager {
     }
 
     pub fn set_widgets(&mut self, widgets: Vec<Widget>) {
+        let mut widgets = widgets;
+        for next in &mut widgets {
+            let Some(previous) = self.widgets.iter().find(|old| old.id == next.id) else { continue };
+            if let (WidgetKind::TextField { value: old_value, .. }, WidgetKind::TextField { value, .. }) = (&previous.kind, &mut next.kind) {
+                *value = old_value.clone();
+            }
+        }
         self.widgets = widgets;
         if !self.focus.is_some_and(|id| self.focusable(id)) { self.focus = None; }
         if !self.hover.is_some_and(|id| self.widget(id).is_some()) { self.hover = None; }
@@ -261,5 +270,21 @@ mod tests {
         assert!(matches!(&ui.widgets()[1].kind, WidgetKind::TextField { value, .. } if value == "abcd"));
         ui.set_window_focused(false);
         assert_eq!(ui.pointer_down((10.0, 25.0)), None);
+    }
+
+    #[test]
+    fn menu_layout_drives_hitboxes_and_preserves_server_address_text() {
+        let options = pause_menu_widgets(800, 600, 1, 70.0);
+        assert_eq!(options.len(), 4);
+        assert!(matches!(options[0].kind, WidgetKind::Slider { .. }));
+        assert!(options[1].bounds.contains((400.0, 264.0)));
+
+        let mut ui = ScreenManager::default();
+        let widgets = pause_menu_widgets(800, 600, 2, 70.0);
+        ui.set_widgets(widgets.clone());
+        ui.set_focus(0);
+        ui.insert_text("localhost:25565");
+        ui.set_widgets(widgets);
+        assert!(matches!(&ui.widgets()[0].kind, WidgetKind::TextField { value, .. } if value == "localhost:25565"));
     }
 }
