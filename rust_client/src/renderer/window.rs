@@ -892,6 +892,12 @@ struct PlayApp {
     cursor: (f32, f32),
     /// E68: shift held (quick-move clicks).
     shift_held: bool,
+    control_held: bool,
+    /// The protocol handshake currently does not surface the server game mode;
+    /// keep creative-only inputs disabled until that state is decoded.
+    creative_mode: bool,
+    last_container_click: Option<(i16, Instant)>,
+    pending_container_press: Option<PendingContainerPress>,
     chat_input_history: crate::chat::ChatInputHistory,
     chat_suggestion_request_id: u32,
     chat_suggestion_index: Option<usize>,
@@ -960,6 +966,15 @@ struct PendingConnection {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     result: Receiver<ConnectionResult>,
     worker: JoinHandle<()>,
+}
+
+struct PendingContainerPress {
+    button: u8,
+    start: (f32, f32),
+    start_slot: i16,
+    last_slot: i16,
+    dragged: bool,
+    visited: Vec<i16>,
 }
 
 fn start_connection_worker(host: String, port: u16, name: String, online: bool) -> PendingConnection {
@@ -1403,10 +1418,12 @@ impl PlayApp {
     /// E68: route a mouse click inside the container window to SB 17.
     ///
     /// Left/right mouse clicks send PICKUP; Shift+left sends QUICK_MOVE.
-    /// Number-key SWAP is handled by `handle_window_hotbar_swap`. Other menu
-    /// click modes remain incomplete. The server re-syncs menu contents after
-    /// each click, so this client does not mutate its slot snapshot optimistically.
+    /// Queue a container click using the authoritative menu snapshot.
     fn handle_window_click(&mut self, button: winit::event::MouseButton) {
+        self.handle_window_click_at(button, None);
+    }
+
+    fn handle_window_click_at(&mut self, button: winit::event::MouseButton, forced_slot: Option<i16>) {
         let Some((extent_w, extent_h)) = self
             .state
             .as_ref()
@@ -1414,19 +1431,46 @@ impl PlayApp {
         else {
             return;
         };
-        let (cid, state_id, target, carried) = {
+        let (cid, state_id, target, carried, target_empty, inside_panel) = {
             let inv = match self.session.inventory.lock() {
                 Ok(inv) => inv,
                 Err(_) => return,
             };
             let Some(w) = inv.window.as_ref() else { return };
             let layout = crate::inventory::WindowLayout::new(w, (extent_w, extent_h));
-            let Some(slot) = layout.slot_at(self.cursor.0, self.cursor.1) else {
-                return;
-            };
-            (w.container_id, w.state_id, slot, w.carried)
+            let slot = forced_slot.or_else(|| layout.slot_at(self.cursor.0, self.cursor.1));
+            let inside_panel = layout.panel.contains(self.cursor.0, self.cursor.1);
+            let target = slot.unwrap_or(crate::inventory::SLOT_OUTSIDE);
+            let target_empty = slot.and_then(|i| w.slots.get(i.max(0) as usize)).is_none_or(Option::is_none);
+            (w.container_id, w.state_id, target, w.carried, target_empty, inside_panel)
         };
-        let Some((input, button_num)) = container_click_action(button, self.shift_held) else {
+        let action = if target == crate::inventory::SLOT_OUTSIDE {
+            if inside_panel || carried.is_none() { return; }
+            match button {
+                // 26.3 represents dropping the cursor stack outside the menu
+                // as PICKUP on slot -999. THROW is only valid for a real slot.
+                winit::event::MouseButton::Left => crate::inventory::ContainerAction::Pickup { right_button: false },
+                winit::event::MouseButton::Right => crate::inventory::ContainerAction::Pickup { right_button: true },
+                _ => return,
+            }
+        } else {
+            match button {
+                winit::event::MouseButton::Left if self.shift_held => crate::inventory::ContainerAction::QuickMove,
+                winit::event::MouseButton::Left => {
+                    let now = Instant::now();
+                    let double_click = self.last_container_click
+                        .is_some_and(|(last_slot, last_at)| last_slot == target && now.duration_since(last_at).as_millis() <= 250)
+                        && crate::inventory::is_pickup_all_candidate(true, carried.is_some(), target_empty);
+                    self.last_container_click = Some((target, now));
+                    if double_click { crate::inventory::ContainerAction::PickupAll { reverse: false } }
+                    else { crate::inventory::ContainerAction::Pickup { right_button: false } }
+                }
+                winit::event::MouseButton::Right => crate::inventory::ContainerAction::Pickup { right_button: true },
+                winit::event::MouseButton::Middle => crate::inventory::ContainerAction::Clone,
+                _ => return,
+            }
+        };
+        let Some((input, button_num)) = crate::inventory::container_action_packet(action, self.creative_mode) else {
             return;
         };
         let payload = crate::inventory::encode_click(
@@ -1438,6 +1482,111 @@ impl PlayApp {
             carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count, damage: s.damage }),
         );
         self.session.queue_packet(17, payload);
+    }
+
+    fn queue_window_action(&mut self, slot: i16, action: crate::inventory::ContainerAction) {
+        let (container_id, state_id, carried) = {
+            let Ok(inv) = self.session.inventory.lock() else { return };
+            let Some(window) = inv.window.as_ref() else { return };
+            (window.container_id, window.state_id, window.carried)
+        };
+        let Some((input, button)) = crate::inventory::container_action_packet(action, self.creative_mode) else { return };
+        self.session.queue_packet(17, crate::inventory::encode_click(container_id, state_id, slot, button, input, carried));
+    }
+
+    fn begin_container_press(&mut self, button: winit::event::MouseButton) {
+        let Some((extent_w, extent_h)) = self.state.as_ref().map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height)) else { return };
+        let slot_and_carried = {
+            let Ok(inv) = self.session.inventory.lock() else { return };
+            let Some(window) = inv.window.as_ref() else { return };
+            (crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1), window.carried)
+        };
+        let button_code = match button {
+            winit::event::MouseButton::Left => 0,
+            winit::event::MouseButton::Right => 1,
+            winit::event::MouseButton::Middle if self.creative_mode => 2,
+            _ => { self.handle_window_click(button); return; }
+        };
+        if let (Some(start_slot), Some(_)) = slot_and_carried {
+            self.pending_container_press = Some(PendingContainerPress {
+                button: button_code,
+                start: self.cursor,
+                start_slot,
+                last_slot: start_slot,
+                dragged: false,
+                visited: Vec::new(),
+            });
+        } else {
+            self.handle_window_click(button);
+        }
+    }
+
+    fn update_container_drag(&mut self) {
+        let Some((extent_w, extent_h)) = self.state.as_ref().map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height)) else { return };
+        let slot = {
+            let Ok(inv) = self.session.inventory.lock() else { return };
+            let Some(window) = inv.window.as_ref() else { return };
+            crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1)
+        };
+        let Some(slot) = slot else { return };
+        let (start_drag, add_slot, distribution) = {
+            let Some(pending) = self.pending_container_press.as_mut() else { return };
+            let dx = self.cursor.0 - pending.start.0;
+            let dy = self.cursor.1 - pending.start.1;
+            let start_drag = !pending.dragged && dx * dx + dy * dy >= 16.0;
+            if start_drag {
+                pending.dragged = true;
+                pending.visited.push(pending.start_slot);
+            }
+            let distribution = pending.button;
+            let add_slot = if pending.dragged && !pending.visited.contains(&slot) {
+                pending.last_slot = slot;
+                pending.visited.push(slot);
+                Some(slot)
+            } else {
+                if pending.dragged { pending.last_slot = slot; }
+                None
+            };
+            (start_drag.then_some(pending.start_slot), add_slot, distribution)
+        };
+        if let Some(initial_slot) = start_drag {
+            self.queue_window_action(crate::inventory::SLOT_OUTSIDE, crate::inventory::ContainerAction::QuickCraft { header: 0, distribution });
+            self.queue_window_action(initial_slot, crate::inventory::ContainerAction::QuickCraft { header: 1, distribution });
+        }
+        if let Some(slot) = add_slot {
+            self.queue_window_action(slot, crate::inventory::ContainerAction::QuickCraft { header: 1, distribution });
+        }
+    }
+
+    fn end_container_press(&mut self) {
+        let Some(pending) = self.pending_container_press.take() else { return };
+        if pending.dragged {
+            self.queue_window_action(pending.last_slot, crate::inventory::ContainerAction::QuickCraft { header: 2, distribution: pending.button });
+        } else {
+            let button = match pending.button {
+                0 => winit::event::MouseButton::Left,
+                1 => winit::event::MouseButton::Right,
+                _ => winit::event::MouseButton::Middle,
+            };
+            self.handle_window_click_at(button, Some(pending.start_slot));
+        }
+    }
+
+    fn handle_window_throw(&mut self, all: bool) {
+        let Some((extent_w, extent_h)) = self.state.as_ref().map(|ws| (ws.swapchain.extent.width, ws.swapchain.extent.height)) else { return };
+        let target = {
+            let Ok(inv) = self.session.inventory.lock() else { return };
+            let Some(window) = inv.window.as_ref() else { return };
+            crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1)
+        };
+        let Some(target) = target else { return };
+        let Some((input, button)) = crate::inventory::container_action_packet(crate::inventory::ContainerAction::Throw { all }, self.creative_mode) else { return };
+        let (container_id, state_id, carried) = {
+            let Ok(inv) = self.session.inventory.lock() else { return };
+            let Some(window) = inv.window.as_ref() else { return };
+            (window.container_id, window.state_id, window.carried)
+        };
+        self.session.queue_packet(17, crate::inventory::encode_click(container_id, state_id, target, button, input, carried));
     }
 
     /// Vanilla number-key action over a slot: swap it with the corresponding
@@ -2000,6 +2149,8 @@ impl ApplicationHandler for PlayApp {
                         self.hud.menu_index = index;
                     }
                     if self.hud.menu_page == 1 { apply_focused_option_slider(&mut self.hud); }
+                } else if self.pending_container_press.is_some() {
+                    self.update_container_drag();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -2050,10 +2201,13 @@ impl ApplicationHandler for PlayApp {
                     .lock()
                     .map(|i| i.window.is_some())
                     .unwrap_or(false);
-                if state == ElementState::Pressed && has_window {
-                    // E68: a click inside an open container window is a slot
-                    // click, not a mouse-grab toggle.
-                    self.handle_window_click(button);
+                if has_window {
+                    if state == ElementState::Pressed {
+                        self.begin_container_press(button);
+                    } else {
+                        self.end_container_press();
+                    }
+                    return;
                 } else if state == ElementState::Pressed
                     && matches!(button, winit::event::MouseButton::Right)
                     && self.mouse_grabbed
@@ -2094,6 +2248,10 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::ControlLeft) | PhysicalKey::Code(KeyCode::ControlRight) => self.control_held = pressed,
+                    _ => {}
+                }
                 if self.hud.chat_open {
                     if pressed {
                         match event.physical_key {
@@ -2289,6 +2447,15 @@ impl ApplicationHandler for PlayApp {
                             .unwrap_or(false);
                         if window_open {
                             self.handle_window_hotbar_swap(hotbar_slot);
+                            return;
+                        }
+                    }
+                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyQ) {
+                        let window_open = self.session.inventory.lock()
+                            .map(|inventory| inventory.window.is_some())
+                            .unwrap_or(false);
+                        if window_open {
+                            self.handle_window_throw(self.control_held);
                             return;
                         }
                     }
@@ -2785,6 +2952,10 @@ pub fn run_windowed(
         mouse_grabbed: false,
         cursor: (0.0, 0.0),
         shift_held: false,
+        control_held: false,
+        creative_mode: false,
+        last_container_click: None,
+        pending_container_press: None,
         chat_input_history: crate::chat::ChatInputHistory::default(),
         chat_suggestion_request_id: 0,
         chat_suggestion_index: None,

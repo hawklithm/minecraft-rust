@@ -28,6 +28,51 @@ pub const SLOT_OUTSIDE: i16 = -999;
 pub const INPUT_PICKUP: u32 = 0;
 pub const INPUT_QUICK_MOVE: u32 = 1;
 pub const INPUT_SWAP: u32 = 2;
+pub const INPUT_CLONE: u32 = 3;
+pub const INPUT_THROW: u32 = 4;
+pub const INPUT_QUICK_CRAFT: u32 = 5;
+pub const INPUT_PICKUP_ALL: u32 = 6;
+
+/// A vanilla container interaction before it is encoded as `SB 17`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAction {
+    Pickup { right_button: bool },
+    QuickMove,
+    PickupAll { reverse: bool },
+    Throw { all: bool },
+    Clone,
+    QuickCraft { header: u8, distribution: u8 },
+    Swap { hotbar_slot: usize },
+}
+
+/// Convert an interaction to `(ContainerInput, button)` using the 26.3 menu
+/// packet values. Creative-only actions are gated at the caller and again by
+/// the authoritative server.
+pub fn container_action_packet(action: ContainerAction, creative_mode: bool) -> Option<(u32, i8)> {
+    Some(match action {
+        ContainerAction::Pickup { right_button } => (INPUT_PICKUP, right_button as i8),
+        ContainerAction::QuickMove => (INPUT_QUICK_MOVE, 0),
+        ContainerAction::PickupAll { reverse } => (INPUT_PICKUP_ALL, reverse as i8),
+        ContainerAction::Throw { all } => (INPUT_THROW, all as i8),
+        ContainerAction::Clone if creative_mode => (INPUT_CLONE, 2),
+        ContainerAction::Clone => return None,
+        ContainerAction::QuickCraft { header, distribution } => {
+            if header > 2 || distribution > 2 || (distribution == 2 && !creative_mode) {
+                return None;
+            }
+            (INPUT_QUICK_CRAFT, ((distribution << 2) | header) as i8)
+        }
+        ContainerAction::Swap { hotbar_slot } => {
+            (INPUT_SWAP, container_hotbar_swap_button(hotbar_slot)?)
+        }
+    })
+}
+
+/// `PICKUP_ALL` is only selected for a double-click while carrying an item and
+/// when the clicked slot is empty, matching `AbstractContainerMenu.doClick`.
+pub fn is_pickup_all_candidate(double_click: bool, carried_nonempty: bool, clicked_empty: bool) -> bool {
+    double_click && carried_nonempty && clicked_empty
+}
 
 /// Map a hovered-slot number-key action to the `SWAP` packet button. Number
 /// keys 1..9 address player hotbar slots 0..8 in `AbstractContainerMenu`.
@@ -798,6 +843,49 @@ mod tests {
         }
         assert_eq!(container_hotbar_swap_button(9), None);
         assert_eq!(container_hotbar_swap_button(usize::MAX), None);
+    }
+
+    #[test]
+    fn container_actions_encode_vanilla_input_and_button_values() {
+        assert_eq!(container_action_packet(ContainerAction::Pickup { right_button: false }, false), Some((INPUT_PICKUP, 0)));
+        assert_eq!(container_action_packet(ContainerAction::Pickup { right_button: true }, false), Some((INPUT_PICKUP, 1)));
+        assert_eq!(container_action_packet(ContainerAction::QuickMove, false), Some((INPUT_QUICK_MOVE, 0)));
+        assert_eq!(container_action_packet(ContainerAction::PickupAll { reverse: false }, false), Some((INPUT_PICKUP_ALL, 0)));
+        assert_eq!(container_action_packet(ContainerAction::PickupAll { reverse: true }, false), Some((INPUT_PICKUP_ALL, 1)));
+        assert_eq!(container_action_packet(ContainerAction::Throw { all: false }, false), Some((INPUT_THROW, 0)));
+        assert_eq!(container_action_packet(ContainerAction::Throw { all: true }, false), Some((INPUT_THROW, 1)));
+        assert_eq!(container_action_packet(ContainerAction::Swap { hotbar_slot: 8 }, false), Some((INPUT_SWAP, 8)));
+        assert_eq!(container_action_packet(ContainerAction::Swap { hotbar_slot: 9 }, false), None);
+    }
+
+    #[test]
+    fn quick_craft_masks_and_creative_gates_match_official_menu() {
+        let packet = |header, distribution, creative| {
+            container_action_packet(ContainerAction::QuickCraft { header, distribution }, creative)
+        };
+        assert_eq!(packet(0, 0, false), Some((INPUT_QUICK_CRAFT, 0)));
+        assert_eq!(packet(1, 0, false), Some((INPUT_QUICK_CRAFT, 1)));
+        assert_eq!(packet(2, 0, false), Some((INPUT_QUICK_CRAFT, 2)));
+        assert_eq!(packet(0, 1, false), Some((INPUT_QUICK_CRAFT, 4)));
+        assert_eq!(packet(2, 1, false), Some((INPUT_QUICK_CRAFT, 6)));
+        assert_eq!(packet(0, 2, false), None, "creative drag is unavailable in survival");
+        assert_eq!(packet(2, 2, true), Some((INPUT_QUICK_CRAFT, 10)));
+        assert_eq!(packet(3, 0, false), None, "header 3 is reserved");
+        assert_eq!(packet(0, 3, true), None, "distribution 3 is reserved");
+    }
+
+    #[test]
+    fn clone_requires_creative_mode_and_uses_button_two() {
+        assert_eq!(container_action_packet(ContainerAction::Clone, false), None);
+        assert_eq!(container_action_packet(ContainerAction::Clone, true), Some((INPUT_CLONE, 2)));
+    }
+
+    #[test]
+    fn pickup_all_requires_double_click_carried_stack_and_empty_target() {
+        assert!(is_pickup_all_candidate(true, true, true));
+        assert!(!is_pickup_all_candidate(false, true, true));
+        assert!(!is_pickup_all_candidate(true, false, true));
+        assert!(!is_pickup_all_candidate(true, true, false));
     }
 
     #[test]
