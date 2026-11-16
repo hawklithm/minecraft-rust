@@ -25,4 +25,11 @@ pub mod protocol;
 pub mod world;
 pub mod renderer;
 
+// pyronyx 0.5 declares vkGetInstanceProcAddr as an external symbol but only
+// links the Windows Vulkan import library when VULKAN_SDK is set. Resolve the
+// real system loader export at runtime so Windows builds don't require the
+// SDK's import library to be present on the developer machine.
+#[cfg(target_os = "windows")]
+mod vulkan_loader;
+
 pub use client::MinecraftClient;
