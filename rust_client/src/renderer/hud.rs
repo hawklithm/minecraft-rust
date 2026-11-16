@@ -399,6 +399,8 @@ pub struct HudState {
     pub show_f3: bool,
     pub f3_lines: Vec<String>,
     pub chat_lines: Vec<String>,
+    pub chat_suggestions: Vec<String>,
+    pub chat_scroll: usize,
     pub chat_open: bool,
     pub chat_input: String,
     pub paused: bool,
@@ -444,6 +446,8 @@ impl Default for HudState {
             show_f3: false,
             f3_lines: Vec::new(),
             chat_lines: Vec::new(),
+            chat_suggestions: Vec::new(),
+            chat_scroll: 0,
             chat_open: false,
             chat_input: String::new(),
             paused: false,
@@ -642,13 +646,19 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 
     // Chat history (bottom-left) + the open input line.
     let chat_base = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 44.0;
-    for (i, line) in state.chat_lines.iter().rev().take(8).enumerate() {
+    for (i, line) in state.chat_lines.iter().rev().skip(state.chat_scroll).take(8).enumerate() {
         let y = chat_base - (i + 1) as f32 * 14.0;
         push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(line.len(), 1.5) + 8.0, y + 12.0,
                   [0.0, 0.0, 0.0, 0.5], w, h);
         push_text(&mut out, 8.0, y, line, 1.5, white, w, h);
     }
     if state.chat_open {
+        for (i, suggestion) in state.chat_suggestions.iter().take(5).enumerate() {
+            let y = h as f32 - 32.0 - (i as f32 + 1.0) * 14.0;
+            push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(suggestion.len(), 1.5) + 8.0, y + 12.0,
+                      [0.0, 0.0, 0.0, 0.72], w, h);
+            push_text(&mut out, 8.0, y, suggestion, 1.5, white, w, h);
+        }
         push_quad(&mut out, 4.0, h as f32 - 26.0, w as f32 - 4.0, h as f32 - 4.0,
                   [0.0, 0.0, 0.0, 0.75], w, h);
         let shown = format!("> {}_", state.chat_input);

@@ -1,6 +1,6 @@
 //! Minecraft 26.3 client chat and command packet encoding.
 
-use crate::packet_ids::{SB_CHAT, SB_CHAT_COMMAND};
+use crate::packet_ids::{SB_CHAT, SB_CHAT_COMMAND, SB_COMMAND_SUGGESTION};
 
 use std::collections::{HashSet, VecDeque};
 
@@ -11,6 +11,7 @@ const CB_PLAYER_CHAT: u32 = crate::packet_ids::CB_PLAYER_CHAT;
 const CB_SYSTEM_CHAT: u32 = crate::packet_ids::CB_SYSTEM_CHAT;
 const CHAT_HISTORY_LIMIT: usize = 100;
 const MESSAGE_SIGNATURE_CACHE: usize = 128;
+const INPUT_HISTORY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -40,6 +41,33 @@ pub struct CommandSuggestions {
     pub start: u32,
     pub length: u32,
     pub entries: Vec<CommandSuggestion>,
+}
+
+#[derive(Debug, Default)]
+pub struct ChatInputHistory {
+    submitted: Vec<String>,
+    cursor: usize,
+    draft: String,
+}
+
+impl ChatInputHistory {
+    pub fn begin(&mut self) { self.cursor = self.submitted.len(); self.draft.clear(); }
+    pub fn record(&mut self, text: &str) {
+        if text.trim().is_empty() { return; }
+        self.submitted.push(text.to_owned());
+        if self.submitted.len() > INPUT_HISTORY_LIMIT { self.submitted.remove(0); }
+        self.begin();
+    }
+    pub fn previous(&mut self, input: &mut String) {
+        if self.cursor == self.submitted.len() { self.draft = input.clone(); }
+        if self.cursor > 0 { self.cursor -= 1; *input = self.submitted[self.cursor].clone(); }
+    }
+    pub fn next(&mut self, input: &mut String) {
+        if self.cursor < self.submitted.len() {
+            self.cursor += 1;
+            *input = if self.cursor == self.submitted.len() { self.draft.clone() } else { self.submitted[self.cursor].clone() };
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -534,6 +562,52 @@ pub fn encode_submission(input: &str, timestamp_millis: i64, salt: i64) -> Optio
     Some((SB_CHAT, payload))
 }
 
+/// Build the 26.3 `ServerboundCommandSuggestionPacket` request. The protocol
+/// contains only the transaction id and full input string; the server derives
+/// the suggestion cursor from the command text.
+pub fn encode_suggestion_request(transaction_id: u32, input: &str) -> (u32, Vec<u8>) {
+    let mut payload = Vec::with_capacity(input.len() + 12);
+    crate::protocol::write_varint(&mut payload, transaction_id);
+    write_string(&mut payload, input);
+    (SB_COMMAND_SUGGESTION, payload)
+}
+
+/// Replace a Java-style UTF-16 character range while respecting valid UTF-8
+/// boundaries. Returns None if the server span is outside the input text.
+pub fn replace_utf16_range(text: &str, start: u32, length: u32, replacement: &str) -> Option<String> {
+    let end = start.checked_add(length)?;
+    let mut offsets = vec![0usize];
+    let mut units = 0u32;
+    for (byte_index, ch) in text.char_indices() {
+        let width = ch.len_utf16() as u32;
+        if width == 2 {
+            offsets.push(byte_index);
+            units += 1;
+            offsets.push(byte_index + ch.len_utf8());
+            units += 1;
+        } else {
+            offsets.push(byte_index + ch.len_utf8());
+            units += 1;
+        }
+    }
+    if end > units { return None; }
+    let start_byte = *offsets.get(start as usize)?;
+    let end_byte = *offsets.get(end as usize)?;
+    if (start > 0 && offsets[start as usize] == offsets[start as usize - 1])
+        || (end > 0 && offsets[end as usize] == offsets[end as usize - 1])
+        || start_byte > end_byte || (start_byte < text.len() && !text.is_char_boundary(start_byte))
+        || (end_byte < text.len() && !text.is_char_boundary(end_byte)) { return None; }
+    Some(format!("{}{}{}", &text[..start_byte], replacement, &text[end_byte..]))
+}
+
+/// Append platform-provided text while keeping the vanilla input limit and
+/// dropping control characters.
+pub fn append_input_text(input: &mut String, text: &str) {
+    for ch in text.chars() {
+        if !ch.is_control() && input.chars().count() < 256 { input.push(ch); }
+    }
+}
+
 fn write_string(out: &mut Vec<u8>, value: &str) {
     crate::protocol::write_varint(out, value.len() as u32);
     out.extend_from_slice(value.as_bytes());
@@ -682,5 +756,41 @@ mod tests {
         let mut history = ChatHistory::default();
         assert!(history.receive(CB_PLAYER_CHAT, &packet));
         assert_eq!(history.lines(), ["a#b"]);
+    }
+
+    #[test]
+    fn suggestion_request_uses_packet_id_and_only_vanilla_fields() {
+        let (packet, payload) = encode_suggestion_request(17, "/say 🌱");
+        assert_eq!(packet, SB_COMMAND_SUGGESTION);
+        let mut offset = 0;
+        assert_eq!(read_varint(&payload, &mut offset), 17);
+        assert_eq!(read_string(&payload, &mut offset), "/say 🌱");
+        assert_eq!(offset, payload.len());
+    }
+
+    #[test]
+    fn suggestion_replacement_preserves_unicode_boundaries_and_input_filtering() {
+        assert_eq!(replace_utf16_range("say 🌱", 4, 2, "hello").as_deref(), Some("say hello"));
+        assert_eq!(replace_utf16_range("say 🌱", 4, 1, "#"), None);
+        let mut input = String::new();
+        append_input_text(&mut input, "hi\n🌱");
+        assert_eq!(input, "hi🌱");
+    }
+
+    #[test]
+    fn chat_input_history_navigates_and_restores_the_current_draft() {
+        let mut history = ChatInputHistory::default();
+        history.record("first");
+        history.record("second");
+        history.begin();
+        let mut input = "unfinished".to_owned();
+        history.previous(&mut input);
+        assert_eq!(input, "second");
+        history.previous(&mut input);
+        assert_eq!(input, "first");
+        history.next(&mut input);
+        assert_eq!(input, "second");
+        history.next(&mut input);
+        assert_eq!(input, "unfinished");
     }
 }

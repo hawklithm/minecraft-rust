@@ -741,6 +741,11 @@ struct PlayApp {
     cursor: (f32, f32),
     /// E68: shift held (quick-move clicks).
     shift_held: bool,
+    chat_input_history: crate::chat::ChatInputHistory,
+    chat_suggestion_request_id: u32,
+    chat_suggestion_index: Option<usize>,
+    chat_suggestion_pending: bool,
+    chat_suggestion_base: String,
     /// SB 59 sequence counter (`ServerboundUseItemOnPacket.sequence`).
     next_action_seq: u32,
     /// E69: SB 36 `player_action` sequence counter.
@@ -852,6 +857,39 @@ mod menu_input_tests {
 }
 
 impl PlayApp {
+    fn invalidate_chat_suggestions(&mut self) {
+        self.chat_suggestion_index = None;
+        self.chat_suggestion_pending = false;
+        self.chat_suggestion_base.clear();
+        self.chat_suggestion_request_id = self.chat_suggestion_request_id.wrapping_add(1);
+        if let Ok(mut chat) = self.session.chat.lock() { chat.suggestions = None; }
+    }
+
+    fn request_chat_suggestions(&mut self) {
+        self.chat_suggestion_request_id = self.chat_suggestion_request_id.wrapping_add(1);
+        self.chat_suggestion_index = None;
+        self.chat_suggestion_pending = true;
+        self.chat_suggestion_base = self.hud.chat_input.clone();
+        if let Ok(mut chat) = self.session.chat.lock() { chat.suggestions = None; }
+        let (packet, payload) = crate::chat::encode_suggestion_request(
+            self.chat_suggestion_request_id, &self.hud.chat_input,
+        );
+        self.session.queue_packet(packet, payload);
+    }
+
+    fn apply_chat_suggestion(&mut self) -> bool {
+        let suggestions = self.session.chat.lock().ok().and_then(|chat| chat.suggestions.clone());
+        let Some(reply) = suggestions.filter(|s| s.transaction_id == self.chat_suggestion_request_id) else { return false; };
+        if reply.entries.is_empty() { return false; }
+        let index = self.chat_suggestion_index.map_or(0, |i| (i + 1) % reply.entries.len());
+        let Some(input) = crate::chat::replace_utf16_range(
+            &self.chat_suggestion_base, reply.start, reply.length, &reply.entries[index].text,
+        ) else { return false; };
+        self.hud.chat_input = input;
+        self.chat_suggestion_index = Some(index);
+        true
+    }
+
     /// `Entity#getViewVector` → the first block within vanilla reach (4.5).
     /// `Level#clip`: walk the ray in 0.05 steps and return the block that was
     /// entered plus the face it was entered through.
@@ -1065,8 +1103,25 @@ impl PlayApp {
         self.hud.hotbar = hotbar;
         self.hud.selected_slot = selected;
         self.session.selected_slot = selected;
-        self.hud.chat_lines = self.session.chat.lock()
-            .map(|chat| chat.lines().into_iter().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect())
+        let (chat_lines, suggestions) = self.session.chat.lock()
+            .map(|chat| (chat.lines(), chat.suggestions.clone())).unwrap_or_default();
+        self.hud.chat_lines = chat_lines;
+        if self.hud.chat_open && self.chat_suggestion_index.is_none() {
+            if let Some(reply) = suggestions.as_ref().filter(|s| s.transaction_id == self.chat_suggestion_request_id) {
+                self.chat_suggestion_pending = false;
+                if let Some(first) = reply.entries.first() {
+                    if let Some(input) = crate::chat::replace_utf16_range(
+                        &self.chat_suggestion_base, reply.start, reply.length, &first.text,
+                    ) {
+                        self.hud.chat_input = input;
+                        self.chat_suggestion_index = Some(0);
+                    }
+                }
+            }
+        }
+        self.hud.chat_suggestions = suggestions.as_ref()
+            .filter(|s| s.transaction_id == self.chat_suggestion_request_id)
+            .map(|s| s.entries.iter().map(|entry| entry.text.clone()).collect())
             .unwrap_or_default();
         // The cursor only matters while a window is open; keeping it constant
         // otherwise avoids a HUD re-upload on every mouse move.
@@ -1511,11 +1566,28 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                ws.window.set_ime_allowed(false);
                 self.session.input.clear_keys();
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                 if self.mouse_grabbed {
                     self.toggle_grab();
                 }
+            }
+            WindowEvent::Focused(true) => {
+                ws.window.set_ime_allowed(self.hud.chat_open);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let direction = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
+                };
+                let max_scroll = self.hud.chat_lines.len().saturating_sub(8);
+                if direction > 0.0 { self.hud.chat_scroll = (self.hud.chat_scroll + 1).min(max_scroll); }
+                else if direction < 0.0 { self.hud.chat_scroll = self.hud.chat_scroll.saturating_sub(1); }
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.chat_open => {
+                crate::chat::append_input_text(&mut self.hud.chat_input, &text);
+                self.invalidate_chat_suggestions();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
@@ -1617,38 +1689,55 @@ impl ApplicationHandler for PlayApp {
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
                                 if !self.hud.chat_input.trim().is_empty() {
+                                    let submitted = self.hud.chat_input.clone();
                                     let timestamp = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .unwrap_or_default()
                                         .as_millis() as i64;
                                     let salt = rand::random::<i64>();
                                     if let Some((packet, payload)) = crate::chat::encode_submission(
-                                        &self.hud.chat_input,
+                                        &submitted,
                                         timestamp,
                                         salt,
                                     ) {
                                         self.session.queue_packet(packet, payload);
+                                        self.chat_input_history.record(&submitted);
                                     }
                                 }
                                 self.hud.chat_input.clear();
                                 self.hud.chat_open = false;
+                                ws.window.set_ime_allowed(false);
+                                self.invalidate_chat_suggestions();
                             }
                             PhysicalKey::Code(KeyCode::Backspace) => {
                                 self.hud.chat_input.pop();
+                                self.invalidate_chat_suggestions();
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowUp) => {
+                                let before = self.hud.chat_input.clone();
+                                self.chat_input_history.previous(&mut self.hud.chat_input);
+                                if before != self.hud.chat_input { self.invalidate_chat_suggestions(); }
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowDown) => {
+                                let before = self.hud.chat_input.clone();
+                                self.chat_input_history.next(&mut self.hud.chat_input);
+                                if before != self.hud.chat_input { self.invalidate_chat_suggestions(); }
+                            }
+                            PhysicalKey::Code(KeyCode::Tab) => {
+                                if !self.apply_chat_suggestion() && !self.chat_suggestion_pending {
+                                    self.request_chat_suggestions();
+                                }
                             }
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 self.hud.chat_input.clear();
                                 self.hud.chat_open = false;
+                                ws.window.set_ime_allowed(false);
+                                self.invalidate_chat_suggestions();
                             }
                             _ => {
                                 if let Some(t) = &event.text {
-                                    for ch in t.as_str().chars() {
-                                        if !ch.is_control()
-                                            && self.hud.chat_input.chars().count() < 256
-                                        {
-                                            self.hud.chat_input.push(ch);
-                                        }
-                                    }
+                                    crate::chat::append_input_text(&mut self.hud.chat_input, t.as_str());
+                                    if !t.is_empty() { self.invalidate_chat_suggestions(); }
                                 }
                             }
                         }
@@ -1732,7 +1821,10 @@ impl ApplicationHandler for PlayApp {
                         }
                         PhysicalKey::Code(KeyCode::KeyT) => {
                             self.hud.chat_open = true;
+                            ws.window.set_ime_allowed(true);
                             self.hud.chat_input.clear();
+                            self.chat_input_history.begin();
+                            self.invalidate_chat_suggestions();
                             return;
                         }
                         _ => {}
@@ -2208,6 +2300,11 @@ pub fn run_windowed(
         mouse_grabbed: false,
         cursor: (0.0, 0.0),
         shift_held: false,
+        chat_input_history: crate::chat::ChatInputHistory::default(),
+        chat_suggestion_request_id: 0,
+        chat_suggestion_index: None,
+        chat_suggestion_pending: false,
+        chat_suggestion_base: String::new(),
         next_action_seq: 1,
         next_dig_seq: 1,
         left_down: false,
