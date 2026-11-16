@@ -30,6 +30,16 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+fn e153_trace(event: &str, detail: impl std::fmt::Display) {
+    if std::env::var_os("MC_E153_TRACE").is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        eprintln!("[e153] at_ms={} event={} {}", now, event, detail);
+    }
+}
+
 pub struct GameConnection {
     stream: TcpStream,
     pending: Vec<u8>,
@@ -1412,7 +1422,27 @@ async fn configuration_stage(
                     w.take_broadcast(player_key)
                 };
                 for (packet_id, payload) in world_packets {
-                    let _ = conn.write_packet_plain(packet_id, &payload).await;
+                    let is_remove = packet_id == CB_REMOVE_ENTITIES;
+                    let ids = if is_remove {
+                        let mut off = 0usize;
+                        let count = p::read_varint(&payload, &mut off).min(4096);
+                        (0..count).filter_map(|_| {
+                            if off >= payload.len() {
+                                return None;
+                            }
+                            Some(p::read_varint(&payload, &mut off))
+                        })
+                        .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    let delivered = conn.write_packet_plain(packet_id, &payload).await.is_ok();
+                    if is_remove {
+                        e153_trace(
+                            "remove_delivery",
+                            format!("viewer={} ids={:?} result={}", player_key, ids, if delivered { "ok" } else { "error" }),
+                        );
+                    }
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
@@ -1640,6 +1670,9 @@ async fn configuration_stage(
                 // self-correction if it drifts past tolerance.
                 let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
                 let (pos, on_ground, rot) = decode_move_player(pid, &payload);
+                if let Some(p) = pos {
+                    e153_trace("move_received", format!("player={} packet={} x={:.3} y={:.3} z={:.3}", player_key, pid, p.x, p.y, p.z));
+                }
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((y_rot, x_rot)) = rot {
@@ -1660,6 +1693,16 @@ async fn configuration_stage(
                         player.report(p.clone(), on_ground);
                         let previous_pos = world.players.get(&player_key).copied();
                         world.set_player_pos(player_key, (p.x, p.y, p.z));
+                        let accepted_chunk = (
+                            (p.x / 16.0).floor() as i32,
+                            (p.z / 16.0).floor() as i32,
+                        );
+                        let watching = world.player_tracked_chunks.get(&player_key)
+                            .map(|chunks| chunks.contains(&accepted_chunk)).unwrap_or(false);
+                        e153_trace(
+                            "position_applied",
+                            format!("player={} x={:.3} y={:.3} z={:.3} chunk=({}, {}) watcher={} tracked_chunks={}", player_key, p.x, p.y, p.z, accepted_chunk.0, accepted_chunk.1, watching, world.player_tracked_chunks.get(&player_key).map_or(0, |s| s.len())),
+                        );
                         // E153/E156: a player-position packet changes that player's
                         // entity visibility to every other viewer immediately, as
                         // ChunkMap.move does; chunk watchers still gate each add.
@@ -2520,14 +2563,24 @@ async fn sync_chunk_view(
     if *center == Some(new_center) {
         return;
     }
+    let sync_started = std::time::Instant::now();
+    let mut write_failures = 0usize;
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
     let (add, remove) = cs::diff(sent, &next);
-    let _ = conn
+    e153_trace(
+        "chunk_sync_begin",
+        format!("player={} old_center={:?} new_center={:?} pending_add={} leaving={} sent_before={}", player_key, *center, new_center, add.len(), remove.len(), sent.len()),
+    );
+    if conn
         .write_packet_plain(
             cs::ID_SET_CHUNK_CACHE_CENTER,
             &cs::encode_set_chunk_cache_center(new_center),
         )
-        .await;
+        .await
+        .is_err()
+    {
+        write_failures += 1;
+    }
 
     if !add.is_empty() {
         let payloads: Vec<Vec<u8>> = {
@@ -2536,32 +2589,48 @@ async fn sync_chunk_view(
                 .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
                 .collect()
         };
-        let _ = conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await;
-        for payload in &payloads {
-            let _ = conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await;
+        if conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await.is_err() {
+            write_failures += 1;
         }
-        let _ = conn
+        for payload in &payloads {
+            if conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await.is_err() {
+                write_failures += 1;
+            }
+        }
+        if conn
             .write_packet_plain(
                 ID_CHUNK_BATCH_FINISHED,
                 &cs::encode_chunk_batch_finished(payloads.len()),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            write_failures += 1;
+        }
         // E139: biome data for the chunks that just entered the view.
         let biomes = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             chunks_biomes_payload(&mut world, &add)
         };
-        let _ = conn
+        if conn
             .write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
-            .await;
+            .await
+            .is_err()
+        {
+            write_failures += 1;
+        }
     }
     for key in &remove {
-        let _ = conn
+        if conn
             .write_packet_plain(
                 cs::ID_FORGET_LEVEL_CHUNK,
                 &cs::encode_forget_level_chunk(*key),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            write_failures += 1;
+        }
     }
     *sent = next;
     // E156: publish membership only after the chunk batch/forget writes finish,
@@ -2571,6 +2640,10 @@ async fn sync_chunk_view(
         world.set_player_tracked_chunks(player_key, sent);
     }
     *center = Some(new_center);
+    e153_trace(
+        "chunk_watchers_published",
+        format!("player={} center=({}, {}) tracked={} pending_add=0 leaving={} write_failures={} elapsed_ms={}", player_key, new_center.0, new_center.1, sent.len(), remove.len(), write_failures, sync_started.elapsed().as_millis()),
+    );
 }
 
 async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
@@ -2860,6 +2933,16 @@ fn queue_player_entity_tracking(
     let visible = world.entity_visible_to(viewer_key, origin, player_range)
         && world.player_entity_broadcast_to(id, viewer_key);
     let seen = world.is_entity_seen_by(id, viewer_key);
+    let subject_chunk = (
+        (origin.0 / 16.0).floor() as i32,
+        (origin.2 / 16.0).floor() as i32,
+    );
+    let watcher = world.player_tracked_chunks.get(&viewer_key)
+            .map(|chunks| chunks.contains(&subject_chunk)).unwrap_or(false);
+    e153_trace(
+        "visibility_eval",
+        format!("viewer={} subject={} entity={} chunk=({}, {}) watcher={} visible={} seen={}", viewer_key, subject_key, id, subject_chunk.0, subject_chunk.1, watcher, visible, seen),
+    );
     if visible && !seen {
         world.set_entity_seen_by(id, viewer_key, true);
         let profile = crate::player_sync::PlayerProfile {
@@ -2910,12 +2993,20 @@ fn queue_player_entity_tracking(
         if let Some(equipment) = encode_pairing_equipment(world, id, Some(subject_key)) {
             world.send_to(viewer_key, CB_SET_EQUIPMENT, equipment);
         }
+        e153_trace(
+            "player_add_queued",
+            format!("viewer={} subject={} entity={}", viewer_key, subject_key, id),
+        );
     } else if !visible && seen {
         world.set_entity_seen_by(id, viewer_key, false);
         let mut buf = Vec::new();
         p::write_varint(&mut buf, 1);
         p::write_varint(&mut buf, id);
         world.send_to(viewer_key, CB_REMOVE_ENTITIES, buf);
+        e153_trace(
+            "remove_queued",
+            format!("viewer={} subject={} entity={}", viewer_key, subject_key, id),
+        );
     }
 }
 
