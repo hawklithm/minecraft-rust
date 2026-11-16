@@ -709,15 +709,62 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
         (0, 3) => (false, true),
         (1, 0) => {
             hud.fov_degrees = adjust_fov(hud.fov_degrees, 1);
+            hud.client_options.fov_degrees = hud.fov_degrees;
             (false, false)
         }
-        (1, 3) | (2, 2) => {
+        (1, 1) => {
+            hud.client_options.render_distance = (hud.client_options.render_distance + 1).min(32);
+            (false, false)
+        }
+        (1, 2) => {
+            hud.client_options.simulation_distance = (hud.client_options.simulation_distance + 1).min(32);
+            (false, false)
+        }
+        (1, 3) => {
+            hud.client_options.vsync = !hud.client_options.vsync;
+            (false, false)
+        }
+        (1, 4) => {
+            hud.client_options.gui_scale = (hud.client_options.gui_scale + 1) % 5;
+            (false, false)
+        }
+        (1, 7) | (2, 2) => {
             hud.menu_page = 0;
             hud.menu_index = 0;
             hud.screen_manager.pop();
             (false, false)
         }
         _ => (false, false),
+    }
+}
+
+fn apply_focused_option_slider(hud: &mut HudState) {
+    let Some(widget) = hud.screen_manager.widgets().iter().find(|w| w.id == hud.menu_index) else { return };
+    let crate::renderer::screens::WidgetKind::Slider { value, .. } = widget.kind else { return };
+    match hud.menu_index {
+        0 => {
+            hud.fov_degrees = (value / 5.0).round() * 5.0;
+            hud.client_options.fov_degrees = hud.fov_degrees;
+        }
+        5 => hud.client_options.sensitivity = value.clamp(0.0, 1.0),
+        6 => hud.client_options.master_volume = value.clamp(0.0, 1.0),
+        _ => {}
+    }
+}
+
+fn adjust_option(hud: &mut HudState, steps: i32) {
+    match hud.menu_index {
+        0 => {
+            hud.fov_degrees = adjust_fov(hud.fov_degrees, steps);
+            hud.client_options.fov_degrees = hud.fov_degrees;
+        }
+        1 => hud.client_options.render_distance = (hud.client_options.render_distance as i32 + steps).clamp(2, 32) as u8,
+        2 => hud.client_options.simulation_distance = (hud.client_options.simulation_distance as i32 + steps).clamp(2, 32) as u8,
+        3 => hud.client_options.vsync = steps > 0,
+        4 => hud.client_options.gui_scale = (hud.client_options.gui_scale as i32 + steps).clamp(0, 4) as u8,
+        5 => hud.client_options.sensitivity = (hud.client_options.sensitivity + steps as f32 * 0.05).clamp(0.0, 1.0),
+        6 => hud.client_options.master_volume = (hud.client_options.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0),
+        _ => {}
     }
 }
 
@@ -834,7 +881,7 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::activate_menu_item;
+    use super::{activate_menu_item, adjust_option};
     use crate::renderer::hud::HudState;
 
     #[test]
@@ -843,7 +890,7 @@ mod menu_input_tests {
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.menu_page, 1);
         assert_eq!(hud.menu_index, 0);
-        hud.menu_index = 3;
+        hud.menu_index = 7;
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.menu_page, 0);
         hud.menu_index = 0;
@@ -856,6 +903,19 @@ mod menu_input_tests {
         let mut hud = HudState { paused: true, menu_page: 1, menu_index: 0, ..HudState::default() };
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.fov_degrees, 75.0);
+    }
+
+    #[test]
+    fn options_menu_controls_persisted_settings_model() {
+        let mut hud = HudState { paused: true, menu_page: 1, menu_index: 3, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert!(!hud.client_options.vsync);
+        hud.menu_index = 4;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.client_options.gui_scale, 1);
+        hud.menu_index = 1;
+        adjust_option(&mut hud, 1);
+        assert_eq!(hud.client_options.render_distance, 9);
     }
 }
 
@@ -1602,38 +1662,31 @@ impl ApplicationHandler for PlayApp {
                 if self.hud.paused {
                     let size = ws.window.inner_size();
                     self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                        size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
+                        size.width, size.height, self.hud.menu_page, &self.hud.client_options));
                     self.hud.screen_manager.pointer_move(self.cursor);
                     if let Some(index) = self.hud.screen_manager.hover() {
                         self.hud.menu_index = index;
                     }
-                    if let Some(crate::renderer::screens::WidgetKind::Slider { value, .. }) = self.hud.screen_manager.widgets().first().map(|w| &w.kind) {
-                        if self.hud.menu_page == 1 && self.hud.screen_manager.focus() == Some(0) {
-                            self.hud.fov_degrees = (*value / 5.0).round() * 5.0;
-                        }
-                    }
+                    if self.hud.menu_page == 1 { apply_focused_option_slider(&mut self.hud); }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.hud.paused {
                     let size = ws.window.inner_size();
                     self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                        size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
+                        size.width, size.height, self.hud.menu_page, &self.hud.client_options));
                     if state == ElementState::Pressed
                         && matches!(button, winit::event::MouseButton::Left | winit::event::MouseButton::Right)
                     {
                         self.hud.screen_manager.pointer_move(self.cursor);
                         if let Some(index) = self.hud.screen_manager.hover() {
                             self.hud.menu_index = index;
-                            if self.hud.menu_page == 1 && index == 0 {
-                                let steps = if button == winit::event::MouseButton::Left { 1 } else { -1 };
+                            if self.hud.menu_page == 1 && matches!(index, 0 | 5 | 6) {
                                 if button == winit::event::MouseButton::Left {
                                     self.hud.screen_manager.pointer_down(self.cursor);
-                                    if let Some(crate::renderer::screens::WidgetKind::Slider { value, .. }) = self.hud.screen_manager.widgets().first().map(|w| &w.kind) {
-                                        self.hud.fov_degrees = (*value / 5.0).round() * 5.0;
-                                    }
+                                    apply_focused_option_slider(&mut self.hud);
                                 } else {
-                                    self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
+                                    adjust_option(&mut self.hud, -1);
                                 }
                             } else if button == winit::event::MouseButton::Left {
                                 self.hud.screen_manager.pointer_down(self.cursor);
@@ -1766,7 +1819,7 @@ impl ApplicationHandler for PlayApp {
                         let count = menu_item_count(self.hud.menu_page);
                         let size = ws.window.inner_size();
                         self.hud.screen_manager.set_widgets(crate::renderer::screens::pause_menu_widgets(
-                            size.width, size.height, self.hud.menu_page, self.hud.fov_degrees));
+                            size.width, size.height, self.hud.menu_page, &self.hud.client_options));
                         self.hud.screen_manager.set_focus(self.hud.menu_index);
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
@@ -1795,10 +1848,10 @@ impl ApplicationHandler for PlayApp {
                                 }
                             }
                             PhysicalKey::Code(KeyCode::ArrowLeft) | PhysicalKey::Code(KeyCode::ArrowRight)
-                                if self.hud.menu_page == 1 && self.hud.menu_index == 0 =>
+                                if self.hud.menu_page == 1 && self.hud.menu_index <= 6 =>
                             {
                                 let steps = if event.physical_key == PhysicalKey::Code(KeyCode::ArrowRight) { 1 } else { -1 };
-                                self.hud.fov_degrees = adjust_fov(self.hud.fov_degrees, steps);
+                                adjust_option(&mut self.hud, steps);
                             }
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
                                 let (resume, quit) = activate_menu_item(&mut self.hud);
@@ -2045,7 +2098,7 @@ impl ApplicationHandler for PlayApp {
 
         // fixed 20 TPS physics ticks (look applied per frame, before ticks)
         let (dx, dy) = self.session.input.drain_mouse();
-        self.session.apply_mouse(dx, dy);
+        self.session.apply_mouse_with_sensitivity(dx, dy, self.options.sensitivity);
         let elapsed_ms = self.last_tick.elapsed().as_secs_f64() * 1000.0;
         self.last_tick = Instant::now();
         self.tick_accum_ms += elapsed_ms.min(250.0); // clamp catch-up (tab-switch)
@@ -2066,12 +2119,21 @@ impl ApplicationHandler for PlayApp {
             && self.session.entities_dirty.swap(false, Ordering::Relaxed);
         let fov_changed = self.hud.fov_degrees != ws.hud_state.fov_degrees;
         if fov_changed {
-            self.options.fov_degrees = self.hud.fov_degrees;
+            self.hud.client_options.fov_degrees = self.hud.fov_degrees;
+        }
+        let sanitized_options = self.hud.client_options.sanitize();
+        let options_changed = sanitized_options != self.options;
+        self.hud.client_options = sanitized_options;
+        if options_changed {
+            self.options = sanitized_options;
             if let Err(error) = self.options.save(&self.options_path) {
                 eprintln!("save client options failed: {error}");
             }
+        }
+        if fov_changed {
             ws.hud_state.fov_degrees = self.hud.fov_degrees;
         }
+        ws.hud_state.client_options = self.hud.client_options;
         let needs_mesh = fov_changed
             || self.session.world_dirty.swap(false, Ordering::Relaxed)
             || cam_chunk != ws.last_cam_chunk
@@ -2389,6 +2451,7 @@ pub fn run_windowed(
         hud: {
             let mut h = HudState::default();
             h.fov_degrees = options.fov_degrees;
+            h.client_options = options;
             match std::env::var("MC_C4_HUD").as_deref() {
                 Ok("1") => {
                     h.show_f3 = true;

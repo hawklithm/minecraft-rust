@@ -192,8 +192,13 @@ impl GameSession {
     /// Apply mouse motion (pixels) to yaw/pitch. Called per render frame,
     /// not per tick (vanilla applies look per frame too).
     pub fn apply_mouse(&mut self, dx: f64, dy: f64) {
-        self.yaw = (self.yaw + (dx as f32) * MOUSE_SENSITIVITY).rem_euclid(360.0);
-        self.pitch = (self.pitch + (dy as f32) * MOUSE_SENSITIVITY).clamp(-90.0, 90.0);
+        self.apply_mouse_with_sensitivity(dx, dy, 0.5);
+    }
+
+    pub fn apply_mouse_with_sensitivity(&mut self, dx: f64, dy: f64, sensitivity: f32) {
+        let scale = crate::renderer::options::mouse_sensitivity_degrees_per_pixel(sensitivity);
+        self.yaw = (self.yaw + (dx as f32) * scale).rem_euclid(360.0);
+        self.pitch = (self.pitch + (dy as f32) * scale).clamp(-90.0, 90.0);
     }
 
     /// Vanilla look direction from yaw/pitch (decompiled
@@ -504,6 +509,7 @@ mod tests {
         s.apply_mouse(0.0, -2.0e6);
         assert_eq!(s.pitch, -90.0);
     }
+
 
     /// Tick mapping: W walks forward (+Z at yaw 0) and stays on the floor;
     /// the net snapshot publishes the same position physics integrated.

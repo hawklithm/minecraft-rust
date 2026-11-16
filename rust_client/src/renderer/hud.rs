@@ -359,7 +359,7 @@ pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QU
 
 pub fn menu_item_count(page: u8) -> usize {
     match page {
-        1 => 4,
+        1 => 8,
         2 => 3,
         _ => MENU_ITEMS.len(),
     }
@@ -368,7 +368,7 @@ pub fn menu_item_count(page: u8) -> usize {
 /// Return the menu row under a physical-pixel cursor position. Bounds match
 /// the highlight rectangles emitted by `build_hud_ex`.
 pub fn menu_item_at(width: u32, height: u32, page: u8, cursor: (f32, f32)) -> Option<usize> {
-    super::screens::pause_menu_widgets(width, height, page, 70.0)
+    super::screens::pause_menu_widgets(width, height, page, &super::options::ClientOptions::default())
         .into_iter().find(|widget| widget.bounds.contains(cursor)).map(|widget| widget.id)
 }
 
@@ -400,6 +400,7 @@ pub struct HudState {
     pub menu_index: usize,
     pub screen_manager: super::screens::ScreenManager,
     pub fov_degrees: f32,
+    pub client_options: super::options::ClientOptions,
     /// E68: the nine hotbar stacks (`(item id, count, damage)`), drawn as colour
     /// swatches because the client has no item textures. `damage` feeds the E71
     /// durability bar.
@@ -447,6 +448,7 @@ impl Default for HudState {
             menu_index: 0,
             screen_manager: super::screens::ScreenManager::default(),
             fov_degrees: 70.0,
+            client_options: super::options::ClientOptions::default(),
             hotbar: vec![None; 9],
             window: None,
             cursor: (0.0, 0.0),
@@ -662,8 +664,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     if state.paused {
         push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.62], w, h);
         let panel_x = cx - 170.0;
-        let panel_y = h as f32 / 2.0 - 140.0;
-        push_quad(&mut out, panel_x, panel_y, cx + 170.0, panel_y + 280.0,
+        let panel_height = if state.menu_page == 1 { 420.0 } else { 280.0 };
+        let panel_y = h as f32 / 2.0 - panel_height / 2.0;
+        push_quad(&mut out, panel_x, panel_y, cx + 170.0, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
         let title = match state.menu_page {
             1 => "OPTIONS",
@@ -674,8 +677,12 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let items: Vec<String> = match state.menu_page {
             1 => vec![
                 format!("FIELD OF VIEW {:.0}", state.fov_degrees),
-                "VIEW DISTANCE 8 CHUNKS".into(),
-                "VSYNC ON".into(),
+                format!("RENDER DISTANCE {} CHUNKS", state.client_options.render_distance),
+                format!("SIMULATION DISTANCE {} CHUNKS", state.client_options.simulation_distance),
+                format!("VSYNC {}", if state.client_options.vsync { "ON" } else { "OFF" }),
+                format!("GUI SCALE {}", if state.client_options.gui_scale == 0 { "AUTO".into() } else { state.client_options.gui_scale.to_string() }),
+                format!("SENSITIVITY {:.0}%", state.client_options.sensitivity * 100.0),
+                format!("MASTER VOLUME {:.0}%", state.client_options.master_volume * 100.0),
                 "BACK".into(),
             ],
             2 => vec![
@@ -687,7 +694,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             ],
             _ => MENU_ITEMS.iter().map(|s| s.to_string()).collect(),
         };
-        let widgets = super::screens::pause_menu_widgets(w, h, state.menu_page, state.fov_degrees);
+        let widgets = super::screens::pause_menu_widgets(w, h, state.menu_page, &state.client_options);
         for (i, item) in items.iter().enumerate() {
             let bounds = widgets.get(i).map(|widget| widget.bounds)
                 .unwrap_or(super::screens::Rect { x: panel_x + 12.0, y: panel_y + 64.0 + i as f32 * 34.0, width: 316.0, height: 28.0 });
@@ -697,12 +704,17 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                           [0.35, 0.35, 0.42, 0.85], w, h);
             }
             push_text(&mut out, panel_x + 20.0, y, item, 2.0, white, w, h);
-            if state.menu_page == 1 && i == 0 {
+            if state.menu_page == 1 && matches!(i, 0 | 5 | 6) {
                 let track_left = bounds.x + 204.0;
                 let track_right = bounds.x + bounds.width - 12.0;
                 let track_y = bounds.y + bounds.height / 2.0;
                 push_quad(&mut out, track_left, track_y - 2.0, track_right, track_y + 2.0, [0.72, 0.72, 0.76, 0.95], w, h);
-                let t = ((state.fov_degrees.clamp(30.0, 110.0) - 30.0) / 80.0).clamp(0.0, 1.0);
+                let (value, min, max) = match i {
+                    0 => (state.fov_degrees, 30.0, 110.0),
+                    5 => (state.client_options.sensitivity * 100.0, 0.0, 100.0),
+                    _ => (state.client_options.master_volume * 100.0, 0.0, 100.0),
+                };
+                let t = ((value.clamp(min, max) - min) / (max - min)).clamp(0.0, 1.0);
                 let knob = track_left + (track_right - track_left) * t;
                 push_quad(&mut out, knob - 4.0, track_y - 6.0, knob + 4.0, track_y + 6.0, [0.95, 0.72, 0.22, 1.0], w, h);
             }
@@ -994,7 +1006,7 @@ mod tests {
     fn menu_hitboxes_match_drawn_rows_and_reject_outside_clicks() {
         let (w, h) = (800, 600);
         assert_eq!(menu_item_at(w, h, 0, (400.0, 230.0)), Some(0));
-        assert_eq!(menu_item_at(w, h, 1, (400.0, 264.0)), Some(1));
+        assert_eq!(menu_item_at(w, h, 1, (400.0, 196.0)), Some(1));
         assert_eq!(menu_item_at(w, h, 2, (400.0, 298.0)), Some(2));
         assert_eq!(menu_item_at(w, h, 0, (100.0, 230.0)), None);
         assert_eq!(menu_item_at(w, h, 1, (400.0, 450.0)), None);

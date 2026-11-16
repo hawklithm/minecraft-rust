@@ -4,6 +4,8 @@
 //! capture and text editing). Rendering remains in `hud.rs` so widgets can be
 //! migrated without changing the Vulkan HUD pipeline in one step.
 
+use super::options::ClientOptions;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenId {
     Pause,
@@ -57,15 +59,19 @@ impl Widget {
 
 /// Build widgets aligned with the existing pause-menu panel. This lets the
 /// shared input model drive current menu rows before the renderer migration.
-pub fn pause_menu_widgets(width: u32, height: u32, page: u8, fov_degrees: f32) -> Vec<Widget> {
+pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOptions) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;
-    let row_y = height as f32 / 2.0 - 76.0;
-    let count = match page { 1 => 4, 2 => 3, _ => 4 };
+    let row_y = height as f32 / 2.0 - if page == 1 { 146.0 } else { 76.0 };
+    let count = match page { 1 => 8, 2 => 3, _ => 4 };
     (0..count).map(|id| {
         let bounds = Rect { x: row_x, y: row_y + id as f32 * 34.0, width: 316.0, height: 28.0 };
         if page == 1 && id == 0 {
-            Widget::slider(id, bounds, 30.0, 110.0, fov_degrees)
+            Widget::slider(id, bounds, 30.0, 110.0, options.fov_degrees)
+        } else if page == 1 && id == 5 {
+            Widget::slider(id, bounds, 0.0, 1.0, options.sensitivity)
+        } else if page == 1 && id == 6 {
+            Widget::slider(id, bounds, 0.0, 1.0, options.master_volume)
         } else if page == 2 && id == 0 {
             Widget::text_field(id, bounds, "", 255)
         } else {
@@ -274,13 +280,13 @@ mod tests {
 
     #[test]
     fn menu_layout_drives_hitboxes_and_preserves_server_address_text() {
-        let options = pause_menu_widgets(800, 600, 1, 70.0);
-        assert_eq!(options.len(), 4);
+        let options = pause_menu_widgets(800, 600, 1, &ClientOptions::default());
+        assert_eq!(options.len(), 8);
         assert!(matches!(options[0].kind, WidgetKind::Slider { .. }));
-        assert!(options[1].bounds.contains((400.0, 264.0)));
+        assert!(options[1].bounds.contains((400.0, 196.0)));
 
         let mut ui = ScreenManager::default();
-        let widgets = pause_menu_widgets(800, 600, 2, 70.0);
+        let widgets = pause_menu_widgets(800, 600, 2, &ClientOptions::default());
         ui.set_widgets(widgets.clone());
         ui.set_focus(0);
         ui.insert_text("localhost:25565");

@@ -8,11 +8,27 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct ClientOptions {
     pub fov_degrees: f32,
+    pub render_distance: u8,
+    pub simulation_distance: u8,
+    pub vsync: bool,
+    /// 0 means automatic GUI scaling; 1–4 are explicit scale levels.
+    pub gui_scale: u8,
+    /// Vanilla's normalized slider value (0.0–1.0).
+    pub sensitivity: f32,
+    pub master_volume: f32,
 }
 
 impl Default for ClientOptions {
     fn default() -> Self {
-        Self { fov_degrees: 70.0 }
+        Self {
+            fov_degrees: 70.0,
+            render_distance: 8,
+            simulation_distance: 8,
+            vsync: true,
+            gui_scale: 0,
+            sensitivity: 0.5,
+            master_volume: 1.0,
+        }
     }
 }
 
@@ -21,11 +37,18 @@ impl ClientOptions {
         fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .map(|mut options| {
-                options.fov_degrees = options.fov_degrees.clamp(30.0, 110.0);
-                options
-            })
+            .map(Self::sanitize)
             .unwrap_or_default()
+    }
+
+    pub fn sanitize(mut self) -> Self {
+        self.fov_degrees = bounded(self.fov_degrees, 70.0, 30.0, 110.0);
+        self.render_distance = self.render_distance.clamp(2, 32);
+        self.simulation_distance = self.simulation_distance.clamp(2, 32);
+        self.gui_scale = self.gui_scale.min(4);
+        self.sensitivity = bounded(self.sensitivity, 0.5, 0.0, 1.0);
+        self.master_volume = bounded(self.master_volume, 1.0, 0.0, 1.0);
+        self
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -34,9 +57,18 @@ impl ClientOptions {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("create options directory: {e}"))?;
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("encode options: {e}"))?;
+        let bytes = serde_json::to_vec_pretty(&self.sanitize()).map_err(|e| format!("encode options: {e}"))?;
         fs::write(path, bytes).map_err(|e| format!("write options: {e}"))
     }
+}
+
+fn bounded(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() { value.clamp(min, max) } else { fallback }
+}
+
+pub fn mouse_sensitivity_degrees_per_pixel(sensitivity: f32) -> f32 {
+    let normalized = bounded(sensitivity, 0.5, 0.0, 1.0);
+    ((0.6 * normalized + 0.2).powi(3)) * 8.0 * 0.15
 }
 
 pub fn options_path() -> PathBuf {
@@ -58,7 +90,8 @@ pub fn options_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::ClientOptions;
+    use super::{mouse_sensitivity_degrees_per_pixel, ClientOptions};
+    use std::fs;
     use std::path::PathBuf;
 
     fn temp_options_path(label: &str) -> PathBuf {
@@ -79,11 +112,54 @@ mod tests {
     #[test]
     fn options_round_trip_and_clamp_invalid_fov_range() {
         let path = temp_options_path("roundtrip");
-        let options = ClientOptions { fov_degrees: 95.0 };
+        let options = ClientOptions { fov_degrees: 95.0, ..ClientOptions::default() };
         options.save(&path).unwrap();
         assert_eq!(ClientOptions::load(&path), options);
         std::fs::write(&path, br#"{"fov_degrees":999}"#).unwrap();
         assert_eq!(ClientOptions::load(&path).fov_degrees, 110.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_options_json_uses_defaults_for_new_fields() {
+        let path = temp_options_path("old-format");
+        fs::write(&path, r#"{"fov_degrees":85.0}"#).unwrap();
+        let options = ClientOptions::load(&path);
+        assert_eq!(options.fov_degrees, 85.0);
+        assert_eq!(options.render_distance, 8);
+        assert_eq!(options.simulation_distance, 8);
+        assert!(options.vsync);
+        assert_eq!(options.gui_scale, 0);
+        assert_eq!(options.sensitivity, 0.5);
+        assert_eq!(options.master_volume, 1.0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn settings_ranges_and_non_finite_values_are_sanitized() {
+        let options = ClientOptions {
+            fov_degrees: f32::NAN,
+            render_distance: 255,
+            simulation_distance: 0,
+            vsync: false,
+            gui_scale: 255,
+            sensitivity: f32::INFINITY,
+            master_volume: -1.0,
+        }.sanitize();
+        assert_eq!(options.fov_degrees, 70.0);
+        assert_eq!(options.render_distance, 32);
+        assert_eq!(options.simulation_distance, 2);
+        assert!(!options.vsync);
+        assert_eq!(options.gui_scale, 4);
+        assert_eq!(options.sensitivity, 0.5);
+        assert_eq!(options.master_volume, 0.0);
+    }
+
+    #[test]
+    fn sensitivity_curve_preserves_the_existing_default_turn_rate() {
+        assert!((mouse_sensitivity_degrees_per_pixel(0.5) - 0.15).abs() < 0.00001);
+        assert!(mouse_sensitivity_degrees_per_pixel(0.0) < mouse_sensitivity_degrees_per_pixel(0.5));
+        assert!(mouse_sensitivity_degrees_per_pixel(1.0) > mouse_sensitivity_degrees_per_pixel(0.5));
+        assert_eq!(mouse_sensitivity_degrees_per_pixel(f32::NAN), 0.15);
     }
 }
