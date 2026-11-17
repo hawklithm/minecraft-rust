@@ -1507,19 +1507,30 @@ async fn configuration_stage(
                     // itself is loaded by `join_inventory` on the first join of
                     // this session.
                     world.register_player_name(player_key, player_name);
-                    let inv = world.join_inventory(player_key);
-                    inv.dirty = false;
-                    if inv.total_items() == 0 {
+                    world.join_inventory(player_key);
+                    let lenient = world.craft_state(player_key);
+                    let empty = lenient.grid.iter().all(|s| s.is_empty())
+                        && lenient.result.is_empty()
+                        && lenient.carried.is_empty()
+                        && world
+                            .inventories
+                            .get(&player_key)
+                            .map(|inv| inv.total_items() == 0)
+                            .unwrap_or(true);
+                    if empty {
                         None
                     } else {
-                        let content = crate::inventory::encode_set_content(
-                            crate::inventory::PLAYER_CONTAINER_ID,
-                            inv.state_id(),
-                            &inv.menu_stacks(),
-                            &crate::inventory::Stack::EMPTY,
-                        );
-                        let held = (inv.selected() != 0)
-                            .then(|| crate::inventory::encode_set_held_slot(inv.selected()));
+                        // R02: the container 0 snapshot must carry the real
+                        // crafting grid/result and the authoritative cursor with
+                        // the player-menu state id, not just the 36 slots.
+                        let content = world.player_menu_content_payload(player_key);
+                        let selected = world
+                            .inventories
+                            .get(&player_key)
+                            .map(|inv| inv.selected())
+                            .unwrap_or(0);
+                        let held = (selected != 0)
+                            .then(|| crate::inventory::encode_set_held_slot(selected));
                         Some((content, held))
                     }
                 };
@@ -2350,42 +2361,83 @@ async fn configuration_stage(
             // E67: serverbound `container_click` (SB 17).
             Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
-                    // E194/N08.2: an open menu accepts only the exact container
-                    // and state version most recently sent to this connection.
-                    // Stale or cross-menu clicks never reach crafting/trading or
-                    // the generic mutation path; return an authoritative snapshot.
-                    let open_menu_mismatch = {
+                    // R02: one authoritative entry for every container click.
+                    //
+                    // Vanilla `handleContainerClick` (:2003) drops a packet whose
+                    // container id is not this player's current menu, (:2015)
+                    // drops an out-of-range slot, and a stale state id is
+                    // *applied* and then answered with `broadcastFullState`
+                    // (:2019/:2029). The client's changed-slot map and carried
+                    // stack are only ever a prediction.
+                    let open_menu = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        world.open_menu(player_key).is_some_and(|menu| {
-                            menu.container_id != click.container_id
-                                || menu.state_id as u32 != click.state_id
-                        })
+                        world
+                            .open_menu(player_key)
+                            .map(|menu| (menu.container_id, menu.kind, menu.state_id))
                     };
-                    if open_menu_mismatch {
-                        sync_menu(conn, &state, player_key).await;
-                        sync_inventory(conn, &state, player_key).await;
-                        continue;
+                    match open_menu {
+                        Some((container_id, _, _)) if container_id != click.container_id => {
+                            continue;
+                        }
+                        None if click.container_id != crate::inventory::PLAYER_CONTAINER_ID => {
+                            continue;
+                        }
+                        _ => {}
                     }
-                    // E80: container 0 的槽 0..4 是 2×2 合成格 + 结果槽。
                     if click.container_id == crate::inventory::PLAYER_CONTAINER_ID
-                        && click.slot >= 0 && click.slot <= 4
+                        && open_menu.is_none()
                     {
+                        // Container 0: server grid/result/cursor are authoritative.
                         let outcome = {
                             let mut world =
                                 state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            world.click_crafting(player_key, &click)
+                            world.click_player_menu(player_key, &click)
                         };
-                        if let Some((state_id, updates, _produced)) = outcome {
-                            for (slot, stack) in updates {
-                                let payload = crate::inventory::encode_set_slot(
-                                    crate::inventory::PLAYER_CONTAINER_ID,
-                                    state_id,
-                                    slot as i32,
-                                    &stack,
-                                );
-                                let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        let Some(outcome) = outcome else {
+                            // Invalid slot/input: no authoritative mutation.
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                crate::inventory::PLAYER_CONTAINER_ID,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        // The cursor only travels inside CB 19, so corrections
+                        // and cursor changes are one full container 0 sync.
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
                             }
-                            // 产物已进背包，`sync_inventory` 下一 tick 发 CB 19。
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        // Thrown / dropped stacks became real item entities in
+                        // `world.dropped_items`; the entity tracker spawns them.
+                        continue;
+                    }
+                    let ctx = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world
+                            .open_menu(player_key)
+                            .map(|menu| crate::containers::MenuContext {
+                                container_id: menu.container_id,
+                                state_id: menu.state_id,
+                                slot_count: menu.kind.total_slots() as i16,
+                                kind: Some(menu.kind),
+                            })
+                    };
+                    if let Some(ctx) = &ctx {
+                        if crate::containers::validate_menu_click(ctx, &click).is_err() {
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
                             continue;
                         }
                     }
@@ -2434,7 +2486,14 @@ async fn configuration_stage(
                         sync_inventory(conn, &state, player_key).await;
                         continue;
                     }
-                    if let Some(crate::containers::MenuClickResult::Applied { state_id, updates }) = outcome {
+                    if let Some(crate::containers::MenuClickResult::Applied {
+                        state_id,
+                        updates,
+                        full_resync,
+                    }) = outcome
+                    {
+                        // `updates` is empty for a no-op click, which therefore
+                        // sends nothing at all (vanilla `broadcastChanges`).
                         let container_id = {
                             let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             world.open_menu(player_key).map(|m| m.container_id).unwrap_or(0)
@@ -2449,7 +2508,10 @@ async fn configuration_stage(
                             let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
                         }
                         // The carried stack only travels inside CB 19, so the
-                        // menu is re-sent after every click.
+                        // menu is re-sent after every click. A stale client
+                        // state id additionally forces vanilla's
+                        // `broadcastFullState` (same packet, same snapshot).
+                        let _ = full_resync;
                         sync_menu(conn, &state, player_key).await;
                         // The player half is the same inventory the hotbar
                         // mirrors, so container 0 needs a refresh too.
@@ -3395,19 +3457,19 @@ async fn sync_inventory(
 ) {
     let payload = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        match world.inventories.get_mut(&player_key) {
-            Some(inv) if inv.dirty => {
-                inv.dirty = false;
-                let state_id = inv.bump_state();
-                let stacks = inv.menu_stacks();
-                Some(crate::inventory::encode_set_content(
-                    crate::inventory::PLAYER_CONTAINER_ID,
-                    state_id,
-                    &stacks,
-                    &crate::inventory::Stack::EMPTY,
-                ))
-            }
-            _ => None,
+        let dirty = world
+            .inventories
+            .get(&player_key)
+            .map(|inv| inv.dirty)
+            .unwrap_or(false);
+        if dirty {
+            // R02: container 0 is the player inventory menu, so the full sync
+            // must carry the real 2×2 crafting grid/result and the server
+            // cursor. `PlayerInventory::menu_stacks` alone would blank the grid
+            // and clear the client's cursor stack.
+            Some(world.player_menu_content_payload(player_key))
+        } else {
+            None
         }
     };
     if let Some(payload) = payload {
@@ -4344,25 +4406,45 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         }
                         "take" => {
                             let key = *keys.first().unwrap_or(&0);
-                            let produced = w.click_crafting(
+                            // R02: the RCON debug path goes through the same
+                            // authoritative engine, then moves the produced
+                            // stack from the cursor into the inventory (and
+                            // clears the cursor) so nothing is duplicated.
+                            let state_id = w.craft_state(key).state_id as u32;
+                            let outcome = w.click_player_menu(
                                 key,
                                 &crate::containers::Click {
-                                    container_id: 0, state_id: 0, slot: 0, button: 0,
-                                    input: 0, changed_slots: Vec::new(),
+                                    container_id: 0,
+                                    state_id,
+                                    slot: 0,
+                                    button: 0,
+                                    input: 0,
+                                    changed_slots: Vec::new(),
                                     carried: crate::inventory::Stack::EMPTY,
                                     changed_hashed: Vec::new(),
                                     carried_hashed: crate::containers::HashedStack::EMPTY,
                                 },
                             );
-                            match produced {
-                                Some((_, _, stack)) => lines.push(format!(
-                                    "craft take -> {} x{}",
-                                    stack.item
-                                        .and_then(|i| crate::items::item_registry().name_of(i as usize))
-                                        .unwrap_or("nothing"),
-                                    stack.count
-                                )),
-                                None => lines.push("craft take -> no result".to_string()),
+                            match outcome {
+                                Some(o) if o.carried.item.is_some() => {
+                                    let carried = o.carried;
+                                    let left = w.join_inventory(key).add(
+                                        carried.item.unwrap_or(0),
+                                        carried.count,
+                                    );
+                                    w.crafting.entry(key).or_default().carried =
+                                        crate::inventory::Stack::EMPTY;
+                                    lines.push(format!(
+                                        "craft take -> {} x{}",
+                                        carried
+                                            .item
+                                            .and_then(|i| crate::items::item_registry()
+                                                .name_of(i as usize))
+                                            .unwrap_or("nothing"),
+                                        carried.count - left
+                                    ))
+                                }
+                                _ => lines.push("craft take -> no result".to_string()),
                             }
                         }
                         _ => {

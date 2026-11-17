@@ -121,16 +121,29 @@ pub fn find_result_3x3(grid: &[Stack; 9]) -> Option<(u32, u32)> {
 }
 
 /// 一个玩家背包合成格的运行时状态。
+///
+/// R02: this is also the **authoritative server-side session** for container 0
+/// (`InventoryMenu`): the 2×2 grid, the derived result slot plus the menu-level
+/// `stateId` the client echoes (`AbstractContainerMenu.getStateId`) and the
+/// server cursor (`getCarried`). The client's `carriedItem`/`changedSlots` are
+/// only ever a *prediction* compared against this state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CraftingRuntime {
     pub grid: [Stack; GRID_SLOTS],
     pub result: Stack,
     pub state_id: i32,
+    /// `AbstractContainerMenu.getCarried()` for container 0.
+    pub carried: Stack,
 }
 
 impl Default for CraftingRuntime {
     fn default() -> Self {
-        CraftingRuntime { grid: [Stack::EMPTY; GRID_SLOTS], result: Stack::EMPTY, state_id: 0 }
+        CraftingRuntime {
+            grid: [Stack::EMPTY; GRID_SLOTS],
+            result: Stack::EMPTY,
+            state_id: 0,
+            carried: Stack::EMPTY,
+        }
     }
 }
 

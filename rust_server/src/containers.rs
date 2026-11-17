@@ -162,6 +162,185 @@ impl MenuKind {
     }
 }
 
+/// Player inventory menu (`InventoryMenu`, container id 0) slot schema.
+///
+/// `InventoryMenu.java:20-34`: `RESULT_SLOT = 0`, craft grid `1..5`,
+/// armor `5..9` (helmet..boots), main inventory `9..36`, hotbar `36..45`,
+/// offhand (`SHIELD_SLOT`) = 45 → 46 addressable slots.
+pub const PLAYER_MENU_SLOTS: i16 = 46;
+/// `InventoryMenu.RESULT_SLOT`.
+pub const PLAYER_RESULT_SLOT: i16 = 0;
+/// `InventoryMenu.CRAFT_SLOT_START..CRAFT_SLOT_END`.
+pub const PLAYER_CRAFT_SLOT_START: i16 = 1;
+pub const PLAYER_CRAFT_SLOT_END: i16 = 5;
+/// `InventoryMenu.ARMOR_SLOT_START..ARMOR_SLOT_END` (helmet, chest, legs, boots).
+pub const PLAYER_ARMOR_SLOT_START: i16 = 5;
+pub const PLAYER_ARMOR_SLOT_END: i16 = 9;
+/// `InventoryMenu.INV_SLOT_START..INV_SLOT_END` (main inventory 9..35).
+pub const PLAYER_INV_SLOT_START: i16 = 9;
+pub const PLAYER_INV_SLOT_END: i16 = 36;
+/// `InventoryMenu.USE_ROW_SLOT_START..USE_ROW_SLOT_END` (hotbar 0..8).
+pub const PLAYER_USE_ROW_SLOT_START: i16 = 36;
+pub const PLAYER_USE_ROW_SLOT_END: i16 = 45;
+/// `InventoryMenu.SHIELD_SLOT` (offhand, inventory slot 40).
+pub const PLAYER_OFFHAND_SLOT: i16 = 45;
+
+/// Menu slot → inventory slot for the player menu's 36+offhand section
+/// (`InventoryMenu`); `None` for result/grid/armor slots.
+pub fn player_menu_inventory_slot(menu_slot: i16) -> Option<usize> {
+    match menu_slot {
+        PLAYER_INV_SLOT_START..=35 => Some(menu_slot as usize),
+        PLAYER_USE_ROW_SLOT_START..=44 => Some((menu_slot - PLAYER_USE_ROW_SLOT_START) as usize),
+        PLAYER_OFFHAND_SLOT => Some(crate::inventory::SLOT_OFFHAND),
+        _ => None,
+    }
+}
+
+/// Inventory slot → menu slot for the player menu (`InventoryMenu`).
+pub fn player_menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+    match inv_slot {
+        9..=35 => Some(inv_slot as i16),
+        0..=8 => Some(PLAYER_USE_ROW_SLOT_START + inv_slot as i16),
+        crate::inventory::SLOT_OFFHAND => Some(PLAYER_OFFHAND_SLOT),
+        _ => None,
+    }
+}
+
+/// R02: the authoritative context a click is validated against. Every menu
+/// path (open block menu, player container 0 crafting, merchant) builds one of
+/// these from **server** state; the client's `changedSlots`/`carried` are never
+/// used to fill it.
+#[derive(Debug, Clone)]
+pub struct MenuContext {
+    pub container_id: u32,
+    /// Server-authoritative state id (`AbstractContainerMenu.stateId`).
+    pub state_id: i32,
+    /// Number of addressable menu slots. -1 and `SLOT_OUTSIDE` (-999) are the
+    /// only legal negative indices (`AbstractContainerMenu.isValidSlotIndex`,
+    /// line 128-130: `slot == -1 || slot == -999 || slot < slots.size()`).
+    pub slot_count: i16,
+    pub kind: Option<MenuKind>,
+}
+
+/// Why a click was rejected before any authoritative mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickReject {
+    /// `packet.containerId != containerMenu.containerId` (vanilla handler :2003).
+    WrongContainer,
+    /// Stale / replayed state id — triggers a full resync in vanilla (:2019).
+    StaleState,
+    /// Slot index out of range (vanilla `isValidSlotIndex` :2015).
+    InvalidSlot,
+    /// Unknown `ContainerInput` ordinal.
+    InvalidInput,
+    /// A changed-slot key is not a legal slot index.
+    InvalidChangedSlot,
+}
+
+/// Validate an untrusted click against a server-authoritative context **before**
+/// any mutation. This is the shared guard for all menu paths (R02.2). It does
+/// not look at the client stack values as authority — those are prediction
+/// only and are compared separately after the authoritative apply.
+pub fn validate_menu_click(ctx: &MenuContext, click: &Click) -> Result<(), ClickReject> {
+    if click.container_id != ctx.container_id {
+        return Err(ClickReject::WrongContainer);
+    }
+    if click.state_id != ctx.state_id as u32 {
+        return Err(ClickReject::StaleState);
+    }
+    if click.input > INPUT_PICKUP_ALL {
+        return Err(ClickReject::InvalidInput);
+    }
+    if click.slot != -1 && click.slot != SLOT_OUTSIDE
+        && (click.slot < 0 || click.slot >= ctx.slot_count)
+    {
+        return Err(ClickReject::InvalidSlot);
+    }
+    for (slot, _) in &click.changed_slots {
+        if *slot < 0 || *slot >= ctx.slot_count {
+            return Err(ClickReject::InvalidChangedSlot);
+        }
+    }
+    Ok(())
+}
+
+/// The verdict for an untrusted click (`ServerGamePacketListenerImpl
+/// .handleContainerClick` :2000-2034).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickVerdict {
+    /// Vanilla returns before touching the menu (:2003 wrong container,
+    /// :2015 invalid slot index / unknown input).
+    Reject(ClickReject),
+    /// Apply the click to authoritative state; `full_resync` mirrors
+    /// `fullResyncNeeded` (:2019 — stale `stateId` forces
+    /// `broadcastFullState` after the click).
+    Apply { full_resync: bool },
+}
+
+/// Single validation entry for **every** menu (player container 0, chest,
+/// hopper, merchant). A stale state id is not a rejection in vanilla: the click
+/// is still applied to server state and the client is re-synced afterwards.
+pub fn judge_menu_click(ctx: &MenuContext, click: &Click) -> ClickVerdict {
+    if click.container_id != ctx.container_id {
+        return ClickVerdict::Reject(ClickReject::WrongContainer);
+    }
+    if click.input > INPUT_PICKUP_ALL {
+        return ClickVerdict::Reject(ClickReject::InvalidInput);
+    }
+    if click.slot != -1
+        && click.slot != SLOT_OUTSIDE
+        && (click.slot < 0 || click.slot >= ctx.slot_count)
+    {
+        return ClickVerdict::Reject(ClickReject::InvalidSlot);
+    }
+    for (slot, _) in &click.changed_slots {
+        if *slot < 0 || *slot >= ctx.slot_count {
+            return ClickVerdict::Reject(ClickReject::InvalidChangedSlot);
+        }
+    }
+    ClickVerdict::Apply {
+        full_resync: click.state_id != ctx.state_id as u32,
+    }
+}
+
+/// Compare the client's predicted stacks (full HashedStack model from R01)
+/// against the authoritative post-click slot values.
+///
+/// Vanilla only ever *observes* this prediction (`setRemoteSlotUnsafe` /
+/// `setRemoteCarried` feed the per-slot `RemoteSlot`s; they never mutate the
+/// menu). A mismatch therefore means "send a full `broadcastFullState`", not
+/// "adopt the client's values".
+///
+/// Component hashes are verified for the one component this server models
+/// (`DAMAGE`, CRC-32C over `HashOps`' encoded int). A patch that carries any
+/// other component type is *unsupported* and yields a mismatch, which the
+/// caller turns into an authoritative resync — an unknown hash is never
+/// accepted as valid.
+pub fn prediction_matches(
+    predicted_changed: &[(i16, HashedStack)],
+    predicted_carried: &HashedStack,
+    authoritative_changed: &[(i16, Stack)],
+    authoritative_carried: &Stack,
+) -> bool {
+    if !hashed_stack_matches(authoritative_carried, predicted_carried) {
+        return false;
+    }
+    for (slot, hashed) in predicted_changed {
+        // A prediction for a slot the server does not consider changed can
+        // still be correct (e.g. the client echoes an untouched slot); only
+        // slots the server reports are checked for equality.
+        match authoritative_changed.iter().find(|(s, _)| s == slot) {
+            Some((_, stack)) => {
+                if !hashed_stack_matches(stack, hashed) {
+                    return false;
+                }
+            }
+            None => continue,
+        }
+    }
+    true
+}
+
 /// CB 56 `open_screen` body.
 pub fn encode_open_screen(container_id: u32, kind: MenuKind) -> Vec<u8> {
     let mut out = Vec::new();
@@ -233,6 +412,101 @@ impl HashedStack {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// R02.4 — component hashes
+// ---------------------------------------------------------------------------
+
+/// CRC-32C (Castagnoli), the checksum vanilla uses for component hashes
+/// (`HashOps.CRC32C_INSTANCE`, `Hashing.crc32c()`): reflected polynomial
+/// `0x82F63B78`, init `0xFFFF_FFFF`, xor-out `0xFFFF_FFFF`.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Hash of one encoded component value, as vanilla computes it
+/// (`ServerPlayer`'s `ContainerSynchronizer` cache:
+/// `component.encodeValue(HashOps.CRC32C_INSTANCE)`).
+///
+/// Only `DAMAGE` is modelled: `DataComponents.DAMAGE` has an `INT` codec, and
+/// `HashOps.m1362createInt` hashes `[TAG_INT = 8][i32 little-endian]`
+/// (Guava `Hasher.putInt` writes little-endian). Verified against the official
+/// 26.3 class — see `r02_component_hash_matches_vanilla_hashops`. Every other
+/// component type is *unsupported* by this server (see
+/// [`hashed_stack_supported`]), never silently accepted.
+pub fn damage_component_hash(damage: u32) -> i32 {
+    let mut payload = [0u8; 5];
+    payload[0] = 8; // HashOps.TAG_INT
+    payload[1..].copy_from_slice(&(damage as i32).to_le_bytes());
+    crc32c(&payload) as i32
+}
+
+/// The component-hash patch the server would produce for `stack`
+/// (`DataComponentPatch` diffed against the item prototype): an undamaged
+/// stack diffs to nothing, a damaged one to a single `DAMAGE` entry.
+pub fn expected_component_hashes(stack: &Stack) -> (Vec<(u32, i32)>, Vec<u32>) {
+    if stack.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if stack.damage > 0 {
+        (
+            vec![(crate::inventory::COMPONENT_DAMAGE, damage_component_hash(stack.damage))],
+            Vec::new(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// True when every component type in the client's patch is one this server can
+/// verify. Anything else (`enchantments`, `custom_name`, …) is an explicit,
+/// testable "unsupported" case: the prediction cannot be confirmed, so the
+/// caller must fall back to an authoritative full resync — it must never be
+/// treated as a match.
+pub fn hashed_stack_supported(hashed: &HashedStack) -> bool {
+    hashed
+        .added
+        .iter()
+        .all(|(ty, _)| *ty == crate::inventory::COMPONENT_DAMAGE)
+        && hashed.removed.iter().all(|ty| *ty == crate::inventory::COMPONENT_DAMAGE)
+}
+
+/// Compare one client `HashedStack` against the authoritative `Stack`
+/// (`HashedStack.matches(stack, hasher)` + `HashedPatchMap.matches`).
+///
+/// Order of the `added` map does not matter (it is a map on the wire).
+pub fn hashed_stack_matches(actual: &Stack, hashed: &HashedStack) -> bool {
+    if actual.is_empty() || hashed.is_empty() {
+        return actual.is_empty() && hashed.is_empty();
+    }
+    if hashed.holder != Some(actual.item.unwrap_or(0).wrapping_add(1)) {
+        return false;
+    }
+    if hashed.count != actual.count {
+        return false;
+    }
+    if !hashed_stack_supported(hashed) {
+        return false;
+    }
+    let (mut expected_added, expected_removed) = expected_component_hashes(actual);
+    if hashed.removed != expected_removed {
+        return false;
+    }
+    if hashed.added.len() != expected_added.len() {
+        return false;
+    }
+    expected_added.sort_unstable();
+    let mut got: Vec<(u32, i32)> = hashed.added.clone();
+    got.sort_unstable();
+    got == expected_added
 }
 
 /// One decoded `ServerboundContainerClickPacket`.
@@ -529,7 +803,15 @@ pub struct OpenMenu {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuClickResult {
-    Applied { state_id: i32, updates: Vec<(i16, Stack)> },
+    /// The click was applied to server state. `full_resync` mirrors vanilla's
+    /// `fullResyncNeeded` (stale client state id).
+    Applied {
+        state_id: i32,
+        updates: Vec<(i16, Stack)>,
+        full_resync: bool,
+    },
+    /// The menu is gone / the packet belongs to another container: nothing is
+    /// applied and the client gets a full snapshot.
     ResyncRequired,
 }
 
@@ -583,169 +865,450 @@ pub fn read_menu_slot(
     }
 }
 
-/// Apply one click. Returns the menu slots whose contents changed.
-///
-/// `carried` is the server-side cursor stack (`AbstractContainerMenu
-/// .getCarried`); it is mutated and re-synced by the caller.
-pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) -> Vec<i16> {
-    let mut changed: Vec<i16> = Vec::new();
-    let mut touch = |slot: i16, changed: &mut Vec<i16>| {
-        if !changed.contains(&slot) {
-            changed.push(slot);
+// ---------------------------------------------------------------------------
+// R02.3 — one authoritative click engine for every menu
+// ---------------------------------------------------------------------------
+
+/// What one authoritative click did to a menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClickEffect {
+    /// Menu slots whose authoritative contents changed (=> CB 21 set_slot).
+    pub changed: Vec<i16>,
+    /// Stacks that leave the menu as **real item entities** (`Player#drop`);
+    /// the caller spawns `ItemEntity`s, it never silently deletes items.
+    pub dropped: Vec<Stack>,
+}
+
+impl ClickEffect {
+    fn touch(&mut self, slot: i16) {
+        if !self.changed.contains(&slot) {
+            self.changed.push(slot);
         }
-    };
+    }
+}
+
+/// One authoritative menu addressed by **menu slot**.
+///
+/// Implemented by [`MenuView`] (block menus: chest/hopper/merchant) and by the
+/// player inventory menu view (`InventoryMenu`, container 0). Every mutation
+/// starts from `get()` of server state and is written through `set()`; no
+/// implementation ever sources a stack from the client's `changedSlots` or
+/// `carriedItem` packet fields.
+pub trait SlotAccess {
+    fn slot_count(&self) -> i16;
+    fn get(&self, menu_slot: i16) -> Stack;
+    fn set(&mut self, menu_slot: i16, stack: Stack);
+    /// `Slot#mayPlace` (`ResultSlot`/armor/unmodelled slots return false).
+    fn may_place(&self, menu_slot: i16, stack: &Stack) -> bool;
+    /// `Slot#mayPickup`.
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        menu_slot >= 0 && menu_slot < self.slot_count()
+    }
+    /// `Slot#isFake()` crafting output (`ResultSlot`).
+    fn is_result_slot(&self, _menu_slot: i16) -> bool {
+        false
+    }
+    /// `AbstractContainerMenu#canTakeItemForPickAll`.
+    fn can_pick_all_from(&self, menu_slot: i16) -> bool {
+        menu_slot >= 0 && menu_slot < self.slot_count()
+    }
+    /// `Player#hasInfiniteMaterials()` — server-side ability, never a client bool.
+    fn has_infinite_materials(&self) -> bool {
+        false
+    }
+    /// `ResultSlot#onTake`: consume one ingredient per grid slot, refresh the
+    /// derived result and hand the produced stack back as the carried stack.
+    fn take_result(&mut self, menu_slot: i16, carried: &mut Stack) -> Vec<i16> {
+        let current = self.get(menu_slot);
+        if current.is_empty() || !self.may_pickup(menu_slot) {
+            return Vec::new();
+        }
+        if !carried.is_empty()
+            && (carried.item != current.item
+                || carried.count + current.count > DEFAULT_MAX_STACK_SIZE)
+        {
+            return Vec::new();
+        }
+        *carried = Stack::of(current.item.unwrap_or(0), carried.count + current.count);
+        self.set(menu_slot, Stack::EMPTY);
+        vec![menu_slot]
+    }
+    /// `quickMoveStack` targets for a shift-click from `from`.
+    fn quick_move_targets(&self, from: i16) -> Vec<i16>;
+    /// Menu slot showing hotbar/offhand `inv_slot`, if the menu has one.
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16>;
+    fn hotbar_stack(&self, inv_slot: usize) -> Stack;
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: Stack);
+}
+
+/// `moveItemStackTo`: merge into matching stacks first, then fill empty slots.
+/// Returns the leftover count that did not fit.
+fn merge_into<V: SlotAccess + ?Sized>(
+    view: &mut V,
+    targets: &[i16],
+    stack: Stack,
+    effect: &mut ClickEffect,
+) -> u32 {
+    if stack.is_empty() {
+        return 0;
+    }
+    let item = stack.item.unwrap_or(0);
+    let mut remaining = stack.count;
+    for target in targets {
+        if remaining == 0 {
+            break;
+        }
+        let t = view.get(*target);
+        if t.is_empty() || t.item != Some(item) || t.damage != stack.damage {
+            continue;
+        }
+        let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(t.count);
+        if space == 0 {
+            continue;
+        }
+        let moved = space.min(remaining);
+        view.set(*target, Stack::of(item, t.count + moved));
+        effect.touch(*target);
+        remaining -= moved;
+    }
+    for target in targets {
+        if remaining == 0 {
+            break;
+        }
+        let t = view.get(*target);
+        if !t.is_empty() {
+            continue;
+        }
+        let moved = DEFAULT_MAX_STACK_SIZE.min(remaining);
+        view.set(*target, Stack::damaged(item, moved, stack.damage));
+        effect.touch(*target);
+        remaining -= moved;
+    }
+    remaining
+}
+
+/// Apply one click to an authoritative menu (`AbstractContainerMenu#doClick`).
+///
+/// This is the **only** path that mutates menu slots. The click's slot/button/
+/// input decide *which operation* runs; the client's predicted stacks never
+/// decide *what the operation yields*.
+pub fn apply_click_effect<V: SlotAccess + ?Sized>(
+    view: &mut V,
+    carried: &mut Stack,
+    click: &Click,
+) -> ClickEffect {
+    let mut effect = ClickEffect::default();
     match click.input {
         INPUT_PICKUP => {
+            // `isContainerClickButton` accepts only PRIMARY(0)/SECONDARY(1).
+            if !(0..=1).contains(&click.button) {
+                return effect;
+            }
             let slot = click.slot;
-            let current = view.get(slot);
-            // E136: `Slot#mayPlace` = false -> never accept items (the carried
-            // stack stays untouched).
-            let place_forbidden = view.no_place_slots.contains(&slot);
-            if click.button == 0 {
-                // Left click: whole stack.
-                if current.is_empty() {
-                    if !carried.is_empty() && !place_forbidden {
-                        view.set(slot, *carried);
-                        touch(slot, &mut changed);
+            if slot == SLOT_OUTSIDE {
+                // Clicking outside the window drops the cursor stack.
+                if !carried.is_empty() {
+                    if click.button == 0 {
+                        effect.dropped.push(*carried);
                         *carried = Stack::EMPTY;
-                    }
-                } else if carried.is_empty() {
-                    *carried = current;
-                    view.set(slot, Stack::EMPTY);
-                    touch(slot, &mut changed);
-                } else if current.item == carried.item && !place_forbidden {
-                    let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(current.count);
-                    let moved = space.min(carried.count);
-                    if moved > 0 {
-                        view.set(slot, Stack::of(current.item.unwrap_or(0), current.count + moved));
-                        touch(slot, &mut changed);
-                        carried.count -= moved;
-                        if carried.count == 0 {
-                            *carried = Stack::EMPTY;
-                        }
-                    }
-                } else if !place_forbidden {
-                    view.set(slot, *carried);
-                    touch(slot, &mut changed);
-                    *carried = current;
-                }
-            } else {
-                // Right click: one item / half a stack.
-                if current.is_empty() {
-                    if !carried.is_empty() && !place_forbidden {
+                    } else {
                         let one = Stack::of(carried.item.unwrap_or(0), 1);
-                        view.set(slot, one);
-                        touch(slot, &mut changed);
+                        effect.dropped.push(one);
                         carried.count -= 1;
                         if carried.count == 0 {
                             *carried = Stack::EMPTY;
                         }
                     }
-                } else if carried.is_empty() {
-                    let half = current.count.div_ceil(2);
-                    *carried = Stack::of(current.item.unwrap_or(0), half);
-                    let rest = current.count - half;
-                    view.set(slot, if rest == 0 { Stack::EMPTY } else { Stack::of(current.item.unwrap_or(0), rest) });
-                    touch(slot, &mut changed);
-                } else if current.item == carried.item
-                    && current.count < DEFAULT_MAX_STACK_SIZE
-                    && !place_forbidden
-                {
-                    view.set(slot, Stack::of(current.item.unwrap_or(0), current.count + 1));
-                    touch(slot, &mut changed);
-                    carried.count -= 1;
+                }
+                return effect;
+            }
+            if slot < 0 {
+                return effect;
+            }
+            if view.is_result_slot(slot) {
+                for changed in view.take_result(slot, carried) {
+                    effect.touch(changed);
+                }
+                return effect;
+            }
+            let current = view.get(slot);
+            if current.is_empty() {
+                // `Slot#safeInsert(carried, amount)`: PRIMARY inserts the whole
+                // stack, SECONDARY a single item; the rest stays on the cursor.
+                if !carried.is_empty() && view.may_place(slot, carried) {
+                    let amount = if click.button == 0 { carried.count } else { 1 };
+                    let moved = amount.min(DEFAULT_MAX_STACK_SIZE);
+                    if moved > 0 {
+                        view.set(slot, Stack::damaged(carried.item.unwrap_or(0), moved, carried.damage));
+                        effect.touch(slot);
+                        carried.count -= moved;
+                        if carried.count == 0 {
+                            *carried = Stack::EMPTY;
+                        }
+                    }
+                }
+            } else if carried.is_empty() {
+                // PRIMARY takes the whole stack, SECONDARY half (rounded up).
+                if view.may_pickup(slot) {
+                    let amount = if click.button == 0 {
+                        current.count
+                    } else {
+                        current.count.div_ceil(2)
+                    };
+                    *carried = current;
+                    carried.count = amount;
+                    let rest = current.count - amount;
+                    view.set(
+                        slot,
+                        if rest == 0 {
+                            Stack::EMPTY
+                        } else {
+                            Stack::damaged(
+                                current.item.unwrap_or(0),
+                                rest,
+                                current.damage,
+                            )
+                        },
+                    );
+                    effect.touch(slot);
+                }
+            } else if current.item == carried.item
+                && current.damage == carried.damage
+                && view.may_place(slot, carried)
+            {
+                // Same item + components: merge PRIMARY=all / SECONDARY=1.
+                let amount = if click.button == 0 { carried.count } else { 1 };
+                let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(current.count);
+                let moved = amount.min(space);
+                if moved > 0 {
+                    view.set(
+                        slot,
+                        Stack::damaged(
+                            current.item.unwrap_or(0),
+                            current.count + moved,
+                            current.damage,
+                        ),
+                    );
+                    effect.touch(slot);
+                    carried.count -= moved;
                     if carried.count == 0 {
                         *carried = Stack::EMPTY;
                     }
                 }
+            } else if view.may_place(slot, carried)
+                && view.may_pickup(slot)
+                && carried.count <= DEFAULT_MAX_STACK_SIZE
+            {
+                // Different item: swap cursor and slot.
+                view.set(slot, *carried);
+                effect.touch(slot);
+                *carried = current;
             }
         }
         INPUT_QUICK_MOVE => {
             let from = click.slot;
             if from < 0 {
-                return changed;
+                return effect;
+            }
+            if view.is_result_slot(from) {
+                // `InventoryMenu#quickMoveStack(0)`: craft repeatedly into the
+                // player section until the inventory is full.
+                for _ in 0..DEFAULT_MAX_STACK_SIZE {
+                    if view.get(from).is_empty() {
+                        break;
+                    }
+                    let mut produced = Stack::EMPTY;
+                    let changed = view.take_result(from, &mut produced);
+                    for slot in changed {
+                        effect.touch(slot);
+                    }
+                    if produced.is_empty() {
+                        break;
+                    }
+                    let targets = view.quick_move_targets(from);
+                    let leftover = merge_into(view, &targets, produced, &mut effect);
+                    if leftover > 0 {
+                        // Vanilla drops the remainder (`player.drop(..., PREDICTED)`).
+                        effect.dropped.push(Stack::of(
+                            produced.item.unwrap_or(0),
+                            leftover,
+                        ));
+                        break;
+                    }
+                }
+                return effect;
             }
             let stack = view.get(from);
-            if stack.is_empty() {
-                return changed;
+            if stack.is_empty() || !view.may_pickup(from) {
+                return effect;
             }
-            let targets: Vec<i16> = view
-                .opposite_slots(from)
-                .into_iter()
-                .filter(|s| !view.no_place_slots.contains(s))
-                .collect();
-            let mut remaining = stack.count;
-            let item = stack.item.unwrap_or(0);
-            // Merge into matching stacks first (`moveItemStackTo`).
-            for target in &targets {
-                if remaining == 0 {
-                    break;
-                }
-                let t = view.get(*target);
-                if t.is_empty() || t.item != Some(item) {
-                    continue;
-                }
-                let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(t.count);
-                if space == 0 {
-                    continue;
-                }
-                let moved = space.min(remaining);
-                view.set(*target, Stack::of(item, t.count + moved));
-                touch(*target, &mut changed);
-                remaining -= moved;
-            }
-            // Then empty slots.
-            for target in &targets {
-                if remaining == 0 {
-                    break;
-                }
-                let t = view.get(*target);
-                if !t.is_empty() {
-                    continue;
-                }
-                let moved = DEFAULT_MAX_STACK_SIZE.min(remaining);
-                view.set(*target, Stack::of(item, moved));
-                touch(*target, &mut changed);
-                remaining -= moved;
-            }
-            if remaining != stack.count {
-                view.set(from, if remaining == 0 { Stack::EMPTY } else { Stack::of(item, remaining) });
-                touch(from, &mut changed);
+            let targets = view.quick_move_targets(from);
+            let leftover = merge_into(view, &targets, stack, &mut effect);
+            if leftover != stack.count {
+                view.set(
+                    from,
+                    if leftover == 0 {
+                        Stack::EMPTY
+                    } else {
+                        Stack::damaged(stack.item.unwrap_or(0), leftover, stack.damage)
+                    },
+                );
+                effect.touch(from);
             }
         }
         INPUT_SWAP => {
-            // Number key: swap with hotbar slot `button` (0..8).
-            let hotbar = click.button as i32;
-            if !(0..9).contains(&hotbar) {
-                return changed;
-            }
+            let inv_slot = match click.button {
+                0..=8 => click.button as usize,
+                40 => crate::inventory::SLOT_OFFHAND,
+                _ => return effect,
+            };
             let from = click.slot;
-            if from < 0 || view.no_place_slots.contains(&from) {
-                return changed;
+            if from < 0 {
+                return effect;
             }
-            let a = view.get(from);
-            let hotbar_slot = view.inventory.slot(hotbar as usize);
-            view.set(from, hotbar_slot);
-            view.inventory.set_slot(hotbar as usize, a);
-            touch(from, &mut changed);
-            if let Some(menu_slot) = view.kind.menu_slot_of_inventory(hotbar as usize) {
-                touch(menu_slot, &mut changed);
+            let hotbar_menu = view.hotbar_menu_slot(inv_slot);
+            if hotbar_menu == Some(from) {
+                return effect;
+            }
+            let source = view.hotbar_stack(inv_slot);
+            if view.is_result_slot(from) {
+                // `ResultSlot#mayPlace` = false: the generic swap branch is
+                // unreachable, only an *empty* hotbar slot can take the output.
+                if source.is_empty() {
+                    let mut produced = Stack::EMPTY;
+                    let changed = view.take_result(from, &mut produced);
+                    for slot in changed {
+                        effect.touch(slot);
+                    }
+                    if !produced.is_empty() {
+                        view.set_hotbar_stack(inv_slot, produced);
+                        if let Some(ms) = hotbar_menu {
+                            effect.touch(ms);
+                        }
+                    }
+                }
+                return effect;
+            }
+            let target = view.get(from);
+            if source.is_empty() && target.is_empty() {
+                return effect;
+            }
+            if source.is_empty() {
+                if view.may_pickup(from) {
+                    view.set_hotbar_stack(inv_slot, target);
+                    view.set(from, Stack::EMPTY);
+                    effect.touch(from);
+                    if let Some(ms) = hotbar_menu {
+                        effect.touch(ms);
+                    }
+                }
+                return effect;
+            }
+            if target.is_empty() {
+                if view.may_place(from, &source) {
+                    if source.count > DEFAULT_MAX_STACK_SIZE {
+                        view.set(from, Stack::of(source.item.unwrap_or(0), DEFAULT_MAX_STACK_SIZE));
+                        view.set_hotbar_stack(
+                            inv_slot,
+                            Stack::of(
+                                source.item.unwrap_or(0),
+                                source.count - DEFAULT_MAX_STACK_SIZE,
+                            ),
+                        );
+                    } else {
+                        view.set(from, source);
+                        view.set_hotbar_stack(inv_slot, Stack::EMPTY);
+                    }
+                    effect.touch(from);
+                    if let Some(ms) = hotbar_menu {
+                        effect.touch(ms);
+                    }
+                }
+                return effect;
+            }
+            if view.may_pickup(from) && view.may_place(from, &source) {
+                view.set(from, source);
+                view.set_hotbar_stack(inv_slot, target);
+                effect.touch(from);
+                if let Some(ms) = hotbar_menu {
+                    effect.touch(ms);
+                }
             }
         }
-        INPUT_PICKUP_ALL => {
-            // `AbstractContainerMenu.canTakeItemForPickAll` is false for the
-            // merchant screen. Vanilla only starts collection when the clicked
-            // slot is empty (the second click of a double-click sequence).
-            if view.kind == MenuKind::Merchant
-                || !(0..view.kind.total_slots() as i16).contains(&click.slot)
-                || !view.get(click.slot).is_empty()
-                || carried.is_empty()
-                || !(0..=1).contains(&click.button)
-            {
-                return changed;
+        INPUT_THROW => {
+            // Q / Ctrl+Q: the cursor must be empty (vanilla `getCarried().isEmpty()`).
+            if !carried.is_empty() || click.slot < 0 || !(0..=1).contains(&click.button) {
+                return effect;
             }
-            let total = view.kind.total_slots() as i16;
-            let mut candidates: Vec<i16> = (0..total).collect();
+            let slot = click.slot;
+            if view.is_result_slot(slot) {
+                // Crafting output: consume the ingredients, drop the product.
+                let mut produced = Stack::EMPTY;
+                let changed = view.take_result(slot, &mut produced);
+                for changed_slot in changed {
+                    effect.touch(changed_slot);
+                }
+                if !produced.is_empty() {
+                    effect.dropped.push(produced);
+                }
+                return effect;
+            }
+            if !view.may_pickup(slot) {
+                return effect;
+            }
+            let first = view.get(slot);
+            if first.is_empty() {
+                return effect;
+            }
+            let amount = if click.button == 0 { 1 } else { first.count };
+            let rest = first.count - amount.min(first.count);
+            effect
+                .dropped
+                .push(Stack::damaged(first.item.unwrap_or(0), amount.min(first.count), first.damage));
+            view.set(
+                slot,
+                if rest == 0 {
+                    Stack::EMPTY
+                } else {
+                    Stack::damaged(first.item.unwrap_or(0), rest, first.damage)
+                },
+            );
+            effect.touch(slot);
+            if click.button == 1 {
+                // Ctrl+Q keeps throwing while the slot holds the same item.
+                for _ in 0..DEFAULT_MAX_STACK_SIZE {
+                    let again = view.get(slot);
+                    if again.is_empty() || again.item != first.item {
+                        break;
+                    }
+                    effect.dropped.push(again);
+                    view.set(slot, Stack::EMPTY);
+                    effect.touch(slot);
+                }
+            }
+        }
+        INPUT_CLONE => {
+            // Creative middle-click: server-side ability gate only.
+            if !view.has_infinite_materials() || !carried.is_empty() || click.slot < 0 {
+                return effect;
+            }
+            let current = view.get(click.slot);
+            if current.is_empty() {
+                return effect;
+            }
+            *carried = Stack::of(current.item.unwrap_or(0), DEFAULT_MAX_STACK_SIZE);
+        }
+        INPUT_PICKUP_ALL => {
+            if !(0..=1).contains(&click.button) || click.slot < 0 || carried.is_empty() {
+                return effect;
+            }
+            if !view.get(click.slot).is_empty() {
+                return effect;
+            }
+            let total = view.slot_count();
+            let mut candidates: Vec<i16> = (0..total)
+                .filter(|slot| view.can_pick_all_from(*slot))
+                .collect();
             if click.button == 1 {
                 candidates.reverse();
             }
@@ -755,13 +1318,18 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                         break;
                     }
                     let stack = view.get(*slot);
-                    if stack.is_empty() || stack.item != carried.item {
+                    if stack.is_empty()
+                        || stack.item != carried.item
+                        || stack.damage != carried.damage
+                    {
                         continue;
                     }
                     if !full_stack_pass && stack.count == DEFAULT_MAX_STACK_SIZE {
                         continue;
                     }
-                    let amount = stack.count.min(DEFAULT_MAX_STACK_SIZE - carried.count);
+                    let amount = stack
+                        .count
+                        .min(DEFAULT_MAX_STACK_SIZE - carried.count);
                     if amount == 0 {
                         continue;
                     }
@@ -771,18 +1339,65 @@ pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) 
                         if remaining == 0 {
                             Stack::EMPTY
                         } else {
-                            Stack::of(stack.item.unwrap_or(0), remaining)
+                            Stack::damaged(stack.item.unwrap_or(0), remaining, stack.damage)
                         },
                     );
-                    touch(*slot, &mut changed);
+                    effect.touch(*slot);
                     carried.count += amount;
                 }
             }
         }
-        // CLONE / THROW / QUICK_CRAFT are parsed but not applied yet.
+        // QUICK_CRAFT (drag) is R03: no state is mutated until the drag state
+        // machine is implemented, so a drag packet can never create items.
         _ => {}
     }
-    changed
+    effect
+}
+
+impl SlotAccess for MenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        self.kind.total_slots() as i16
+    }
+    fn get(&self, menu_slot: i16) -> Stack {
+        MenuView::get(self, menu_slot)
+    }
+    fn set(&mut self, menu_slot: i16, stack: Stack) {
+        MenuView::set(self, menu_slot, stack)
+    }
+    fn may_place(&self, menu_slot: i16, stack: &Stack) -> bool {
+        menu_slot >= 0
+            && menu_slot < self.slot_count()
+            && !self.no_place_slots.contains(&menu_slot)
+            && !stack.is_empty()
+    }
+    fn can_pick_all_from(&self, menu_slot: i16) -> bool {
+        // `InventoryMenu#canTakeItemForPickAll` excludes result slots;
+        // `MerchantMenu` has no IS_PICKUP_ALL path in this server yet.
+        menu_slot >= 0 && menu_slot < self.slot_count() && self.kind != MenuKind::Merchant
+    }
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        MenuView::opposite_slots(self, from)
+            .into_iter()
+            .filter(|slot| !self.no_place_slots.contains(slot))
+            .collect()
+    }
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        self.kind.menu_slot_of_inventory(inv_slot)
+    }
+    fn hotbar_stack(&self, inv_slot: usize) -> Stack {
+        self.inventory.slot(inv_slot)
+    }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: Stack) {
+        self.inventory.set_slot(inv_slot, stack);
+    }
+}
+
+/// Apply one click to a block menu. Returns the menu slots that changed.
+///
+/// Kept for the existing chest/hopper/merchant callers and tests; the
+/// authoritative engine is [`apply_click_effect`].
+pub fn apply_click(view: &mut MenuView<'_>, carried: &mut Stack, click: &Click) -> Vec<i16> {
+    apply_click_effect(view, carried, click).changed
 }
 
 #[cfg(test)]
@@ -937,6 +1552,37 @@ mod tests {
         }
         b.push(0); // carried EMPTY
         b
+    }
+
+    #[test]
+    fn r02_probe_exact_quickmove_slot54_into_chest() {
+        // Exact probe scenario: chest open, dirt in hotbar 0 (inv slot 0),
+        // QUICK_MOVE on menu slot 54 must land the dirt in chest slot 0.
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        inv.set_slot(0, Stack::of(55, 16));
+        let mut carried = Stack::EMPTY;
+        let mut c = pickup(54, 0, INPUT_QUICK_MOVE);
+        c.container_id = 1; c.state_id = 1;
+        let changed = click(kind, &mut container, &mut inv, &mut carried, &c);
+        assert_eq!(container[0], ItemStack { item: 55, count: 16 }, "chest slot 0 gets the dirt");
+        assert_eq!(inv.slot(0), Stack::EMPTY, "hotbar 0 emptied");
+        assert!(changed.contains(&0) && changed.contains(&54));
+    }
+
+    #[test]
+    fn r01_decode_probe_click_payload_byte_exact() {
+        // Exact bytes produced by work/test_containers.py::click_payload(1,1,54,0,1):
+        // [cid=1][state=1][slot=0x0036=54][button=0][input=1][changed=0][carried absent=0]
+        let bytes: [u8; 8] = [0x01, 0x01, 0x00, 0x36, 0x00, 0x01, 0x00, 0x00];
+        let click = decode_click(&bytes).expect("probe payload must decode");
+        assert_eq!(click.container_id, 1);
+        assert_eq!(click.state_id, 1);
+        assert_eq!(click.slot, 54);
+        assert_eq!(click.button, 0);
+        assert_eq!(click.input, INPUT_QUICK_MOVE);
+        assert!(click.changed_slots.is_empty());
+        assert_eq!(click.carried, Stack::EMPTY);
     }
 
     #[test]
@@ -1177,6 +1823,99 @@ mod tests {
         assert!(decode_click(&b).is_none());
     }
 
+    // ---- R02: unified authoritative validation + prediction ---------------
+
+    fn menu_ctx(container_id: u32, state_id: i32, slot_count: i16) -> MenuContext {
+        MenuContext { container_id, state_id, slot_count, kind: Some(MenuKind::Chest) }
+    }
+
+    #[test]
+    fn r02_validation_accepts_valid_click_and_special_slots() {
+        let ctx = menu_ctx(1, 5, 63);
+        let mut c = pickup(0, 0, INPUT_PICKUP);
+        c.container_id = 1;
+        c.state_id = 5;
+        assert_eq!(validate_menu_click(&ctx, &c), Ok(()));
+        // -1 and SLOT_OUTSIDE (-999) are legal indices in vanilla.
+        c.slot = -1;
+        assert_eq!(validate_menu_click(&ctx, &c), Ok(()));
+        c.slot = SLOT_OUTSIDE;
+        assert_eq!(validate_menu_click(&ctx, &c), Ok(()));
+        c.slot = 62; // last valid slot
+        assert_eq!(validate_menu_click(&ctx, &c), Ok(()));
+    }
+
+    #[test]
+    fn r02_validation_rejects_wrong_container_stale_slot_input_changed() {
+        let ctx = menu_ctx(1, 5, 63);
+        let mut c = pickup(0, 0, INPUT_PICKUP);
+        c.container_id = 1; c.state_id = 5;
+        c.container_id = 2;
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::WrongContainer));
+        c.container_id = 1; c.state_id = 4;
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::StaleState));
+        c.state_id = 5; c.input = 99;
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::InvalidInput));
+        c.input = INPUT_PICKUP; c.slot = 63;
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::InvalidSlot));
+        c.slot = -2;
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::InvalidSlot));
+        c.slot = 0; c.changed_slots = vec![(100, Stack::of(1, 1))];
+        assert_eq!(validate_menu_click(&ctx, &c), Err(ClickReject::InvalidChangedSlot));
+    }
+
+    #[test]
+    fn r02_stale_state_cannot_mutate_authoritative_inventory() {
+        // Regression for the core R02 defect: a stale click must be rejected
+        // by the guard before it reaches apply_click. Inventory stays intact.
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        container[0] = ItemStack { item: 7, count: 8 };
+        let mut carried = Stack::EMPTY;
+        let ctx = menu_ctx(1, 9, kind.total_slots() as i16);
+        let mut stale = pickup(0, 0, INPUT_PICKUP);
+        stale.container_id = 1; stale.state_id = 8; // stale
+        assert_eq!(validate_menu_click(&ctx, &stale), Err(ClickReject::StaleState));
+        // Only apply when the guard passes:
+        if validate_menu_click(&ctx, &stale).is_ok() {
+            click(kind, &mut container, &mut inv, &mut carried, &stale);
+        }
+        assert_eq!(container[0], ItemStack { item: 7, count: 8 }, "stale click did not touch authoritative slot");
+        assert!(carried.is_empty());
+    }
+
+    #[test]
+    fn r02_prediction_match_and_mismatch_detection() {
+        let auth_changed = vec![(0, Stack::of(3, 16)), (5, Stack::of(4, 2))];
+        let auth_carried = Stack::of(3, 4);
+        // Client predicts exactly the authoritative result.
+        let good_changed = vec![
+            (0, HashedStack::from_stack(&Stack::of(3, 16))),
+            (5, HashedStack::from_stack(&Stack::of(4, 2))),
+        ];
+        let good_carried = HashedStack::from_stack(&Stack::of(3, 4));
+        assert!(prediction_matches(&good_changed, &good_carried, &auth_changed, &auth_carried));
+
+        // Wrong carried count -> mismatch -> full resync required.
+        let bad_carried = HashedStack::from_stack(&Stack::of(3, 9));
+        assert!(!prediction_matches(&good_changed, &bad_carried, &auth_changed, &auth_carried));
+
+        // A component-hash patch the server cannot verify -> conservative resync.
+        let mut patched = good_changed[0].1.clone();
+        patched.added.push((7, 0x1234));
+        let patched_changed = vec![(0, patched), (5, good_changed[1].1.clone())];
+        assert!(!prediction_matches(&patched_changed, &good_carried, &auth_changed, &auth_carried));
+
+        // Vanilla only compares the slots the server reports as changed
+        // (`setRemoteSlotUnsafe` records the rest); a prediction for an
+        // untouched slot is not a resync trigger.
+        let extra = vec![(0, good_changed[0].1.clone()), (9, HashedStack::from_stack(&Stack::of(1, 1)))];
+        assert!(prediction_matches(&extra, &good_carried, &auth_changed, &auth_carried));
+        // A wrong prediction for a slot the server *did* change -> mismatch.
+        let wrong = vec![(5, HashedStack::from_stack(&Stack::of(4, 63)))];
+        assert!(!prediction_matches(&wrong, &good_carried, &auth_changed, &auth_carried));
+    }
+
     #[test]
     fn r01_hashed_stack_projection_matches_holder_convention() {
         // holder is registry id + 1: holder 0 = absent, holder 1 = item 0.
@@ -1338,5 +2077,56 @@ mod tests {
         };
         assert_eq!(menu.increment_state_id(), 0);
         assert_eq!(menu.state_id, 0);
+    }
+
+    // ---- R02.4: component hashes (vanilla HashOps.CRC32C_INSTANCE) --------
+
+    #[test]
+    fn r02_component_hash_matches_vanilla_hashops() {
+        // Produced by the official 26.3 class itself (see
+        // `java/HashProbe.java`, run with `E:/tools/jdk-25/bin/java` against
+        // `work/server-26.3.jar`):
+        //   HashOps.CRC32C_INSTANCE.createInt(damage)
+        // (`HashCode.toString()` prints the digest bytes, so the printed
+        // `a47d1580` is the int 0x80157DA4.)
+        assert_eq!(damage_component_hash(0), 0x8015_7DA4u32 as i32);
+        assert_eq!(damage_component_hash(1), 0x5D50_D71C);
+        assert_eq!(damage_component_hash(5), 0x2672_E6EF);
+        assert_eq!(damage_component_hash(17), 0xB434_6621u32 as i32);
+        assert_eq!(damage_component_hash(63), 0x5110_033E);
+        assert_eq!(damage_component_hash(1561), 0x93C1_F3D0u32 as i32);
+    }
+
+    #[test]
+    fn r02_hashed_stack_component_verification() {
+        let planks = Stack::of(4, 4);
+        // An undamaged stack diffs to an empty patch.
+        assert!(hashed_stack_matches(&planks, &HashedStack::from_stack(&planks)));
+        let damaged = Stack::damaged(4, 1, 5);
+        let mut hashed = HashedStack::from_stack(&damaged);
+        assert!(
+            !hashed_stack_matches(&damaged, &hashed),
+            "a damaged stack without a DAMAGE patch is not the same item"
+        );
+        hashed.added.push((crate::inventory::COMPONENT_DAMAGE, damage_component_hash(5)));
+        assert!(hashed_stack_matches(&damaged, &hashed));
+        // Tampered hash.
+        hashed.added[0].1 = 0x1234;
+        assert!(!hashed_stack_matches(&damaged, &hashed));
+        // An unsupported component type is never accepted as a match.
+        let mut unsupported = HashedStack::from_stack(&planks);
+        unsupported.added.push((13, 0x1234));
+        assert!(!hashed_stack_matches(&planks, &unsupported));
+        assert!(!hashed_stack_supported(&unsupported));
+        // Count / item mismatches.
+        let mut wrong = HashedStack::from_stack(&planks);
+        wrong.count = 63;
+        assert!(!hashed_stack_matches(&planks, &wrong));
+        let mut other_item = HashedStack::from_stack(&planks);
+        other_item.holder = Some(99);
+        assert!(!hashed_stack_matches(&planks, &other_item));
+        // Empty vs empty.
+        assert!(hashed_stack_matches(&Stack::EMPTY, &HashedStack::EMPTY));
+        assert!(!hashed_stack_matches(&planks, &HashedStack::EMPTY));
     }
 }

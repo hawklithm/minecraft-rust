@@ -1431,46 +1431,132 @@ impl BlockWorld {
         }
     }
 
-    pub fn click_crafting(
+    /// R02.2: apply one `container_click` (SB 17) to the player inventory menu
+    /// (container 0) using **server-authoritative** state only.
+    ///
+    /// Returns `None` when vanilla would drop the packet before touching
+    /// anything (`ServerGamePacketListenerImpl.handleContainerClick` :2003
+    /// wrong container, :2015 invalid slot index). The client's
+    /// `changedSlots`/`carriedItem` are only compared *after* the authoritative
+    /// mutation and are never the source of an item movement.
+    pub fn click_player_menu(
         &mut self,
         key: u64,
         click: &crate::containers::Click,
-    ) -> Option<(i32, Vec<(i16, crate::inventory::Stack)>, crate::inventory::Stack)> {
-        if click.container_id != crate::inventory::PLAYER_CONTAINER_ID {
-            return None;
-        }
-        if click.slot < 0 || click.slot > 4 {
-            return None;
-        }
-        let (state_id, updates, produced) = {
-            let rt = self.crafting.entry(key).or_default();
-            if click.slot == crate::crafting::RESULT_MENU_SLOT {
-                let (carried, updates) = rt.take_result(&click.carried)?;
-                let added = carried.count.saturating_sub(click.carried.count);
-                let produced = crate::inventory::Stack::of(carried.item?, added);
-                (rt.state_id, updates, produced)
-            } else {
-                let stack = click.changed_slots
-                    .iter()
-                    .find(|(slot, _)| *slot == click.slot)
-                    .map(|(_, stack)| *stack)
-                    .unwrap_or(click.carried);
-                if !rt.set_slot(click.slot, stack) {
-                    return None;
-                }
-                let updates = vec![(click.slot, stack), (0, rt.result)];
-                (rt.state_id, updates, crate::inventory::Stack::EMPTY)
-            }
+    ) -> Option<PlayerMenuOutcome> {
+        // One validation entry for every menu (`judge_menu_click`): wrong
+        // container / invalid slot / unknown input are dropped exactly like
+        // vanilla :2003/:2015; a stale state id is only a resync trigger.
+        let ctx = crate::containers::MenuContext {
+            container_id: crate::inventory::PLAYER_CONTAINER_ID,
+            state_id: self.craft_state(key).state_id,
+            slot_count: crate::containers::PLAYER_MENU_SLOTS,
+            kind: None,
         };
-        if !produced.is_empty() {
-            let inv = self.join_inventory(key);
-            let left = inv.add(produced.item.expect("non-empty"), produced.count);
-            inv.dirty = true;
-            let _ = left;
-        }
-        Some((state_id, updates, produced))
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        // R03.3: creative is a server-side ability and is never read from the
+        // client. Until game modes are wired it is always false.
+        let infinite = self.player_has_infinite_materials(key);
+        let (state_id, updates, carried, dropped, applied, stale_state) = {
+            let menu = self.crafting.entry(key).or_default();
+            let inv = self.inventories.entry(key).or_default();
+            let mut carried = menu.carried;
+            let result_before = menu.result;
+            let effect = {
+                let mut view = PlayerMenuView {
+                    menu,
+                    inv,
+                    infinite_materials: infinite,
+                };
+                crate::containers::apply_click_effect(&mut view, &mut carried, click)
+            };
+            // `CraftingMenu#slotsChanged` -> `slotChangedCraftingGrid`: changing
+            // the grid re-derives the result slot, which is its own CB 21.
+            let mut changed = effect.changed.clone();
+            if menu.result != result_before && !changed.contains(&crate::containers::PLAYER_RESULT_SLOT) {
+                changed.push(crate::containers::PLAYER_RESULT_SLOT);
+            }
+            let mut updates = Vec::with_capacity(changed.len());
+            {
+                let view = PlayerMenuView {
+                    menu,
+                    inv,
+                    infinite_materials: infinite,
+                };
+                for slot in &changed {
+                    updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
+                }
+            }
+            menu.carried = carried;
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            // `incrementStateId` only advances when something is broadcast; a
+            // no-op click must not invalidate the client's state id.
+            if applied {
+                menu.state_id = (menu.state_id + 1) & 0x7fff;
+                inv.dirty = true;
+            }
+            (
+                menu.state_id,
+                updates,
+                carried,
+                effect.dropped,
+                applied,
+                stale_state,
+            )
+        };
+        // `Player#drop(..., PREDICTED)`: real item entities, never a silent
+        // deletion. Dropping happens after the menu borrow ends.
+        self.spawn_menu_drops(key, &dropped);
+        let prediction_ok = crate::containers::prediction_matches(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+        );
+        Some(PlayerMenuOutcome {
+            state_id,
+            updates,
+            carried,
+            dropped,
+            applied,
+            prediction_ok,
+            stale_state,
+        })
     }
 
+    /// R03.3 hook: `Player#hasInfiniteMaterials()`. Per-player game modes are
+    /// not tracked yet, so this is false and CLONE stays inert.
+    pub fn player_has_infinite_materials(&self, _key: u64) -> bool {
+        false
+    }
+
+    /// CB 19 body for container 0: the real crafting grid/result, the 36
+    /// inventory slots, the offhand slot and the authoritative cursor.
+    pub fn player_menu_content_payload(&mut self, key: u64) -> Vec<u8> {
+        let menu = self.crafting.entry(key).or_default().clone();
+        let inv = self.inventories.entry(key).or_default();
+        inv.dirty = false;
+        let mut stacks =
+            vec![crate::inventory::Stack::EMPTY; crate::containers::PLAYER_MENU_SLOTS as usize];
+        stacks[crate::containers::PLAYER_RESULT_SLOT as usize] = menu.result;
+        for (i, stack) in menu.grid.iter().enumerate() {
+            stacks[crate::containers::PLAYER_CRAFT_SLOT_START as usize + i] = *stack;
+        }
+        for slot in 0..crate::containers::PLAYER_MENU_SLOTS {
+            if let Some(inv_slot) = crate::containers::player_menu_inventory_slot(slot) {
+                stacks[slot as usize] = inv.slot(inv_slot);
+            }
+        }
+        crate::inventory::encode_set_content(
+            crate::inventory::PLAYER_CONTAINER_ID,
+            menu.state_id,
+            &stacks,
+            &menu.carried,
+        )
+    }
     pub fn craft_set(&mut self, key: u64, slot: i16, stack: crate::inventory::Stack) -> bool {
         self.crafting.entry(key).or_default().set_slot(slot, stack)
     }
@@ -2491,6 +2577,30 @@ impl BlockWorld {
         updates
     }
 
+    /// R02: `Player#drop(..., PREDICTED)` — turn stacks that leave a menu into
+    /// real `ItemEntity`s at the player position (never a silent deletion).
+    fn spawn_menu_drops(&mut self, key: u64, dropped: &[crate::inventory::Stack]) {
+        let pos = self
+            .players
+            .get(&key)
+            .map(|pos| (pos.0, pos.1 + 1.0, pos.2))
+            .unwrap_or((0.0, 64.0, 0.0));
+        for (index, stack) in dropped.iter().enumerate() {
+            let Some(item) = stack.item else { continue };
+            let spread = 0.25 * (index as f64 % 4.0) - 0.375;
+            let id = self.take_entity_id();
+            self.dropped_items.insert(
+                id,
+                crate::inventory::DroppedItem::new(
+                    id,
+                    (pos.0 + spread, pos.1, pos.2 - spread),
+                    item,
+                    stack.count,
+                ),
+            );
+        }
+    }
+
     /// Apply one `container_click` to the open
 /// menu. Returns the new state id
     /// and the menu slots whose contents
@@ -2502,13 +2612,28 @@ impl BlockWorld {
         key: u64,
         click: &crate::containers::Click,
     ) -> Option<crate::containers::MenuClickResult> {
-        let (kind, pos) = {
+        let (kind, pos, stale_state) = {
             let menu = self.menus.get(&key)?;
-            if menu.container_id != click.container_id || menu.state_id as u32 != click.state_id {
+            if menu.container_id != click.container_id {
+                // Vanilla :2003 — the packet belongs to another window.
                 return Some(crate::containers::MenuClickResult::ResyncRequired);
             }
-            (menu.kind, menu.pos)
+            (
+                menu.kind,
+                menu.pos,
+                menu.state_id as u32 != click.state_id,
+            )
         };
+        if click.input > crate::containers::INPUT_PICKUP_ALL {
+            return Some(crate::containers::MenuClickResult::ResyncRequired);
+        }
+        if click.slot != -1
+            && click.slot != crate::containers::SLOT_OUTSIDE
+            && (click.slot < 0 || click.slot >= kind.total_slots() as i16)
+        {
+            // Vanilla :2015 — invalid slot index is dropped, not resynced.
+            return Some(crate::containers::MenuClickResult::ResyncRequired);
+        }
         let merchant = kind == crate::containers::MenuKind::Merchant;
         let villager = pos.0 as u32;
         // E136: the merchant window's 3 slots live in `merchant_slots`; other
@@ -2519,9 +2644,9 @@ impl BlockWorld {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
         let mut inv = self.inventories.remove(&key).unwrap_or_default();
-        let (changed, carried, state_id) = {
+        let (changed, carried, state_id, dropped) = {
             let menu = self.menus.get_mut(&key)?;
-            let changed = {
+            let effect = {
                 let mut view = crate::containers::MenuView {
                     kind,
                     container: &mut slots,
@@ -2533,10 +2658,15 @@ impl BlockWorld {
                         &[]
                     },
                 };
-                crate::containers::apply_click(&mut view, &mut menu.carried, click)
+                crate::containers::apply_click_effect(&mut view, &mut menu.carried, click)
             };
-            let state_id = menu.increment_state_id();
-            (changed, menu.carried, state_id)
+            // A no-op click sends nothing, so `stateId` must not advance.
+            let state_id = if effect.changed.is_empty() {
+                menu.state_id
+            } else {
+                menu.increment_state_id()
+            };
+            (effect.changed, menu.carried, state_id, effect.dropped)
         };
         if merchant {
             self.merchant_slots.insert(villager, slots.clone());
@@ -2558,7 +2688,12 @@ impl BlockWorld {
                 })
                 .collect();
             let _ = carried;
-            return Some(crate::containers::MenuClickResult::Applied { state_id, updates });
+            self.spawn_menu_drops(key, &dropped);
+            return Some(crate::containers::MenuClickResult::Applied {
+                state_id,
+                updates,
+                full_resync: stale_state,
+            });
         }
         self.block_entities.set_slots(pos, &slots);
         inv.dirty = true;
@@ -2569,7 +2704,12 @@ impl BlockWorld {
             .map(|&slot| (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot)))
             .collect();
         let _ = carried;
-        Some(crate::containers::MenuClickResult::Applied { state_id, updates })
+        self.spawn_menu_drops(key, &dropped);
+        Some(crate::containers::MenuClickResult::Applied {
+            state_id,
+            updates,
+            full_resync: stale_state,
+        })
     }
 
     /// `ServerPlayer#doCloseContainer`:
@@ -5226,22 +5366,365 @@ mod tests {
         ));
         assert_eq!(world.open_menu(key).unwrap().carried, crate::inventory::Stack::of(5, 20));
 
-        assert_eq!(
-            world.click_menu(key, &click),
-            Some(crate::containers::MenuClickResult::ResyncRequired),
-            "a replay using the previous state id must not mutate the menu twice"
-        );
-        let menu = world.open_menu(key).unwrap();
-        assert_eq!(menu.state_id, 2);
-        assert_eq!(menu.carried, crate::inventory::Stack::of(5, 20));
-        assert_eq!(world.block_entities.slots_of(pos).unwrap()[0].count, 0);
+        // A replayed packet with the old state id is *not* discarded by
+        // vanilla (`handleContainerClick` :2019): the click is applied to
+        // authoritative state and only forces a full resync. Because the slot
+        // is now empty and the cursor holds the stack, the same left click puts
+        // it back — the security property is conservation, not rejection.
+        let total = |world: &BlockWorld| -> u32 {
+            let chest: u32 = world
+                .block_entities
+                .slots_of(pos)
+                .unwrap()
+                .iter()
+                .map(|s| s.count)
+                .sum();
+            let carried = world.open_menu(key).unwrap().carried.count();
+            let inv: u32 = world.inventories.get(&key).map(|i| i.total_items()).unwrap_or(0);
+            chest + carried + inv
+        };
+        let before = total(&world);
+        match world.click_menu(key, &click) {
+            Some(crate::containers::MenuClickResult::Applied { full_resync, .. }) => {
+                assert!(full_resync, "a stale state id forces a full resync");
+            }
+            other => panic!("vanilla applies stale clicks: {other:?}"),
+        }
+        assert_eq!(total(&world), before, "no item may be created or destroyed");
+        let (menu_state, menu_carried) = {
+            let menu = world.open_menu(key).unwrap();
+            (menu.state_id, menu.carried)
+        };
+        assert_eq!(menu_carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(world.block_entities.slots_of(pos).unwrap()[0].count, 20);
         let correction = world.menu_content_payload(key).expect("authoritative correction snapshot");
         let mut offset = 0;
         assert_eq!(crate::protocol::read_varint(&correction, &mut offset), container_id);
-        assert_eq!(crate::protocol::read_varint(&correction, &mut offset), 2);
+        assert_eq!(
+            crate::protocol::read_varint(&correction, &mut offset),
+            menu_state as u32
+        );
         let confirmed = world.open_menu(key).unwrap();
-        assert_eq!(confirmed.last_synced_carried, Some(crate::inventory::Stack::of(5, 20)));
-        assert_eq!(confirmed.last_synced_slots.as_ref().unwrap()[0], crate::inventory::Stack::EMPTY);
+        assert_eq!(confirmed.last_synced_carried, Some(crate::inventory::Stack::EMPTY));
+        assert_eq!(
+            confirmed.last_synced_slots.as_ref().unwrap()[0],
+            crate::inventory::Stack::of(5, 20)
+        );
+    }
+
+
+    // ---- R02: authoritative player container 0 -----------------------------
+
+    fn pm_item(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).expect(name) as u32
+    }
+
+    /// A container-0 click that carries no client prediction, stamped with the
+    /// current server state id (what a well-behaved client would echo).
+    fn pm_click(
+        world: &BlockWorld,
+        key: u64,
+        slot: i16,
+        button: i8,
+        input: u32,
+    ) -> crate::containers::Click {
+        crate::containers::Click {
+            container_id: crate::inventory::PLAYER_CONTAINER_ID,
+            state_id: world.craft_state(key).state_id as u32,
+            slot,
+            button,
+            input,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        }
+    }
+
+    fn pm_total(world: &BlockWorld, key: u64) -> u32 {
+        let inv = world.inventories.get(&key).map(|i| i.total_items()).unwrap_or(0);
+        let cursor = world.craft_state(key).carried.count();
+        let grid: u32 = world.craft_state(key).grid.iter().map(|s| s.count()).sum();
+        let world_drops: u32 = world
+            .dropped_items
+            .values()
+            .map(|d| d.count)
+            .sum();
+        inv + cursor + grid + world_drops
+    }
+
+    #[test]
+    fn r02_forged_carried_and_changed_slots_create_no_items() {
+        // The attack the audit describes: an empty server inventory + empty
+        // cursor, with an SB 17 that *claims* 64 planks in the cursor and in the
+        // clicked slot. Nothing may be created.
+        let mut world = BlockWorld::new(4242);
+        let key = 11;
+        world.join_inventory(key);
+        let planks = pm_item("oak_planks");
+        let mut click = pm_click(&world, key, 9, 0, crate::containers::INPUT_PICKUP);
+        click.carried = crate::inventory::Stack::of(planks, 64);
+        click.changed_slots = vec![(9, crate::inventory::Stack::of(planks, 64))];
+        click.sync_hashed_from_stacks();
+
+        let outcome = world.click_player_menu(key, &click).expect("packet is well formed");
+        assert!(!outcome.applied, "nothing in server state can be moved");
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+        assert!(outcome.needs_full_resync(), "the forged prediction must resync");
+        assert_eq!(world.inventories.get(&key).unwrap().total_items(), 0);
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(pm_total(&world, key), 0);
+    }
+
+    #[test]
+    fn r02_forged_changed_slots_cannot_write_the_crafting_grid_or_result() {
+        let mut world = BlockWorld::new(4243);
+        let key = 12;
+        world.join_inventory(key);
+        let diamonds = pm_item("diamond");
+        let mut click = pm_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        click.changed_slots = vec![
+            (1, crate::inventory::Stack::of(diamonds, 64)),
+            (0, crate::inventory::Stack::of(diamonds, 64)),
+        ];
+        click.sync_hashed_from_stacks();
+        let outcome = world.click_player_menu(key, &click).expect("decodes");
+        assert!(!outcome.applied);
+        assert!(outcome.updates.is_empty(), "no slot may be reported changed");
+        let menu = world.craft_state(key);
+        assert_eq!(menu.grid, [crate::inventory::Stack::EMPTY; 4]);
+        assert_eq!(menu.result, crate::inventory::Stack::EMPTY);
+        assert_eq!(pm_total(&world, key), 0);
+
+        // A forged RESULT click while the grid is empty yields nothing either:
+        // the result slot is derived from the server grid.
+        let mut click = pm_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        click.carried = crate::inventory::Stack::of(diamonds, 64);
+        click.carried_hashed = crate::containers::HashedStack::from_stack(&click.carried);
+        let outcome = world.click_player_menu(key, &click).expect("decodes");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(pm_total(&world, key), 0);
+    }
+
+    #[test]
+    fn r02_legitimate_craft_moves_items_only_from_server_state() {
+        let mut world = BlockWorld::new(4244);
+        let key = 13;
+        let log = pm_item("oak_log");
+        let planks = pm_item("oak_planks");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(log, 1));
+
+        // Hotbar 0 (menu slot 36) -> cursor.
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(log, 1));
+        assert_eq!(world.inventories.get(&key).unwrap().slot(0), crate::inventory::Stack::EMPTY);
+
+        // Cursor -> 2x2 grid slot 1; the result is computed by the server.
+        let c = pm_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(world.craft_state(key).grid[0], crate::inventory::Stack::of(log, 1));
+        assert_eq!(world.craft_state(key).result, crate::inventory::Stack::of(planks, 4));
+
+        // Result slot -> cursor: the ingredients are consumed by the server.
+        let c = pm_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(planks, 4));
+        assert_eq!(world.craft_state(key).grid, [crate::inventory::Stack::EMPTY; 4]);
+        assert_eq!(world.craft_state(key).result, crate::inventory::Stack::EMPTY);
+        assert_eq!(world.inventories.get(&key).unwrap().total_items(), 0);
+
+        // Cursor back into the hotbar.
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0),
+            crate::inventory::Stack::of(planks, 4)
+        );
+        assert_eq!(pm_total(&world, key), 4, "1 log became exactly 4 planks");
+    }
+
+    #[test]
+    fn r02_shift_click_crafts_repeatedly_into_the_inventory() {
+        let mut world = BlockWorld::new(4245);
+        let key = 14;
+        let log = pm_item("oak_log");
+        let planks = pm_item("oak_planks");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(log, 3));
+        // Move all three logs into the grid.
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        let c = pm_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(world.craft_state(key).result, crate::inventory::Stack::of(planks, 4));
+
+        let c = pm_click(&world, key, 0, 0, crate::containers::INPUT_QUICK_MOVE);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(world.craft_state(key).grid, [crate::inventory::Stack::EMPTY; 4]);
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.total_items(), 12, "3 logs -> 12 planks");
+        let planks_total: u32 = inv
+            .entries()
+            .iter()
+            .filter(|(_, stack)| stack.item == Some(planks))
+            .map(|(_, stack)| stack.count)
+            .sum();
+        assert_eq!(planks_total, 12, "every crafted plank is in the inventory");
+        let logs_left: u32 = inv
+            .entries()
+            .iter()
+            .filter(|(_, stack)| stack.item == Some(log))
+            .map(|(_, stack)| stack.count)
+            .sum();
+        assert_eq!(logs_left, 0, "the whole log stack was consumed");
+    }
+
+    #[test]
+    fn r02_throw_outside_spawns_a_real_item_entity_and_keeps_the_total() {
+        let mut world = BlockWorld::new(4246);
+        let key = 15;
+        let dirt = pm_item("dirt");
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(dirt, 5));
+        // menu slot 39 = hotbar 3.
+        let c = pm_click(&world, key, 39, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 5));
+
+        // Click outside the window with the cursor full -> drop the stack.
+        let c = pm_click(
+            &world,
+            key,
+            crate::containers::SLOT_OUTSIDE,
+            0,
+            crate::containers::INPUT_PICKUP,
+        );
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.dropped, vec![crate::inventory::Stack::of(dirt, 5)]);
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::EMPTY);
+        assert_eq!(world.dropped_items.len(), 1, "a real item entity exists");
+        assert_eq!(pm_total(&world, key), 5, "nothing was destroyed");
+    }
+
+    #[test]
+    fn r02_q_throw_moves_one_item_out_of_the_slot() {
+        let mut world = BlockWorld::new(4247);
+        let key = 16;
+        let dirt = pm_item("dirt");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 5));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_THROW);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.dropped, vec![crate::inventory::Stack::of(dirt, 1)]);
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0),
+            crate::inventory::Stack::of(dirt, 4)
+        );
+        assert_eq!(pm_total(&world, key), 5);
+    }
+
+    #[test]
+    fn r02_armor_slots_accept_nothing_and_clone_needs_creative() {
+        let mut world = BlockWorld::new(4248);
+        let key = 17;
+        let helmet = pm_item("diamond_helmet");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(helmet, 1));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        // Armor storage is not modelled yet: placing must be refused, the
+        // cursor keeps the item (no loss, no dup).
+        let c = pm_click(&world, key, 5, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(helmet, 1));
+        assert_eq!(pm_total(&world, key), 1);
+
+        // CLONE without the creative ability is inert.
+        let mut click = pm_click(&world, key, 36, 0, crate::containers::INPUT_CLONE);
+        click.carried = crate::inventory::Stack::EMPTY;
+        let outcome = world.click_player_menu(key, &click).expect("decodes");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(helmet, 1));
+    }
+
+    #[test]
+    fn r02_invalid_slot_wrong_container_and_bad_input_are_dropped() {
+        let mut world = BlockWorld::new(4249);
+        let key = 18;
+        world.join_inventory(key);
+        let mut c = pm_click(&world, key, 46, 0, crate::containers::INPUT_PICKUP);
+        assert!(world.click_player_menu(key, &c).is_none(), "slot 46 does not exist");
+        c = pm_click(&world, key, -2, 0, crate::containers::INPUT_PICKUP);
+        assert!(world.click_player_menu(key, &c).is_none(), "slot -2 is illegal");
+        c = pm_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        c.container_id = 3;
+        assert!(world.click_player_menu(key, &c).is_none(), "wrong container id");
+        c = pm_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        c.input = 9;
+        assert!(world.click_player_menu(key, &c).is_none(), "unknown input");
+        c = pm_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        c.changed_slots = vec![(200, crate::inventory::Stack::EMPTY)];
+        assert!(world.click_player_menu(key, &c).is_none(), "changed slot out of range");
+        // A no-op click does not advance the state id.
+        let before = world.craft_state(key).state_id;
+        let c = pm_click(&world, key, 9, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.state_id, before);
+        assert!(!outcome.stale_state);
+    }
+
+    #[test]
+    fn r02_pickup_all_collects_matching_stacks_into_the_cursor() {
+        let mut world = BlockWorld::new(4250);
+        let key = 19;
+        let dirt = pm_item("dirt");
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(dirt, 10));
+            inv.set_slot(1, crate::inventory::Stack::of(dirt, 7));
+            inv.set_slot(2, crate::inventory::Stack::of(pm_item("stone"), 3));
+        }
+        // Pick up one stack, then double-click an empty slot to gather the rest.
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 10));
+        let c = pm_click(&world, key, 40, 0, crate::containers::INPUT_PICKUP_ALL);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 17));
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.slot(1), crate::inventory::Stack::EMPTY);
+        assert_eq!(inv.total_items(), 3, "only the stone is left in the inventory");
+    }
+
+    #[test]
+    fn r02_number_key_swap_moves_between_hotbar_and_inventory() {
+        let mut world = BlockWorld::new(4251);
+        let key = 20;
+        let dirt = pm_item("dirt");
+        let stone = pm_item("stone");
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(stone, 4)); // hotbar 0
+            inv.set_slot(9, crate::inventory::Stack::of(dirt, 2)); // main 0 (menu 9)
+        }
+        // SWAP with button 0 on menu slot 9.
+        let c = pm_click(&world, key, 9, 0, crate::containers::INPUT_SWAP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.slot(0), crate::inventory::Stack::of(dirt, 2));
+        assert_eq!(inv.slot(9), crate::inventory::Stack::of(stone, 4));
+        assert_eq!(pm_total(&world, key), 6);
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
@@ -7222,5 +7705,188 @@ mod broadcast_tests {
         assert_eq!(w.crops.age_at(pos), None, "default STAGE 0 is not stored out-of-band");
         assert_eq!(w.state_at(pos), crate::block_states::state_of(oak));
         assert_eq!(w.block(pos), Some(oak));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// R02 — authorititative player inventory menu (container 0)
+// ---------------------------------------------------------------------------
+
+/// R02: authoritative outcome of one click on container 0 (`InventoryMenu`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerMenuOutcome {
+    /// `AbstractContainerMenu.getStateId()` after the click.
+    pub state_id: i32,
+    /// Menu slots whose authoritative contents changed (CB 21).
+    pub updates: Vec<(i16, crate::inventory::Stack)>,
+    /// Authoritative cursor (`getCarried`) after the click.
+    pub carried: crate::inventory::Stack,
+    /// Stacks that became real item entities (`Player#drop`).
+    pub dropped: Vec<crate::inventory::Stack>,
+    /// False when the click changed nothing (no `broadcastChanges`).
+    pub applied: bool,
+    /// The client's `HashedStack` prediction agreed with the server result.
+    pub prediction_ok: bool,
+    /// The echoed state id was stale: vanilla still applies the click and then
+    /// sends a full `broadcastFullState` (`AbstractContainerMenu` :2019/:2029).
+    /// The stale client state itself is never trusted.
+    pub stale_state: bool,
+}
+
+impl PlayerMenuOutcome {
+    /// `fullResyncNeeded` in `ServerGamePacketListenerImpl.handleContainerClick`.
+    pub fn needs_full_resync(&self) -> bool {
+        self.stale_state || !self.prediction_ok
+    }
+}
+
+/// Server-authoritative view of container 0 (`InventoryMenu`): the 2×2 crafting
+/// grid + derived result slot, the unmodelled armor slots, the 36 inventory
+/// slots and the offhand slot.
+///
+/// Armor slots (`5..9`) exist so slot indices match vanilla, but the runtime has
+/// no armor storage yet (S01/R04): they are always empty, reject placement and
+/// cannot be picked from, so a click on them can never duplicate an item.
+struct PlayerMenuView<'a> {
+    menu: &'a mut crate::crafting::CraftingRuntime,
+    inv: &'a mut crate::inventory::PlayerInventory,
+    /// Server-side `Player#hasInfiniteMaterials()` (creative gate, R03.3).
+    infinite_materials: bool,
+}
+
+impl PlayerMenuView<'_> {
+    fn grid_index(menu_slot: i16) -> Option<usize> {
+        (crate::containers::PLAYER_CRAFT_SLOT_START..crate::containers::PLAYER_CRAFT_SLOT_END)
+            .contains(&menu_slot)
+            .then(|| (menu_slot - crate::containers::PLAYER_CRAFT_SLOT_START) as usize)
+    }
+
+    fn is_armor(menu_slot: i16) -> bool {
+        (crate::containers::PLAYER_ARMOR_SLOT_START..crate::containers::PLAYER_ARMOR_SLOT_END)
+            .contains(&menu_slot)
+    }
+}
+
+impl crate::containers::SlotAccess for PlayerMenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        crate::containers::PLAYER_MENU_SLOTS
+    }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        if menu_slot == crate::containers::PLAYER_RESULT_SLOT {
+            return self.menu.result;
+        }
+        if let Some(i) = Self::grid_index(menu_slot) {
+            return self.menu.grid[i];
+        }
+        if Self::is_armor(menu_slot) {
+            return crate::inventory::Stack::EMPTY;
+        }
+        crate::containers::player_menu_inventory_slot(menu_slot)
+            .map(|i| self.inv.slot(i))
+            .unwrap_or(crate::inventory::Stack::EMPTY)
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        // The result slot is derived from the grid (`slotChangedCraftingGrid`);
+        // writing it directly would create items out of nothing.
+        if menu_slot == crate::containers::PLAYER_RESULT_SLOT {
+            return;
+        }
+        if let Some(i) = Self::grid_index(menu_slot) {
+            if self.menu.grid[i] != stack {
+                self.menu.grid[i] = stack;
+                self.menu.refresh();
+            }
+            return;
+        }
+        if Self::is_armor(menu_slot) {
+            return;
+        }
+        if let Some(i) = crate::containers::player_menu_inventory_slot(menu_slot) {
+            self.inv.set_slot(i, stack);
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        // `ResultSlot#mayPlace` = false, and armor is not modelled yet.
+        !self.is_result_slot(menu_slot) && !Self::is_armor(menu_slot)
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() || Self::is_armor(menu_slot) {
+            return false;
+        }
+        if self.is_result_slot(menu_slot) {
+            return !self.menu.result.is_empty();
+        }
+        true
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::PLAYER_RESULT_SLOT
+    }
+
+    fn can_pick_all_from(&self, menu_slot: i16) -> bool {
+        // `InventoryMenu#canTakeItemForPickAll` excludes the result slot.
+        menu_slot >= crate::containers::PLAYER_CRAFT_SLOT_START
+            && menu_slot < self.slot_count()
+            && !Self::is_armor(menu_slot)
+    }
+
+    fn has_infinite_materials(&self) -> bool {
+        self.infinite_materials
+    }
+
+    fn take_result(
+        &mut self,
+        menu_slot: i16,
+        carried: &mut crate::inventory::Stack,
+    ) -> Vec<i16> {
+        if menu_slot != crate::containers::PLAYER_RESULT_SLOT {
+            return Vec::new();
+        }
+        let Some((produced, updates)) = self.menu.take_result(carried) else {
+            return Vec::new();
+        };
+        *carried = produced;
+        let mut changed: Vec<i16> = updates.iter().map(|(slot, _)| *slot).collect();
+        changed.sort_unstable();
+        changed.dedup();
+        changed
+    }
+
+    /// `InventoryMenu#quickMoveStack` (26.3).
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let main =
+            crate::containers::PLAYER_INV_SLOT_START..crate::containers::PLAYER_INV_SLOT_END;
+        let hotbar = crate::containers::PLAYER_USE_ROW_SLOT_START
+            ..crate::containers::PLAYER_USE_ROW_SLOT_END;
+        match from {
+            // Result (0), grid (1..5) and armor (5..9) all move into 9..45.
+            crate::containers::PLAYER_RESULT_SLOT
+            | crate::containers::PLAYER_CRAFT_SLOT_START..=8 => (main.start..hotbar.end).collect(),
+            9..=35 => hotbar.collect(),
+            36..=44 => main.collect(),
+            // Offhand: `moveItemStackTo(stack, 9, 45)`.
+            crate::containers::PLAYER_OFFHAND_SLOT => (main.start..hotbar.end).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        crate::containers::player_menu_slot_of_inventory(inv_slot)
+    }
+
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack {
+        self.inv.slot(inv_slot)
+    }
+
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
     }
 }
