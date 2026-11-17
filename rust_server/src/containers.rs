@@ -52,6 +52,10 @@ pub const MENU_HOPPER: u32 = 16;
 pub const CHEST_SLOTS: usize = 27;
 /// `HopperMenu` container slots.
 pub const HOPPER_SLOTS: usize = 5;
+/// `MenuType.CRAFTING` registry id (`MenuType.java` order: crafting = 12).
+pub const MENU_CRAFTING: u32 = 12;
+/// `CraftingMenu`: RESULT(0) + 3×3 grid(1..9).
+pub const CRAFTING_SLOTS: usize = 10;
 /// `MenuType.MERCHANT` registry id. `MenuType` registers in declaration order
 /// (`generic_9x1` = 0 … `loom` = 18), so `merchant` = 19. Cross-checked
 /// against the already-pinned `hopper` = 16.
@@ -81,6 +85,9 @@ pub enum MenuKind {
     Hopper,
     /// E129: `MerchantMenu` — 3 trade slots (pay A, pay B, result) + 36 player.
     Merchant,
+    /// R04.1: `CraftingMenu` — result slot + 3×3 grid, backed by
+    /// `WorkbenchRuntime` (no block entity).
+    Crafting,
 }
 
 impl MenuKind {
@@ -90,6 +97,8 @@ impl MenuKind {
             MenuKind::Hopper => HOPPER_SLOTS,
             // `MerchantMenu`: PAYMENT1(0) + PAYMENT2(1) + RESULT(2).
             MenuKind::Merchant => MERCHANT_SLOTS,
+            // `CraftingMenu`: RESULT(0) + 3×3 grid(1..9).
+            MenuKind::Crafting => CRAFTING_SLOTS,
         }
     }
 
@@ -99,6 +108,7 @@ impl MenuKind {
             MenuKind::Hopper => MENU_HOPPER,
             // `MenuType.MERCHANT` is the 20th registration (`generic_9x1` = 0).
             MenuKind::Merchant => MENU_MERCHANT,
+            MenuKind::Crafting => MENU_CRAFTING,
         }
     }
 
@@ -108,6 +118,7 @@ impl MenuKind {
             MenuKind::Chest => "Chest",
             MenuKind::Hopper => "Item Hopper",
             MenuKind::Merchant => "Merchant",
+            MenuKind::Crafting => "Crafting",
         }
     }
 
@@ -119,6 +130,8 @@ impl MenuKind {
             MenuKind::Hopper => ContainerKind::Hopper,
             // Not a block entity: callers must special-case `Merchant`.
             MenuKind::Merchant => ContainerKind::Chest,
+            // Not a block entity either (the grid lives in `WorkbenchRuntime`).
+            MenuKind::Crafting => ContainerKind::Chest,
         }
     }
 
@@ -127,6 +140,7 @@ impl MenuKind {
         match name.split('[').next().unwrap_or(name) {
             "chest" | "trapped_chest" | "barrel" => Some(MenuKind::Chest),
             "hopper" => Some(MenuKind::Hopper),
+            "crafting_table" => Some(MenuKind::Crafting),
             _ => None,
         }
     }

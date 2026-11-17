@@ -1467,9 +1467,10 @@ impl BlockWorld {
             let result_before = menu.result;
             let mut drag = std::mem::take(&mut menu.quick_craft);
             let effect = {
-                let mut view = PlayerMenuView {
-                    menu,
+                let mut view = CraftingMenuView {
+                    session: menu,
                     inv,
+                    layout: CraftingLayout::Player,
                     infinite_materials: infinite,
                 };
                 crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
@@ -1483,9 +1484,10 @@ impl BlockWorld {
             }
             let mut updates = Vec::with_capacity(changed.len());
             {
-                let view = PlayerMenuView {
-                    menu,
+                let view = CraftingMenuView {
+                    session: menu,
                     inv,
+                    layout: CraftingLayout::Player,
                     infinite_materials: infinite,
                 };
                 for slot in &changed {
@@ -1520,6 +1522,101 @@ impl BlockWorld {
         );
         Some(PlayerMenuOutcome {
             state_id,
+            updates,
+            carried,
+            dropped,
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// R04.1: apply one click to the open `CraftingMenu` (3×3 table).
+    ///
+    /// Same engine and same rules as container 0; the menu's wire state id lives
+    /// on `OpenMenu` (the grid is per-player, so nothing else can bump it).
+    pub fn click_crafting_table(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Crafting {
+                return None;
+            }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::PLAYER_MENU_SLOTS,
+            kind: Some(crate::containers::MenuKind::Crafting),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let infinite = self.player_has_infinite_materials(key);
+        let (new_state, updates, carried, dropped, applied) = {
+            let rt = self.workbenches.entry(key).or_default();
+            let inv = self.inventories.entry(key).or_default();
+            let result_before = rt.result;
+            let mut carried = rt.carried;
+            let mut drag = std::mem::take(&mut rt.quick_craft);
+            let effect = {
+                let mut view = CraftingMenuView {
+                    session: rt,
+                    inv,
+                    layout: CraftingLayout::Table,
+                    infinite_materials: infinite,
+                };
+                crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
+            };
+            rt.quick_craft = drag;
+            let mut changed = effect.changed.clone();
+            if rt.result != result_before
+                && !changed.contains(&crate::containers::PLAYER_RESULT_SLOT)
+            {
+                changed.push(crate::containers::PLAYER_RESULT_SLOT);
+            }
+            let mut updates = Vec::with_capacity(changed.len());
+            {
+                let view = CraftingMenuView {
+                    session: rt,
+                    inv,
+                    layout: CraftingLayout::Table,
+                    infinite_materials: infinite,
+                };
+                for slot in &changed {
+                    updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
+                }
+            }
+            rt.carried = carried;
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            let state = if applied {
+                inv.dirty = true;
+                match self.menus.get_mut(&key) {
+                    Some(menu) => {
+                        menu.state_id = (menu.state_id + 1) & 0x7fff;
+                        menu.state_id
+                    }
+                    None => state_id,
+                }
+            } else {
+                state_id
+            };
+            (state, updates, carried, effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let prediction_ok = crate::containers::prediction_matches(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+        );
+        Some(PlayerMenuOutcome {
+            state_id: new_state,
             updates,
             carried,
             dropped,
@@ -2465,7 +2562,16 @@ impl BlockWorld {
     /// container exists and remember the open
 /// menu.
     pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
-        self.block_entities.ensure_container(pos, kind.container_kind());
+        if kind == crate::containers::MenuKind::Crafting {
+            // R04.1: `CraftingMenu` has no block entity behind it; the grid and
+            // the cursor live in the per-player `WorkbenchRuntime`. Opening the
+            // menu starts with an empty cursor (`AbstractContainerMenu` is new).
+            let rt = self.workbenches.entry(key).or_default();
+            rt.carried = crate::inventory::Stack::EMPTY;
+            rt.quick_craft.reset();
+        } else {
+            self.block_entities.ensure_container(pos, kind.container_kind());
+        }
         let id = self.next_container_id;
         self.next_container_id += 1;
         self.menus.insert(key, crate::containers::OpenMenu {
@@ -2526,12 +2632,32 @@ impl BlockWorld {
             (menu.kind, menu.pos, menu.container_id, menu.state_id, menu.carried)
         };
         // E136: the merchant window reads the villager's `MerchantContainer`
-        // (there is no block entity behind it).
+        // (there is no block entity behind it). R04.1: the crafting table reads
+        // its own 3×3 grid + result slot.
+        let mut carried = carried;
         let container = if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots
                 .get(&(pos.0 as u32))
                 .cloned()
                 .unwrap_or_default()
+        } else if kind == crate::containers::MenuKind::Crafting {
+            let rt = self.workbenches.entry(key).or_default().clone();
+            carried = rt.carried;
+            let mut slots = vec![
+                crate::block_entities::ItemStack { item: 0, count: 0 };
+                crate::containers::CRAFTING_SLOTS
+            ];
+            slots[0] = crate::block_entities::ItemStack {
+                item: rt.result.item.unwrap_or(0),
+                count: rt.result.count,
+            };
+            for (i, stack) in rt.grid.iter().enumerate() {
+                slots[1 + i] = crate::block_entities::ItemStack {
+                    item: stack.item.unwrap_or(0),
+                    count: stack.count,
+                };
+            }
+            slots
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -2553,6 +2679,11 @@ impl BlockWorld {
             Some(menu) => (menu.kind, menu.pos, menu.container_id, menu.last_synced_slots.clone()),
             None => return Vec::new(),
         };
+        if kind == crate::containers::MenuKind::Crafting {
+            // The 3×3 grid and the cursor belong to this player only, so no
+            // other connection can change them behind this one's back.
+            return Vec::new();
+        }
         let Some(previous) = previous else { return Vec::new() };
         let container = if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots.get(&(pos.0 as u32)).cloned().unwrap_or_default()
@@ -2752,6 +2883,40 @@ impl BlockWorld {
                     }
                 }
             }
+        }
+        // R04.1: `CraftingMenu#removed` — the 3×3 grid and the cursor go back
+        // to the player (`clearContainer(player, craftSlots)` + drop overflow).
+        if menu.kind == crate::containers::MenuKind::Crafting {
+            let rt = self.workbenches.entry(key).or_default().clone();
+            let mut stacks: Vec<crate::inventory::Stack> = rt.grid.to_vec();
+            if !rt.carried.is_empty() {
+                stacks.push(rt.carried);
+            }
+            for stack in stacks {
+                let Some(item) = stack.item else { continue };
+                let leftover = self
+                    .inventories
+                    .get_mut(&key)
+                    .map(|inv| inv.add(item, stack.count))
+                    .unwrap_or(stack.count);
+                if leftover > 0 {
+                    let id = self.take_entity_id();
+                    self.dropped_items.insert(
+                        id,
+                        crate::inventory::DroppedItem::new(
+                            id,
+                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
+                            item,
+                            leftover,
+                        ),
+                    );
+                }
+            }
+            let rt = self.workbenches.entry(key).or_default();
+            rt.grid = [crate::inventory::Stack::EMPTY; 9];
+            rt.result = crate::inventory::Stack::EMPTY;
+            rt.carried = crate::inventory::Stack::EMPTY;
+            rt.quick_craft.reset();
         }
         // E136: `MerchantMenu#removed` — the payment slots go back to the
         // player (vanilla drops them for a dead player; we always place them
@@ -5899,6 +6064,143 @@ mod tests {
         );
     }
 
+
+    // ---- R04.1: crafting table (3×3) -------------------------------------
+
+    fn table_click(
+        world: &BlockWorld,
+        key: u64,
+        slot: i16,
+        button: i8,
+        input: u32,
+    ) -> crate::containers::Click {
+        let menu = world.open_menu(key).expect("menu open");
+        crate::containers::Click {
+            container_id: menu.container_id,
+            state_id: menu.state_id as u32,
+            slot,
+            button,
+            input,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        }
+    }
+
+    #[test]
+    fn r04_crafting_table_moves_items_only_from_server_state() {
+        let mut world = BlockWorld::new(4300);
+        let key = 40;
+        let log = pm_item("oak_log");
+        let planks = pm_item("oak_planks");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(log, 2));
+        let cid = world.open_container(key, (2, 64, 2), crate::containers::MenuKind::Crafting);
+        assert_eq!(
+            world.open_menu(key).unwrap().kind,
+            crate::containers::MenuKind::Crafting
+        );
+
+        // Hotbar 0 is menu slot 37 for the table (10 container + 27 main).
+        let c = table_click(&world, key, 37, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_crafting_table(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(log, 2));
+
+        // Put them in the 3×3 grid; the server derives the result.
+        let c = table_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_crafting_table(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert!(outcome
+            .updates
+            .iter()
+            .any(|(slot, stack)| *slot == crate::containers::PLAYER_RESULT_SLOT
+                && *stack == crate::inventory::Stack::of(planks, 4)));
+        assert_eq!(
+            world.workbenches.get(&key).unwrap().grid[0],
+            crate::inventory::Stack::of(log, 2)
+        );
+        assert_eq!(
+            world.workbenches.get(&key).unwrap().result,
+            crate::inventory::Stack::of(planks, 4)
+        );
+
+        // Taking the result consumes one ingredient per grid slot.
+        let c = table_click(&world, key, 0, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_crafting_table(key, &c).expect("decodes");
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(planks, 4));
+        assert_eq!(
+            world.workbenches.get(&key).unwrap().grid[0],
+            crate::inventory::Stack::of(log, 1)
+        );
+
+        // Closing returns grid + cursor to the inventory.
+        let before = world.inventories.get(&key).unwrap().total_items();
+        world.close_container(key);
+        let after = world.inventories.get(&key).unwrap().total_items();
+        assert_eq!(after, before + 5, "1 log (still in the grid) + 4 planks");
+        assert!(world.workbenches.get(&key).unwrap().grid.iter().all(|s| s.is_empty()));
+        assert!(world.open_menu(key).is_none());
+        let _ = cid;
+    }
+
+    #[test]
+    fn r04_crafting_table_rejects_forged_grid_and_stale_state() {
+        let mut world = BlockWorld::new(4301);
+        let key = 41;
+        let diamonds = pm_item("diamond");
+        world.join_inventory(key);
+        let cid = world.open_container(key, (3, 64, 3), crate::containers::MenuKind::Crafting);
+
+        // Forged changedSlots only: the grid must stay empty.
+        let mut c = table_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        c.changed_slots = vec![(1, crate::inventory::Stack::of(diamonds, 64))];
+        c.sync_hashed_from_stacks();
+        let outcome = world.click_crafting_table(key, &c).expect("decodes");
+        assert!(!outcome.applied);
+        assert!(outcome.updates.is_empty());
+        assert!(world.workbenches.get(&key).unwrap().grid.iter().all(|s| s.is_empty()));
+        assert_eq!(world.inventories.get(&key).unwrap().total_items(), 0);
+
+        // Stale state id: applied (vanilla) but flagged for a full resync.
+        let mut c = table_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        c.state_id = c.state_id.wrapping_sub(1) & 0x7fff;
+        let outcome = world.click_crafting_table(key, &c).expect("decodes");
+        assert!(outcome.stale_state);
+        assert!(outcome.needs_full_resync());
+
+        // Wrong container id is dropped without touching anything.
+        let mut c = table_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        c.container_id = cid + 7;
+        assert!(world.click_crafting_table(key, &c).is_none());
+    }
+
+    #[test]
+    fn r04_crafting_table_accepts_a_three_wide_recipe() {
+        let mut world = BlockWorld::new(4302);
+        let key = 42;
+        let planks = pm_item("oak_planks");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(planks, 6));
+        world.open_container(key, (4, 64, 4), crate::containers::MenuKind::Crafting);
+        let c = table_click(&world, key, 37, 0, crate::containers::INPUT_PICKUP);
+        world.click_crafting_table(key, &c).expect("decodes");
+        // Six planks in a 3-wide, 2-high row is an oak door (`oak_door` = 3×2).
+        let c = table_click(&world, key, 1, 0, crate::containers::INPUT_PICKUP);
+        world.click_crafting_table(key, &c).expect("decodes");
+        // Re-distribute the 6 planks across row 1 and row 2 of the 3×3 grid.
+        let mut rt = world.workbenches.entry(key).or_default().clone();
+        rt.grid = [crate::inventory::Stack::EMPTY; 9];
+        for i in 0..6 {
+            rt.grid[i] = crate::inventory::Stack::of(planks, 1);
+        }
+        rt.refresh();
+        assert!(
+            rt.result.item.is_some(),
+            "a 3-wide recipe must match in the 3×3 grid"
+        );
+        world.workbenches.insert(key, rt);
+    }
+
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
         PlayerAction { action: a, pos, direction: dir, sequence: seq }
     }
@@ -7913,49 +8215,98 @@ impl PlayerMenuOutcome {
     }
 }
 
-/// Server-authoritative view of container 0 (`InventoryMenu`): the 2×2 crafting
-/// grid + derived result slot, the unmodelled armor slots, the 36 inventory
-/// slots and the offhand slot.
-///
-/// Armor slots (`5..9`) exist so slot indices match vanilla, but the runtime has
-/// no armor storage yet (S01/R04): they are always empty, reject placement and
-/// cannot be picked from, so a click on them can never duplicate an item.
-struct PlayerMenuView<'a> {
-    menu: &'a mut crate::crafting::CraftingRuntime,
+/// Which crafting menu a [`CraftingMenuView`] mirrors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CraftingLayout {
+    /// `InventoryMenu` (container 0): result 0, grid 1..5, armor 5..9,
+    /// main 9..36, hotbar 36..45, offhand 45.
+    Player,
+    /// `CraftingMenu`: result 0, grid 1..10, main 10..37, hotbar 37..46.
+    Table,
+}
+
+impl CraftingLayout {
+    /// Menu slot of the player section (10 for the table: 9 grid + result).
+    fn player_start(self) -> i16 {
+        match self {
+            CraftingLayout::Player => 9,
+            CraftingLayout::Table => 10,
+        }
+    }
+
+    fn slot_count(self) -> i16 {
+        // Both menus expose 46 slots to the wire (10 container + 36 player for
+        // the table; 10 container-ish + 36 player for the inventory menu).
+        crate::containers::PLAYER_MENU_SLOTS
+    }
+
+    fn inventory_slot(self, menu_slot: i16) -> Option<usize> {
+        match self {
+            CraftingLayout::Player => crate::containers::player_menu_inventory_slot(menu_slot),
+            CraftingLayout::Table => match menu_slot {
+                10..=36 => Some((menu_slot - 1) as usize),
+                37..=45 => Some((menu_slot - 37) as usize),
+                _ => None,
+            },
+        }
+    }
+
+    fn menu_slot_of_inventory(self, inv_slot: usize) -> Option<i16> {
+        match self {
+            CraftingLayout::Player => crate::containers::player_menu_slot_of_inventory(inv_slot),
+            CraftingLayout::Table => match inv_slot {
+                9..=35 => Some(inv_slot as i16 + 1),
+                0..=8 => Some(inv_slot as i16 + 37),
+                _ => None,
+            },
+        }
+    }
+
+    fn is_armor(self, menu_slot: i16) -> bool {
+        // Only the player inventory menu has the four armor slots; the crafting
+        // table's 5..9 are grid slots.
+        self == CraftingLayout::Player
+            && (crate::containers::PLAYER_ARMOR_SLOT_START
+                ..crate::containers::PLAYER_ARMOR_SLOT_END)
+                .contains(&menu_slot)
+    }
+}
+
+/// Server-authoritative view of a crafting menu (container 0's `InventoryMenu`
+/// or the `CraftingMenu` 3×3 table): result slot, grid, the (unmodelled) armor
+/// slots and the player section. All state lives in the crafting session.
+struct CraftingMenuView<'a> {
+    session: &'a mut dyn crate::crafting::CraftingSession,
     inv: &'a mut crate::inventory::PlayerInventory,
+    layout: CraftingLayout,
     /// Server-side `Player#hasInfiniteMaterials()` (creative gate, R03.3).
     infinite_materials: bool,
 }
 
-impl PlayerMenuView<'_> {
-    fn grid_index(menu_slot: i16) -> Option<usize> {
-        (crate::containers::PLAYER_CRAFT_SLOT_START..crate::containers::PLAYER_CRAFT_SLOT_END)
-            .contains(&menu_slot)
-            .then(|| (menu_slot - crate::containers::PLAYER_CRAFT_SLOT_START) as usize)
-    }
-
-    fn is_armor(menu_slot: i16) -> bool {
-        (crate::containers::PLAYER_ARMOR_SLOT_START..crate::containers::PLAYER_ARMOR_SLOT_END)
-            .contains(&menu_slot)
+impl CraftingMenuView<'_> {
+    fn grid_index(&self, menu_slot: i16) -> Option<usize> {
+        let len = self.session.grid_len() as i16;
+        (1..=len).contains(&menu_slot).then(|| (menu_slot - 1) as usize)
     }
 }
 
-impl crate::containers::SlotAccess for PlayerMenuView<'_> {
+impl crate::containers::SlotAccess for CraftingMenuView<'_> {
     fn slot_count(&self) -> i16 {
-        crate::containers::PLAYER_MENU_SLOTS
+        self.layout.slot_count()
     }
 
     fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
         if menu_slot == crate::containers::PLAYER_RESULT_SLOT {
-            return self.menu.result;
+            return self.session.result();
         }
-        if let Some(i) = Self::grid_index(menu_slot) {
-            return self.menu.grid[i];
+        if let Some(i) = self.grid_index(menu_slot) {
+            return self.session.grid(i);
         }
-        if Self::is_armor(menu_slot) {
+        if self.layout.is_armor(menu_slot) {
             return crate::inventory::Stack::EMPTY;
         }
-        crate::containers::player_menu_inventory_slot(menu_slot)
+        self.layout
+            .inventory_slot(menu_slot)
             .map(|i| self.inv.slot(i))
             .unwrap_or(crate::inventory::Stack::EMPTY)
     }
@@ -7966,17 +8317,14 @@ impl crate::containers::SlotAccess for PlayerMenuView<'_> {
         if menu_slot == crate::containers::PLAYER_RESULT_SLOT {
             return;
         }
-        if let Some(i) = Self::grid_index(menu_slot) {
-            if self.menu.grid[i] != stack {
-                self.menu.grid[i] = stack;
-                self.menu.refresh();
-            }
+        if let Some(i) = self.grid_index(menu_slot) {
+            self.session.set_grid(i, stack);
             return;
         }
-        if Self::is_armor(menu_slot) {
+        if self.layout.is_armor(menu_slot) {
             return;
         }
-        if let Some(i) = crate::containers::player_menu_inventory_slot(menu_slot) {
+        if let Some(i) = self.layout.inventory_slot(menu_slot) {
             self.inv.set_slot(i, stack);
         }
     }
@@ -7986,15 +8334,15 @@ impl crate::containers::SlotAccess for PlayerMenuView<'_> {
             return false;
         }
         // `ResultSlot#mayPlace` = false, and armor is not modelled yet.
-        !self.is_result_slot(menu_slot) && !Self::is_armor(menu_slot)
+        !self.is_result_slot(menu_slot) && !self.layout.is_armor(menu_slot)
     }
 
     fn may_pickup(&self, menu_slot: i16) -> bool {
-        if menu_slot < 0 || menu_slot >= self.slot_count() || Self::is_armor(menu_slot) {
+        if menu_slot < 0 || menu_slot >= self.slot_count() || self.layout.is_armor(menu_slot) {
             return false;
         }
         if self.is_result_slot(menu_slot) {
-            return !self.menu.result.is_empty();
+            return !self.session.result().is_empty();
         }
         true
     }
@@ -8007,7 +8355,7 @@ impl crate::containers::SlotAccess for PlayerMenuView<'_> {
         // `InventoryMenu#canTakeItemForPickAll` excludes the result slot.
         menu_slot >= crate::containers::PLAYER_CRAFT_SLOT_START
             && menu_slot < self.slot_count()
-            && !Self::is_armor(menu_slot)
+            && !self.layout.is_armor(menu_slot)
     }
 
     fn has_infinite_materials(&self) -> bool {
@@ -8022,7 +8370,7 @@ impl crate::containers::SlotAccess for PlayerMenuView<'_> {
         if menu_slot != crate::containers::PLAYER_RESULT_SLOT {
             return Vec::new();
         }
-        let Some((produced, updates)) = self.menu.take_result(carried) else {
+        let Some((produced, updates)) = self.session.take_result(carried) else {
             return Vec::new();
         };
         *carried = produced;
@@ -8032,26 +8380,42 @@ impl crate::containers::SlotAccess for PlayerMenuView<'_> {
         changed
     }
 
-    /// `InventoryMenu#quickMoveStack` (26.3).
+    /// `quick_move_stack` for the menu this view mirrors.
     fn quick_move_targets(&self, from: i16) -> Vec<i16> {
-        let main =
-            crate::containers::PLAYER_INV_SLOT_START..crate::containers::PLAYER_INV_SLOT_END;
-        let hotbar = crate::containers::PLAYER_USE_ROW_SLOT_START
-            ..crate::containers::PLAYER_USE_ROW_SLOT_END;
-        match from {
-            // Result (0), grid (1..5) and armor (5..9) all move into 9..45.
-            crate::containers::PLAYER_RESULT_SLOT
-            | crate::containers::PLAYER_CRAFT_SLOT_START..=8 => (main.start..hotbar.end).collect(),
-            9..=35 => hotbar.collect(),
-            36..=44 => main.collect(),
-            // Offhand: `moveItemStackTo(stack, 9, 45)`.
-            crate::containers::PLAYER_OFFHAND_SLOT => (main.start..hotbar.end).collect(),
-            _ => Vec::new(),
+        let start = self.layout.player_start();
+        let end = start + 36; // exclusive
+        match self.layout {
+            CraftingLayout::Player => {
+                let main = 9..36;
+                let hotbar = 36..45;
+                match from {
+                    // Result (0), grid (1..5) and armor (5..9) move into 9..45.
+                    0..=8 => (main.start..hotbar.end).collect(),
+                    9..=35 => hotbar.collect(),
+                    36..=44 => main.collect(),
+                    // Offhand: `moveItemStackTo(stack, 9, 45)`.
+                    45 => (main.start..hotbar.end).collect(),
+                    _ => Vec::new(),
+                }
+            }
+            CraftingLayout::Table => {
+                // `CraftingMenu.quickMoveStack`: result/grid -> player section;
+                // a player slot first tries the 3×3 grid, then the other half.
+                let grid = 1..10;
+                let main = start..37;
+                let hotbar = 37..end;
+                match from {
+                    0 | 1..=9 => (start..end).collect(),
+                    10..=36 => grid.chain(hotbar).collect(),
+                    37..=45 => grid.chain(main).collect(),
+                    _ => Vec::new(),
+                }
+            }
         }
     }
 
     fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
-        crate::containers::player_menu_slot_of_inventory(inv_slot)
+        self.layout.menu_slot_of_inventory(inv_slot)
     }
 
     fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack {

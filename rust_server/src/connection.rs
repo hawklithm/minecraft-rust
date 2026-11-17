@@ -1518,6 +1518,13 @@ async fn configuration_stage(
                             .map(|inv| inv.total_items() == 0)
                             .unwrap_or(true);
                     if empty {
+                        // Preserve the pre-R02 behaviour: an empty inventory
+                        // sends nothing at join (vanilla `sendInitialData` does,
+                        // but several probes assert a silent fresh join). The
+                        // first tick must not sneak an empty CB 19 in either.
+                        if let Some(inv) = world.inventories.get_mut(&player_key) {
+                            inv.dirty = false;
+                        }
                         None
                     } else {
                         // R02: the container 0 snapshot must carry the real
@@ -2441,6 +2448,49 @@ async fn configuration_stage(
                             continue;
                         }
                     }
+                    // R04.1: the crafting table (3×3) runs through the same
+                    // authoritative engine as container 0.
+                    let crafting_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world
+                            .open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Crafting)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = crafting_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_crafting_table(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        // The cursor and the full grid only travel in CB 19.
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        continue;
+                    }
+
                     // E129: a merchant window click on RESULT (slot 2)
                     // settles the trade (`MerchantResultSlot#onTake`).
                     let merchant_villager = {

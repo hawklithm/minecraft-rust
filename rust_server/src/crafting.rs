@@ -120,6 +120,97 @@ pub fn find_result_3x3(grid: &[Stack; 9]) -> Option<(u32, u32)> {
     match_shaped(grid, 3).or_else(|| match_shapeless(grid))
 }
 
+/// Common surface of a crafting session so the authoritative click engine can
+/// drive both the player 2×2 grid (container 0) and the crafting table 3×3.
+///
+/// Menu slot layout: `0` = result, `1..=grid_len` = grid, then the player
+/// section (container 0 additionally has the 4 armor slots at `5..9`).
+pub trait CraftingSession {
+    fn grid_len(&self) -> usize;
+    fn grid(&self, index: usize) -> Stack;
+    fn set_grid(&mut self, index: usize, stack: Stack);
+    fn result(&self) -> Stack;
+    fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)>;
+    fn state_id(&self) -> i32;
+    fn set_state_id(&mut self, state_id: i32);
+    fn carried(&self) -> Stack;
+    fn set_carried(&mut self, stack: Stack);
+    fn quick_craft(&mut self) -> &mut crate::containers::QuickCraft;
+}
+
+impl CraftingSession for CraftingRuntime {
+    fn grid_len(&self) -> usize {
+        GRID_SLOTS
+    }
+    fn grid(&self, index: usize) -> Stack {
+        self.grid.get(index).copied().unwrap_or(Stack::EMPTY)
+    }
+    fn set_grid(&mut self, index: usize, stack: Stack) {
+        if index < GRID_SLOTS && self.grid[index] != stack {
+            self.grid[index] = stack;
+            self.state_id = self.state_id.wrapping_add(1);
+            self.refresh();
+        }
+    }
+    fn result(&self) -> Stack {
+        self.result
+    }
+    fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
+        CraftingRuntime::take_result(self, carried)
+    }
+    fn state_id(&self) -> i32 {
+        self.state_id
+    }
+    fn set_state_id(&mut self, state_id: i32) {
+        self.state_id = state_id;
+    }
+    fn carried(&self) -> Stack {
+        self.carried
+    }
+    fn set_carried(&mut self, stack: Stack) {
+        self.carried = stack;
+    }
+    fn quick_craft(&mut self) -> &mut crate::containers::QuickCraft {
+        &mut self.quick_craft
+    }
+}
+
+impl CraftingSession for WorkbenchRuntime {
+    fn grid_len(&self) -> usize {
+        9
+    }
+    fn grid(&self, index: usize) -> Stack {
+        self.grid.get(index).copied().unwrap_or(Stack::EMPTY)
+    }
+    fn set_grid(&mut self, index: usize, stack: Stack) {
+        if index < 9 && self.grid[index] != stack {
+            self.grid[index] = stack;
+            self.refresh();
+        }
+    }
+    fn result(&self) -> Stack {
+        self.result
+    }
+    fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
+        WorkbenchRuntime::take_result(self, carried)
+    }
+    fn state_id(&self) -> i32 {
+        self.state_id
+    }
+    fn set_state_id(&mut self, state_id: i32) {
+        self.state_id = state_id;
+    }
+    fn carried(&self) -> Stack {
+        self.carried
+    }
+    fn set_carried(&mut self, stack: Stack) {
+        self.carried = stack;
+    }
+    fn quick_craft(&mut self) -> &mut crate::containers::QuickCraft {
+        &mut self.quick_craft
+    }
+}
+
 /// 一个玩家背包合成格的运行时状态。
 ///
 /// R02: this is also the **authoritative server-side session** for container 0
@@ -227,11 +318,21 @@ pub struct WorkbenchRuntime {
     pub grid: [Stack; 9],
     pub result: Stack,
     pub state_id: i32,
+    /// `AbstractContainerMenu.getCarried()` while the crafting table is open.
+    pub carried: Stack,
+    /// `AbstractContainerMenu` drag state while the crafting table is open.
+    pub quick_craft: crate::containers::QuickCraft,
 }
 
 impl Default for WorkbenchRuntime {
     fn default() -> Self {
-        WorkbenchRuntime { grid: [Stack::EMPTY; 9], result: Stack::EMPTY, state_id: 0 }
+        WorkbenchRuntime {
+            grid: [Stack::EMPTY; 9],
+            result: Stack::EMPTY,
+            state_id: 0,
+            carried: Stack::EMPTY,
+            quick_craft: crate::containers::QuickCraft::default(),
+        }
     }
 }
 
