@@ -67,6 +67,10 @@ pub struct FurnaceRuntime {
     pub cook_progress: u32,
     /// 尚未领取的经验。
     pub experience: f32,
+    /// `AbstractFurnaceMenu.cookingTotalTime`: the total of the recipe being
+    /// cooked. It is a field, not derived from the input, so the client keeps
+    /// seeing it after the last ingredient is consumed.
+    pub cook_total_time: u32,
 }
 
 impl FurnaceRuntime {
@@ -80,6 +84,7 @@ impl FurnaceRuntime {
             burn_duration: 0,
             cook_progress: 0,
             experience: 0.0,
+            cook_total_time: 0,
         }
     }
 
@@ -148,6 +153,9 @@ impl FurnaceRuntime {
         }
 
         if let Some((recipe, total)) = cookable {
+            // `AbstractFurnaceMenu.cookingTotalTime` is a field, not derived
+            // from the input: keep it after the ingredients run out.
+            self.cook_total_time = total;
             if self.burn_time > 0 {
                 self.cook_progress += 1;
                 if self.cook_progress >= total {
@@ -186,16 +194,7 @@ impl FurnaceRuntime {
 
     /// CB 20 的四个属性：火焰剩余、最大燃烧、进度、总时长。
     pub fn properties(&self) -> [u16; 4] {
-        let total = self
-            .input
-            .item
-            .and_then(|i| recipe_for(self.kind, i))
-            .map(|r| {
-                if self.kind == SMELTING { r.cooking_time } else { (r.cooking_time / 2).max(1) }
-            })
-            // `AbstractFurnaceMenu.getCookingTotalTime()` is 0 until a recipe
-            // is actually cooking.
-            .unwrap_or(0) as u16;
+        let total = self.cook_total_time.min(u16::MAX as u32) as u16;
         [
             self.burn_time.min(u16::MAX as u32) as u16,
             self.burn_duration.min(u16::MAX as u32) as u16,

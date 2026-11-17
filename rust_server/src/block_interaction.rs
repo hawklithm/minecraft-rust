@@ -1634,7 +1634,7 @@ impl BlockWorld {
     ) -> Option<PlayerMenuOutcome> {
         let (container_id, state_id, mut carried, mut drag) = {
             let menu = self.menus.get(&key)?;
-            if menu.kind != crate::containers::MenuKind::Furnace {
+            if !menu.kind.is_furnace() {
                 return None;
             }
             (
@@ -2652,13 +2652,17 @@ impl BlockWorld {
     /// container exists and remember the open
 /// menu.
     pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
-        if kind == crate::containers::MenuKind::Furnace {
+        if kind.is_furnace() {
             // R04.2: the `FurnaceMenu` owns 3 slots; the smelting state lives in
             // the player's `FurnaceRuntime` (pos-keyed block entities are a
-            // follow-up, see the R04.2 acceptance notes).
-            self.furnaces.entry(key).or_insert_with(|| {
-                crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING)
-            });
+            // follow-up, see the R04.2 acceptance notes). Opening a different
+            // station switches the cooking kind.
+            let kind_id = kind.cooking_kind();
+            let rt = self
+                .furnaces
+                .entry(key)
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind_id));
+            rt.kind = kind_id;
         } else if kind == crate::containers::MenuKind::Crafting {
             // R04.1: `CraftingMenu` has no block entity behind it; the grid and
             // the cursor live in the per-player `WorkbenchRuntime`. Opening the
@@ -2739,11 +2743,12 @@ impl BlockWorld {
                 .get(&(pos.0 as u32))
                 .cloned()
                 .unwrap_or_default()
-        } else if kind == crate::containers::MenuKind::Furnace {
+        } else if kind.is_furnace() {
+            let kind_id = kind.cooking_kind();
             let rt = self
                 .furnaces
                 .entry(key)
-                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING));
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind_id));
             vec![
                 crate::block_entities::ItemStack {
                     item: rt.input.item.unwrap_or(0),
@@ -2803,7 +2808,7 @@ impl BlockWorld {
             return Vec::new();
         }
         let Some(previous) = previous else { return Vec::new() };
-        let container = if kind == crate::containers::MenuKind::Furnace {
+        let container = if kind.is_furnace() {
             // The furnace ticks in place; its slot changes must reach the open
             // window through the same diff path as a chest.
             let rt = self.furnaces.get(&key).cloned().unwrap_or_else(|| {
@@ -6421,6 +6426,41 @@ mod tests {
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert_eq!(outcome.carried, crate::inventory::Stack::of(ingot, 1));
         assert!(world.furnaces.get(&key).unwrap().output.is_empty());
+    }
+
+    #[test]
+    fn r04_blast_furnace_uses_its_own_menu_and_half_the_cooking_time() {
+        let mut world = BlockWorld::new(4312);
+        let key = 52;
+        let ore = pm_item("iron_ore");
+        let coal = pm_item("coal");
+        let ingot = pm_item("iron_ingot");
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(ore, 1));
+            inv.set_slot(1, crate::inventory::Stack::of(coal, 1));
+        }
+        world.open_container(key, (7, 64, 7), crate::containers::MenuKind::BlastFurnace);
+        assert_eq!(
+            world.open_menu(key).unwrap().kind.menu_type(),
+            crate::containers::MENU_BLAST_FURNACE
+        );
+        assert_eq!(world.furnaces.get(&key).unwrap().kind, crate::furnace::BLASTING);
+
+        for (from, to) in [(30, crate::furnace::SLOT_INPUT), (31, crate::furnace::SLOT_FUEL)] {
+            let c = furnace_click(&world, key, from, 0, crate::containers::INPUT_PICKUP);
+            world.click_furnace(key, &c).expect("decodes");
+            let c = furnace_click(&world, key, to, 0, crate::containers::INPUT_PICKUP);
+            world.click_furnace(key, &c).expect("decodes");
+        }
+        // Blasting halves the 200-tick smelting time.
+        for _ in 0..105 {
+            world.fast_forward_furnace(key, 1);
+        }
+        let rt = world.furnaces.get(&key).unwrap();
+        assert_eq!(rt.output, crate::inventory::Stack::of(ingot, 1));
+        assert!(rt.input.is_empty());
+        assert_eq!(rt.properties()[3], 100, "the client is told the halved total");
     }
 
     #[test]

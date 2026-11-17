@@ -56,6 +56,9 @@ pub const HOPPER_SLOTS: usize = 5;
 pub const MENU_CRAFTING: u32 = 12;
 /// `MenuType.FURNACE` registry id (14th registration).
 pub const MENU_FURNACE: u32 = 14;
+/// `MenuType.BLAST_FURNACE` / `MenuType.SMOKER` registry ids.
+pub const MENU_BLAST_FURNACE: u32 = 10;
+pub const MENU_SMOKER: u32 = 22;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -99,6 +102,10 @@ pub enum MenuKind {
     Crafting,
     /// R04.2: `FurnaceMenu` — input/fuel/result, backed by `FurnaceRuntime`.
     Furnace,
+    /// `BlastFurnaceMenu` (smelting at half the cooking time).
+    BlastFurnace,
+    /// `SmokerMenu` (cooking at half the cooking time).
+    Smoker,
 }
 
 impl MenuKind {
@@ -111,7 +118,7 @@ impl MenuKind {
             // `CraftingMenu`: RESULT(0) + 3×3 grid(1..9).
             MenuKind::Crafting => CRAFTING_SLOTS,
             // `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
-            MenuKind::Furnace => FURNACE_SLOTS,
+            MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => FURNACE_SLOTS,
         }
     }
 
@@ -123,6 +130,8 @@ impl MenuKind {
             MenuKind::Merchant => MENU_MERCHANT,
             MenuKind::Crafting => MENU_CRAFTING,
             MenuKind::Furnace => MENU_FURNACE,
+            MenuKind::BlastFurnace => MENU_BLAST_FURNACE,
+            MenuKind::Smoker => MENU_SMOKER,
         }
     }
 
@@ -134,6 +143,8 @@ impl MenuKind {
             MenuKind::Merchant => "Merchant",
             MenuKind::Crafting => "Crafting",
             MenuKind::Furnace => "Furnace",
+            MenuKind::BlastFurnace => "Blast Furnace",
+            MenuKind::Smoker => "Smoker",
         }
     }
 
@@ -148,7 +159,7 @@ impl MenuKind {
             // Not a block entity either (the grid lives in `WorkbenchRuntime`).
             MenuKind::Crafting => ContainerKind::Chest,
             // Not a block entity here either: `FurnaceRuntime` owns the slots.
-            MenuKind::Furnace => ContainerKind::Chest,
+            MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => ContainerKind::Chest,
         }
     }
 
@@ -159,8 +170,27 @@ impl MenuKind {
             "hopper" => Some(MenuKind::Hopper),
             "crafting_table" => Some(MenuKind::Crafting),
             "furnace" => Some(MenuKind::Furnace),
+            "blast_furnace" => Some(MenuKind::BlastFurnace),
+            "smoker" => Some(MenuKind::Smoker),
             _ => None,
         }
+    }
+
+    /// `AbstractFurnaceBlockEntity` cooking kind for a furnace-like menu.
+    pub fn cooking_kind(self) -> u8 {
+        match self {
+            MenuKind::BlastFurnace => crate::furnace::BLASTING,
+            MenuKind::Smoker => crate::furnace::SMOKING,
+            _ => crate::furnace::SMELTING,
+        }
+    }
+
+    /// True for the three `AbstractFurnaceMenu` variants.
+    pub fn is_furnace(self) -> bool {
+        matches!(
+            self,
+            MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker
+        )
     }
 
     /// Total menu slots = container part + 36 player slots.

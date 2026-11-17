@@ -1797,7 +1797,7 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(CB_OPEN_SCREEN, &payload).await;
                         sync_menu(conn, &state, player_key).await;
                         // R04.2: `sendInitialData` also pushes the data slots.
-                        if kind == crate::containers::MenuKind::Furnace {
+                        if kind.is_furnace() {
                             sync_furnace_data(conn, &state, player_key).await;
                         }
                     } else {
@@ -2462,7 +2462,7 @@ async fn configuration_stage(
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world
                             .open_menu(player_key)
-                            .filter(|m| m.kind == crate::containers::MenuKind::Furnace)
+                            .filter(|m| m.kind.is_furnace())
                             .map(|m| m.container_id)
                     };
                     if let Some(container_id) = furnace_menu {
@@ -3620,8 +3620,8 @@ async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, 
             .open_menu(player_key)
             .map(|menu| (menu.kind, menu.container_id, menu.last_furnace_data));
         match open {
-            Some((crate::containers::MenuKind::Furnace, container_id, last))
-                if last != Some(props) =>
+            Some((kind, container_id, last))
+                if kind.is_furnace() && last != Some(props) =>
             {
                 if let Some(menu) = world.menus.get_mut(&player_key) {
                     menu.last_furnace_data = Some(props);
