@@ -5216,6 +5216,8 @@ mod tests {
             input: crate::containers::INPUT_PICKUP,
             changed_slots: Vec::new(),
             carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
         };
 
         assert!(matches!(

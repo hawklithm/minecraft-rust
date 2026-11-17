@@ -4350,6 +4350,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                     container_id: 0, state_id: 0, slot: 0, button: 0,
                                     input: 0, changed_slots: Vec::new(),
                                     carried: crate::inventory::Stack::EMPTY,
+                                    changed_hashed: Vec::new(),
+                                    carried_hashed: crate::containers::HashedStack::EMPTY,
                                 },
                             );
                             match produced {

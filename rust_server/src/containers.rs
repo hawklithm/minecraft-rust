@@ -31,12 +31,14 @@
 //!    player menu slot `container_size + k` is inventory `9+k` for `k<27` and
 //!    `k-27` for `27<=k<36`.
 //!
-//! Scope (ledger E67): PICKUP (left/right), QUICK_MOVE and SWAP are implemented;
-//! CLONE / THROW / QUICK_CRAFT / PICKUP_ALL are parsed but ignored (they need
-//! creative mode, item drops and drag state). The `HashedStack` payload is
-//! consumed but **not validated** — vanilla uses it to reject client
-//! prediction drift; we accept the click and re-sync, which is safe for a
-//! single-player-scale server (documented boundary).
+//! Scope (ledger E67, R01): PICKUP (left/right), QUICK_MOVE, SWAP and
+//! PICKUP_ALL are applied; CLONE / THROW / QUICK_CRAFT still need creative
+//! mode, item drops and drag state (R03). SB 17 is parsed by a **bounded,
+//! panic-free** cursor (R01): `changedSlots <= 128`, `HashedPatchMap.added <=
+//! 256`, `.removed <= 256`, trailing data rejected. The full `HashedStack`
+//! model (holder/count/component-hash map + removed set) is retained so the
+//! server can compare client prediction; R02 wires that comparison into the
+//! authoritative mutation path.
 
 use crate::block_entities::{ContainerKind, ItemStack};
 use crate::inventory::{Stack, DEFAULT_MAX_STACK_SIZE};
@@ -174,6 +176,65 @@ pub fn encode_open_screen(container_id: u32, kind: MenuKind) -> Vec<u8> {
     out
 }
 
+/// `ServerboundContainerClickPacket.MAX_SLOT_COUNT = 128`
+/// (ServerboundContainerClickPacket.java:26, `SLOTS_STREAM_CODEC` map limit at :31).
+pub const MAX_CHANGED_SLOTS: u32 = 128;
+/// `HashedPatchMap` `added` map and `removed` collection codec limit = 256
+/// (HashedPatchMap.java:23-26, both `ByteBufCodecs.*(..., 256)`).
+pub const MAX_HASHED_COMPONENTS: u32 = 256;
+
+/// Full decoded `HashedStack` model — vanilla `HashedStack.ActualItem`
+/// (HashedStack.java:40-52) plus `HashedPatchMap` (HashedPatchMap.java:20-27).
+/// Component hashes are kept (R01.3 DECODE_ONLY model): R02 compares these
+/// against the server's authoritative component-hash pipeline before applying
+/// a click. Nothing here is trusted to mutate inventory directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedStack {
+    /// `Holder<Item>` wire id (`ByteBufCodecs.holderRegistry`, 0 = empty/direct).
+    pub holder: Option<u32>,
+    pub count: u32,
+    /// `HashedPatchMap.added`: component-type registry id -> i32 hash.
+    pub added: Vec<(u32, i32)>,
+    /// `HashedPatchMap.removed`: component-type registry ids.
+    pub removed: Vec<u32>,
+}
+
+impl HashedStack {
+    pub const EMPTY: HashedStack = HashedStack { holder: None, count: 0, added: Vec::new(), removed: Vec::new() };
+
+    pub fn is_empty(&self) -> bool {
+        self.holder.is_none()
+    }
+
+    /// Project onto the reduced `Stack` used by the mutation logic. `holder`
+    /// is the registry id + 1 (holder-registry convention); 0 means absent.
+    pub fn as_stack(&self) -> Stack {
+        match self.holder {
+            Some(h) if h != 0 && self.count != 0 => Stack {
+                item: Some(h - 1),
+                count: self.count,
+                damage: 0,
+            },
+            _ => Stack::EMPTY,
+        }
+    }
+
+    /// Build a hashless model from a locally-known `Stack` (tests / locally
+    /// generated clicks, where no client component-hash patch exists).
+    pub fn from_stack(stack: &Stack) -> HashedStack {
+        if stack.is_empty() {
+            HashedStack::EMPTY
+        } else {
+            HashedStack {
+                holder: Some(stack.item.unwrap_or(0).wrapping_add(1)),
+                count: stack.count,
+                added: Vec::new(),
+                removed: Vec::new(),
+            }
+        }
+    }
+}
+
 /// One decoded `ServerboundContainerClickPacket`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Click {
@@ -182,67 +243,164 @@ pub struct Click {
     pub slot: i16,
     pub button: i8,
     pub input: u32,
-    /// `changedSlots` — parsed to consume the bytes, not validated.
+    /// `changedSlots` projected onto the reduced stack (mutation view).
     pub changed_slots: Vec<(i16, Stack)>,
-    /// `carriedItem` — parsed to consume the bytes, not validated.
+    /// `carriedItem` projected onto the reduced stack (mutation view).
     pub carried: Stack,
+    /// R01: full hashed prediction payload, retained for R02 comparison.
+    pub changed_hashed: Vec<(i16, HashedStack)>,
+    pub carried_hashed: HashedStack,
 }
 
-fn read_bool(buf: &[u8], off: &mut usize) -> Option<bool> {
-    let b = *buf.get(*off)?;
-    *off += 1;
-    Some(b != 0)
-}
-
-fn read_i32(buf: &[u8], off: &mut usize) -> Option<i32> {
-    let bytes: [u8; 4] = buf.get(*off..*off + 4)?.try_into().ok()?;
-    *off += 4;
-    Some(i32::from_be_bytes(bytes))
-}
-
-/// `HashedStack.STREAM_CODEC` (consumed, values discarded).
-fn skip_hashed_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
-    if !read_bool(buf, off)? {
-        return Some(Stack::EMPTY);
+impl Click {
+    /// Rebuild the hashed prediction fields from the reduced stacks (used by
+    /// locally generated clicks/tests that carry no component-hash patch).
+    pub fn sync_hashed_from_stacks(&mut self) {
+        self.changed_hashed = self.changed_slots
+            .iter()
+            .map(|(s, st)| (*s, HashedStack::from_stack(st)))
+            .collect();
+        self.carried_hashed = HashedStack::from_stack(&self.carried);
     }
-    let holder = p::read_varint(buf, off);
-    let count = p::read_varint(buf, off);
-    let added = p::read_varint(buf, off);
-    for _ in 0..added {
-        let _type = p::read_varint(buf, off);
-        let _hash = read_i32(buf, off)?;
-    }
-    let removed = p::read_varint(buf, off);
-    for _ in 0..removed {
-        let _type = p::read_varint(buf, off);
-    }
-    // `HashedStack` carries component *hashes*, not values, so the parsed
-    // stack never has durability information; the value is discarded anyway.
-    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage: 0 })
 }
 
+/// Bounded, panic-free byte cursor for untrusted SB 17 payloads. Every read is
+/// bounds-checked; `varint` enforces the 5-byte / u32 constraint. This replaces
+/// the old use of `protocol::read_varint`, which `panic!`s on truncated input
+/// and on >5-byte varints — an unauthenticated remote DoS.
+struct Cursor<'a> {
+    buf: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Cursor { buf, off: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.off)?;
+        self.off += 1;
+        Some(b)
+    }
+    fn i16(&mut self) -> Option<i16> {
+        let bytes: [u8; 2] = self.buf.get(self.off..self.off + 2)?.try_into().ok()?;
+        self.off += 2;
+        Some(i16::from_be_bytes(bytes))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        let bytes: [u8; 4] = self.buf.get(self.off..self.off + 4)?.try_into().ok()?;
+        self.off += 4;
+        Some(i32::from_be_bytes(bytes))
+    }
+    fn varint(&mut self) -> Option<u32> {
+        let mut result = 0u32;
+        for i in 0..5 {
+            let b = self.u8()?;
+            // 5th byte may only contribute the low 4 bits (u32 = 4*7 + 4).
+            if i == 4 && (b & 0x7f) > 0x0f {
+                return None;
+            }
+            result |= ((b & 0x7f) as u32) << (7 * i);
+            if b & 0x80 == 0 {
+                return Some(result);
+            }
+        }
+        None
+    }
+    fn boolean(&mut self) -> Option<bool> {
+        self.u8().map(|b| b != 0)
+    }
+}
+
+/// Read one `HashedStack.STREAM_CODEC` value with all codec limits enforced.
+fn read_hashed_stack(cursor: &mut Cursor<'_>) -> Option<HashedStack> {
+    if !cursor.boolean()? {
+        return Some(HashedStack::EMPTY);
+    }
+    let holder = cursor.varint()?;
+    let count = cursor.varint()?;
+    // Vanilla `ActualItem.count` is a Java `int` via `ByteBufCodecs.VAR_INT`.
+    // Reject values that would overflow a signed int (e.g. u32::MAX) so an
+    // untrusted prediction count can never reach the crafting/inventory path.
+    if count > i32::MAX as u32 {
+        return None;
+    }
+    let added_len = cursor.varint()?;
+    if added_len > MAX_HASHED_COMPONENTS {
+        return None;
+    }
+    // Every added entry is >= 5 bytes (varint id + 4-byte hash); reject early
+    // so no loop can iterate over a count that the payload cannot support.
+    if (added_len as usize).saturating_mul(5) > cursor.remaining() {
+        return None;
+    }
+    let mut added = Vec::with_capacity(added_len as usize);
+    for _ in 0..added_len {
+        let ty = cursor.varint()?;
+        let hash = cursor.i32()?;
+        added.push((ty, hash));
+    }
+    let removed_len = cursor.varint()?;
+    if removed_len > MAX_HASHED_COMPONENTS {
+        return None;
+    }
+    // Every removed entry is >= 1 byte (varint id).
+    if removed_len as usize > cursor.remaining() {
+        return None;
+    }
+    let mut removed = Vec::with_capacity(removed_len as usize);
+    for _ in 0..removed_len {
+        removed.push(cursor.varint()?);
+    }
+    Some(HashedStack { holder: Some(holder), count, added, removed })
+}
+
+/// Bounded decode of untrusted SB 17. Returns `None` (caller ignores the
+/// packet / resyncs) on any malformed, oversized, truncated or trailing data —
+/// never panics and never allocates from an untrusted length.
 pub fn decode_click(payload: &[u8]) -> Option<Click> {
-    let mut off = 0usize;
-    let container_id = p::read_varint(payload, &mut off);
-    let state_id = p::read_varint(payload, &mut off);
-    let slot = i16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?);
-    off += 2;
-    let button = *payload.get(off)? as i8;
-    off += 1;
-    let input = p::read_varint(payload, &mut off);
-    let changed_len = p::read_varint(payload, &mut off);
-    let mut changed_slots = Vec::with_capacity(changed_len as usize);
-    for _ in 0..changed_len {
-        let s = i16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?);
-        off += 2;
-        let stack = skip_hashed_stack(payload, &mut off)?;
-        changed_slots.push((s, stack));
+    let mut c = Cursor::new(payload);
+    let container_id = c.varint()?;
+    let state_id = c.varint()?;
+    let slot = c.i16()?;
+    let button = c.u8()? as i8;
+    let input = c.varint()?;
+    let changed_len = c.varint()?;
+    if changed_len > MAX_CHANGED_SLOTS {
+        return None;
     }
-    let carried = skip_hashed_stack(payload, &mut off)?;
-    Some(Click { container_id, state_id, slot, button, input, changed_slots, carried })
+    // Each changed entry is >= 3 bytes (slot i16 + presence byte).
+    if (changed_len as usize).saturating_mul(3) > c.remaining() {
+        return None;
+    }
+    let mut changed_slots = Vec::with_capacity(changed_len as usize);
+    let mut changed_hashed = Vec::with_capacity(changed_len as usize);
+    for _ in 0..changed_len {
+        let s = c.i16()?;
+        let hs = read_hashed_stack(&mut c)?;
+        changed_slots.push((s, hs.as_stack()));
+        changed_hashed.push((s, hs));
+    }
+    let carried_hashed = read_hashed_stack(&mut c)?;
+    let carried = carried_hashed.as_stack();
+    // Reject trailing bytes (vanilla FriendlyByteBuf requires full consumption).
+    if c.remaining() != 0 {
+        return None;
+    }
+    Some(Click {
+        container_id, state_id, slot, button, input,
+        changed_slots, carried, changed_hashed, carried_hashed,
+    })
 }
 
 /// Encode a click (used by the probe and by round-trip tests).
+///
+/// Prefers the full `HashedStack` model when present so component-hash fields
+/// survive a wire round trip; falls back to the reduced `Stack` projection for
+/// locally-generated clicks built without hashes.
 pub fn encode_click(click: &Click) -> Vec<u8> {
     let mut out = Vec::new();
     p::write_varint(&mut out, click.container_id);
@@ -250,25 +408,41 @@ pub fn encode_click(click: &Click) -> Vec<u8> {
     out.extend_from_slice(&click.slot.to_be_bytes());
     out.push(click.button as u8);
     p::write_varint(&mut out, click.input);
+    let use_hashed = click.changed_hashed.len() == click.changed_slots.len();
     p::write_varint(&mut out, click.changed_slots.len() as u32);
-    for (slot, stack) in &click.changed_slots {
+    for (i, (slot, stack)) in click.changed_slots.iter().enumerate() {
         out.extend_from_slice(&slot.to_be_bytes());
-        write_hashed_stack(&mut out, stack);
+        if use_hashed {
+            write_hashed_stack(&mut out, &click.changed_hashed[i].1);
+        } else {
+            write_hashed_stack(&mut out, &HashedStack::from_stack(stack));
+        }
     }
-    write_hashed_stack(&mut out, &click.carried);
+    if click.carried_hashed.holder.is_some() || click.carried.is_empty() {
+        write_hashed_stack(&mut out, &click.carried_hashed);
+    } else {
+        write_hashed_stack(&mut out, &HashedStack::from_stack(&click.carried));
+    }
     out
 }
 
-fn write_hashed_stack(out: &mut Vec<u8>, stack: &Stack) {
-    if stack.is_empty() {
+fn write_hashed_stack(out: &mut Vec<u8>, hs: &HashedStack) {
+    if hs.holder.is_none() {
         out.push(0);
         return;
     }
     out.push(1);
-    p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
-    p::write_varint(out, stack.count);
-    p::write_varint(out, 0); // no hashed component patch
-    p::write_varint(out, 0);
+    p::write_varint(out, hs.holder.unwrap());
+    p::write_varint(out, hs.count);
+    p::write_varint(out, hs.added.len() as u32);
+    for (ty, hash) in &hs.added {
+        p::write_varint(out, *ty);
+        out.extend_from_slice(&hash.to_be_bytes());
+    }
+    p::write_varint(out, hs.removed.len() as u32);
+    for ty in &hs.removed {
+        p::write_varint(out, *ty);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +824,8 @@ mod tests {
             input,
             changed_slots: vec![],
             carried: Stack::EMPTY,
+            changed_hashed: vec![],
+            carried_hashed: HashedStack::EMPTY,
         }
     }
 
@@ -736,9 +912,284 @@ mod tests {
         c.state_id = 7;
         c.changed_slots = vec![(0, Stack::of(3, 16))];
         c.carried = Stack::of(9, 1);
+        c.sync_hashed_from_stacks();
         let bytes = encode_click(&c);
         let decoded = decode_click(&bytes).expect("decode");
         assert_eq!(decoded, c);
+    }
+
+    // ---- R01: bounded / panic-free SB 17 parsing ----------------------------
+
+    /// Build a minimal valid click payload with a caller-chosen number of
+    /// changed slots, each an empty HashedStack. Used as a mutation base for
+    /// malformed-input cases.
+    fn raw_click(changed_len: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1); // container_id
+        p::write_varint(&mut b, 0); // state_id
+        b.extend_from_slice(&0i16.to_be_bytes()); // slot
+        b.push(0); // button
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, changed_len);
+        for _ in 0..changed_len {
+            b.extend_from_slice(&0i16.to_be_bytes());
+            b.push(0); // HashedStack EMPTY (optional absent)
+        }
+        b.push(0); // carried EMPTY
+        b
+    }
+
+    #[test]
+    fn r01_decode_empty_changed_map_and_boundaries() {
+        // 0 changed slots decodes cleanly.
+        assert!(decode_click(&raw_click(0)).is_some());
+        // Exactly 128 is the vanilla map limit and must be accepted.
+        assert!(decode_click(&raw_click(MAX_CHANGED_SLOTS)).is_some());
+        // 129 exceeds MAX_SLOT_COUNT and must be rejected before allocation.
+        assert!(decode_click(&raw_click(MAX_CHANGED_SLOTS + 1)).is_none());
+    }
+
+    #[test]
+    fn r01_decode_truncated_varint_never_panics() {
+        // A varint header cut mid-stream (continuation bit set, no further byte)
+        // used to reach protocol::read_varint's expect()/panic!.
+        let cases: [&[u8]; 6] = [
+            &[],                       // empty
+            &[0x80],                   // truncated container_id varint
+            &[0x01, 0x80],             // truncated state_id varint
+            &[0x01, 0x00, 0x00],       // slot i16 cut short
+            &[0x01, 0x00, 0x00, 0x00], // button missing
+            &[0xff, 0xff, 0xff, 0xff, 0xff], // >5-byte / overflow varint
+        ];
+        for payload in cases {
+            assert!(decode_click(payload).is_none(), "truncated payload must be None: {:?}", payload);
+        }
+    }
+
+    #[test]
+    fn r01_decode_trailing_data_rejected() {
+        let mut b = raw_click(0);
+        b.push(0xde);
+        b.push(0xad);
+        assert!(decode_click(&b).is_none(), "trailing bytes must be rejected");
+    }
+
+    #[test]
+    fn r01_decode_huge_changed_len_does_not_allocate() {
+        // VarInt MAX (2^31-1) as changed_len: must be rejected by the 128 guard
+        // before Vec::with_capacity. u32::MAX encoded as varint is 5 bytes.
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, u32::MAX);
+        assert!(decode_click(&b).is_none());
+    }
+
+    /// Append a present `HashedStack` with `added`/`removed` component counts.
+    fn push_hashed_stack(b: &mut Vec<u8>, added: u32, removed: u32, valid_hash_bytes: bool) {
+        b.push(1); // optional present
+        p::write_varint(b, 1); // holder
+        p::write_varint(b, 1); // count
+        p::write_varint(b, added);
+        for i in 0..added {
+            p::write_varint(b, i);
+            if valid_hash_bytes {
+                b.extend_from_slice(&1234i32.to_be_bytes());
+            }
+        }
+        p::write_varint(b, removed);
+        for i in 0..removed {
+            p::write_varint(b, i);
+        }
+    }
+
+    #[test]
+    fn r01_decode_hashed_stack_full_model_round_trips() {
+        // A click with one changed slot carrying component hashes must preserve
+        // the full HashedStack model (item/count/added hash/removed ids).
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 3);
+        b.extend_from_slice(&5i16.to_be_bytes());
+        b.push(1);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 1); // one changed slot
+        b.extend_from_slice(&5i16.to_be_bytes());
+        push_hashed_stack(&mut b, 2, 1, true);
+        push_hashed_stack(&mut b, 0, 0, true); // carried
+        let click = decode_click(&b).expect("valid hashed stack decode");
+        let hs = &click.changed_hashed[0].1;
+        assert_eq!(hs.holder, Some(1));
+        assert_eq!(hs.count, 1);
+        assert_eq!(hs.added, vec![(0, 1234), (1, 1234)]);
+        assert_eq!(hs.removed, vec![0]);
+        assert_eq!(click.changed_slots[0].1, Stack::of(0, 1), "holder 1 = registry item 0");
+        // Wire round trip preserves hashes.
+        assert_eq!(decode_click(&encode_click(&click)).expect("re-decode"), click);
+    }
+
+    #[test]
+    fn r01_decode_component_count_over_limit_rejected() {
+        // added map > 256 must be rejected before any per-entry allocation.
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 0); // no changed slots
+        // carried HashedStack with over-limit added count:
+        b.push(1);
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, MAX_HASHED_COMPONENTS + 1);
+        assert!(decode_click(&b).is_none());
+
+        // removed collection > 256 must likewise be rejected.
+        let mut b2 = Vec::new();
+        p::write_varint(&mut b2, 1);
+        p::write_varint(&mut b2, 0);
+        b2.extend_from_slice(&0i16.to_be_bytes());
+        b2.push(0);
+        p::write_varint(&mut b2, INPUT_PICKUP);
+        p::write_varint(&mut b2, 0);
+        b2.push(1);
+        p::write_varint(&mut b2, 1);
+        p::write_varint(&mut b2, 1);
+        p::write_varint(&mut b2, 0); // added
+        p::write_varint(&mut b2, MAX_HASHED_COMPONENTS + 1); // removed
+        assert!(decode_click(&b2).is_none());
+    }
+
+    #[test]
+    fn r01_decode_exactly_256_components_accepted() {
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 0);
+        push_hashed_stack(&mut b, MAX_HASHED_COMPONENTS, MAX_HASHED_COMPONENTS, true);
+        let click = decode_click(&b).expect("256 is the codec limit, must be accepted");
+        assert_eq!(click.carried_hashed.added.len(), MAX_HASHED_COMPONENTS as usize);
+        assert_eq!(click.carried_hashed.removed.len(), MAX_HASHED_COMPONENTS as usize);
+    }
+
+    #[test]
+    fn r01_decode_truncated_hash_map_rejected() {
+        // added count claims 4 entries but only 1 hash is present.
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 0);
+        b.push(1);
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 4); // added=4
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&7i32.to_be_bytes()); // only one hash
+        assert!(decode_click(&b).is_none());
+    }
+
+    #[test]
+    fn r01_decode_duplicate_changed_slots_are_kept_as_prediction_data() {
+        // Duplicate slot keys are legal at the codec layer (it is a map, but
+        // the wire carries pairs); the server treats the whole set as
+        // untrusted prediction and never writes it into inventory (R02).
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&2i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 2);
+        b.extend_from_slice(&3i16.to_be_bytes());
+        b.push(0);
+        b.extend_from_slice(&3i16.to_be_bytes());
+        b.push(0);
+        b.push(0); // carried
+        let click = decode_click(&b).expect("duplicate slots decode");
+        assert_eq!(click.changed_slots.len(), 2);
+    }
+
+    #[test]
+    fn r01_decode_negative_and_extreme_slot_values_are_bounded() {
+        // slot is i16 on the wire; negative values (incl. SLOT_OUTSIDE=-999)
+        // and extremes must decode without panic. Mutation code must reject
+        // them separately (apply_click already guards slot < 0).
+        for slot in [i16::MIN, SLOT_OUTSIDE, -1i16, 0, i16::MAX] {
+            let mut b = Vec::new();
+            p::write_varint(&mut b, 1);
+            p::write_varint(&mut b, 0);
+            b.extend_from_slice(&slot.to_be_bytes());
+            b.push(0);
+            p::write_varint(&mut b, INPUT_PICKUP);
+            p::write_varint(&mut b, 0);
+            b.push(0);
+            assert!(decode_click(&b).is_some(), "slot {} must decode", slot);
+        }
+    }
+
+    #[test]
+    fn r01_decode_fuzz_corpus_never_panics() {
+        // Deterministic bounded corpus: truncations of a valid payload and
+        // random byte strings. Every input must return (Some valid | None),
+        // never panic. No allocation proportional to an untrusted length.
+        let base = raw_click(2);
+        for cut in 0..=base.len() {
+            let _ = decode_click(&base[..cut]);
+        }
+        let mut seed: u32 = 0x9E37_79B9;
+        let mut buf = [0u8; 64];
+        for _ in 0..1024 {
+            for byte in buf.iter_mut() {
+                seed = seed.wrapping_mul(16_607).wrapping_add(12_345);
+                *byte = (seed >> 16) as u8;
+            }
+            let len = (seed as usize) % (buf.len() + 1);
+            let _ = decode_click(&buf[..len]);
+        }
+    }
+
+    #[test]
+    fn r01_decode_overflowing_item_count_rejected() {
+        // A present HashedStack with count = u32::MAX (invalid Java int) must be
+        // rejected rather than projected into the crafting path.
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 1);
+        p::write_varint(&mut b, 0);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.push(0);
+        p::write_varint(&mut b, INPUT_PICKUP);
+        p::write_varint(&mut b, 0);
+        b.push(1); // present
+        p::write_varint(&mut b, 1); // holder
+        p::write_varint(&mut b, u32::MAX); // count overflow
+        p::write_varint(&mut b, 0); // added
+        p::write_varint(&mut b, 0); // removed
+        assert!(decode_click(&b).is_none());
+    }
+
+    #[test]
+    fn r01_hashed_stack_projection_matches_holder_convention() {
+        // holder is registry id + 1: holder 0 = absent, holder 1 = item 0.
+        let empty = HashedStack::EMPTY;
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_stack(), Stack::EMPTY);
+        let h0 = HashedStack { holder: Some(0), count: 5, added: vec![], removed: vec![] };
+        assert_eq!(h0.as_stack(), Stack::EMPTY, "holder 0 is direct/absent");
+        let h1 = HashedStack { holder: Some(1), count: 5, added: vec![], removed: vec![] };
+        assert_eq!(h1.as_stack(), Stack::of(0, 5));
+        let round = HashedStack::from_stack(&Stack::of(7, 3));
+        assert_eq!(round.holder, Some(8));
+        assert_eq!(round.as_stack(), Stack::of(7, 3));
     }
 
     #[test]
