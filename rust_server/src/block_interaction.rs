@@ -1465,14 +1465,16 @@ impl BlockWorld {
             let inv = self.inventories.entry(key).or_default();
             let mut carried = menu.carried;
             let result_before = menu.result;
+            let mut drag = std::mem::take(&mut menu.quick_craft);
             let effect = {
                 let mut view = PlayerMenuView {
                     menu,
                     inv,
                     infinite_materials: infinite,
                 };
-                crate::containers::apply_click_effect(&mut view, &mut carried, click)
+                crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
             };
+            menu.quick_craft = drag;
             // `CraftingMenu#slotsChanged` -> `slotChangedCraftingGrid`: changing
             // the grid re-derives the result slot, which is its own CB 21.
             let mut changed = effect.changed.clone();
@@ -1527,10 +1529,14 @@ impl BlockWorld {
         })
     }
 
-    /// R03.3 hook: `Player#hasInfiniteMaterials()`. Per-player game modes are
-    /// not tracked yet, so this is false and CLONE stays inert.
-    pub fn player_has_infinite_materials(&self, _key: u64) -> bool {
-        false
+    /// R03.3: `Player#hasInfiniteMaterials()` = `abilities.instabuild`, which
+    /// `GameType.CREATIVE` grants (spectator explicitly does not). The mode is
+    /// server state set by login/gamemode, never a client bool.
+    pub fn player_has_infinite_materials(&self, key: u64) -> bool {
+        self.vitals
+            .get(&key)
+            .map(|v| v.game_mode == crate::vitals::GameMode::Creative)
+            .unwrap_or(false)
     }
 
     /// CB 19 body for container 0: the real crafting grid/result, the 36
@@ -2470,6 +2476,7 @@ impl BlockWorld {
             carried: crate::inventory::Stack::EMPTY,
             last_synced_slots: None,
             last_synced_carried: None,
+            quick_craft: crate::containers::QuickCraft::default(),
         });
         id
     }
@@ -2492,6 +2499,7 @@ impl BlockWorld {
             carried: crate::inventory::Stack::EMPTY,
             last_synced_slots: None,
             last_synced_carried: None,
+            quick_craft: crate::containers::QuickCraft::default(),
         });
         self.trading_with.insert(key, villager);
         // E136: the RESULT slot preview follows the remembered selection.
@@ -2646,6 +2654,7 @@ impl BlockWorld {
         let mut inv = self.inventories.remove(&key).unwrap_or_default();
         let (changed, carried, state_id, dropped) = {
             let menu = self.menus.get_mut(&key)?;
+            let mut drag = std::mem::take(&mut menu.quick_craft);
             let effect = {
                 let mut view = crate::containers::MenuView {
                     kind,
@@ -2658,8 +2667,14 @@ impl BlockWorld {
                         &[]
                     },
                 };
-                crate::containers::apply_click_effect(&mut view, &mut menu.carried, click)
+                crate::containers::apply_click_with_drag(
+                    &mut view,
+                    &mut menu.carried,
+                    &mut drag,
+                    click,
+                )
             };
+            menu.quick_craft = drag;
             // A no-op click sends nothing, so `stateId` must not advance.
             let state_id = if effect.changed.is_empty() {
                 menu.state_id
@@ -5725,6 +5740,163 @@ mod tests {
         assert_eq!(inv.slot(0), crate::inventory::Stack::of(dirt, 2));
         assert_eq!(inv.slot(9), crate::inventory::Stack::of(stone, 4));
         assert_eq!(pm_total(&world, key), 6);
+    }
+
+
+    // ---- R03: THROW / CLONE / QUICK_CRAFT --------------------------------
+
+    fn qc_button(header: i8, kind: i8) -> i8 {
+        (header & 3) | ((kind & 3) << 2)
+    }
+
+    fn drag(
+        world: &mut BlockWorld,
+        key: u64,
+        header: i8,
+        kind: i8,
+        slot: i16,
+    ) -> PlayerMenuOutcome {
+        let c = pm_click(
+            world,
+            key,
+            slot,
+            qc_button(header, kind),
+            crate::containers::INPUT_QUICK_CRAFT,
+        );
+        world.click_player_menu(key, &c).expect("decodes")
+    }
+
+    #[test]
+    fn r03_quick_craft_charitable_splits_evenly_and_conserves() {
+        let mut world = BlockWorld::new(4260);
+        let key = 30;
+        let dirt = pm_item("dirt");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 10));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 10));
+
+        let before = pm_total(&world, key);
+        drag(&mut world, key, 0, 0, 0); // start
+        drag(&mut world, key, 1, 0, 9); // add
+        drag(&mut world, key, 1, 0, 10);
+        drag(&mut world, key, 1, 0, 11);
+        let outcome = drag(&mut world, key, 2, 0, 0); // end
+        assert!(!outcome.updates.is_empty(), "the drag must emit slot updates");
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.slot(9), crate::inventory::Stack::of(dirt, 3));
+        assert_eq!(inv.slot(10), crate::inventory::Stack::of(dirt, 3));
+        assert_eq!(inv.slot(11), crate::inventory::Stack::of(dirt, 3));
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 1));
+        assert_eq!(pm_total(&world, key), before, "a drag only redistributes");
+        assert!(!world.craft_state(key).quick_craft.is_active());
+    }
+
+    #[test]
+    fn r03_quick_craft_greedy_places_one_per_slot() {
+        let mut world = BlockWorld::new(4261);
+        let key = 31;
+        let dirt = pm_item("dirt");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 5));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        let before = pm_total(&world, key);
+        drag(&mut world, key, 0, 1, 0);
+        drag(&mut world, key, 1, 1, 9);
+        drag(&mut world, key, 1, 1, 10);
+        drag(&mut world, key, 1, 1, 11);
+        drag(&mut world, key, 2, 1, 0);
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.slot(9), crate::inventory::Stack::of(dirt, 1));
+        assert_eq!(inv.slot(10), crate::inventory::Stack::of(dirt, 1));
+        assert_eq!(inv.slot(11), crate::inventory::Stack::of(dirt, 1));
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(dirt, 2));
+        assert_eq!(pm_total(&world, key), before);
+    }
+
+    #[test]
+    fn r03_quick_craft_clone_is_gated_by_server_creative() {
+        let dirt = pm_item("dirt");
+        // Survival: a clone drag is rejected and nothing is placed.
+        let mut world = BlockWorld::new(4262);
+        let key = 32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 1));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        drag(&mut world, key, 0, 2, 0);
+        assert!(
+            !world.craft_state(key).quick_craft.is_active(),
+            "clone drag needs hasInfiniteMaterials()"
+        );
+        drag(&mut world, key, 1, 2, 9);
+        drag(&mut world, key, 2, 2, 0);
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(9),
+            crate::inventory::Stack::EMPTY
+        );
+
+        // Creative: the same drag fills full stacks.
+        let mut world = BlockWorld::new(4263);
+        let key = 33;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 1));
+        world.set_player_game_mode(key, crate::vitals::GameMode::Creative);
+        assert!(world.player_has_infinite_materials(key));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        drag(&mut world, key, 0, 2, 0);
+        drag(&mut world, key, 1, 2, 9);
+        drag(&mut world, key, 1, 2, 10);
+        drag(&mut world, key, 2, 2, 0);
+        let inv = world.inventories.get(&key).unwrap();
+        assert_eq!(inv.slot(9), crate::inventory::Stack::of(dirt, 64));
+        assert_eq!(inv.slot(10), crate::inventory::Stack::of(dirt, 64));
+    }
+
+    #[test]
+    fn r03_quick_craft_phase_violations_are_ignored() {
+        let dirt = pm_item("dirt");
+        let mut world = BlockWorld::new(4264);
+        let key = 34;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 4));
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        // ADD without a START is not a valid transition.
+        let outcome = drag(&mut world, key, 1, 0, 9);
+        assert!(outcome.updates.is_empty());
+        assert!(!world.craft_state(key).quick_craft.is_active());
+        assert_eq!(world.inventories.get(&key).unwrap().slot(9), crate::inventory::Stack::EMPTY);
+
+        // A normal click during a drag cancels it and is ignored (vanilla :412).
+        drag(&mut world, key, 0, 0, 0);
+        drag(&mut world, key, 1, 0, 9);
+        assert!(world.craft_state(key).quick_craft.is_active());
+        let c = pm_click(&world, key, 10, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(outcome.updates.is_empty(), "the click is swallowed by the drag");
+        assert!(!world.craft_state(key).quick_craft.is_active());
+        assert_eq!(world.inventories.get(&key).unwrap().slot(10), crate::inventory::Stack::EMPTY);
+    }
+
+    #[test]
+    fn r03_creative_clone_fills_the_cursor_only_in_creative() {
+        let dirt = pm_item("dirt");
+        let mut world = BlockWorld::new(4265);
+        let key = 35;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(dirt, 3));
+        // Survival: CLONE is inert (verified in R02 tests too).
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_CLONE);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+        // Creative: the cursor receives a full stack of the clicked slot.
+        world.set_player_game_mode(key, crate::vitals::GameMode::Creative);
+        let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_CLONE);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(dirt, 64));
+        // The source slot is untouched.
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0),
+            crate::inventory::Stack::of(dirt, 3)
+        );
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {

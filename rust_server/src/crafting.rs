@@ -134,6 +134,8 @@ pub struct CraftingRuntime {
     pub state_id: i32,
     /// `AbstractContainerMenu.getCarried()` for container 0.
     pub carried: Stack,
+    /// `AbstractContainerMenu` drag state (`quickcraftStatus/Type/Slots`).
+    pub quick_craft: crate::containers::QuickCraft,
 }
 
 impl Default for CraftingRuntime {
@@ -143,6 +145,7 @@ impl Default for CraftingRuntime {
             result: Stack::EMPTY,
             state_id: 0,
             carried: Stack::EMPTY,
+            quick_craft: crate::containers::QuickCraft::default(),
         }
     }
 }

@@ -799,6 +799,8 @@ pub struct OpenMenu {
     pub last_synced_slots: Option<Vec<Stack>>,
     /// Cursor stack in the most recent authoritative menu snapshot.
     pub last_synced_carried: Option<Stack>,
+    /// `AbstractContainerMenu` drag state (`quickcraftStatus/Type/Slots`).
+    pub quick_craft: QuickCraft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,6 +870,54 @@ pub fn read_menu_slot(
 // ---------------------------------------------------------------------------
 // R02.3 — one authoritative click engine for every menu
 // ---------------------------------------------------------------------------
+
+/// `AbstractContainerMenu` drag state (`quickcraftStatus/Type/Slots`).
+///
+/// Vanilla keeps this per menu, so a player inventory menu and a chest menu
+/// never share a drag. A non-`QUICK_CRAFT` click while a drag is active is
+/// **ignored** and cancels the drag (`doClick:412-415`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickCraft {
+    /// 0 = idle, 1 = dragging, 2 = ending.
+    pub status: i32,
+    /// 0 = charitable (even split), 1 = greedy (one each), 2 = clone (`creative`).
+    pub kind: i32,
+    pub slots: Vec<i16>,
+}
+
+impl QuickCraft {
+    /// `AbstractContainerMenu.resetQuickCraft`.
+    pub fn reset(&mut self) {
+        self.status = 0;
+        self.slots.clear();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status != 0
+    }
+}
+
+/// `getQuickcraftHeader(button)` = `button & 3`.
+pub fn quickcraft_header(button: i8) -> i32 {
+    (button as i32) & 3
+}
+
+/// `getQuickcraftType(button)` = `(button >> 2) & 3`.
+pub fn quickcraft_type(button: i8) -> i32 {
+    ((button as i32) >> 2) & 3
+}
+
+/// `getQuickCraftPlaceCount`: charitable splits evenly, greedy places one,
+/// clone places a full stack.
+pub fn quickcraft_place_count(size: usize, kind: i32, stack_count: u32) -> u32 {
+    let size = size.max(1) as u32;
+    match kind {
+        0 => stack_count / size,
+        1 => 1,
+        2 => DEFAULT_MAX_STACK_SIZE,
+        _ => stack_count,
+    }
+}
 
 /// What one authoritative click did to a menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1354,6 +1404,27 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
     effect
 }
 
+/// Apply one click with a menu's drag state (`apply_click_effect` +
+/// `apply_quick_craft`).
+///
+/// Vanilla `doClick:412-415`: any non-`QUICK_CRAFT` input while a drag is in
+/// flight cancels the drag and the click is **not** applied.
+pub fn apply_click_with_drag<V: SlotAccess + ?Sized>(
+    view: &mut V,
+    carried: &mut Stack,
+    drag: &mut QuickCraft,
+    click: &Click,
+) -> ClickEffect {
+    if click.input == INPUT_QUICK_CRAFT {
+        return apply_quick_craft(view, carried, drag, click);
+    }
+    if drag.is_active() {
+        drag.reset();
+        return ClickEffect::default();
+    }
+    apply_click_effect(view, carried, click)
+}
+
 impl SlotAccess for MenuView<'_> {
     fn slot_count(&self) -> i16 {
         self.kind.total_slots() as i16
@@ -1390,6 +1461,114 @@ impl SlotAccess for MenuView<'_> {
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: Stack) {
         self.inventory.set_slot(inv_slot, stack);
     }
+}
+
+/// Apply one `QUICK_CRAFT` (drag) packet to an authoritative menu.
+///
+/// `AbstractContainerMenu.doClick:341-410`: header 0 starts a drag, header 1
+/// collects slots, header 2 distributes. Only the server cursor feeds the
+/// distribution, so a drag can never invent items.
+pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
+    view: &mut V,
+    carried: &mut Stack,
+    drag: &mut QuickCraft,
+    click: &Click,
+) -> ClickEffect {
+    let mut effect = ClickEffect::default();
+    let header = quickcraft_header(click.button);
+    let kind = quickcraft_type(click.button);
+    let expected = drag.status;
+    drag.status = header;
+    if (expected != 1 || drag.status != 2) && expected != drag.status {
+        drag.reset();
+        return effect;
+    }
+    if carried.is_empty() {
+        drag.reset();
+        return effect;
+    }
+    match drag.status {
+        0 => {
+            drag.kind = kind;
+            // `isValidQuickcraftType`: clone needs infinite materials.
+            let valid = kind == 0 || kind == 1 || (kind == 2 && view.has_infinite_materials());
+            if valid {
+                drag.status = 1;
+                drag.slots.clear();
+            } else {
+                drag.reset();
+            }
+        }
+        1 => {
+            let slot = click.slot;
+            if slot < 0 || slot >= view.slot_count() {
+                drag.reset();
+                return effect;
+            }
+            let current = view.get(slot);
+            let same_item = current.item == carried.item && current.damage == carried.damage;
+            // `canItemQuickReplace(slot, carried, true)`.
+            let replaceable = current.is_empty()
+                || (same_item && current.count <= DEFAULT_MAX_STACK_SIZE);
+            if replaceable
+                && view.may_place(slot, carried)
+                && (drag.kind == 2 || carried.count > drag.slots.len() as u32)
+                && !drag.slots.contains(&slot)
+            {
+                drag.slots.push(slot);
+            }
+        }
+        2 => {
+            let slots = std::mem::take(&mut drag.slots);
+            if !slots.is_empty() {
+                if slots.len() == 1 {
+                    // Single-slot drag degrades to a normal pick-up click.
+                    let mut single = click.clone();
+                    single.slot = slots[0];
+                    single.button = drag.kind as i8;
+                    single.input = INPUT_PICKUP;
+                    effect = apply_click_effect(view, carried, &single);
+                } else {
+                    let source = *carried;
+                    let Some(item) = source.item else {
+                        drag.reset();
+                        return effect;
+                    };
+                    let slot_count = slots.len();
+                    // `carried.count >= quickcraftSlots.size()` for the
+                    // non-clone kinds (vanilla :393).
+                    if drag.kind != 2 && source.count < slot_count as u32 {
+                        drag.reset();
+                        return effect;
+                    }
+                    let mut remaining = source.count;
+                    for slot in slots {
+                        let current = view.get(slot);
+                        let same_item =
+                            current.item == source.item && current.damage == source.damage;
+                        if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
+                            continue;
+                        }
+                        let place = quickcraft_place_count(slot_count, drag.kind, source.count);
+                        let new_count = (place + current.count).min(DEFAULT_MAX_STACK_SIZE);
+                        if new_count == current.count {
+                            continue;
+                        }
+                        remaining = remaining.saturating_sub(new_count - current.count);
+                        view.set(slot, Stack::damaged(item, new_count, source.damage));
+                        effect.touch(slot);
+                    }
+                    carried.count = remaining;
+                    if carried.count == 0 {
+                        *carried = Stack::EMPTY;
+                    }
+                }
+            }
+            drag.reset();
+        }
+        _ => drag.reset(),
+    }
+    effect
 }
 
 /// Apply one click to a block menu. Returns the menu slots that changed.
@@ -2074,6 +2253,7 @@ mod tests {
             carried: Stack::EMPTY,
             last_synced_slots: None,
             last_synced_carried: None,
+            quick_craft: QuickCraft::default(),
         };
         assert_eq!(menu.increment_state_id(), 0);
         assert_eq!(menu.state_id, 0);
