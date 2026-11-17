@@ -54,6 +54,15 @@ pub const CHEST_SLOTS: usize = 27;
 pub const HOPPER_SLOTS: usize = 5;
 /// `MenuType.CRAFTING` registry id (`MenuType.java` order: crafting = 12).
 pub const MENU_CRAFTING: u32 = 12;
+/// `MenuType.FURNACE` registry id (14th registration).
+pub const MENU_FURNACE: u32 = 14;
+/// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
+pub const FURNACE_SLOTS: usize = 3;
+/// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
+pub const FURNACE_DATA_LIT_TIME: u16 = 0;
+pub const FURNACE_DATA_LIT_DURATION: u16 = 1;
+pub const FURNACE_DATA_COOKING_PROGRESS: u16 = 2;
+pub const FURNACE_DATA_COOKING_TOTAL: u16 = 3;
 /// `CraftingMenu`: RESULT(0) + 3×3 grid(1..9).
 pub const CRAFTING_SLOTS: usize = 10;
 /// `MenuType.MERCHANT` registry id. `MenuType` registers in declaration order
@@ -88,6 +97,8 @@ pub enum MenuKind {
     /// R04.1: `CraftingMenu` — result slot + 3×3 grid, backed by
     /// `WorkbenchRuntime` (no block entity).
     Crafting,
+    /// R04.2: `FurnaceMenu` — input/fuel/result, backed by `FurnaceRuntime`.
+    Furnace,
 }
 
 impl MenuKind {
@@ -99,6 +110,8 @@ impl MenuKind {
             MenuKind::Merchant => MERCHANT_SLOTS,
             // `CraftingMenu`: RESULT(0) + 3×3 grid(1..9).
             MenuKind::Crafting => CRAFTING_SLOTS,
+            // `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
+            MenuKind::Furnace => FURNACE_SLOTS,
         }
     }
 
@@ -109,6 +122,7 @@ impl MenuKind {
             // `MenuType.MERCHANT` is the 20th registration (`generic_9x1` = 0).
             MenuKind::Merchant => MENU_MERCHANT,
             MenuKind::Crafting => MENU_CRAFTING,
+            MenuKind::Furnace => MENU_FURNACE,
         }
     }
 
@@ -119,6 +133,7 @@ impl MenuKind {
             MenuKind::Hopper => "Item Hopper",
             MenuKind::Merchant => "Merchant",
             MenuKind::Crafting => "Crafting",
+            MenuKind::Furnace => "Furnace",
         }
     }
 
@@ -132,6 +147,8 @@ impl MenuKind {
             MenuKind::Merchant => ContainerKind::Chest,
             // Not a block entity either (the grid lives in `WorkbenchRuntime`).
             MenuKind::Crafting => ContainerKind::Chest,
+            // Not a block entity here either: `FurnaceRuntime` owns the slots.
+            MenuKind::Furnace => ContainerKind::Chest,
         }
     }
 
@@ -141,6 +158,7 @@ impl MenuKind {
             "chest" | "trapped_chest" | "barrel" => Some(MenuKind::Chest),
             "hopper" => Some(MenuKind::Hopper),
             "crafting_table" => Some(MenuKind::Crafting),
+            "furnace" => Some(MenuKind::Furnace),
             _ => None,
         }
     }
@@ -815,6 +833,8 @@ pub struct OpenMenu {
     pub last_synced_carried: Option<Stack>,
     /// `AbstractContainerMenu` drag state (`quickcraftStatus/Type/Slots`).
     pub quick_craft: QuickCraft,
+    /// Last `container_set_data` values sent for a furnace menu.
+    pub last_furnace_data: Option<[u16; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2268,6 +2288,7 @@ mod tests {
             last_synced_slots: None,
             last_synced_carried: None,
             quick_craft: QuickCraft::default(),
+            last_furnace_data: None,
         };
         assert_eq!(menu.increment_state_id(), 0);
         assert_eq!(menu.state_id, 0);

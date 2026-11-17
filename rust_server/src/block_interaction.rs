@@ -1626,6 +1626,96 @@ impl BlockWorld {
         })
     }
 
+    /// R04.2: apply one click to the open `FurnaceMenu`.
+    pub fn click_furnace(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id, mut carried, mut drag) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Furnace {
+                return None;
+            }
+            (
+                menu.container_id,
+                menu.state_id,
+                menu.carried,
+                menu.quick_craft.clone(),
+            )
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::FURNACE_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Furnace),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let (updates, dropped, applied) = {
+            let rt = self
+                .furnaces
+                .entry(key)
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING));
+            let inv = self.inventories.entry(key).or_default();
+            let effect = {
+                let mut view = FurnaceMenuView { rt, inv };
+                crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
+            };
+            let mut updates = Vec::with_capacity(effect.changed.len());
+            {
+                let view = FurnaceMenuView { rt, inv };
+                for slot in &effect.changed {
+                    updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
+                }
+            }
+            let applied = !effect.changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                inv.dirty = true;
+            }
+            (updates, effect.dropped, applied)
+        };
+        if let Some(menu) = self.menus.get_mut(&key) {
+            menu.carried = carried;
+            menu.quick_craft = drag;
+            if applied {
+                menu.state_id = (menu.state_id + 1) & 0x7fff;
+            }
+        }
+        self.spawn_menu_drops(key, &dropped);
+        let state_id = self
+            .menus
+            .get(&key)
+            .map(|m| m.state_id)
+            .unwrap_or(state_id);
+        let prediction_ok = crate::containers::prediction_matches(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+        );
+        Some(PlayerMenuOutcome {
+            state_id,
+            updates,
+            carried,
+            dropped,
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// `AbstractFurnaceMenu` data slots: `[lit_time, lit_duration, progress,
+    /// cooking_total]` (`FurnaceRuntime::properties`).
+    pub fn furnace_properties(&self, key: u64) -> [u16; 4] {
+        self.furnaces
+            .get(&key)
+            .map(|rt| rt.properties())
+            .unwrap_or([0; 4])
+    }
+
     /// R03.3: `Player#hasInfiniteMaterials()` = `abilities.instabuild`, which
     /// `GameType.CREATIVE` grants (spectator explicitly does not). The mode is
     /// server state set by login/gamemode, never a client bool.
@@ -2562,7 +2652,14 @@ impl BlockWorld {
     /// container exists and remember the open
 /// menu.
     pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
-        if kind == crate::containers::MenuKind::Crafting {
+        if kind == crate::containers::MenuKind::Furnace {
+            // R04.2: the `FurnaceMenu` owns 3 slots; the smelting state lives in
+            // the player's `FurnaceRuntime` (pos-keyed block entities are a
+            // follow-up, see the R04.2 acceptance notes).
+            self.furnaces.entry(key).or_insert_with(|| {
+                crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING)
+            });
+        } else if kind == crate::containers::MenuKind::Crafting {
             // R04.1: `CraftingMenu` has no block entity behind it; the grid and
             // the cursor live in the per-player `WorkbenchRuntime`. Opening the
             // menu starts with an empty cursor (`AbstractContainerMenu` is new).
@@ -2583,6 +2680,7 @@ impl BlockWorld {
             last_synced_slots: None,
             last_synced_carried: None,
             quick_craft: crate::containers::QuickCraft::default(),
+            last_furnace_data: None,
         });
         id
     }
@@ -2606,6 +2704,7 @@ impl BlockWorld {
             last_synced_slots: None,
             last_synced_carried: None,
             quick_craft: crate::containers::QuickCraft::default(),
+            last_furnace_data: None,
         });
         self.trading_with.insert(key, villager);
         // E136: the RESULT slot preview follows the remembered selection.
@@ -2640,6 +2739,25 @@ impl BlockWorld {
                 .get(&(pos.0 as u32))
                 .cloned()
                 .unwrap_or_default()
+        } else if kind == crate::containers::MenuKind::Furnace {
+            let rt = self
+                .furnaces
+                .entry(key)
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING));
+            vec![
+                crate::block_entities::ItemStack {
+                    item: rt.input.item.unwrap_or(0),
+                    count: rt.input.count,
+                },
+                crate::block_entities::ItemStack {
+                    item: rt.fuel.item.unwrap_or(0),
+                    count: rt.fuel.count,
+                },
+                crate::block_entities::ItemStack {
+                    item: rt.output.item.unwrap_or(0),
+                    count: rt.output.count,
+                },
+            ]
         } else if kind == crate::containers::MenuKind::Crafting {
             let rt = self.workbenches.entry(key).or_default().clone();
             carried = rt.carried;
@@ -2685,7 +2803,27 @@ impl BlockWorld {
             return Vec::new();
         }
         let Some(previous) = previous else { return Vec::new() };
-        let container = if kind == crate::containers::MenuKind::Merchant {
+        let container = if kind == crate::containers::MenuKind::Furnace {
+            // The furnace ticks in place; its slot changes must reach the open
+            // window through the same diff path as a chest.
+            let rt = self.furnaces.get(&key).cloned().unwrap_or_else(|| {
+                crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING)
+            });
+            vec![
+                crate::block_entities::ItemStack {
+                    item: rt.input.item.unwrap_or(0),
+                    count: rt.input.count,
+                },
+                crate::block_entities::ItemStack {
+                    item: rt.fuel.item.unwrap_or(0),
+                    count: rt.fuel.count,
+                },
+                crate::block_entities::ItemStack {
+                    item: rt.output.item.unwrap_or(0),
+                    count: rt.output.count,
+                },
+            ]
+        } else if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots.get(&(pos.0 as u32)).cloned().unwrap_or_default()
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
@@ -6201,6 +6339,126 @@ mod tests {
         world.workbenches.insert(key, rt);
     }
 
+
+    // ---- R04.2: furnace menu ---------------------------------------------
+
+    fn furnace_click(
+        world: &BlockWorld,
+        key: u64,
+        slot: i16,
+        button: i8,
+        input: u32,
+    ) -> crate::containers::Click {
+        let menu = world.open_menu(key).expect("menu open");
+        crate::containers::Click {
+            container_id: menu.container_id,
+            state_id: menu.state_id as u32,
+            slot,
+            button,
+            input,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        }
+    }
+
+    #[test]
+    fn r04_furnace_menu_holds_input_fuel_and_result() {
+        let mut world = BlockWorld::new(4310);
+        let key = 50;
+        let ore = pm_item("iron_ore");
+        let coal = pm_item("coal");
+        let ingot = pm_item("iron_ingot");
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(ore, 3));
+            inv.set_slot(1, crate::inventory::Stack::of(coal, 1));
+        }
+        world.open_container(key, (5, 64, 5), crate::containers::MenuKind::Furnace);
+
+        // Hotbar 0 = menu slot 30, hotbar 1 = 31 for a 3-slot furnace menu.
+        let c = furnace_click(&world, key, 30, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(ore, 3));
+
+        let c = furnace_click(&world, key, crate::furnace::SLOT_INPUT, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(
+            world.furnaces.get(&key).unwrap().input,
+            crate::inventory::Stack::of(ore, 3)
+        );
+
+        // Non-fuel is refused by `FurnaceFuelSlot#mayPlace`.
+        let mut c = furnace_click(&world, key, crate::furnace::SLOT_FUEL, 0, crate::containers::INPUT_PICKUP);
+        c.carried = crate::inventory::Stack::of(ore, 1);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(!outcome.applied, "iron ore is not a fuel");
+        assert_eq!(outcome.carried, crate::inventory::Stack::EMPTY);
+
+        // Fuel goes in, the furnace smelts one ore.
+        let c = furnace_click(&world, key, 31, 0, crate::containers::INPUT_PICKUP);
+        world.click_furnace(key, &c).expect("decodes");
+        let c = furnace_click(&world, key, crate::furnace::SLOT_FUEL, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(
+            world.furnaces.get(&key).unwrap().fuel,
+            crate::inventory::Stack::of(coal, 1)
+        );
+
+        for _ in 0..220 {
+            world.fast_forward_furnace(key, 1);
+        }
+        let rt = world.furnaces.get(&key).unwrap();
+        assert_eq!(rt.output, crate::inventory::Stack::of(ingot, 1));
+        assert!(rt.burn_time > 0, "the coal is still burning");
+
+        // Taking the output fills the cursor.
+        let c = furnace_click(&world, key, crate::furnace::SLOT_OUTPUT, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(ingot, 1));
+        assert!(world.furnaces.get(&key).unwrap().output.is_empty());
+    }
+
+    #[test]
+    fn r04_furnace_forged_slots_and_output_placement_are_refused() {
+        let mut world = BlockWorld::new(4311);
+        let key = 51;
+        let diamonds = pm_item("diamond");
+        world.join_inventory(key);
+        world.open_container(key, (6, 64, 6), crate::containers::MenuKind::Furnace);
+
+        // Forged changedSlots cannot write the furnace slots.
+        let mut c = furnace_click(&world, key, crate::furnace::SLOT_INPUT, 0, crate::containers::INPUT_PICKUP);
+        c.changed_slots = vec![(
+            crate::furnace::SLOT_INPUT,
+            crate::inventory::Stack::of(diamonds, 64),
+        )];
+        c.sync_hashed_from_stacks();
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(!outcome.applied);
+        assert!(world.furnaces.get(&key).unwrap().input.is_empty());
+
+        // `FurnaceResultSlot#mayPlace` = false: a real cursor stack cannot be
+        // placed into the output slot.
+        world.join_inventory(key).set_slot(2, crate::inventory::Stack::of(diamonds, 1));
+        let c = furnace_click(&world, key, 32, 0, crate::containers::INPUT_PICKUP);
+        world.click_furnace(key, &c).expect("decodes");
+        let c = furnace_click(&world, key, crate::furnace::SLOT_OUTPUT, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(diamonds, 1));
+        assert!(world.furnaces.get(&key).unwrap().output.is_empty());
+
+        // Wrong container id is dropped.
+        let mut c = furnace_click(&world, key, 30, 0, crate::containers::INPUT_PICKUP);
+        c.container_id += 5;
+        assert!(world.click_furnace(key, &c).is_none());
+    }
+
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
         PlayerAction { action: a, pos, direction: dir, sequence: seq }
     }
@@ -8212,6 +8470,119 @@ impl PlayerMenuOutcome {
     /// `fullResyncNeeded` in `ServerGamePacketListenerImpl.handleContainerClick`.
     pub fn needs_full_resync(&self) -> bool {
         self.stale_state || !self.prediction_ok
+    }
+}
+
+/// Server-authoritative view of `FurnaceMenu`: input / fuel / result plus the
+/// 36 player slots. The furnace itself lives in `FurnaceRuntime`.
+struct FurnaceMenuView<'a> {
+    rt: &'a mut crate::furnace::FurnaceRuntime,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl FurnaceMenuView<'_> {
+    /// Menu slot -> inventory slot for the player section (3..39).
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            3..=29 => Some((menu_slot + 6) as usize),
+            30..=38 => Some((menu_slot - 30) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 6),
+            0..=8 => Some(inv_slot as i16 + 30),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        crate::containers::FURNACE_SLOTS as i16 + 36
+    }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::furnace::SLOT_INPUT => self.rt.input,
+            crate::furnace::SLOT_FUEL => self.rt.fuel,
+            crate::furnace::SLOT_OUTPUT => self.rt.output,
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            crate::furnace::SLOT_INPUT => self.rt.input = stack,
+            crate::furnace::SLOT_FUEL => self.rt.fuel = stack,
+            crate::furnace::SLOT_OUTPUT => self.rt.output = stack,
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        match menu_slot {
+            // `FurnaceResultSlot#mayPlace` = false.
+            crate::furnace::SLOT_OUTPUT => false,
+            // `FurnaceFuelSlot#mayPlace`: only items with a `CookingFuel` value.
+            crate::furnace::SLOT_FUEL => stack
+                .item
+                .and_then(crate::furnace::fuel_ticks)
+                .is_some(),
+            _ => true,
+        }
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        if menu_slot == crate::furnace::SLOT_OUTPUT {
+            return !self.rt.output.is_empty();
+        }
+        true
+    }
+
+    /// `FurnaceMenu#quickMoveStack`: the furnace slots move into the player
+    /// section, and a player stack goes to input (0) then fuel (1).
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 3..self.slot_count();
+        match from {
+            crate::furnace::SLOT_INPUT
+            | crate::furnace::SLOT_FUEL
+            | crate::furnace::SLOT_OUTPUT => player.collect(),
+            3..=38 => {
+                // Input first, then fuel, then the rest of the player section.
+                let mut targets =
+                    vec![crate::furnace::SLOT_INPUT, crate::furnace::SLOT_FUEL];
+                targets.extend(player);
+                targets
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        Self::menu_slot_of_inventory(inv_slot)
+    }
+
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack {
+        self.inv.slot(inv_slot)
+    }
+
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
     }
 }
 

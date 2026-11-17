@@ -193,7 +193,9 @@ impl FurnaceRuntime {
             .map(|r| {
                 if self.kind == SMELTING { r.cooking_time } else { (r.cooking_time / 2).max(1) }
             })
-            .unwrap_or(200) as u16;
+            // `AbstractFurnaceMenu.getCookingTotalTime()` is 0 until a recipe
+            // is actually cooking.
+            .unwrap_or(0) as u16;
         [
             self.burn_time.min(u16::MAX as u32) as u16,
             self.burn_duration.min(u16::MAX as u32) as u16,

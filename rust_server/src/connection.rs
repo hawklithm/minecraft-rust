@@ -1447,6 +1447,7 @@ async fn configuration_stage(
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                 sync_inventory(conn, &state, player_key).await;
                 sync_menu_slot_changes(conn, &state, player_key).await;
+                sync_furnace_data(conn, &state, player_key).await;
             }
         } else if last_ka.elapsed().as_secs() >= 15 {
             last_ka = std::time::Instant::now();
@@ -1795,6 +1796,10 @@ async fn configuration_stage(
                         let payload = crate::containers::encode_open_screen(container_id, kind);
                         let _ = conn.write_packet_plain(CB_OPEN_SCREEN, &payload).await;
                         sync_menu(conn, &state, player_key).await;
+                        // R04.2: `sendInitialData` also pushes the data slots.
+                        if kind == crate::containers::MenuKind::Furnace {
+                            sync_furnace_data(conn, &state, player_key).await;
+                        }
                     } else {
                         let effects = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2441,13 +2446,59 @@ async fn configuration_stage(
                                 kind: Some(menu.kind),
                             })
                     };
+                    // R04: official semantics for every menu
+                    // (`handleContainerClick` :2003/:2015 drop the packet,
+                    // :2019 applies a stale click and resyncs afterwards).
                     if let Some(ctx) = &ctx {
-                        if crate::containers::validate_menu_click(ctx, &click).is_err() {
-                            sync_menu(conn, &state, player_key).await;
-                            sync_inventory(conn, &state, player_key).await;
+                        if let crate::containers::ClickVerdict::Reject(_) =
+                            crate::containers::judge_menu_click(ctx, &click)
+                        {
                             continue;
                         }
                     }
+                    // R04.2: the furnace menu (input/fuel/result) runs through
+                    // the same authoritative engine.
+                    let furnace_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world
+                            .open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Furnace)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = furnace_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_furnace(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        sync_furnace_data(conn, &state, player_key).await;
+                        continue;
+                    }
+
                     // R04.1: the crafting table (3×3) runs through the same
                     // authoritative engine as container 0.
                     let crafting_menu = {
@@ -3557,6 +3608,41 @@ async fn sync_menu_slot_changes(
             &stack,
         );
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+    }
+}
+
+/// R04.2: push `AbstractFurnaceMenu` data slots (CB 20) when they change.
+async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payloads = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let props = world.furnace_properties(player_key);
+        let open = world
+            .open_menu(player_key)
+            .map(|menu| (menu.kind, menu.container_id, menu.last_furnace_data));
+        match open {
+            Some((crate::containers::MenuKind::Furnace, container_id, last))
+                if last != Some(props) =>
+            {
+                if let Some(menu) = world.menus.get_mut(&player_key) {
+                    menu.last_furnace_data = Some(props);
+                }
+                props
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        crate::furnace::encode_container_set_data(
+                            container_id as u8,
+                            index as u16,
+                            *value,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        }
+    };
+    for payload in payloads {
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
     }
 }
 
