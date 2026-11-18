@@ -2430,6 +2430,16 @@ async fn configuration_stage(
                                 }
                             }
                             sync_inventory(conn, &state, player_key).await;
+                            // R04.4: an armor-slot change must also update every
+                            // observer's entity equipment (CB 104).
+                            let armor_touched = outcome.updates.iter().any(|(slot, _)| {
+                                (crate::containers::PLAYER_ARMOR_SLOT_START
+                                    ..crate::containers::PLAYER_ARMOR_SLOT_END)
+                                    .contains(slot)
+                            });
+                            if armor_touched {
+                                sync_player_equipment(conn, &state, player_key).await;
+                            }
                         }
                         // Thrown / dropped stacks became real item entities in
                         // `world.dropped_items`; the entity tracker spawns them.
@@ -3686,6 +3696,35 @@ async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, 
     for payload in payloads {
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
     }
+}
+
+/// R04.4: broadcast the player's four armor slots as CB 104 `set_equipment`
+/// after an armor change, so every nearby client updates the worn model.
+async fn sync_player_equipment(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_id) = world.player_entity_ids.get(&player_key).copied() else {
+            return;
+        };
+        let inv = world.inventories.get(&player_key);
+        // Wire slot ids: FEET=1, LEGS=2, CHEST=3, HEAD=4 (EquipmentSlot.java).
+        let mut slots = Vec::with_capacity(4);
+        for (inv_slot, wire_slot) in [(36u8, 1u8), (37, 2), (38, 3), (39, 4)] {
+            let stack = inv.map(|v| v.slot(inv_slot as usize)).unwrap_or_default();
+            let item = stack.item.and_then(|id| {
+                crate::items::item_registry()
+                    .name_of(id as usize)
+                    .map(|name| (name, id))
+            });
+            slots.push(crate::game_packets_extra::EquipmentSlot {
+                slot: wire_slot,
+                item,
+                count: stack.count,
+            });
+        }
+        crate::game_packets_extra::encode_set_equipment(entity_id, &slots)
+    };
+    let _ = conn.write_packet_plain(CB_SET_EQUIPMENT, &payload).await;
 }
 
 /// S3 (E57): stable per-connection key for the player-position table.
