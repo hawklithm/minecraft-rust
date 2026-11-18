@@ -54,6 +54,83 @@ pub struct ClientResult {
     pub entity_added: bool,
     pub entity_moved: bool,
     pub entity_teleported: bool,
+    /// Last server-authoritative local-player position received during login.
+    pub player_position: Option<PlayerPosition>,
+}
+
+/// Absolute local-player transform resolved from a clientbound player-position
+/// packet. The teleport id and full pose are echoed by SB 0 in protocol 777.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlayerPosition {
+    pub teleport_id: u32,
+    pub pos: (f64, f64, f64),
+    pub velocity: (f64, f64, f64),
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Decode CB 73 `player_position`: teleport id, PositionMoveRotation, then
+/// Relative's fixed-width 32-bit mask. Relative coordinates and angles are
+/// applied to the previous absolute pose, matching vanilla's calculateAbsolute.
+pub fn decode_player_position(payload: &[u8], previous: Option<PlayerPosition>) -> Option<PlayerPosition> {
+    if payload.len() < 61 {
+        return None;
+    }
+    let mut off = 0usize;
+    let teleport_id = p::read_varint(payload, &mut off);
+    let mut read_f64 = || {
+        let bytes = payload.get(off..off + 8)?.try_into().ok()?;
+        off += 8;
+        Some(f64::from_be_bytes(bytes))
+    };
+    let x = read_f64()?;
+    let y = read_f64()?;
+    let z = read_f64()?;
+    let dx = read_f64()?;
+    let dy = read_f64()?;
+    let dz = read_f64()?;
+    let read_f32 = |off: &mut usize| {
+        let bytes = payload.get(*off..*off + 4)?.try_into().ok()?;
+        *off += 4;
+        Some(f32::from_be_bytes(bytes))
+    };
+    let yaw = read_f32(&mut off)?;
+    let pitch = read_f32(&mut off)?;
+    let relatives = u32::from_be_bytes(payload.get(off..off + 4)?.try_into().ok()?);
+    off += 4;
+    if off != payload.len() {
+        return None;
+    }
+
+    let base = previous.unwrap_or_default();
+    let relative = |bit: u32| relatives & (1 << bit) != 0;
+    Some(PlayerPosition {
+        teleport_id,
+        pos: (
+            if relative(0) { base.pos.0 + x } else { x },
+            if relative(1) { base.pos.1 + y } else { y },
+            if relative(2) { base.pos.2 + z } else { z },
+        ),
+        velocity: (
+            if relative(5) { base.velocity.0 + dx } else { dx },
+            if relative(6) { base.velocity.1 + dy } else { dy },
+            if relative(7) { base.velocity.2 + dz } else { dz },
+        ),
+        yaw: if relative(3) { base.yaw + yaw } else { yaw },
+        pitch: if relative(4) { base.pitch + pitch } else { pitch },
+    })
+}
+
+/// SB 0 `accept_teleportation` echoes the id plus the resolved absolute pose.
+pub fn encode_accept_teleportation(position: PlayerPosition) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(33);
+    p::write_varint(&mut payload, position.teleport_id);
+    payload.extend_from_slice(&position.pos.0.to_be_bytes());
+    payload.extend_from_slice(&position.pos.1.to_be_bytes());
+    payload.extend_from_slice(&position.pos.2.to_be_bytes());
+    payload.extend_from_slice(&position.yaw.to_be_bytes());
+    payload.extend_from_slice(&position.pitch.to_be_bytes());
+    payload
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +563,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     let mut login_id: u32 = 0;
     let mut spawn_id: u32 = 0;
     let mut pinfo_id: u32 = 0;
+    let mut player_position = None;
     // E89: 每批结束回 `SB 11 chunk_batch_received = [f32 期望每 tick 区块数]`，
     // 否则原版发完第一批就停下来等确认。
     let desired_chunks_per_tick: f32 = 25.0;
@@ -504,6 +582,12 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             CB_LOGIN => login_id = CB_LOGIN,
             CB_SET_DEFAULT_SPAWN_POSITION => spawn_id = CB_SET_DEFAULT_SPAWN_POSITION,
             CB_PLAYER_INFO_UPDATE => pinfo_id = CB_PLAYER_INFO_UPDATE,
+            CB_PLAYER_POSITION => {
+                if let Some(position) = decode_player_position(&payload, player_position) {
+                    conn.send(SB_ACCEPT_TELEPORTATION, &encode_accept_teleportation(position)).await.ok();
+                    player_position = Some(position);
+                }
+            }
             // E90: 原版 26.3 的 keepalive 走 `CommonPacketTypes`（CB 45 / SB 28），
             // ping 走 `CommonPacketTypes`（CB 62 / SB 45）。不回的话 30 s 后
             // 被踢（`keepAlivePending` 超时），T3 的渲染验证根本来不及拍图。
@@ -563,6 +647,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
         first_batch = Some(LoginFirstBatch { login_id, set_spawn_id: spawn_id, player_info_id: pinfo_id });
     }
     r.login_first_batch = first_batch;
+    r.player_position = player_position;
     let keep = r.logged_in && r.finish_configuration && r.chunk_batch_finished;
     (r, if keep { Some(conn) } else { None })
 }
@@ -572,6 +657,8 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
 pub enum GameEvent {
     /// CB 42 `level_chunk_with_light`: chunk coords + the raw payload.
     Chunk { cx: i32, cz: i32, payload: Vec<u8> },
+    /// CB 73 `player_position`, decoded to the absolute authoritative pose.
+    PlayerPosition(PlayerPosition),
     /// Any other clientbound game packet. C4-3 keeps the payload so the
     /// session can consume CB 9 / 2 / 73 / 50 / 115 incrementally.
     Packet { id: u32, payload: Vec<u8> },
@@ -584,12 +671,14 @@ pub enum GameEvent {
 /// late-arriving clientbound packets (keepalive / extra chunks / entity sync).
 pub struct LiveClient {
     conn: Conn,
+    player_position: Option<PlayerPosition>,
 }
 
 impl LiveClient {
     pub async fn connect(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<LiveClient>) {
         let (r, conn) = establish(host, port, name, online).await;
-        (r, conn.map(|conn| LiveClient { conn }))
+        let player_position = r.player_position;
+        (r, conn.map(|conn| LiveClient { conn, player_position }))
     }
 
     /// SB 27 `move_player_pos_rot`:
@@ -642,11 +731,79 @@ impl LiveClient {
                 Ok(Some((CB_PING, payload))) => {
                     let _ = self.conn.send(SB_PONG, &payload).await;
                 }
+                Ok(Some((CB_PLAYER_POSITION, payload))) => {
+                    if let Some(position) = decode_player_position(&payload, self.player_position) {
+                        if self.conn.send(SB_ACCEPT_TELEPORTATION, &encode_accept_teleportation(position)).await.is_ok() {
+                            self.player_position = Some(position);
+                            out.push(GameEvent::PlayerPosition(position));
+                        }
+                    }
+                }
                 Ok(Some((id, payload))) => out.push(GameEvent::Packet { id, payload }),
                 _ => break,
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod player_position_tests {
+    use super::*;
+
+    fn captured_login_position() -> Vec<u8> {
+        // Exact CB 73 payload bytes from the official 26.3 login capture:
+        // teleport id 1, (2.5, 73.0, 25.5), zero velocity/rotation/relatives.
+        let mut payload = vec![1];
+        for value in [2.5f64, 73.0, 25.5, 0.0, 0.0, 0.0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        payload.extend_from_slice(&0.0f32.to_be_bytes());
+        payload.extend_from_slice(&0.0f32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload
+    }
+
+    #[test]
+    fn decodes_official_position_and_encodes_full_teleport_ack() {
+        let payload = captured_login_position();
+        assert_eq!(payload.len(), 61);
+        let position = decode_player_position(&payload, None).unwrap();
+        assert_eq!(position, PlayerPosition {
+            teleport_id: 1,
+            pos: (2.5, 73.0, 25.5),
+            velocity: (0.0, 0.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        let ack = encode_accept_teleportation(position);
+        assert_eq!(ack.len(), 33);
+        assert_eq!(&ack[..1], &[1]);
+        assert_eq!(&ack[1..25], &payload[1..25]);
+        assert_eq!(&ack[25..], &payload[49..57]);
+    }
+
+    #[test]
+    fn applies_relative_position_rotation_and_velocity_fields() {
+        let previous = PlayerPosition {
+            teleport_id: 3,
+            pos: (10.0, 20.0, 30.0),
+            velocity: (1.0, 2.0, 3.0),
+            yaw: 90.0,
+            pitch: 15.0,
+        };
+        let mut payload = vec![4];
+        for value in [1.0f64, -2.0, 3.5, 0.5, 1.0, -0.25] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        payload.extend_from_slice(&5.0f32.to_be_bytes());
+        payload.extend_from_slice(&(-3.0f32).to_be_bytes());
+        let relatives: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
+        payload.extend_from_slice(&relatives.to_be_bytes());
+        let position = decode_player_position(&payload, Some(previous)).unwrap();
+        assert_eq!(position.pos, (11.0, 18.0, 33.5));
+        assert_eq!(position.velocity, (1.5, 3.0, 2.75));
+        assert_eq!((position.yaw, position.pitch), (95.0, 12.0));
     }
 }
 

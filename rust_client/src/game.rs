@@ -5,10 +5,9 @@
 //!  * [`GameSession`] owns the local player state (C2 [`PlayerPhysics`] +
 //!    yaw/pitch + keyboard state) and ticks it at a fixed 20 TPS, exactly the
 //!    server's tick rate. Eye height 1.62 (vanilla standing eye offset).
-//!  * [`spawn_net_thread`] drives a background tokio runtime that reports the
-//!    latest position/rotation to the server every 50 ms (SB 31
-//!    `move_player_pos_rot`, the vanilla client's position report cadence)
-//!    and folds late-arriving CB 46 chunk payloads into the shared world —
+//!  * [`spawn_net_thread`] drives a background tokio runtime that reports
+//!    position/rotation only when the vanilla `LocalPlayer.sendPosition`
+//!    rules require it, and folds late-arriving CB 46 chunk payloads into the shared world —
 //!    the client-side half of multi-chunk streaming. (rust_server currently
 //!    sends exactly one chunk per batch; the server-side send-more surface is
 //!    an S-task and deliberately untouched here so the frozen L1/L6 byte
@@ -33,7 +32,7 @@ use crate::world::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Degrees of turn per pixel of mouse motion. Bounded simplification of
 /// vanilla's `(0.6 * sens + 0.2)^3 * 8` curve at the default sensitivity
@@ -85,7 +84,10 @@ pub struct NetSnapshot {
 /// E68 serverbound outbox (hotbar selection / container clicks).
 pub struct NetState {
     snapshot: Option<NetSnapshot>,
+    snapshot_revision: u64,
+    teleport_revision: u64,
     outbox: std::collections::VecDeque<(u32, Vec<u8>)>,
+    pending_player_position: Option<crate::client::PlayerPosition>,
 }
 
 /// The live game session: player physics + look angles + input + shared world.
@@ -121,7 +123,13 @@ pub const TICK_MS: u64 = 1000 / SESSION_TPS;
 
 impl Default for NetState {
     fn default() -> Self {
-        NetState { snapshot: None, outbox: std::collections::VecDeque::new() }
+        NetState {
+            snapshot: None,
+            snapshot_revision: 0,
+            teleport_revision: 0,
+            outbox: std::collections::VecDeque::new(),
+            pending_player_position: None,
+        }
     }
 }
 
@@ -134,6 +142,14 @@ impl NetState {
     /// Publish the latest position/rotation without dropping the outbox.
     pub fn publish(&mut self, snap: NetSnapshot) {
         self.snapshot = Some(snap);
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+    }
+
+    /// Install the initial pose before the network thread starts. This is the
+    /// comparison baseline, not a client tick and therefore sends no packet.
+    fn seed(&mut self, snap: NetSnapshot) {
+        self.snapshot = Some(snap);
+        self.snapshot_revision = 0;
     }
 
     /// Queue one serverbound game packet for the net thread.
@@ -148,6 +164,10 @@ impl NetState {
     pub fn drain_outbox(&mut self) -> Vec<(u32, Vec<u8>)> {
         self.outbox.drain(..).collect()
     }
+
+    fn take_pending_player_position(&mut self) -> Option<crate::client::PlayerPosition> {
+        self.pending_player_position.take()
+    }
 }
 
 impl GameSession {
@@ -157,7 +177,7 @@ impl GameSession {
     pub fn new(world: World, spawn: Vec3) -> Self {
         let net = Arc::new(Mutex::new(NetState::default()));
         let dirty = Arc::new(AtomicBool::new(true)); // first frame must mesh
-        GameSession {
+        let mut session = GameSession {
             world: Arc::new(Mutex::new(world)),
             player: PlayerPhysics::new(spawn),
             yaw: 0.0,
@@ -175,7 +195,25 @@ impl GameSession {
             mining: Arc::new(Mutex::new(crate::mining::MiningState::default())),
             chat: Arc::new(Mutex::new(crate::chat::ChatHistory::default())),
             ticks: 0,
-        }
+        };
+        session.reset_net_baseline();
+        session
+    }
+
+    /// Refresh the pre-thread report baseline after applying the server's
+    /// authoritative login pose.
+    pub fn reset_net_baseline(&mut self) {
+        let snapshot = NetSnapshot {
+            pos: (
+                self.player.position.x,
+                self.player.position.y,
+                self.player.position.z,
+            ),
+            yaw: self.yaw,
+            pitch: self.pitch,
+            on_ground: self.player.on_ground,
+        };
+        self.net.lock().unwrap().seed(snapshot);
     }
 
     pub fn net_state(&self) -> Arc<Mutex<NetState>> {
@@ -213,6 +251,21 @@ impl GameSession {
     /// forward/strafe input, sprint = Ctrl+W, integrate C2 physics against
     /// the shared world, publish the net snapshot.
     pub fn tick(&mut self) {
+        let (pending_position, teleport_revision) = {
+            let mut net = self.net.lock().unwrap();
+            (net.take_pending_player_position(), net.teleport_revision)
+        };
+        if let Some(position) = pending_position {
+            self.player.position = Vec3::new(position.pos.0, position.pos.1, position.pos.2);
+            self.player.velocity = Vec3::new(
+                position.velocity.0,
+                position.velocity.1,
+                position.velocity.2,
+            );
+            self.player.on_ground = false;
+            self.yaw = position.yaw;
+            self.pitch = position.pitch.clamp(-90.0, 90.0);
+        }
         let forward = (self.input.forward as i32 - self.input.back as i32) as f32;
         let strafe = (self.input.left as i32 - self.input.right as i32) as f32;
         self.player.sprinting = self.input.sprint && forward > 0.0;
@@ -238,7 +291,13 @@ impl GameSession {
             pitch: self.pitch,
             on_ground: self.player.on_ground,
         };
-        self.net.lock().unwrap().publish(snap);
+        let mut net = self.net.lock().unwrap();
+        // A teleport can arrive while physics is integrating this tick. Drop
+        // that stale pose; the pending server position is applied next tick.
+        if net.teleport_revision == teleport_revision {
+            net.publish(snap);
+        }
+        drop(net);
         self.ticks += 1;
     }
 
@@ -258,10 +317,10 @@ impl GameSession {
     }
 }
 
-/// Spawn the background network thread for a live session: report position
-/// at the vanilla 50 ms cadence, fold CB 42 chunks into the shared world,
-/// count received packets for the debug HUD. Stops when `stop` is set or the
-/// connection dies.
+/// Spawn the background network thread for a live session. Position reports
+/// follow the vanilla 20 TPS client tick and `LocalPlayer.sendPosition` delta
+/// rules; CB 42 chunks are folded into the shared world and inbound packets
+/// counted for the debug HUD.
 pub fn spawn_net_thread(
     live: LiveClient,
     net: Arc<Mutex<NetState>>,
@@ -280,32 +339,60 @@ pub fn spawn_net_thread(
         let rt = tokio::runtime::Runtime::new().expect("net thread runtime");
         rt.block_on(async move {
             let mut live = live;
-            let mut last_report = Instant::now();
+            let (mut last_revision, initial_snapshot) = {
+                let state = net.lock().unwrap();
+                (state.snapshot_revision, state.snapshot)
+            };
+            let mut reporter = PositionReporter::new(initial_snapshot);
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                // vanilla position report cadence: one per server tick (50 ms).
-                if last_report.elapsed().as_millis() >= 50 {
-                    last_report = Instant::now();
-                    // E68: flush queued serverbound packets first.
-                    let queued = net.lock().unwrap().drain_outbox();
-                    for (id, payload) in queued {
-                        if live.send_game_packet(id, &payload).await.is_err() {
-                            stop.store(true, Ordering::Relaxed);
+                // E68: flush queued serverbound packets without tying input
+                // latency to whether the player needs a movement report.
+                let queued = net.lock().unwrap().drain_outbox();
+                for (id, payload) in queued {
+                    if live.send_game_packet(id, &payload).await.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+
+                let (revision, snapshot) = {
+                    let state = net.lock().unwrap();
+                    (state.snapshot_revision, state.snapshot)
+                };
+                let elapsed_ticks = revision.wrapping_sub(last_revision);
+                if elapsed_ticks > 0 {
+                    if let Some(snapshot) = snapshot {
+                        // Snapshots coalesce while the socket is busy. Advance
+                        // the vanilla reminder by the elapsed client ticks but
+                        // emit at most one report for the latest pose; replaying
+                        // one snapshot N times can put duplicate position
+                        // packets in the same server tick and trigger the
+                        // server's receivedPositionThisTick guard.
+                        if let Some(packet) = reporter.on_client_ticks(snapshot, elapsed_ticks) {
+                            if live.send_game_packet(packet.id, &packet.payload).await.is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        // 26.3's server resets receivedPositionThisTick only
+                        // when it handles this empty packet, not once per
+                        // server tick. Mirror the client's end-of-tick marker
+                        // for every published client tick.
+                        for _ in 0..elapsed_ticks {
+                            let marker = client_tick_end_packet();
+                            if live.send_game_packet(marker.id, &marker.payload).await.is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
                             break;
                         }
                     }
-                    let snap = net.lock().unwrap().snapshot;
-                    if let Some(s) = snap {
-                        if live
-                            .send_move_player_pos_rot(s.pos, s.yaw, s.pitch, s.on_ground)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                    last_revision = revision;
                 }
                 for ev in live.poll_game_events(Duration::from_millis(10)).await {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
@@ -315,6 +402,25 @@ pub fn spawn_net_thread(
                             world.lock().unwrap().insert_chunk(chunk);
                             chunks_seen.fetch_add(1, Ordering::Relaxed);
                             dirty.store(true, Ordering::Relaxed);
+                        }
+                        GameEvent::PlayerPosition(position) => {
+                            // Match vanilla's teleport reset: immediately
+                            // discard snapshots from the old location, install
+                            // the acknowledged pose as the reporter baseline,
+                            // and let the next physics tick publish movement.
+                            let snapshot = NetSnapshot {
+                                pos: position.pos,
+                                yaw: position.yaw,
+                                pitch: position.pitch,
+                                on_ground: false,
+                            };
+                            let mut state = net.lock().unwrap();
+                            state.pending_player_position = Some(position);
+                            state.snapshot = Some(snapshot);
+                            state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+                            state.teleport_revision = state.teleport_revision.wrapping_add(1);
+                            last_revision = state.snapshot_revision;
+                            reporter.reset(snapshot);
                         }
                         GameEvent::Packet { id, payload } => match id {
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
@@ -440,10 +546,155 @@ pub fn spawn_net_thread(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovementPacket {
+    id: u32,
+    payload: Vec<u8>,
+}
+
+fn client_tick_end_packet() -> MovementPacket {
+    MovementPacket { id: SB_CLIENT_TICK_END, payload: Vec::new() }
+}
+
+/// Mirrors the report bookkeeping in `LocalPlayer.sendPosition` from the
+/// official 26.3 client: a 0.0002-block position threshold, rotation deltas,
+/// ground/collision status changes, and a forced position after 20 ticks.
+struct PositionReporter {
+    last_position: (f64, f64, f64),
+    last_yaw: f32,
+    last_pitch: f32,
+    last_on_ground: bool,
+    last_horizontal_collision: bool,
+    position_reminder: u32,
+}
+
+impl PositionReporter {
+    fn new(initial: Option<NetSnapshot>) -> Self {
+        let initial = initial.unwrap_or(NetSnapshot {
+            pos: (0.0, 0.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: false,
+        });
+        PositionReporter {
+            last_position: initial.pos,
+            last_yaw: initial.yaw,
+            last_pitch: initial.pitch,
+            last_on_ground: initial.on_ground,
+            last_horizontal_collision: false,
+            position_reminder: 0,
+        }
+    }
+
+    fn reset(&mut self, snapshot: NetSnapshot) {
+        self.last_position = snapshot.pos;
+        self.last_yaw = snapshot.yaw;
+        self.last_pitch = snapshot.pitch;
+        self.last_on_ground = snapshot.on_ground;
+        self.last_horizontal_collision = false;
+        self.position_reminder = 0;
+    }
+
+    #[cfg(test)]
+    fn on_client_tick(&mut self, snapshot: NetSnapshot) -> Option<MovementPacket> {
+        self.on_client_ticks(snapshot, 1)
+    }
+
+    fn on_client_ticks(&mut self, snapshot: NetSnapshot, elapsed_ticks: u64) -> Option<MovementPacket> {
+        let elapsed_ticks = elapsed_ticks.min(u32::MAX as u64) as u32;
+        self.position_reminder = self.position_reminder.saturating_add(elapsed_ticks);
+        let dx = snapshot.pos.0 - self.last_position.0;
+        let dy = snapshot.pos.1 - self.last_position.1;
+        let dz = snapshot.pos.2 - self.last_position.2;
+        let moved = dx * dx + dy * dy + dz * dz > 0.0002f64 * 0.0002f64
+            || self.position_reminder >= 20;
+        let rotated = snapshot.yaw != self.last_yaw || snapshot.pitch != self.last_pitch;
+        let horizontal_collision = false;
+        let status_changed = snapshot.on_ground != self.last_on_ground
+            || horizontal_collision != self.last_horizontal_collision;
+
+        let packet = if moved && rotated {
+            Some(MovementPacket {
+                id: SB_MOVE_PLAYER_POS_ROT,
+                payload: encode_pos_rot(snapshot),
+            })
+        } else if moved {
+            Some(MovementPacket {
+                id: SB_MOVE_PLAYER_POS,
+                payload: encode_pos(snapshot, horizontal_collision),
+            })
+        } else if rotated {
+            Some(MovementPacket {
+                id: SB_MOVE_PLAYER_ROT,
+                payload: encode_rot(snapshot, horizontal_collision),
+            })
+        } else if status_changed {
+            Some(MovementPacket {
+                id: SB_MOVE_PLAYER_STATUS_ONLY,
+                payload: encode_status(snapshot.on_ground, horizontal_collision),
+            })
+        } else {
+            None
+        };
+
+        if moved {
+            self.last_position = snapshot.pos;
+            self.position_reminder = 0;
+        }
+        if rotated {
+            self.last_yaw = snapshot.yaw;
+            self.last_pitch = snapshot.pitch;
+        }
+        self.last_on_ground = snapshot.on_ground;
+        self.last_horizontal_collision = horizontal_collision;
+        packet
+    }
+}
+
+fn movement_flags(on_ground: bool, horizontal_collision: bool) -> u8 {
+    (on_ground as u8) | ((horizontal_collision as u8) << 1)
+}
+
+fn encode_pos(snapshot: NetSnapshot, horizontal_collision: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(25);
+    payload.extend_from_slice(&snapshot.pos.0.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pos.1.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pos.2.to_be_bytes());
+    payload.push(movement_flags(snapshot.on_ground, horizontal_collision));
+    payload
+}
+
+fn encode_rot(snapshot: NetSnapshot, horizontal_collision: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(9);
+    payload.extend_from_slice(&snapshot.yaw.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pitch.to_be_bytes());
+    payload.push(movement_flags(snapshot.on_ground, horizontal_collision));
+    payload
+}
+
+fn encode_status(on_ground: bool, horizontal_collision: bool) -> Vec<u8> {
+    vec![movement_flags(on_ground, horizontal_collision)]
+}
+
+fn encode_pos_rot(snapshot: NetSnapshot) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(33);
+    payload.extend_from_slice(&snapshot.pos.0.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pos.1.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pos.2.to_be_bytes());
+    payload.extend_from_slice(&snapshot.yaw.to_be_bytes());
+    payload.extend_from_slice(&snapshot.pitch.to_be_bytes());
+    payload.push(movement_flags(snapshot.on_ground, false));
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::physics::Vec3;
+
+    fn snap(x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool) -> NetSnapshot {
+        NetSnapshot { pos: (x, y, z), yaw, pitch, on_ground }
+    }
 
     fn flat_world(floor_y: i32, block_id: u32) -> World {
         let mut world = World::new();
@@ -475,6 +726,79 @@ mod tests {
             empty_block_y_mask: 0,
         });
         world
+    }
+
+    #[test]
+    fn position_reporter_uses_vanilla_change_packet_types() {
+        let initial = snap(4.0, 70.0, 2.0, 0.0, 0.0, false);
+
+        let mut reporter = PositionReporter::new(Some(initial));
+        assert!(reporter.on_client_tick(initial).is_none());
+        let moved = reporter.on_client_tick(snap(4.1, 70.0, 2.0, 0.0, 0.0, false)).unwrap();
+        assert_eq!(moved.id, SB_MOVE_PLAYER_POS);
+        assert_eq!(moved.payload.len(), 25);
+
+        let mut reporter = PositionReporter::new(Some(initial));
+        let rotated = reporter.on_client_tick(snap(4.0, 70.0, 2.0, 12.0, 0.0, false)).unwrap();
+        assert_eq!(rotated.id, SB_MOVE_PLAYER_ROT);
+        assert_eq!(rotated.payload.len(), 9);
+
+        let mut reporter = PositionReporter::new(Some(initial));
+        let pos_rot = reporter.on_client_tick(snap(4.1, 70.0, 2.0, 12.0, -3.0, false)).unwrap();
+        assert_eq!(pos_rot.id, SB_MOVE_PLAYER_POS_ROT);
+        assert_eq!(pos_rot.payload.len(), 33);
+
+        let mut reporter = PositionReporter::new(Some(initial));
+        let status = reporter.on_client_tick(snap(4.0, 70.0, 2.0, 0.0, 0.0, true)).unwrap();
+        assert_eq!(status.id, SB_MOVE_PLAYER_STATUS_ONLY);
+        assert_eq!(status.payload, vec![1]);
+    }
+
+    #[test]
+    fn client_tick_end_packet_uses_protocol_777_empty_payload() {
+        let packet = client_tick_end_packet();
+        assert_eq!(packet.id, 13);
+        assert!(packet.payload.is_empty());
+    }
+
+    #[test]
+    fn stationary_reporter_sends_position_at_twenty_ticks_only() {
+        let initial = snap(4.0, 70.0, 2.0, 0.0, 0.0, true);
+        let mut reporter = PositionReporter::new(Some(initial));
+        for _ in 0..19 {
+            assert!(reporter.on_client_tick(initial).is_none());
+        }
+        let heartbeat = reporter.on_client_tick(initial).unwrap();
+        assert_eq!(heartbeat.id, SB_MOVE_PLAYER_POS);
+        assert_eq!(heartbeat.payload.len(), 25);
+        for _ in 0..19 {
+            assert!(reporter.on_client_tick(initial).is_none());
+        }
+        assert_eq!(reporter.on_client_tick(initial).unwrap().id, SB_MOVE_PLAYER_POS);
+    }
+
+    #[test]
+    fn coalesced_ticks_emit_only_one_report_for_the_latest_pose() {
+        let initial = snap(4.0, 70.0, 2.0, 0.0, 0.0, true);
+        let mut reporter = PositionReporter::new(Some(initial));
+        let heartbeat = reporter.on_client_ticks(initial, 60).unwrap();
+        assert_eq!(heartbeat.id, SB_MOVE_PLAYER_POS);
+        assert_eq!(heartbeat.payload.len(), 25);
+        assert!(reporter.on_client_tick(initial).is_none());
+    }
+
+    #[test]
+    fn teleport_reset_replaces_report_baseline_and_timer() {
+        let initial = snap(4.0, 70.0, 2.0, 0.0, 0.0, false);
+        let teleported = snap(100.0, 80.0, -20.0, 90.0, 15.0, false);
+        let mut reporter = PositionReporter::new(Some(initial));
+        reporter.on_client_tick(snap(4.1, 70.0, 2.0, 0.0, 0.0, false)).unwrap();
+        reporter.reset(teleported);
+        assert!(reporter.on_client_tick(teleported).is_none());
+        for _ in 0..18 {
+            assert!(reporter.on_client_tick(teleported).is_none());
+        }
+        assert_eq!(reporter.on_client_tick(teleported).unwrap().id, SB_MOVE_PLAYER_POS);
     }
 
     /// Vanilla look-direction convention: yaw 0 / pitch 0 = +Z (south),

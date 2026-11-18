@@ -706,6 +706,93 @@ fn read_section(buf: &[u8], off: &mut usize) -> SectionData {
     SectionData { blocks, biomes }
 }
 
+fn skip_nbt_bytes(buf: &[u8], off: &mut usize, len: usize) {
+    let end = off.checked_add(len).expect("NBT byte range overflow");
+    assert!(end <= buf.len(), "truncated block-entity NBT");
+    *off = end;
+}
+
+fn read_nbt_u8(buf: &[u8], off: &mut usize) -> u8 {
+    let value = *buf.get(*off).expect("truncated block-entity NBT");
+    *off += 1;
+    value
+}
+
+fn skip_nbt_string(buf: &[u8], off: &mut usize) {
+    let len = u16::from_be_bytes(buf[*off..*off + 2].try_into().expect("truncated NBT string length")) as usize;
+    *off += 2;
+    skip_nbt_bytes(buf, off, len);
+}
+
+fn read_nbt_array_len(buf: &[u8], off: &mut usize) -> usize {
+    let len = i32::from_be_bytes(buf[*off..*off + 4].try_into().expect("truncated NBT array length"));
+    *off += 4;
+    assert!(len >= 0, "negative block-entity NBT array length");
+    len as usize
+}
+
+/// Skip one NBT tag payload. The root type is carried separately by
+/// FriendlyByteBuf.readNbt; named children inside compounds carry their own
+/// type and UTF name.
+fn skip_nbt_payload(buf: &[u8], off: &mut usize, tag_id: u8, depth: usize) {
+    assert!(depth <= 512, "block-entity NBT nesting exceeds 512 tags");
+    match tag_id {
+        1 => skip_nbt_bytes(buf, off, 1),
+        2 => skip_nbt_bytes(buf, off, 2),
+        3 | 5 => skip_nbt_bytes(buf, off, 4),
+        4 | 6 => skip_nbt_bytes(buf, off, 8),
+        7 => {
+            let len = read_nbt_array_len(buf, off);
+            skip_nbt_bytes(buf, off, len);
+        }
+        8 => skip_nbt_string(buf, off),
+        9 => {
+            let element_id = read_nbt_u8(buf, off);
+            let len = read_nbt_array_len(buf, off);
+            assert!(element_id != 0 || len == 0, "non-empty NBT list has TAG_End elements");
+            for _ in 0..len {
+                skip_nbt_payload(buf, off, element_id, depth + 1);
+            }
+        }
+        10 => loop {
+            let child_id = read_nbt_u8(buf, off);
+            if child_id == 0 {
+                break;
+            }
+            skip_nbt_string(buf, off);
+            skip_nbt_payload(buf, off, child_id, depth + 1);
+        },
+        11 => {
+            let len = read_nbt_array_len(buf, off);
+            skip_nbt_bytes(buf, off, len.checked_mul(4).expect("NBT int array size overflow"));
+        }
+        12 => {
+            let len = read_nbt_array_len(buf, off);
+            skip_nbt_bytes(buf, off, len.checked_mul(8).expect("NBT long array size overflow"));
+        }
+        _ => panic!("invalid block-entity NBT tag id {tag_id}"),
+    }
+}
+
+/// Skip FriendlyByteBuf's optional CompoundTag. Network NBT is an unnamed
+/// root tag id followed by its payload; id 0 encodes null.
+fn skip_optional_compound_tag(buf: &[u8], off: &mut usize) {
+    let tag_id = read_nbt_u8(buf, off);
+    if tag_id == 0 {
+        return;
+    }
+    assert_eq!(tag_id, 10, "block-entity update tag is not a compound");
+    skip_nbt_payload(buf, off, tag_id, 0);
+}
+
+fn skip_block_entity_info(buf: &[u8], off: &mut usize) {
+    // BlockEntityInfo: packed local X/Z byte, Y short, registry id VarInt,
+    // and an optional unnamed CompoundTag.
+    skip_nbt_bytes(buf, off, 3);
+    let _type_id = p::read_varint(buf, off);
+    skip_optional_compound_tag(buf, off);
+}
+
 /// Read a BitSet (varint numBytes + BE bytes) and return the bytes.
 /// `ByteBufCodecs.BIT_SET`: varint byte count + little-endian bit array.
 fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
@@ -895,8 +982,12 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
     }
     debug_assert_eq!(sec_off, buf.len(), "section buffer not fully consumed");
 
-    // Block entities: varint count (0 in L6).
-    let _block_entities = p::read_varint(payload, &mut off) as usize;
+    // Block entities are a varint-counted list, not a count-only tail. Each
+    // entry precedes the light data and must be consumed even when not rendered.
+    let block_entities = p::read_varint(payload, &mut off) as usize;
+    for _ in 0..block_entities {
+        skip_block_entity_info(payload, &mut off);
+    }
 
     // Light data: 4 bitsets + sky layers + block layers (E91: shared with
     // CB 49 `light_update`).
@@ -1244,5 +1335,30 @@ mod tests {
         let values: Vec<u8> = nibbles.collect();
         assert_eq!(values.iter().filter(|&&value| value > 0).count(), 1326);
         assert_eq!(values.iter().copied().max(), Some(14));
+    }
+
+    #[test]
+    fn decode_official_chunk_with_block_entity_before_light() {
+        let payload = include_bytes!("../../work/alignment/post_n08/R06/R06_T3_E202_20261119/raw_capture/chunk_033.bin");
+        let chunk = decode_level_chunk_with_light(payload);
+
+        assert_eq!((chunk.x, chunk.z), (-1, 4));
+        assert_eq!(chunk.sky_y_mask.count_ones() as usize, chunk.sky_light.len());
+        assert_eq!(chunk.block_y_mask.count_ones() as usize, chunk.block_light.len());
+    }
+
+    #[test]
+    fn skip_optional_block_entity_tag_consumes_nested_nbt() {
+        // Unnamed CompoundTag containing an int and a byte list, then a sentinel.
+        let payload = [
+            10,                         // root TAG_Compound
+            3, 0, 1, b'x', 0, 0, 0, 42, // TAG_Int "x" = 42
+            9, 0, 1, b'l', 1, 0, 0, 0, 2, 7, 8, // TAG_List<Byte> "l" = [7, 8]
+            0, 0x55,                     // TAG_End, sentinel
+        ];
+        let mut off = 0;
+        skip_optional_compound_tag(&payload, &mut off);
+        assert_eq!(off, payload.len() - 1);
+        assert_eq!(payload[off], 0x55);
     }
 }

@@ -152,10 +152,21 @@ fn run_play(
     }
 
     // 3. session + net thread
-    let session = mc_client::game::GameSession::new(
-        world,
-        mc_client::physics::Vec3::new(8.5, 88.0, 8.5), // falls onto the surface
-    );
+    let initial_position = result.player_position;
+    let spawn = initial_position
+        .map(|position| mc_client::physics::Vec3::new(position.pos.0, position.pos.1, position.pos.2))
+        .unwrap_or_else(|| mc_client::physics::Vec3::new(8.5, 88.0, 8.5));
+    let mut session = mc_client::game::GameSession::new(world, spawn);
+    if let Some(position) = initial_position {
+        session.player.velocity = mc_client::physics::Vec3::new(
+            position.velocity.0,
+            position.velocity.1,
+            position.velocity.2,
+        );
+        session.yaw = position.yaw;
+        session.pitch = position.pitch.clamp(-90.0, 90.0);
+    }
+    session.reset_net_baseline();
     let stop = Arc::new(AtomicBool::new(false));
     let net_packets = Arc::new(AtomicU64::new(0));
     let chunks_streamed = Arc::new(AtomicU64::new(0));

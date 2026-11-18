@@ -1010,7 +1010,21 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
             let _ = result_tx.send(ConnectionResult::Failed("server entered the game without an initial world chunk".into()));
             return;
         }
-        let session = GameSession::new(world, crate::physics::Vec3::new(8.5, 88.0, 8.5));
+        let initial_position = client_result.player_position;
+        let spawn = initial_position
+            .map(|position| crate::physics::Vec3::new(position.pos.0, position.pos.1, position.pos.2))
+            .unwrap_or_else(|| crate::physics::Vec3::new(8.5, 88.0, 8.5));
+        let mut session = GameSession::new(world, spawn);
+        if let Some(position) = initial_position {
+            session.player.velocity = crate::physics::Vec3::new(
+                position.velocity.0,
+                position.velocity.1,
+                position.velocity.2,
+            );
+            session.yaw = position.yaw;
+            session.pitch = position.pitch.clamp(-90.0, 90.0);
+        }
+        session.reset_net_baseline();
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
