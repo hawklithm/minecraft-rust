@@ -1305,8 +1305,17 @@ impl BlockWorld {
             last += STEP;
             ran += 1;
         }
-        // Too much catch-up: drop it and let the next call re-seed.
-        self.last_world_tick = Some(now);
+        // Preserve the fractional remainder when called more often than the
+        // 20 Hz world step. Multiple player connections share this clock and
+        // may call it between ticks; resetting to `now` on every sub-step
+        // would keep an interleaved stream of calls below 50 ms forever.
+        // If the cap was reached and at least one full step is still pending,
+        // drop that backlog so one slow frame does not cause a catch-up spiral.
+        self.last_world_tick = Some(if now.duration_since(last) >= STEP {
+            now
+        } else {
+            last
+        });
         ran
     }
 
@@ -8395,6 +8404,19 @@ mod e71_tests {
         // 不足 50 ms 不动
         assert_eq!(w.tick_world_at(t0 + std::time::Duration::from_millis(1120)), 0);
         }
+
+    #[test]
+    fn interleaved_connections_preserve_world_tick_remainder() {
+        let mut w = BlockWorld::new(42);
+        let t0 = std::time::Instant::now();
+        assert_eq!(w.tick_world_at(t0), 0);
+        // Two connection loops may call the shared world about every 25 ms.
+        // Together they must still advance the global clock at 20 Hz.
+        for ms in (25..=1000).step_by(25) {
+            w.tick_world_at(t0 + std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(w.clock.game_time, 20);
+    }
 
     #[test]
     fn set_time_and_weather_queue_the_right_events() {
