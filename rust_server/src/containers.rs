@@ -714,6 +714,28 @@ fn read_hashed_stack(cursor: &mut Cursor<'_>) -> Option<HashedStack> {
     Some(HashedStack { holder: Some(holder), count, added, removed })
 }
 
+/// Bounded decode of 26.3 `ServerboundContainerButtonClickPacket`.
+///
+/// Wire: `[varint containerId][varint buttonId]`, both decoded by
+/// `FriendlyByteBuf` (`CONTAINER_ID` is a VarInt, not one byte).  Unknown
+/// trailing bytes and out-of-i32 button ids are rejected; the caller applies
+/// the same window/stillValid checks as `ServerGamePacketListenerImpl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonClick {
+    pub container_id: u32,
+    pub button_id: i32,
+}
+
+pub fn decode_button_click(payload: &[u8]) -> Option<ButtonClick> {
+    let mut c = Cursor::new(payload);
+    let container_id = c.varint()?;
+    let button_id = c.varint()?;
+    if button_id > i32::MAX as u32 || c.remaining() != 0 {
+        return None;
+    }
+    Some(ButtonClick { container_id, button_id: button_id as i32 })
+}
+
 /// Bounded decode of untrusted SB 17. Returns `None` (caller ignores the
 /// packet / resyncs) on any malformed, oversized, truncated or trailing data —
 /// never panics and never allocates from an untrusted length.
@@ -1881,6 +1903,33 @@ mod tests {
         b.push(0xde);
         b.push(0xad);
         assert!(decode_click(&b).is_none(), "trailing bytes must be rejected");
+    }
+
+    #[test]
+    fn r043a1_decode_button_click_is_bounded() {
+        let mut b = Vec::new();
+        p::write_varint(&mut b, 7);
+        p::write_varint(&mut b, 3);
+        assert_eq!(decode_button_click(&b), Some(ButtonClick {
+            container_id: 7,
+            button_id: 3,
+        }));
+        // CONTAINER_ID is a VarInt, so ids >=128 must consume two bytes.
+        let mut wide = Vec::new();
+        p::write_varint(&mut wide, 300);
+        p::write_varint(&mut wide, 128);
+        assert_eq!(decode_button_click(&wide), Some(ButtonClick {
+            container_id: 300,
+            button_id: 128,
+        }));
+        assert_eq!(decode_button_click(&[7, 0x80]), None, "truncated varint");
+        let mut trailing = b.clone();
+        trailing.push(0);
+        assert_eq!(decode_button_click(&trailing), None, "trailing bytes");
+        let mut huge = Vec::new();
+        p::write_varint(&mut huge, 7);
+        p::write_varint(&mut huge, u32::MAX);
+        assert_eq!(decode_button_click(&huge), None, "button id outside i32");
     }
 
     #[test]

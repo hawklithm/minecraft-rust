@@ -1810,9 +1810,12 @@ async fn configuration_stage(
                         let payload = crate::containers::encode_open_screen(container_id, kind);
                         let _ = conn.write_packet_plain(CB_OPEN_SCREEN, &payload).await;
                         sync_menu(conn, &state, player_key).await;
-                        // R04.2: `sendInitialData` also pushes the data slots.
+                        // R04.2/R04.3a1: `sendInitialData` also pushes the data slots.
                         if kind.is_furnace() {
                             sync_furnace_data(conn, &state, player_key).await;
+                        }
+                        if kind == crate::containers::MenuKind::Stonecutter {
+                            sync_stonecutter_data(conn, &state, player_key).await;
                         }
                     } else {
                         let effects = {
@@ -2384,7 +2387,60 @@ async fn configuration_stage(
                     // echo a clientbound `set_held_slot` packet here.
                 }
             }
-            // E67: serverbound `container_click` (SB 17).
+            // R04.3a1: 26.3 `ServerboundContainerButtonClickPacket` (SB 17)
+            // = `[varint containerId][varint buttonId]`. Vanilla ignores a
+            // wrong window/spectator/invalid menu before touching the recipe.
+            Ok(Ok(Some((SB_CONTAINER_BUTTON_CLICK, payload)))) if game_entered => {
+                let Some(button) = crate::containers::decode_button_click(&payload) else {
+                    continue;
+                };
+                let open = {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.open_menu(player_key).map(|menu| (menu.container_id, menu.kind))
+                };
+                match open {
+                    Some((cid, crate::containers::MenuKind::Stonecutter))
+                        if cid == button.container_id => {}
+                    _ => continue,
+                }
+                if button.button_id < i16::MIN as i32 || button.button_id > i16::MAX as i32 {
+                    continue;
+                }
+                let (state_id, result) = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some((result, _input)) =
+                        world.select_stonecutter_recipe(player_key, button.button_id as i16)
+                    else {
+                        // Duplicate selection or out-of-range index: vanilla
+                        // either returns false or acknowledges without a
+                        // state change, so no CB 19/CB 20 is emitted.
+                        continue;
+                    };
+                    let state_id = match world.menus.get_mut(&player_key) {
+                        Some(menu) => {
+                            menu.state_id = (menu.state_id + 1) & 0x7fff;
+                            menu.state_id
+                        }
+                        None => continue,
+                    };
+                    (state_id, result)
+                };
+                let cid = button.container_id;
+                let payload = crate::furnace::encode_container_set_data(
+                    cid as u8,
+                    0,
+                    button.button_id as i16 as u16,
+                );
+                let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+                let payload = crate::inventory::encode_set_slot(
+                    cid,
+                    state_id,
+                    crate::containers::STONECUTTER_RESULT_SLOT as i32,
+                    &result,
+                );
+                let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+            }
+            // E67: serverbound `container_click` (SB 18 in 26.3).
             Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
                     // R02: one authoritative entry for every container click.
@@ -2562,6 +2618,7 @@ async fn configuration_stage(
                             sync_menu(conn, &state, player_key).await;
                             sync_inventory(conn, &state, player_key).await;
                         }
+                        sync_stonecutter_data(conn, &state, player_key).await;
                         continue;
                     }
 
@@ -3717,6 +3774,28 @@ async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, 
     for payload in payloads {
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
     }
+}
+
+/// R04.3a1: `StonecutterMenu.addDataSlot(selectedRecipeIndex)` (CB 19 property
+/// 0). Vanilla sends the initial `-1` on open and refreshes it after the
+/// ingredient or a button click changes the derived result.
+async fn sync_stonecutter_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Stonecutter {
+            return;
+        }
+        let selected = world
+            .stonecutters
+            .get(&player_key)
+            .map(|rt| rt.selected as u16)
+            .unwrap_or(u16::MAX); // -1
+        crate::furnace::encode_container_set_data(menu.container_id as u8, 0, selected)
+    };
+    let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
 }
 
 /// R04.4: broadcast the player's four armor slots as CB 104 `set_equipment`
