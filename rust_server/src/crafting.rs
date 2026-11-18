@@ -398,6 +398,104 @@ impl WorkbenchRuntime {
     }
 }
 
+/// R04.3a: `StonecutterMenu` (MenuType 24) — INPUT(0) + RESULT(1) + 36 player.
+/// There is no block entity: the ingredient is returned when the menu closes
+/// (`StonecutterMenu#removed` -> `clearContainer`).
+#[derive(Debug, Clone)]
+pub struct StonecutterRuntime {
+    pub input: Stack,
+    pub result: Stack,
+    /// `DataSlot.standalone()` = selected recipe index for this input, -1 = none.
+    pub selected: i16,
+    pub state_id: i32,
+    pub carried: Stack,
+    pub quick_craft: crate::containers::QuickCraft,
+}
+
+impl Default for StonecutterRuntime {
+    fn default() -> Self {
+        StonecutterRuntime {
+            input: Stack::EMPTY,
+            result: Stack::EMPTY,
+            selected: -1,
+            state_id: 0,
+            carried: Stack::EMPTY,
+            quick_craft: crate::containers::QuickCraft::default(),
+        }
+    }
+}
+
+impl StonecutterRuntime {
+    /// `StonecutterMenu#setupResultSlot`: one recipe list per input item.
+    pub fn refresh(&mut self) -> bool {
+        let item = self.input.item.unwrap_or(0);
+        let recipes = crate::stonecutting_data::recipes_for(item);
+        if recipes.is_empty() {
+            self.selected = -1;
+            let changed = !self.result.is_empty();
+            self.result = Stack::EMPTY;
+            return changed;
+        }
+        if self.selected < 0 || self.selected as usize >= recipes.len() {
+            self.selected = 0;
+        }
+        let recipe = recipes[self.selected as usize].1;
+        let next = Stack::of(recipe.result, recipe.count);
+        let changed = next != self.result;
+        self.result = next;
+        changed
+    }
+
+    /// Client SB selection (`StonecutterMenu` data slot).
+    pub fn select(&mut self, index: i16) -> bool {
+        let recipes = crate::stonecutting_data::recipes_for(self.input.item.unwrap_or(0));
+        if index < 0 || index as usize >= recipes.len() || index == self.selected {
+            return false;
+        }
+        self.selected = index;
+        self.refresh();
+        true
+    }
+
+    pub fn set_input(&mut self, stack: Stack) -> bool {
+        if self.input == stack {
+            return false;
+        }
+        self.input = stack;
+        // A new ingredient resets the selected index (vanilla rebuilds the
+        // recipe list and sends -1/0 as appropriate).
+        self.selected = -1;
+        self.refresh();
+        true
+    }
+
+    /// `StonecutterMenu` result slot `onTake`: remove exactly one ingredient.
+    pub fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
+        if self.result.is_empty() || self.input.is_empty() {
+            return None;
+        }
+        if !carried.is_empty()
+            && (carried.item != self.result.item
+                || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
+        {
+            return None;
+        }
+        let produced = Stack::of(
+            self.result.item.expect("non-empty result has an item"),
+            self.result.count + carried.count,
+        );
+        let mut remaining = self.input;
+        remaining.count = remaining.count.saturating_sub(1);
+        if remaining.count == 0 {
+            remaining = Stack::EMPTY;
+        }
+        self.input = remaining;
+        self.refresh();
+        self.state_id = self.state_id.wrapping_add(1);
+        Some((produced, vec![(0, remaining)]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

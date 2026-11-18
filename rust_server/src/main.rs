@@ -107,6 +107,7 @@ mod food_data;
 mod session;
 mod crafting;
 mod crafting_data;
+mod stonecutting_data;
 mod furnace;
 mod climate;
 mod biome_registry;

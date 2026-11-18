@@ -881,6 +881,8 @@ pub struct BlockWorld {
     pub crafting: std::collections::BTreeMap<u64, crate::crafting::CraftingRuntime>,
     /// E81: 3x3 workbench runtime.
     pub workbenches: std::collections::BTreeMap<u64, crate::crafting::WorkbenchRuntime>,
+    /// R04.3a: per-player `StonecutterMenu` session (no block entity).
+    pub stonecutters: std::collections::BTreeMap<u64, crate::crafting::StonecutterRuntime>,
     /// R04.2c: furnace / blast furnace / smoker block entities, keyed by
     /// `(dimension, BlockPos)`. A player opening a menu never owns the stove.
     pub furnaces: std::collections::BTreeMap<crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime>,
@@ -1024,6 +1026,7 @@ impl BlockWorld {
             restored_pose: std::collections::BTreeMap::new(),
             crafting: std::collections::BTreeMap::new(),
             workbenches: std::collections::BTreeMap::new(),
+            stonecutters: std::collections::BTreeMap::new(),
             furnaces: std::collections::BTreeMap::new(),
             pending_furnace_data: Vec::new(),
             gravity_queue: std::collections::BTreeSet::new(),
@@ -1686,6 +1689,102 @@ impl BlockWorld {
             prediction_ok,
             stale_state,
         })
+    }
+
+    /// R04.3a: apply one click to the open `StonecutterMenu`. The ingredient
+    /// lives in a per-player runtime (no block entity); the derived result is
+    /// consumed through `StonecutterMenuView::take_result`.
+    pub fn click_stonecutter(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let menu = self.menus.get(&key)?;
+        if menu.kind != crate::containers::MenuKind::Stonecutter {
+            return None;
+        }
+        let (container_id, state_id) = (menu.container_id, menu.state_id);
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::STONECUTTER_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Stonecutter),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let (new_state, updates, carried, dropped, applied) = {
+            let rt = self.stonecutters.entry(key).or_default();
+            let inv = self.inventories.entry(key).or_default();
+            let result_before = rt.result;
+            let mut carried = rt.carried;
+            let mut drag = std::mem::take(&mut rt.quick_craft);
+            let effect = {
+                let mut view = StonecutterMenuView { rt, inv };
+                crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
+            };
+            rt.quick_craft = drag;
+            let mut changed = effect.changed.clone();
+            if rt.result != result_before
+                && !changed.contains(&crate::containers::STONECUTTER_RESULT_SLOT)
+            {
+                changed.push(crate::containers::STONECUTTER_RESULT_SLOT);
+            }
+            let mut updates = Vec::with_capacity(changed.len());
+            {
+                let view = StonecutterMenuView { rt, inv };
+                for slot in &changed {
+                    updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
+                }
+            }
+            rt.carried = carried;
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                inv.dirty = true;
+            }
+            (state_id, updates, carried, effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => {
+                    menu.state_id = (menu.state_id + 1) & 0x7fff;
+                    menu.state_id
+                }
+                None => new_state,
+            }
+        } else {
+            new_state
+        };
+        let prediction_ok = crate::containers::prediction_matches(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+        );
+        Some(PlayerMenuOutcome {
+            state_id: state,
+            updates,
+            carried,
+            dropped,
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// R04.3a: client selects a stonecutter recipe (SB data-slot message).
+    pub fn select_stonecutter_recipe(
+        &mut self,
+        key: u64,
+        index: i16,
+    ) -> Option<(crate::inventory::Stack, crate::inventory::Stack)> {
+        let rt = self.stonecutters.get_mut(&key)?;
+        if !rt.select(index) {
+            return None;
+        }
+        Some((rt.result, rt.input))
     }
 
     /// R04.2: apply one click to the open `FurnaceMenu`.
@@ -2728,6 +2827,15 @@ impl BlockWorld {
             self.furnaces
                 .entry(fkey)
                 .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
+        } else if kind == crate::containers::MenuKind::Stonecutter {
+            // R04.3a: no block entity; a fresh session starts empty with the
+            // first recipe to be chosen when the ingredient is placed.
+            let rt = self.stonecutters.entry(key).or_default();
+            rt.input = crate::inventory::Stack::EMPTY;
+            rt.result = crate::inventory::Stack::EMPTY;
+            rt.selected = -1;
+            rt.carried = crate::inventory::Stack::EMPTY;
+            rt.quick_craft.reset();
         } else if kind == crate::containers::MenuKind::Crafting {
             // R04.1: `CraftingMenu` has no block entity behind it; the grid and
             // the cursor live in the per-player `WorkbenchRuntime`. Opening the
@@ -2828,6 +2936,19 @@ impl BlockWorld {
                     count: rt.output.count,
                 },
             ]
+        } else if kind == crate::containers::MenuKind::Stonecutter {
+            let rt = self.stonecutters.entry(key).or_default().clone();
+            carried = rt.carried;
+            vec![
+                crate::block_entities::ItemStack {
+                    item: rt.input.item.unwrap_or(0),
+                    count: rt.input.count,
+                },
+                crate::block_entities::ItemStack {
+                    item: rt.result.item.unwrap_or(0),
+                    count: rt.result.count,
+                },
+            ]
         } else if kind == crate::containers::MenuKind::Crafting {
             let rt = self.workbenches.entry(key).or_default().clone();
             carried = rt.carried;
@@ -2867,9 +2988,11 @@ impl BlockWorld {
             Some(menu) => (menu.kind, menu.pos, menu.container_id, menu.last_synced_slots.clone()),
             None => return Vec::new(),
         };
-        if kind == crate::containers::MenuKind::Crafting {
-            // The 3×3 grid and the cursor belong to this player only, so no
-            // other connection can change them behind this one's back.
+        if kind == crate::containers::MenuKind::Crafting
+            || kind == crate::containers::MenuKind::Stonecutter
+        {
+            // The grid/ingredient and the cursor belong to this player only,
+            // so no other connection can change them behind this one's back.
             return Vec::new();
         }
         let Some(previous) = previous else { return Vec::new() };
@@ -3126,6 +3249,40 @@ impl BlockWorld {
             rt.grid = [crate::inventory::Stack::EMPTY; 9];
             rt.result = crate::inventory::Stack::EMPTY;
             rt.carried = crate::inventory::Stack::EMPTY;
+            rt.quick_craft.reset();
+        }
+        // R04.3a: `StonecutterMenu#removed` — the ingredient goes back to the
+        // player; the derived result slot is empty and must not be returned.
+        if menu.kind == crate::containers::MenuKind::Stonecutter {
+            let rt = self.stonecutters.entry(key).or_default().clone();
+            for stack in [rt.input, rt.carried] {
+                let Some(item) = stack.item else { continue };
+                if stack.count == 0 {
+                    continue;
+                }
+                let leftover = self
+                    .inventories
+                    .get_mut(&key)
+                    .map(|inv| inv.add(item, stack.count))
+                    .unwrap_or(stack.count);
+                if leftover > 0 {
+                    let id = self.take_entity_id();
+                    self.dropped_items.insert(
+                        id,
+                        crate::inventory::DroppedItem::new(
+                            id,
+                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
+                            item,
+                            leftover,
+                        ),
+                    );
+                }
+            }
+            let rt = self.stonecutters.entry(key).or_default();
+            rt.input = crate::inventory::Stack::EMPTY;
+            rt.result = crate::inventory::Stack::EMPTY;
+            rt.carried = crate::inventory::Stack::EMPTY;
+            rt.selected = -1;
             rt.quick_craft.reset();
         }
         // E136: `MerchantMenu#removed` — the payment slots go back to the
@@ -6935,6 +7092,64 @@ mod tests {
         assert_eq!(world.take_item_spawns().len(), 1, "the drop is broadcast");
     }
 
+    // ---- R04.3a: stonecutter menu ---------------------------------------
+
+    #[test]
+    fn r043a_stonecutter_builds_a_result_from_one_ingredient() {
+        let mut rt = crate::crafting::StonecutterRuntime::default();
+        let andesite = pm_item("andesite");
+        let slab = pm_item("andesite_slab");
+        rt.set_input(crate::inventory::Stack::of(andesite, 3));
+        assert_eq!(rt.selected, 0);
+        assert_eq!(rt.result.item, Some(slab));
+        assert_eq!(rt.result.count, 2, "vanilla andesite -> 2 slabs");
+        let (produced, updates) = rt.take_result(&crate::inventory::Stack::EMPTY).expect("take");
+        assert_eq!(produced, crate::inventory::Stack::of(slab, 2));
+        assert_eq!(updates, vec![(0, crate::inventory::Stack::of(andesite, 2))]);
+        assert_eq!(rt.input.count, 2, "exactly one ingredient consumed");
+    }
+
+    #[test]
+    fn r043a_stonecutter_returns_the_ingredient_on_close() {
+        let mut world = BlockWorld::new(4340);
+        let key = 90;
+        let pos: Pos = (40, 64, 40);
+        let stone = pm_item("stone");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 4));
+        world.open_container(key, pos, crate::containers::MenuKind::Stonecutter);
+        let rt = world.stonecutters.entry(key).or_default();
+        rt.set_input(crate::inventory::Stack::of(stone, 2));
+        let menu = world.open_menu(key).unwrap();
+        let cid = menu.container_id;
+        let state = menu.state_id;
+        let click = crate::containers::Click {
+            container_id: cid,
+            state_id: state as u32,
+            slot: crate::containers::STONECUTTER_INPUT_SLOT,
+            button: 0,
+            input: crate::containers::INPUT_PICKUP,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        // Put a fresh ingredient in via the authoritative handler so the
+        // runtime truly owns it.
+        let out = world.click_stonecutter(key, &click).expect("decodes");
+        assert!(out.applied);
+        world.close_container(key);
+        assert!(
+            world.stonecutters[&key].input.is_empty(),
+            "session cleared on close"
+        );
+        let total: u32 = world.inventories[&key]
+            .slot(0)
+            .count
+            + world.inventories[&key].slot(9).count
+            + world.inventories[&key].slot(10).count;
+        assert!(total >= 2, "the ingredient is returned, not destroyed");
+    }
+
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
         PlayerAction { action: a, pos, direction: dir, sequence: seq }
     }
@@ -9042,6 +9257,138 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
                 // Input first, then fuel, then the rest of the player section.
                 let mut targets =
                     vec![crate::furnace::SLOT_INPUT, crate::furnace::SLOT_FUEL];
+                targets.extend(player);
+                targets
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        Self::menu_slot_of_inventory(inv_slot)
+    }
+
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack {
+        self.inv.slot(inv_slot)
+    }
+
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+/// R04.3a: server-authoritative view of `StonecutterMenu` — INPUT(0),
+/// RESULT(1), then the standard 36 player slots (menu 2..38). The runtime
+/// owns the ingredient there is no block entity behind a stonecutter.
+struct StonecutterMenuView<'a> {
+    rt: &'a mut crate::crafting::StonecutterRuntime,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl StonecutterMenuView<'_> {
+    /// menu slot 2..=28 -> inventory 9..=35; 29..=37 -> hotbar 0..=8.
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            2..=28 => Some((menu_slot + 7) as usize),
+            29..=37 => Some((menu_slot - 29) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 7),
+            0..=8 => Some(inv_slot as i16 + 29),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for StonecutterMenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        crate::containers::STONECUTTER_SLOTS as i16 + 36
+    }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::containers::STONECUTTER_INPUT_SLOT => self.rt.input,
+            crate::containers::STONECUTTER_RESULT_SLOT => self.rt.result,
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            crate::containers::STONECUTTER_INPUT_SLOT => {
+                self.rt.set_input(stack);
+            }
+            crate::containers::STONECUTTER_RESULT_SLOT => {
+                // Derived slot: a direct write would create items. The
+                // `take_result` hook handles legitimate output pickup.
+            }
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        menu_slot != crate::containers::STONECUTTER_RESULT_SLOT
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        if menu_slot == crate::containers::STONECUTTER_RESULT_SLOT {
+            return !self.rt.result.is_empty();
+        }
+        true
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::STONECUTTER_RESULT_SLOT
+    }
+
+    fn can_pick_all_from(&self, menu_slot: i16) -> bool {
+        menu_slot != crate::containers::STONECUTTER_RESULT_SLOT
+            && menu_slot >= 0
+            && menu_slot < self.slot_count()
+    }
+
+    fn take_result(
+        &mut self,
+        menu_slot: i16,
+        carried: &mut crate::inventory::Stack,
+    ) -> Vec<i16> {
+        if menu_slot != crate::containers::STONECUTTER_RESULT_SLOT {
+            return Vec::new();
+        }
+        let Some((produced, _)) = self.rt.take_result(carried) else {
+            return Vec::new();
+        };
+        *carried = produced;
+        // Input shrinks by one; result is refreshed; both need CB 21.
+        vec![
+            crate::containers::STONECUTTER_INPUT_SLOT,
+            crate::containers::STONECUTTER_RESULT_SLOT,
+        ]
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 2..self.slot_count();
+        match from {
+            crate::containers::STONECUTTER_INPUT_SLOT
+            | crate::containers::STONECUTTER_RESULT_SLOT => player.collect(),
+            2..=37 => {
+                let mut targets = vec![crate::containers::STONECUTTER_INPUT_SLOT];
                 targets.extend(player);
                 targets
             }

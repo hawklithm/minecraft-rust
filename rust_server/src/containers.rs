@@ -59,6 +59,12 @@ pub const MENU_FURNACE: u32 = 14;
 /// `MenuType.BLAST_FURNACE` / `MenuType.SMOKER` registry ids.
 pub const MENU_BLAST_FURNACE: u32 = 10;
 pub const MENU_SMOKER: u32 = 22;
+/// `MenuType.STONECUTTER` registry id (24th registration).
+pub const MENU_STONECUTTER: u32 = 24;
+/// `StonecutterMenu`: INPUT(0) + RESULT(1).
+pub const STONECUTTER_SLOTS: usize = 2;
+pub const STONECUTTER_INPUT_SLOT: i16 = 0;
+pub const STONECUTTER_RESULT_SLOT: i16 = 1;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -106,6 +112,8 @@ pub enum MenuKind {
     BlastFurnace,
     /// `SmokerMenu` (cooking at half the cooking time).
     Smoker,
+    /// R04.3a: `StonecutterMenu` — 1 ingredient + result, no block entity.
+    Stonecutter,
 }
 
 impl MenuKind {
@@ -119,6 +127,8 @@ impl MenuKind {
             MenuKind::Crafting => CRAFTING_SLOTS,
             // `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => FURNACE_SLOTS,
+            // `StonecutterMenu`: INPUT(0) + RESULT(1).
+            MenuKind::Stonecutter => STONECUTTER_SLOTS,
         }
     }
 
@@ -132,6 +142,7 @@ impl MenuKind {
             MenuKind::Furnace => MENU_FURNACE,
             MenuKind::BlastFurnace => MENU_BLAST_FURNACE,
             MenuKind::Smoker => MENU_SMOKER,
+            MenuKind::Stonecutter => MENU_STONECUTTER,
         }
     }
 
@@ -145,6 +156,7 @@ impl MenuKind {
             MenuKind::Furnace => "Furnace",
             MenuKind::BlastFurnace => "Blast Furnace",
             MenuKind::Smoker => "Smoker",
+            MenuKind::Stonecutter => "Stonecutter",
         }
     }
 
@@ -158,6 +170,8 @@ impl MenuKind {
             MenuKind::Merchant => ContainerKind::Chest,
             // Not a block entity either (the grid lives in `WorkbenchRuntime`).
             MenuKind::Crafting => ContainerKind::Chest,
+            // Not a block entity either: `StonecutterRuntime` owns the input.
+            MenuKind::Stonecutter => ContainerKind::Chest,
             // Not a block entity here either: `FurnaceRuntime` owns the slots.
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => ContainerKind::Chest,
         }
@@ -172,6 +186,7 @@ impl MenuKind {
             "furnace" => Some(MenuKind::Furnace),
             "blast_furnace" => Some(MenuKind::BlastFurnace),
             "smoker" => Some(MenuKind::Smoker),
+            "stonecutter" => Some(MenuKind::Stonecutter),
             _ => None,
         }
     }
