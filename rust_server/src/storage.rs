@@ -1164,6 +1164,32 @@ mod tests {
     }
 
     #[test]
+    fn player_data_round_trips_equipped_armor_and_durability() {
+        // R04.4: the four armor slots (36..39) live in the same 41-slot
+        // inventory, so `Inventory` NBT already persists them; prove it.
+        let inv = inventory_with(
+            &[
+                (36, item("diamond_boots"), 1, 12),
+                (37, item("diamond_leggings"), 1, 0),
+                (38, item("diamond_chestplate"), 1, 250),
+                (39, item("diamond_helmet"), 1, 3),
+                (0, item("dirt"), 8, 0),
+            ],
+            0,
+        );
+        let root = player_data_to_nbt(&stored(inv.clone()));
+        let back = player_data_from_nbt(&root);
+        for slot in 36..=39 {
+            assert_eq!(
+                back.inventory.slot(slot),
+                inv.slot(slot),
+                "armor slot {slot} survives the NBT roundtrip with damage"
+            );
+        }
+        assert_eq!(back.inventory.slot(38).damage, 250, "durability preserved");
+    }
+
+    #[test]
     fn player_data_writes_the_vanilla_schema() {
         // `Player#addAdditionalSaveData` = `Inventory` list + `SelectedItemSlot`
         // (`Player.java:641-642`); each entry is `ItemStackWithSlot`

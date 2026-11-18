@@ -1233,6 +1233,21 @@ impl BlockWorld {
                 (36..=39).map(|i| inv.map(|v| v.slot(i)).unwrap_or(crate::inventory::Stack::EMPTY)).collect();
             crate::armor_data::total_armor(&equipped)
         };
+        // R04.4: vanilla LivingEntity#getDamageAfterArmorAbsorb calls
+        // hurtArmor before absorption, except for BYPASSES_ARMOR sources
+        // (generic/drown/fall/... per the vanilla damage_type tag).
+        if armor > 0.0 && !crate::damage_tags_data::bypasses_armor(source.type_name) {
+            let inv = self.inventories.entry(key).or_default();
+            let mut equipped: Vec<crate::inventory::Stack> =
+                (36..=39).map(|i| inv.slot(i)).collect();
+            let broken = crate::armor_data::hurt_armor(&mut equipped, amount);
+            for (index, stack) in equipped.iter().enumerate() {
+                inv.set_slot(36 + index, *stack);
+            }
+            if !broken.is_empty() {
+                inv.dirty = true;
+            }
+        }
         let ctx = crate::damage::DamageContext {
             pos,
             on_ground: true,
@@ -7123,6 +7138,28 @@ mod tests {
             let inv = player_menu_inventory_slot(menu).unwrap();
             assert_eq!(player_menu_slot_of_inventory(inv), Some(menu));
         }
+    }
+
+    #[test]
+    fn r044b_hurt_player_consumes_armor_durability() {
+        let mut world = BlockWorld::new(4351);
+        let key = 96;
+        world.join_vitals(key);
+        world.join_inventory(key);
+        let chest = pm_item("diamond_chestplate");
+        world.inventories.get_mut(&key).unwrap().set_slot(38, crate::inventory::Stack::of(chest, 1));
+        // mob_attack is NOT in BYPASSES_ARMOR, so armor takes durability damage.
+        let source = crate::damage::DamageSource::of_type("mob_attack");
+        world.hurt_player(key, 8.0, &source).expect("damage applied");
+        let stack = world.inventories[&key].slot(38);
+        assert_eq!(stack.item, Some(chest), "chestplate survives one hit");
+        assert_eq!(stack.damage, 2, "max(1, floor(8/4)) = 2 durability");
+
+        // A bypassing source leaves durability unchanged (use a higher damage
+        // so the cooldown window accepts it).
+        let generic = crate::damage::DamageSource::generic(None);
+        world.hurt_player(key, 20.0, &generic).expect("damage applied");
+        assert_eq!(world.inventories[&key].slot(38).damage, 2, "generic bypasses armor");
     }
 
     #[test]

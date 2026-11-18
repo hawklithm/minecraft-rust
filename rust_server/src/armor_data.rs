@@ -8,43 +8,45 @@ pub struct ArmorInfo {
     pub defense: u32,
     pub toughness: f32,
     pub knockback_resistance: f32,
+    /// Max durability (0 = not damageable). elytra=432; armor = material x unit.
+    pub max_damage: u32,
 }
 
 /// `(item_id, ArmorInfo)` pairs; defense/toughness come from vanilla ArmorMaterials.
 pub static ARMOR_EQUIP: &[(u32, ArmorInfo)] = &[
-    (431, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0 }), // carved_pumpkin
-    (974, ArmorInfo { inventory_slot: 38, defense: 0, toughness: 0.0, knockback_resistance: 0.0 }), // elytra
-    (1001, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // turtle_helmet
-    (1068, ArmorInfo { inventory_slot: 39, defense: 1, toughness: 0.0, knockback_resistance: 0.0 }), // leather_helmet
-    (1069, ArmorInfo { inventory_slot: 38, defense: 3, toughness: 0.0, knockback_resistance: 0.0 }), // leather_chestplate
-    (1070, ArmorInfo { inventory_slot: 37, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // leather_leggings
-    (1071, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0 }), // leather_boots
-    (1072, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // copper_helmet
-    (1073, ArmorInfo { inventory_slot: 38, defense: 4, toughness: 0.0, knockback_resistance: 0.0 }), // copper_chestplate
-    (1074, ArmorInfo { inventory_slot: 37, defense: 3, toughness: 0.0, knockback_resistance: 0.0 }), // copper_leggings
-    (1075, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0 }), // copper_boots
-    (1076, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // chainmail_helmet
-    (1077, ArmorInfo { inventory_slot: 38, defense: 5, toughness: 0.0, knockback_resistance: 0.0 }), // chainmail_chestplate
-    (1078, ArmorInfo { inventory_slot: 37, defense: 4, toughness: 0.0, knockback_resistance: 0.0 }), // chainmail_leggings
-    (1079, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0 }), // chainmail_boots
-    (1080, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // iron_helmet
-    (1081, ArmorInfo { inventory_slot: 38, defense: 6, toughness: 0.0, knockback_resistance: 0.0 }), // iron_chestplate
-    (1082, ArmorInfo { inventory_slot: 37, defense: 5, toughness: 0.0, knockback_resistance: 0.0 }), // iron_leggings
-    (1083, ArmorInfo { inventory_slot: 36, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // iron_boots
-    (1084, ArmorInfo { inventory_slot: 39, defense: 3, toughness: 2.0, knockback_resistance: 0.0 }), // diamond_helmet
-    (1085, ArmorInfo { inventory_slot: 38, defense: 8, toughness: 2.0, knockback_resistance: 0.0 }), // diamond_chestplate
-    (1086, ArmorInfo { inventory_slot: 37, defense: 6, toughness: 2.0, knockback_resistance: 0.0 }), // diamond_leggings
-    (1087, ArmorInfo { inventory_slot: 36, defense: 3, toughness: 2.0, knockback_resistance: 0.0 }), // diamond_boots
-    (1088, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0 }), // golden_helmet
-    (1089, ArmorInfo { inventory_slot: 38, defense: 5, toughness: 0.0, knockback_resistance: 0.0 }), // golden_chestplate
-    (1090, ArmorInfo { inventory_slot: 37, defense: 3, toughness: 0.0, knockback_resistance: 0.0 }), // golden_leggings
-    (1091, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0 }), // golden_boots
-    (1092, ArmorInfo { inventory_slot: 39, defense: 3, toughness: 3.0, knockback_resistance: 0.1 }), // netherite_helmet
-    (1093, ArmorInfo { inventory_slot: 38, defense: 8, toughness: 3.0, knockback_resistance: 0.1 }), // netherite_chestplate
-    (1094, ArmorInfo { inventory_slot: 37, defense: 6, toughness: 3.0, knockback_resistance: 0.1 }), // netherite_leggings
-    (1095, ArmorInfo { inventory_slot: 36, defense: 3, toughness: 3.0, knockback_resistance: 0.1 }), // netherite_boots
-    (1384, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0 }), // skeleton_skull
-    (1386, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0 }), // player_head
+    (431, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0, max_damage: 0 }), // carved_pumpkin
+    (974, ArmorInfo { inventory_slot: 38, defense: 0, toughness: 0.0, knockback_resistance: 0.0, max_damage: 432 }), // elytra
+    (1001, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 275 }), // turtle_helmet
+    (1068, ArmorInfo { inventory_slot: 39, defense: 1, toughness: 0.0, knockback_resistance: 0.0, max_damage: 55 }), // leather_helmet
+    (1069, ArmorInfo { inventory_slot: 38, defense: 3, toughness: 0.0, knockback_resistance: 0.0, max_damage: 80 }), // leather_chestplate
+    (1070, ArmorInfo { inventory_slot: 37, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 75 }), // leather_leggings
+    (1071, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0, max_damage: 65 }), // leather_boots
+    (1072, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 121 }), // copper_helmet
+    (1073, ArmorInfo { inventory_slot: 38, defense: 4, toughness: 0.0, knockback_resistance: 0.0, max_damage: 176 }), // copper_chestplate
+    (1074, ArmorInfo { inventory_slot: 37, defense: 3, toughness: 0.0, knockback_resistance: 0.0, max_damage: 165 }), // copper_leggings
+    (1075, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0, max_damage: 143 }), // copper_boots
+    (1076, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 165 }), // chainmail_helmet
+    (1077, ArmorInfo { inventory_slot: 38, defense: 5, toughness: 0.0, knockback_resistance: 0.0, max_damage: 240 }), // chainmail_chestplate
+    (1078, ArmorInfo { inventory_slot: 37, defense: 4, toughness: 0.0, knockback_resistance: 0.0, max_damage: 225 }), // chainmail_leggings
+    (1079, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0, max_damage: 195 }), // chainmail_boots
+    (1080, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 165 }), // iron_helmet
+    (1081, ArmorInfo { inventory_slot: 38, defense: 6, toughness: 0.0, knockback_resistance: 0.0, max_damage: 240 }), // iron_chestplate
+    (1082, ArmorInfo { inventory_slot: 37, defense: 5, toughness: 0.0, knockback_resistance: 0.0, max_damage: 225 }), // iron_leggings
+    (1083, ArmorInfo { inventory_slot: 36, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 195 }), // iron_boots
+    (1084, ArmorInfo { inventory_slot: 39, defense: 3, toughness: 2.0, knockback_resistance: 0.0, max_damage: 363 }), // diamond_helmet
+    (1085, ArmorInfo { inventory_slot: 38, defense: 8, toughness: 2.0, knockback_resistance: 0.0, max_damage: 528 }), // diamond_chestplate
+    (1086, ArmorInfo { inventory_slot: 37, defense: 6, toughness: 2.0, knockback_resistance: 0.0, max_damage: 495 }), // diamond_leggings
+    (1087, ArmorInfo { inventory_slot: 36, defense: 3, toughness: 2.0, knockback_resistance: 0.0, max_damage: 429 }), // diamond_boots
+    (1088, ArmorInfo { inventory_slot: 39, defense: 2, toughness: 0.0, knockback_resistance: 0.0, max_damage: 77 }), // golden_helmet
+    (1089, ArmorInfo { inventory_slot: 38, defense: 5, toughness: 0.0, knockback_resistance: 0.0, max_damage: 112 }), // golden_chestplate
+    (1090, ArmorInfo { inventory_slot: 37, defense: 3, toughness: 0.0, knockback_resistance: 0.0, max_damage: 105 }), // golden_leggings
+    (1091, ArmorInfo { inventory_slot: 36, defense: 1, toughness: 0.0, knockback_resistance: 0.0, max_damage: 91 }), // golden_boots
+    (1092, ArmorInfo { inventory_slot: 39, defense: 3, toughness: 3.0, knockback_resistance: 0.1, max_damage: 407 }), // netherite_helmet
+    (1093, ArmorInfo { inventory_slot: 38, defense: 8, toughness: 3.0, knockback_resistance: 0.1, max_damage: 592 }), // netherite_chestplate
+    (1094, ArmorInfo { inventory_slot: 37, defense: 6, toughness: 3.0, knockback_resistance: 0.1, max_damage: 555 }), // netherite_leggings
+    (1095, ArmorInfo { inventory_slot: 36, defense: 3, toughness: 3.0, knockback_resistance: 0.1, max_damage: 481 }), // netherite_boots
+    (1384, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0, max_damage: 0 }), // skeleton_skull
+    (1386, ArmorInfo { inventory_slot: 39, defense: 0, toughness: 0.0, knockback_resistance: 0.0, max_damage: 0 }), // player_head
 ];
 
 /// Which inventory armor slot this item may occupy, if any.
@@ -70,6 +72,28 @@ pub fn total_armor(equipped: &[crate::inventory::Stack]) -> (f32, f32, f32) {
     out
 }
 
+/// `LivingEntity#doHurtEquipment`: apply durability damage to the four
+/// equipped armor slots. Returns inventory slots whose item broke.
+/// `durability_damage = max(1, floor(damage/4))` per slot.
+pub fn hurt_armor(equipped: &mut [crate::inventory::Stack], damage: f32) -> Vec<usize> {
+    if damage <= 0.0 {
+        return Vec::new();
+    }
+    let durability_damage = (damage / 4.0f32).floor().max(1.0) as u32;
+    let mut broken = Vec::new();
+    for (index, stack) in equipped.iter_mut().take(4).enumerate() {
+        let Some(item) = stack.item else { continue };
+        let Some(info) = armor_info(item) else { continue };
+        if info.max_damage == 0 { continue };
+        stack.damage = stack.damage.saturating_add(durability_damage);
+        if stack.damage >= info.max_damage {
+            *stack = crate::inventory::Stack::EMPTY;
+            broken.push(index);
+        }
+    }
+    broken
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,10 +103,32 @@ mod tests {
         let ids = crate::items::item_registry();
         let helmet = ids.id_of("diamond_helmet").unwrap() as u32;
         let boots = ids.id_of("diamond_boots").unwrap() as u32;
+        let chest = ids.id_of("diamond_chestplate").unwrap() as u32;
         assert_eq!(armor_slot(helmet), Some(39));
         assert_eq!(armor_slot(boots), Some(36));
         assert_eq!(armor_info(helmet).unwrap().defense, 3);
         assert_eq!(armor_info(helmet).unwrap().toughness, 2.0);
+        assert_eq!(armor_info(chest).unwrap().max_damage, 33 * 16);
         assert_eq!(armor_slot(ids.id_of("dirt").unwrap() as u32), None);
+    }
+
+    #[test]
+    fn hurt_armor_damages_each_slot_and_breaks_at_max() {
+        let ids = crate::items::item_registry();
+        let chest = ids.id_of("diamond_chestplate").unwrap() as u32;
+        let helmet = ids.id_of("diamond_helmet").unwrap() as u32;
+        let mut eq = [
+            crate::inventory::Stack::EMPTY,
+            crate::inventory::Stack::EMPTY,
+            crate::inventory::Stack::of(chest, 1),
+            crate::inventory::Stack::of(helmet, 1),
+        ];
+        let broken = hurt_armor(&mut eq, 8.0); // max(1, 8/4) = 2
+        assert!(broken.is_empty());
+        assert_eq!(eq[2].damage, 2);
+        assert_eq!(eq[3].damage, 2);
+        let broken = hurt_armor(&mut eq, 4000.0); // 1000 > 528/363
+        assert_eq!(broken, vec![2, 3]);
+        assert!(eq[2].is_empty() && eq[3].is_empty());
     }
 }
