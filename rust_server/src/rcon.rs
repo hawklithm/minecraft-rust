@@ -14,13 +14,18 @@ use tokio::net::{TcpListener, TcpStream};
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn trace_event(enabled: bool, connection_id: u64, started: Instant, stage: &str, detail: &str) {
-    if enabled {
+    // R07.0: always surface a stage that took >=1 s even with TRACE off. Normal
+    // RCON stages are <20 ms, so this adds no logging cost on the hot path and
+    // lets a field timeout be diagnosed without enabling TRACE (which itself
+    // perturbs scheduling). This is observation only — no behavior change.
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if enabled || elapsed_ms >= 1000.0 {
         eprintln!(
             "RCON_TRACE pid={} connection_id={} thread={:?} elapsed_ms={} stage={} {}",
             std::process::id(),
             connection_id,
             std::thread::current().id(),
-            started.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms,
             stage,
             detail
         );

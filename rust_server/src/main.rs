@@ -302,6 +302,22 @@ async fn main() {
         .await
         .expect("bind game port");
     println!("Preparing spawn area");
+    // R07.0: the log used to be printed without actually preparing the spawn
+    // region. The first login therefore generated 5x5 chunks while holding
+    // `world.lock()`, after the first CHUNK_BATCH_FINISHED had already told
+    // clients/probes that join was complete. A concurrent RCON `respawn`
+    // blocked on that lock for 9.8 s and exceeded the 10 s response deadline.
+    // Do the work here, before any listener accepts a connection, which is
+    // what vanilla's "Preparing spawn area" startup phase actually means.
+    let spawn_prep_started = std::time::Instant::now();
+    {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+    }
+    let spawn_prep_ms = spawn_prep_started.elapsed().as_secs_f64() * 1000.0;
+    if spawn_prep_ms >= 1000.0 {
+        eprintln!("SPAWN_PREP_SLOW pid={} elapsed_ms={}", std::process::id(), spawn_prep_ms);
+    }
     let elapsed = start.elapsed();
     println!(
         "Done ({:.3}s)! For help, type \"help\"",
@@ -309,7 +325,27 @@ async fn main() {
     );
     tokio::spawn(run_game_listener(listener, state.clone()));
     if state.properties.get("enable-rcon").map(|v| v == "true").unwrap_or(false) {
-        tokio::spawn(rcon::serve_rcon(state.clone()));
+        // R07.0: vanilla 26.3 runs RCON on a dedicated OS thread — both
+        // `RconThread` (listener) and `RconClient` (per connection) extend
+        // `GenericThread`, with a blocking listener independent of the game
+        // and network threads (`RconThread.create/run`, `RconClient.run`).
+        // Our previous `tokio::spawn` put RCON on the same multi-thread worker
+        // pool as the 20 TPS game tick and player worldgen; under sustained
+        // load the AUTH response could be starved for seconds, surfacing as
+        // the full-run `response_header` timeouts. Give RCON its own thread +
+        // runtime so management traffic is isolated from simulation ticks.
+        // Protocol semantics are unchanged (same serve_rcon/handle_client).
+        let rcon_state = state.clone();
+        std::thread::Builder::new()
+            .name("RCON Listener".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build dedicated RCON runtime");
+                rt.block_on(rcon::serve_rcon(rcon_state));
+            })
+            .expect("spawn RCON listener thread");
     }
     if state.properties.get("enable-query").map(|v| v == "true").unwrap_or(false) {
         tokio::spawn(query::serve_query(state.clone()));

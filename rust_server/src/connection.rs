@@ -1484,6 +1484,20 @@ async fn configuration_stage(
                         encode_player_info_update(&[(0x0102_0304u64, 0x0506_0708u64, &profile, data, None)]);
                     let _ = conn.write_packet_plain(CB_PLAYER_INFO_UPDATE, &payload).await;
                 }
+                // R07.0: the player's inventory/state must exist *before* the
+                // chunk batch is streamed. Probes (and vanilla clients) treat
+                // CHUNK_BATCH_FINISHED as the join-ready signal and immediately
+                // issue RCON commands (gamerule/hurt/respawn) that operate on
+                // `world.inventories`. Previously `join_inventory` ran only
+                // *after* send_chunk_batch, so a fast RCON command could land
+                // in the window where `inventories` was still empty and get
+                // "No player is online" under load. Creating it early is
+                // idempotent — the restored-inventory block below reuses it.
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.register_player_name(player_key, player_name);
+                    world.join_inventory(player_key);
+                }
                 let _ = send_chunk_batch(conn, &state).await;
                 // P2 (E64): seed the tracked view with the two initial batches.
                 sent_chunks = crate::chunk_streaming::view_for(
@@ -2887,11 +2901,16 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
         ID_LEVEL_CHUNK_WITH_LIGHT,
     };
-    conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
+    // R07.0: prepare *all* initial payloads before emitting the first
+    // CHUNK_BATCH_FINISHED. Clients/probes use that packet as the join-ready
+    // signal and immediately issue RCON commands; previously the 5x5 spawn
+    // region and biome payloads were still generated under `world.lock()`
+    // after that signal, blocking `respawn`/`gamerule` for 9-10 s. Packet
+    // order and bytes are unchanged — only the readiness point moves.
     // S1 (E55): the chunk comes from the shared live world so dig/place edits
     // made by later connections see the same blocks. First generation is the
     // pinned worldgen (seed 42) — initial wire bytes unchanged.
-    let payload = {
+    let center_payload = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         // E104: the overlay switch lives in `chunk_payload`; the NBT needs the
         // chunk itself, so it stays here.
@@ -2904,11 +2923,6 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
             chunk.level_chunk_payload_with(|x, y, z| overlay.get(&(x, y, z)).copied())
         }
     };
-    conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &payload).await?;
-    let mut finished = Vec::new();
-    p::write_varint(&mut finished, 1); // one chunk in this batch
-    conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
-
     // S3 (E57): the surrounding spawn region, one batch.
     let region: Vec<Vec<u8>> = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2918,6 +2932,20 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
             .map(|(cx, cz)| chunk_payload(&mut world, cx, cz))
             .collect()
     };
+    // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla sends
+    // biome data alongside the initial chunk load).
+    let biomes = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        chunks_biomes_payload(&mut world, &keys)
+    };
+
+    conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
+    conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &center_payload).await?;
+    let mut finished = Vec::new();
+    p::write_varint(&mut finished, 1); // one chunk in this batch
+    conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
+
     if !region.is_empty() {
         conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
         for payload in &region {
@@ -2927,13 +2955,6 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
         p::write_varint(&mut finished, region.len() as u32);
         conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
     }
-    // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla sends
-    // biome data alongside the initial chunk load).
-    let biomes = {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
-        chunks_biomes_payload(&mut world, &keys)
-    };
     conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
         .await?;
     Ok(())
@@ -4045,6 +4066,21 @@ async fn disconnect_encrypted(
 /// Dispatch a console command (replicates the RCON/management/console command
 /// surface for the most observable commands).
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
+    // R07.0: low-disturbance timing — only surfaces a command that itself took
+    // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
+    // `response_header` timeout originates inside run_command (e.g. waiting on
+    // world.lock) without enabling TRACE or changing behavior.
+    struct CmdTiming(std::time::Instant, String);
+    impl Drop for CmdTiming {
+        fn drop(&mut self) {
+            let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+            if ms >= 1000.0 {
+                eprintln!("RCON_CMD_SLOW pid={} cmd={} elapsed_ms={}",
+                          std::process::id(), self.1, ms);
+            }
+        }
+    }
+    let _cmd_timing = CmdTiming(std::time::Instant::now(), cmd.to_string());
     let mut parts: Vec<&str> = cmd.trim().split_whitespace().collect();
     let head = parts.first().copied().unwrap_or("");
     match head {

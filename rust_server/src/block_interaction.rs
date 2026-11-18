@@ -3624,9 +3624,20 @@ impl BlockWorld {
         if self.storage.is_none() || self.dirty_chunks.is_empty() {
             return false;
         }
+        // R07.0: `None` used to mean "save immediately on the first tick with
+        // dirty chunks". Login generates the 5x5 spawn region, so the very
+        // first play tick synchronously wrote the whole world while holding
+        // `world.lock()` — stalling concurrent RCON commands (gamerule/hurt/
+        // respawn) for 4-9 s and causing the full-run AUTH/command timeouts.
+        // Vanilla's first `autosave()` is also one full `autosavePeriod`
+        // (6000 ticks = 300 s) after start, never at t=0. Seed the baseline
+        // and return false instead; an explicit `stop`/`save` still persists.
         let due = match self.last_save {
             Some(last) => now.duration_since(last).as_secs() >= 300,
-            None => true,
+            None => {
+                self.last_save = Some(now);
+                false
+            }
         };
         if !due {
             return false;
