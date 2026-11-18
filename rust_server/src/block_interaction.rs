@@ -1225,13 +1225,21 @@ impl BlockWorld {
             self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0)),
             self.player_rot.get(&key).map(|(yaw, _)| *yaw).unwrap_or(0.0),
         );
+        // R04.4: defense comes from the four equipped armor slots (36..39),
+        // not a hardcoded zero. Vanilla LivingEntity#getArmorValue sums them.
+        let (armor, armor_toughness, knockback_resistance) = {
+            let inv = self.inventories.get(&key);
+            let equipped: Vec<crate::inventory::Stack> =
+                (36..=39).map(|i| inv.map(|v| v.slot(i)).unwrap_or(crate::inventory::Stack::EMPTY)).collect();
+            crate::armor_data::total_armor(&equipped)
+        };
         let ctx = crate::damage::DamageContext {
             pos,
             on_ground: true,
-            armor: 0.0,
-            armor_toughness: 0.0,
+            armor,
+            armor_toughness,
             resistance: None,
-            knockback_resistance: 0.0,
+            knockback_resistance: knockback_resistance as f64,
             velocity: (0.0, 0.0, 0.0),
             yaw,
         };
@@ -6217,27 +6225,34 @@ mod tests {
     }
 
     #[test]
-    fn r02_armor_slots_accept_nothing_and_clone_needs_creative() {
+    fn r02_armor_slots_accept_matching_gear_and_clone_needs_creative() {
         let mut world = BlockWorld::new(4248);
         let key = 17;
         let helmet = pm_item("diamond_helmet");
         world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(helmet, 1));
         let c = pm_click(&world, key, 36, 0, crate::containers::INPUT_PICKUP);
         world.click_player_menu(key, &c).expect("decodes");
-        // Armor storage is not modelled yet: placing must be refused, the
-        // cursor keeps the item (no loss, no dup).
+        // R04.4: the matching armor slot accepts the helmet now.
         let c = pm_click(&world, key, 5, 0, crate::containers::INPUT_PICKUP);
         let outcome = world.click_player_menu(key, &c).expect("decodes");
-        assert!(!outcome.applied);
-        assert_eq!(outcome.carried, crate::inventory::Stack::of(helmet, 1));
+        assert!(outcome.applied);
+        assert!(outcome.carried.is_empty());
+        assert_eq!(world.inventories[&key].slot(39), crate::inventory::Stack::of(helmet, 1));
         assert_eq!(pm_total(&world, key), 1);
+
+        // A wrong-type item is still refused with no loss or dup.
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(pm_item("dirt"), 1));
+        let c = pm_click(&world, key, 37, 0, crate::containers::INPUT_PICKUP);
+        world.click_player_menu(key, &c).expect("decodes");
+        let c = pm_click(&world, key, 6, 0, crate::containers::INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &c).expect("decodes");
+        assert!(!outcome.applied, "dirt is not chest armor");
 
         // CLONE without the creative ability is inert.
         let mut click = pm_click(&world, key, 36, 0, crate::containers::INPUT_CLONE);
         click.carried = crate::inventory::Stack::EMPTY;
         let outcome = world.click_player_menu(key, &click).expect("decodes");
         assert!(!outcome.applied);
-        assert_eq!(outcome.carried, crate::inventory::Stack::of(helmet, 1));
     }
 
     #[test]
@@ -7090,6 +7105,49 @@ mod tests {
         assert_eq!(drop.item, pm_item("bucket"));
         assert_eq!(drop.count, 1);
         assert_eq!(world.take_item_spawns().len(), 1, "the drop is broadcast");
+    }
+
+    // ---- R04.4: armor slots ---------------------------------------------
+
+    #[test]
+    fn r044_armor_menu_slot_maps_to_inventory_slot() {
+        use crate::containers::*;
+        assert_eq!(player_menu_inventory_slot(PLAYER_ARMOR_SLOT_START), Some(39)); // helmet
+        assert_eq!(player_menu_inventory_slot(6), Some(38)); // chest
+        assert_eq!(player_menu_inventory_slot(7), Some(37)); // legs
+        assert_eq!(player_menu_inventory_slot(8), Some(36)); // boots
+        assert_eq!(player_menu_inventory_slot(9), Some(9)); // main starts after armor
+        assert_eq!(player_menu_slot_of_inventory(39), Some(5));
+        assert_eq!(player_menu_slot_of_inventory(36), Some(8));
+        for menu in 5..9 {
+            let inv = player_menu_inventory_slot(menu).unwrap();
+            assert_eq!(player_menu_slot_of_inventory(inv), Some(menu));
+        }
+    }
+
+    #[test]
+    fn r044_equipped_armor_reduces_damage() {
+        let mut world = BlockWorld::new(4350);
+        let key = 95;
+        world.join_vitals(key);
+        world.join_inventory(key);
+        let source = crate::damage::DamageSource::generic(None);
+        let bare = world
+            .hurt_player(key, 10.0, &source)
+            .map(|o| o.health_lost)
+            .unwrap_or(0.0);
+        world.vitals.get_mut(&key).unwrap().health = 20.0;
+        // Diamond chestplate (8 defense, 2 toughness) in inventory slot 38.
+        let chest = pm_item("diamond_chestplate");
+        world.inventories.get_mut(&key).unwrap().set_slot(38, crate::inventory::Stack::of(chest, 1));
+        let armored = world
+            .hurt_player(key, 10.0, &source)
+            .map(|o| o.health_lost)
+            .unwrap_or(0.0);
+        assert!(
+            armored < bare,
+            "armor must reduce damage taken (bare {bare}, armored {armored})"
+        );
     }
 
     // ---- R04.3a: stonecutter menu ---------------------------------------
@@ -9497,7 +9555,10 @@ impl crate::containers::SlotAccess for CraftingMenuView<'_> {
             return self.session.grid(i);
         }
         if self.layout.is_armor(menu_slot) {
-            return crate::inventory::Stack::EMPTY;
+            // R04.4: the armor slots are real inventory slots 39..36.
+            return crate::containers::player_menu_inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY);
         }
         self.layout
             .inventory_slot(menu_slot)
@@ -9516,6 +9577,12 @@ impl crate::containers::SlotAccess for CraftingMenuView<'_> {
             return;
         }
         if self.layout.is_armor(menu_slot) {
+            // Only the item that fits this exact equipment slot may be placed.
+            if let Some(inv_slot) = crate::containers::player_menu_inventory_slot(menu_slot) {
+                if stack.item.and_then(crate::armor_data::armor_slot) == Some(inv_slot) {
+                    self.inv.set_slot(inv_slot, stack);
+                }
+            }
             return;
         }
         if let Some(i) = self.layout.inventory_slot(menu_slot) {
@@ -9527,12 +9594,19 @@ impl crate::containers::SlotAccess for CraftingMenuView<'_> {
         if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() {
             return false;
         }
-        // `ResultSlot#mayPlace` = false, and armor is not modelled yet.
-        !self.is_result_slot(menu_slot) && !self.layout.is_armor(menu_slot)
+        if self.is_result_slot(menu_slot) {
+            return false;
+        }
+        if self.layout.is_armor(menu_slot) {
+            return crate::containers::player_menu_inventory_slot(menu_slot)
+                .and_then(|inv_slot| stack.item.and_then(crate::armor_data::armor_slot).map(|s| s == inv_slot))
+                .unwrap_or(false);
+        }
+        true
     }
 
     fn may_pickup(&self, menu_slot: i16) -> bool {
-        if menu_slot < 0 || menu_slot >= self.slot_count() || self.layout.is_armor(menu_slot) {
+        if menu_slot < 0 || menu_slot >= self.slot_count() {
             return false;
         }
         if self.is_result_slot(menu_slot) {

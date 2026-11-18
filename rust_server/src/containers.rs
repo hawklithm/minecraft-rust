@@ -250,9 +250,11 @@ pub const PLAYER_RESULT_SLOT: i16 = 0;
 /// `InventoryMenu.CRAFT_SLOT_START..CRAFT_SLOT_END`.
 pub const PLAYER_CRAFT_SLOT_START: i16 = 1;
 pub const PLAYER_CRAFT_SLOT_END: i16 = 5;
-/// `InventoryMenu.ARMOR_SLOT_START..ARMOR_SLOT_END` (helmet, chest, legs, boots).
+/// `PLAYER_ARMOR_SLOT_START..PLAYER_ARMOR_SLOT_END` (helmet, chest, legs, boots).
+/// Menu slot m maps to inventory slot `ARMOR_MENU_INV_SUM - m` (helmet 5 -> 39).
 pub const PLAYER_ARMOR_SLOT_START: i16 = 5;
 pub const PLAYER_ARMOR_SLOT_END: i16 = 9;
+pub const ARMOR_MENU_INV_SUM: i16 = 44;
 /// `InventoryMenu.INV_SLOT_START..INV_SLOT_END` (main inventory 9..35).
 pub const PLAYER_INV_SLOT_START: i16 = 9;
 pub const PLAYER_INV_SLOT_END: i16 = 36;
@@ -263,9 +265,11 @@ pub const PLAYER_USE_ROW_SLOT_END: i16 = 45;
 pub const PLAYER_OFFHAND_SLOT: i16 = 45;
 
 /// Menu slot → inventory slot for the player menu's 36+offhand section
-/// (`InventoryMenu`); `None` for result/grid/armor slots.
+/// (`InventoryMenu`); `None` for result/grid slots. Armor menu 5..8 maps to
+/// inventory 39..36 (helmet=39, chest=38, legs=37, boots=36).
 pub fn player_menu_inventory_slot(menu_slot: i16) -> Option<usize> {
     match menu_slot {
+        PLAYER_ARMOR_SLOT_START..=8 => Some((ARMOR_MENU_INV_SUM - menu_slot) as usize),
         PLAYER_INV_SLOT_START..=35 => Some(menu_slot as usize),
         PLAYER_USE_ROW_SLOT_START..=44 => Some((menu_slot - PLAYER_USE_ROW_SLOT_START) as usize),
         PLAYER_OFFHAND_SLOT => Some(crate::inventory::SLOT_OFFHAND),
@@ -276,6 +280,7 @@ pub fn player_menu_inventory_slot(menu_slot: i16) -> Option<usize> {
 /// Inventory slot → menu slot for the player menu (`InventoryMenu`).
 pub fn player_menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
     match inv_slot {
+        36..=39 => Some(ARMOR_MENU_INV_SUM - inv_slot as i16),
         9..=35 => Some(inv_slot as i16),
         0..=8 => Some(PLAYER_USE_ROW_SLOT_START + inv_slot as i16),
         crate::inventory::SLOT_OFFHAND => Some(PLAYER_OFFHAND_SLOT),
