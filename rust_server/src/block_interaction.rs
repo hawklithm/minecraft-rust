@@ -833,6 +833,10 @@ pub struct BlockWorld {
     /// E66: item entities on the ground that a player can still pick
 /// up.
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
+    /// R04.2d1: live `ExperienceOrb` entities (vanilla `ExperienceOrb`), id -> orb.
+    pub xp_orbs: std::collections::BTreeMap<u32, crate::xp_orb::ExperienceOrb>,
+    /// `Player.takeXpDelay` — an orb can only be collected every 2 ticks.
+    pub player_take_xp_delay: std::collections::BTreeMap<u64, u32>,
     /// E66: wall clock of the last global pickup
 /// pass (20 Hz gate).
 /// last_pickup_tick: Option<std::time::Instant>,
@@ -867,6 +871,9 @@ pub struct BlockWorld {
     last_world_tick: Option<std::time::Instant>,
     /// E76: deterministic RNG state for the weather re-roll.
     weather_seed: u64,
+    /// R04.2d1: orb RNG (merge group ids / spawn impulse), derived from the
+    /// world seed exactly like `Level.random`.
+    orb_seed: u64,
     /// E159: per-Level `soundSeedGenerator` stream for ordinary playSound calls.
     sound_seed_generator: crate::sound_particle::SoundSeedGenerator,
     /// E76: an immediate `set_time` after `/time set|add`.
@@ -1005,6 +1012,8 @@ impl BlockWorld {
             last_save: None,
             inventories: std::collections::BTreeMap::new(),
             dropped_items: std::collections::BTreeMap::new(),
+            xp_orbs: std::collections::BTreeMap::new(),
+            player_take_xp_delay: std::collections::BTreeMap::new(),
             last_pickup_tick: None,
             menus: std::collections::BTreeMap::new(),
             next_container_id: 1,
@@ -1019,6 +1028,7 @@ impl BlockWorld {
             pending_game_events: Vec::new(),
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
+            orb_seed: seed ^ 0x0B5E_55ED_1234_5678,
             sound_seed_generator: crate::sound_particle::SoundSeedGenerator::new(),
             time_update_pending: false,
             session_counters: crate::session::SessionCounters::new(),
@@ -1283,6 +1293,9 @@ impl BlockWorld {
             // E77: every player gets one FoodData#tick per world tick.
             self.tick_all_food();
             self.tick_all_furnaces();
+            // R04.2d1: `ServerLevel.tick` also ticks every experience orb
+            // (motion, merge scan, pickup) on the same 20 Hz step.
+            self.tick_xp_orbs();
             let mut seed = self.weather_seed;
             let events = self.weather.tick(|bound| {
                 (((seed >> 33) as i32).unsigned_abs() % bound.max(1) as u32) as i32
@@ -1840,6 +1853,11 @@ impl BlockWorld {
             crate::containers::ClickVerdict::Reject(_) => return None,
             crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
         };
+        let output_before = self
+            .furnaces
+            .get(&fkey)
+            .map(|f| f.output)
+            .unwrap_or(crate::inventory::Stack::EMPTY);
         let (updates, dropped, applied) = {
             // R04.2c: the stove is a world block entity at `menu.pos`. Two
             // players opening the same position mutate this one runtime.
@@ -1873,6 +1891,31 @@ impl BlockWorld {
             }
         }
         self.spawn_menu_drops(key, &dropped);
+        // R04.2d1: `FurnaceResultSlot.onTake` -> `awardUsedRecipesAndPopExperience`.
+        // The result slot rejects `mayPlace`, so any shrink is a take (pickup,
+        // shift-move or quick-craft alike) and vanilla settles the whole
+        // `RecipesUsed` map exactly once per take event.
+        let output_after = self
+            .furnaces
+            .get(&fkey)
+            .map(|f| f.output)
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        if output_after.count < output_before.count || output_after.item != output_before.item {
+            let mut rolls = Vec::with_capacity(8);
+            for _ in 0..8 {
+                rolls.push(self.next_orb_random() as f32 / u32::MAX as f32);
+            }
+            let mut it = rolls.into_iter();
+            let award = self
+                .furnaces
+                .get_mut(&fkey)
+                .map(|f| f.award_used_recipes(|| it.next().unwrap_or(0.5)))
+                .unwrap_or_default();
+            if award.experience > 0 {
+                let at = self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0));
+                self.award_experience_at(at, award.experience);
+            }
+        }
         let state_id = self
             .menus
             .get(&key)
@@ -5352,6 +5395,17 @@ impl BlockWorld {
         id
     }
 
+    /// `Level#getRandom().nextInt/nextFloat` source for experience orbs.
+    /// xorshift64* keeps it cheap, deterministic per world seed and
+    /// independent from the weather/spawn RNGs.
+    pub fn next_orb_random(&mut self) -> u32 {
+        self.orb_seed ^= self.orb_seed >> 12;
+        self.orb_seed ^= self.orb_seed << 25;
+        self.orb_seed ^= self.orb_seed >> 27;
+        let next = self.orb_seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (next >> 32) as u32
+    }
+
 /// E83: blocks affected by gravity (reduced `FallingBlock` family).
 pub fn is_gravity_block(name: &str) -> bool {
     matches!(
@@ -6990,7 +7044,7 @@ mod tests {
         a.burn_duration = 1600;
         a.cook_progress = 45;
         a.cook_total_time = 200;
-        a.experience = 0.7;
+        a.recipes_used.insert("minecraft:iron_ingot_from_smelting_raw_iron", 1);
         let mut b = crate::furnace::FurnaceRuntime::new(crate::furnace::BLASTING);
         b.fuel = crate::inventory::Stack::of(pm_item("coal"), 2);
         let entries = vec![

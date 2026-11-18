@@ -87,6 +87,7 @@ def main():
             cooking.append((
                 COOKING_KINDS[typ], group, ids[rid], count,
                 int(d.get("cookingtime", 200)), float(d.get("experience", 0.0)),
+                "minecraft:" + n.rsplit("/", 1)[-1][:-len(".json")],
             ))
             continue
 
@@ -164,8 +165,8 @@ def main():
     for groups, rid, count in shapeless:
         shapeless_rows.append(([intern(g) for g in groups], rid, count))
     cooking_rows = []
-    for kind, group, rid, count, time, xp in cooking:
-        cooking_rows.append((kind, intern(group), rid, count, time, xp))
+    for kind, group, rid, count, time, xp, recipe_id in cooking:
+        cooking_rows.append((kind, intern(group), rid, count, time, xp, recipe_id))
 
     # -------------------------------------------------------------- emit ---
     lines = [
@@ -204,11 +205,13 @@ def main():
               "#[derive(Debug, Clone, Copy)]", "pub struct CookingRecipe {",
               "    pub kind: u8,", "    pub ingredient: u16,",
               "    pub result: u32,", "    pub count: u32,",
-              "    pub cooking_time: u32,", "    pub experience: f32,", "}",
+              "    pub cooking_time: u32,", "    pub experience: f32,",
+              "    /// Registry id from the recipe file name, used by",
+              "    /// `AbstractFurnaceBlockEntity#RecipesUsed`.", "    pub id: &'static str,", "}",
               "pub static COOKING: &[CookingRecipe] = &["]
-    for kind, group, rid, count, time, xp in cooking_rows:
-        lines.append("    CookingRecipe { kind: %d, ingredient: %d, result: %d, count: %d, cooking_time: %d, experience: %s },"
-                     % (kind, group, rid, count, time, repr(xp)))
+    for kind, group, rid, count, time, xp, recipe_id in cooking_rows:
+        lines.append("    CookingRecipe { kind: %d, ingredient: %d, result: %d, count: %d, cooking_time: %d, experience: %s, id: %s },"
+                     % (kind, group, rid, count, time, repr(xp), json.dumps(recipe_id)))
     lines += ["];", "",
               "/// `CookingFuel` 组件的有界子集（26.3 把燃料值做成 datapack 组件，",
               "/// 这里取原版常见值；(item_id, burn_ticks)）。",

@@ -4661,7 +4661,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 f.kind, name(f.input), f.input.count,
                                 name(f.fuel), f.fuel.count,
                                 name(f.output), f.output.count,
-                                f.burn_time, f.cook_progress, f.experience
+                                f.burn_time, f.cook_progress, f.pending_experience()
                             ));
                         }
                     }

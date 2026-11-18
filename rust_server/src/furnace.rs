@@ -12,9 +12,12 @@
 //! - `ClientboundContainerSetDataPacket`（CB 20）=
 //!   `[u8 containerId][u16 property][u16 value]`；熔炉 property 0 = 火焰、
 //!   1 = 最大燃烧时长、2 = 进度、3 = 总时长。
+//! - `AbstractFurnaceBlockEntity#awardUsedRecipesAndPopExperience` +
+//!   `createExperience`（R04.2d1）：取出产物时按 `RecipesUsed` 的每条计数
+//!   乘配方 experience 结算成真实 `ExperienceOrb`（整数部分 + 小数概率进位）。
 //!
-//! 边界：没有真正的方块实体菜单交互（用 RCON 调试面驱动），没有配方书、
-//! 没有经验球实体（经验只累计在运行时里）、没有燃料的容器桶返还。
+//! 边界：没有配方书、没有燃料的容器桶以外的 remainder；经验球实体由
+//! `xp_orb.rs` 承载。
 
 use crate::crafting_data::{CELL_SETS, COOKING, FUELS};
 use crate::inventory::Stack;
@@ -104,12 +107,25 @@ pub struct FurnaceRuntime {
     /// 当前燃料的总时长（CB 20 property 1）。
     pub burn_duration: u32,
     pub cook_progress: u32,
-    /// 尚未领取的经验。
-    pub experience: f32,
+    /// `AbstractFurnaceBlockEntity.recipesUsed`: recipe id -> produced count.
+    /// Vanilla awards experience from this map when the result is taken.
+    pub recipes_used: std::collections::BTreeMap<&'static str, u32>,
+    /// Pre-R04.2d sidecars only stored an aggregated float; keep it so an old
+    /// world does not silently lose experience (migrated on first take).
+    pub legacy_experience: f32,
     /// `AbstractFurnaceMenu.cookingTotalTime`: the total of the recipe being
     /// cooked. It is a field, not derived from the input, so the client keeps
     /// seeing it after the last ingredient is consumed.
     pub cook_total_time: u32,
+}
+
+/// `AbstractFurnaceBlockEntity#getRecipesToAwardAndPopExperience` 的返回值。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FurnaceAward {
+    /// Recipe ids handed to `player.awardRecipes` (`minecraft:*`).
+    pub recipes: Vec<&'static str>,
+    /// Experience points to spawn as orbs at the player's position.
+    pub experience: i32,
 }
 
 impl FurnaceRuntime {
@@ -122,7 +138,8 @@ impl FurnaceRuntime {
             burn_time: 0,
             burn_duration: 0,
             cook_progress: 0,
-            experience: 0.0,
+            recipes_used: std::collections::BTreeMap::new(),
+            legacy_experience: 0.0,
             cook_total_time: 0,
         }
     }
@@ -213,7 +230,9 @@ impl FurnaceRuntime {
                         recipe.count + self.output.count,
                     );
                     self.output = produced;
-                    self.experience += recipe.experience;
+                    // `AbstractFurnaceBlockEntity` L333:
+                    // `this.recipesUsed.addTo(recipe, 1)`.
+                    *self.recipes_used.entry(recipe.id).or_insert(0) += 1;
                     self.cook_progress = 0;
                     event.produced = true;
                 }
@@ -230,11 +249,55 @@ impl FurnaceRuntime {
         event
     }
 
-    /// 领取累计经验（原版 `AbstractFurnaceBlockEntity#createExperience`）。
-    pub fn take_experience(&mut self) -> f32 {
-        let total = self.experience;
-        self.experience = 0.0;
-        total
+    /// `AbstractFurnaceBlockEntity#awardUsedRecipesAndPopExperience`.
+    ///
+    /// Vanilla walks `recipesUsed`, awards every referenced recipe to the
+    /// player, and pops `floor(count * experience)` plus one extra when
+    /// `frac(count * experience)` beats `level.random.nextFloat()`.
+    /// `next_float` supplies that roll so tests stay deterministic; the caller
+    /// turns the returned points into real `ExperienceOrb`s.
+    pub fn award_used_recipes(&mut self, mut next_float: impl FnMut() -> f32) -> FurnaceAward {
+        let mut award = FurnaceAward::default();
+        let used = std::mem::take(&mut self.recipes_used);
+        for (id, count) in used {
+            let experience = COOKING
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.experience)
+                .unwrap_or(0.0);
+            award.recipes.push(id);
+            let scaled = count as f32 * experience;
+            let mut points = scaled.floor() as i32;
+            let fraction = scaled - scaled.floor();
+            if fraction != 0.0 && next_float() < fraction {
+                points += 1;
+            }
+            award.experience += points;
+        }
+        // Legacy aggregated experience from a pre-R04.2d sidecar.
+        if self.legacy_experience > 0.0 {
+            let points = self.legacy_experience.floor() as i32;
+            self.legacy_experience = 0.0;
+            award.experience += points;
+        }
+        award
+    }
+
+    /// Diagnostic view of the experience still owed (RCON dump / tests).
+    pub fn pending_experience(&self) -> f32 {
+        let from_recipes: f32 = self
+            .recipes_used
+            .iter()
+            .map(|(id, count)| {
+                let experience = COOKING
+                    .iter()
+                    .find(|r| r.id == *id)
+                    .map(|r| r.experience)
+                    .unwrap_or(0.0);
+                *count as f32 * experience
+            })
+            .sum();
+        from_recipes + self.legacy_experience
     }
 
     /// CB 20 的四个属性：火焰剩余、最大燃烧、进度、总时长。
@@ -297,9 +360,13 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 "speed_multiplier",
                 if rt.kind == SMELTING { 1.0 } else { 2.0 },
             );
-            // Vanilla tracks this through `RecipesUsed`; our runtime keeps an
-            // accumulated float, stored here under a project-specific key.
-            c.put_float("Experience", rt.experience);
+            // `AbstractFurnaceBlockEntity#saveAdditional`: `RecipesUsed` is a
+            // compound of recipe id -> produced count (no aggregated float).
+            let mut recipes = crate::nbt::Compound::new();
+            for (id, count) in &rt.recipes_used {
+                recipes.put_int(id, *count as i32);
+            }
+            c.put_compound("RecipesUsed", recipes);
             Tag::Compound(c)
         })
         .collect();
@@ -352,7 +419,22 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
         rt.burn_duration = c.get_int_or("lit_total_time", 0).max(0) as u32;
         rt.cook_progress = c.get_int_or("cooking_time_spent", 0).max(0) as u32;
         rt.cook_total_time = c.get_int_or("cooking_total_time", 0).max(0) as u32;
-        rt.experience = c.get_float("Experience").unwrap_or(0.0).max(0.0);
+        // `readAdditionalSaveData`: `RecipesUsed` compound. Unknown ids (a
+        // datapack recipe we do not model) are dropped rather than guessed.
+        if let Some(recipes) = c.get_compound("RecipesUsed") {
+            for (id, tag) in recipes.iter() {
+                let crate::nbt::Tag::Int(count) = tag else { continue };
+                if *count <= 0 {
+                    continue;
+                }
+                if let Some(recipe) = COOKING.iter().find(|r| r.id == id.as_str()) {
+                    rt.recipes_used.insert(recipe.id, *count as u32);
+                }
+            }
+        }
+        // Pre-R04.2d sidecar migration: keep the aggregated float until the
+        // next take, so an old furnace does not lose its experience.
+        rt.legacy_experience = c.get_float("Experience").unwrap_or(0.0).max(0.0);
         out.push((key, rt));
     }
     out
@@ -392,7 +474,7 @@ mod tests {
         assert_eq!(f.output.item, Some(id("iron_ingot")));
         assert_eq!(f.output.count, 1);
         assert!(f.input.is_empty());
-        assert!(f.experience > 0.0, "smelting awards experience");
+        assert!(f.pending_experience() > 0.0, "smelting awards experience");
     }
 
     #[test]
@@ -449,15 +531,65 @@ mod tests {
     }
 
     #[test]
-    fn experience_can_be_claimed_once() {
+    fn experience_is_awarded_once_from_recipes_used() {
         let mut f = FurnaceRuntime::new(SMELTING);
         f.set_slot(SLOT_INPUT, s("raw_iron", 1));
         f.set_slot(SLOT_FUEL, s("coal", 1));
         for _ in 0..recipe_for(SMELTING, id("raw_iron")).unwrap().cooking_time {
             f.tick();
         }
-        assert!(f.take_experience() > 0.0);
-        assert_eq!(f.take_experience(), 0.0);
+        let recipe = recipe_for(SMELTING, id("raw_iron")).unwrap();
+        assert_eq!(f.recipes_used.get(recipe.id), Some(&1));
+        // createExperience: floor(1 * 0.7) = 0, frac 0.7 -> roll decides.
+        let award = f.award_used_recipes(|| 0.5);
+        assert_eq!(award.recipes, vec![recipe.id]);
+        assert_eq!(award.experience, 1, "0.7 x 1 with a 0.5 roll rounds up");
+        assert!(f.recipes_used.is_empty(), "vanilla clears recipesUsed");
+        assert_eq!(f.award_used_recipes(|| 0.5).experience, 0, "never twice");
+    }
+
+    #[test]
+    fn fractional_experience_needs_the_vanilla_probability_roll() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 3));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        let total = recipe_for(SMELTING, id("raw_iron")).unwrap().cooking_time;
+        for _ in 0..total * 3 {
+            f.tick();
+        }
+        let recipe = recipe_for(SMELTING, id("raw_iron")).unwrap();
+        assert_eq!(f.recipes_used.get(recipe.id), Some(&3));
+        // 3 * 0.7 = 2.1 -> floor 2 + a 0.1 roll.
+        assert_eq!(f.award_used_recipes(|| 0.05).experience, 3);
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 3));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        for _ in 0..total * 3 {
+            f.tick();
+        }
+        assert_eq!(f.award_used_recipes(|| 0.5).experience, 2);
+    }
+
+    #[test]
+    fn recipes_used_survives_the_sidecar_round_trip() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 2));
+        f.set_slot(SLOT_FUEL, s("coal", 1));
+        for _ in 0..recipe_for(SMELTING, id("raw_iron")).unwrap().cooking_time * 2 {
+            f.tick();
+        }
+        let recipe = recipe_for(SMELTING, id("raw_iron")).unwrap();
+        let entries = vec![(FurnaceKey::of(0, (1, 64, 1)), f)];
+        let nbt = furnaces_to_nbt(&entries);
+        let back = furnaces_from_nbt(&nbt);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].1.recipes_used.get(recipe.id), Some(&2));
+        assert_eq!(back[0].1.legacy_experience, 0.0);
+        // The vanilla-shaped compound must be present under `RecipesUsed`.
+        let list = nbt.get_list("Furnaces").unwrap();
+        let crate::nbt::Tag::Compound(c) = &list[0] else { panic!("compound") };
+        let used = c.get_compound("RecipesUsed").expect("RecipesUsed compound");
+        assert_eq!(used.get_int(recipe.id), Some(2));
     }
 
     #[test]
