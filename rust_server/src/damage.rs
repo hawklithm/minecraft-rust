@@ -190,11 +190,11 @@ pub fn apply(
         }
         let delta = damage - vitals.last_hurt;
         vitals.last_hurt = damage;
-        (false, actually_hurt(vitals, ctx, delta))
+        (false, actually_hurt(vitals, ctx, source, delta))
     } else {
         vitals.last_hurt = damage;
         vitals.damage_cooldown = DAMAGE_COOLDOWN;
-        let applied = actually_hurt(vitals, ctx, damage);
+        let applied = actually_hurt(vitals, ctx, source, damage);
         vitals.hurt_duration = HURT_DURATION;
         vitals.hurt_time = HURT_DURATION;
         (true, applied)
@@ -221,7 +221,12 @@ pub fn apply(
 }
 
 /// `actuallyHurt`：护甲 → 抗性 → 吸收 → 扣血。返回 `(实际扣血, 被吸收)`。
-fn actually_hurt(vitals: &mut Vitals, ctx: &DamageContext, damage: f32) -> (f32, f32) {
+fn actually_hurt(
+    vitals: &mut Vitals,
+    ctx: &DamageContext,
+    source: &DamageSource,
+    damage: f32,
+) -> (f32, f32) {
     // 两段都要按「有没有该属性/效果」分别判定：护甲 0 跳过 armor 段，
     // 没有 RESISTANCE 效果跳过抗性段（vanilla 只在 hasEffect 时调用）。
     let after_armor = if ctx.armor > 0.0 {
@@ -229,9 +234,22 @@ fn actually_hurt(vitals: &mut Vitals, ctx: &DamageContext, damage: f32) -> (f32,
     } else {
         damage
     };
-    let after_mitigation = match ctx.resistance {
-        Some(amplifier) => combat::damage_after_resistance(after_armor, amplifier),
-        None => after_armor,
+    // `LivingEntity#getDamageAfterMagicAbsorb`:
+    //   if (source.is(BYPASSES_EFFECTS)) return damage;
+    //   if (hasEffect(RESISTANCE) && !source.is(BYPASSES_RESISTANCE)) ...
+    // Absorption is applied later in `actuallyHurt` and is **not** gated by
+    // either tag, so it keeps working for starving/hunger damage.
+    let after_mitigation = if crate::damage_tags_data::bypasses_effects(source.type_name) {
+        after_armor
+    } else {
+        match ctx.resistance {
+            Some(amplifier)
+                if !crate::damage_tags_data::bypasses_resistance(source.type_name) =>
+            {
+                combat::damage_after_resistance(after_armor, amplifier)
+            }
+            _ => after_armor,
+        }
     };
     // `dmg3 = max(dmg2 - absorption, 0)`，吸收值扣掉被吃掉的那部分
     let absorbed = after_mitigation.min(vitals.absorption).max(0.0);
@@ -465,6 +483,44 @@ mod tests {
         let ctx = DamageContext { resistance: None, ..DamageContext::default() };
         let out = apply(&mut v, &DamageSource::generic(None), &ctx, 10.0, &mut rng).unwrap();
         assert_eq!(out.health_lost, 10.0);
+    }
+
+    #[test]
+    fn bypasses_effects_and_resistance_tags_split_the_magic_stage() {
+        // `starve` is in BYPASSES_EFFECTS: resistance must not reduce it.
+        let mut v = victim();
+        let mut rng = Rng::new(21);
+        let ctx = DamageContext { resistance: Some(1), ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::of_type("starve"), &ctx, 10.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 10.0, "BYPASSES_EFFECTS skips resistance");
+
+        // `generic_kill` bypasses resistance only (not the whole magic stage).
+        let mut v = victim();
+        let mut rng = Rng::new(22);
+        let out = apply(
+            &mut v,
+            &DamageSource::of_type("generic_kill"),
+            &ctx,
+            10.0,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(out.health_lost, 10.0, "BYPASSES_RESISTANCE skips resistance");
+
+        // A normal mob hit still gets the resistance reduction.
+        let mut v = victim();
+        let mut rng = Rng::new(23);
+        let out = apply(&mut v, &DamageSource::of_type("mob_attack"), &ctx, 10.0, &mut rng)
+            .unwrap();
+        assert!((out.health_lost - 6.0).abs() < 1e-6, "{}", out.health_lost);
+
+        // `starve` still consumes absorption: absorption is not tag-gated.
+        let mut v = victim();
+        v.absorption = 4.0;
+        let mut rng = Rng::new(24);
+        let out = apply(&mut v, &DamageSource::of_type("starve"), &ctx, 6.0, &mut rng).unwrap();
+        assert_eq!(out.absorbed, 4.0);
+        assert_eq!(out.health_lost, 2.0);
     }
 
     #[test]
