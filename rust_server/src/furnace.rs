@@ -24,6 +24,32 @@ pub const BLASTING: u8 = 1;
 pub const SMOKING: u8 = 2;
 pub const CAMPFIRE: u8 = 3;
 
+/// R04.2c: a furnace's state is owned by a **world position**, never by a
+/// player session. `AbstractFurnaceBlockEntity` is constructed with a
+/// `BlockPos` + `BlockState`, and `serverTick(level, pos, state, entity)`
+/// runs once for every BE in the level regardless of who has a menu open.
+///
+/// The current server has a single overworld (`ServerState.world` is one
+/// `Mutex<BlockWorld>`), so `dim` is a sentinel today. Keeping it in the key
+/// means two future dimensions at the same coordinates can never alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FurnaceKey {
+    pub dim: u8,
+    pub pos: (i32, i32, i32),
+}
+
+impl FurnaceKey {
+    pub const OVERWORLD: u8 = 0;
+
+    pub fn new(pos: (i32, i32, i32)) -> Self {
+        Self { dim: Self::OVERWORLD, pos }
+    }
+
+    pub fn of(dim: u8, pos: (i32, i32, i32)) -> Self {
+        Self { dim, pos }
+    }
+}
+
 /// 熔炉菜单槽：0 输入、1 燃料、2 输出。
 pub const SLOT_INPUT: i16 = 0;
 pub const SLOT_FUEL: i16 = 1;
@@ -204,7 +230,116 @@ impl FurnaceRuntime {
     }
 }
 
-/// CB 20 `container_set_data`。
+/// 26.3 `AbstractFurnaceBlockEntity#saveAdditional` field names. The BEs live
+/// in a project sidecar NBT (`furnaces.nbt`) until R22d wires them into the
+/// Anvil chunk `block_entities` list; the field names are the vanilla ones.
+pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::Compound {
+    use crate::nbt::Tag;
+    let mut root = crate::nbt::Compound::new();
+    let list: Vec<Tag> = entries
+        .iter()
+        .map(|(key, rt)| {
+            let mut c = crate::nbt::Compound::new();
+            c.put_byte("Dim", key.dim as i8);
+            c.put_int("X", key.pos.0);
+            c.put_int("Y", key.pos.1);
+            c.put_int("Z", key.pos.2);
+            c.put_string(
+                "Id",
+                match rt.kind {
+                    SMELTING => "minecraft:furnace",
+                    BLASTING => "minecraft:blast_furnace",
+                    SMOKING => "minecraft:smoker",
+                    _ => "minecraft:campfire",
+                },
+            );
+            let items: Vec<Tag> = [
+                (SLOT_INPUT, rt.input),
+                (SLOT_FUEL, rt.fuel),
+                (SLOT_OUTPUT, rt.output),
+            ]
+            .into_iter()
+            .filter(|(_, stack)| !stack.is_empty())
+            .map(|(slot, stack)| {
+                let mut item = crate::nbt::Compound::new();
+                item.put_byte("Slot", slot as i8);
+                item.put_int("Id", stack.item.unwrap_or(0) as i32);
+                item.put_int("Count", stack.count as i32);
+                item.put_int("Damage", stack.damage as i32);
+                Tag::Compound(item)
+            })
+            .collect();
+            c.put_list("Items", items);
+            c.put_int("lit_time_remaining", rt.burn_time as i32);
+            c.put_int("lit_total_time", rt.burn_duration as i32);
+            c.put_int("cooking_time_spent", rt.cook_progress as i32);
+            c.put_int("cooking_total_time", rt.cook_total_time as i32);
+            c.put_float(
+                "speed_multiplier",
+                if rt.kind == SMELTING { 1.0 } else { 2.0 },
+            );
+            // Vanilla tracks this through `RecipesUsed`; our runtime keeps an
+            // accumulated float, stored here under a project-specific key.
+            c.put_float("Experience", rt.experience);
+            Tag::Compound(c)
+        })
+        .collect();
+    root.put_list("Furnaces", list);
+    root
+}
+
+pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, FurnaceRuntime)> {
+    use crate::nbt::Tag;
+    let Some(list) = root.get_list("Furnaces") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tag in list {
+        let Tag::Compound(c) = tag else { continue };
+        let kind = match c.get_string("Id").unwrap_or("") {
+            "minecraft:furnace" => SMELTING,
+            "minecraft:blast_furnace" => BLASTING,
+            "minecraft:smoker" => SMOKING,
+            "minecraft:campfire" => CAMPFIRE,
+            _ => continue,
+        };
+        let key = FurnaceKey::of(
+            c.get_byte("Dim").unwrap_or(0) as u8,
+            (
+                c.get_int_or("X", 0),
+                c.get_int_or("Y", 0),
+                c.get_int_or("Z", 0),
+            ),
+        );
+        let mut rt = FurnaceRuntime::new(kind);
+        for item_tag in c.get_list("Items").cloned().unwrap_or_default() {
+            let Tag::Compound(item) = item_tag else { continue };
+            let item_id = item.get_int_or("Id", 0);
+            let count = item.get_int_or("Count", 0);
+            if item_id <= 0 || count <= 0 {
+                continue;
+            }
+            let slot = item.get_byte("Slot").unwrap_or(SLOT_INPUT as i8) as i16;
+            rt.set_slot(
+                slot,
+                Stack {
+                    item: Some(item_id as u32),
+                    count: count as u32,
+                    damage: item.get_int_or("Damage", 0).max(0) as u32,
+                },
+            );
+        }
+        rt.burn_time = c.get_int_or("lit_time_remaining", 0).max(0) as u32;
+        rt.burn_duration = c.get_int_or("lit_total_time", 0).max(0) as u32;
+        rt.cook_progress = c.get_int_or("cooking_time_spent", 0).max(0) as u32;
+        rt.cook_total_time = c.get_int_or("cooking_total_time", 0).max(0) as u32;
+        rt.experience = c.get_float("Experience").unwrap_or(0.0).max(0.0);
+        out.push((key, rt));
+    }
+    out
+}
+
+/// CB 20 `container_set_data`.
 pub fn encode_container_set_data(container_id: u8, property: u16, value: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     out.push(container_id);

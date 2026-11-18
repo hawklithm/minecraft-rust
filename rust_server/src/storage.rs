@@ -924,6 +924,33 @@ impl WorldStorage {
         }
         out
     }
+
+    /// R04.2c: persist every furnace block entity with the vanilla NBT field
+    /// names (`lit_time_remaining`, `cooking_time_spent`, `Items`, …). Kept in
+    /// a sidecar next to `level.dat` like `state_overrides.bin`; R22d will
+    /// merge these into the Anvil chunk `block_entities` list.
+    pub fn save_furnaces(
+        &self,
+        entries: &[(crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime)],
+    ) -> Result<(), String> {
+        let root = crate::furnace::furnaces_to_nbt(entries);
+        let raw = nbt::to_bytes(&root, "");
+        let path = self.root().join("furnaces.nbt");
+        std::fs::write(&path, raw).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// Inverse of [`WorldStorage::save_furnaces`]; a missing/corrupt sidecar
+    /// means a fresh world.
+    pub fn load_furnaces(root: &Path) -> Vec<(crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime)> {
+        let path = root.join("furnaces.nbt");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        let Ok((_, root)) = nbt::from_bytes(&bytes) else {
+            return Vec::new();
+        };
+        crate::furnace::furnaces_from_nbt(&root)
+    }
 }
 
 #[cfg(test)]

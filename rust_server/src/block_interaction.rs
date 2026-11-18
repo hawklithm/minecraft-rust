@@ -881,8 +881,9 @@ pub struct BlockWorld {
     pub crafting: std::collections::BTreeMap<u64, crate::crafting::CraftingRuntime>,
     /// E81: 3x3 workbench runtime.
     pub workbenches: std::collections::BTreeMap<u64, crate::crafting::WorkbenchRuntime>,
-    /// E81: furnace / blast furnace / smoker runtime.
-    pub furnaces: std::collections::BTreeMap<u64, crate::furnace::FurnaceRuntime>,
+    /// R04.2c: furnace / blast furnace / smoker block entities, keyed by
+    /// `(dimension, BlockPos)`. A player opening a menu never owns the stove.
+    pub furnaces: std::collections::BTreeMap<crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime>,
     /// E81: pending CB 20 `container_set_data`.
     pub pending_furnace_data: Vec<(u8, u16, u16)>,
     /// E83: blocks that need a gravity check.
@@ -1398,14 +1399,41 @@ impl BlockWorld {
     }
 
     fn tick_all_furnaces(&mut self) {
-        for furnace in self.furnaces.values_mut() {
+        // R04.2c: one tick per *block entity* in the level, independent of how
+        // many players happen to have a menu open (vanilla
+        // `ServerLevel#tickBlockEntities`). Collect first so the map is not
+        // borrowed while we look up the subscribers.
+        let mut changes: Vec<(crate::furnace::FurnaceKey, [u16; 4], [u16; 4])> = Vec::new();
+        for (fkey, furnace) in &mut self.furnaces {
             let before = furnace.properties();
             let event = furnace.tick();
             if event.slots_changed || event.produced {
                 let after = furnace.properties();
-                if after[2] != before[2] || after[0] != before[0] {
-                    self.pending_furnace_data.push((14, 2, after[2]));
-                    self.pending_furnace_data.push((14, 0, after[0]));
+                if after != before {
+                    changes.push((*fkey, before, after));
+                }
+            }
+        }
+        for (fkey, before, after) in changes {
+            // CB 20 is pushed per open view by `sync_furnace_data` (which uses
+            // each menu's container id and dedupe state). This queue keeps the
+            // legacy RCON/debug consumer working; slot 14 is only a fallback
+            // when nobody is looking at the stove.
+            let viewers: Vec<u8> = self
+                .menus
+                .values()
+                .filter(|m| {
+                    m.kind.is_furnace()
+                        && crate::furnace::FurnaceKey::new(m.pos) == fkey
+                })
+                .map(|m| m.container_id as u8)
+                .collect();
+            let targets: Vec<u8> = if viewers.is_empty() { vec![14] } else { viewers };
+            for container_id in targets {
+                for (index, (old, new)) in before.iter().zip(after.iter()).enumerate() {
+                    if old != new {
+                        self.pending_furnace_data.push((container_id, index as u16, *new));
+                    }
                 }
             }
         }
@@ -1420,8 +1448,24 @@ impl BlockWorld {
         std::mem::take(&mut self.pending_furnace_data)
     }
 
+    /// R04.2c: resolve the stove an RCON/debug command targeting `key` refers
+    /// to. A player with an open furnace menu targets that BE; otherwise the
+    /// debug commands use the sentinel position (0,0,0), matching the old
+    /// per-player fixture semantics without owning a BE per player.
+    pub fn furnace_debug_key(&self, key: u64) -> crate::furnace::FurnaceKey {
+        self.furnace_key_for_player(key)
+            .unwrap_or_else(|| crate::furnace::FurnaceKey::new((0, 0, 0)))
+    }
+
+    /// R04.2c: which BE does this player's currently open furnace menu view?
+    pub fn furnace_key_for_player(&self, key: u64) -> Option<crate::furnace::FurnaceKey> {
+        let menu = self.menus.get(&key)?;
+        menu.kind.is_furnace().then(|| crate::furnace::FurnaceKey::new(menu.pos))
+    }
+
     pub fn fast_forward_furnace(&mut self, key: u64, ticks: u32) {
-        if let Some(f) = self.furnaces.get_mut(&key) {
+        let fkey = self.furnace_debug_key(key);
+        if let Some(f) = self.furnaces.get_mut(&fkey) {
             for _ in 0..ticks {
                 let event = f.tick();
                 if event.produced {
@@ -1632,7 +1676,7 @@ impl BlockWorld {
         key: u64,
         click: &crate::containers::Click,
     ) -> Option<PlayerMenuOutcome> {
-        let (container_id, state_id, mut carried, mut drag) = {
+        let (container_id, state_id, mut carried, mut drag, fkey, menu_kind) = {
             let menu = self.menus.get(&key)?;
             if !menu.kind.is_furnace() {
                 return None;
@@ -1642,6 +1686,8 @@ impl BlockWorld {
                 menu.state_id,
                 menu.carried,
                 menu.quick_craft.clone(),
+                crate::furnace::FurnaceKey::new(menu.pos),
+                menu.kind,
             )
         };
         let ctx = crate::containers::MenuContext {
@@ -1655,10 +1701,12 @@ impl BlockWorld {
             crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
         };
         let (updates, dropped, applied) = {
+            // R04.2c: the stove is a world block entity at `menu.pos`. Two
+            // players opening the same position mutate this one runtime.
             let rt = self
                 .furnaces
-                .entry(key)
-                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING));
+                .entry(fkey)
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(menu_kind.cooking_kind()));
             let inv = self.inventories.entry(key).or_default();
             let effect = {
                 let mut view = FurnaceMenuView { rt, inv };
@@ -1710,8 +1758,8 @@ impl BlockWorld {
     /// `AbstractFurnaceMenu` data slots: `[lit_time, lit_duration, progress,
     /// cooking_total]` (`FurnaceRuntime::properties`).
     pub fn furnace_properties(&self, key: u64) -> [u16; 4] {
-        self.furnaces
-            .get(&key)
+        self.furnace_key_for_player(key)
+            .and_then(|fkey| self.furnaces.get(&fkey))
             .map(|rt| rt.properties())
             .unwrap_or([0; 4])
     }
@@ -2653,16 +2701,15 @@ impl BlockWorld {
 /// menu.
     pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
         if kind.is_furnace() {
-            // R04.2: the `FurnaceMenu` owns 3 slots; the smelting state lives in
-            // the player's `FurnaceRuntime` (pos-keyed block entities are a
-            // follow-up, see the R04.2 acceptance notes). Opening a different
-            // station switches the cooking kind.
-            let kind_id = kind.cooking_kind();
-            let rt = self
-                .furnaces
-                .entry(key)
-                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind_id));
-            rt.kind = kind_id;
+            // R04.2c: the BE belongs to the (dimension, BlockPos), and its
+            // stove kind comes from the block at that position. Opening a
+            // menu must NOT retype an existing stove — that was the old
+            // per-player bug where opening a blast furnace changed the
+            // furnace you had left behind.
+            let fkey = crate::furnace::FurnaceKey::new(pos);
+            self.furnaces
+                .entry(fkey)
+                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
         } else if kind == crate::containers::MenuKind::Crafting {
             // R04.1: `CraftingMenu` has no block entity behind it; the grid and
             // the cursor live in the per-player `WorkbenchRuntime`. Opening the
@@ -2744,11 +2791,11 @@ impl BlockWorld {
                 .cloned()
                 .unwrap_or_default()
         } else if kind.is_furnace() {
-            let kind_id = kind.cooking_kind();
             let rt = self
                 .furnaces
-                .entry(key)
-                .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind_id));
+                .get(&crate::furnace::FurnaceKey::new(pos))
+                .cloned()
+                .unwrap_or_else(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
             vec![
                 crate::block_entities::ItemStack {
                     item: rt.input.item.unwrap_or(0),
@@ -2809,11 +2856,13 @@ impl BlockWorld {
         }
         let Some(previous) = previous else { return Vec::new() };
         let container = if kind.is_furnace() {
-            // The furnace ticks in place; its slot changes must reach the open
+            // The BE ticks in place; its slot changes must reach every open
             // window through the same diff path as a chest.
-            let rt = self.furnaces.get(&key).cloned().unwrap_or_else(|| {
-                crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING)
-            });
+            let rt = self
+                .furnaces
+                .get(&crate::furnace::FurnaceKey::new(pos))
+                .cloned()
+                .unwrap_or_else(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
             vec![
                 crate::block_entities::ItemStack {
                     item: rt.input.item.unwrap_or(0),
@@ -3129,6 +3178,10 @@ impl BlockWorld {
             .into_iter()
             .map(|(x, y, z, state)| ((x, y, z), state))
             .collect();
+        // R04.2c: furnace block entities are world state at fixed coordinates.
+        for (fkey, runtime) in crate::storage::WorldStorage::load_furnaces(storage.root()) {
+            world.furnaces.insert(fkey, runtime);
+        }
         // E135: bring back the villagers with their VillagerData / Xp / Offers.
         // Entity ids are reassigned here, exactly like vanilla assigns fresh
         // ids when a chunk's `Entities` list is loaded.
@@ -3255,6 +3308,12 @@ impl BlockWorld {
                 snapshots.push(copy);
             }
         }
+        // R04.2c: snapshot the furnace BEs before mutably borrowing storage.
+        let furnace_entries: Vec<_> = self
+            .furnaces
+            .iter()
+            .map(|(key, runtime)| (*key, runtime.clone()))
+            .collect();
         let Some(storage) = self.storage.as_mut() else { return Ok(()) };
         for chunk in &snapshots {
             storage.save_chunk(chunk)?;
@@ -3275,6 +3334,9 @@ impl BlockWorld {
             .collect();
         if let Err(e) = storage.save_state_overrides(&overrides) {
             eprintln!("state_overrides: {e}");
+        }
+        if let Err(e) = storage.save_furnaces(&furnace_entries) {
+            eprintln!("furnaces.nbt: {e}");
         }
         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
         // compounds for every live villager (mobs are level-global here, so the
@@ -5028,14 +5090,38 @@ impl BlockWorld {
         out
     }
 
+    /// R04.2c: `AbstractFurnaceBlockEntity#onRemove` -> `ContainerHelper.dropAllItems`.
+    /// The 3 stove slots become real dropped entities at the block position;
+    /// the BE itself is removed so it can never tick or resurrect again.
+    pub fn drop_furnace_contents(&mut self, pos: Pos) -> bool {
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let Some(runtime) = self.furnaces.remove(&fkey) else {
+            return false;
+        };
+        let at = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+        for stack in [runtime.input, runtime.fuel, runtime.output] {
+            let Some(item) = stack.item else { continue };
+            if stack.count == 0 {
+                continue;
+            }
+            let id = self.take_entity_id();
+            self.dropped_items.insert(
+                id,
+                crate::inventory::DroppedItem::new(id, at, item, stack.count),
+            );
+            self.pending_item_spawns.push(id);
+        }
+        true
+    }
+
     /// Remove the block entity at
-/// pos (vanilla `Level.removeBlock` ->
+    /// pos (vanilla `Level.removeBlock` ->
     /// `level.removeBlockEntity`), returning whether one was
-/// there.
+    /// there.
     pub fn remove_block_entity(&mut self, pos: Pos) -> bool {
         let (x, y, z) = pos;
         let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
-            return false;
+            return self.drop_furnace_contents(pos);
         };
         let before = chunk.block_entities.len();
         chunk.block_entities.retain(|be| !(be.x == x && be.y == y && be.z == z));
@@ -5045,7 +5131,8 @@ impl BlockWorld {
 // S6 (E60): a destroyed container leaves the runtime too.
             self.block_entities.remove(pos);
         }
-        removed
+        let furnace_removed = self.drop_furnace_contents(pos);
+        removed || furnace_removed
     }
 
     /// Take and increment the next item-entity
@@ -6392,7 +6479,7 @@ mod tests {
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert!(outcome.applied);
         assert_eq!(
-            world.furnaces.get(&key).unwrap().input,
+            furnace_be(&world, key).input,
             crate::inventory::Stack::of(ore, 3)
         );
 
@@ -6410,14 +6497,14 @@ mod tests {
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert!(outcome.applied);
         assert_eq!(
-            world.furnaces.get(&key).unwrap().fuel,
+            furnace_be(&world, key).fuel,
             crate::inventory::Stack::of(coal, 1)
         );
 
         for _ in 0..220 {
             world.fast_forward_furnace(key, 1);
         }
-        let rt = world.furnaces.get(&key).unwrap();
+        let rt = furnace_be(&world, key);
         assert_eq!(rt.output, crate::inventory::Stack::of(ingot, 1));
         assert!(rt.burn_time > 0, "the coal is still burning");
 
@@ -6425,7 +6512,7 @@ mod tests {
         let c = furnace_click(&world, key, crate::furnace::SLOT_OUTPUT, 0, crate::containers::INPUT_PICKUP);
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert_eq!(outcome.carried, crate::inventory::Stack::of(ingot, 1));
-        assert!(world.furnaces.get(&key).unwrap().output.is_empty());
+        assert!(furnace_be(&world, key).output.is_empty());
     }
 
     #[test]
@@ -6445,7 +6532,7 @@ mod tests {
             world.open_menu(key).unwrap().kind.menu_type(),
             crate::containers::MENU_BLAST_FURNACE
         );
-        assert_eq!(world.furnaces.get(&key).unwrap().kind, crate::furnace::BLASTING);
+        assert_eq!(furnace_be(&world, key).kind, crate::furnace::BLASTING);
 
         for (from, to) in [(30, crate::furnace::SLOT_INPUT), (31, crate::furnace::SLOT_FUEL)] {
             let c = furnace_click(&world, key, from, 0, crate::containers::INPUT_PICKUP);
@@ -6457,7 +6544,7 @@ mod tests {
         for _ in 0..105 {
             world.fast_forward_furnace(key, 1);
         }
-        let rt = world.furnaces.get(&key).unwrap();
+        let rt = furnace_be(&world, key);
         assert_eq!(rt.output, crate::inventory::Stack::of(ingot, 1));
         assert!(rt.input.is_empty());
         assert_eq!(rt.properties()[3], 100, "the client is told the halved total");
@@ -6480,7 +6567,7 @@ mod tests {
         c.sync_hashed_from_stacks();
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert!(!outcome.applied);
-        assert!(world.furnaces.get(&key).unwrap().input.is_empty());
+        assert!(furnace_be(&world, key).input.is_empty());
 
         // `FurnaceResultSlot#mayPlace` = false: a real cursor stack cannot be
         // placed into the output slot.
@@ -6491,12 +6578,289 @@ mod tests {
         let outcome = world.click_furnace(key, &c).expect("decodes");
         assert!(!outcome.applied);
         assert_eq!(outcome.carried, crate::inventory::Stack::of(diamonds, 1));
-        assert!(world.furnaces.get(&key).unwrap().output.is_empty());
+        assert!(furnace_be(&world, key).output.is_empty());
 
         // Wrong container id is dropped.
         let mut c = furnace_click(&world, key, 30, 0, crate::containers::INPUT_PICKUP);
         c.container_id += 5;
         assert!(world.click_furnace(key, &c).is_none());
+    }
+
+    // ---- R04.2c: position-keyed shared furnace block entities ------------
+
+    /// Test helper: read the BE behind the given player's open furnace menu.
+    fn furnace_be<'a>(world: &'a BlockWorld, player: u64) -> &'a crate::furnace::FurnaceRuntime {
+        let fkey = world.furnace_debug_key(player);
+        world.furnaces.get(&fkey).unwrap_or_else(|| panic!("no furnace BE at {fkey:?}"))
+    }
+
+    fn decode_menu_stacks(payload: &[u8]) -> Vec<crate::inventory::Stack> {
+        let mut off = 0;
+        let _container_id = read_varint(payload, &mut off);
+        let _state_id = read_varint(payload, &mut off);
+        let count = read_varint(payload, &mut off) as usize;
+        (0..count)
+            .map(|_| crate::inventory::read_stack(payload, &mut off).expect("menu stack"))
+            .collect()
+    }
+
+    #[test]
+    fn r042c_one_player_two_furnace_positions_are_independent() {
+        let mut world = BlockWorld::new(4320);
+        let key = 70;
+        let ore = pm_item("iron_ore");
+        let coal = pm_item("coal");
+        let pos_a: Pos = (8, 64, 8);
+        let pos_b: Pos = (10, 64, 8);
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(ore, 3));
+            inv.set_slot(1, crate::inventory::Stack::of(coal, 2));
+        }
+        // Furnace A: fill input + fuel and let it start burning.
+        world.open_container(key, pos_a, crate::containers::MenuKind::Furnace);
+        for (slot, _unused) in [
+            (30, 0),
+            (crate::furnace::SLOT_INPUT, 0),
+            (31, 0),
+            (crate::furnace::SLOT_FUEL, 0),
+        ] {
+            let c = furnace_click(&world, key, slot, 0, crate::containers::INPUT_PICKUP);
+            world.click_furnace(key, &c).expect("decodes");
+        }
+        world.fast_forward_furnace(key, 1);
+        let a_props = world.furnace_properties(key);
+        assert!(a_props[0] > 0 || a_props[2] > 0, "furnace A must be burning");
+
+        // Same player, different position and different stove type: B is empty.
+        world.close_container(key);
+        world.open_container(key, pos_b, crate::containers::MenuKind::BlastFurnace);
+        let b_props = world.furnace_properties(key);
+        assert_eq!(b_props, [0; 4], "a new blast furnace starts empty");
+        assert_eq!(
+            furnace_be(&world, key).kind,
+            crate::furnace::BLASTING,
+            "the new block decides its own kind"
+        );
+
+        // Re-opening A restores A's own state; it must not have been retyped.
+        world.close_container(key);
+        world.open_container(key, pos_a, crate::containers::MenuKind::Furnace);
+        assert_eq!(world.furnace_properties(key), a_props, "A keeps its progress");
+        assert_eq!(
+            furnace_be(&world, key).kind,
+            crate::furnace::SMELTING,
+            "opening B must not change A's stove type"
+        );
+    }
+
+    #[test]
+    fn r042c_two_players_share_one_furnace_block_entity() {
+        let mut world = BlockWorld::new(4321);
+        let p1 = 71u64;
+        let p2 = 72u64;
+        let coal = pm_item("coal");
+        let ore = pm_item("iron_ore");
+        let pos: Pos = (12, 64, 12);
+        world.join_inventory(p1).set_slot(0, crate::inventory::Stack::of(coal, 1));
+        world.join_inventory(p1).set_slot(1, crate::inventory::Stack::of(ore, 2));
+        world.join_inventory(p2);
+        let id1 = world.open_container(p1, pos, crate::containers::MenuKind::Furnace);
+        let id2 = world.open_container(p2, pos, crate::containers::MenuKind::Furnace);
+        assert_ne!(id1, id2, "each viewer has its own container id");
+
+        // P1 fills the shared fuel + input slots.
+        for (source, target) in [(30, crate::furnace::SLOT_FUEL), (31, crate::furnace::SLOT_INPUT)] {
+            let c = furnace_click(&world, p1, source, 0, crate::containers::INPUT_PICKUP);
+            world.click_furnace(p1, &c).expect("decodes");
+            let c = furnace_click(&world, p1, target, 0, crate::containers::INPUT_PICKUP);
+            world.click_furnace(p1, &c).expect("decodes");
+        }
+        // P2's CB 19 snapshot must show P1's items: one block entity, two views.
+        let payload2 = world.menu_content_payload(p2).expect("CB 19 for P2");
+        let slots2 = decode_menu_stacks(&payload2);
+        assert_eq!(
+            slots2[crate::furnace::SLOT_FUEL as usize],
+            crate::inventory::Stack::of(coal, 1),
+            "P2 sees the same fuel through CB 19"
+        );
+        assert_eq!(
+            slots2[crate::furnace::SLOT_INPUT as usize],
+            crate::inventory::Stack::of(ore, 2),
+            "P2 sees the same input through CB 19"
+        );
+
+        // Ticking once must be visible to both viewers and burn state is shared.
+        world.fast_forward_furnace(p1, 1);
+        let props = world.furnace_properties(p2);
+        assert_eq!(props, world.furnace_properties(p1), "one shared burn state");
+        assert!(props[0] > 0, "the shared furnace is burning");
+
+        // P2 leaving must not clear P1's stove, nor duplicate items.
+        assert!(world.close_container(p2).is_some());
+        assert_eq!(world.furnace_properties(p1), props, "P1 keeps burning");
+        assert_eq!(
+            furnace_be(&world, p1).input,
+            crate::inventory::Stack::of(ore, 2),
+            "P1's furnace input survives P2 closing"
+        );
+        let ore_total = furnace_be(&world, p1).input.count
+            + world.inventories.get(&p1).map(|i| i.slot(1).count).unwrap_or(0);
+        assert_eq!(ore_total, 2, "no ore duplicated or lost between BE and inventory");
+    }
+
+    #[test]
+    fn r042c_tick_runs_once_per_be_not_per_viewer() {
+        let mut world = BlockWorld::new(4322);
+        let pos: Pos = (14, 64, 14);
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        rt.burn_time = 100;
+        rt.burn_duration = 200;
+        world.furnaces.insert(fkey, rt);
+        world.open_container(80, pos, crate::containers::MenuKind::Furnace);
+        world.tick_all_furnaces();
+        assert_eq!(world.furnaces[&fkey].burn_time, 99, "one viewer, one tick");
+        // A second viewer of the same BE must not double-tick it.
+        world.open_container(81, pos, crate::containers::MenuKind::Furnace);
+        world.tick_all_furnaces();
+        assert_eq!(world.furnaces[&fkey].burn_time, 98, "two viewers, still one tick");
+        // A stove nobody has open still ticks (world-driven, not menu-driven).
+        let idle = crate::furnace::FurnaceKey::new((16, 64, 16));
+        let mut idle_rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        idle_rt.burn_time = 50;
+        world.furnaces.insert(idle, idle_rt);
+        world.tick_all_furnaces();
+        assert_eq!(world.furnaces[&fkey].burn_time, 97);
+        assert_eq!(world.furnaces[&idle].burn_time, 49, "unopened stove ticks too");
+    }
+
+    #[test]
+    fn r042c_breaking_a_furnace_drops_its_three_slots() {
+        let mut world = BlockWorld::new(4323);
+        let pos: Pos = (18, 64, 18);
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        rt.input = crate::inventory::Stack::of(pm_item("iron_ore"), 3);
+        rt.fuel = crate::inventory::Stack::of(pm_item("coal"), 2);
+        rt.output = crate::inventory::Stack::of(pm_item("iron_ingot"), 1);
+        world.furnaces.insert(fkey, rt);
+        world.open_container(82, pos, crate::containers::MenuKind::Furnace);
+        assert!(world.remove_block_entity(pos));
+        assert!(!world.furnaces.contains_key(&fkey), "the BE is gone");
+        assert_eq!(world.dropped_items.len(), 3, "all three slots drop");
+        assert_eq!(world.take_item_spawns().len(), 3, "drops are broadcast");
+        let mut counts: Vec<(u32, u32)> = world
+            .dropped_items
+            .values()
+            .map(|d| (d.item, d.count))
+            .collect();
+        counts.sort();
+        assert_eq!(
+            counts,
+            vec![
+                (pm_item("iron_ore"), 3),
+                (pm_item("coal"), 2),
+                (pm_item("iron_ingot"), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn r042c_furnace_nbt_roundtrip_keeps_dimension_and_all_fields() {
+        let mut a = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        a.input = crate::inventory::Stack::of(pm_item("iron_ore"), 3);
+        a.burn_time = 123;
+        a.burn_duration = 1600;
+        a.cook_progress = 45;
+        a.cook_total_time = 200;
+        a.experience = 0.7;
+        let mut b = crate::furnace::FurnaceRuntime::new(crate::furnace::BLASTING);
+        b.fuel = crate::inventory::Stack::of(pm_item("coal"), 2);
+        let entries = vec![
+            (crate::furnace::FurnaceKey::of(0, (8, 64, 8)), a),
+            (crate::furnace::FurnaceKey::of(1, (8, 64, 8)), b),
+        ];
+        let compound = crate::furnace::furnaces_to_nbt(&entries);
+        let bytes = crate::nbt::to_bytes(&compound, "");
+        let (_, parsed) = crate::nbt::from_bytes(&bytes).expect("NBT parses");
+        let restored = crate::furnace::furnaces_from_nbt(&parsed);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0], entries[0], "full smelting state round-trips");
+        assert_eq!(restored[1], entries[1], "dimension + kind + fuel round-trip");
+    }
+
+    #[test]
+    fn r042c_furnaces_survive_a_world_restart_at_their_coordinates() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_furnaces_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pos: Pos = (20, 64, 20);
+        {
+            let mut world = BlockWorld::with_storage(4324, &dir);
+            let mut rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+            rt.input = crate::inventory::Stack::of(pm_item("iron_ore"), 4);
+            rt.burn_time = 321;
+            world.furnaces.insert(crate::furnace::FurnaceKey::new(pos), rt);
+            world.save_world().expect("save world");
+        }
+        {
+            let world = BlockWorld::with_storage(4324, &dir);
+            let rt = world
+                .furnaces
+                .get(&crate::furnace::FurnaceKey::new(pos))
+                .expect("furnace BE restored");
+            assert_eq!(rt.input, crate::inventory::Stack::of(pm_item("iron_ore"), 4));
+            assert_eq!(rt.burn_time, 321);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r042c_same_coordinates_in_two_dimensions_do_not_alias() {
+        let mut world = BlockWorld::new(4325);
+        let pos: Pos = (22, 64, 22);
+        let mut a = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        a.input = crate::inventory::Stack::of(pm_item("iron_ore"), 1);
+        world.furnaces.insert(crate::furnace::FurnaceKey::of(0, pos), a);
+        world.furnaces.insert(
+            crate::furnace::FurnaceKey::of(1, pos),
+            crate::furnace::FurnaceRuntime::new(crate::furnace::BLASTING),
+        );
+        assert_eq!(world.furnaces.len(), 2);
+        assert_eq!(
+            world.furnaces[&crate::furnace::FurnaceKey::of(0, pos)].input.count,
+            1
+        );
+        assert!(
+            world.furnaces[&crate::furnace::FurnaceKey::of(1, pos)]
+                .input
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn r042c_cb20_data_slots_follow_each_viewers_open_position() {
+        let mut world = BlockWorld::new(4326);
+        let a: Pos = (24, 64, 24);
+        let b: Pos = (26, 64, 26);
+        let mut rt_a = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        rt_a.burn_time = 700;
+        rt_a.burn_duration = 1600;
+        world.furnaces.insert(crate::furnace::FurnaceKey::new(a), rt_a);
+        world.furnaces.insert(
+            crate::furnace::FurnaceKey::new(b),
+            crate::furnace::FurnaceRuntime::new(crate::furnace::BLASTING),
+        );
+        world.open_container(83, a, crate::containers::MenuKind::Furnace);
+        world.open_container(84, b, crate::containers::MenuKind::BlastFurnace);
+        assert_eq!(world.furnace_properties(83)[0], 700);
+        assert_eq!(world.furnace_properties(84)[0], 0, "the other BE is separate");
+        assert_eq!(world.open_menu(83).unwrap().pos, a);
+        assert_eq!(world.open_menu(84).unwrap().pos, b);
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {

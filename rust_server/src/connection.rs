@@ -4415,6 +4415,10 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
 
                 "furnace" => {
                     let key = *keys.first().unwrap_or(&0);
+                    // R04.2c: debug commands target the BE the player is
+                    // currently viewing (or the sentinel debug position),
+                    // never a per-player furnace runtime.
+                    let fkey = w.furnace_debug_key(key);
                     let sub = parts.get(1).copied().unwrap_or("show");
                     match sub {
                         "put" => {
@@ -4429,7 +4433,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                     } else {
                                         crate::inventory::Stack::of(item as u32, count)
                                     };
-                                    let f = w.furnaces.entry(key).or_insert_with(
+                                    let f = w.furnaces.entry(fkey).or_insert_with(
                                         || crate::furnace::FurnaceRuntime::new(0));
                                     let ok = f.set_slot(slot, stack);
                                     lines.push(format!("furnace put {slot} {name} x{count} -> {ok}"));
@@ -4439,7 +4443,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         }
                         "kind" => {
                             let kind: u8 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-                            w.furnaces.insert(key, crate::furnace::FurnaceRuntime::new(kind.min(3)));
+                            w.furnaces.insert(fkey, crate::furnace::FurnaceRuntime::new(kind.min(3)));
                             lines.push(format!("furnace kind {kind}"));
                         }
                         "fast" => {
@@ -4448,7 +4452,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             lines.push(format!("furnace fast {ticks}"));
                         }
                         _ => {
-                            let f = w.furnaces.entry(key).or_insert_with(
+                            let f = w.furnaces.entry(fkey).or_insert_with(
                                 || crate::furnace::FurnaceRuntime::new(0));
                             let name = |s: crate::inventory::Stack| {
                                 s.item
