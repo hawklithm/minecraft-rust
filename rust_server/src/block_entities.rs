@@ -111,13 +111,16 @@ impl Container {
     /// `Container.addItem`: fill matching stacks first, then an empty slot.
     /// Returns the number of items actually inserted.
     pub fn insert(&mut self, item: u32, count: u32) -> u32 {
+        // `ItemStack#getMaxStackSize` (DataComponents.MAX_STACK_SIZE): a hopper
+        // must not merge a 16-stack item into a 64-sized slot.
+        let max_stack = crate::inventory::max_stack_size(item);
         let mut left = count.min(CONTAINER_MAX_STACK_SIZE);
         for slot in self.slots.iter_mut() {
             if left == 0 {
                 break;
             }
-            if slot.count > 0 && slot.item == item && slot.count < ITEM_DEFAULT_MAX_STACK_SIZE {
-                let add = left.min(ITEM_DEFAULT_MAX_STACK_SIZE - slot.count);
+            if slot.count > 0 && slot.item == item && slot.count < max_stack {
+                let add = left.min(max_stack - slot.count);
                 slot.count += add;
                 left -= add;
             }
@@ -127,7 +130,7 @@ impl Container {
                 break;
             }
             if slot.count == 0 {
-                let add = left.min(ITEM_DEFAULT_MAX_STACK_SIZE);
+                let add = left.min(max_stack);
                 *slot = ItemStack { item, count: add };
                 left -= add;
             }

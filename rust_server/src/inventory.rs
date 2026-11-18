@@ -42,6 +42,17 @@ pub const SLOT_COUNT: usize = 41;
 pub const MENU_SLOTS: usize = 46;
 /// `Item.DEFAULT_MAX_STACK_SIZE`.
 pub const DEFAULT_MAX_STACK_SIZE: u32 = 64;
+
+/// `ItemStack#getMaxStackSize()` = `DataComponents.MAX_STACK_SIZE` of the item
+/// (26.3: tools/armor 1, eggs/snowballs/ender pearls/buckets 16, ...). The
+/// registry value comes from `Items.java` through `gen_items_data.py`.
+pub fn max_stack_size(item: u32) -> u32 {
+    crate::items::item_registry()
+        .by_id(item as usize)
+        .map(|entry| entry.max_stack_size as u32)
+        .unwrap_or(DEFAULT_MAX_STACK_SIZE)
+        .clamp(1, 99)
+}
 /// `ItemEntity` pickup delay in ticks (`ItemEntity.java`: `pickupDelay = 10`).
 pub const DEFAULT_PICKUP_DELAY_TICKS: u32 = 10;
 pub const INFINITE_PICKUP_DELAY_TICKS: u32 = 32_767;
@@ -292,13 +303,14 @@ impl PlayerInventory {
     /// slot order, hotbar first), then fill empty slots. Returns the count that
     /// did not fit.
     pub fn add(&mut self, item: u32, mut count: u32) -> u32 {
+        let max_stack = max_stack_size(item);
         for i in 0..self.slots.len() {
             if count == 0 {
                 break;
             }
             let s = &mut self.slots[i];
-            if s.item == Some(item) && s.count < DEFAULT_MAX_STACK_SIZE {
-                let space = DEFAULT_MAX_STACK_SIZE - s.count;
+            if s.item == Some(item) && s.count < max_stack {
+                let space = max_stack - s.count;
                 let moved = space.min(count);
                 s.count += moved;
                 count -= moved;
@@ -312,7 +324,7 @@ impl PlayerInventory {
             // Armor/body slots (36..39) are not modelled; the runtime only ever
             // holds 0..35 + 40, so a plain scan is already narrow enough.
             if self.slots[i].is_empty() {
-                let moved = DEFAULT_MAX_STACK_SIZE.min(count);
+                let moved = max_stack.min(count);
                 self.slots[i] = Stack::of(item, moved);
                 count -= moved;
                 self.dirty = true;
@@ -464,6 +476,39 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_stack_size_comes_from_the_item_registry() {
+        let id = |name: &str| {
+            crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+        };
+        assert_eq!(max_stack_size(id("stone")), 64);
+        assert_eq!(max_stack_size(id("ender_pearl")), 16);
+        assert_eq!(max_stack_size(id("snowball")), 16);
+        assert_eq!(max_stack_size(id("diamond_sword")), 1);
+        assert_eq!(max_stack_size(id("water_bucket")), 1);
+    }
+
+    #[test]
+    fn inventory_add_respects_the_item_stack_limit() {
+        let id = |name: &str| crate::items::item_registry().id_of(name).unwrap() as u32;
+        let mut inv = PlayerInventory::default();
+        // 20 ender pearls -> 16 in the first slot, 4 in the second.
+        assert_eq!(inv.add(id("ender_pearl"), 20), 0);
+        assert_eq!(inv.slot(0).count, 16);
+        assert_eq!(inv.slot(1).count, 4);
+        // A second 20 -> second slot fills to 16 then a third slot.
+        assert_eq!(inv.add(id("ender_pearl"), 20), 0);
+        assert_eq!(inv.slot(1).count, 16);
+        assert_eq!(inv.slot(2).count, 8);
+        // Tools stack to 1 only.
+        assert_eq!(inv.add(id("diamond_sword"), 3), 0);
+        let swords: Vec<usize> = (0..inv.slots.len())
+            .filter(|i| inv.slot(*i).item == Some(id("diamond_sword")))
+            .collect();
+        assert_eq!(swords.len(), 3, "one sword per slot");
+        assert!(inv.slot(swords[0]).count == 1);
+    }
 
     #[test]
     fn empty_stack_is_a_single_zero_varint() {

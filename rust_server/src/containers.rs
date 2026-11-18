@@ -41,7 +41,7 @@
 //! authoritative mutation path.
 
 use crate::block_entities::{ContainerKind, ItemStack};
-use crate::inventory::{Stack, DEFAULT_MAX_STACK_SIZE};
+use crate::inventory::{max_stack_size, Stack, DEFAULT_MAX_STACK_SIZE};
 use crate::protocol as p;
 
 /// `MenuType.GENERIC_9X3` (chest) registry id.
@@ -1014,13 +1014,18 @@ pub fn quickcraft_type(button: i8) -> i32 {
 }
 
 /// `getQuickCraftPlaceCount`: charitable splits evenly, greedy places one,
-/// clone places a full stack.
-pub fn quickcraft_place_count(size: usize, kind: i32, stack_count: u32) -> u32 {
+/// clone places a full stack (`ItemStack#getMaxStackSize`, not always 64).
+pub fn quickcraft_place_count(
+    size: usize,
+    kind: i32,
+    stack_count: u32,
+    max_stack: u32,
+) -> u32 {
     let size = size.max(1) as u32;
     match kind {
         0 => stack_count / size,
         1 => 1,
-        2 => DEFAULT_MAX_STACK_SIZE,
+        2 => max_stack,
         _ => stack_count,
     }
 }
@@ -1081,7 +1086,7 @@ pub trait SlotAccess {
         }
         if !carried.is_empty()
             && (carried.item != current.item
-                || carried.count + current.count > DEFAULT_MAX_STACK_SIZE)
+                || carried.count + current.count > max_stack_size(current.item.unwrap_or(0)))
         {
             return Vec::new();
         }
@@ -1118,7 +1123,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         if t.is_empty() || t.item != Some(item) || t.damage != stack.damage {
             continue;
         }
-        let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(t.count);
+        let space = max_stack_size(item).saturating_sub(t.count);
         if space == 0 {
             continue;
         }
@@ -1135,7 +1140,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         if !t.is_empty() {
             continue;
         }
-        let moved = DEFAULT_MAX_STACK_SIZE.min(remaining);
+        let moved = max_stack_size(item).min(remaining);
         view.set(*target, Stack::damaged(item, moved, stack.damage));
         effect.touch(*target);
         remaining -= moved;
@@ -1193,7 +1198,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 // stack, SECONDARY a single item; the rest stays on the cursor.
                 if !carried.is_empty() && view.may_place(slot, carried) {
                     let amount = if click.button == 0 { carried.count } else { 1 };
-                    let moved = amount.min(DEFAULT_MAX_STACK_SIZE);
+                    let moved = amount.min(max_stack_size(carried.item.unwrap_or(0)));
                     if moved > 0 {
                         view.set(slot, Stack::damaged(carried.item.unwrap_or(0), moved, carried.damage));
                         effect.touch(slot);
@@ -1234,7 +1239,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             {
                 // Same item + components: merge PRIMARY=all / SECONDARY=1.
                 let amount = if click.button == 0 { carried.count } else { 1 };
-                let space = DEFAULT_MAX_STACK_SIZE.saturating_sub(current.count);
+                let space = max_stack_size(current.item.unwrap_or(0)).saturating_sub(current.count);
                 let moved = amount.min(space);
                 if moved > 0 {
                     view.set(
@@ -1253,7 +1258,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 }
             } else if view.may_place(slot, carried)
                 && view.may_pickup(slot)
-                && carried.count <= DEFAULT_MAX_STACK_SIZE
+                && carried.count <= max_stack_size(carried.item.unwrap_or(0))
             {
                 // Different item: swap cursor and slot.
                 view.set(slot, *carried);
@@ -1362,13 +1367,14 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             }
             if target.is_empty() {
                 if view.may_place(from, &source) {
-                    if source.count > DEFAULT_MAX_STACK_SIZE {
-                        view.set(from, Stack::of(source.item.unwrap_or(0), DEFAULT_MAX_STACK_SIZE));
+                    let limit = max_stack_size(source.item.unwrap_or(0));
+                    if source.count > limit {
+                        view.set(from, Stack::of(source.item.unwrap_or(0), limit));
                         view.set_hotbar_stack(
                             inv_slot,
                             Stack::of(
                                 source.item.unwrap_or(0),
-                                source.count - DEFAULT_MAX_STACK_SIZE,
+                                source.count - limit,
                             ),
                         );
                     } else {
@@ -1452,7 +1458,12 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             if current.is_empty() {
                 return effect;
             }
-            *carried = Stack::of(current.item.unwrap_or(0), DEFAULT_MAX_STACK_SIZE);
+            // `AbstractContainerMenu`: `slot.getItem().copyWithCount(getMaxStackSize())`.
+            *carried = Stack::damaged(
+                current.item.unwrap_or(0),
+                max_stack_size(current.item.unwrap_or(0)),
+                current.damage,
+            );
         }
         INPUT_PICKUP_ALL => {
             if !(0..=1).contains(&click.button) || click.slot < 0 || carried.is_empty() {
@@ -1470,7 +1481,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             }
             for full_stack_pass in [false, true] {
                 for slot in &candidates {
-                    if carried.count >= DEFAULT_MAX_STACK_SIZE {
+                    if carried.count >= max_stack_size(carried.item.unwrap_or(0)) {
                         break;
                     }
                     let stack = view.get(*slot);
@@ -1480,12 +1491,11 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     {
                         continue;
                     }
-                    if !full_stack_pass && stack.count == DEFAULT_MAX_STACK_SIZE {
+                    let limit = max_stack_size(stack.item.unwrap_or(0));
+                    if !full_stack_pass && stack.count == limit {
                         continue;
                     }
-                    let amount = stack
-                        .count
-                        .min(DEFAULT_MAX_STACK_SIZE - carried.count);
+                    let amount = stack.count.min(limit.saturating_sub(carried.count));
                     if amount == 0 {
                         continue;
                     }
@@ -1615,7 +1625,8 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
             let same_item = current.item == carried.item && current.damage == carried.damage;
             // `canItemQuickReplace(slot, carried, true)`.
             let replaceable = current.is_empty()
-                || (same_item && current.count <= DEFAULT_MAX_STACK_SIZE);
+                || (same_item
+                    && current.count <= max_stack_size(current.item.unwrap_or(0)));
             if replaceable
                 && view.may_place(slot, carried)
                 && (drag.kind == 2 || carried.count > drag.slots.len() as u32)
@@ -1655,8 +1666,14 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                         if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
                             continue;
                         }
-                        let place = quickcraft_place_count(slot_count, drag.kind, source.count);
-                        let new_count = (place + current.count).min(DEFAULT_MAX_STACK_SIZE);
+                        let limit = max_stack_size(item);
+                        let place = quickcraft_place_count(
+                            slot_count,
+                            drag.kind,
+                            source.count,
+                            limit,
+                        );
+                        let new_count = (place + current.count).min(limit);
                         if new_count == current.count {
                             continue;
                         }
