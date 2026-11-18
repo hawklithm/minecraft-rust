@@ -1404,15 +1404,33 @@ impl BlockWorld {
         // `ServerLevel#tickBlockEntities`). Collect first so the map is not
         // borrowed while we look up the subscribers.
         let mut changes: Vec<(crate::furnace::FurnaceKey, [u16; 4], [u16; 4])> = Vec::new();
+        let mut remainders: Vec<(crate::furnace::FurnaceKey, crate::inventory::Stack)> = Vec::new();
         for (fkey, furnace) in &mut self.furnaces {
             let before = furnace.properties();
             let event = furnace.tick();
+            if let Some(stack) = event.remainder {
+                remainders.push((*fkey, stack));
+            }
             if event.slots_changed || event.produced {
                 let after = furnace.properties();
                 if after != before {
                     changes.push((*fkey, before, after));
                 }
             }
+        }
+        for (fkey, stack) in remainders {
+            let Some(item) = stack.item else { continue };
+            let at = (
+                fkey.pos.0 as f64 + 0.5,
+                fkey.pos.1 as f64 + 0.5,
+                fkey.pos.2 as f64 + 0.5,
+            );
+            let id = self.take_entity_id();
+            self.dropped_items.insert(
+                id,
+                crate::inventory::DroppedItem::new(id, at, item, stack.count),
+            );
+            self.pending_item_spawns.push(id);
         }
         for (fkey, before, after) in changes {
             // CB 20 is pushed per open view by `sync_furnace_data` (which uses
@@ -6861,6 +6879,60 @@ mod tests {
         assert_eq!(world.furnace_properties(84)[0], 0, "the other BE is separate");
         assert_eq!(world.open_menu(83).unwrap().pos, a);
         assert_eq!(world.open_menu(84).unwrap().pos, b);
+    }
+
+    #[test]
+    fn r042d_two_viewers_taking_one_output_cannot_duplicate_it() {
+        let mut world = BlockWorld::new(4331);
+        let p1 = 85u64;
+        let p2 = 86u64;
+        let ingot = pm_item("iron_ingot");
+        let pos: Pos = (32, 64, 32);
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        rt.output = crate::inventory::Stack::of(ingot, 1);
+        world.furnaces.insert(fkey, rt);
+        world.open_container(p1, pos, crate::containers::MenuKind::Furnace);
+        world.open_container(p2, pos, crate::containers::MenuKind::Furnace);
+
+        let c1 = furnace_click(&world, p1, crate::furnace::SLOT_OUTPUT, 0, crate::containers::INPUT_PICKUP);
+        let o1 = world.click_furnace(p1, &c1).expect("P1 click decodes");
+        assert_eq!(o1.carried, crate::inventory::Stack::of(ingot, 1));
+        assert!(world.furnaces[&fkey].output.is_empty(), "one BE, output consumed once");
+
+        // P2 uses its own (stale) state id: the click is applied against the
+        // shared BE, which is already empty, so no second ingot appears.
+        let c2 = furnace_click(&world, p2, crate::furnace::SLOT_OUTPUT, 0, crate::containers::INPUT_PICKUP);
+        let o2 = world.click_furnace(p2, &c2).expect("P2 click decodes");
+        assert!(o2.carried.is_empty(), "no duplicate output for the second viewer");
+        let dropped: u32 = world
+            .dropped_items
+            .values()
+            .filter(|d| d.item == ingot)
+            .map(|d| d.count)
+            .sum();
+        assert_eq!(o1.carried.count + o2.carried.count + dropped, 1, "conservation");
+    }
+
+    #[test]
+    fn r042d_fuel_remainder_is_dropped_at_the_stove_position() {
+        let mut world = BlockWorld::new(4330);
+        let pos: Pos = (30, 64, 30);
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut rt = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        rt.input = crate::inventory::Stack::of(pm_item("iron_ore"), 1);
+        rt.fuel = crate::inventory::Stack::of(pm_item("lava_bucket"), 2);
+        world.furnaces.insert(fkey, rt);
+        world.tick_all_furnaces();
+        assert_eq!(
+            world.furnaces[&fkey].fuel,
+            crate::inventory::Stack::of(pm_item("lava_bucket"), 1)
+        );
+        assert_eq!(world.dropped_items.len(), 1, "the extra bucket is dropped");
+        let drop = world.dropped_items.values().next().expect("bucket drop");
+        assert_eq!(drop.item, pm_item("bucket"));
+        assert_eq!(drop.count, 1);
+        assert_eq!(world.take_item_spawns().len(), 1, "the drop is broadcast");
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {

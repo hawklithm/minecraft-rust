@@ -62,6 +62,19 @@ pub struct FurnaceEvent {
     /// 累计产出的经验（原版在取出产物时给玩家）。
     pub experience_gained: f32,
     pub produced: bool,
+    /// `Item#getCraftingRemainder()` of a consumed fuel (e.g. lava_bucket -> bucket).
+    /// More than one fuel item means the remainder drops beside the stove.
+    pub remainder: Option<Stack>,
+}
+
+/// 26.3 `Item#getCraftingRemainder` for the fuel items in `FUELS`. Lookup by
+/// registry name keeps this independent of numeric ids.
+pub fn crafting_remainder(item: u32) -> Option<u32> {
+    let registry = crate::items::item_registry();
+    match registry.name_of(item as usize)? {
+        "lava_bucket" => registry.id_of("bucket").map(|id| id as u32),
+        _ => None,
+    }
 }
 
 /// 查一条配方（只看输入物品与炉型；`kind=3` 营火也用 smelting 数据兜底）。
@@ -168,9 +181,15 @@ impl FurnaceRuntime {
         if cookable.is_some() && self.burn_time == 0 {
             if let Some(ticks) = self.fuel.item.and_then(fuel_ticks) {
                 if !self.fuel.is_empty() {
+                    let burnt_item = self.fuel.item.unwrap();
+                    let remainder = crafting_remainder(burnt_item);
                     self.fuel.count = self.fuel.count.saturating_sub(1);
                     if self.fuel.count == 0 {
-                        self.fuel = Stack::EMPTY;
+                        // `consumeFuel`: a remainder replaces the emptied fuel
+                        // stack in the slot (lava bucket -> empty bucket).
+                        self.fuel = remainder.map(|id| Stack::of(id, 1)).unwrap_or(Stack::EMPTY);
+                    } else if let Some(remainder) = remainder {
+                        event.remainder = Some(Stack::of(remainder, 1));
                     }
                     self.burn_time = ticks;
                     self.burn_duration = ticks;
@@ -439,6 +458,27 @@ mod tests {
         }
         assert!(f.take_experience() > 0.0);
         assert_eq!(f.take_experience(), 0.0);
+    }
+
+    #[test]
+    fn lava_bucket_leaves_an_empty_bucket_in_the_fuel_slot() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("lava_bucket", 1));
+        let event = f.tick();
+        assert_eq!(f.fuel, s("bucket", 1), "vanilla consumeFuel remainder");
+        assert_eq!(f.burn_time, fuel_ticks(id("lava_bucket")).unwrap());
+        assert!(event.remainder.is_none(), "one bucket stays in the fuel slot");
+    }
+
+    #[test]
+    fn excess_fuel_remainder_is_dropped_beside_the_stove() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        f.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        f.set_slot(SLOT_FUEL, s("lava_bucket", 2));
+        let event = f.tick();
+        assert_eq!(f.fuel, s("lava_bucket", 1));
+        assert_eq!(event.remainder, Some(s("bucket", 1)));
     }
 
     #[test]
