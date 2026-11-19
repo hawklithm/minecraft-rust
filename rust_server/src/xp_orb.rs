@@ -41,7 +41,38 @@ pub const INT_SERIALIZER: u32 = 1;
 
 const COLLISION_EPSILON: f64 = 1.0e-7;
 
-/// Clip one movement axis against the full-cube collision view currently
+/// One axis-aligned collision box in block-local [0,1] coordinates.
+///
+/// The server does not yet carry the full `VoxelShape` registry. Keep unknown
+/// solid blocks on the previous full-cube approximation, while modeling slab
+/// shapes from their actual 26.3 block-state property.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockCollisionBox {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl BlockCollisionBox {
+    pub const FULL_BLOCK: Self = Self { min: [0.0; 3], max: [1.0; 3] };
+    pub const BOTTOM_SLAB: Self = Self { min: [0.0; 3], max: [1.0, 0.5, 1.0] };
+    pub const TOP_SLAB: Self = Self { min: [0.0, 0.5, 0.0], max: [1.0; 3] };
+
+    pub fn for_block_state(name: &str, state_id: u32) -> Self {
+        if !name.ends_with("_slab") {
+            return Self::FULL_BLOCK;
+        }
+        match crate::state_props::state_value(state_id, "type") {
+            Some("bottom") => Self::BOTTOM_SLAB,
+            Some("top") => Self::TOP_SLAB,
+            Some("double") => Self::FULL_BLOCK,
+            // An unknown or incomplete property set must not turn a solid
+            // block into a hole. All built-in SlabBlock states declare `type`.
+            _ => Self::FULL_BLOCK,
+        }
+    }
+}
+
+/// Clip one movement axis against the collision boxes currently
 /// exposed by the server world. Entity positions use the vanilla feet-center
 /// convention; experience orbs use their registered width and height.
 fn clip_axis_motion(
@@ -50,7 +81,7 @@ fn clip_axis_motion(
     delta: f64,
     width: f64,
     height: f64,
-    solid_at: &dyn Fn(i32, i32, i32) -> bool,
+    collision_box_at: &dyn Fn(i32, i32, i32) -> Option<BlockCollisionBox>,
 ) -> f64 {
     if delta == 0.0 {
         return 0.0;
@@ -84,21 +115,29 @@ fn clip_axis_motion(
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
-                if !solid_at(x, y, z) {
-                    continue;
-                }
+                let Some(shape) = collision_box_at(x, y, z) else { continue };
                 let block = [x as f64, y as f64, z as f64];
+                let shape_min = [
+                    block[0] + shape.min[0],
+                    block[1] + shape.min[1],
+                    block[2] + shape.min[2],
+                ];
+                let shape_max = [
+                    block[0] + shape.max[0],
+                    block[1] + shape.max[1],
+                    block[2] + shape.max[2],
+                ];
                 let intersects_other_axes = (0..3).all(|other| {
                     other == axis
-                        || (bounds[other][1] > block[other] + COLLISION_EPSILON
-                            && bounds[other][0] < block[other] + 1.0 - COLLISION_EPSILON)
+                        || (bounds[other][1] > shape_min[other] + COLLISION_EPSILON
+                            && bounds[other][0] < shape_max[other] - COLLISION_EPSILON)
                 });
                 if !intersects_other_axes {
                     continue;
                 }
 
-                let block_min = block[axis];
-                let block_max = block_min + 1.0;
+                let block_min = shape_min[axis];
+                let block_max = shape_max[axis];
                 if clipped > 0.0
                     && bounds[axis][1] <= block_min + COLLISION_EPSILON
                     && bounds[axis][1] + clipped > block_min
@@ -314,13 +353,13 @@ impl ExperienceOrb {
         dx * dx + dy * dy + dz * dz
     }
 
-    /// One `ExperienceOrb.tick` step of motion. `solid_at` is
-    /// `Level#getBlockState(pos).isSolid()` for the block under a coordinate.
+    /// One `ExperienceOrb.tick` step of motion. `collision_box_at` returns a
+    /// block-local collision box, if the state collides with entities.
     pub fn tick_motion(
         &mut self,
         followers_eye: Option<(f64, f64, f64)>,
         underwater: bool,
-        solid_at: &dyn Fn(i32, i32, i32) -> bool,
+        collision_box_at: &dyn Fn(i32, i32, i32) -> Option<BlockCollisionBox>,
     ) {
         if underwater {
             // `ExperienceOrb#setUnderwaterMovement` (26.3): water replaces
@@ -356,18 +395,18 @@ impl ExperienceOrb {
 
         // `Entity.move(SELF, delta)` resolves Y, X, then Z against the entity
         // bounding box and clears velocity on any clipped axis.
-        let dy = clip_axis_motion(self.pos(), 1, self.vy, width, height, solid_at);
+        let dy = clip_axis_motion(self.pos(), 1, self.vy, width, height, collision_box_at);
         self.y += dy;
         let vertical_collision_below = self.vy < 0.0 && dy > self.vy + COLLISION_EPSILON;
         if (dy - self.vy).abs() > COLLISION_EPSILON {
             self.vy = 0.0;
         }
-        let dx = clip_axis_motion(self.pos(), 0, self.vx, width, height, solid_at);
+        let dx = clip_axis_motion(self.pos(), 0, self.vx, width, height, collision_box_at);
         self.x += dx;
         if (dx - self.vx).abs() > COLLISION_EPSILON {
             self.vx = 0.0;
         }
-        let dz = clip_axis_motion(self.pos(), 2, self.vz, width, height, solid_at);
+        let dz = clip_axis_motion(self.pos(), 2, self.vz, width, height, collision_box_at);
         self.z += dz;
         if (dz - self.vz).abs() > COLLISION_EPSILON {
             self.vz = 0.0;
@@ -382,7 +421,18 @@ impl ExperienceOrb {
         let support_z0 = (self.z - half_width + COLLISION_EPSILON).floor() as i32;
         let support_z1 = (self.z + half_width - COLLISION_EPSILON).floor() as i32;
         let supported = (support_x0..=support_x1).any(|x| {
-            (support_z0..=support_z1).any(|z| solid_at(x, support_y, z))
+            (support_z0..=support_z1).any(|z| {
+                collision_box_at(x, support_y, z).is_some_and(|shape| {
+                    let surface_y = support_y as f64 + shape.max[1];
+                    let overlaps_x = self.x + half_width > x as f64 + shape.min[0] + COLLISION_EPSILON
+                        && self.x - half_width < x as f64 + shape.max[0] - COLLISION_EPSILON;
+                    let overlaps_z = self.z + half_width > z as f64 + shape.min[2] + COLLISION_EPSILON
+                        && self.z - half_width < z as f64 + shape.max[2] - COLLISION_EPSILON;
+                    overlaps_x
+                        && overlaps_z
+                        && (surface_y - self.y).abs() <= COLLISION_EPSILON * 2.0
+                })
+            })
         });
         let bounced = vertical_collision_below && fall_speed < -GRAVITY;
         self.on_ground = !bounced && (vertical_collision_below || supported);
@@ -593,13 +643,17 @@ impl BlockWorld {
             followers.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
             let eye = followers.first().map(|(_, eye, _)| *eye);
             let before = orb.pos();
-            let solid = |x: i32, y: i32, z: i32| {
-                crate::worldgen::is_solid(
-                    self.block((x, y, z)).unwrap_or(crate::worldgen::AIR),
-                )
+            let collision_box = |x: i32, y: i32, z: i32| {
+                let pos = (x, y, z);
+                let id = self.block(pos)?;
+                if !crate::worldgen::is_solid(id) {
+                    return None;
+                }
+                let name = crate::worldgen::block_name(id);
+                Some(BlockCollisionBox::for_block_state(&name, self.state_at(pos)))
             };
             let underwater = eye_is_in_water(self, &orb);
-            orb.tick_motion(eye, underwater, &solid);
+            orb.tick_motion(eye, underwater, &collision_box);
             if orb.age >= LIFETIME {
                 removed.push(id);
                 continue;
@@ -748,7 +802,9 @@ mod tests {
         let mut orb = ExperienceOrb::new(84, (0.5, 64.0, 0.5), 1);
         orb.on_ground = true;
         orb.vx = 0.8;
-        let wall = |x, y, z| (x, y, z) == (1, 64, 0);
+        let wall = |x, y, z| {
+            ((x, y, z) == (1, 64, 0)).then_some(BlockCollisionBox::FULL_BLOCK)
+        };
 
         orb.tick_motion(None, false, &wall);
 
@@ -761,7 +817,9 @@ mod tests {
         let mut orb = ExperienceOrb::new(85, (1.5, 64.0, 0.5), 1);
         orb.on_ground = true;
         orb.vx = -1.0;
-        let wall = |x, y, z| (x, y, z) == (0, 64, 0);
+        let wall = |x, y, z| {
+            ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::FULL_BLOCK)
+        };
 
         orb.tick_motion(None, false, &wall);
 
@@ -770,8 +828,90 @@ mod tests {
     }
 
     #[test]
+    fn bottom_slab_does_not_collide_with_the_empty_upper_half() {
+        let mut orb = ExperienceOrb::new(93, (0.5, 65.1, 0.5), 1);
+        orb.vy = -0.2;
+        // The old collision callback reports the slab as a full solid cube.
+        let slab_block = |x, y, z| {
+            ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::BOTTOM_SLAB)
+        };
+
+        orb.tick_motion(None, false, &slab_block);
+
+        assert!(
+            (orb.y - 64.87).abs() < 1.0e-9,
+            "a bottom slab only occupies y=64..64.5, so the orb should pass through its upper half: y={}",
+            orb.y,
+        );
+    }
+
+    #[test]
+    fn bottom_slab_collision_clips_at_half_height() {
+        let mut orb = ExperienceOrb::new(94, (0.5, 64.7, 0.5), 1);
+        orb.vy = -0.2;
+        let slab = |x, y, z| {
+            ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::BOTTOM_SLAB)
+        };
+
+        orb.tick_motion(None, false, &slab);
+
+        assert!((orb.y - 64.5).abs() < 1.0e-9, "bottom slab top is y=64.5: {}", orb.y);
+        assert!((orb.vy - 0.092).abs() < 1.0e-9, "slab collision keeps the vanilla bounce");
+        assert!(!orb.on_ground, "the orb is airborne after bouncing");
+    }
+
+    #[test]
+    fn world_tick_uses_the_slab_block_state_collision_shape() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        let slab_id = crate::block_interaction::block_registry()
+            .id_of("stone_slab")
+            .expect("vanilla stone_slab block") as u32;
+        assert!(world.set_block_with_props(
+            (0, 64, 0),
+            slab_id,
+            &[("type", "bottom"), ("waterlogged", "false")],
+        ));
+        assert_eq!(
+            crate::state_props::state_value(world.state_at((0, 64, 0)), "type"),
+            Some("bottom"),
+        );
+
+        let mut orb = ExperienceOrb::new(95, (0.5, 65.1, 0.5), 1);
+        orb.vy = -0.2;
+        world.xp_orbs.insert(orb.id, orb);
+        world.tick_xp_orbs();
+
+        let orb = world.xp_orbs.get(&95).expect("orb remains in the world");
+        assert!((orb.y - 64.87).abs() < 1.0e-9, "orb falls through empty slab half: {}", orb.y);
+    }
+
+    #[test]
+    fn slab_collision_box_matches_bottom_top_and_double_states() {
+        let slab_id = crate::block_interaction::block_registry()
+            .id_of("stone_slab")
+            .expect("vanilla stone_slab block") as u32;
+
+        for (kind, expected) in [
+            ("bottom", BlockCollisionBox::BOTTOM_SLAB),
+            ("top", BlockCollisionBox::TOP_SLAB),
+            ("double", BlockCollisionBox::FULL_BLOCK),
+        ] {
+            let state_id = crate::state_props::state_id(slab_id, &[("type", kind)])
+                .expect("valid vanilla slab state");
+            assert_eq!(
+                BlockCollisionBox::for_block_state("stone_slab", state_id),
+                expected,
+                "collision shape for {kind} slab",
+            );
+        }
+    }
+
+    #[test]
     fn edge_support_uses_the_full_orb_bbox_and_bounce_leaves_ground() {
-        let ledge = |x, y, z| (x, y, z) == (0, 63, 0);
+        let ledge = |x, y, z| {
+            ((x, y, z) == (0, 63, 0)).then_some(BlockCollisionBox::FULL_BLOCK)
+        };
         let mut resting = ExperienceOrb::new(86, (1.1, 64.0, 0.5), 1);
         resting.on_ground = true;
         resting.tick_motion(None, false, &ledge);
@@ -848,7 +988,7 @@ mod tests {
     #[test]
     fn underwater_player_following_is_applied_after_buoyancy() {
         let mut orb = ExperienceOrb::new(92, (0.5, 64.0, 0.5), 1);
-        let no_collision = |_: i32, _: i32, _: i32| false;
+        let no_collision = |_: i32, _: i32, _: i32| None;
 
         orb.tick_motion(Some((0.5, 64.5, 0.5)), true, &no_collision);
 
