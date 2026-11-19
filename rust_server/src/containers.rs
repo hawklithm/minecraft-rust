@@ -772,7 +772,7 @@ pub fn decode_button_click(payload: &[u8]) -> Option<ButtonClick> {
     Some(ButtonClick { container_id, button_id: button_id as i32 })
 }
 
-/// Bounded decode of untrusted SB 17. Returns `None` (caller ignores the
+/// Bounded decode of untrusted SB 18 `container_click`. Returns `None` (caller ignores the
 /// packet / resyncs) on any malformed, oversized, truncated or trailing data —
 /// never panics and never allocates from an untrusted length.
 pub fn decode_click(payload: &[u8]) -> Option<Click> {

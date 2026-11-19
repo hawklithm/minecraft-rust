@@ -2480,7 +2480,7 @@ async fn configuration_stage(
                     .write_packet_plain(CB_CONTAINER_SET_SLOT, &result_packet)
                     .await;
                 let data_packet = crate::furnace::encode_container_set_data(
-                    container_id as u8,
+                    container_id,
                     0,
                     cost as u16,
                 );
@@ -2525,7 +2525,7 @@ async fn configuration_stage(
                 };
                 let cid = button.container_id;
                 let payload = crate::furnace::encode_container_set_data(
-                    cid as u8,
+                    cid,
                     0,
                     button.button_id as i16 as u16,
                 );
@@ -3894,7 +3894,7 @@ async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, 
                     .enumerate()
                     .map(|(index, value)| {
                         crate::furnace::encode_container_set_data(
-                            container_id as u8,
+                            container_id,
                             index as u16,
                             *value,
                         )
@@ -3921,7 +3921,7 @@ async fn sync_anvil_data(conn: &mut GameConnection, state: &Arc<ServerState>, pl
             return;
         }
         crate::furnace::encode_container_set_data(
-            menu.container_id as u8,
+            menu.container_id,
             0,
             world.anvil_cost(player_key).unwrap_or(0),
         )
@@ -3946,7 +3946,7 @@ async fn sync_stonecutter_data(conn: &mut GameConnection, state: &Arc<ServerStat
             .get(&player_key)
             .map(|rt| rt.selected as u16)
             .unwrap_or(u16::MAX); // -1
-        crate::furnace::encode_container_set_data(menu.container_id as u8, 0, selected)
+        crate::furnace::encode_container_set_data(menu.container_id, 0, selected)
     };
     let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
 }

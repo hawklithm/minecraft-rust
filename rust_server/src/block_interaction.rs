@@ -913,7 +913,7 @@ pub struct BlockWorld {
     /// `(dimension, BlockPos)`. A player opening a menu never owns the stove.
     pub furnaces: std::collections::BTreeMap<crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime>,
     /// E81: pending CB 20 `container_set_data`.
-    pub pending_furnace_data: Vec<(u8, u16, u16)>,
+    pub pending_furnace_data: Vec<(u32, u16, u16)>,
     /// E83: blocks that need a gravity check.
     gravity_queue: std::collections::BTreeSet<Pos>,
     /// E83: 20 Hz gate for gravity.
@@ -1650,16 +1650,16 @@ impl BlockWorld {
             // each menu's container id and dedupe state). This queue keeps the
             // legacy RCON/debug consumer working; slot 14 is only a fallback
             // when nobody is looking at the stove.
-            let viewers: Vec<u8> = self
+            let viewers: Vec<u32> = self
                 .menus
                 .values()
                 .filter(|m| {
                     m.kind.is_furnace()
                         && crate::furnace::FurnaceKey::new(m.pos) == fkey
                 })
-                .map(|m| m.container_id as u8)
+                .map(|m| m.container_id)
                 .collect();
-            let targets: Vec<u8> = if viewers.is_empty() { vec![14] } else { viewers };
+            let targets: Vec<u32> = if viewers.is_empty() { vec![14] } else { viewers };
             for container_id in targets {
                 for (index, (old, new)) in before.iter().zip(after.iter()).enumerate() {
                     if old != new {
@@ -1675,7 +1675,7 @@ impl BlockWorld {
         }
     }
 
-    pub fn take_furnace_data(&mut self) -> Vec<(u8, u16, u16)> {
+    pub fn take_furnace_data(&mut self) -> Vec<(u32, u16, u16)> {
         std::mem::take(&mut self.pending_furnace_data)
     }
 

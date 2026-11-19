@@ -1429,7 +1429,8 @@ impl PlayApp {
         }
     }
 
-    /// E68: route a mouse click inside the container window to SB 17.
+    /// E68: route a mouse click inside a container window to SB 18, or a
+    /// stonecutter recipe button to SB 17.
     ///
     /// Left/right mouse clicks send PICKUP; Shift+left sends QUICK_MOVE.
     /// Queue a container click using the authoritative menu snapshot.
@@ -1445,19 +1446,33 @@ impl PlayApp {
         else {
             return;
         };
-        let (cid, state_id, target, carried, target_empty, inside_panel) = {
+        let (cid, state_id, target, carried, target_empty, inside_panel, recipe_button) = {
             let inv = match self.session.inventory.lock() {
                 Ok(inv) => inv,
                 Err(_) => return,
             };
             let Some(w) = inv.window.as_ref() else { return };
             let layout = crate::inventory::WindowLayout::new(w, (extent_w, extent_h));
+            let recipe_button = if button == winit::event::MouseButton::Left && w.menu_type == 24 {
+                crate::inventory::stonecutter_recipe_button_target(
+                    w, &layout, self.cursor.0, self.cursor.1,
+                )
+            } else {
+                None
+            };
             let slot = forced_slot.or_else(|| layout.slot_at(self.cursor.0, self.cursor.1));
             let inside_panel = layout.panel.contains(self.cursor.0, self.cursor.1);
             let target = slot.unwrap_or(crate::inventory::SLOT_OUTSIDE);
             let target_empty = slot.and_then(|i| w.slots.get(i.max(0) as usize)).is_none_or(Option::is_none);
-            (w.container_id, w.state_id, target, w.carried, target_empty, inside_panel)
+            (w.container_id, w.state_id, target, w.carried, target_empty, inside_panel, recipe_button)
         };
+        if let Some(button_id) = recipe_button {
+            self.session.queue_packet(
+                crate::packet_ids::SB_CONTAINER_BUTTON_CLICK,
+                crate::inventory::encode_button_click(cid, button_id),
+            );
+            return;
+        }
         let action = if target == crate::inventory::SLOT_OUTSIDE {
             if inside_panel || carried.is_none() { return; }
             match button {
@@ -1495,7 +1510,7 @@ impl PlayApp {
             input,
             carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count, damage: s.damage }),
         );
-        self.session.queue_packet(17, payload);
+        self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, payload);
     }
 
     fn queue_window_action(&mut self, slot: i16, action: crate::inventory::ContainerAction) {
@@ -1505,7 +1520,7 @@ impl PlayApp {
             (window.container_id, window.state_id, window.carried)
         };
         let Some((input, button)) = crate::inventory::container_action_packet(action, self.creative_mode) else { return };
-        self.session.queue_packet(17, crate::inventory::encode_click(container_id, state_id, slot, button, input, carried));
+        self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, crate::inventory::encode_click(container_id, state_id, slot, button, input, carried));
     }
 
     fn begin_container_press(&mut self, button: winit::event::MouseButton) {
@@ -1600,7 +1615,7 @@ impl PlayApp {
             let Some(window) = inv.window.as_ref() else { return };
             (window.container_id, window.state_id, window.carried)
         };
-        self.session.queue_packet(17, crate::inventory::encode_click(container_id, state_id, target, button, input, carried));
+        self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, crate::inventory::encode_click(container_id, state_id, target, button, input, carried));
     }
 
     /// Vanilla number-key action over a slot: swap it with the corresponding
@@ -1636,7 +1651,7 @@ impl PlayApp {
             crate::inventory::INPUT_SWAP,
             carried,
         );
-        self.session.queue_packet(17, payload);
+        self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, payload);
     }
 
     /// E68: copy the shared inventory state into the HUD snapshot.
@@ -1656,6 +1671,7 @@ impl PlayApp {
                 container_slots: w.container_slots(),
                 slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count, s.damage))).collect(),
                 carried: w.carried.map(|s| (s.item, s.count, s.damage)),
+                selected_recipe: w.selected_recipe,
             });
             (hotbar, inv.selected, panel)
         };

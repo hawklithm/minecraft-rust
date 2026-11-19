@@ -482,9 +482,9 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
 }
 
 /// CB 20 `container_set_data`.
-pub fn encode_container_set_data(container_id: u8, property: u16, value: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
-    out.push(container_id);
+pub fn encode_container_set_data(container_id: u32, property: u16, value: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7);
+    crate::protocol::write_varint(&mut out, container_id);
     out.extend_from_slice(&property.to_be_bytes());
     out.extend_from_slice(&value.to_be_bytes());
     out
@@ -754,9 +754,14 @@ mod tests {
     }
 
     #[test]
-    fn container_set_data_is_five_bytes() {
+    fn container_set_data_uses_varint_container_ids() {
         let payload = encode_container_set_data(1, 2, 137);
         assert_eq!(payload, vec![1, 0, 2, 0, 137]);
+        assert_eq!(
+            encode_container_set_data(300, 0, u16::MAX),
+            vec![0xac, 0x02, 0, 0, 0xff, 0xff],
+            "container id is a VarInt even after the one-byte range",
+        );
     }
 
     #[test]

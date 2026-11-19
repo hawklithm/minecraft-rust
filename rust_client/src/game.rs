@@ -515,6 +515,16 @@ pub fn spawn_net_thread(
                                         .apply_slot(cid, state, slot, stack);
                                 }
                             }
+                            CB_CONTAINER_SET_DATA => {
+                                if let Some((cid, property, value)) =
+                                    crate::inventory::decode_set_data(&payload)
+                                {
+                                    inventory
+                                        .lock()
+                                        .unwrap()
+                                        .apply_data(cid, property, value);
+                                }
+                            }
                             CB_SET_HELD_SLOT => {
                                 if let Some(slot) = crate::inventory::decode_held_slot(&payload) {
                                     inventory.lock().unwrap().set_held_slot(slot);

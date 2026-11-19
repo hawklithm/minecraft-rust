@@ -33,7 +33,7 @@ pub const INPUT_THROW: u32 = 4;
 pub const INPUT_QUICK_CRAFT: u32 = 5;
 pub const INPUT_PICKUP_ALL: u32 = 6;
 
-/// A vanilla container interaction before it is encoded as `SB 17`.
+/// A vanilla container interaction before it is encoded as `SB 18`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerAction {
     Pickup { right_button: bool },
@@ -153,6 +153,9 @@ pub struct Window {
     /// `AbstractContainerMenu.getCarried()` (the stack on the cursor).
     pub carried: Option<Stack>,
     pub state_id: i32,
+    /// StonecutterMenu.DataSlot(0), received in CB 20. `None` means no update
+    /// has arrived for this menu yet; -1 is the server's explicit no-recipe state.
+    pub selected_recipe: Option<i16>,
 }
 
 impl Window {
@@ -168,6 +171,7 @@ impl Window {
             14 => 3,  // Furnace: input, fuel, result
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
+            24 => 2,  // Stonecutter: input + selected result
             _ => self.slots.len().saturating_sub(36),
         }
     }
@@ -259,6 +263,15 @@ impl InventoryState {
         }
     }
 
+    /// Apply CB 20 `container_set_data` to the currently open menu.
+    pub fn apply_data(&mut self, container_id: u32, property: i16, value: i16) {
+        if let Some(window) = self.window.as_mut() {
+            if window.container_id == container_id && window.menu_type == 24 && property == 0 {
+                window.selected_recipe = Some(value);
+            }
+        }
+    }
+
     pub fn set_held_slot(&mut self, slot: usize) {
         if slot < 9 {
             self.selected = slot;
@@ -272,6 +285,7 @@ impl InventoryState {
             12 => 10 + 36,
             14 | 19 => 3 + 36,
             16 => 5 + 36,
+            24 => 2 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -281,6 +295,7 @@ impl InventoryState {
             slots: vec![None; slots],
             carried: None,
             state_id: 0,
+            selected_recipe: None,
         });
     }
 
@@ -386,6 +401,21 @@ pub fn decode_set_slot(payload: &[u8]) -> Option<(u32, i32, i16, Option<Stack>)>
     Some((container_id, state_id, slot, stack))
 }
 
+/// CB 20 body → (container_id, property, value).
+pub fn decode_set_data(payload: &[u8]) -> Option<(u32, i16, i16)> {
+    let mut off = 0usize;
+    let container_id = p::read_varint(payload, &mut off);
+    let property_end = off.checked_add(2)?;
+    let property = i16::from_be_bytes(payload.get(off..property_end)?.try_into().ok()?);
+    off = property_end;
+    let value_end = off.checked_add(2)?;
+    let value = i16::from_be_bytes(payload.get(off..value_end)?.try_into().ok()?);
+    if value_end != payload.len() {
+        return None;
+    }
+    Some((container_id, property, value))
+}
+
 /// CB 96 body → slot.
 pub fn decode_held_slot(payload: &[u8]) -> Option<usize> {
     let mut off = 0usize;
@@ -441,7 +471,7 @@ fn write_hashed_stack(out: &mut Vec<u8>, stack: Option<Stack>) {
     }
 }
 
-/// SB 17 `container_click`. `changed` stays empty: the server re-syncs with
+/// SB 18 `container_click`. `changed` stays empty: the server re-syncs with
 /// CB 19 after every click (ledger E67 boundary — HashedStack is not
 /// validated server-side either).
 pub fn encode_click(
@@ -475,6 +505,15 @@ pub fn encode_close(container_id: u32) -> Vec<u8> {
     out
 }
 
+/// SB 17 `container_button_click` = `[container id VarInt][button id VarInt]`.
+/// Stonecutter buttons use the selected recipe's zero-based index.
+pub fn encode_button_click(container_id: u32, button_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    p::write_varint(&mut out, container_id);
+    p::write_varint(&mut out, button_id);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Window layout (screen pixels, top-left origin)
 // ---------------------------------------------------------------------------
@@ -502,6 +541,30 @@ pub struct WindowLayout {
     pub panel: Rect,
     pub slots: Vec<(i16, Rect)>,
     pub title: Rect,
+    /// Stonecutter's two non-slot recipe-selection buttons (previous, next).
+    pub recipe_buttons: Option<(Rect, Rect)>,
+}
+
+/// Convert a click on the stonecutter's non-slot recipe buttons into the
+/// zero-based button id sent by `ServerboundContainerButtonClickPacket`.
+pub fn stonecutter_recipe_button_target(
+    window: &Window,
+    layout: &WindowLayout,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    if window.menu_type != 24 {
+        return None;
+    }
+    let (previous, next) = layout.recipe_buttons?;
+    let selected = window.selected_recipe.unwrap_or(-1);
+    if previous.contains(x, y) {
+        Some(selected.saturating_sub(1).max(0) as u32)
+    } else if next.contains(x, y) {
+        Some(selected.saturating_add(1).max(0) as u32)
+    } else {
+        None
+    }
 }
 
 /// Slot pitch used by the window (the HUD uses 40 px; the panel uses the same
@@ -554,6 +617,10 @@ impl WindowLayout {
                 add(1, 162.0, 37.0);
                 add(2, 220.0, 37.0);
             }
+            24 => {
+                add(0, 104.0, 35.0); // ingredient
+                add(1, 148.0, 35.0); // selected recipe result
+            }
             _ => {
                 for slot in 0..container {
                     let row = slot / 9;
@@ -570,7 +637,20 @@ impl WindowLayout {
         for k in 0..9usize {
             add(container + 27 + k, player_x + k as f32 * 18.0, player_top + 58.0);
         }
-        Self::from_vanilla_positions(positions, screen)
+        let mut layout = Self::from_vanilla_positions(positions, screen);
+        if menu_type == 24 {
+            let scale = WINDOW_SLOT_PX / 18.0;
+            let origin_x = layout.panel.x + 10.0 - 8.0 * scale;
+            let origin_y = layout.panel.y + 10.0 + 20.0 - 18.0 * scale;
+            let button = |x: f32| Rect {
+                x: origin_x + x * scale,
+                y: origin_y + 18.0 * scale,
+                w: 18.0 * scale,
+                h: 18.0 * scale,
+            };
+            layout.recipe_buttons = Some((button(12.0), button(35.0)));
+        }
+        layout
     }
 
     /// Layout from just the container slot count for older HUD snapshots.
@@ -606,6 +686,7 @@ impl WindowLayout {
             panel,
             slots,
             title: Rect { x: panel.x + pad, y: panel.y + pad, w: content_w, h: title_h },
+            recipe_buttons: None,
         }
     }
 
@@ -777,6 +858,46 @@ mod tests {
 
         assert_eq!(decode_held_slot(&[3]), Some(3));
         assert_eq!(decode_held_slot(&[9]), None, "out of range");
+    }
+
+    #[test]
+    fn stonecutter_data_and_button_click_use_varint_container_ids() {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 300);
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        payload.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(decode_set_data(&payload), Some((300, 0, -1)));
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert_eq!(decode_set_data(&trailing), None, "trailing bytes are rejected");
+
+        let mut inv = InventoryState::default();
+        inv.open_window(300, 24, "Stonecutter".into());
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.container_slots(), 2);
+        assert_eq!(window.slots.len(), 38);
+        assert_eq!(window.selected_recipe, None);
+        inv.apply_data(299, 0, 4);
+        assert_eq!(inv.window.as_ref().unwrap().selected_recipe, None, "other container is ignored");
+        inv.apply_data(300, 1, 4);
+        assert_eq!(inv.window.as_ref().unwrap().selected_recipe, None, "non-stonecutter property is ignored");
+        inv.apply_data(300, 0, -1);
+        assert_eq!(inv.window.as_ref().unwrap().selected_recipe, Some(-1));
+
+        assert_eq!(encode_button_click(300, 128), vec![0xac, 0x02, 0x80, 0x01]);
+
+        let window = inv.window.as_ref().unwrap();
+        let layout = WindowLayout::new(window, (1280, 720));
+        let (_, next) = layout.recipe_buttons.unwrap();
+        let center = |rect: Rect| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        assert_eq!(stonecutter_recipe_button_target(window, &layout, center(next).0, center(next).1), Some(0));
+        inv.apply_data(300, 0, 3);
+        let window = inv.window.as_ref().unwrap();
+        let layout = WindowLayout::new(window, (1280, 720));
+        let (previous, next) = layout.recipe_buttons.unwrap();
+        assert_eq!(stonecutter_recipe_button_target(window, &layout, center(previous).0, center(previous).1), Some(2));
+        assert_eq!(stonecutter_recipe_button_target(window, &layout, center(next).0, center(next).1), Some(4));
+        assert_eq!(stonecutter_recipe_button_target(window, &layout, 1.0, 1.0), None);
     }
 
     #[test]
@@ -953,11 +1074,19 @@ mod tests {
     #[test]
     fn vanilla_menu_layouts_hit_test_every_server_slot() {
         for screen in [(1280, 720), (854, 480)] {
-            for (menu_type, container) in [(2, 27), (12, 10), (14, 3), (16, 5), (19, 3)] {
+            for (menu_type, container) in [(2, 27), (12, 10), (14, 3), (16, 5), (19, 3), (24, 2)] {
                 let layout = WindowLayout::for_menu(menu_type, container, screen);
                 assert_eq!(layout.slots.len(), container + 36, "menu type {menu_type}");
                 for (slot, rect) in &layout.slots {
                     assert_eq!(layout.slot_at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), Some(*slot), "menu {menu_type}, slot {slot}");
+                }
+                if menu_type == 24 {
+                    let (previous, next) = layout.recipe_buttons.expect("stonecutter recipe controls");
+                    assert!(layout.panel.contains(previous.x, previous.y));
+                    assert!(layout.panel.contains(next.x, next.y));
+                    assert!(!previous.contains(next.x + next.w / 2.0, next.y + next.h / 2.0));
+                } else {
+                    assert_eq!(layout.recipe_buttons, None, "menu type {menu_type}");
                 }
                 assert_eq!(layout.slot_at(2.0, 2.0), None);
             }

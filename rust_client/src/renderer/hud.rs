@@ -429,6 +429,8 @@ pub struct WindowPanel {
     /// Menu slots in wire order (container… then the 36 player slots).
     pub slots: Vec<Option<(u32, u32, u32)>>,
     pub carried: Option<(u32, u32, u32)>,
+    /// Stonecutter recipe index acknowledged by CB 20 (negative means none).
+    pub selected_recipe: Option<i16>,
 }
 
 impl Default for HudState {
@@ -862,6 +864,24 @@ fn draw_window(
     push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
     push_text(out, layout.title.x + 2.0, layout.title.y, &panel.title, 2.0,
               [1.0, 1.0, 1.0, 0.96], w, h);
+    if panel.menu_type == 24 {
+        if let Some((previous, next)) = layout.recipe_buttons {
+            for (rect, label) in [(previous, "PREV"), (next, "NEXT")] {
+                let hovered = rect.contains(cursor.0, cursor.1);
+                let shade = if hovered { 0.34 } else { 0.24 };
+                push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h,
+                          [shade, shade, shade + 0.03, 0.98], w, h);
+                push_text(out, rect.x + 4.0, rect.y + rect.h * 0.38, label, 1.25,
+                          [1.0, 1.0, 1.0, 0.98], w, h);
+            }
+            let selected = match panel.selected_recipe {
+                Some(index) if index >= 0 => format!("RECIPE {}", index + 1),
+                _ => "RECIPE --".to_string(),
+            };
+            push_text(out, previous.x, previous.y + previous.h + 4.0, &selected, 1.25,
+                      [0.92, 0.92, 0.95, 0.96], w, h);
+        }
+    }
     let hover = layout.slot_at(cursor.0, cursor.1);
     for (slot, r) in &layout.slots {
         let stack = panel.slots.get(*slot as usize).copied().flatten();
