@@ -92,6 +92,40 @@ pub fn read_string(buf: &[u8], off: &mut usize) -> String {
     s.to_string()
 }
 
+/// Bounded, non-panicking UTF string decoder for untrusted packet fields.
+/// The caller supplies the Java byte and UTF-16 character caps.
+pub fn read_string_bounded(
+    buf: &[u8],
+    off: &mut usize,
+    max_bytes: usize,
+    max_utf16_units: usize,
+) -> Option<String> {
+    let mut length = 0u32;
+    let mut complete = false;
+    for index in 0..5 {
+        let byte = *buf.get(*off)?;
+        *off = (*off).checked_add(1)?;
+        if index == 4 && byte & 0xf0 != 0 {
+            return None;
+        }
+        length |= ((byte & 0x7f) as u32) << (index * 7);
+        if byte & 0x80 == 0 {
+            complete = true;
+            break;
+        }
+    }
+    if !complete || length as usize > max_bytes {
+        return None;
+    }
+    let end = (*off).checked_add(length as usize)?;
+    let value = std::str::from_utf8(buf.get(*off..end)?).ok()?;
+    if value.encode_utf16().count() > max_utf16_units {
+        return None;
+    }
+    *off = end;
+    Some(value.to_owned())
+}
+
 pub fn write_byte_array(out: &mut Vec<u8>, data: &[u8]) {
     write_varint(out, data.len() as u32);
     out.extend_from_slice(data);
@@ -158,6 +192,27 @@ mod tests {
         write_string(&mut out, "A Minecraft Server");
         let mut off = 0;
         assert_eq!(read_string(&out, &mut off), "A Minecraft Server");
+    }
+
+    #[test]
+    fn bounded_string_rejects_bad_lengths_utf8_and_char_counts() {
+        let mut encoded = Vec::new();
+        write_string(&mut encoded, "Excalibur");
+        let mut off = 0;
+        assert_eq!(
+            read_string_bounded(&encoded, &mut off, 32, 16).as_deref(),
+            Some("Excalibur")
+        );
+        assert_eq!(off, encoded.len());
+
+        let mut off = 0;
+        assert!(read_string_bounded(&[3, b'a', b'b'], &mut off, 32, 16).is_none());
+        let mut off = 0;
+        assert!(read_string_bounded(&[1, 0xff], &mut off, 32, 16).is_none());
+        let mut off = 0;
+        assert!(read_string_bounded(&[2, b'a', b'b'], &mut off, 2, 1).is_none());
+        let mut off = 0;
+        assert!(read_string_bounded(&[0x80, 0x80, 0x80, 0x80, 0x80], &mut off, 32, 16).is_none());
     }
 
     #[test]

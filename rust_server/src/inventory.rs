@@ -64,10 +64,127 @@ pub const PLAYER_CONTAINER_ID: u32 = 0;
 
 /// `DataComponents.DAMAGE` registry id (`data_components.rs`; E71).
 pub const COMPONENT_DAMAGE: u32 = 3;
+/// `DataComponents.CUSTOM_NAME` registry id (`data_components.rs`).
+pub const COMPONENT_CUSTOM_NAME: u32 = 6;
+
+/// `AnvilMenu.MAX_NAME_LENGTH` is 50 UTF-16 code units. `StringUtil.filterText`
+/// removes chars below U+0020, DEL, and section sign before applying the limit.
+/// The largest valid UTF-8 representation is 150 bytes (50 three-byte BMP chars).
+pub const MAX_CUSTOM_NAME_UTF8_BYTES: usize = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemName {
+    bytes: [u8; MAX_CUSTOM_NAME_UTF8_BYTES],
+    len: u8,
+}
+
+impl ItemName {
+    pub const EMPTY: ItemName = ItemName {
+        bytes: [0; MAX_CUSTOM_NAME_UTF8_BYTES],
+        len: 0,
+    };
+
+    /// Java `StringUtil.filterText` followed by `AnvilMenu.validateName`.
+    pub fn from_anvil_request(input: &str) -> Option<ItemName> {
+        let filtered: String = input
+            .chars()
+            .filter(|ch| *ch >= '\u{20}' && *ch != '\u{7f}' && *ch != '\u{a7}')
+            .collect();
+        if filtered.encode_utf16().count() > 50 || filtered.len() > MAX_CUSTOM_NAME_UTF8_BYTES {
+            return None;
+        }
+        let mut name = ItemName::EMPTY;
+        name.bytes[..filtered.len()].copy_from_slice(filtered.as_bytes());
+        name.len = filtered.len() as u8;
+        Some(name)
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize])
+            .expect("ItemName is only built from validated UTF-8")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Java `StringUtil.isBlank` treats an empty string and Unicode whitespace
+    /// as a request to remove an existing custom name.
+    pub fn is_blank(&self) -> bool {
+        self.as_str().chars().all(char::is_whitespace)
+    }
+
+    fn write_nbt_string_tag(&self, out: &mut Vec<u8>) {
+        let mut modified = Vec::with_capacity(self.as_str().len());
+        for unit in self.as_str().encode_utf16() {
+            match unit {
+                0 => modified.extend_from_slice(&[0xc0, 0x80]),
+                1..=0x7f => modified.push(unit as u8),
+                0x80..=0x7ff => {
+                    modified.push((0xc0 | (unit >> 6)) as u8);
+                    modified.push((0x80 | (unit & 0x3f)) as u8);
+                }
+                _ => {
+                    modified.push((0xe0 | (unit >> 12)) as u8);
+                    modified.push((0x80 | ((unit >> 6) & 0x3f)) as u8);
+                    modified.push((0x80 | (unit & 0x3f)) as u8);
+                }
+            }
+        }
+        out.push(8); // NBT TAG_String
+        out.extend_from_slice(&(modified.len() as u16).to_be_bytes());
+        out.extend_from_slice(&modified);
+    }
+
+    fn read_nbt_string_tag(buf: &[u8], off: &mut usize) -> Option<ItemName> {
+        if *buf.get(*off)? != 8 {
+            return None;
+        }
+        *off += 1;
+        let length_end = off.checked_add(2)?;
+        let len = u16::from_be_bytes(buf.get(*off..length_end)?.try_into().ok()?) as usize;
+        *off += 2;
+        let end = off.checked_add(len)?;
+        let bytes = buf.get(*off..end)?;
+        *off += len;
+        let mut units = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            if b0 & 0x80 == 0 {
+                units.push(b0 as u16);
+                i += 1;
+            } else if b0 & 0xe0 == 0xc0 {
+                let b1 = *bytes.get(i + 1)?;
+                if b1 & 0xc0 != 0x80 { return None; }
+                units.push((((b0 & 0x1f) as u16) << 6) | (b1 & 0x3f) as u16);
+                i += 2;
+            } else if b0 & 0xf0 == 0xe0 {
+                let b1 = *bytes.get(i + 1)?;
+                let b2 = *bytes.get(i + 2)?;
+                if b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 { return None; }
+                units.push((((b0 & 0x0f) as u16) << 12)
+                    | (((b1 & 0x3f) as u16) << 6)
+                    | (b2 & 0x3f) as u16);
+                i += 3;
+            } else {
+                return None;
+            }
+        }
+        let decoded = String::from_utf16(&units).ok()?;
+        ItemName::from_anvil_request(&decoded)
+    }
+}
+
+impl Default for ItemName {
+    fn default() -> Self {
+        ItemName::EMPTY
+    }
+}
 
 /// `ItemStack` reduced to what the wire carries for the stacks this server
-/// models: item + count, plus the `DAMAGE` component (E71) which is the only
-/// component that changes at runtime so far.
+/// models: item + count, plus the `DAMAGE` and `CUSTOM_NAME` components used by
+/// Anvil durability and rename flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stack {
     /// Item registry id (`None` = empty stack).
@@ -75,16 +192,18 @@ pub struct Stack {
     pub count: u32,
     /// `ItemStack.getDamageValue()` — 0 for a fresh stack.
     pub damage: u32,
+    /// Optional literal `DataComponents.CUSTOM_NAME`.
+    pub custom_name: ItemName,
 }
 
 impl Stack {
-    pub const EMPTY: Stack = Stack { item: None, count: 0, damage: 0 };
+    pub const EMPTY: Stack = Stack { item: None, count: 0, damage: 0, custom_name: ItemName::EMPTY };
 
     pub fn of(item: u32, count: u32) -> Stack {
         if count == 0 {
             Stack::EMPTY
         } else {
-            Stack { item: Some(item), count, damage: 0 }
+            Stack { item: Some(item), count, damage: 0, custom_name: ItemName::EMPTY }
         }
     }
 
@@ -106,7 +225,10 @@ impl Stack {
     }
 
     fn same_item(&self, other: &Stack) -> bool {
-        !self.is_empty() && self.item == other.item
+        !self.is_empty()
+            && self.item == other.item
+            && self.damage == other.damage
+            && self.custom_name == other.custom_name
     }
 }
 
@@ -124,19 +246,18 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
     // `Item.STREAM_CODEC` = holderRegistry: a reference holder writes id + 1.
     p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
     // `DataComponentPatch.STREAM_CODEC` = `[added varint][(type, value)…]
-    // [removed varint][type…]`. The item prototype already carries MAX_DAMAGE
-    // and DAMAGE=0, so an undamaged stack diffs to nothing and a damaged one
-    // diffs to a single `DAMAGE` entry (`ByteBufCodecs.VAR_INT`,
-    // `DataComponents.java:127-129`).
+    // [removed varint][type…]`. Added entries are emitted in component-id order.
+    let added = (stack.damage > 0) as u32 + (!stack.custom_name.is_empty()) as u32;
+    p::write_varint(out, added);
     if stack.damage > 0 {
-        p::write_varint(out, 1); // added count
         p::write_varint(out, COMPONENT_DAMAGE);
         p::write_varint(out, stack.damage);
-        p::write_varint(out, 0); // removed count
-    } else {
-        p::write_varint(out, 0);
-        p::write_varint(out, 0);
     }
+    if !stack.custom_name.is_empty() {
+        p::write_varint(out, COMPONENT_CUSTOM_NAME);
+        stack.custom_name.write_nbt_string_tag(out);
+    }
+    p::write_varint(out, 0); // removed count
 }
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC.decode` — the inverse, used by tests and by
@@ -153,22 +274,20 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     let holder = p::read_varint(buf, off);
     let added = p::read_varint(buf, off) as usize;
     let mut damage = 0;
+    let mut custom_name = ItemName::EMPTY;
     for _ in 0..added {
         let kind = p::read_varint(buf, off);
-        // Only `DAMAGE` has a known payload; every other component would need
-        // its own codec, so the caller (which never sends them) is trusted to
-        // keep the patch to this one entry.
-        if kind == COMPONENT_DAMAGE {
-            damage = p::read_varint(buf, off);
-        } else {
-            return None;
+        match kind {
+            COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
+            COMPONENT_CUSTOM_NAME => custom_name = ItemName::read_nbt_string_tag(buf, off)?,
+            _ => return None,
         }
     }
     let removed = p::read_varint(buf, off) as usize;
     for _ in 0..removed {
         let _kind = p::read_varint(buf, off);
     }
-    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage })
+    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage, custom_name })
 }
 
 /// CB 19 `container_set_content` body.
@@ -309,7 +428,11 @@ impl PlayerInventory {
                 break;
             }
             let s = &mut self.slots[i];
-            if s.item == Some(item) && s.count < max_stack {
+            if s.item == Some(item)
+                && s.damage == 0
+                && s.custom_name.is_empty()
+                && s.count < max_stack
+            {
                 let space = max_stack - s.count;
                 let moved = space.min(count);
                 s.count += moved;
@@ -346,7 +469,11 @@ impl PlayerInventory {
             if left == 0 {
                 break;
             }
-            if slot.item == Some(item) && slot.damage == stack.damage && slot.count < max_stack {
+            if slot.item == Some(item)
+                && slot.damage == stack.damage
+                && slot.custom_name == stack.custom_name
+                && slot.count < max_stack
+            {
                 let moved = (max_stack - slot.count).min(left);
                 slot.count += moved;
                 left -= moved;
@@ -359,7 +486,9 @@ impl PlayerInventory {
             }
             if slot.is_empty() {
                 let moved = max_stack.min(left);
-                *slot = Stack::damaged(item, moved, stack.damage);
+                let mut inserted = stack;
+                inserted.count = moved;
+                *slot = inserted;
                 left -= moved;
                 self.dirty = true;
             }
@@ -549,6 +678,29 @@ mod tests {
         let mut out = Vec::new();
         write_stack(&mut out, &Stack::EMPTY);
         assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn custom_name_component_round_trips_nbt_modified_utf8() {
+        let mut stack = Stack::of(7, 1);
+        stack.custom_name =
+            ItemName::from_anvil_request("Excalibur 🌍").expect("valid anvil name");
+        stack.damage = 300;
+        let mut wire = Vec::new();
+        write_stack(&mut wire, &stack);
+        let mut off = 0;
+        assert_eq!(read_stack(&wire, &mut off), Some(stack));
+        assert_eq!(off, wire.len(), "the component patch must consume the full stack");
+    }
+
+    #[test]
+    fn anvil_name_filter_and_limit_match_fifty_utf16_units() {
+        let filtered = ItemName::from_anvil_request("A\u{00a7}B\u{007f}C\nD").unwrap();
+        assert_eq!(filtered.as_str(), "ABCD");
+        assert!(ItemName::from_anvil_request(&"x".repeat(50)).is_some());
+        assert!(ItemName::from_anvil_request(&"x".repeat(51)).is_none());
+        assert!(ItemName::from_anvil_request(&"🌍".repeat(25)).is_some());
+        assert!(ItemName::from_anvil_request(&"🌍".repeat(26)).is_none());
     }
 
     #[test]

@@ -231,11 +231,16 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         entry.put_byte("Slot", slot as i8);
         entry.put_string("id", &format!("minecraft:{name}"));
         entry.put_int("count", stack.count as i32);
-        if stack.damage > 0 {
+        if stack.damage > 0 || !stack.custom_name.is_empty() {
             // `DataComponentPatch.CODEC` is a dispatched map keyed by the
             // component id (`"!"`-prefixed entries are removals).
             let mut components = Compound::new();
-            components.put_int("minecraft:damage", stack.damage as i32);
+            if stack.damage > 0 {
+                components.put_int("minecraft:damage", stack.damage as i32);
+            }
+            if !stack.custom_name.is_empty() {
+                components.put_string("minecraft:custom_name", stack.custom_name.as_str());
+            }
             entry.put_compound("components", components);
         }
         list.push(Tag::Compound(entry));
@@ -374,18 +379,25 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
             if count == 0 {
                 continue;
             }
-            let damage = match entry.get("components") {
-                Some(Tag::Compound(components)) => match components.get("minecraft:damage") {
-                    Some(Tag::Int(v)) => (*v).max(0) as u32,
-                    Some(Tag::Short(v)) => (*v).max(0) as u32,
-                    _ => 0,
-                },
-                _ => 0,
+            let (damage, custom_name) = match entry.get("components") {
+                Some(Tag::Compound(components)) => {
+                    let damage = match components.get("minecraft:damage") {
+                        Some(Tag::Int(v)) => (*v).max(0) as u32,
+                        Some(Tag::Short(v)) => (*v).max(0) as u32,
+                        _ => 0,
+                    };
+                    let custom_name = match components.get("minecraft:custom_name") {
+                        Some(Tag::String(value)) => crate::inventory::ItemName::from_anvil_request(value)
+                            .unwrap_or(crate::inventory::ItemName::EMPTY),
+                        _ => crate::inventory::ItemName::EMPTY,
+                    };
+                    (damage, custom_name)
+                }
+                _ => (0, crate::inventory::ItemName::EMPTY),
             };
-            entries.push((
-                slot,
-                crate::inventory::Stack::damaged(item as u32, count, damage),
-            ));
+            let mut stack = crate::inventory::Stack::damaged(item as u32, count, damage);
+            stack.custom_name = custom_name;
+            entries.push((slot, stack));
         }
     }
     let selected = match root.get("SelectedItemSlot") {
@@ -1500,6 +1512,33 @@ mod tests {
             );
         }
         assert_eq!(back.inventory.slot(38).damage, 250, "durability preserved");
+    }
+
+    #[test]
+    fn player_data_round_trips_anvil_custom_name_component() {
+        let mut inv = inventory_with(&[(0, item("iron_sword"), 1, 37)], 0);
+        let mut named = inv.slot(0);
+        named.custom_name =
+            crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
+        inv.set_slot(0, named);
+        let root = player_data_to_nbt(&stored(inv.clone()));
+        let Some(Tag::List(entries)) = root.get("Inventory") else {
+            panic!("Inventory list missing")
+        };
+        let Tag::Compound(entry) = &entries[0] else {
+            panic!("inventory entry is not a compound")
+        };
+        let Some(Tag::Compound(components)) = entry.get("components") else {
+            panic!("components compound missing")
+        };
+        assert!(matches!(
+            components.get("minecraft:custom_name"),
+            Some(Tag::String(name)) if name == "Excalibur"
+        ));
+        let back = player_data_from_nbt(&root);
+        assert_eq!(back.inventory.entries(), inv.entries());
+        assert_eq!(back.inventory.slot(0).damage, 37);
+        assert_eq!(back.inventory.slot(0).custom_name.as_str(), "Excalibur");
     }
 
     #[test]

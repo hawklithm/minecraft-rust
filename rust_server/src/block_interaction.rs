@@ -907,6 +907,8 @@ pub struct BlockWorld {
     pub stonecutters: std::collections::BTreeMap<u64, crate::crafting::StonecutterRuntime>,
     /// R04.3a2: per-player `AnvilMenu` input slots (no block entity).
     pub anvil_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
+    /// `AnvilMenu.itemName`, reset whenever a new menu is created.
+    anvil_item_names: std::collections::BTreeMap<u64, Option<crate::inventory::ItemName>>,
     /// R04.2c: furnace / blast furnace / smoker block entities, keyed by
     /// `(dimension, BlockPos)`. A player opening a menu never owns the stove.
     pub furnaces: std::collections::BTreeMap<crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime>,
@@ -1062,6 +1064,7 @@ impl BlockWorld {
             workbenches: std::collections::BTreeMap::new(),
             stonecutters: std::collections::BTreeMap::new(),
             anvil_sessions: std::collections::BTreeMap::new(),
+            anvil_item_names: std::collections::BTreeMap::new(),
             furnaces: std::collections::BTreeMap::new(),
             pending_furnace_data: Vec::new(),
             gravity_queue: std::collections::BTreeSet::new(),
@@ -3117,7 +3120,9 @@ impl BlockWorld {
             if result_damage >= inputs[0].damage {
                 return (crate::inventory::Stack::EMPTY, 0, 0);
             }
-            return (crate::inventory::Stack::damaged(item, 1, result_damage), 2, 0);
+            let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
+            result.custom_name = inputs[0].custom_name;
+            return (result, 2, 0);
         }
 
         // Java 25 Items.DIAMOND_SWORD uses ToolMaterial.DIAMOND, whose
@@ -3149,11 +3154,107 @@ impl BlockWorld {
         if material_count == 0 {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
-        (
-            crate::inventory::Stack::damaged(item, 1, result_damage),
-            cost,
-            material_count,
-        )
+        let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
+        result.custom_name = inputs[0].custom_name;
+        (result, cost, material_count)
+    }
+
+    /// Apply `AnvilMenu.itemName` to the supported rename and repair branches.
+    /// `None` means the menu has not received a name request; `Some(EMPTY)` is
+    /// the vanilla request to remove an existing custom name.
+    fn anvil_result_preview(
+        inputs: [crate::inventory::Stack; 2],
+        requested_name: Option<crate::inventory::ItemName>,
+    ) -> (crate::inventory::Stack, u16, u32) {
+        let (mut result, mut cost, material_count) = Self::anvil_repair_preview(inputs);
+        if result.is_empty() {
+            if requested_name.is_none() || inputs[0].is_empty() || !inputs[1].is_empty() {
+                return (crate::inventory::Stack::EMPTY, 0, 0);
+            }
+            result = inputs[0];
+        }
+        if let Some(name) = requested_name {
+            let next_name = if name.is_blank() {
+                crate::inventory::ItemName::EMPTY
+            } else {
+                name
+            };
+            if next_name != inputs[0].custom_name {
+                result.custom_name = next_name;
+                cost = cost.saturating_add(1);
+            }
+        }
+        // AnvilMenu uses a zero cost for no-op results and rejects operations
+        // whose displayed cost exceeds the Java menu's 39-level ceiling.
+        if cost == 0 || cost > 39 {
+            return (crate::inventory::Stack::EMPTY, 0, 0);
+        }
+        (result, cost, material_count)
+    }
+
+    fn anvil_menu_still_valid(&self, key: u64) -> bool {
+        let Some(menu) = self.menus.get(&key) else { return false };
+        if menu.kind != crate::containers::MenuKind::Anvil {
+            return false;
+        }
+        let Some(block) = self.block(menu.pos) else { return false };
+        let blocks = block_registry();
+        let is_anvil = ["anvil", "chipped_anvil", "damaged_anvil"]
+            .iter()
+            .filter_map(|name| blocks.id_of(name))
+            .any(|id| id as u32 == block);
+        if !is_anvil {
+            return false;
+        }
+        let Some(player) = self.players.get(&key) else { return false };
+        let center = (
+            menu.pos.0 as f64 + 0.5,
+            menu.pos.1 as f64 + 0.5,
+            menu.pos.2 as f64 + 0.5,
+        );
+        let dx = player.0 - center.0;
+        let dy = player.1 - center.1;
+        let dz = player.2 - center.2;
+        dx * dx + dy * dy + dz * dz <= 64.0
+    }
+
+    /// `ServerGamePacketListenerImpl.handleRenameItem`: apply the current
+    /// AnvilMenu's filtered item name, recalculate its derived result and cost,
+    /// and advance the window state only when Java would accept a new name.
+    pub fn set_anvil_item_name(
+        &mut self,
+        key: u64,
+        raw_name: &str,
+    ) -> Option<(u32, i32, crate::inventory::Stack, u16)> {
+        let name = crate::inventory::ItemName::from_anvil_request(raw_name)?;
+        let menu = self.menus.get(&key)?;
+        if menu.kind != crate::containers::MenuKind::Anvil || !self.anvil_menu_still_valid(key) {
+            return None;
+        }
+        if self.anvil_item_names.get(&key).copied().flatten() == Some(name) {
+            return None;
+        }
+        let inputs = self
+            .anvil_sessions
+            .get(&key)
+            .copied()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let previous_name = self.anvil_item_names.get(&key).copied().flatten();
+        let (previous_result, previous_cost, _) =
+            Self::anvil_result_preview(inputs, previous_name);
+        self.anvil_item_names.insert(key, Some(name));
+        let (result, cost, _) = Self::anvil_result_preview(inputs, Some(name));
+        if (result, cost) == (previous_result, previous_cost) {
+            return None;
+        }
+        let menu = self.menus.get_mut(&key)?;
+        let state_id = menu.increment_state_id();
+        if let Some(slots) = menu.last_synced_slots.as_mut() {
+            if let Some(slot) = slots.get_mut(crate::containers::ANVIL_RESULT_SLOT as usize) {
+                *slot = result;
+            }
+        }
+        Some((menu.container_id, state_id, result, cost))
     }
 
     /// Anvil `DataSlot` 0 (`cost`) for the currently open player's menu.
@@ -3167,7 +3268,8 @@ impl BlockWorld {
             .get(&key)
             .copied()
             .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-        Some(Self::anvil_repair_preview(inputs).1)
+        let requested_name = self.anvil_item_names.get(&key).copied().flatten();
+        Some(Self::anvil_result_preview(inputs, requested_name).1)
     }
 
     /// container exists and remember the open
@@ -3181,6 +3283,7 @@ impl BlockWorld {
                 key,
                 [crate::inventory::Stack::EMPTY; 2],
             );
+            self.anvil_item_names.insert(key, None);
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -3358,9 +3461,10 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             let mut stacks = Vec::with_capacity(kind.total_slots());
             stacks.extend(inputs);
-            stacks.push(Self::anvil_repair_preview(inputs).0); // derived RESULT
+            stacks.push(Self::anvil_result_preview(inputs, requested_name).0); // derived RESULT
             for menu_slot in crate::containers::ANVIL_SLOTS as i16
                 ..crate::containers::ANVIL_SLOTS as i16 + 36
             {
@@ -3516,8 +3620,9 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             let (result, cost, repair_material_count) =
-                Self::anvil_repair_preview(inputs);
+                Self::anvil_result_preview(inputs, requested_name);
             let creative = self.player_has_infinite_materials(key);
             let can_take = click.input == crate::containers::INPUT_PICKUP
                 && matches!(click.button, 0 | 1)
@@ -3599,7 +3704,8 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            Self::anvil_repair_preview(inputs).0
+            let requested_name = self.anvil_item_names.get(&key).copied().flatten();
+            Self::anvil_result_preview(inputs, requested_name).0
         } else {
             crate::inventory::Stack::EMPTY
         };
@@ -3684,7 +3790,8 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            let anvil_result_after = Self::anvil_repair_preview(inputs).0;
+            let requested_name = self.anvil_item_names.get(&key).copied().flatten();
+            let anvil_result_after = Self::anvil_result_preview(inputs, requested_name).0;
             if anvil_result_before != anvil_result_after
                 && !changed.contains(&crate::containers::ANVIL_RESULT_SLOT)
             {
@@ -3746,7 +3853,7 @@ impl BlockWorld {
         if !menu.carried.is_empty() {
             if let Some(item) = menu.carried.item {
                 if let (Some(inv), Some(_)) = (self.inventories.get_mut(&key), Some(menu.carried.count)) {
-                    let leftover = inv.add(item, menu.carried.count);
+                    let leftover = inv.add_stack(menu.carried);
                     if leftover > 0 {
                         let id = self.take_entity_id();
                         self.dropped_items.insert(
@@ -3833,6 +3940,7 @@ impl BlockWorld {
         // R04.3a2: `AnvilMenu#removed` returns its two input slots to the player;
         // RESULT is derived and is never returned as a stored item.
         if menu.kind == crate::containers::MenuKind::Anvil {
+            self.anvil_item_names.remove(&key);
             let inputs = self
                 .anvil_sessions
                 .remove(&key)
@@ -8253,6 +8361,25 @@ mod tests {
         world.close_container(key);
         assert_eq!(world.inventories[&key].slot(0), damaged,
             "closing the menu returns the original component-bearing stack");
+    }
+
+    #[test]
+    fn r043a2_anvil_blank_name_follows_vanilla_removal_rules() {
+        let sword = pm_item("iron_sword");
+        let mut named = crate::inventory::Stack::of(sword, 1);
+        named.custom_name = crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
+        let blank = crate::inventory::ItemName::from_anvil_request("   ").unwrap();
+
+        let (renamed, cost, materials) = BlockWorld::anvil_result_preview(
+            [named, crate::inventory::Stack::EMPTY], Some(blank));
+        assert_eq!(renamed.custom_name, crate::inventory::ItemName::EMPTY);
+        assert_eq!(cost, 1);
+        assert_eq!(materials, 0);
+
+        let (no_op, cost, _) = BlockWorld::anvil_result_preview(
+            [crate::inventory::Stack::of(sword, 1), crate::inventory::Stack::EMPTY], Some(blank));
+        assert!(no_op.is_empty());
+        assert_eq!(cost, 0);
     }
 
     #[test]

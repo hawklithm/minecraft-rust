@@ -2452,6 +2452,42 @@ async fn configuration_stage(
             // R04.3a1: 26.3 `ServerboundContainerButtonClickPacket` (SB 17)
             // = `[varint containerId][varint buttonId]`. Vanilla ignores a
             // wrong window/spectator/invalid menu before touching the recipe.
+            // R04.3a2: SB 49 carries one UTF-8 FriendlyByteBuf string and
+            // operates on the current AnvilMenu.
+            Ok(Ok(Some((SB_RENAME_ITEM, payload)))) if game_entered => {
+                let mut off = 0usize;
+                let Some(name) = p::read_string_bounded(&payload, &mut off, 32_767 * 3, 32_767)
+                else {
+                    continue;
+                };
+                if off != payload.len() {
+                    continue;
+                }
+                let update = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.set_anvil_item_name(player_key, &name)
+                };
+                let Some((container_id, state_id, result, cost)) = update else {
+                    continue;
+                };
+                let result_packet = crate::inventory::encode_set_slot(
+                    container_id,
+                    state_id,
+                    crate::containers::ANVIL_RESULT_SLOT as i32,
+                    &result,
+                );
+                let _ = conn
+                    .write_packet_plain(CB_CONTAINER_SET_SLOT, &result_packet)
+                    .await;
+                let data_packet = crate::furnace::encode_container_set_data(
+                    container_id as u8,
+                    0,
+                    cost as u16,
+                );
+                let _ = conn
+                    .write_packet_plain(CB_CONTAINER_SET_DATA, &data_packet)
+                    .await;
+            }
             Ok(Ok(Some((SB_CONTAINER_BUTTON_CLICK, payload)))) if game_entered => {
                 let Some(button) = crate::containers::decode_button_click(&payload) else {
                     continue;

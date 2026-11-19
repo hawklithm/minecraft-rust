@@ -446,6 +446,7 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
                     item: Some(item_id as u32),
                     count: count as u32,
                     damage: item.get_int_or("Damage", 0).max(0) as u32,
+                    custom_name: crate::inventory::ItemName::EMPTY,
                 },
             );
         }

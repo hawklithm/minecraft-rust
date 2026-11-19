@@ -82,6 +82,9 @@ pub fn container_hotbar_swap_button(hotbar_slot: usize) -> Option<i8> {
 
 /// `DataComponents.DAMAGE` component id (`data_components.rs`).
 pub const COMPONENT_DAMAGE: u32 = 3;
+/// `DataComponents.CUSTOM_NAME` component id (`data_components.rs`). The client
+/// presently consumes the NBT string while keeping its compact render stack.
+pub const COMPONENT_CUSTOM_NAME: u32 = 6;
 
 /// One `ItemStack` as far as the client cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,13 +320,24 @@ fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     let mut damage = 0;
     for _ in 0..added {
         let ty = p::read_varint(buf, off);
-        // `DAMAGE` is `ByteBufCodecs.VAR_INT` (`DataComponents.java:127-129`);
-        // it is the only component the server ever adds, so anything else is a
-        // decode failure rather than a silent guess.
-        if ty != COMPONENT_DAMAGE {
-            return None;
+        match ty {
+            COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
+            COMPONENT_CUSTOM_NAME => {
+                // CUSTOM_NAME is ComponentSerialization.STREAM_CODEC: one
+                // unnamed TAG_String (tag id + big-endian u16 byte length).
+                if *buf.get(*off)? != 8 {
+                    return None;
+                }
+                *off += 1;
+                let length_end = (*off).checked_add(2)?;
+                let len = u16::from_be_bytes(buf.get(*off..length_end)?.try_into().ok()?) as usize;
+                *off += 2;
+                let end = (*off).checked_add(len)?;
+                buf.get(*off..end)?;
+                *off += len;
+            }
+            _ => return None,
         }
-        damage = p::read_varint(buf, off);
     }
     let removed = p::read_varint(buf, off);
     for _ in 0..removed {
@@ -660,6 +674,18 @@ mod tests {
         // A plain stack still round-trips.
         let mut off = 0;
         assert_eq!(read_stack(&stack_bytes(7, 3), &mut off), Some(stack(7, 3)));
+    }
+
+    #[test]
+    fn consumes_the_custom_name_nbt_string_component() {
+        let text = b"Excalibur";
+        let mut bytes = vec![1, 8, 1, 6, 8];
+        bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(text);
+        bytes.push(0); // removed component count
+        let mut off = 0;
+        assert_eq!(read_stack(&bytes, &mut off), Some(stack(7, 1)));
+        assert_eq!(off, bytes.len());
     }
 
     #[test]

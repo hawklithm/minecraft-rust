@@ -491,6 +491,7 @@ impl HashedStack {
                 item: Some(h - 1),
                 count: self.count,
                 damage: 0,
+                custom_name: crate::inventory::ItemName::EMPTY,
             },
             _ => Stack::EMPTY,
         }
@@ -1112,11 +1113,13 @@ pub trait SlotAccess {
         }
         if !carried.is_empty()
             && (carried.item != current.item
+                || carried.damage != current.damage
+                || carried.custom_name != current.custom_name
                 || carried.count + current.count > max_stack_size(current.item.unwrap_or(0)))
         {
             return Vec::new();
         }
-        *carried = Stack::of(current.item.unwrap_or(0), carried.count + current.count);
+        *carried = stack_with_count(current, carried.count + current.count);
         self.set(menu_slot, Stack::EMPTY);
         vec![menu_slot]
     }
@@ -1130,6 +1133,15 @@ pub trait SlotAccess {
 
 /// `moveItemStackTo`: merge into matching stacks first, then fill empty slots.
 /// Returns the leftover count that did not fit.
+fn stack_with_count(mut stack: Stack, count: u32) -> Stack {
+    if count == 0 || stack.is_empty() {
+        Stack::EMPTY
+    } else {
+        stack.count = count;
+        stack
+    }
+}
+
 fn merge_into<V: SlotAccess + ?Sized>(
     view: &mut V,
     targets: &[i16],
@@ -1146,7 +1158,11 @@ fn merge_into<V: SlotAccess + ?Sized>(
             break;
         }
         let t = view.get(*target);
-        if t.is_empty() || t.item != Some(item) || t.damage != stack.damage {
+        if t.is_empty()
+            || t.item != Some(item)
+            || t.damage != stack.damage
+            || t.custom_name != stack.custom_name
+        {
             continue;
         }
         let space = max_stack_size(item).saturating_sub(t.count);
@@ -1154,7 +1170,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
             continue;
         }
         let moved = space.min(remaining);
-        view.set(*target, Stack::of(item, t.count + moved));
+        view.set(*target, stack_with_count(t, t.count + moved));
         effect.touch(*target);
         remaining -= moved;
     }
@@ -1167,7 +1183,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
             continue;
         }
         let moved = max_stack_size(item).min(remaining);
-        view.set(*target, Stack::damaged(item, moved, stack.damage));
+        view.set(*target, stack_with_count(stack, moved));
         effect.touch(*target);
         remaining -= moved;
     }
@@ -1199,7 +1215,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                         effect.dropped.push(*carried);
                         *carried = Stack::EMPTY;
                     } else {
-                        let one = Stack::of(carried.item.unwrap_or(0), 1);
+                        let one = stack_with_count(*carried, 1);
                         effect.dropped.push(one);
                         carried.count -= 1;
                         if carried.count == 0 {
@@ -1226,12 +1242,9 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     let amount = if click.button == 0 { carried.count } else { 1 };
                     let moved = amount.min(max_stack_size(carried.item.unwrap_or(0)));
                     if moved > 0 {
-                        view.set(slot, Stack::damaged(carried.item.unwrap_or(0), moved, carried.damage));
+                        view.set(slot, stack_with_count(*carried, moved));
                         effect.touch(slot);
-                        carried.count -= moved;
-                        if carried.count == 0 {
-                            *carried = Stack::EMPTY;
-                        }
+                        *carried = stack_with_count(*carried, carried.count - moved);
                     }
                 }
             } else if carried.is_empty() {
@@ -1242,25 +1255,14 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     } else {
                         current.count.div_ceil(2)
                     };
-                    *carried = current;
-                    carried.count = amount;
+                    *carried = stack_with_count(current, amount);
                     let rest = current.count - amount;
-                    view.set(
-                        slot,
-                        if rest == 0 {
-                            Stack::EMPTY
-                        } else {
-                            Stack::damaged(
-                                current.item.unwrap_or(0),
-                                rest,
-                                current.damage,
-                            )
-                        },
-                    );
+                    view.set(slot, stack_with_count(current, rest));
                     effect.touch(slot);
                 }
             } else if current.item == carried.item
                 && current.damage == carried.damage
+                && current.custom_name == carried.custom_name
                 && view.may_place(slot, carried)
             {
                 // Same item + components: merge PRIMARY=all / SECONDARY=1.
@@ -1268,19 +1270,9 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 let space = max_stack_size(current.item.unwrap_or(0)).saturating_sub(current.count);
                 let moved = amount.min(space);
                 if moved > 0 {
-                    view.set(
-                        slot,
-                        Stack::damaged(
-                            current.item.unwrap_or(0),
-                            current.count + moved,
-                            current.damage,
-                        ),
-                    );
+                    view.set(slot, stack_with_count(current, current.count + moved));
                     effect.touch(slot);
-                    carried.count -= moved;
-                    if carried.count == 0 {
-                        *carried = Stack::EMPTY;
-                    }
+                    *carried = stack_with_count(*carried, carried.count - moved);
                 }
             } else if view.may_place(slot, carried)
                 && view.may_pickup(slot)
@@ -1316,10 +1308,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     let leftover = merge_into(view, &targets, produced, &mut effect);
                     if leftover > 0 {
                         // Vanilla drops the remainder (`player.drop(..., PREDICTED)`).
-                        effect.dropped.push(Stack::of(
-                            produced.item.unwrap_or(0),
-                            leftover,
-                        ));
+                        effect.dropped.push(stack_with_count(produced, leftover));
                         break;
                     }
                 }
@@ -1337,7 +1326,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     if leftover == 0 {
                         Stack::EMPTY
                     } else {
-                        Stack::damaged(stack.item.unwrap_or(0), leftover, stack.damage)
+                        stack_with_count(stack, leftover)
                     },
                 );
                 effect.touch(from);
@@ -1395,14 +1384,8 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 if view.may_place(from, &source) {
                     let limit = max_stack_size(source.item.unwrap_or(0));
                     if source.count > limit {
-                        view.set(from, Stack::of(source.item.unwrap_or(0), limit));
-                        view.set_hotbar_stack(
-                            inv_slot,
-                            Stack::of(
-                                source.item.unwrap_or(0),
-                                source.count - limit,
-                            ),
-                        );
+                        view.set(from, stack_with_count(source, limit));
+                        view.set_hotbar_stack(inv_slot, stack_with_count(source, source.count - limit));
                     } else {
                         view.set(from, source);
                         view.set_hotbar_stack(inv_slot, Stack::EMPTY);
@@ -1449,16 +1432,15 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 return effect;
             }
             let amount = if click.button == 0 { 1 } else { first.count };
-            let rest = first.count - amount.min(first.count);
-            effect
-                .dropped
-                .push(Stack::damaged(first.item.unwrap_or(0), amount.min(first.count), first.damage));
+            let amount = amount.min(first.count);
+            let rest = first.count - amount;
+            effect.dropped.push(stack_with_count(first, amount));
             view.set(
                 slot,
                 if rest == 0 {
                     Stack::EMPTY
                 } else {
-                    Stack::damaged(first.item.unwrap_or(0), rest, first.damage)
+                    stack_with_count(first, rest)
                 },
             );
             effect.touch(slot);
@@ -1466,7 +1448,11 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 // Ctrl+Q keeps throwing while the slot holds the same item.
                 for _ in 0..DEFAULT_MAX_STACK_SIZE {
                     let again = view.get(slot);
-                    if again.is_empty() || again.item != first.item {
+                    if again.is_empty()
+                        || again.item != first.item
+                        || again.damage != first.damage
+                        || again.custom_name != first.custom_name
+                    {
                         break;
                     }
                     effect.dropped.push(again);
@@ -1485,11 +1471,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 return effect;
             }
             // `AbstractContainerMenu`: `slot.getItem().copyWithCount(getMaxStackSize())`.
-            *carried = Stack::damaged(
-                current.item.unwrap_or(0),
-                max_stack_size(current.item.unwrap_or(0)),
-                current.damage,
-            );
+            *carried = stack_with_count(current, max_stack_size(current.item.unwrap_or(0)));
         }
         INPUT_PICKUP_ALL => {
             if !(0..=1).contains(&click.button) || click.slot < 0 || carried.is_empty() {
@@ -1514,6 +1496,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     if stack.is_empty()
                         || stack.item != carried.item
                         || stack.damage != carried.damage
+                        || stack.custom_name != carried.custom_name
                     {
                         continue;
                     }
@@ -1526,14 +1509,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                         continue;
                     }
                     let remaining = stack.count - amount;
-                    view.set(
-                        *slot,
-                        if remaining == 0 {
-                            Stack::EMPTY
-                        } else {
-                            Stack::damaged(stack.item.unwrap_or(0), remaining, stack.damage)
-                        },
-                    );
+                    view.set(*slot, stack_with_count(stack, remaining));
                     effect.touch(*slot);
                     carried.count += amount;
                 }
@@ -1759,7 +1735,9 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                     for slot in slots {
                         let current = view.get(slot);
                         let same_item =
-                            current.item == source.item && current.damage == source.damage;
+                            current.item == source.item
+                                && current.damage == source.damage
+                                && current.custom_name == source.custom_name;
                         if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
                             continue;
                         }
@@ -1775,13 +1753,10 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                             continue;
                         }
                         remaining = remaining.saturating_sub(new_count - current.count);
-                        view.set(slot, Stack::damaged(item, new_count, source.damage));
+                        view.set(slot, stack_with_count(source, new_count));
                         effect.touch(slot);
                     }
-                    carried.count = remaining;
-                    if carried.count == 0 {
-                        *carried = Stack::EMPTY;
-                    }
+                    *carried = stack_with_count(*carried, remaining);
                 }
             }
             drag.reset();
@@ -2387,6 +2362,40 @@ mod tests {
         click(kind, &mut container, &mut inv, &mut carried, &pickup(1, 1, INPUT_PICKUP));
         assert_eq!(container[1], ItemStack { item: 3, count: 1 });
         assert_eq!(carried, Stack::of(3, 7));
+    }
+
+    #[test]
+    fn custom_name_survives_cursor_place_split_and_merge() {
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        let item = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let name = crate::inventory::ItemName::from_anvil_request("Relic").unwrap();
+        let mut carried = Stack::of(item, 4);
+        carried.custom_name = name;
+
+        // A right click places one named item and keeps the same name on cursor.
+        click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 1, INPUT_PICKUP));
+        assert_eq!(inv.slot(9).count, 1);
+        assert_eq!(inv.slot(9).custom_name, name);
+        assert_eq!(carried.count, 3);
+        assert_eq!(carried.custom_name, name);
+
+        // Matching custom names merge; taking half preserves the name on both.
+        click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 0, INPUT_PICKUP));
+        assert_eq!(inv.slot(9).count, 4);
+        assert!(carried.is_empty());
+        click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 1, INPUT_PICKUP));
+        assert_eq!(inv.slot(9).count, 2);
+        assert_eq!(inv.slot(9).custom_name, name);
+        assert_eq!(carried.count, 2);
+        assert_eq!(carried.custom_name, name);
+
+        // Same item with a different component set swaps instead of merging.
+        inv.set_slot(10, Stack::of(item, 2));
+        click(kind, &mut container, &mut inv, &mut carried, &pickup(28, 0, INPUT_PICKUP));
+        assert_eq!(inv.slot(10).count, 2);
+        assert_eq!(inv.slot(10).custom_name, name);
+        assert_eq!(carried, Stack::of(item, 2));
     }
 
     #[test]
