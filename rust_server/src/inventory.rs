@@ -333,6 +333,40 @@ impl PlayerInventory {
         count
     }
 
+    /// Insert an authoritative stack without merging stacks that differ in
+    /// modeled components. Unlike `add(item, count)`, this preserves DAMAGE
+    /// when a menu returns a damaged tool to the player.
+    pub fn add_stack(&mut self, stack: Stack) -> u32 {
+        let Some(item) = stack.item.filter(|_| !stack.is_empty()) else {
+            return 0;
+        };
+        let max_stack = max_stack_size(item);
+        let mut left = stack.count;
+        for slot in &mut self.slots {
+            if left == 0 {
+                break;
+            }
+            if slot.item == Some(item) && slot.damage == stack.damage && slot.count < max_stack {
+                let moved = (max_stack - slot.count).min(left);
+                slot.count += moved;
+                left -= moved;
+                self.dirty = true;
+            }
+        }
+        for slot in &mut self.slots {
+            if left == 0 {
+                break;
+            }
+            if slot.is_empty() {
+                let moved = max_stack.min(left);
+                *slot = Stack::damaged(item, moved, stack.damage);
+                left -= moved;
+                self.dirty = true;
+            }
+        }
+        left
+    }
+
     /// Overwrite a slot (`Inventory#setItem`) — the container-window path.
     pub fn set_slot(&mut self, inv_slot: usize, stack: Stack) {
         if inv_slot >= self.slots.len() {

@@ -852,6 +852,15 @@ pub struct MenuView<'a> {
     pub no_place_slots: &'a [i16],
 }
 
+/// Authoritative view of the per-player `AnvilMenu` inputs. The shared
+/// block-entity `ItemStack` projection only carries item/count, so routing an
+/// anvil click through `MenuView` would silently strip modeled components such
+/// as DAMAGE.
+pub struct AnvilMenuView<'a> {
+    pub inputs: &'a mut [Stack; 2],
+    pub inventory: &'a mut crate::inventory::PlayerInventory,
+}
+
 impl MenuView<'_> {
     fn get(&self, menu_slot: i16) -> Stack {
         if menu_slot < 0 {
@@ -1590,6 +1599,77 @@ impl SlotAccess for MenuView<'_> {
     fn hotbar_stack(&self, inv_slot: usize) -> Stack {
         self.inventory.slot(inv_slot)
     }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: Stack) {
+        self.inventory.set_slot(inv_slot, stack);
+    }
+}
+
+impl SlotAccess for AnvilMenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        (ANVIL_SLOTS + 36) as i16
+    }
+
+    fn get(&self, menu_slot: i16) -> Stack {
+        match menu_slot {
+            0 | 1 => self.inputs[menu_slot as usize],
+            ANVIL_RESULT_SLOT => Stack::EMPTY,
+            _ => MenuKind::Anvil
+                .player_inventory_slot(menu_slot)
+                .map(|slot| self.inventory.slot(slot))
+                .unwrap_or(Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: Stack) {
+        match menu_slot {
+            0 | 1 => self.inputs[menu_slot as usize] = stack,
+            // Anvil result is still derived and has no modeled result yet.
+            ANVIL_RESULT_SLOT => {}
+            _ => {
+                if let Some(slot) = MenuKind::Anvil.player_inventory_slot(menu_slot) {
+                    self.inventory.set_slot(slot, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &Stack) -> bool {
+        !stack.is_empty()
+            && (menu_slot == 0
+                || menu_slot == 1
+                || MenuKind::Anvil.player_inventory_slot(menu_slot).is_some())
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        menu_slot != ANVIL_RESULT_SLOT && menu_slot >= 0 && menu_slot < self.slot_count()
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == ANVIL_RESULT_SLOT
+    }
+
+    fn can_pick_all_from(&self, menu_slot: i16) -> bool {
+        menu_slot != ANVIL_RESULT_SLOT && menu_slot >= 0 && menu_slot < self.slot_count()
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        if from >= 0 && from < ANVIL_SLOTS as i16 {
+            (ANVIL_SLOTS as i16..ANVIL_SLOTS as i16 + 36).collect()
+        } else if MenuKind::Anvil.player_inventory_slot(from).is_some() {
+            vec![ANVIL_INPUT_SLOT, ANVIL_ADDITIONAL_SLOT]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        MenuKind::Anvil.menu_slot_of_inventory(inv_slot)
+    }
+
+    fn hotbar_stack(&self, inv_slot: usize) -> Stack {
+        self.inventory.slot(inv_slot)
+    }
+
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: Stack) {
         self.inventory.set_slot(inv_slot, stack);
     }

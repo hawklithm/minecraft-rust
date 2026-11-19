@@ -3267,7 +3267,27 @@ impl BlockWorld {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
         let inv = self.inventories.get(&key).cloned().unwrap_or_default();
-        let stacks = crate::containers::menu_content(kind, &container, &inv);
+        let stacks = if kind == crate::containers::MenuKind::Anvil {
+            let inputs = self
+                .anvil_sessions
+                .get(&key)
+                .copied()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let mut stacks = Vec::with_capacity(kind.total_slots());
+            stacks.extend(inputs);
+            stacks.push(crate::inventory::Stack::EMPTY); // derived RESULT
+            for menu_slot in crate::containers::ANVIL_SLOTS as i16
+                ..crate::containers::ANVIL_SLOTS as i16 + 36
+            {
+                let inv_slot = kind
+                    .player_inventory_slot(menu_slot)
+                    .expect("anvil player slot mapping");
+                stacks.push(inv.slot(inv_slot));
+            }
+            stacks
+        } else {
+            crate::containers::menu_content(kind, &container, &inv)
+        };
         let payload = crate::inventory::encode_set_content(container_id, state_id, &stacks, &carried);
         if let Some(menu) = self.menus.get_mut(&key) {
             menu.last_synced_slots = Some(stacks);
@@ -3411,22 +3431,7 @@ impl BlockWorld {
         let mut slots = if merchant {
             self.merchant_container(villager).clone()
         } else if anvil {
-            let inputs = self
-                .anvil_sessions
-                .get(&key)
-                .copied()
-                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            vec![
-                crate::block_entities::ItemStack {
-                    item: inputs[0].item.unwrap_or(0),
-                    count: inputs[0].count,
-                },
-                crate::block_entities::ItemStack {
-                    item: inputs[1].item.unwrap_or(0),
-                    count: inputs[1].count,
-                },
-                crate::block_entities::ItemStack { item: 0, count: 0 },
-            ]
+            Vec::new() // AnvilMenuView reads the component-bearing session stacks.
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -3434,7 +3439,22 @@ impl BlockWorld {
         let (changed, carried, state_id, dropped) = {
             let menu = self.menus.get_mut(&key)?;
             let mut drag = std::mem::take(&mut menu.quick_craft);
-            let effect = {
+            let effect = if anvil {
+                let inputs = self
+                    .anvil_sessions
+                    .entry(key)
+                    .or_insert([crate::inventory::Stack::EMPTY; 2]);
+                let mut view = crate::containers::AnvilMenuView {
+                    inputs,
+                    inventory: &mut inv,
+                };
+                crate::containers::apply_click_with_drag(
+                    &mut view,
+                    &mut menu.carried,
+                    &mut drag,
+                    click,
+                )
+            } else {
                 let mut view = crate::containers::MenuView {
                     kind,
                     container: &mut slots,
@@ -3442,8 +3462,6 @@ impl BlockWorld {
                     // `MerchantResultSlot#mayPlace` = false.
                     no_place_slots: if merchant {
                         &[crate::containers::MERCHANT_RESULT_SLOT]
-                    } else if anvil {
-                        &[crate::containers::ANVIL_RESULT_SLOT]
                     } else {
                         &[]
                     },
@@ -3492,22 +3510,23 @@ impl BlockWorld {
             });
         }
         if anvil {
-            let mut inputs = [crate::inventory::Stack::EMPTY; 2];
-            for (index, target) in inputs.iter_mut().enumerate() {
-                if let Some(slot) = slots.get(index) {
-                    if slot.count > 0 {
-                        *target = crate::inventory::Stack::of(slot.item, slot.count);
-                    }
-                }
-            }
-            self.anvil_sessions.insert(key, inputs);
             inv.dirty = true;
             self.inventories.insert(key, inv);
             let inv = self.inventories.get(&key).expect("just inserted");
             let updates: Vec<(i16, crate::inventory::Stack)> = changed
                 .iter()
                 .map(|&slot| {
-                    (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot))
+                    let stack = if slot == crate::containers::ANVIL_INPUT_SLOT
+                        || slot == crate::containers::ANVIL_ADDITIONAL_SLOT
+                    {
+                        self.anvil_sessions
+                            .get(&key)
+                            .map(|inputs| inputs[slot as usize])
+                            .unwrap_or(crate::inventory::Stack::EMPTY)
+                    } else {
+                        crate::containers::read_menu_slot(kind, &slots, inv, slot)
+                    };
+                    (slot, stack)
                 })
                 .collect();
             let _ = carried;
@@ -3644,7 +3663,7 @@ impl BlockWorld {
                 let leftover = self
                     .inventories
                     .get_mut(&key)
-                    .map(|inv| inv.add(item, stack.count))
+                    .map(|inv| inv.add_stack(stack))
                     .unwrap_or(stack.count);
                 if leftover > 0 {
                     let id = self.take_entity_id();
@@ -8000,6 +8019,58 @@ mod tests {
             .map(|slot| world.inventories[&p1].slot(slot).count)
             .sum();
         assert_eq!(returned, 2, "close returns the input stack exactly once");
+    }
+
+    #[test]
+    fn r043a2_anvil_input_preserves_damage_component() {
+        fn pickup(world: &BlockWorld, key: u64, slot: i16) -> crate::containers::Click {
+            let menu = world.open_menu(key).expect("menu open");
+            crate::containers::Click {
+                container_id: menu.container_id,
+                state_id: menu.state_id as u32,
+                slot,
+                button: 0,
+                input: crate::containers::INPUT_PICKUP,
+                changed_slots: Vec::new(),
+                carried: crate::inventory::Stack::EMPTY,
+                changed_hashed: Vec::new(),
+                carried_hashed: crate::containers::HashedStack::EMPTY,
+            }
+        }
+
+        let mut world = BlockWorld::new(4343);
+        let key = 94;
+        let pos: Pos = (48, 64, 16);
+        let pickaxe = pm_item("diamond_pickaxe");
+        let damaged = crate::inventory::Stack::damaged(pickaxe, 1, 137);
+        world.join_inventory(key).set_slot(0, damaged);
+        world.open_container(key, pos, crate::containers::MenuKind::Anvil);
+
+        let take_from_inventory = pickup(&world, key, 30);
+        world.click_menu(key, &take_from_inventory).expect("inventory click");
+        assert_eq!(world.open_menu(key).unwrap().carried, damaged);
+
+        let place_in_input = pickup(&world, key, crate::containers::ANVIL_INPUT_SLOT);
+        world.click_menu(key, &place_in_input).expect("anvil input click");
+        assert_eq!(world.anvil_sessions[&key][0], damaged,
+            "moving an ItemStack into AnvilMenu.INPUT must retain DAMAGE");
+
+        let payload = world.menu_content_payload(key).expect("menu snapshot");
+        let mut offset = 0;
+        let _container_id = crate::protocol::read_varint(&payload, &mut offset);
+        let _state_id = crate::protocol::read_varint(&payload, &mut offset);
+        let count = crate::protocol::read_varint(&payload, &mut offset) as usize;
+        assert_eq!(count, crate::containers::MenuKind::Anvil.total_slots());
+        let mut stacks = Vec::with_capacity(count);
+        for _ in 0..count {
+            stacks.push(crate::inventory::read_stack(&payload, &mut offset).expect("stack"));
+        }
+        assert_eq!(stacks[crate::containers::ANVIL_INPUT_SLOT as usize], damaged,
+            "CB19 must keep the DAMAGE component visible in input slot 0");
+
+        world.close_container(key);
+        assert_eq!(world.inventories[&key].slot(0), damaged,
+            "closing the menu returns the original component-bearing stack");
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {
