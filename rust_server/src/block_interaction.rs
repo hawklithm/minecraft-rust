@@ -3086,36 +3086,74 @@ impl BlockWorld {
     // ---------------------------------------------------------------------
 
     /// The modeled `AnvilMenu#createResult` branch for combining two copies
-    /// of the same damageable item. Repair-cost, enchantment and name
-    /// components are not represented by `Stack` yet and are intentionally
-    /// outside this branch.
-    fn anvil_same_item_repair_preview(
+    /// of the same damageable item or the known Java 25
+    /// `diamond_sword`/`diamond` repair-tag pair. Other repair tags,
+    /// repair-cost, enchantment and name components are not represented by
+    /// `Stack` yet and are intentionally outside this branch.
+    fn anvil_repair_preview(
         inputs: [crate::inventory::Stack; 2],
-    ) -> (crate::inventory::Stack, u16) {
+    ) -> (crate::inventory::Stack, u16, u32) {
         let (Some(item), Some(addition_item)) = (inputs[0].item, inputs[1].item) else {
-            return (crate::inventory::Stack::EMPTY, 0);
+            return (crate::inventory::Stack::EMPTY, 0, 0);
         };
-        if inputs[0].is_empty() || inputs[1].is_empty() || item != addition_item {
-            return (crate::inventory::Stack::EMPTY, 0);
+        if inputs[0].is_empty() || inputs[1].is_empty() {
+            return (crate::inventory::Stack::EMPTY, 0, 0);
         }
         let max_damage = crate::items::item_registry()
             .by_id(item as usize)
             .map(|definition| definition.max_damage as u32)
             .unwrap_or(0);
         if max_damage == 0 {
-            return (crate::inventory::Stack::EMPTY, 0);
+            return (crate::inventory::Stack::EMPTY, 0, 0);
         }
 
-        // AnvilMenu#createResult: remaining durability of both items plus
-        // the 12% repair bonus, then convert back to damage.
-        let remaining_input = max_damage.saturating_sub(inputs[0].damage);
-        let remaining_addition = max_damage.saturating_sub(inputs[1].damage);
-        let remaining = remaining_input + remaining_addition + (max_damage * 12 / 100);
-        let result_damage = max_damage.saturating_sub(remaining);
-        if result_damage >= inputs[0].damage {
-            return (crate::inventory::Stack::EMPTY, 0);
+        if item == addition_item {
+            // AnvilMenu#createResult: remaining durability of both items plus
+            // the 12% repair bonus, then convert back to damage.
+            let remaining_input = max_damage.saturating_sub(inputs[0].damage);
+            let remaining_addition = max_damage.saturating_sub(inputs[1].damage);
+            let remaining = remaining_input + remaining_addition + (max_damage * 12 / 100);
+            let result_damage = max_damage.saturating_sub(remaining);
+            if result_damage >= inputs[0].damage {
+                return (crate::inventory::Stack::EMPTY, 0, 0);
+            }
+            return (crate::inventory::Stack::damaged(item, 1, result_damage), 2, 0);
         }
-        (crate::inventory::Stack::damaged(item, 1, result_damage), 2)
+
+        // Java 25 Items.DIAMOND_SWORD uses ToolMaterial.DIAMOND, whose
+        // Repairable tag is data/minecraft/tags/item/diamond_tool_materials.json
+        // and contains minecraft:diamond. Mirror that exact supported pair.
+        let registry = crate::items::item_registry();
+        let (Some(diamond_sword), Some(diamond)) =
+            (registry.id_of("diamond_sword"), registry.id_of("diamond"))
+        else {
+            return (crate::inventory::Stack::EMPTY, 0, 0);
+        };
+        if item as usize != diamond_sword || addition_item as usize != diamond {
+            return (crate::inventory::Stack::EMPTY, 0, 0);
+        }
+
+        // AnvilMenu#createResult repairs at most one quarter of max durability
+        // per material and counts each consumed item as one cost level.
+        let repair_per_item = max_damage / 4;
+        let mut result_damage = inputs[0].damage;
+        let mut repair_amount = result_damage.min(repair_per_item);
+        let mut material_count = 0;
+        let mut cost = 0;
+        while repair_amount > 0 && material_count < inputs[1].count {
+            result_damage -= repair_amount;
+            cost += 1;
+            material_count += 1;
+            repair_amount = result_damage.min(repair_per_item);
+        }
+        if material_count == 0 {
+            return (crate::inventory::Stack::EMPTY, 0, 0);
+        }
+        (
+            crate::inventory::Stack::damaged(item, 1, result_damage),
+            cost,
+            material_count,
+        )
     }
 
     /// Anvil `DataSlot` 0 (`cost`) for the currently open player's menu.
@@ -3129,7 +3167,7 @@ impl BlockWorld {
             .get(&key)
             .copied()
             .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-        Some(Self::anvil_same_item_repair_preview(inputs).1)
+        Some(Self::anvil_repair_preview(inputs).1)
     }
 
     /// container exists and remember the open
@@ -3322,7 +3360,7 @@ impl BlockWorld {
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             let mut stacks = Vec::with_capacity(kind.total_slots());
             stacks.extend(inputs);
-            stacks.push(Self::anvil_same_item_repair_preview(inputs).0); // derived RESULT
+            stacks.push(Self::anvil_repair_preview(inputs).0); // derived RESULT
             for menu_slot in crate::containers::ANVIL_SLOTS as i16
                 ..crate::containers::ANVIL_SLOTS as i16 + 36
             {
@@ -3478,7 +3516,8 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            let (result, cost) = Self::anvil_same_item_repair_preview(inputs);
+            let (result, cost, repair_material_count) =
+                Self::anvil_repair_preview(inputs);
             let creative = self.player_has_infinite_materials(key);
             let can_take = click.input == crate::containers::INPUT_PICKUP
                 && matches!(click.button, 0 | 1)
@@ -3492,8 +3531,21 @@ impl BlockWorld {
                         .map(|vitals| vitals.xp_level >= cost as i32)
                         .unwrap_or(false));
             if can_take {
-                self.anvil_sessions
-                    .insert(key, [crate::inventory::Stack::EMPTY; 2]);
+                let mut remaining_inputs = inputs;
+                remaining_inputs[0] = crate::inventory::Stack::EMPTY;
+                if repair_material_count > 0 {
+                    remaining_inputs[1].count = remaining_inputs[1]
+                        .count
+                        .saturating_sub(repair_material_count);
+                    if remaining_inputs[1].is_empty() {
+                        remaining_inputs[1] = crate::inventory::Stack::EMPTY;
+                    }
+                } else {
+                    // `AnvilMenu#onTake` consumes both stacks for same-item
+                    // repair and other non-material recipes.
+                    remaining_inputs[1] = crate::inventory::Stack::EMPTY;
+                }
+                self.anvil_sessions.insert(key, remaining_inputs);
                 if !creative {
                     if let Some(vitals) = self.vitals.get_mut(&key) {
                         // AnvilMenu#onTake calls giveExperienceLevels(-cost):
@@ -3502,6 +3554,20 @@ impl BlockWorld {
                     }
                 }
             }
+            let updates = if can_take {
+                let remaining_inputs = self
+                    .anvil_sessions
+                    .get(&key)
+                    .copied()
+                    .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+                vec![
+                    (crate::containers::ANVIL_INPUT_SLOT, remaining_inputs[0]),
+                    (crate::containers::ANVIL_ADDITIONAL_SLOT, remaining_inputs[1]),
+                    (crate::containers::ANVIL_RESULT_SLOT, crate::inventory::Stack::EMPTY),
+                ]
+            } else {
+                Vec::new()
+            };
             let menu = self.menus.get_mut(&key)?;
             if can_take {
                 menu.carried = result;
@@ -3513,15 +3579,7 @@ impl BlockWorld {
             };
             return Some(crate::containers::MenuClickResult::Applied {
                 state_id,
-                updates: if can_take {
-                    vec![
-                        (crate::containers::ANVIL_INPUT_SLOT, crate::inventory::Stack::EMPTY),
-                        (crate::containers::ANVIL_ADDITIONAL_SLOT, crate::inventory::Stack::EMPTY),
-                        (crate::containers::ANVIL_RESULT_SLOT, crate::inventory::Stack::EMPTY),
-                    ]
-                } else {
-                    Vec::new()
-                },
+                updates,
                 full_resync: stale_state,
             });
         }
@@ -3541,7 +3599,7 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            Self::anvil_same_item_repair_preview(inputs).0
+            Self::anvil_repair_preview(inputs).0
         } else {
             crate::inventory::Stack::EMPTY
         };
@@ -3626,7 +3684,7 @@ impl BlockWorld {
                 .get(&key)
                 .copied()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            let anvil_result_after = Self::anvil_same_item_repair_preview(inputs).0;
+            let anvil_result_after = Self::anvil_repair_preview(inputs).0;
             if anvil_result_before != anvil_result_after
                 && !changed.contains(&crate::containers::ANVIL_RESULT_SLOT)
             {
@@ -8270,6 +8328,85 @@ mod tests {
             crate::inventory::Stack::EMPTY,
             crate::inventory::Stack::EMPTY,
         ], "taking the result consumes both input stacks");
+        let vitals = world.player_vitals(key).unwrap();
+        assert_eq!(vitals.xp_level, 2);
+        assert_eq!(vitals.xp_progress, 0.5);
+        assert_eq!(vitals.xp_total, 100);
+    }
+
+    #[test]
+    fn r043a2_anvil_material_repair_uses_each_diamond_once() {
+        let mut world = BlockWorld::new(4346);
+        let key = 97;
+        let pos: Pos = (51, 64, 16);
+        let sword = pm_item("diamond_sword");
+        let diamond = pm_item("diamond");
+        let incompatible = [
+            crate::inventory::Stack::damaged(sword, 1, 700),
+            crate::inventory::Stack::of(pm_item("iron_ingot"), 1),
+        ];
+        assert_eq!(
+            BlockWorld::anvil_repair_preview(incompatible),
+            (crate::inventory::Stack::EMPTY, 0, 0),
+            "Java Repairable rejects an item outside the sword's repair tag"
+        );
+        world.join_inventory(key);
+        world.open_container(key, pos, crate::containers::MenuKind::Anvil);
+        world.anvil_sessions.insert(
+            key,
+            [
+                crate::inventory::Stack::damaged(sword, 1, 700),
+                crate::inventory::Stack::of(diamond, 3),
+            ],
+        );
+
+        let payload = world.menu_content_payload(key).expect("menu snapshot");
+        let mut offset = 0;
+        let _container_id = crate::protocol::read_varint(&payload, &mut offset);
+        let _state_id = crate::protocol::read_varint(&payload, &mut offset);
+        let count = crate::protocol::read_varint(&payload, &mut offset) as usize;
+        let mut stacks = Vec::with_capacity(count);
+        for _ in 0..count {
+            stacks.push(crate::inventory::read_stack(&payload, &mut offset).expect("stack"));
+        }
+
+        assert_eq!(
+            stacks[crate::containers::ANVIL_RESULT_SLOT as usize],
+            crate::inventory::Stack::damaged(sword, 1, 0),
+            "each diamond repairs up to one quarter of max durability"
+        );
+        assert_eq!(world.anvil_cost(key), Some(2));
+
+        *world.join_vitals(key) = crate::vitals::Vitals {
+            xp_progress: 0.5,
+            xp_level: 4,
+            xp_total: 100,
+            ..crate::vitals::Vitals::default()
+        };
+        let click = crate::containers::Click {
+            container_id: world.open_menu(key).unwrap().container_id,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot: crate::containers::ANVIL_RESULT_SLOT,
+            button: 0,
+            input: crate::containers::INPUT_PICKUP,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        world.click_menu(key, &click).expect("take material repair result");
+        assert_eq!(
+            world.open_menu(key).unwrap().carried,
+            crate::inventory::Stack::of(sword, 1)
+        );
+        assert_eq!(
+            world.anvil_sessions[&key],
+            [
+                crate::inventory::Stack::EMPTY,
+                crate::inventory::Stack::of(diamond, 1),
+            ],
+            "onTake consumes the two repair materials and leaves the third"
+        );
         let vitals = world.player_vitals(key).unwrap();
         assert_eq!(vitals.xp_level, 2);
         assert_eq!(vitals.xp_progress, 0.5);
