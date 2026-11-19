@@ -80,10 +80,10 @@ pub fn crafting_remainder(item: u32) -> Option<u32> {
     }
 }
 
-/// 查一条配方（只看输入物品与炉型；`kind=3` 营火也用 smelting 数据兜底）。
+/// 查一条配方，按原版独立的 CookingRecipe 类型与输入物品精确匹配。
 pub fn recipe_for(kind: u8, input: u32) -> Option<&'static crate::crafting_data::CookingRecipe> {
     COOKING.iter().find(|r| {
-        (r.kind == kind || (kind == CAMPFIRE && r.kind == SMELTING))
+        r.kind == kind
             && CELL_SETS
                 .get(r.ingredient as usize)
                 .map_or(false, |set| set.contains(&input))
@@ -176,11 +176,11 @@ impl FurnaceRuntime {
         {
             return None;
         }
-        // 高炉/烟熏/营火在原版里是半时长（`speedMultiplier = 2`）。
-        let time = if self.kind == SMELTING {
-            recipe.cooking_time
-        } else {
-            (recipe.cooking_time / 2).max(1)
+        // Blasts and smokers apply `speedMultiplier = 2`; campfire recipes
+        // use their own declared duration without furnace acceleration.
+        let time = match self.kind {
+            BLASTING | SMOKING => (recipe.cooking_time / 2).max(1),
+            _ => recipe.cooking_time,
         };
         Some((recipe, time))
     }
@@ -475,6 +475,22 @@ mod tests {
         assert_eq!(f.output.count, 1);
         assert!(f.input.is_empty());
         assert!(f.pending_experience() > 0.0, "smelting awards experience");
+    }
+
+    #[test]
+    fn campfire_only_matches_campfire_cooking_recipes() {
+        assert!(
+            recipe_for(CAMPFIRE, id("iron_ore")).is_none(),
+            "a campfire must not fall back to a smelting-only recipe"
+        );
+        assert_eq!(
+            recipe_for(CAMPFIRE, id("beef")).map(|recipe| recipe.id),
+            Some("minecraft:cooked_beef_from_campfire_cooking"),
+            "the campfire-specific cooking time and recipe must win"
+        );
+        let mut campfire = FurnaceRuntime::new(CAMPFIRE);
+        campfire.set_slot(SLOT_INPUT, s("beef", 1));
+        assert_eq!(campfire.can_cook().map(|(_, ticks)| ticks), Some(600));
     }
 
     #[test]
