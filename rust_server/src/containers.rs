@@ -492,6 +492,7 @@ impl HashedStack {
                 count: self.count,
                 damage: 0,
                 custom_name: crate::inventory::ItemName::EMPTY,
+                repair_cost: 0,
             },
             _ => Stack::EMPTY,
         }
@@ -542,27 +543,39 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 /// component type is *unsupported* by this server (see
 /// [`hashed_stack_supported`]), never silently accepted.
 pub fn damage_component_hash(damage: u32) -> i32 {
+    int_component_hash(damage as i32)
+}
+
+/// Hashes used by `HashOps` for DataComponents encoded as an NBT int. Both
+/// DAMAGE and REPAIR_COST use the same `TAG_INT` CRC32C representation.
+pub fn int_component_hash(value: i32) -> i32 {
     let mut payload = [0u8; 5];
     payload[0] = 8; // HashOps.TAG_INT
-    payload[1..].copy_from_slice(&(damage as i32).to_le_bytes());
+    payload[1..].copy_from_slice(&value.to_le_bytes());
     crc32c(&payload) as i32
 }
 
 /// The component-hash patch the server would produce for `stack`
-/// (`DataComponentPatch` diffed against the item prototype): an undamaged
-/// stack diffs to nothing, a damaged one to a single `DAMAGE` entry.
+/// (`DataComponentPatch` diffed against the item prototype). The modeled
+/// integer components are emitted in registry-id order.
 pub fn expected_component_hashes(stack: &Stack) -> (Vec<(u32, i32)>, Vec<u32>) {
     if stack.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let mut added = Vec::with_capacity(2);
     if stack.damage > 0 {
-        (
-            vec![(crate::inventory::COMPONENT_DAMAGE, damage_component_hash(stack.damage))],
-            Vec::new(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
+        added.push((
+            crate::inventory::COMPONENT_DAMAGE,
+            damage_component_hash(stack.damage),
+        ));
     }
+    if stack.repair_cost != 0 {
+        added.push((
+            crate::inventory::COMPONENT_REPAIR_COST,
+            int_component_hash(stack.repair_cost),
+        ));
+    }
+    (added, Vec::new())
 }
 
 /// True when every component type in the client's patch is one this server can
@@ -574,8 +587,14 @@ pub fn hashed_stack_supported(hashed: &HashedStack) -> bool {
     hashed
         .added
         .iter()
-        .all(|(ty, _)| *ty == crate::inventory::COMPONENT_DAMAGE)
-        && hashed.removed.iter().all(|ty| *ty == crate::inventory::COMPONENT_DAMAGE)
+        .all(|(ty, _)| {
+            *ty == crate::inventory::COMPONENT_DAMAGE
+                || *ty == crate::inventory::COMPONENT_REPAIR_COST
+        })
+        && hashed.removed.iter().all(|ty| {
+            *ty == crate::inventory::COMPONENT_DAMAGE
+                || *ty == crate::inventory::COMPONENT_REPAIR_COST
+        })
 }
 
 /// Compare one client `HashedStack` against the authoritative `Stack`
@@ -1162,6 +1181,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
             || t.item != Some(item)
             || t.damage != stack.damage
             || t.custom_name != stack.custom_name
+            || t.repair_cost != stack.repair_cost
         {
             continue;
         }
@@ -2555,6 +2575,20 @@ mod tests {
         unsupported.added.push((13, 0x1234));
         assert!(!hashed_stack_matches(&planks, &unsupported));
         assert!(!hashed_stack_supported(&unsupported));
+
+        // REPAIR_COST is a persistent NON_NEGATIVE_INT whose network codec is
+        // VAR_INT; HashOps therefore shares the TAG_INT CRC32C with DAMAGE.
+        let mut repaired = Stack::of(4, 4);
+        repaired.repair_cost = 300;
+        let mut repair_hash = HashedStack::from_stack(&repaired);
+        repair_hash.added.push((
+            crate::inventory::COMPONENT_REPAIR_COST,
+            int_component_hash(300),
+        ));
+        assert!(hashed_stack_supported(&repair_hash));
+        assert!(hashed_stack_matches(&repaired, &repair_hash));
+        repair_hash.added[0].1 ^= 1;
+        assert!(!hashed_stack_matches(&repaired, &repair_hash));
         // Count / item mismatches.
         let mut wrong = HashedStack::from_stack(&planks);
         wrong.count = 63;

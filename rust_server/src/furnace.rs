@@ -169,7 +169,11 @@ impl FurnaceRuntime {
         if self.output.is_empty() {
             return true;
         }
-        if self.output.item != Some(recipe.result) || self.output.damage != 0 {
+        if self.output.item != Some(recipe.result)
+            || self.output.damage != 0
+            || !self.output.custom_name.is_empty()
+            || self.output.repair_cost != 0
+        {
             return false;
         }
         let max_result_count = crate::inventory::DEFAULT_MAX_STACK_SIZE
@@ -382,6 +386,7 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 item.put_int("Id", stack.item.unwrap_or(0) as i32);
                 item.put_int("Count", stack.count as i32);
                 item.put_int("Damage", stack.damage as i32);
+                item.put_int("RepairCost", stack.repair_cost);
                 Tag::Compound(item)
             })
             .collect();
@@ -447,6 +452,7 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
                     count: count as u32,
                     damage: item.get_int_or("Damage", 0).max(0) as u32,
                     custom_name: crate::inventory::ItemName::EMPTY,
+                    repair_cost: item.get_int_or("RepairCost", 0).max(0),
                 },
             );
         }
@@ -537,6 +543,27 @@ mod tests {
             furnace.can_cook().is_none(),
             "vanilla canBurn requires the same item and same components"
         );
+
+        let mut repaired_output = s("iron_ingot", 1);
+        repaired_output.repair_cost = 1;
+        furnace.set_slot(SLOT_OUTPUT, repaired_output);
+        assert!(
+            furnace.can_cook().is_none(),
+            "REPAIR_COST output is not the default recipe result component patch"
+        );
+    }
+
+    #[test]
+    fn repair_cost_survives_the_furnace_sidecar_round_trip() {
+        let key = FurnaceKey::of(0, (1, 64, 1));
+        let mut furnace = FurnaceRuntime::new(SMELTING);
+        let mut stack = s("iron_ingot", 1);
+        stack.repair_cost = 300;
+        furnace.set_slot(SLOT_OUTPUT, stack);
+        let nbt = furnaces_to_nbt(&[(key, furnace)]);
+        let back = furnaces_from_nbt(&nbt);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].1.output.repair_cost, 300);
     }
 
     #[test]

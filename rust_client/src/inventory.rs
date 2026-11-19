@@ -85,6 +85,8 @@ pub const COMPONENT_DAMAGE: u32 = 3;
 /// `DataComponents.CUSTOM_NAME` component id (`data_components.rs`). The client
 /// presently consumes the NBT string while keeping its compact render stack.
 pub const COMPONENT_CUSTOM_NAME: u32 = 6;
+/// `DataComponents.REPAIR_COST` component id (`data_components.rs`).
+pub const COMPONENT_REPAIR_COST: u32 = 19;
 
 /// One `ItemStack` as far as the client cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +324,11 @@ fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
         let ty = p::read_varint(buf, off);
         match ty {
             COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
+            COMPONENT_REPAIR_COST => {
+                // Keep the compact client stack unchanged while consuming the
+                // authoritative Anvil repair-cost component from the wire.
+                let _repair_cost = p::read_varint(buf, off);
+            }
             COMPONENT_CUSTOM_NAME => {
                 // CUSTOM_NAME is ComponentSerialization.STREAM_CODEC: one
                 // unnamed TAG_String (tag id + big-endian u16 byte length).
@@ -683,6 +690,14 @@ mod tests {
         bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
         bytes.extend_from_slice(text);
         bytes.push(0); // removed component count
+        let mut off = 0;
+        assert_eq!(read_stack(&bytes, &mut off), Some(stack(7, 1)));
+        assert_eq!(off, bytes.len());
+    }
+
+    #[test]
+    fn consumes_repair_cost_as_a_varint_component() {
+        let bytes = [1, 8, 1, 19, 0xac, 0x02, 0];
         let mut off = 0;
         assert_eq!(read_stack(&bytes, &mut off), Some(stack(7, 1)));
         assert_eq!(off, bytes.len());

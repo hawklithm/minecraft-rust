@@ -3122,6 +3122,7 @@ impl BlockWorld {
             }
             let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
             result.custom_name = inputs[0].custom_name;
+            result.repair_cost = inputs[0].repair_cost;
             return (result, 2, 0);
         }
 
@@ -3156,6 +3157,7 @@ impl BlockWorld {
         }
         let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
         result.custom_name = inputs[0].custom_name;
+        result.repair_cost = inputs[0].repair_cost;
         (result, cost, material_count)
     }
 
@@ -3166,13 +3168,14 @@ impl BlockWorld {
         inputs: [crate::inventory::Stack; 2],
         requested_name: Option<crate::inventory::ItemName>,
     ) -> (crate::inventory::Stack, u16, u32) {
-        let (mut result, mut cost, material_count) = Self::anvil_repair_preview(inputs);
+        let (mut result, operation_cost, material_count) = Self::anvil_repair_preview(inputs);
         if result.is_empty() {
             if requested_name.is_none() || inputs[0].is_empty() || !inputs[1].is_empty() {
                 return (crate::inventory::Stack::EMPTY, 0, 0);
             }
             result = inputs[0];
         }
+        let mut naming_cost = 0u64;
         if let Some(name) = requested_name {
             let next_name = if name.is_blank() {
                 crate::inventory::ItemName::EMPTY
@@ -3181,15 +3184,36 @@ impl BlockWorld {
             };
             if next_name != inputs[0].custom_name {
                 result.custom_name = next_name;
-                cost = cost.saturating_add(1);
+                naming_cost = 1;
             }
         }
-        // AnvilMenu uses a zero cost for no-op results and rejects operations
-        // whose displayed cost exceeds the Java menu's 39-level ceiling.
-        if cost == 0 || cost > 39 {
+        let price = operation_cost as u64 + naming_cost;
+        // Java adds both input REPAIR_COST values as tax, but a tax by itself
+        // does not make a no-op result takeable.
+        if price == 0 {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
-        (result, cost, material_count)
+        let tax = i64::from(inputs[0].repair_cost.max(0))
+            + i64::from(inputs[1].repair_cost.max(0));
+        let mut final_cost = tax.saturating_add(price as i64).min(i32::MAX as i64);
+        let only_renaming = naming_cost > 0 && naming_cost == price;
+        if only_renaming && final_cost >= 40 {
+            final_cost = 39;
+        }
+        // Survival AnvilMenu rejects non-name operations at 40 levels. Keep
+        // the property value visible, as Java does, while hiding the result.
+        if final_cost >= 40 {
+            // CB 20 encodes its value as a signed short; the existing packet
+            // helper writes the same low 16 bits as Java's writeShort.
+            return (crate::inventory::Stack::EMPTY, final_cost as u16, 0);
+        }
+
+        let mut base_cost = inputs[0].repair_cost.max(inputs[1].repair_cost).max(0);
+        if !only_renaming {
+            base_cost = (i64::from(base_cost) * 2 + 1).min(i32::MAX as i64) as i32;
+        }
+        result.repair_cost = base_cost;
+        (result, final_cost as u16, material_count)
     }
 
     fn anvil_menu_still_valid(&self, key: u64) -> bool {
@@ -8383,6 +8407,49 @@ mod tests {
     }
 
     #[test]
+    fn r043a2_anvil_repair_cost_tax_and_output_growth_match_vanilla() {
+        let sword = pm_item("diamond_sword");
+        let mut input = crate::inventory::Stack::damaged(sword, 1, 1200);
+        input.repair_cost = 2;
+        let mut addition = crate::inventory::Stack::of(sword, 1);
+        addition.repair_cost = 3;
+
+        let (repaired, cost, _) =
+            BlockWorld::anvil_result_preview([input, addition], None);
+        assert_eq!(cost, 7, "repair price 2 plus input/addition tax 2+3");
+        assert_eq!(repaired.repair_cost, 7, "max(2, 3) * 2 + 1");
+
+        // A name-only operation adds the input tax to the XP price but does
+        // not increase the item's repair cost.
+        input.repair_cost = 38;
+        let name = crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
+        let (renamed, rename_cost, _) =
+            BlockWorld::anvil_result_preview([input, crate::inventory::Stack::EMPTY], Some(name));
+        assert_eq!(rename_cost, 39);
+        assert_eq!(renamed.repair_cost, 38);
+
+        // Java's rename-only exception clamps a displayed cost of 40 to 39;
+        // ordinary repair work stays visible at 40 but has no takeable result.
+        input.repair_cost = 39;
+        let (renamed, rename_cost, _) =
+            BlockWorld::anvil_result_preview([input, crate::inventory::Stack::EMPTY], Some(name));
+        assert_eq!(rename_cost, 39);
+        assert_eq!(renamed.repair_cost, 39);
+
+        input.repair_cost = 35;
+        let (too_expensive, repair_cost, _) =
+            BlockWorld::anvil_result_preview([input, addition], None);
+        assert!(too_expensive.is_empty());
+        assert_eq!(repair_cost, 40, "non-name operations are rejected at 40");
+
+        input.repair_cost = 100_000;
+        let (_, wrapped_data_slot_cost, _) =
+            BlockWorld::anvil_result_preview([input, addition], None);
+        assert_eq!(wrapped_data_slot_cost, 100_005u32 as u16,
+            "CB20 preserves Java writeShort's low 16 bits for high costs");
+    }
+
+    #[test]
     fn r043a2_same_tool_repair_preview_combines_durability() {
         let mut world = BlockWorld::new(4344);
         let key = 95;
@@ -8404,9 +8471,11 @@ mod tests {
         for _ in 0..count {
             stacks.push(crate::inventory::read_stack(&payload, &mut offset).expect("stack"));
         }
+        let mut expected = crate::inventory::Stack::of(sword, 1);
+        expected.repair_cost = 1;
         assert_eq!(stacks[crate::containers::ANVIL_RESULT_SLOT as usize],
-            crate::inventory::Stack::of(sword, 1),
-            "AnvilMenu#createResult combines durability and its 12% bonus");
+            expected,
+            "AnvilMenu#createResult combines durability and sets REPAIR_COST");
         assert_eq!(world.anvil_cost(key), Some(2), "same-item repair costs two levels");
     }
 
@@ -8450,7 +8519,9 @@ mod tests {
         vitals.xp_level = 4;
         let result = world.click_menu(key, &click).expect("affordable result click");
         assert!(matches!(result, crate::containers::MenuClickResult::Applied { .. }));
-        assert_eq!(world.open_menu(key).unwrap().carried, crate::inventory::Stack::of(sword, 1));
+        let mut expected = crate::inventory::Stack::of(sword, 1);
+        expected.repair_cost = 1;
+        assert_eq!(world.open_menu(key).unwrap().carried, expected);
         assert_eq!(world.anvil_sessions[&key], [
             crate::inventory::Stack::EMPTY,
             crate::inventory::Stack::EMPTY,
@@ -8497,10 +8568,12 @@ mod tests {
             stacks.push(crate::inventory::read_stack(&payload, &mut offset).expect("stack"));
         }
 
+        let mut expected = crate::inventory::Stack::damaged(sword, 1, 0);
+        expected.repair_cost = 1;
         assert_eq!(
             stacks[crate::containers::ANVIL_RESULT_SLOT as usize],
-            crate::inventory::Stack::damaged(sword, 1, 0),
-            "each diamond repairs up to one quarter of max durability"
+            expected,
+            "each diamond repairs up to one quarter and sets REPAIR_COST"
         );
         assert_eq!(world.anvil_cost(key), Some(2));
 
@@ -8522,9 +8595,11 @@ mod tests {
             carried_hashed: crate::containers::HashedStack::EMPTY,
         };
         world.click_menu(key, &click).expect("take material repair result");
+        let mut expected = crate::inventory::Stack::of(sword, 1);
+        expected.repair_cost = 1;
         assert_eq!(
             world.open_menu(key).unwrap().carried,
-            crate::inventory::Stack::of(sword, 1)
+            expected
         );
         assert_eq!(
             world.anvil_sessions[&key],

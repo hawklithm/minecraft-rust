@@ -66,6 +66,8 @@ pub const PLAYER_CONTAINER_ID: u32 = 0;
 pub const COMPONENT_DAMAGE: u32 = 3;
 /// `DataComponents.CUSTOM_NAME` registry id (`data_components.rs`).
 pub const COMPONENT_CUSTOM_NAME: u32 = 6;
+/// `DataComponents.REPAIR_COST` registry id (`data_components.rs`).
+pub const COMPONENT_REPAIR_COST: u32 = 19;
 
 /// `AnvilMenu.MAX_NAME_LENGTH` is 50 UTF-16 code units. `StringUtil.filterText`
 /// removes chars below U+0020, DEL, and section sign before applying the limit.
@@ -183,8 +185,8 @@ impl Default for ItemName {
 }
 
 /// `ItemStack` reduced to what the wire carries for the stacks this server
-/// models: item + count, plus the `DAMAGE` and `CUSTOM_NAME` components used by
-/// Anvil durability and rename flows.
+/// models: item + count, plus the `DAMAGE`, `CUSTOM_NAME`, and `REPAIR_COST`
+/// components used by Anvil and inventory flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stack {
     /// Item registry id (`None` = empty stack).
@@ -194,16 +196,30 @@ pub struct Stack {
     pub damage: u32,
     /// Optional literal `DataComponents.CUSTOM_NAME`.
     pub custom_name: ItemName,
+    /// `DataComponents.REPAIR_COST` (default 0; persistent non-negative int).
+    pub repair_cost: i32,
 }
 
 impl Stack {
-    pub const EMPTY: Stack = Stack { item: None, count: 0, damage: 0, custom_name: ItemName::EMPTY };
+    pub const EMPTY: Stack = Stack {
+        item: None,
+        count: 0,
+        damage: 0,
+        custom_name: ItemName::EMPTY,
+        repair_cost: 0,
+    };
 
     pub fn of(item: u32, count: u32) -> Stack {
         if count == 0 {
             Stack::EMPTY
         } else {
-            Stack { item: Some(item), count, damage: 0, custom_name: ItemName::EMPTY }
+            Stack {
+                item: Some(item),
+                count,
+                damage: 0,
+                custom_name: ItemName::EMPTY,
+                repair_cost: 0,
+            }
         }
     }
 
@@ -229,6 +245,7 @@ impl Stack {
             && self.item == other.item
             && self.damage == other.damage
             && self.custom_name == other.custom_name
+            && self.repair_cost == other.repair_cost
     }
 }
 
@@ -247,7 +264,9 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
     p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
     // `DataComponentPatch.STREAM_CODEC` = `[added varint][(type, value)…]
     // [removed varint][type…]`. Added entries are emitted in component-id order.
-    let added = (stack.damage > 0) as u32 + (!stack.custom_name.is_empty()) as u32;
+    let added = (stack.damage > 0) as u32
+        + (!stack.custom_name.is_empty()) as u32
+        + (stack.repair_cost != 0) as u32;
     p::write_varint(out, added);
     if stack.damage > 0 {
         p::write_varint(out, COMPONENT_DAMAGE);
@@ -256,6 +275,10 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
     if !stack.custom_name.is_empty() {
         p::write_varint(out, COMPONENT_CUSTOM_NAME);
         stack.custom_name.write_nbt_string_tag(out);
+    }
+    if stack.repair_cost != 0 {
+        p::write_varint(out, COMPONENT_REPAIR_COST);
+        p::write_varint(out, stack.repair_cost as u32);
     }
     p::write_varint(out, 0); // removed count
 }
@@ -275,11 +298,13 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     let added = p::read_varint(buf, off) as usize;
     let mut damage = 0;
     let mut custom_name = ItemName::EMPTY;
+    let mut repair_cost = 0;
     for _ in 0..added {
         let kind = p::read_varint(buf, off);
         match kind {
             COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
             COMPONENT_CUSTOM_NAME => custom_name = ItemName::read_nbt_string_tag(buf, off)?,
+            COMPONENT_REPAIR_COST => repair_cost = p::read_varint(buf, off) as i32,
             _ => return None,
         }
     }
@@ -287,7 +312,13 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     for _ in 0..removed {
         let _kind = p::read_varint(buf, off);
     }
-    Some(Stack { item: Some(holder.wrapping_sub(1)), count, damage, custom_name })
+    Some(Stack {
+        item: Some(holder.wrapping_sub(1)),
+        count,
+        damage,
+        custom_name,
+        repair_cost,
+    })
 }
 
 /// CB 19 `container_set_content` body.
@@ -431,6 +462,7 @@ impl PlayerInventory {
             if s.item == Some(item)
                 && s.damage == 0
                 && s.custom_name.is_empty()
+                && s.repair_cost == 0
                 && s.count < max_stack
             {
                 let space = max_stack - s.count;
@@ -457,8 +489,8 @@ impl PlayerInventory {
     }
 
     /// Insert an authoritative stack without merging stacks that differ in
-    /// modeled components. Unlike `add(item, count)`, this preserves DAMAGE
-    /// when a menu returns a damaged tool to the player.
+    /// modeled components. Unlike `add(item, count)`, this preserves component
+    /// values when a menu returns an item to the player.
     pub fn add_stack(&mut self, stack: Stack) -> u32 {
         let Some(item) = stack.item.filter(|_| !stack.is_empty()) else {
             return 0;
@@ -472,6 +504,7 @@ impl PlayerInventory {
             if slot.item == Some(item)
                 && slot.damage == stack.damage
                 && slot.custom_name == stack.custom_name
+                && slot.repair_cost == stack.repair_cost
                 && slot.count < max_stack
             {
                 let moved = (max_stack - slot.count).min(left);
@@ -674,6 +707,29 @@ mod tests {
     }
 
     #[test]
+    fn inventory_add_stack_does_not_merge_different_repair_costs() {
+        let item = crate::items::item_registry().id_of("iron_ingot").unwrap() as u32;
+        let mut inv = PlayerInventory::new();
+        inv.set_slot(0, Stack::of(item, 32));
+        let mut repaired = Stack::of(item, 10);
+        repaired.repair_cost = 5;
+        assert_eq!(inv.add_stack(repaired), 0);
+        assert_eq!(inv.slot(0), Stack::of(item, 32));
+        assert_eq!(inv.slot(1).count, 10);
+        assert_eq!(inv.slot(1).repair_cost, 5);
+
+        let mut plain_add = PlayerInventory::new();
+        let mut priced = Stack::of(item, 32);
+        priced.repair_cost = 5;
+        plain_add.set_slot(0, priced);
+        assert_eq!(plain_add.add(item, 10), 0);
+        assert_eq!(plain_add.slot(0).count, 32);
+        assert_eq!(plain_add.slot(0).repair_cost, 5);
+        assert_eq!(plain_add.slot(1).count, 10);
+        assert_eq!(plain_add.slot(1).repair_cost, 0);
+    }
+
+    #[test]
     fn empty_stack_is_a_single_zero_varint() {
         let mut out = Vec::new();
         write_stack(&mut out, &Stack::EMPTY);
@@ -736,6 +792,16 @@ mod tests {
         let mut off = 0;
         assert_eq!(read_stack(&out, &mut off), Some(Stack::damaged(7, 1, 120)));
         assert_eq!(off, out.len());
+    }
+
+    #[test]
+    fn repair_cost_component_is_decoded_from_its_varint_codec() {
+        // Java 26.3 DataComponents.REPAIR_COST (id 19) uses VAR_INT.
+        let wire = [1, 8, 1, 19, 0xac, 0x02, 0];
+        let mut off = 0;
+        let stack = read_stack(&wire, &mut off).expect("REPAIR_COST stack rejected");
+        assert_eq!(stack.repair_cost, 300);
+        assert_eq!(off, wire.len());
     }
 
     #[test]

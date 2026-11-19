@@ -231,7 +231,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         entry.put_byte("Slot", slot as i8);
         entry.put_string("id", &format!("minecraft:{name}"));
         entry.put_int("count", stack.count as i32);
-        if stack.damage > 0 || !stack.custom_name.is_empty() {
+        if stack.damage > 0 || !stack.custom_name.is_empty() || stack.repair_cost != 0 {
             // `DataComponentPatch.CODEC` is a dispatched map keyed by the
             // component id (`"!"`-prefixed entries are removals).
             let mut components = Compound::new();
@@ -240,6 +240,9 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
             }
             if !stack.custom_name.is_empty() {
                 components.put_string("minecraft:custom_name", stack.custom_name.as_str());
+            }
+            if stack.repair_cost != 0 {
+                components.put_int("minecraft:repair_cost", stack.repair_cost);
             }
             entry.put_compound("components", components);
         }
@@ -379,7 +382,7 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
             if count == 0 {
                 continue;
             }
-            let (damage, custom_name) = match entry.get("components") {
+            let (damage, custom_name, repair_cost) = match entry.get("components") {
                 Some(Tag::Compound(components)) => {
                     let damage = match components.get("minecraft:damage") {
                         Some(Tag::Int(v)) => (*v).max(0) as u32,
@@ -391,12 +394,17 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
                             .unwrap_or(crate::inventory::ItemName::EMPTY),
                         _ => crate::inventory::ItemName::EMPTY,
                     };
-                    (damage, custom_name)
+                    let repair_cost = match components.get("minecraft:repair_cost") {
+                        Some(Tag::Int(value)) => (*value).max(0),
+                        _ => 0,
+                    };
+                    (damage, custom_name, repair_cost)
                 }
-                _ => (0, crate::inventory::ItemName::EMPTY),
+                _ => (0, crate::inventory::ItemName::EMPTY, 0),
             };
             let mut stack = crate::inventory::Stack::damaged(item as u32, count, damage);
             stack.custom_name = custom_name;
+            stack.repair_cost = repair_cost;
             entries.push((slot, stack));
         }
     }
@@ -1515,11 +1523,12 @@ mod tests {
     }
 
     #[test]
-    fn player_data_round_trips_anvil_custom_name_component() {
+    fn player_data_round_trips_anvil_name_and_repair_cost_components() {
         let mut inv = inventory_with(&[(0, item("iron_sword"), 1, 37)], 0);
         let mut named = inv.slot(0);
         named.custom_name =
             crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
+        named.repair_cost = 5;
         inv.set_slot(0, named);
         let root = player_data_to_nbt(&stored(inv.clone()));
         let Some(Tag::List(entries)) = root.get("Inventory") else {
@@ -1535,10 +1544,12 @@ mod tests {
             components.get("minecraft:custom_name"),
             Some(Tag::String(name)) if name == "Excalibur"
         ));
+        assert!(matches!(components.get("minecraft:repair_cost"), Some(Tag::Int(5))));
         let back = player_data_from_nbt(&root);
         assert_eq!(back.inventory.entries(), inv.entries());
         assert_eq!(back.inventory.slot(0).damage, 37);
         assert_eq!(back.inventory.slot(0).custom_name.as_str(), "Excalibur");
+        assert_eq!(back.inventory.slot(0).repair_cost, 5);
     }
 
     #[test]
