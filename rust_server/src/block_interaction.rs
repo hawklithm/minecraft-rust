@@ -830,6 +830,9 @@ pub struct BlockWorld {
     /// E66: per-player
 /// inventories (keyed by the same id as `players`).
     pub inventories: std::collections::BTreeMap<u64, crate::inventory::PlayerInventory>,
+    /// R04.2d2: recipes already unlocked for each stable player key. The
+    /// playerdata recipe-book persistence path remains part of R22.
+    recipe_book_known: std::collections::BTreeMap<u64, std::collections::BTreeSet<&'static str>>,
     /// E66: item entities on the ground that a player can still pick
 /// up.
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
@@ -1013,6 +1016,7 @@ impl BlockWorld {
             client_information: std::collections::BTreeMap::new(),
             last_save: None,
             inventories: std::collections::BTreeMap::new(),
+            recipe_book_known: std::collections::BTreeMap::new(),
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
             player_take_xp_delay: std::collections::BTreeMap::new(),
@@ -1160,6 +1164,17 @@ impl BlockWorld {
     pub fn join_vitals(&mut self, key: u64) -> &mut crate::vitals::Vitals {
         self.join_player_state(key);
         self.vitals.get_mut(&key).expect("join_player_state inserts vitals")
+    }
+
+    /// Mirror `ServerRecipeBook.addRecipes`: only send recipes that this
+    /// player's recipe book has not learned yet.
+    fn newly_known_recipe_ids(
+        &mut self,
+        key: u64,
+        recipes: Vec<&'static str>,
+    ) -> Vec<&'static str> {
+        let known = self.recipe_book_known.entry(key).or_default();
+        recipes.into_iter().filter(|recipe| known.insert(*recipe)).collect()
     }
 
     /// Load `playerdata/<name>.dat` **once** per session and seed both
@@ -1638,6 +1653,7 @@ impl BlockWorld {
             updates,
             carried,
             dropped,
+            awarded_recipes: Vec::new(),
             applied,
             prediction_ok,
             stale_state,
@@ -1733,6 +1749,7 @@ impl BlockWorld {
             updates,
             carried,
             dropped,
+            awarded_recipes: Vec::new(),
             applied,
             prediction_ok,
             stale_state,
@@ -1816,6 +1833,7 @@ impl BlockWorld {
             updates,
             carried,
             dropped,
+            awarded_recipes: Vec::new(),
             applied,
             prediction_ok,
             stale_state,
@@ -1912,6 +1930,7 @@ impl BlockWorld {
             .get(&fkey)
             .map(|f| f.output)
             .unwrap_or(crate::inventory::Stack::EMPTY);
+        let mut awarded_recipes = Vec::new();
         if output_after.count < output_before.count || output_after.item != output_before.item {
             let mut rolls = Vec::with_capacity(8);
             for _ in 0..8 {
@@ -1923,6 +1942,7 @@ impl BlockWorld {
                 .get_mut(&fkey)
                 .map(|f| f.award_used_recipes(|| it.next().unwrap_or(0.5)))
                 .unwrap_or_default();
+            awarded_recipes = self.newly_known_recipe_ids(key, award.recipes);
             if award.experience > 0 {
                 let at = self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0));
                 self.award_experience_at(at, award.experience);
@@ -1944,6 +1964,7 @@ impl BlockWorld {
             updates,
             carried,
             dropped,
+            awarded_recipes,
             applied,
             prediction_ok,
             stale_state,
@@ -6842,6 +6863,15 @@ mod tests {
     }
 
     #[test]
+    fn r04_2d2_recipe_awards_are_new_per_player() {
+        let mut world = BlockWorld::new(4310);
+        let recipe = "minecraft:iron_ingot_from_smelting_raw_iron";
+        assert_eq!(world.newly_known_recipe_ids(41, vec![recipe]), vec![recipe]);
+        assert!(world.newly_known_recipe_ids(41, vec![recipe]).is_empty());
+        assert_eq!(world.newly_known_recipe_ids(42, vec![recipe]), vec![recipe]);
+    }
+
+    #[test]
     fn r04_furnace_menu_holds_input_fuel_and_result() {
         let mut world = BlockWorld::new(4310);
         let key = 50;
@@ -9490,6 +9520,8 @@ pub struct PlayerMenuOutcome {
     pub carried: crate::inventory::Stack,
     /// Stacks that became real item entities (`Player#drop`).
     pub dropped: Vec<crate::inventory::Stack>,
+    /// Cooking recipes that this player has just learned from a result take.
+    pub awarded_recipes: Vec<&'static str>,
     /// False when the click changed nothing (no `broadcastChanges`).
     pub applied: bool,
     /// The client's `HashedStack` prediction agreed with the server result.

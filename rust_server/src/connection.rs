@@ -2567,6 +2567,14 @@ async fn configuration_stage(
                         let Some(outcome) = outcome else {
                             continue;
                         };
+                        if !outcome.awarded_recipes.is_empty() {
+                            let payload = encode_cooking_recipe_awards(&outcome.awarded_recipes);
+                            conn.write_packet_plain(
+                                crate::game_packets_data::CB_RECIPE_BOOK_ADD,
+                                &payload,
+                            )
+                            .await?;
+                        }
                         for (slot, stack) in &outcome.updates {
                             let payload = crate::inventory::encode_set_slot(
                                 container_id,
@@ -4153,6 +4161,65 @@ async fn disconnect_encrypted(
     let mut body = Vec::new();
     p::write_string(&mut body, reason);
     conn.write_packet_plain(0, &body).await
+}
+
+/// Build the `ClientboundRecipeBookAddPacket.Entry` for a cooking recipe.
+fn cooking_recipe_book_entry(
+    recipe: &crate::crafting_data::CookingRecipe,
+    id: u32,
+    highlight: bool,
+) -> (u32, crate::game_packets_extra::RecipeBookEntryWire, u32) {
+    use crate::game_packets_extra::{RecipeBookEntryWire, RecipeDisplayWire};
+    let station_name = match recipe.kind {
+        1 => "blast_furnace",
+        2 => "smoker",
+        3 => "campfire",
+        _ => "furnace",
+    };
+    let category = match recipe.kind {
+        1 => crate::game_packets_extra::RCAT_BLAST_MISC,
+        2 => crate::game_packets_extra::RCAT_SMOKER_FOOD,
+        3 => crate::game_packets_extra::RCAT_CAMPFIRE,
+        _ => crate::game_packets_extra::RCAT_FURNACE_MISC,
+    };
+    let ingredient = crate::crafting_data::CELL_SETS[recipe.ingredient as usize][0] as u32;
+    let station = crate::items::item_registry().id_of(station_name).unwrap_or(0) as u32;
+    (
+        id,
+        RecipeBookEntryWire {
+            display: RecipeDisplayWire::Furnace {
+                ingredient: (ingredient, 1),
+                result: (recipe.result, recipe.count),
+                station,
+                duration: recipe.cooking_time,
+                experience: recipe.experience,
+            },
+            notification: true,
+            highlight,
+        },
+        category,
+    )
+}
+
+fn encode_cooking_recipe_awards(recipe_ids: &[&'static str]) -> Vec<u8> {
+    let base_id = (crate::crafting_data::SHAPED.len()
+        + crate::crafting_data::SHAPELESS.len()) as u32;
+    let mut entries = Vec::with_capacity(recipe_ids.len());
+    for recipe_id in recipe_ids {
+        let Some((index, recipe)) = crate::crafting_data::COOKING
+            .iter()
+            .enumerate()
+            .find(|(_, recipe)| recipe.id == *recipe_id)
+        else {
+            continue;
+        };
+        entries.push(cooking_recipe_book_entry(recipe, base_id + index as u32, true));
+    }
+    let refs: Vec<(u32, &crate::game_packets_extra::RecipeBookEntryWire, u32)> = entries
+        .iter()
+        .map(|(id, entry, category)| (*id, entry, *category))
+        .collect();
+    crate::game_packets_extra::encode_recipe_book_add(&refs, false)
 }
 
 /// Dispatch a console command (replicates the RCON/management/console command
@@ -6748,39 +6815,8 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 ));
                 id += 1;
             }
-            let station_for = |kind: u8| -> u32 {
-                let name = match kind {
-                    1 => "blast_furnace",
-                    2 => "smoker",
-                    _ => "furnace",
-                };
-                crate::items::item_registry().id_of(name).unwrap_or(0) as u32
-            };
             for recipe in crate::crafting_data::COOKING {
-                let category = match recipe.kind {
-                    1 => crate::game_packets_extra::RCAT_BLAST_MISC,
-                    2 => crate::game_packets_extra::RCAT_SMOKER_FOOD,
-                    3 => crate::game_packets_extra::RCAT_CAMPFIRE,
-                    _ => crate::game_packets_extra::RCAT_FURNACE_MISC,
-                };
-                entries.push((
-                    id,
-                    crate::game_packets_extra::RecipeBookEntryWire {
-                        display: crate::game_packets_extra::RecipeDisplayWire::Furnace {
-                            ingredient: (
-                                crate::crafting_data::CELL_SETS[recipe.ingredient as usize][0] as u32,
-                                1,
-                            ),
-                            result: (recipe.result, recipe.count),
-                            station: station_for(recipe.kind),
-                            duration: recipe.cooking_time,
-                            experience: recipe.experience,
-                        },
-                        notification: true,
-                        highlight: false,
-                    },
-                    category,
-                ));
+                entries.push(cooking_recipe_book_entry(recipe, id, false));
                 id += 1;
             }
             let n = entries.len();
