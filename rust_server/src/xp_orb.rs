@@ -72,6 +72,30 @@ impl BlockCollisionBox {
     }
 }
 
+const LAVA_VERTICAL_VELOCITY: f64 = 0.20000000298023224;
+
+/// Match the vanilla lava kick's distribution while keeping local replays
+/// deterministic. Vanilla's per-entity `RandomSource.create()` is not seeded
+/// from saved world state, so exact per-tick samples are not recoverable.
+fn lava_jitter_for_orb(world_seed: u64, id: u32, age: u32) -> (f64, f64) {
+    fn unit_float(key: u64, sample: u64) -> f32 {
+        let mut value = key.wrapping_add(
+            0x9e3779b97f4a7c15u64.wrapping_mul(sample.wrapping_add(1)),
+        );
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+        value ^= value >> 31;
+        (value >> 40) as u32 as f32 * (1.0f32 / 16_777_216.0f32)
+    }
+
+    let key = world_seed
+        ^ (u64::from(id).wrapping_mul(0xd6e8feb86659fd93))
+        ^ (u64::from(age).wrapping_mul(0xa0761d6478bd642f));
+    let x = (unit_float(key, 0) - unit_float(key, 1)) * 0.2f32;
+    let z = (unit_float(key, 2) - unit_float(key, 3)) * 0.2f32;
+    (f64::from(x), f64::from(z))
+}
+
 /// Clip one movement axis against the collision boxes currently
 /// exposed by the server world. Entity positions use the vanilla feet-center
 /// convention; experience orbs use their registered width and height.
@@ -359,6 +383,7 @@ impl ExperienceOrb {
         &mut self,
         followers_eye: Option<(f64, f64, f64)>,
         underwater: bool,
+        lava_jitter: Option<(f64, f64)>,
         collision_box_at: &dyn Fn(i32, i32, i32) -> Option<BlockCollisionBox>,
     ) {
         if underwater {
@@ -369,6 +394,13 @@ impl ExperienceOrb {
             self.vz *= 0.9900000095367432;
         } else if !self.on_ground {
             self.vy -= GRAVITY;
+        }
+        if let Some((lava_vx, lava_vz)) = lava_jitter {
+            // `ExperienceOrb.tick` overrides gravity with a random horizontal
+            // kick and a float-literal 0.2 upward impulse while in lava.
+            self.vx = lava_vx;
+            self.vy = LAVA_VERTICAL_VELOCITY;
+            self.vz = lava_vz;
         }
         if let Some((px, py, pz)) = followers_eye {
             // `ExperienceOrb.tick` applies fluid/gravity motion first, then
@@ -653,7 +685,12 @@ impl BlockWorld {
                 Some(BlockCollisionBox::for_block_state(&name, self.state_at(pos)))
             };
             let underwater = eye_is_in_water(self, &orb);
-            orb.tick_motion(eye, underwater, &collision_box);
+            let block_pos = (orb.x.floor() as i32, orb.y.floor() as i32, orb.z.floor() as i32);
+            let lava_jitter = self
+                .fluid_state(block_pos)
+                .filter(|fluid| fluid.block_id() == crate::worldgen::LAVA)
+                .map(|_| lava_jitter_for_orb(self.seed, orb.id, orb.age));
+            orb.tick_motion(eye, underwater, lava_jitter, &collision_box);
             if orb.age >= LIFETIME {
                 removed.push(id);
                 continue;
@@ -678,6 +715,34 @@ impl BlockWorld {
                     }
                 }
             }
+            // `ServerEntity.sendChanges` advances its per-entity update phase
+            // on every surviving tick, whether the orb is moving or is touched.
+            // Keep both the phase and the last-sent baseline in the world map.
+            let moved = (orb.x - before.0).abs() > 1.0e-6
+                || (orb.y - before.1).abs() > 1.0e-6
+                || (orb.z - before.2).abs() > 1.0e-6;
+            orb.sync_ticks = orb.sync_ticks.wrapping_add(1);
+            if moved && orb.sync_ticks % 20 == 0 {
+                let deltas = crate::movement_packets::AxisDeltas {
+                    x: crate::movement_packets::vec_delta_encode(orb.x - orb.last_sent.0),
+                    y: crate::movement_packets::vec_delta_encode(orb.y - orb.last_sent.1),
+                    z: crate::movement_packets::vec_delta_encode(orb.z - orb.last_sent.2),
+                };
+                orb.last_sent = orb.pos();
+                let payload = crate::movement_packets::encode_move_entity_pos(
+                    id,
+                    orb.on_ground,
+                    &deltas,
+                );
+                let range = tracking_range();
+                self.broadcast_entity(
+                    crate::game_packets_data::CB_MOVE_ENTITY_POS,
+                    payload,
+                    orb.pos(),
+                    range,
+                );
+            }
+            self.xp_orbs.insert(id, orb);
             // `playerTouch`: the orb is inside the player's 0.6 box.
             let pickup = players.iter().find(|(key, pos)| {
                 let dist = orb.distance_sqr((pos.0, pos.1 + 0.9, pos.2));
@@ -719,33 +784,6 @@ impl BlockWorld {
                     self.xp_orbs.insert(id, orb);
                 }
                 continue;
-            }
-            // Only send a move when the orb actually moved (vanilla
-            // `ServerEntity` skips unchanged positions).
-            let moved = (orb.x - before.0).abs() > 1.0e-6
-                || (orb.y - before.1).abs() > 1.0e-6
-                || (orb.z - before.2).abs() > 1.0e-6;
-            self.xp_orbs.insert(id, orb);
-            orb.sync_ticks = orb.sync_ticks.wrapping_add(1);
-            if moved && orb.sync_ticks % 20 == 0 {
-                let deltas = crate::movement_packets::AxisDeltas {
-                    x: crate::movement_packets::vec_delta_encode(orb.x - orb.last_sent.0),
-                    y: crate::movement_packets::vec_delta_encode(orb.y - orb.last_sent.1),
-                    z: crate::movement_packets::vec_delta_encode(orb.z - orb.last_sent.2),
-                };
-                orb.last_sent = orb.pos();
-                let payload = crate::movement_packets::encode_move_entity_pos(
-                    id,
-                    orb.on_ground,
-                    &deltas,
-                );
-                let range = tracking_range();
-                self.broadcast_entity(
-                    crate::game_packets_data::CB_MOVE_ENTITY_POS,
-                    payload,
-                    orb.pos(),
-                    range,
-                );
             }
         }
         removed.sort_unstable();
@@ -806,7 +844,7 @@ mod tests {
             ((x, y, z) == (1, 64, 0)).then_some(BlockCollisionBox::FULL_BLOCK)
         };
 
-        orb.tick_motion(None, false, &wall);
+        orb.tick_motion(None, false, None, &wall);
 
         assert!((orb.x - 0.75).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
         assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
@@ -821,7 +859,7 @@ mod tests {
             ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::FULL_BLOCK)
         };
 
-        orb.tick_motion(None, false, &wall);
+        orb.tick_motion(None, false, None, &wall);
 
         assert!((orb.x - 1.25).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
         assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
@@ -836,7 +874,7 @@ mod tests {
             ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::BOTTOM_SLAB)
         };
 
-        orb.tick_motion(None, false, &slab_block);
+        orb.tick_motion(None, false, None, &slab_block);
 
         assert!(
             (orb.y - 64.87).abs() < 1.0e-9,
@@ -853,7 +891,7 @@ mod tests {
             ((x, y, z) == (0, 64, 0)).then_some(BlockCollisionBox::BOTTOM_SLAB)
         };
 
-        orb.tick_motion(None, false, &slab);
+        orb.tick_motion(None, false, None, &slab);
 
         assert!((orb.y - 64.5).abs() < 1.0e-9, "bottom slab top is y=64.5: {}", orb.y);
         assert!((orb.vy - 0.092).abs() < 1.0e-9, "slab collision keeps the vanilla bounce");
@@ -914,15 +952,105 @@ mod tests {
         };
         let mut resting = ExperienceOrb::new(86, (1.1, 64.0, 0.5), 1);
         resting.on_ground = true;
-        resting.tick_motion(None, false, &ledge);
+        resting.tick_motion(None, false, None, &ledge);
         assert!(resting.on_ground, "overlapping the ledge with the bbox provides support");
 
         let mut falling = ExperienceOrb::new(87, (0.5, 64.02, 0.5), 1);
         falling.vy = -0.2;
-        falling.tick_motion(None, false, &ledge);
+        falling.tick_motion(None, false, None, &ledge);
         assert!((falling.y - 64.0).abs() < 1.0e-9);
         assert!((falling.vy - 0.092).abs() < 1.0e-9, "downward collision retains vanilla bounce");
         assert!(!falling.on_ground, "an orb that has bounced is airborne");
+    }
+
+    #[test]
+    fn lava_block_pushes_experience_orb_upward() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block((0, 64, 0), crate::worldgen::LAVA));
+
+        let orb = ExperienceOrb::new(96, (0.5, 64.25, 0.5), 1);
+        world.xp_orbs.insert(orb.id, orb);
+        world.tick_xp_orbs();
+
+        let orb = world.xp_orbs.get(&96).expect("orb remains in lava");
+        let (lava_vx, lava_vz) = lava_jitter_for_orb(0, 96, 0);
+        assert!((orb.y - (64.25 + LAVA_VERTICAL_VELOCITY)).abs() < 1.0e-8,
+            "vanilla's lava tick replaces gravity with +0.2 y motion: {}", orb.y);
+        assert!((orb.x - (0.5 + lava_vx)).abs() < 1.0e-9);
+        assert!((orb.z - (0.5 + lava_vz)).abs() < 1.0e-9);
+        assert!((orb.vy - LAVA_VERTICAL_VELOCITY * AIR_DRAG).abs() < 1.0e-9);
+        assert!(lava_vx.abs() < 0.2 && lava_vz.abs() < 0.2);
+        assert_ne!(lava_jitter_for_orb(0, 96, 0), lava_jitter_for_orb(0, 96, 1));
+    }
+
+    #[test]
+    fn moving_orb_persists_server_entity_sync_phase() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        for y in 64..=80 {
+            assert!(world.set_block((0, y, 0), crate::worldgen::LAVA));
+        }
+
+        let orb = ExperienceOrb::new(96, (0.5, 64.25, 0.5), 1);
+        world.xp_orbs.insert(orb.id, orb);
+        for tick in 1..20 {
+            world.tick_xp_orbs();
+            assert_eq!(world.xp_orbs[&96].sync_ticks, tick,
+                "ServerEntity tickCount must persist after world tick {tick}");
+            assert!(!world.broadcast_log.iter().any(|entry| {
+                entry.packet_id == crate::game_packets_data::CB_MOVE_ENTITY_POS
+            }));
+        }
+
+        world.tick_xp_orbs();
+        let orb = world.xp_orbs.get(&96).expect("orb remains in lava column");
+        assert_eq!(orb.sync_ticks, 20);
+        assert_eq!(orb.last_sent, orb.pos());
+        assert_eq!(
+            world.broadcast_log.iter()
+                .filter(|entry| entry.packet_id == crate::game_packets_data::CB_MOVE_ENTITY_POS)
+                .count(),
+            1,
+            "a moved orb must publish once at its 20-tick update interval",
+        );
+    }
+
+    #[test]
+    fn partial_orb_pickup_still_advances_server_entity_sync_phase() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.players.insert(1, (0.5, 64.25, 0.5));
+
+        let mut orb = ExperienceOrb::new(96, (0.5, 64.25, 0.5), 1);
+        orb.count = 2;
+        world.xp_orbs.insert(orb.id, orb);
+        let outcome = world.tick_xp_orbs();
+
+        assert_eq!(outcome.taken, vec![(96, 1, 1)]);
+        let orb = world.xp_orbs.get(&96).expect("merged orb remains after one touch");
+        assert_eq!(orb.count, 1);
+        assert_eq!(orb.sync_ticks, 1,
+            "a live orb's update interval advances even on a player-touch tick");
+    }
+
+    #[test]
+    fn lava_motion_is_applied_before_player_following() {
+        let mut orb = ExperienceOrb::new(97, (0.5, 64.25, 0.5), 1);
+        let no_collision = |_: i32, _: i32, _: i32| None;
+
+        orb.tick_motion(
+            Some((0.5, 65.25, 0.5)),
+            false,
+            Some((0.1, -0.1)),
+            &no_collision,
+        );
+
+        let follow_y = (1.0 - 1.0 / MAX_FOLLOW_DIST).powi(2) * 0.1;
+        let expected_vy = (LAVA_VERTICAL_VELOCITY + follow_y) * AIR_DRAG;
+        assert!((orb.y - (64.25 + LAVA_VERTICAL_VELOCITY + follow_y)).abs() < 1.0e-9);
+        assert!((orb.vy - expected_vy).abs() < 1.0e-9);
+        assert!((orb.vx - 0.1 * AIR_DRAG).abs() < 1.0e-9);
+        assert!((orb.vz + 0.1 * AIR_DRAG).abs() < 1.0e-9);
     }
 
     #[test]
@@ -990,7 +1118,7 @@ mod tests {
         let mut orb = ExperienceOrb::new(92, (0.5, 64.0, 0.5), 1);
         let no_collision = |_: i32, _: i32, _: i32| None;
 
-        orb.tick_motion(Some((0.5, 64.5, 0.5)), true, &no_collision);
+        orb.tick_motion(Some((0.5, 64.5, 0.5)), true, None, &no_collision);
 
         let expected_vy = (0.0005000000237487257 + 0.087890625) * 0.98;
         assert!(
