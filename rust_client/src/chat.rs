@@ -557,7 +557,7 @@ pub fn encode_submission(input: &str, timestamp_millis: i64, salt: i64) -> Optio
     payload.extend_from_slice(&salt.to_be_bytes());
     payload.push(0); // optional signature absent for an offline unsigned message
     payload.push(0); // LastSeenMessages.Update offset
-    payload.extend_from_slice(&[0; 20]); // 20 acknowledged message bits
+    payload.extend_from_slice(&[0; 3]); // FixedBitSet(20) has three wire bytes
     payload.push(0); // LastSeenMessages.Update IGNORE_CHECKSUM
     Some((SB_CHAT, payload))
 }
@@ -653,8 +653,8 @@ mod tests {
             0,
             "empty last-seen offset"
         );
-        assert_eq!(&payload[offset..offset + 20], &[0; 20]);
-        offset += 20;
+        assert_eq!(&payload[offset..offset + 3], &[0; 3]);
+        offset += 3;
         assert_eq!(payload[offset], 0, "empty last-seen checksum");
         offset += 1;
         assert_eq!(offset, payload.len());
