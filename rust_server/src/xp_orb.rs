@@ -316,10 +316,24 @@ impl ExperienceOrb {
 
     /// One `ExperienceOrb.tick` step of motion. `solid_at` is
     /// `Level#getBlockState(pos).isSolid()` for the block under a coordinate.
-    pub fn tick_motion(&mut self, followers_eye: Option<(f64, f64, f64)>, solid_at: &dyn Fn(i32, i32, i32) -> bool) {
+    pub fn tick_motion(
+        &mut self,
+        followers_eye: Option<(f64, f64, f64)>,
+        underwater: bool,
+        solid_at: &dyn Fn(i32, i32, i32) -> bool,
+    ) {
+        if underwater {
+            // `ExperienceOrb#setUnderwaterMovement` (26.3): water replaces
+            // gravity with a small upward impulse and stronger horizontal drag.
+            self.vx *= 0.9900000095367432;
+            self.vy = (self.vy + 5.000000237487257e-4).min(0.05999999865889549);
+            self.vz *= 0.9900000095367432;
+        } else if !self.on_ground {
+            self.vy -= GRAVITY;
+        }
         if let Some((px, py, pz)) = followers_eye {
-            // `followNearbyPlayer` (the caller already applied the 8 block and
-            // spectator filters).
+            // `ExperienceOrb.tick` applies fluid/gravity motion first, then
+            // `followNearbyPlayer` adds its attraction velocity.
             let dx = px - self.x;
             let dy = py - self.y;
             let dz = pz - self.z;
@@ -332,9 +346,6 @@ impl ExperienceOrb {
                 self.vy += dy / len * scale;
                 self.vz += dz / len * scale;
             }
-        }
-        if !self.on_ground {
-            self.vy -= GRAVITY;
         }
         let fall_speed = self.vy;
         let entity_type = crate::entity_types::ENTITY_TYPES
@@ -451,6 +462,33 @@ pub fn entity_type_id() -> u32 {
     })
 }
 
+/// `EntityFluidInteraction#update` eye test for an experience orb, reduced to
+/// the source/flowing water states represented by `BlockWorld`.
+fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &ExperienceOrb) -> bool {
+    let entity_type = crate::entity_types::ENTITY_TYPES
+        .by_id(entity_type_id() as usize)
+        .expect("experience_orb entity registry row");
+    let eye_height = entity_type.eye_height.unwrap_or(entity_type.height * 0.85) as f64;
+    let eye_y = orb.y + eye_height;
+    let pos = (orb.x.floor() as i32, eye_y.floor() as i32, orb.z.floor() as i32);
+    let Some(fluid) = world.fluid_state(pos) else {
+        return false;
+    };
+    if fluid.kind != crate::fluids::FluidKind::Water {
+        return false;
+    }
+    // FlowingFluid#getHeight: the fluid reaches the top of the cell when the
+    // same fluid occupies the block above; otherwise use amount / 9.
+    let height = if world.fluid_kind_at((pos.0, pos.1 + 1, pos.2))
+        == Some(crate::fluids::FluidKind::Water)
+    {
+        1.0
+    } else {
+        fluid.own_height() as f64
+    };
+    eye_y <= pos.1 as f64 + height
+}
+
 /// CB 78 `remove_entities` body.
 pub fn encode_remove(ids: &[u32]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -560,7 +598,8 @@ impl BlockWorld {
                     self.block((x, y, z)).unwrap_or(crate::worldgen::AIR),
                 )
             };
-            orb.tick_motion(eye, &solid);
+            let underwater = eye_is_in_water(self, &orb);
+            orb.tick_motion(eye, underwater, &solid);
             if orb.age >= LIFETIME {
                 removed.push(id);
                 continue;
@@ -711,7 +750,7 @@ mod tests {
         orb.vx = 0.8;
         let wall = |x, y, z| (x, y, z) == (1, 64, 0);
 
-        orb.tick_motion(None, &wall);
+        orb.tick_motion(None, false, &wall);
 
         assert!((orb.x - 0.75).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
         assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
@@ -724,7 +763,7 @@ mod tests {
         orb.vx = -1.0;
         let wall = |x, y, z| (x, y, z) == (0, 64, 0);
 
-        orb.tick_motion(None, &wall);
+        orb.tick_motion(None, false, &wall);
 
         assert!((orb.x - 1.25).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
         assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
@@ -735,15 +774,91 @@ mod tests {
         let ledge = |x, y, z| (x, y, z) == (0, 63, 0);
         let mut resting = ExperienceOrb::new(86, (1.1, 64.0, 0.5), 1);
         resting.on_ground = true;
-        resting.tick_motion(None, &ledge);
+        resting.tick_motion(None, false, &ledge);
         assert!(resting.on_ground, "overlapping the ledge with the bbox provides support");
 
         let mut falling = ExperienceOrb::new(87, (0.5, 64.02, 0.5), 1);
         falling.vy = -0.2;
-        falling.tick_motion(None, &ledge);
+        falling.tick_motion(None, false, &ledge);
         assert!((falling.y - 64.0).abs() < 1.0e-9);
         assert!((falling.vy - 0.092).abs() < 1.0e-9, "downward collision retains vanilla bounce");
         assert!(!falling.on_ground, "an orb that has bounced is airborne");
+    }
+
+    #[test]
+    fn an_experience_orb_in_water_uses_buoyancy_before_gravity() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block((0, 64, 0), crate::worldgen::WATER));
+        let mut orb = ExperienceOrb::new(88, (0.5, 64.0, 0.5), 1);
+        orb.vx = 0.1;
+        world.xp_orbs.insert(orb.id, orb);
+
+        world.tick_xp_orbs();
+
+        let orb = world.xp_orbs.get(&88).expect("orb remains alive");
+        assert!(
+            (orb.x - 0.599).abs() < 1.0e-9,
+            "underwater x drag happens before movement: {}",
+            orb.x
+        );
+        assert!(
+            (orb.y - 64.0005).abs() < 1.0e-9,
+            "water applies upward motion: {}",
+            orb.y
+        );
+        assert!(
+            (orb.vx - 0.09702).abs() < 1.0e-9,
+            "water drag and air drag both apply: {}",
+            orb.vx
+        );
+        assert!(
+            (orb.vy - 0.00049).abs() < 1.0e-9,
+            "water buoyancy replaces gravity: {}",
+            orb.vy
+        );
+    }
+
+    #[test]
+    fn experience_orb_water_eye_obeys_flow_height_and_same_fluid_above() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        assert!(world.set_fluid_raw(
+            (0, 64, 0),
+            crate::fluid_dynamics::FluidState::flowing(
+                crate::fluids::FluidKind::Water,
+                6,
+                false,
+            ),
+        ));
+
+        let inside_partial_flow = ExperienceOrb::new(89, (0.5, 64.1, 0.5), 1);
+        let above_partial_flow = ExperienceOrb::new(90, (0.5, 64.3, 0.5), 1);
+        assert!(eye_is_in_water(&world, &inside_partial_flow));
+        assert!(!eye_is_in_water(&world, &above_partial_flow));
+
+        assert!(world.set_block((0, 65, 0), crate::worldgen::WATER));
+        let extended_source = ExperienceOrb::new(91, (0.5, 64.5, 0.5), 1);
+        assert!(
+            eye_is_in_water(&world, &extended_source),
+            "same water above raises the source fluid surface to the cell top"
+        );
+    }
+
+    #[test]
+    fn underwater_player_following_is_applied_after_buoyancy() {
+        let mut orb = ExperienceOrb::new(92, (0.5, 64.0, 0.5), 1);
+        let no_collision = |_: i32, _: i32, _: i32| false;
+
+        orb.tick_motion(Some((0.5, 64.5, 0.5)), true, &no_collision);
+
+        let expected_vy = (0.0005000000237487257 + 0.087890625) * 0.98;
+        assert!(
+            (orb.vy - expected_vy).abs() < 1.0e-9,
+            "water update precedes follow acceleration; vy={} expected={}",
+            orb.vy,
+            expected_vy
+        );
     }
 
     #[test]
