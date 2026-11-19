@@ -890,6 +890,8 @@ pub struct BlockWorld {
     pub workbenches: std::collections::BTreeMap<u64, crate::crafting::WorkbenchRuntime>,
     /// R04.3a: per-player `StonecutterMenu` session (no block entity).
     pub stonecutters: std::collections::BTreeMap<u64, crate::crafting::StonecutterRuntime>,
+    /// R04.3a2: per-player `AnvilMenu` input slots (no block entity).
+    pub anvil_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
     /// R04.2c: furnace / blast furnace / smoker block entities, keyed by
     /// `(dimension, BlockPos)`. A player opening a menu never owns the stove.
     pub furnaces: std::collections::BTreeMap<crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime>,
@@ -1037,6 +1039,7 @@ impl BlockWorld {
             crafting: std::collections::BTreeMap::new(),
             workbenches: std::collections::BTreeMap::new(),
             stonecutters: std::collections::BTreeMap::new(),
+            anvil_sessions: std::collections::BTreeMap::new(),
             furnaces: std::collections::BTreeMap::new(),
             pending_furnace_data: Vec::new(),
             gravity_queue: std::collections::BTreeSet::new(),
@@ -2892,7 +2895,15 @@ impl BlockWorld {
     /// container exists and remember the open
 /// menu.
     pub fn open_container(&mut self, key: u64, pos: Pos, kind: crate::containers::MenuKind) -> u32 {
-        if kind.is_furnace() {
+        if kind == crate::containers::MenuKind::Anvil {
+            // 26.3 `AnvilMenu` owns a fresh two-slot input container per menu
+            // session. The result is derived and starts empty; this is not an
+            // anvil block entity and must not leak between players.
+            self.anvil_sessions.insert(
+                key,
+                [crate::inventory::Stack::EMPTY; 2],
+            );
+        } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
             // menu must NOT retype an existing stove — that was the old
@@ -2991,6 +3002,23 @@ impl BlockWorld {
                 .get(&(pos.0 as u32))
                 .cloned()
                 .unwrap_or_default()
+        } else if kind == crate::containers::MenuKind::Anvil {
+            let inputs = self
+                .anvil_sessions
+                .get(&key)
+                .copied()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            vec![
+                crate::block_entities::ItemStack {
+                    item: inputs[0].item.unwrap_or(0),
+                    count: inputs[0].count,
+                },
+                crate::block_entities::ItemStack {
+                    item: inputs[1].item.unwrap_or(0),
+                    count: inputs[1].count,
+                },
+                crate::block_entities::ItemStack { item: 0, count: 0 },
+            ]
         } else if kind.is_furnace() {
             let rt = self
                 .furnaces
@@ -3065,8 +3093,9 @@ impl BlockWorld {
         };
         if kind == crate::containers::MenuKind::Crafting
             || kind == crate::containers::MenuKind::Stonecutter
+            || kind == crate::containers::MenuKind::Anvil
         {
-            // The grid/ingredient and the cursor belong to this player only,
+            // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
             return Vec::new();
         }
@@ -3182,11 +3211,29 @@ impl BlockWorld {
             return Some(crate::containers::MenuClickResult::ResyncRequired);
         }
         let merchant = kind == crate::containers::MenuKind::Merchant;
+        let anvil = kind == crate::containers::MenuKind::Anvil;
         let villager = pos.0 as u32;
         // E136: the merchant window's 3 slots live in `merchant_slots`; other
         // menus are backed by the block entity at `pos`.
         let mut slots = if merchant {
             self.merchant_container(villager).clone()
+        } else if anvil {
+            let inputs = self
+                .anvil_sessions
+                .get(&key)
+                .copied()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            vec![
+                crate::block_entities::ItemStack {
+                    item: inputs[0].item.unwrap_or(0),
+                    count: inputs[0].count,
+                },
+                crate::block_entities::ItemStack {
+                    item: inputs[1].item.unwrap_or(0),
+                    count: inputs[1].count,
+                },
+                crate::block_entities::ItemStack { item: 0, count: 0 },
+            ]
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -3202,6 +3249,8 @@ impl BlockWorld {
                     // `MerchantResultSlot#mayPlace` = false.
                     no_place_slots: if merchant {
                         &[crate::containers::MERCHANT_RESULT_SLOT]
+                    } else if anvil {
+                        &[crate::containers::ANVIL_RESULT_SLOT]
                     } else {
                         &[]
                     },
@@ -3232,6 +3281,33 @@ impl BlockWorld {
                 changed.push(crate::containers::MERCHANT_RESULT_SLOT);
             }
             slots = self.merchant_slots.get(&villager).cloned().unwrap_or(slots);
+            inv.dirty = true;
+            self.inventories.insert(key, inv);
+            let inv = self.inventories.get(&key).expect("just inserted");
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed
+                .iter()
+                .map(|&slot| {
+                    (slot, crate::containers::read_menu_slot(kind, &slots, inv, slot))
+                })
+                .collect();
+            let _ = carried;
+            self.spawn_menu_drops(key, &dropped);
+            return Some(crate::containers::MenuClickResult::Applied {
+                state_id,
+                updates,
+                full_resync: stale_state,
+            });
+        }
+        if anvil {
+            let mut inputs = [crate::inventory::Stack::EMPTY; 2];
+            for (index, target) in inputs.iter_mut().enumerate() {
+                if let Some(slot) = slots.get(index) {
+                    if slot.count > 0 {
+                        *target = crate::inventory::Stack::of(slot.item, slot.count);
+                    }
+                }
+            }
+            self.anvil_sessions.insert(key, inputs);
             inv.dirty = true;
             self.inventories.insert(key, inv);
             let inv = self.inventories.get(&key).expect("just inserted");
@@ -3359,6 +3435,37 @@ impl BlockWorld {
             rt.carried = crate::inventory::Stack::EMPTY;
             rt.selected = -1;
             rt.quick_craft.reset();
+        }
+        // R04.3a2: `AnvilMenu#removed` returns its two input slots to the player;
+        // RESULT is derived and is never returned as a stored item.
+        if menu.kind == crate::containers::MenuKind::Anvil {
+            let inputs = self
+                .anvil_sessions
+                .remove(&key)
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            for stack in inputs {
+                let Some(item) = stack.item else { continue };
+                if stack.count == 0 {
+                    continue;
+                }
+                let leftover = self
+                    .inventories
+                    .get_mut(&key)
+                    .map(|inv| inv.add(item, stack.count))
+                    .unwrap_or(stack.count);
+                if leftover > 0 {
+                    let id = self.take_entity_id();
+                    self.dropped_items.insert(
+                        id,
+                        crate::inventory::DroppedItem::new(
+                            id,
+                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
+                            item,
+                            leftover,
+                        ),
+                    );
+                }
+            }
         }
         // E136: `MerchantMenu#removed` — the payment slots go back to the
         // player (vanilla drops them for a dead player; we always place them
@@ -7317,6 +7424,60 @@ mod tests {
             + world.inventories[&key].slot(9).count
             + world.inventories[&key].slot(10).count;
         assert!(total >= 2, "the ingredient is returned, not destroyed");
+    }
+
+    #[test]
+    fn r043a2_anvil_inputs_are_private_and_result_is_not_placeable() {
+        fn pickup(world: &BlockWorld, key: u64, slot: i16) -> crate::containers::Click {
+            let menu = world.open_menu(key).expect("menu open");
+            crate::containers::Click {
+                container_id: menu.container_id,
+                state_id: menu.state_id as u32,
+                slot,
+                button: 0,
+                input: crate::containers::INPUT_PICKUP,
+                changed_slots: Vec::new(),
+                carried: crate::inventory::Stack::EMPTY,
+                changed_hashed: Vec::new(),
+                carried_hashed: crate::containers::HashedStack::EMPTY,
+            }
+        }
+
+        let mut world = BlockWorld::new(4342);
+        let p1 = 92;
+        let p2 = 93;
+        let pos: Pos = (48, 64, 16);
+        let ingot = pm_item("iron_ingot");
+        world.join_inventory(p1).set_slot(0, crate::inventory::Stack::of(ingot, 2));
+        world.open_container(p1, pos, crate::containers::MenuKind::Anvil);
+        world.menu_content_payload(p1).expect("initial menu snapshot");
+        assert!(world.block_entities.slots_of(pos).is_none(),
+            "anvil menu inputs are not stored as a block entity");
+
+        let first = pickup(&world, p1, 30); // hotbar slot 0, after 3 anvil slots
+        world.click_menu(p1, &first).expect("inventory click");
+        let forged_result_placement = pickup(&world, p1, crate::containers::ANVIL_RESULT_SLOT);
+        let before = world.open_menu(p1).unwrap().carried;
+        world.click_menu(p1, &forged_result_placement).expect("result click");
+        assert_eq!(world.open_menu(p1).unwrap().carried, before,
+            "the derived result slot cannot accept a client-held stack");
+
+        let place_input = pickup(&world, p1, crate::containers::ANVIL_INPUT_SLOT);
+        world.click_menu(p1, &place_input).expect("input click");
+        assert_eq!(world.anvil_sessions[&p1][0], crate::inventory::Stack::of(ingot, 2));
+        assert!(world.take_menu_slot_changes(p1).is_empty(),
+            "the shared-container diff must not clear this player's private anvil input");
+
+        world.open_container(p2, pos, crate::containers::MenuKind::Anvil);
+        assert_eq!(world.anvil_sessions[&p2], [crate::inventory::Stack::EMPTY; 2],
+            "opening the same anvil creates a fresh per-player menu container");
+        assert_eq!(world.anvil_sessions[&p1][0], crate::inventory::Stack::of(ingot, 2));
+        world.close_container(p1);
+        assert!(!world.anvil_sessions.contains_key(&p1), "closing clears the session");
+        let returned: u32 = (0..crate::inventory::SLOT_COUNT)
+            .map(|slot| world.inventories[&p1].slot(slot).count)
+            .sum();
+        assert_eq!(returned, 2, "close returns the input stack exactly once");
     }
 
     fn action(a: Action, pos: Pos, dir: u8, seq: u32) -> PlayerAction {

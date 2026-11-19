@@ -1817,6 +1817,19 @@ async fn configuration_stage(
                         if kind == crate::containers::MenuKind::Stonecutter {
                             sync_stonecutter_data(conn, &state, player_key).await;
                         }
+                        if kind == crate::containers::MenuKind::Anvil {
+                            // Vanilla AnvilMenu registers its running `cost` as
+                            // data slot 0 and sends that initial value from
+                            // `sendInitialData`. The shell implementation has
+                            // no valid result yet, so the authoritative cost is
+                            // zero until the repair/rename model is added.
+                            let data = crate::furnace::encode_container_set_data(
+                                container_id as u8,
+                                0,
+                                0,
+                            );
+                            let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &data).await;
+                        }
                     } else {
                         let effects = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());

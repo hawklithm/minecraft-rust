@@ -59,6 +59,13 @@ pub const MENU_FURNACE: u32 = 14;
 /// `MenuType.BLAST_FURNACE` / `MenuType.SMOKER` registry ids.
 pub const MENU_BLAST_FURNACE: u32 = 10;
 pub const MENU_SMOKER: u32 = 22;
+/// `MenuType.ANVIL` registry id (26.3 `MenuType` declaration order).
+pub const MENU_ANVIL: u32 = 8;
+/// `AnvilMenu`: INPUT(0) + ADDITIONAL(1) + RESULT(2).
+pub const ANVIL_SLOTS: usize = 3;
+pub const ANVIL_INPUT_SLOT: i16 = 0;
+pub const ANVIL_ADDITIONAL_SLOT: i16 = 1;
+pub const ANVIL_RESULT_SLOT: i16 = 2;
 /// `MenuType.STONECUTTER` registry id (24th registration).
 pub const MENU_STONECUTTER: u32 = 24;
 /// `StonecutterMenu`: INPUT(0) + RESULT(1).
@@ -112,6 +119,8 @@ pub enum MenuKind {
     BlastFurnace,
     /// `SmokerMenu` (cooking at half the cooking time).
     Smoker,
+    /// R04.3a2: `AnvilMenu` session inputs + derived result slot.
+    Anvil,
     /// R04.3a: `StonecutterMenu` — 1 ingredient + result, no block entity.
     Stonecutter,
 }
@@ -127,6 +136,7 @@ impl MenuKind {
             MenuKind::Crafting => CRAFTING_SLOTS,
             // `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => FURNACE_SLOTS,
+            MenuKind::Anvil => ANVIL_SLOTS,
             // `StonecutterMenu`: INPUT(0) + RESULT(1).
             MenuKind::Stonecutter => STONECUTTER_SLOTS,
         }
@@ -142,6 +152,7 @@ impl MenuKind {
             MenuKind::Furnace => MENU_FURNACE,
             MenuKind::BlastFurnace => MENU_BLAST_FURNACE,
             MenuKind::Smoker => MENU_SMOKER,
+            MenuKind::Anvil => MENU_ANVIL,
             MenuKind::Stonecutter => MENU_STONECUTTER,
         }
     }
@@ -156,6 +167,7 @@ impl MenuKind {
             MenuKind::Furnace => "Furnace",
             MenuKind::BlastFurnace => "Blast Furnace",
             MenuKind::Smoker => "Smoker",
+            MenuKind::Anvil => "Repair & Name",
             MenuKind::Stonecutter => "Stonecutter",
         }
     }
@@ -174,6 +186,9 @@ impl MenuKind {
             MenuKind::Stonecutter => ContainerKind::Chest,
             // Not a block entity here either: `FurnaceRuntime` owns the slots.
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => ContainerKind::Chest,
+            // `AnvilMenu` inputs/results belong to a player menu session, not a
+            // persistent block entity. `open_container` handles it specially.
+            MenuKind::Anvil => ContainerKind::Chest,
         }
     }
 
@@ -186,6 +201,7 @@ impl MenuKind {
             "furnace" => Some(MenuKind::Furnace),
             "blast_furnace" => Some(MenuKind::BlastFurnace),
             "smoker" => Some(MenuKind::Smoker),
+            "anvil" | "chipped_anvil" | "damaged_anvil" => Some(MenuKind::Anvil),
             "stonecutter" => Some(MenuKind::Stonecutter),
             _ => None,
         }
