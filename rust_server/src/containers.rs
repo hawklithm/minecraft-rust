@@ -1980,6 +1980,19 @@ mod tests {
     }
 
     #[test]
+    fn container_click_payload_is_not_a_button_click_packet() {
+        // Generic click for window 1/state 0/slot 0/button 0/pickup with no
+        // predictions or carried stack. SB 18 accepts it; SB 17 must reject
+        // the same body because a button click is exactly two VarInts.
+        let payload = [1, 0, 0, 0, 0, 0, 0, 0];
+        let click = decode_click(&payload).expect("SB 18 container click decodes");
+        assert_eq!(click.container_id, 1);
+        assert_eq!(click.slot, 0);
+        assert_eq!(click.input, INPUT_PICKUP);
+        assert!(decode_button_click(&payload).is_none());
+    }
+
+    #[test]
     fn r01_decode_empty_changed_map_and_boundaries() {
         // 0 changed slots decodes cleanly.
         assert!(decode_click(&raw_click(0)).is_some());
