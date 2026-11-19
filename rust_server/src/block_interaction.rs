@@ -4151,29 +4151,59 @@ impl BlockWorld {
     /// only a miss falls through to
 /// generation (and is queued
 /// for saving so the
-    /// first generation is persisted exactly like vanilla's
-    pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
-        if !self.chunks.contains_key(&(cx, cz)) {
-            let stored = self.storage.as_mut().and_then(|s| s.load_chunk(cx, cz));
-            let chunk = stored.unwrap_or_else(|| generate_chunk(cx, cz, self.seed));
-            self.chunks.insert((cx, cz), chunk);
-            // E82: restore chest/hopper contents from the block-entity
-            // `Items` list.
-            let restored = Self::container_items_from_chunk(
-                &self.chunks[&(cx, cz)],
+    /// Insert a loaded or generated chunk and restore its block-entity state.
+    fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk) {
+        self.chunks.insert((cx, cz), chunk);
+        // E82: restore chest/hopper contents from the block-entity `Items` list.
+        let restored = Self::container_items_from_chunk(&self.chunks[&(cx, cz)]);
+        for (pos, slots) in restored {
+            self.block_entities.ensure_container(
+                pos,
+                if slots.len() <= 5 {
+                    crate::block_entities::ContainerKind::Hopper
+                } else {
+                    crate::block_entities::ContainerKind::Chest
+                },
             );
-            for (pos, slots) in restored {
-                self.block_entities.ensure_container(
-                    pos,
-                    if slots.len() <= 5 {
-                        crate::block_entities::ContainerKind::Hopper
-                    } else {
-                        crate::block_entities::ContainerKind::Chest
-                    },
-                );
-                self.block_entities.set_slots(pos, &slots);
-            }
-            self.dirty_chunks.insert((cx, cz));
+            self.block_entities.set_slots(pos, &slots);
+        }
+        self.dirty_chunks.insert((cx, cz));
+    }
+
+    /// Load a persisted chunk if present, otherwise return the seed needed to
+    /// generate it. Callers can release the world lock before doing that CPU
+    /// work, then use `insert_generated_chunk_if_missing` to publish the result.
+    pub fn chunk_generation_seed_if_missing(&mut self, cx: i32, cz: i32) -> Option<u64> {
+        if self.chunks.contains_key(&(cx, cz)) {
+            return None;
+        }
+        if let Some(stored) = self.storage.as_mut().and_then(|s| s.load_chunk(cx, cz)) {
+            self.insert_chunk(cx, cz, stored);
+            None
+        } else {
+            Some(self.seed)
+        }
+    }
+
+    /// Publish a chunk generated without holding the world lock. If another
+    /// caller loaded/generated this coordinate in the meantime, retain the
+    /// already-published world state.
+    pub fn insert_generated_chunk_if_missing(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        chunk: WorldChunk,
+    ) {
+        if !self.chunks.contains_key(&(cx, cz)) {
+            self.insert_chunk(cx, cz, chunk);
+        }
+    }
+
+    /// First generation is persisted exactly like vanilla's chunk load path.
+    pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
+        if let Some(seed) = self.chunk_generation_seed_if_missing(cx, cz) {
+            let chunk = generate_chunk(cx, cz, seed);
+            self.insert_generated_chunk_if_missing(cx, cz, chunk);
         }
         self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted")
     }

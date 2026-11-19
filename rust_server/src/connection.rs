@@ -3003,6 +3003,26 @@ async fn sync_chunk_view(
     }
 
     if !add.is_empty() {
+        // A new player view can require up to 25 cold chunks. Resolve disk
+        // hits under the world lock, but run the expensive density/biome
+        // generation on Tokio's blocking pool without monopolizing that lock.
+        // RCON commands such as `pos` share the world mutex and must remain
+        // responsive while a player walks into an unexplored region.
+        for &(cx, cz) in &add {
+            let seed = {
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.chunk_generation_seed_if_missing(cx, cz)
+            };
+            if let Some(seed) = seed {
+                let generated = tokio::task::spawn_blocking(move || {
+                    crate::worldgen::generate_chunk(cx, cz, seed)
+                })
+                .await
+                .expect("chunk generation task panicked");
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.insert_generated_chunk_if_missing(cx, cz, generated);
+            }
+        }
         let payloads: Vec<Vec<u8>> = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             add.iter()
