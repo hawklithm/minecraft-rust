@@ -165,24 +165,35 @@ impl FurnaceRuntime {
         }
     }
 
+    fn can_burn(&self, recipe: &crate::crafting_data::CookingRecipe) -> bool {
+        if self.output.is_empty() {
+            return true;
+        }
+        if self.output.item != Some(recipe.result) || self.output.damage != 0 {
+            return false;
+        }
+        let max_result_count = crate::inventory::DEFAULT_MAX_STACK_SIZE
+            .min(crate::inventory::max_stack_size(recipe.result));
+        self.output.count.saturating_add(recipe.count) <= max_result_count
+    }
+
+    fn cooking_time(&self, recipe: &crate::crafting_data::CookingRecipe) -> u32 {
+        match self.kind {
+            BLASTING | SMOKING => (recipe.cooking_time / 2).max(1),
+            _ => recipe.cooking_time,
+        }
+    }
+
     /// 该炉子当前能不能继续烧（输入有配方、输出槽放得下）。
     fn can_cook(&self) -> Option<(&'static crate::crafting_data::CookingRecipe, u32)> {
         let input = self.input.item?;
         let recipe = recipe_for(self.kind, input)?;
-        let count = recipe.count;
-        if !self.output.is_empty()
-            && (self.output.item != Some(recipe.result)
-                || self.output.count + count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
-        {
+        if !self.can_burn(recipe) {
             return None;
         }
         // Blasts and smokers apply `speedMultiplier = 2`; campfire recipes
         // use their own declared duration without furnace acceleration.
-        let time = match self.kind {
-            BLASTING | SMOKING => (recipe.cooking_time / 2).max(1),
-            _ => recipe.cooking_time,
-        };
-        Some((recipe, time))
+        Some((recipe, self.cooking_time(recipe)))
     }
 
     /// 一个 20 TPS tick。
@@ -193,54 +204,77 @@ impl FurnaceRuntime {
         if self.burn_time > 0 {
             self.burn_time -= 1;
         }
-        let cookable = self.can_cook();
+        let has_ingredient = !self.input.is_empty();
+        let recipe = self
+            .input
+            .item
+            .and_then(|input| recipe_for(self.kind, input));
+        let furnace_active = self.burn_time > 0 || (!self.fuel.is_empty() && has_ingredient);
 
-        if cookable.is_some() && self.burn_time == 0 {
-            if let Some(ticks) = self.fuel.item.and_then(fuel_ticks) {
-                if !self.fuel.is_empty() {
-                    let burnt_item = self.fuel.item.unwrap();
-                    let remainder = crafting_remainder(burnt_item);
-                    self.fuel.count = self.fuel.count.saturating_sub(1);
-                    if self.fuel.count == 0 {
-                        // `consumeFuel`: a remainder replaces the emptied fuel
-                        // stack in the slot (lava bucket -> empty bucket).
-                        self.fuel = remainder.map(|id| Stack::of(id, 1)).unwrap_or(Stack::EMPTY);
-                    } else if let Some(remainder) = remainder {
-                        event.remainder = Some(Stack::of(remainder, 1));
-                    }
-                    self.burn_time = ticks;
-                    self.burn_duration = ticks;
-                }
-            }
-        }
-
-        if let Some((recipe, total)) = cookable {
-            // `AbstractFurnaceMenu.cookingTotalTime` is a field, not derived
-            // from the input: keep it after the ingredients run out.
-            self.cook_total_time = total;
-            if self.burn_time > 0 {
-                self.cook_progress += 1;
-                if self.cook_progress >= total {
-                    self.input.count = self.input.count.saturating_sub(1);
-                    if self.input.count == 0 {
-                        self.input = Stack::EMPTY;
-                    }
-                    let produced = Stack::of(
-                        recipe.result,
-                        recipe.count + self.output.count,
-                    );
-                    self.output = produced;
-                    // `AbstractFurnaceBlockEntity` L333:
-                    // `this.recipesUsed.addTo(recipe, 1)`.
-                    *self.recipes_used.entry(recipe.id).or_insert(0) += 1;
+        if furnace_active {
+            if !has_ingredient {
+                self.cook_progress = 0;
+            } else if let Some(recipe) = recipe {
+                if !self.can_burn(recipe) {
+                    // Vanilla resets progress when a matching recipe cannot fit.
                     self.cook_progress = 0;
-                    event.produced = true;
+                } else {
+                    let total = self.cooking_time(recipe);
+                    // `AbstractFurnaceMenu.cookingTotalTime` is a field, not
+                    // derived from the input; retain it after the last item.
+                    self.cook_total_time = total;
+                    if self.burn_time == 0 {
+                        if !self.fuel.is_empty() {
+                            if let (Some(ticks), Some(burnt_item)) =
+                                (self.fuel.item.and_then(fuel_ticks), self.fuel.item)
+                            {
+                                let remainder = crafting_remainder(burnt_item);
+                                self.fuel.count = self.fuel.count.saturating_sub(1);
+                                if self.fuel.count == 0 {
+                                    // `consumeFuel`: a remainder replaces the emptied fuel
+                                    // stack in the slot (lava bucket -> empty bucket).
+                                    self.fuel = remainder
+                                        .map(|id| Stack::of(id, 1))
+                                        .unwrap_or(Stack::EMPTY);
+                                } else if let Some(remainder) = remainder {
+                                    event.remainder = Some(Stack::of(remainder, 1));
+                                }
+                                self.burn_time = ticks;
+                                self.burn_duration = ticks;
+                            }
+                        }
+                    }
+
+                    if self.burn_time > 0 {
+                        self.cook_progress += 1;
+                        if self.cook_progress >= total {
+                            self.input.count = self.input.count.saturating_sub(1);
+                            if self.input.count == 0 {
+                                self.input = Stack::EMPTY;
+                            }
+                            let produced =
+                                Stack::of(recipe.result, recipe.count + self.output.count);
+                            self.output = produced;
+                            // `AbstractFurnaceBlockEntity` L333:
+                            // `this.recipesUsed.addTo(recipe, 1)`.
+                            *self.recipes_used.entry(recipe.id).or_insert(0) += 1;
+                            self.cook_progress = 0;
+                            event.produced = true;
+                        }
+                    } else {
+                        // A nonempty but non-fuel stack enters vanilla's active
+                        // branch, then fails to light and clears progress.
+                        self.cook_progress = 0;
+                    }
                 }
-            } else if self.cook_progress > 0 {
-                self.cook_progress = self.cook_progress.saturating_sub(2);
             }
+            // Vanilla leaves progress unchanged while an active furnace has an
+            // ingredient that no longer matches any recipe.
         } else if self.cook_progress > 0 {
-            self.cook_progress = self.cook_progress.saturating_sub(2);
+            self.cook_progress = self
+                .cook_progress
+                .saturating_sub(2)
+                .min(self.cook_total_time);
         }
 
         if (self.input, self.fuel, self.output) != before {
@@ -491,6 +525,68 @@ mod tests {
         let mut campfire = FurnaceRuntime::new(CAMPFIRE);
         campfire.set_slot(SLOT_INPUT, s("beef", 1));
         assert_eq!(campfire.can_cook().map(|(_, ticks)| ticks), Some(600));
+    }
+
+    #[test]
+    fn damaged_output_does_not_stack_with_an_undamaged_recipe_result() {
+        let mut furnace = FurnaceRuntime::new(SMELTING);
+        furnace.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        furnace.set_slot(SLOT_OUTPUT, Stack::damaged(id("iron_ingot"), 1, 1));
+        assert!(
+            furnace.can_cook().is_none(),
+            "vanilla canBurn requires the same item and same components"
+        );
+    }
+
+    #[test]
+    fn output_limit_uses_item_max_stack_size() {
+        let recipe = |name: &str| crate::crafting_data::CookingRecipe {
+            kind: SMELTING,
+            ingredient: 0,
+            result: id(name),
+            count: 1,
+            cooking_time: 200,
+            experience: 0.0,
+            id: "minecraft:probe",
+        };
+        let mut furnace = FurnaceRuntime::new(SMELTING);
+
+        let pearl = recipe("ender_pearl");
+        furnace.output = Stack::of(pearl.result, 16);
+        assert!(!furnace.can_burn(&pearl), "16-stack item is at its cap");
+        furnace.output.count = 15;
+        assert!(furnace.can_burn(&pearl), "one free slot remains");
+
+        let sword = recipe("diamond_sword");
+        furnace.output = Stack::of(sword.result, 1);
+        assert!(!furnace.can_burn(&sword), "unstackable item is at its cap");
+
+        let coal = recipe("coal");
+        furnace.output = Stack::of(coal.result, 63);
+        assert!(furnace.can_burn(&coal), "64-stack item has one free slot");
+        furnace.output.count = 64;
+        assert!(!furnace.can_burn(&coal), "64-stack item is at its cap");
+    }
+
+    #[test]
+    fn an_active_furnace_clears_progress_when_its_output_is_blocked() {
+        let mut furnace = FurnaceRuntime::new(SMELTING);
+        furnace.set_slot(SLOT_INPUT, s("raw_iron", 1));
+        furnace.set_slot(SLOT_OUTPUT, s("diamond", 1));
+        furnace.burn_time = 5;
+        furnace.cook_progress = 40;
+        furnace.tick();
+        assert_eq!(furnace.cook_progress, 0);
+    }
+
+    #[test]
+    fn active_furnace_keeps_progress_when_input_has_no_recipe() {
+        let mut furnace = FurnaceRuntime::new(SMELTING);
+        furnace.set_slot(SLOT_INPUT, s("gravel", 1));
+        furnace.burn_time = 5;
+        furnace.cook_progress = 40;
+        furnace.tick();
+        assert_eq!(furnace.cook_progress, 40);
     }
 
     #[test]
