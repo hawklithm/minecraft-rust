@@ -858,6 +858,7 @@ pub struct MenuView<'a> {
 /// as DAMAGE.
 pub struct AnvilMenuView<'a> {
     pub inputs: &'a mut [Stack; 2],
+    pub result: Stack,
     pub inventory: &'a mut crate::inventory::PlayerInventory,
 }
 
@@ -1612,7 +1613,7 @@ impl SlotAccess for AnvilMenuView<'_> {
     fn get(&self, menu_slot: i16) -> Stack {
         match menu_slot {
             0 | 1 => self.inputs[menu_slot as usize],
-            ANVIL_RESULT_SLOT => Stack::EMPTY,
+            ANVIL_RESULT_SLOT => self.result,
             _ => MenuKind::Anvil
                 .player_inventory_slot(menu_slot)
                 .map(|slot| self.inventory.slot(slot))
@@ -1623,7 +1624,7 @@ impl SlotAccess for AnvilMenuView<'_> {
     fn set(&mut self, menu_slot: i16, stack: Stack) {
         match menu_slot {
             0 | 1 => self.inputs[menu_slot as usize] = stack,
-            // Anvil result is still derived and has no modeled result yet.
+            // Anvil result is derived from the input slots.
             ANVIL_RESULT_SLOT => {}
             _ => {
                 if let Some(slot) = MenuKind::Anvil.player_inventory_slot(menu_slot) {

@@ -1845,17 +1845,7 @@ async fn configuration_stage(
                             sync_stonecutter_data(conn, &state, player_key).await;
                         }
                         if kind == crate::containers::MenuKind::Anvil {
-                            // Vanilla AnvilMenu registers its running `cost` as
-                            // data slot 0 and sends that initial value from
-                            // `sendInitialData`. The shell implementation has
-                            // no valid result yet, so the authoritative cost is
-                            // zero until the repair/rename model is added.
-                            let data = crate::furnace::encode_container_set_data(
-                                container_id as u8,
-                                0,
-                                0,
-                            );
-                            let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &data).await;
+                            sync_anvil_data(conn, &state, player_key).await;
                         }
                     } else {
                         let effects = {
@@ -2781,9 +2771,12 @@ async fn configuration_stage(
                         }
                     }
 
-                    let outcome = {
+                    let (outcome, anvil_cost_changed) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        world.click_menu(player_key, &click)
+                        let before = world.anvil_cost(player_key);
+                        let outcome = world.click_menu(player_key, &click);
+                        let after = world.anvil_cost(player_key);
+                        (outcome, before != after)
                     };
                     if let Some(crate::containers::MenuClickResult::ResyncRequired) = outcome {
                         sync_menu(conn, &state, player_key).await;
@@ -2820,6 +2813,10 @@ async fn configuration_stage(
                         // The player half is the same inventory the hotbar
                         // mirrors, so container 0 needs a refresh too.
                         sync_inventory(conn, &state, player_key).await;
+                        if anvil_cost_changed {
+                            sync_anvil_data(conn, &state, player_key).await;
+                        }
+                        sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
                     }
                 }
             }
@@ -3854,6 +3851,26 @@ async fn sync_furnace_data(conn: &mut GameConnection, state: &Arc<ServerState>, 
     for payload in payloads {
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
     }
+}
+
+/// R04.3a2: push `AnvilMenu` data slot 0 (`cost`) on open and after a
+/// successful input/result transition.
+async fn sync_anvil_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Anvil {
+            return;
+        }
+        crate::furnace::encode_container_set_data(
+            menu.container_id as u8,
+            0,
+            world.anvil_cost(player_key).unwrap_or(0),
+        )
+    };
+    let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
 }
 
 /// R04.3a1: `StonecutterMenu.addDataSlot(selectedRecipeIndex)` (CB 19 property
