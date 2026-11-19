@@ -841,6 +841,9 @@ pub struct BlockWorld {
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
     /// was removed and an empty entity list must replace the previous save.
     pub(crate) xp_orbs_dirty: bool,
+    /// R04.2d3: furnace state changes without a matching chunk mutation need
+    /// their own autosave gate.
+    furnaces_dirty: bool,
     /// `Player.takeXpDelay` — an orb can only be collected every 2 ticks.
     pub player_take_xp_delay: std::collections::BTreeMap<u64, u32>,
     /// E66: wall clock of the last global pickup
@@ -1023,6 +1026,7 @@ impl BlockWorld {
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
             xp_orbs_dirty: false,
+            furnaces_dirty: false,
             player_take_xp_delay: std::collections::BTreeMap::new(),
             last_pickup_tick: None,
             menus: std::collections::BTreeMap::new(),
@@ -1476,8 +1480,12 @@ impl BlockWorld {
         let mut changes: Vec<(crate::furnace::FurnaceKey, [u16; 4], [u16; 4])> = Vec::new();
         let mut remainders: Vec<(crate::furnace::FurnaceKey, crate::inventory::Stack)> = Vec::new();
         for (fkey, furnace) in &mut self.furnaces {
+            let before_runtime = furnace.clone();
             let before = furnace.properties();
             let event = furnace.tick();
+            if *furnace != before_runtime {
+                self.furnaces_dirty = true;
+            }
             if let Some(stack) = event.remainder {
                 remainders.push((*fkey, stack));
             }
@@ -1554,11 +1562,15 @@ impl BlockWorld {
     pub fn fast_forward_furnace(&mut self, key: u64, ticks: u32) {
         let fkey = self.furnace_debug_key(key);
         if let Some(f) = self.furnaces.get_mut(&fkey) {
+            let before = f.clone();
             for _ in 0..ticks {
                 let event = f.tick();
                 if event.produced {
                     self.pending_furnace_data.push((14, 2, 0));
                 }
+            }
+            if *f != before {
+                self.furnaces_dirty = true;
             }
         }
     }
@@ -1917,6 +1929,9 @@ impl BlockWorld {
             }
             (updates, effect.dropped, applied)
         };
+        if applied {
+            self.furnaces_dirty = true;
+        }
         if let Some(menu) = self.menus.get_mut(&key) {
             menu.carried = carried;
             menu.quick_craft = drag;
@@ -3725,9 +3740,8 @@ impl BlockWorld {
         if let Err(e) = storage.save_state_overrides(&overrides) {
             eprintln!("state_overrides: {e}");
         }
-        if let Err(e) = storage.save_furnaces(&furnace_entries) {
-            eprintln!("furnaces.nbt: {e}");
-        }
+        storage.save_furnaces(&furnace_entries)?;
+        self.furnaces_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
         self.xp_orbs_dirty = false;
         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
@@ -3815,7 +3829,9 @@ impl BlockWorld {
 
     /// (6000 ticks = 5 min of wall clock, since our ticks are wall-clocked).
     pub fn maybe_autosave(&mut self, now: std::time::Instant) -> bool {
-        if self.storage.is_none() || (self.dirty_chunks.is_empty() && !self.xp_orbs_dirty) {
+        if self.storage.is_none()
+            || (self.dirty_chunks.is_empty() && !self.xp_orbs_dirty && !self.furnaces_dirty)
+        {
             return false;
         }
         // R07.0: `None` used to mean "save immediately on the first tick with
@@ -5498,10 +5514,17 @@ impl BlockWorld {
     /// the BE itself is removed so it can never tick or resurrect again.
     pub fn drop_furnace_contents(&mut self, pos: Pos) -> bool {
         let fkey = crate::furnace::FurnaceKey::new(pos);
-        let Some(runtime) = self.furnaces.remove(&fkey) else {
+        let Some(mut runtime) = self.furnaces.remove(&fkey) else {
             return false;
         };
+        self.furnaces_dirty = true;
         let at = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+        // Vanilla `AbstractFurnaceBlockEntity.preRemoveSideEffects` pops the
+        // pending `RecipesUsed` experience when the block entity is removed.
+        let award = runtime.award_used_recipes(|| self.next_orb_random() as f32 / u32::MAX as f32);
+        if award.experience > 0 {
+            self.award_experience_at(at, award.experience);
+        }
         for stack in [runtime.input, runtime.fuel, runtime.output] {
             let Some(item) = stack.item else { continue };
             if stack.count == 0 {
@@ -7246,6 +7269,143 @@ mod tests {
             assert_eq!(rt.input, crate::inventory::Stack::of(pm_item("iron_ore"), 4));
             assert_eq!(rt.burn_time, 321);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r042d_destroying_a_furnace_pops_its_recipe_experience_once() {
+        let pos = (30, 62, 8);
+        let input_id = crate::items::item_registry().id_of("diamond_ore").unwrap() as u32;
+        let recipe = crate::furnace::recipe_for(crate::furnace::SMELTING, input_id)
+            .expect("diamond ore has a smelting recipe");
+        assert_eq!(recipe.experience, 1.0, "this oracle has a deterministic whole-XP award");
+        let mut world = BlockWorld::new(7323);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.recipes_used.insert(recipe.id, 2);
+        world.furnaces.insert(crate::furnace::FurnaceKey::new(pos), runtime);
+
+        assert!(world.drop_furnace_contents(pos));
+        let first_award = world.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>();
+        assert_eq!(first_award, 2, "block-entity removal pops XP from RecipesUsed");
+        assert!(!world.drop_furnace_contents(pos), "the removed block entity cannot pay twice");
+        let repeated_award = world.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>();
+        assert_eq!(repeated_award, 2, "a repeated removal does not duplicate its XP");
+    }
+
+    #[test]
+    fn r042d_debug_fast_forward_marks_furnace_for_autosave() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_furnace_fast_forward_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pos = (0, 0, 0);
+        let key = crate::furnace::FurnaceKey::new(pos);
+        let input_id = crate::items::item_registry().id_of("diamond_ore").unwrap() as u32;
+        let fuel_id = crate::items::item_registry().id_of("coal").unwrap() as u32;
+        let mut world = BlockWorld::with_storage(7324, &dir);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.input = crate::inventory::Stack::of(input_id, 2);
+        runtime.fuel = crate::inventory::Stack::of(fuel_id, 2);
+        runtime.burn_time = 80;
+        runtime.burn_duration = 160;
+        runtime.cook_progress = 39;
+        runtime.cook_total_time = 200;
+        world.furnaces.insert(key, runtime);
+        world.dirty_chunks.clear();
+        let autosave_at = std::time::Instant::now();
+        world.last_save = Some(autosave_at - std::time::Duration::from_secs(300));
+
+        // Without a menu the RCON/debug API resolves this key to the sentinel
+        // furnace at (0,0,0), and still mutates persistent block-entity state.
+        world.fast_forward_furnace(7324, 1);
+        assert_eq!(world.furnaces[&key].burn_time, 79);
+        assert_eq!(world.furnaces[&key].cook_progress, 40);
+        assert!(
+            world.maybe_autosave(autosave_at),
+            "RCON/debug furnace ticks must trigger the due autosave"
+        );
+        drop(world);
+
+        let restored = BlockWorld::with_storage(7324, &dir);
+        let runtime = restored.furnaces.get(&key).expect("debug-mutated furnace reloads");
+        assert_eq!(runtime.burn_time, 79);
+        assert_eq!(runtime.cook_progress, 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r042d_furnace_only_autosave_preserves_runtime_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_furnace_autosave_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pos = (30, 62, 8);
+        let key = crate::furnace::FurnaceKey::new(pos);
+        let input_id = crate::items::item_registry().id_of("diamond_ore").unwrap() as u32;
+        let fuel_id = crate::items::item_registry().id_of("coal").unwrap() as u32;
+        let recipe_id = crate::furnace::recipe_for(crate::furnace::SMELTING, input_id)
+            .expect("diamond ore has a smelting recipe")
+            .id;
+        let autosave_at = std::time::Instant::now();
+        {
+            let mut world = BlockWorld::with_storage(7322, &dir);
+            let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+            runtime.input = crate::inventory::Stack::of(input_id, 2);
+            runtime.fuel = crate::inventory::Stack::of(fuel_id, 2);
+            runtime.burn_time = 80;
+            runtime.burn_duration = 160;
+            runtime.cook_progress = 39;
+            runtime.cook_total_time = 200;
+            runtime.recipes_used.insert(recipe_id, 2);
+            world.furnaces.insert(key, runtime);
+            world.dirty_chunks.clear();
+            world.last_save = Some(autosave_at - std::time::Duration::from_secs(300));
+
+            world.tick_all_furnaces();
+            assert_eq!(world.furnaces[&key].burn_time, 79);
+            assert_eq!(world.furnaces[&key].cook_progress, 40);
+            assert!(world.dirty_chunks.is_empty(), "the furnace tick changed no chunk");
+            assert!(
+                world.maybe_autosave(autosave_at),
+                "a furnace-only timer change must trigger the due autosave"
+            );
+        }
+
+        let mut restored = BlockWorld::with_storage(7322, &dir);
+        let runtime = restored.furnaces.get(&key).expect("saved furnace runtime reloads");
+        assert_eq!(runtime.input.item, Some(input_id));
+        assert_eq!(runtime.input.count, 2);
+        assert_eq!(runtime.fuel.item, Some(fuel_id));
+        assert_eq!(runtime.fuel.count, 2);
+        assert_eq!(runtime.burn_time, 79);
+        assert_eq!(runtime.burn_duration, 160);
+        assert_eq!(runtime.cook_progress, 40);
+        assert_eq!(runtime.cook_total_time, 200);
+        assert_eq!(runtime.recipes_used.get(recipe_id), Some(&2));
+
+        let break_at = std::time::Instant::now();
+        restored.last_save = Some(break_at - std::time::Duration::from_secs(300));
+        assert!(restored.drop_furnace_contents(pos));
+        let pending_xp = restored.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>();
+        assert_eq!(pending_xp, 2, "breaking the furnace awards its saved RecipesUsed");
+        assert!(restored.maybe_autosave(break_at), "removing a furnace autosaves the sidecar deletion");
+        let after_break = BlockWorld::with_storage(7322, &dir);
+        assert!(!after_break.furnaces.contains_key(&key), "a removed furnace cannot resurrect");
+        assert_eq!(
+            after_break.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>(),
+            2,
+            "the destruction XP remains available after restart"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
