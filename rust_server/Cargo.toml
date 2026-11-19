@@ -30,7 +30,7 @@ reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"
 generic-array = "0.14"
 typenum = "1"
 zip = "2"
-time = { version = "0.3", features = ["formatting", "macros"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 pkcs8 = "0.10"
 der = "0.7"
 tracing = "0.1"

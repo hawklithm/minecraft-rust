@@ -724,6 +724,34 @@ pub struct WorldStorage {
     pub level_created: bool,
 }
 
+fn uuid_to_string(uuid: &[u8; 16]) -> String {
+    let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+fn format_advancement_timestamp(timestamp_ms: i64) -> Option<String> {
+    let format = time::format_description::parse(
+        "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]",
+    )
+    .ok()?;
+    time::OffsetDateTime::from_unix_timestamp(timestamp_ms.div_euclid(1000))
+        .ok()?
+        .to_offset(time::UtcOffset::UTC)
+        .format(&format)
+        .ok()
+}
+
+fn parse_advancement_timestamp(timestamp: &str) -> Option<i64> {
+    let format = time::format_description::parse(
+        "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]",
+    )
+    .ok()?;
+    time::OffsetDateTime::parse(timestamp, &format)
+        .ok()?
+        .unix_timestamp()
+        .checked_mul(1000)
+}
+
 impl WorldStorage {
     /// Open (or create) a world directory. A missing `level.dat` yields the
     /// pinned seed, which the caller can then write back with `save_level`.
@@ -843,6 +871,87 @@ impl WorldStorage {
         let (_name, root) = crate::nbt::from_bytes(&buf).ok()?;
         self.players_loaded += 1;
         Some(player_data_from_nbt(&root))
+    }
+
+    fn advancements_path(&self, uuid: &[u8; 16]) -> PathBuf {
+        self.root
+            .join("advancements")
+            .join(format!("{}.json", uuid_to_string(uuid)))
+    }
+
+    /// `PlayerAdvancements.save`: UUID-keyed JSON with the vanilla
+    /// AdvancementProgress `{criteria, done}` codec.
+    pub fn save_recipe_advancement_progress(
+        &self,
+        uuid: &[u8; 16],
+        progress: &BTreeMap<String, i64>,
+    ) -> Result<(), String> {
+        let dir = self.root.join("advancements");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let path = self.advancements_path(uuid);
+        let mut root = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        for (advancement, obtained_at_ms) in progress {
+            let obtained = format_advancement_timestamp(*obtained_at_ms)
+                .ok_or_else(|| format!("invalid advancement timestamp {obtained_at_ms}"))?;
+            let value = root
+                .entry(advancement.clone())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !value.is_object() {
+                *value = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let value = value.as_object_mut().expect("advancement progress compound");
+            let criteria = value
+                .entry("criteria".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !criteria.is_object() {
+                *criteria = serde_json::Value::Object(serde_json::Map::new());
+            }
+            criteria
+                .as_object_mut()
+                .expect("advancement criteria compound")
+                .insert("has_the_recipe".to_string(), serde_json::Value::String(obtained));
+            value.insert("done".to_string(), serde_json::Value::Bool(true));
+        }
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| format!("encode player advancements: {e}"))?;
+        let temp = path.with_extension("json.tmp");
+        let backup = path.with_extension("json_old");
+        std::fs::write(&temp, bytes).map_err(|e| format!("write {}: {e}", temp.display()))?;
+        if path.exists() {
+            std::fs::rename(&path, &backup)
+                .map_err(|e| format!("backup {}: {e}", path.display()))?;
+        }
+        if let Err(error) = std::fs::rename(&temp, &path) {
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, &path);
+            }
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("write {}: {error}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Read completed recipe-unlock criteria from the vanilla UUID file.
+    pub fn load_recipe_advancement_progress(&self, uuid: &[u8; 16]) -> BTreeMap<String, i64> {
+        let Ok(bytes) = std::fs::read(self.advancements_path(uuid)) else {
+            return BTreeMap::new();
+        };
+        let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return BTreeMap::new();
+        };
+        let Some(entries) = root.as_object() else { return BTreeMap::new() };
+        entries
+            .iter()
+            .filter_map(|(advancement, value)| {
+                let criteria = value.get("criteria")?.as_object()?;
+                let timestamp = criteria.get("has_the_recipe")?.as_str()?;
+                Some((advancement.clone(), parse_advancement_timestamp(timestamp)?))
+            })
+            .collect()
     }
 
     /// Probe diagnostic: `(loaded, saved)` player files.
@@ -1314,6 +1423,57 @@ mod tests {
         assert_eq!(restored.recipe_book_known, player.recipe_book_known);
         assert_eq!(restored.recipe_book_highlight, player.recipe_book_highlight);
         assert_eq!(restored.recipe_book_settings, player.recipe_book_settings);
+    }
+
+    #[test]
+    fn recipe_advancement_progress_round_trips_vanilla_uuid_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_recipe_advancement_storage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = WorldStorage::open(&dir);
+        let uuid = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let advancement =
+            "minecraft:recipes/misc/diamond_from_smelting_diamond_ore".to_string();
+        let mut progress = BTreeMap::new();
+        progress.insert(advancement.clone(), 1_700_000_123_456);
+        let advancement_dir = dir.join("advancements");
+        std::fs::create_dir_all(&advancement_dir).unwrap();
+        std::fs::write(
+            advancement_dir.join("00010203-0405-0607-0809-0a0b0c0d0e0f.json"),
+            r#"{"minecraft:story/mine_stone":{"criteria":{"mine_stone":"2023-11-14 22:15:23 +0000"},"done":true},"minecraft:recipes/misc/diamond_from_smelting_diamond_ore":{"criteria":{"has_raw_iron":"2023-11-14 22:15:24 +0000"},"done":false}}"#,
+        )
+        .unwrap();
+
+        storage.save_recipe_advancement_progress(&uuid, &progress).unwrap();
+
+        let path = dir
+            .join("advancements")
+            .join("00010203-0405-0607-0809-0a0b0c0d0e0f.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let stored = &saved[&advancement];
+        assert_eq!(stored["done"], true);
+        assert_eq!(stored["criteria"]["has_the_recipe"], "2023-11-14 22:15:23 +0000");
+        assert_eq!(
+            stored["criteria"]["has_raw_iron"],
+            "2023-11-14 22:15:24 +0000",
+            "saving a recipe criterion must preserve other criteria in the same advancement"
+        );
+        assert_eq!(
+            saved["minecraft:story/mine_stone"]["criteria"]["mine_stone"],
+            "2023-11-14 22:15:23 +0000",
+            "saving recipe criteria must preserve unrelated advancement progress"
+        );
+
+        let restored = storage.load_recipe_advancement_progress(&uuid);
+        assert_eq!(restored.get(&advancement), Some(&1_700_000_123_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

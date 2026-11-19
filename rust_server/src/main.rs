@@ -107,6 +107,7 @@ mod food_data;
 mod session;
 mod crafting;
 mod crafting_data;
+mod recipe_advancement_data;
 mod stonecutting_data;
 mod armor_data;
 mod damage_tags_data;

@@ -835,6 +835,8 @@ pub struct BlockWorld {
     recipe_book_known: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
     recipe_book_highlight: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
     recipe_book_settings: std::collections::BTreeMap<u64, [bool; 8]>,
+    /// Completed built-in `recipe_unlocked` criteria, keyed by vanilla advancement ID.
+    recipe_unlock_advancement_progress: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, i64>>,
     /// Player keys whose recipe-book changes need the next autosave.
     recipe_book_dirty: std::collections::BTreeSet<u64>,
     /// E66: item entities on the ground that a player can still pick
@@ -1029,6 +1031,7 @@ impl BlockWorld {
             recipe_book_known: std::collections::BTreeMap::new(),
             recipe_book_highlight: std::collections::BTreeMap::new(),
             recipe_book_settings: std::collections::BTreeMap::new(),
+            recipe_unlock_advancement_progress: std::collections::BTreeMap::new(),
             recipe_book_dirty: std::collections::BTreeSet::new(),
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
@@ -1202,6 +1205,18 @@ impl BlockWorld {
         }
         if !newly_known.is_empty() {
             self.recipe_book_dirty.insert(key);
+            let obtained_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_mul(1000)
+                .min(i64::MAX as u64) as i64;
+            let progress = self.recipe_unlock_advancement_progress.entry(key).or_default();
+            for recipe in &newly_known {
+                if let Some(advancement) = crate::recipe_advancement_data::advancement_for_recipe(recipe) {
+                    progress.entry(advancement.to_string()).or_insert(obtained_at_ms);
+                }
+            }
         }
         newly_known
     }
@@ -1277,6 +1292,18 @@ impl BlockWorld {
             .get(&key)
             .cloned()
             .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
+        let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
+            self.player_names
+                .get(&key)
+                .map(|name| crate::crypt::offline_player_uuid(name))
+        });
+        let recipe_unlock_advancement_progress = player_uuid
+            .and_then(|uuid| {
+                self.storage
+                    .as_ref()
+                    .map(|storage| storage.load_recipe_advancement_progress(&uuid))
+            })
+            .unwrap_or_default();
         let (
             inventory,
             vitals,
@@ -1313,6 +1340,8 @@ impl BlockWorld {
         self.recipe_book_known.insert(key, recipe_book_known);
         self.recipe_book_highlight.insert(key, recipe_book_highlight);
         self.recipe_book_settings.insert(key, recipe_book_settings);
+        self.recipe_unlock_advancement_progress
+            .insert(key, recipe_unlock_advancement_progress);
         if let Some(pos) = pos {
             self.players.insert(key, pos);
             self.restored_pose.insert(key, (pos, rotation.unwrap_or((0.0, 0.0))));
@@ -2692,14 +2721,24 @@ impl BlockWorld {
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
         };
+        let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
+            Some(crate::crypt::offline_player_uuid(&name))
+        });
+        let recipe_unlock_advancement_progress = self
+            .recipe_unlock_advancement_progress
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         let result = match self.storage.as_mut() {
             Some(storage) => storage.save_player(&name, &stored),
             None => return Ok(()),
         };
-        if result.is_ok() {
-            self.recipe_book_dirty.remove(&key);
+        result?;
+        if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), player_uuid) {
+            storage.save_recipe_advancement_progress(&uuid, &recipe_unlock_advancement_progress)?;
         }
-        result
+        self.recipe_book_dirty.remove(&key);
+        Ok(())
     }
 
     /// Backwards-compatible
@@ -3941,6 +3980,17 @@ impl BlockWorld {
                         recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
                     },
                 )?;
+                let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
+                    Some(crate::crypt::offline_player_uuid(&name))
+                });
+                if let Some(uuid) = player_uuid {
+                    let advancement_progress = self
+                        .recipe_unlock_advancement_progress
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    storage.save_recipe_advancement_progress(&uuid, &advancement_progress)?;
+                }
                 self.recipe_book_dirty.remove(&key);
             }
         }
@@ -7046,12 +7096,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let player_key = 7301;
         let player_name = "RecipeBookRestart";
+        let player_uuid = crate::crypt::offline_player_uuid(player_name);
         let recipe = "minecraft:iron_ingot_from_smelting_raw_iron";
         {
             let mut world = BlockWorld::with_storage(7301, &dir);
             world.register_player_name(player_key, player_name);
+            world.player_uuids.insert(player_key, player_uuid);
             world.join_inventory(player_key);
             assert_eq!(world.newly_known_recipe_ids(player_key, vec![recipe]), vec![recipe]);
+            let advancement = "minecraft:recipes/misc/iron_ingot_from_smelting_raw_iron";
+            assert!(world.recipe_unlock_advancement_progress[&player_key].contains_key(advancement));
             assert!(world.set_recipe_book_setting(player_key, 1, true, true));
             world.dirty_chunks.clear();
             let save_at = std::time::Instant::now();
@@ -7064,6 +7118,7 @@ mod tests {
 
         let mut restored = BlockWorld::with_storage(7301, &dir);
         restored.register_player_name(player_key, player_name);
+        restored.player_uuids.insert(player_key, player_uuid);
         restored.join_inventory(player_key);
         assert!(
             restored.newly_known_recipe_ids(player_key, vec![recipe]).is_empty(),
@@ -7073,6 +7128,8 @@ mod tests {
         assert!(known.contains(recipe));
         assert!(highlighted.contains(recipe));
         assert_eq!(settings, [false, false, true, true, false, false, false, false]);
+        let advancement = "minecraft:recipes/misc/iron_ingot_from_smelting_raw_iron";
+        assert!(restored.recipe_unlock_advancement_progress[&player_key].contains_key(advancement));
 
         let recipe_index = crate::crafting_data::COOKING
             .iter()
@@ -7091,11 +7148,13 @@ mod tests {
         let reopened = BlockWorld::with_storage(7301, &dir);
         let mut reopened = reopened;
         reopened.register_player_name(player_key, player_name);
+        reopened.player_uuids.insert(player_key, player_uuid);
         reopened.join_inventory(player_key);
         let (known, highlighted, settings) = reopened.recipe_book_state(player_key);
         assert!(known.contains(recipe));
         assert!(highlighted.is_empty(), "an acknowledged display no longer highlights");
         assert_eq!(settings, [false, false, true, true, false, false, false, false]);
+        assert!(reopened.recipe_unlock_advancement_progress[&player_key].contains_key(advancement));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
