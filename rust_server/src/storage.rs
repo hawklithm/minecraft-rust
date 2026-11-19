@@ -191,6 +191,11 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 pub struct StoredPlayer {
     pub inventory: crate::inventory::PlayerInventory,
     pub vitals: Vitals,
+    /// `ServerPlayer`'s `recipeBook.recipes` and `toBeDisplayed` sets.
+    pub recipe_book_known: std::collections::BTreeSet<String>,
+    pub recipe_book_highlight: std::collections::BTreeSet<String>,
+    /// CRAFTING, FURNACE, BLAST_FURNACE, SMOKER; each has open/filter flags.
+    pub recipe_book_settings: [bool; 8],
     /// E79: `Entity#save` 的 `Pos`（`Vec3.CODEC` = 3×TAG_Double）。
     pub pos: Option<(f64, f64, f64)>,
     /// E79: `Rotation`（`Vec2.CODEC` = 2×TAG_Float）。
@@ -237,6 +242,33 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
     }
     root.put_list("Inventory", list);
     root.put_int("SelectedItemSlot", inventory.selected() as i32);
+    // `ServerPlayer#addAdditionalSaveData` stores `ServerRecipeBook.Packed`
+    // under `recipeBook`: `recipes`, `toBeDisplayed`, plus optional settings.
+    let mut recipe_book = Compound::new();
+    recipe_book.put_list(
+        "recipes",
+        player.recipe_book_known.iter().cloned().map(Tag::String).collect(),
+    );
+    recipe_book.put_list(
+        "toBeDisplayed",
+        player.recipe_book_highlight.iter().cloned().map(Tag::String).collect(),
+    );
+    const RECIPE_BOOK_SETTINGS: [&str; 8] = [
+        "isGuiOpen",
+        "isFilteringCraftable",
+        "isFurnaceGuiOpen",
+        "isFurnaceFilteringCraftable",
+        "isBlastingFurnaceGuiOpen",
+        "isBlastingFurnaceFilteringCraftable",
+        "isSmokerGuiOpen",
+        "isSmokerFilteringCraftable",
+    ];
+    for (index, name) in RECIPE_BOOK_SETTINGS.iter().enumerate() {
+        if player.recipe_book_settings[index] {
+            recipe_book.put_bool(name, true);
+        }
+    }
+    root.put_compound("recipeBook", recipe_book);
     // E73: LivingEntity + FoodData + Player + ServerPlayer keys.
     root.put_float("Health", vitals.health);
     root.put_float("AbsorptionAmount", vitals.absorption);
@@ -294,6 +326,26 @@ fn int_or(root: &Compound, key: &str, default: i32) -> i32 {
         Some(Tag::Short(v)) => *v as i32,
         Some(Tag::Byte(v)) => *v as i32,
         _ => default,
+    }
+}
+
+fn recipe_book_names(recipe_book: &Compound, key: &str) -> std::collections::BTreeSet<String> {
+    match recipe_book.get(key) {
+        Some(Tag::List(entries)) => entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Tag::String(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => std::collections::BTreeSet::new(),
+    }
+}
+
+fn recipe_book_bool(recipe_book: &Compound, key: &str) -> bool {
+    match recipe_book.get(key) {
+        Some(Tag::Byte(value)) => *value != 0,
+        _ => false,
     }
 }
 
@@ -412,9 +464,32 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
         },
         _ => None,
     };
+    let (recipe_book_known, recipe_book_highlight, recipe_book_settings) =
+        if let Some(Tag::Compound(recipe_book)) = root.get("recipeBook") {
+            const RECIPE_BOOK_SETTINGS: [&str; 8] = [
+                "isGuiOpen",
+                "isFilteringCraftable",
+                "isFurnaceGuiOpen",
+                "isFurnaceFilteringCraftable",
+                "isBlastingFurnaceGuiOpen",
+                "isBlastingFurnaceFilteringCraftable",
+                "isSmokerGuiOpen",
+                "isSmokerFilteringCraftable",
+            ];
+            (
+                recipe_book_names(recipe_book, "recipes"),
+                recipe_book_names(recipe_book, "toBeDisplayed"),
+                RECIPE_BOOK_SETTINGS.map(|name| recipe_book_bool(recipe_book, name)),
+            )
+        } else {
+            Default::default()
+        };
     StoredPlayer {
         inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
         vitals,
+        recipe_book_known,
+        recipe_book_highlight,
+        recipe_book_settings,
         pos,
         rotation,
         last_death,
@@ -1196,7 +1271,7 @@ mod tests {
     fn stored(inventory: crate::inventory::PlayerInventory) -> StoredPlayer {
         StoredPlayer {
             inventory, vitals: Vitals::default(),
-            pos: None, rotation: None, last_death: None,
+            ..StoredPlayer::default()
         }
     }
 
@@ -1214,6 +1289,31 @@ mod tests {
         let back = player_data_from_nbt(&root);
         assert_eq!(back.inventory.entries(), inv.entries());
         assert_eq!(back.inventory.selected(), 1);
+    }
+
+    #[test]
+    fn player_recipe_book_round_trips_vanilla_codec_fields() {
+        let recipe = "minecraft:iron_ingot_from_smelting_raw_iron".to_string();
+        let mut player = stored(crate::inventory::PlayerInventory::new());
+        player.recipe_book_known.insert(recipe.clone());
+        player.recipe_book_highlight.insert(recipe.clone());
+        player.recipe_book_settings = [true, false, true, true, false, false, true, false];
+
+        let root = player_data_to_nbt(&player);
+        let Some(Tag::Compound(book)) = root.get("recipeBook") else {
+            panic!("recipeBook must be a compound")
+        };
+        assert!(matches!(book.get("recipes"), Some(Tag::List(items)) if items == &vec![Tag::String(recipe.clone())]));
+        assert!(matches!(book.get("toBeDisplayed"), Some(Tag::List(items)) if items == &vec![Tag::String(recipe.clone())]));
+        assert_eq!(book.get_bool("isGuiOpen"), Some(true));
+        assert_eq!(book.get_bool("isFurnaceGuiOpen"), Some(true));
+        assert_eq!(book.get_bool("isFurnaceFilteringCraftable"), Some(true));
+        assert_eq!(book.get_bool("isSmokerGuiOpen"), Some(true));
+
+        let restored = player_data_from_nbt(&root);
+        assert_eq!(restored.recipe_book_known, player.recipe_book_known);
+        assert_eq!(restored.recipe_book_highlight, player.recipe_book_highlight);
+        assert_eq!(restored.recipe_book_settings, player.recipe_book_settings);
     }
 
     #[test]
@@ -1375,6 +1475,7 @@ mod tests {
             pos: Some((8.5, 64.0, -3.25)),
             rotation: Some((90.0, -12.5)),
             last_death: Some((1, 62, 7)),
+            ..StoredPlayer::default()
         };
         let root = player_data_to_nbt(&player);
 

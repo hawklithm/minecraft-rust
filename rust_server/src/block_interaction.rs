@@ -830,9 +830,13 @@ pub struct BlockWorld {
     /// E66: per-player
 /// inventories (keyed by the same id as `players`).
     pub inventories: std::collections::BTreeMap<u64, crate::inventory::PlayerInventory>,
-    /// R04.2d2: recipes already unlocked for each stable player key. The
-    /// playerdata recipe-book persistence path remains part of R22.
-    recipe_book_known: std::collections::BTreeMap<u64, std::collections::BTreeSet<&'static str>>,
+    /// R04.2d2: recipes already unlocked and pending highlights, keyed by
+    /// player session and persisted through vanilla `playerdata.recipeBook`.
+    recipe_book_known: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    recipe_book_highlight: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    recipe_book_settings: std::collections::BTreeMap<u64, [bool; 8]>,
+    /// Player keys whose recipe-book changes need the next autosave.
+    recipe_book_dirty: std::collections::BTreeSet<u64>,
     /// E66: item entities on the ground that a player can still pick
 /// up.
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
@@ -1023,6 +1027,9 @@ impl BlockWorld {
             last_save: None,
             inventories: std::collections::BTreeMap::new(),
             recipe_book_known: std::collections::BTreeMap::new(),
+            recipe_book_highlight: std::collections::BTreeMap::new(),
+            recipe_book_settings: std::collections::BTreeMap::new(),
+            recipe_book_dirty: std::collections::BTreeSet::new(),
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
             xp_orbs_dirty: false,
@@ -1181,8 +1188,80 @@ impl BlockWorld {
         key: u64,
         recipes: Vec<&'static str>,
     ) -> Vec<&'static str> {
-        let known = self.recipe_book_known.entry(key).or_default();
-        recipes.into_iter().filter(|recipe| known.insert(*recipe)).collect()
+        self.join_player_state(key);
+        let mut newly_known = Vec::new();
+        {
+            let known = self.recipe_book_known.entry(key).or_default();
+            let highlight = self.recipe_book_highlight.entry(key).or_default();
+            for recipe in recipes {
+                if known.insert(recipe.to_string()) {
+                    highlight.insert(recipe.to_string());
+                    newly_known.push(recipe);
+                }
+            }
+        }
+        if !newly_known.is_empty() {
+            self.recipe_book_dirty.insert(key);
+        }
+        newly_known
+    }
+
+    /// Load and snapshot the persisted recipe-book state for initial sync.
+    pub fn recipe_book_state(
+        &mut self,
+        key: u64,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        [bool; 8],
+    ) {
+        self.join_player_state(key);
+        (
+            self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
+            self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
+            self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
+        )
+    }
+
+    /// Mirror `ServerRecipeBook#removeHighlight` for a serverbound display id.
+    pub fn mark_recipe_book_display_seen(&mut self, key: u64, display_id: u32) -> bool {
+        let first_cooking_display =
+            (crate::crafting_data::SHAPED.len() + crate::crafting_data::SHAPELESS.len()) as u32;
+        let Some(index) = display_id.checked_sub(first_cooking_display) else { return false };
+        let Some(recipe) = crate::crafting_data::COOKING.get(index as usize) else { return false };
+        let removed = self
+            .recipe_book_highlight
+            .entry(key)
+            .or_default()
+            .remove(recipe.id);
+        if removed {
+            self.recipe_book_dirty.insert(key);
+        }
+        removed
+    }
+
+    /// Mirror `ServerRecipeBook#setBookSetting` (CRAFTING, FURNACE,
+    /// BLAST_FURNACE, SMOKER; open then filtering).
+    pub fn set_recipe_book_setting(
+        &mut self,
+        key: u64,
+        book_type: u32,
+        open: bool,
+        filtering: bool,
+    ) -> bool {
+        if book_type >= 4 {
+            return false;
+        }
+        self.join_player_state(key);
+        let settings = self.recipe_book_settings.entry(key).or_default();
+        let offset = (book_type * 2) as usize;
+        let changed = settings[offset] != open || settings[offset + 1] != filtering;
+        settings[offset] = open;
+        settings[offset + 1] = filtering;
+        if changed {
+            self.recipe_book_dirty.insert(key);
+        }
+        changed
     }
 
     /// Load `playerdata/<name>.dat` **once** per session and seed both
@@ -1198,18 +1277,42 @@ impl BlockWorld {
             .get(&key)
             .cloned()
             .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
-        let (inventory, vitals, pos, rotation, last_death) = match stored {
+        let (
+            inventory,
+            vitals,
+            pos,
+            rotation,
+            last_death,
+            recipe_book_known,
+            recipe_book_highlight,
+            recipe_book_settings,
+        ) = match stored {
             Some(player) => (
-                player.inventory, player.vitals, player.pos, player.rotation, player.last_death,
+                player.inventory,
+                player.vitals,
+                player.pos,
+                player.rotation,
+                player.last_death,
+                player.recipe_book_known,
+                player.recipe_book_highlight,
+                player.recipe_book_settings,
             ),
             None => (
                 crate::inventory::PlayerInventory::default(),
                 crate::vitals::Vitals::default(),
-                None, None, None,
+                None,
+                None,
+                None,
+                Default::default(),
+                Default::default(),
+                Default::default(),
             ),
         };
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
+        self.recipe_book_known.insert(key, recipe_book_known);
+        self.recipe_book_highlight.insert(key, recipe_book_highlight);
+        self.recipe_book_settings.insert(key, recipe_book_settings);
         if let Some(pos) = pos {
             self.players.insert(key, pos);
             self.restored_pose.insert(key, (pos, rotation.unwrap_or((0.0, 0.0))));
@@ -2579,13 +2682,24 @@ impl BlockWorld {
         };
         let vitals = self.vitals.get(&key).copied().unwrap_or_default();
         let (pos, rotation, last_death) = self.stored_pose(key);
-        let Some(storage) = self.storage.as_mut() else {
-            return Ok(());
+        let stored = crate::storage::StoredPlayer {
+            inventory,
+            vitals,
+            pos,
+            rotation,
+            last_death,
+            recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
+            recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
+            recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
         };
-        storage.save_player(
-            &name,
-            &crate::storage::StoredPlayer { inventory, vitals, pos, rotation, last_death },
-        )
+        let result = match self.storage.as_mut() {
+            Some(storage) => storage.save_player(&name, &stored),
+            None => return Ok(()),
+        };
+        if result.is_ok() {
+            self.recipe_book_dirty.remove(&key);
+        }
+        result
     }
 
     /// Backwards-compatible
@@ -3817,9 +3931,17 @@ impl BlockWorld {
                 storage.save_player(
                     &name,
                     &crate::storage::StoredPlayer {
-                        inventory: inv.clone(), vitals, pos, rotation, last_death,
+                        inventory: inv.clone(),
+                        vitals,
+                        pos,
+                        rotation,
+                        last_death,
+                        recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
+                        recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
+                        recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
                     },
                 )?;
+                self.recipe_book_dirty.remove(&key);
             }
         }
         self.dirty_chunks.clear();
@@ -3830,7 +3952,10 @@ impl BlockWorld {
     /// (6000 ticks = 5 min of wall clock, since our ticks are wall-clocked).
     pub fn maybe_autosave(&mut self, now: std::time::Instant) -> bool {
         if self.storage.is_none()
-            || (self.dirty_chunks.is_empty() && !self.xp_orbs_dirty && !self.furnaces_dirty)
+            || (self.dirty_chunks.is_empty()
+                && !self.xp_orbs_dirty
+                && !self.furnaces_dirty
+                && self.recipe_book_dirty.is_empty())
         {
             return false;
         }
@@ -6906,6 +7031,72 @@ mod tests {
         assert_eq!(world.newly_known_recipe_ids(41, vec![recipe]), vec![recipe]);
         assert!(world.newly_known_recipe_ids(41, vec![recipe]).is_empty());
         assert_eq!(world.newly_known_recipe_ids(42, vec![recipe]), vec![recipe]);
+    }
+
+    #[test]
+    fn r042d_recipe_book_unlock_survives_playerdata_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_recipe_book_restart_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let player_key = 7301;
+        let player_name = "RecipeBookRestart";
+        let recipe = "minecraft:iron_ingot_from_smelting_raw_iron";
+        {
+            let mut world = BlockWorld::with_storage(7301, &dir);
+            world.register_player_name(player_key, player_name);
+            world.join_inventory(player_key);
+            assert_eq!(world.newly_known_recipe_ids(player_key, vec![recipe]), vec![recipe]);
+            assert!(world.set_recipe_book_setting(player_key, 1, true, true));
+            world.dirty_chunks.clear();
+            let save_at = std::time::Instant::now();
+            world.last_save = Some(save_at - std::time::Duration::from_secs(300));
+            assert!(
+                world.maybe_autosave(save_at),
+                "a recipe-book-only mutation must trigger the due playerdata autosave"
+            );
+        }
+
+        let mut restored = BlockWorld::with_storage(7301, &dir);
+        restored.register_player_name(player_key, player_name);
+        restored.join_inventory(player_key);
+        assert!(
+            restored.newly_known_recipe_ids(player_key, vec![recipe]).is_empty(),
+            "a recipe in playerdata must not be unlocked and notified again after restart"
+        );
+        let (known, highlighted, settings) = restored.recipe_book_state(player_key);
+        assert!(known.contains(recipe));
+        assert!(highlighted.contains(recipe));
+        assert_eq!(settings, [false, false, true, true, false, false, false, false]);
+
+        let recipe_index = crate::crafting_data::COOKING
+            .iter()
+            .position(|entry| entry.id == recipe)
+            .expect("the test recipe is in the cooking registry");
+        let display_id = (crate::crafting_data::SHAPED.len()
+            + crate::crafting_data::SHAPELESS.len()
+            + recipe_index) as u32;
+        assert!(restored.mark_recipe_book_display_seen(player_key, display_id));
+        assert!(!restored.mark_recipe_book_display_seen(player_key, display_id));
+        let seen_at = std::time::Instant::now();
+        restored.last_save = Some(seen_at - std::time::Duration::from_secs(300));
+        assert!(restored.maybe_autosave(seen_at), "seen-recipe updates persist");
+        drop(restored);
+
+        let reopened = BlockWorld::with_storage(7301, &dir);
+        let mut reopened = reopened;
+        reopened.register_player_name(player_key, player_name);
+        reopened.join_inventory(player_key);
+        let (known, highlighted, settings) = reopened.recipe_book_state(player_key);
+        assert!(known.contains(recipe));
+        assert!(highlighted.is_empty(), "an acknowledged display no longer highlights");
+        assert_eq!(settings, [false, false, true, true, false, false, false, false]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

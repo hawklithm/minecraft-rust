@@ -1498,6 +1498,33 @@ async fn configuration_stage(
                     world.register_player_name(player_key, player_name);
                     world.join_inventory(player_key);
                 }
+                let (known_recipes, highlighted_recipes, recipe_book_settings) = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.recipe_book_state(player_key)
+                };
+                // Vanilla ServerRecipeBook#sendInitialRecipeBook sends the
+                // settings and a replace=true full snapshot for every player,
+                // including a fresh book with no known recipes.
+                let settings = crate::game_packets_extra::encode_recipe_book_settings(
+                    recipe_book_settings[0],
+                    recipe_book_settings[1],
+                    recipe_book_settings[2],
+                    recipe_book_settings[3],
+                    recipe_book_settings[4],
+                    recipe_book_settings[5],
+                    recipe_book_settings[6],
+                    recipe_book_settings[7],
+                );
+                let _ = conn
+                    .write_packet_plain(crate::game_packets_data::CB_RECIPE_BOOK_SETTINGS, &settings)
+                    .await;
+                let recipes = encode_cooking_recipe_book_state(
+                    &known_recipes,
+                    &highlighted_recipes,
+                );
+                let _ = conn
+                    .write_packet_plain(crate::game_packets_data::CB_RECIPE_BOOK_ADD, &recipes)
+                    .await;
                 let _ = send_chunk_batch(conn, &state).await;
                 // P2 (E64): seed the tracked view with the two initial batches.
                 sent_chunks = crate::chunk_streaming::view_for(
@@ -2068,6 +2095,38 @@ async fn configuration_stage(
                 // `client_tick_end` = unit codec（空载荷），每 tick 一条。
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.client_tick_ends += 1;
+            }
+            Ok(Ok(Some((crate::game_packets_data::SB_RECIPE_BOOK_CHANGE_SETTINGS, payload))))
+                if game_entered =>
+            {
+                // 26.3: `[varint RecipeBookType][bool open][bool filtering]`.
+                if payload.len() >= 3 {
+                    let mut off = 0usize;
+                    let book_type = p::read_varint(&payload, &mut off);
+                    if off + 2 == payload.len() {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.set_recipe_book_setting(
+                            player_key,
+                            book_type,
+                            payload[off] != 0,
+                            payload[off + 1] != 0,
+                        );
+                    }
+                }
+            }
+            Ok(Ok(Some((crate::game_packets_data::SB_RECIPE_BOOK_SEEN_RECIPE, payload))))
+                if game_entered =>
+            {
+                // 26.3: `RecipeDisplayId` is a single VarInt; the vanilla
+                // handler removes that display's parent recipe from highlights.
+                if !payload.is_empty() {
+                    let mut off = 0usize;
+                    let display_id = p::read_varint(&payload, &mut off);
+                    if off == payload.len() {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.mark_recipe_book_display_seen(player_key, display_id);
+                    }
+                }
             }
             Ok(Ok(Some((SB_PLAYER_LOADED, _)))) if game_entered => {
                 // `player_loaded` = unit codec（进服后一条）。
@@ -4199,6 +4258,32 @@ fn cooking_recipe_book_entry(
         },
         category,
     )
+}
+
+fn encode_cooking_recipe_book_state(
+    known: &std::collections::BTreeSet<String>,
+    highlighted: &std::collections::BTreeSet<String>,
+) -> Vec<u8> {
+    let base_id = (crate::crafting_data::SHAPED.len()
+        + crate::crafting_data::SHAPELESS.len()) as u32;
+    let mut entries = Vec::new();
+    for (index, recipe) in crate::crafting_data::COOKING.iter().enumerate() {
+        if !known.contains(recipe.id) {
+            continue;
+        }
+        let (id, mut entry, category) = cooking_recipe_book_entry(
+            recipe,
+            base_id + index as u32,
+            highlighted.contains(recipe.id),
+        );
+        entry.notification = false;
+        entries.push((id, entry, category));
+    }
+    let refs: Vec<(u32, &crate::game_packets_extra::RecipeBookEntryWire, u32)> = entries
+        .iter()
+        .map(|(id, entry, category)| (*id, entry, *category))
+        .collect();
+    crate::game_packets_extra::encode_recipe_book_add(&refs, true)
 }
 
 fn encode_cooking_recipe_awards(recipe_ids: &[&'static str]) -> Vec<u8> {
