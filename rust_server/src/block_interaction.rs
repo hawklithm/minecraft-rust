@@ -838,6 +838,9 @@ pub struct BlockWorld {
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
     /// R04.2d1: live `ExperienceOrb` entities (vanilla `ExperienceOrb`), id -> orb.
     pub xp_orbs: std::collections::BTreeMap<u32, crate::xp_orb::ExperienceOrb>,
+    /// Autosave gate for the XP-orb entity sidecar, including when the last orb
+    /// was removed and an empty entity list must replace the previous save.
+    pub(crate) xp_orbs_dirty: bool,
     /// `Player.takeXpDelay` — an orb can only be collected every 2 ticks.
     pub player_take_xp_delay: std::collections::BTreeMap<u64, u32>,
     /// E66: wall clock of the last global pickup
@@ -1019,6 +1022,7 @@ impl BlockWorld {
             recipe_book_known: std::collections::BTreeMap::new(),
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
+            xp_orbs_dirty: false,
             player_take_xp_delay: std::collections::BTreeMap::new(),
             last_pickup_tick: None,
             menus: std::collections::BTreeMap::new(),
@@ -3615,6 +3619,13 @@ impl BlockWorld {
                 .clamp(0.0, crate::mob_spawn::max_health("villager"));
             world.mob_vitals.insert(id, vitals);
         }
+        // Experience orbs are saved in a temporary world sidecar until R22d
+        // moves entities into their vanilla region storage. As for chunk
+        // entities, runtime ids and packet sync baselines are assigned anew.
+        for saved in crate::storage::WorldStorage::load_experience_orbs(storage.root()) {
+            let id = world.take_entity_id();
+            world.xp_orbs.insert(id, saved.into_runtime(id));
+        }
         world.storage = Some(storage);
         world
     }
@@ -3692,6 +3703,7 @@ impl BlockWorld {
             .iter()
             .map(|(key, runtime)| (*key, runtime.clone()))
             .collect();
+        let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         let Some(storage) = self.storage.as_mut() else { return Ok(()) };
         for chunk in &snapshots {
             storage.save_chunk(chunk)?;
@@ -3716,6 +3728,8 @@ impl BlockWorld {
         if let Err(e) = storage.save_furnaces(&furnace_entries) {
             eprintln!("furnaces.nbt: {e}");
         }
+        storage.save_experience_orbs(&xp_orbs)?;
+        self.xp_orbs_dirty = false;
         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
         // compounds for every live villager (mobs are level-global here, so the
         // per-entity NBT lives in a sidecar instead of the chunk `Entities`
@@ -3801,7 +3815,7 @@ impl BlockWorld {
 
     /// (6000 ticks = 5 min of wall clock, since our ticks are wall-clocked).
     pub fn maybe_autosave(&mut self, now: std::time::Instant) -> bool {
-        if self.storage.is_none() || self.dirty_chunks.is_empty() {
+        if self.storage.is_none() || (self.dirty_chunks.is_empty() && !self.xp_orbs_dirty) {
             return false;
         }
         // R07.0: `None` used to mean "save immediately on the first tick with
@@ -7232,6 +7246,74 @@ mod tests {
             assert_eq!(rt.input, crate::inventory::Stack::of(pm_item("iron_ore"), 4));
             assert_eq!(rt.burn_time, 321);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r042d_experience_orbs_survive_a_world_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_xp_orbs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original_id;
+        {
+            let mut world = BlockWorld::with_storage(7321, &dir);
+            let _prior_entity_id = world.take_entity_id();
+            assert!(!world.xp_orbs_dirty);
+            assert!(!world.award_experience_at((20.25, 65.5, -7.75), 17).is_empty());
+            assert!(world.xp_orbs_dirty, "experience awards mark the entity sidecar dirty");
+            world.xp_orbs.clear();
+            world.xp_orbs_dirty = false;
+            original_id = world.take_entity_id();
+            let mut orb = crate::xp_orb::ExperienceOrb::new(
+                original_id,
+                (20.25, 65.5, -7.75),
+                17,
+            );
+            orb.count = 3;
+            orb.age = 321;
+            orb.vx = 0.125;
+            orb.vy = 0.0625;
+            orb.vz = -0.25;
+            orb.on_ground = true;
+            world.xp_orbs.insert(original_id, orb);
+            world.xp_orbs_dirty = true;
+            let autosave_start = std::time::Instant::now();
+            assert!(!world.maybe_autosave(autosave_start), "the first dirty tick seeds the autosave clock");
+            assert!(!world.maybe_autosave(autosave_start + std::time::Duration::from_secs(299)));
+            assert!(
+                world.maybe_autosave(autosave_start + std::time::Duration::from_secs(300)),
+                "an orb-only world becomes eligible for autosave at the vanilla interval"
+            );
+        }
+
+        let mut restored = BlockWorld::with_storage(7321, &dir);
+        assert_eq!(restored.xp_orbs.len(), 1, "live orb is restored from the world save");
+        let orb = restored.xp_orbs.values().next().copied().expect("restored orb");
+        assert_ne!(orb.id, original_id, "runtime entity ids are reassigned on load");
+        assert_eq!(orb.value, 17);
+        assert_eq!(orb.count, 3);
+        assert_eq!(orb.age, 321);
+        assert_eq!(orb.pos(), (20.25, 65.5, -7.75));
+        assert_eq!((orb.vx, orb.vy, orb.vz), (0.125, 0.0625, -0.25));
+        assert!(orb.on_ground);
+        assert_eq!(orb.last_sent, orb.pos(), "network baseline restarts at restored position");
+        assert_eq!(orb.sync_ticks, 0, "server entity sync phase is runtime-only");
+
+        let restored_id = orb.id;
+        restored.xp_orbs.remove(&restored_id);
+        restored.xp_orbs_dirty = true;
+        restored.save_world().expect("save world after the orb was removed");
+        let mut restarted_empty = BlockWorld::with_storage(7321, &dir);
+        assert!(restarted_empty.xp_orbs.is_empty(), "removed orb stays removed after restart");
+        restarted_empty.save_world().expect("rotate the XP-orb sidecar more than once");
+        let restarted_again = BlockWorld::with_storage(7321, &dir);
+        assert!(restarted_again.xp_orbs.is_empty(), "repeated autosaves keep the latest entity list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

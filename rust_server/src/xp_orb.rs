@@ -18,6 +18,7 @@
 
 use crate::block_interaction::BlockWorld;
 use crate::game_packets_data::{CB_ADD_ENTITY, CB_REMOVE_ENTITIES, CB_SET_ENTITY_DATA};
+use crate::nbt::{Compound, Tag};
 use crate::protocol as p;
 
 /// `ExperienceOrb.LIFETIME`.
@@ -157,6 +158,124 @@ pub struct ExperienceOrb {
     /// `ServerEntity.tickCount`; `EntityType.updateInterval` for orbs is 20,
     /// so positions are only synced on that cadence.
     pub sync_ticks: u32,
+}
+
+/// The entity state that survives a world restart. Runtime ids and the
+/// `ServerEntity` sync phase are intentionally assigned fresh on load.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PersistedExperienceOrb {
+    pub value: i32,
+    pub count: i32,
+    pub age: u32,
+    pub pos: (f64, f64, f64),
+    pub movement: (f64, f64, f64),
+    pub on_ground: bool,
+}
+
+impl PersistedExperienceOrb {
+    pub fn from_runtime(orb: &ExperienceOrb) -> Self {
+        PersistedExperienceOrb {
+            value: orb.value,
+            count: orb.count,
+            age: orb.age,
+            pos: orb.pos(),
+            movement: (orb.vx, orb.vy, orb.vz),
+            on_ground: orb.on_ground,
+        }
+    }
+
+    pub fn into_runtime(self, id: u32) -> ExperienceOrb {
+        ExperienceOrb {
+            id,
+            value: self.value,
+            count: self.count,
+            age: self.age,
+            x: self.pos.0,
+            y: self.pos.1,
+            z: self.pos.2,
+            vx: self.movement.0,
+            vy: self.movement.1,
+            vz: self.movement.2,
+            on_ground: self.on_ground,
+            last_sent: self.pos,
+            sync_ticks: 0,
+        }
+    }
+
+    fn to_nbt(self) -> Compound {
+        let mut tag = Compound::new();
+        tag.put_string("id", "minecraft:experience_orb");
+        tag.put_list("Pos", vec![Tag::Double(self.pos.0), Tag::Double(self.pos.1), Tag::Double(self.pos.2)]);
+        tag.put_list(
+            "Motion",
+            vec![Tag::Double(self.movement.0), Tag::Double(self.movement.1), Tag::Double(self.movement.2)],
+        );
+        tag.put_bool("OnGround", self.on_ground);
+        // `ExperienceOrb.addAdditionalSaveData` writes these exact vanilla
+        // field names and tag widths (health is not modeled by this server).
+        tag.put_short("Health", 5);
+        tag.put_short("Age", self.age.min(i16::MAX as u32) as i16);
+        tag.put_short("Value", self.value.clamp(0, i16::MAX as i32) as i16);
+        tag.put_int("Count", self.count.max(1));
+        tag
+    }
+
+    fn from_nbt(tag: &Compound) -> Option<Self> {
+        if tag.get_string("id") != Some("minecraft:experience_orb") {
+            return None;
+        }
+        fn read_vec3(tag: &Compound, name: &str) -> Option<(f64, f64, f64)> {
+            let Tag::List(values) = tag.get(name)? else { return None };
+            if values.len() != 3 {
+                return None;
+            }
+            let (Tag::Double(x), Tag::Double(y), Tag::Double(z)) = (&values[0], &values[1], &values[2]) else {
+                return None;
+            };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return None;
+            }
+            Some((*x, *y, *z))
+        }
+        let pos = read_vec3(tag, "Pos")?;
+        let movement = read_vec3(tag, "Motion")?;
+        let value = tag.get_short("Value").unwrap_or(0).max(0) as i32;
+        let age = tag.get_short("Age").unwrap_or(0).max(0) as u32;
+        if age >= LIFETIME {
+            return None;
+        }
+        Some(PersistedExperienceOrb {
+            value,
+            count: tag.get_int_or("Count", 1).max(1),
+            age,
+            pos,
+            movement,
+            on_ground: tag.get_bool("OnGround").unwrap_or(false),
+        })
+    }
+}
+
+pub fn experience_orbs_to_nbt(orbs: &[ExperienceOrb]) -> Compound {
+    let entries = orbs
+        .iter()
+        .filter(|orb| orb.count > 0 && orb.age < LIFETIME)
+        .map(|orb| Tag::Compound(PersistedExperienceOrb::from_runtime(orb).to_nbt()))
+        .collect();
+    let mut root = Compound::new();
+    root.put_int("DataVersion", crate::server::WORLD_VERSION as i32);
+    root.put_list("ExperienceOrbs", entries);
+    root
+}
+
+pub fn experience_orbs_from_nbt(root: &Compound) -> Vec<PersistedExperienceOrb> {
+    root.get_list("ExperienceOrbs")
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| match tag {
+            Tag::Compound(tag) => PersistedExperienceOrb::from_nbt(tag),
+            _ => None,
+        })
+        .collect()
 }
 
 impl ExperienceOrb {
@@ -391,6 +510,11 @@ impl BlockWorld {
             self.xp_orbs.insert(id, orb);
             spawned.push(id);
         }
+        if !spawned.is_empty() {
+            // A matching orb may have been merged instead of spawning a new
+            // entity, so `spawned` means the persisted entity state changed.
+            self.xp_orbs_dirty = true;
+        }
         spawned
     }
 
@@ -404,6 +528,11 @@ impl BlockWorld {
         let players: Vec<(u64, (f64, f64, f64))> =
             self.players.iter().map(|(k, p)| (*k, *p)).collect();
         let ids: Vec<u32> = self.xp_orbs.keys().copied().collect();
+        if !ids.is_empty() {
+            // Age/motion changes each world tick; pickups, merges and expiry
+            // also mutate the saved list during this pass.
+            self.xp_orbs_dirty = true;
+        }
         let mut removed: Vec<u32> = Vec::new();
         for id in ids {
             let Some(mut orb) = self.xp_orbs.get(&id).copied() else { continue };

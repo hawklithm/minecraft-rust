@@ -951,6 +951,59 @@ impl WorldStorage {
         };
         crate::furnace::furnaces_from_nbt(&root)
     }
+
+    /// Persist the live experience-orb slice using vanilla entity field names.
+    /// R22d will move these entities into the world entity region files.
+    pub fn save_experience_orbs(
+        &self,
+        orbs: &[crate::xp_orb::ExperienceOrb],
+    ) -> Result<(), String> {
+        let root = crate::xp_orb::experience_orbs_to_nbt(orbs);
+        let raw = nbt::to_bytes(&root, "");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
+        let gz = encoder.finish().map_err(|e| e.to_string())?;
+        let path = self.root().join("experience_orbs.dat");
+        let temp = self.root().join("experience_orbs.dat_new");
+        let backup = self.root().join("experience_orbs.dat_old");
+        std::fs::write(&temp, gz).map_err(|e| format!("write {}: {e}", temp.display()))?;
+        let had_previous = path.exists();
+        if had_previous {
+            if backup.exists() {
+                std::fs::remove_file(&backup)
+                    .map_err(|e| format!("remove {}: {e}", backup.display()))?;
+            }
+            if let Err(e) = std::fs::rename(&path, &backup) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("rotate {} to {}: {e}", path.display(), backup.display()));
+            }
+        }
+        if let Err(e) = std::fs::rename(&temp, &path) {
+            if had_previous {
+                let _ = std::fs::rename(&backup, &path);
+            }
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("install {}: {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Read the saved entities. A missing, malformed or foreign sidecar is
+    /// treated as an empty entity list, matching the other world sidecars.
+    pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
+        let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {
+            return Vec::new();
+        };
+        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut decoder, &mut buf).is_err() {
+            return Vec::new();
+        }
+        let Ok((_, root)) = nbt::from_bytes(&buf) else {
+            return Vec::new();
+        };
+        crate::xp_orb::experience_orbs_from_nbt(&root)
+    }
 }
 
 #[cfg(test)]
