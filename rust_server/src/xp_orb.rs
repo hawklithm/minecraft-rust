@@ -38,6 +38,83 @@ pub const DATA_VALUE_INDEX: u8 = 8;
 /// `EntityDataSerializers.INT` = 1.
 pub const INT_SERIALIZER: u32 = 1;
 
+const COLLISION_EPSILON: f64 = 1.0e-7;
+
+/// Clip one movement axis against the full-cube collision view currently
+/// exposed by the server world. Entity positions use the vanilla feet-center
+/// convention; experience orbs use their registered width and height.
+fn clip_axis_motion(
+    pos: (f64, f64, f64),
+    axis: usize,
+    delta: f64,
+    width: f64,
+    height: f64,
+    solid_at: &dyn Fn(i32, i32, i32) -> bool,
+) -> f64 {
+    if delta == 0.0 {
+        return 0.0;
+    }
+
+    let half_width = width * 0.5;
+    let bounds = [
+        [pos.0 - half_width, pos.0 + half_width],
+        [pos.1, pos.1 + height],
+        [pos.2 - half_width, pos.2 + half_width],
+    ];
+    let first = (bounds[axis][0].min(bounds[axis][0] + delta)).floor() as i32;
+    let last = (bounds[axis][1].max(bounds[axis][1] + delta)).floor() as i32;
+    let (x0, x1) = if axis == 0 {
+        (first, last)
+    } else {
+        (bounds[0][0].floor() as i32, bounds[0][1].floor() as i32)
+    };
+    let (y0, y1) = if axis == 1 {
+        (first, last)
+    } else {
+        (bounds[1][0].floor() as i32, bounds[1][1].floor() as i32)
+    };
+    let (z0, z1) = if axis == 2 {
+        (first, last)
+    } else {
+        (bounds[2][0].floor() as i32, bounds[2][1].floor() as i32)
+    };
+
+    let mut clipped = delta;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                if !solid_at(x, y, z) {
+                    continue;
+                }
+                let block = [x as f64, y as f64, z as f64];
+                let intersects_other_axes = (0..3).all(|other| {
+                    other == axis
+                        || (bounds[other][1] > block[other] + COLLISION_EPSILON
+                            && bounds[other][0] < block[other] + 1.0 - COLLISION_EPSILON)
+                });
+                if !intersects_other_axes {
+                    continue;
+                }
+
+                let block_min = block[axis];
+                let block_max = block_min + 1.0;
+                if clipped > 0.0
+                    && bounds[axis][1] <= block_min + COLLISION_EPSILON
+                    && bounds[axis][1] + clipped > block_min
+                {
+                    clipped = clipped.min((block_min - bounds[axis][1]).max(0.0));
+                } else if clipped < 0.0
+                    && bounds[axis][0] >= block_max - COLLISION_EPSILON
+                    && bounds[axis][0] + clipped < block_max
+                {
+                    clipped = clipped.max((block_max - bounds[axis][0]).min(0.0));
+                }
+            }
+        }
+    }
+    clipped
+}
+
 /// `ExperienceOrb.getExperienceValue`.
 pub fn get_experience_value(max_value: i32) -> i32 {
     for threshold in [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3] {
@@ -141,27 +218,52 @@ impl ExperienceOrb {
             self.vy -= GRAVITY;
         }
         let fall_speed = self.vy;
-        self.x += self.vx;
-        self.y += self.vy;
-        self.z += self.vz;
-        // Vertical collision against the block below the new position.
-        let block_y = (self.y - 0.001).floor() as i32;
-        if solid_at(self.x.floor() as i32, block_y, self.z.floor() as i32) {
-            self.y = block_y as f64 + 1.0;
-            self.on_ground = true;
-            if fall_speed < -GRAVITY {
-                self.vy = -fall_speed * 0.4;
-                self.on_ground = false;
-            } else {
-                self.vy = 0.0;
-            }
-        } else {
-            self.on_ground = false;
+        let entity_type = crate::entity_types::ENTITY_TYPES
+            .by_id(entity_type_id() as usize)
+            .expect("experience_orb entity registry row");
+        let width = entity_type.width as f64;
+        let height = entity_type.height as f64;
+
+        // `Entity.move(SELF, delta)` resolves Y, X, then Z against the entity
+        // bounding box and clears velocity on any clipped axis.
+        let dy = clip_axis_motion(self.pos(), 1, self.vy, width, height, solid_at);
+        self.y += dy;
+        let vertical_collision_below = self.vy < 0.0 && dy > self.vy + COLLISION_EPSILON;
+        if (dy - self.vy).abs() > COLLISION_EPSILON {
+            self.vy = 0.0;
         }
+        let dx = clip_axis_motion(self.pos(), 0, self.vx, width, height, solid_at);
+        self.x += dx;
+        if (dx - self.vx).abs() > COLLISION_EPSILON {
+            self.vx = 0.0;
+        }
+        let dz = clip_axis_motion(self.pos(), 2, self.vz, width, height, solid_at);
+        self.z += dz;
+        if (dz - self.vz).abs() > COLLISION_EPSILON {
+            self.vz = 0.0;
+        }
+
+        // A grounded orb receives a zero-Y move every tick in vanilla. Keep
+        // that grounded state while its registered bbox still has support.
+        let support_y = (self.y - COLLISION_EPSILON).floor() as i32;
+        let half_width = width * 0.5;
+        let support_x0 = (self.x - half_width + COLLISION_EPSILON).floor() as i32;
+        let support_x1 = (self.x + half_width - COLLISION_EPSILON).floor() as i32;
+        let support_z0 = (self.z - half_width + COLLISION_EPSILON).floor() as i32;
+        let support_z1 = (self.z + half_width - COLLISION_EPSILON).floor() as i32;
+        let supported = (support_x0..=support_x1).any(|x| {
+            (support_z0..=support_z1).any(|z| solid_at(x, support_y, z))
+        });
+        let bounced = vertical_collision_below && fall_speed < -GRAVITY;
+        self.on_ground = !bounced && (vertical_collision_below || supported);
         let friction = if self.on_ground { AIR_DRAG * 0.6 } else { AIR_DRAG };
         self.vx *= friction;
         self.vz *= friction;
-        self.vy *= friction;
+        if bounced {
+            self.vy = -fall_speed * 0.4;
+        } else {
+            self.vy *= friction;
+        }
         // Stop micro drift so an idle orb does not keep sending moves.
         if self.on_ground && self.vx.abs() < 1.0e-4 && self.vz.abs() < 1.0e-4 {
             self.vx = 0.0;
@@ -474,12 +576,56 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_collision_clips_orb_at_full_cube() {
+        let mut orb = ExperienceOrb::new(84, (0.5, 64.0, 0.5), 1);
+        orb.on_ground = true;
+        orb.vx = 0.8;
+        let wall = |x, y, z| (x, y, z) == (1, 64, 0);
+
+        orb.tick_motion(None, &wall);
+
+        assert!((orb.x - 0.75).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
+        assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
+    }
+
+    #[test]
+    fn horizontal_collision_clips_in_both_directions() {
+        let mut orb = ExperienceOrb::new(85, (1.5, 64.0, 0.5), 1);
+        orb.on_ground = true;
+        orb.vx = -1.0;
+        let wall = |x, y, z| (x, y, z) == (0, 64, 0);
+
+        orb.tick_motion(None, &wall);
+
+        assert!((orb.x - 1.25).abs() < 1.0e-9, "orb bbox must stop at the wall: x={}", orb.x);
+        assert_eq!(orb.vx, 0.0, "Entity.move clears velocity on a clipped axis");
+    }
+
+    #[test]
+    fn edge_support_uses_the_full_orb_bbox_and_bounce_leaves_ground() {
+        let ledge = |x, y, z| (x, y, z) == (0, 63, 0);
+        let mut resting = ExperienceOrb::new(86, (1.1, 64.0, 0.5), 1);
+        resting.on_ground = true;
+        resting.tick_motion(None, &ledge);
+        assert!(resting.on_ground, "overlapping the ledge with the bbox provides support");
+
+        let mut falling = ExperienceOrb::new(87, (0.5, 64.02, 0.5), 1);
+        falling.vy = -0.2;
+        falling.tick_motion(None, &ledge);
+        assert!((falling.y - 64.0).abs() < 1.0e-9);
+        assert!((falling.vy - 0.092).abs() < 1.0e-9, "downward collision retains vanilla bounce");
+        assert!(!falling.on_ground, "an orb that has bounced is airborne");
+    }
+
+    #[test]
     fn experience_orb_registry_row_is_pinned() {
         // `entity_types_data.rs` field order == registry id: the probe uses 50.
         assert_eq!(entity_type_id(), 50);
         let kind = crate::entity_types::ENTITY_TYPES
             .by_id(entity_type_id() as usize)
             .expect("registry row");
+        assert_eq!(kind.width, 0.5);
+        assert_eq!(kind.height, 0.5);
         assert_eq!(kind.path, "experience_orb");
         assert_eq!(kind.update_interval, 20, "positions sync every 20 ticks");
         assert_eq!(kind.client_tracking_range, 6);
