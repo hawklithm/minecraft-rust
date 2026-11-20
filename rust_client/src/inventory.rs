@@ -192,6 +192,13 @@ pub struct InventoryState {
     pub player: Vec<Option<Stack>>,
     pub selected: usize,
     pub window: Option<Window>,
+    /// InventoryMenu retains its own state/cursor even while another menu is open.
+    pub player_state_id: i32,
+    pub player_carried: Option<Stack>,
+    /// Raw inventory slots 41/42 (BODY/SADDLE) have no player-menu slot.
+    pub extra_equipment: [Option<Stack>; 2],
+    pub cursor_packets: u32,
+    pub player_inventory_packets: u32,
     /// Diagnostics for F3 / tests.
     pub content_packets: u32,
     pub slot_packets: u32,
@@ -203,6 +210,11 @@ impl Default for InventoryState {
             player: vec![None; PLAYER_MENU_SLOTS],
             selected: 0,
             window: None,
+            player_state_id: 0,
+            player_carried: None,
+            extra_equipment: [None, None],
+            cursor_packets: 0,
+            player_inventory_packets: 0,
             content_packets: 0,
             slot_packets: 0,
         }
@@ -220,51 +232,110 @@ impl InventoryState {
         self.hotbar(self.selected)
     }
 
-    pub fn apply_content(
-        &mut self,
-        container_id: u32,
-        state_id: i32,
-        stacks: Vec<Option<Stack>>,
-        carried: Option<Stack>,
-    ) {
+    /// The production network worker and integration tests use this same dispatcher.
+    /// A malformed packet is fully decoded before any state is changed.
+    pub fn apply_packet(&mut self, packet_id: u32, payload: &[u8]) -> Result<bool, component_core::Error> {
+        use crate::packet_ids::*;
+        match packet_id {
+            CB_CONTAINER_SET_CONTENT => {
+                let (id, state, slots, carried) = decode_set_content_checked(payload)?;
+                self.apply_content(id, state, slots, carried);
+            }
+            CB_CONTAINER_SET_SLOT => {
+                let (id, state, slot, stack) = decode_set_slot_checked(payload)?;
+                self.apply_slot(id, state, slot, stack);
+            }
+            CB_SET_CURSOR_ITEM => self.apply_cursor(decode_set_cursor_checked(payload)?),
+            CB_SET_PLAYER_INVENTORY => {
+                let (slot, stack) = decode_set_player_inventory_checked(payload)?;
+                self.apply_player_inventory(slot, stack);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn write_player_slot(&mut self, slot: usize, stack: Option<Stack>) {
+        if let Some(target) = self.player.get_mut(slot) {
+            *target = stack.clone();
+            if let Some(w) = self.window.as_mut() {
+                if let Some(target) = window_player_slot(slot, w).and_then(|index| w.slots.get_mut(index)) {
+                    *target = stack;
+                }
+            }
+        }
+    }
+
+    pub fn apply_content(&mut self, container_id: u32, state_id: i32,
+                         stacks: Vec<Option<Stack>>, carried: Option<Stack>) {
         self.content_packets += 1;
         if container_id == 0 {
             self.player = stacks;
             self.player.resize(PLAYER_MENU_SLOTS, None);
+            self.player_state_id = state_id;
+            self.player_carried = carried.clone();
             if let Some(w) = self.window.as_mut() {
-                // The server re-sends container 0 after a click too; the
-                // window keeps its own copy of the player half.
                 for (i, slot) in self.player.iter().enumerate() {
-                    if let Some(wslot) = window_player_slot(i, w) {
-                        if let Some(s) = w.slots.get_mut(wslot) {
-                            *s = slot.clone();
-                        }
+                    if let Some(target) = window_player_slot(i, w).and_then(|index| w.slots.get_mut(index)) {
+                        *target = slot.clone();
                     }
                 }
+                if w.container_id == 0 { w.carried = carried; w.state_id = state_id; }
             }
-        } else if let Some(w) = self.window.as_mut() {
-            if w.container_id == container_id {
-                w.slots = stacks;
-                w.carried = carried;
-                w.state_id = state_id;
+        } else if let Some(w) = self.window.as_mut().filter(|w| w.container_id == container_id) {
+            w.slots = stacks;
+            w.carried = carried;
+            w.state_id = state_id;
+            for (slot, target) in self.player.iter_mut().enumerate() {
+                if let Some(source) = window_player_slot(slot, w).and_then(|index| w.slots.get(index)) {
+                    *target = source.clone();
+                }
             }
         }
     }
 
     pub fn apply_slot(&mut self, container_id: u32, state_id: i32, slot: i16, stack: Option<Stack>) {
-        self.slot_packets += 1;
+        let Ok(slot) = usize::try_from(slot) else { return };
         if container_id == 0 {
-            if let Some(s) = self.player.get_mut(slot.max(0) as usize) {
-                *s = stack;
-            }
-        } else if let Some(w) = self.window.as_mut() {
-            if w.container_id == container_id {
-                if let Some(s) = w.slots.get_mut(slot.max(0) as usize) {
-                    *s = stack;
-                }
-                w.state_id = state_id;
+            if slot >= self.player.len() { return; }
+            self.slot_packets += 1;
+            self.player_state_id = state_id;
+            self.write_player_slot(slot, stack);
+            if let Some(w) = self.window.as_mut().filter(|w| w.container_id == 0) { w.state_id = state_id; }
+        } else if let Some(w) = self.window.as_mut().filter(|w| w.container_id == container_id) {
+            let Some(target) = w.slots.get_mut(slot) else { return };
+            *target = stack.clone();
+            w.state_id = state_id;
+            self.slot_packets += 1;
+            for (player_slot, target) in self.player.iter_mut().enumerate() {
+                if window_player_slot(player_slot, w) == Some(slot) { *target = stack.clone(); break; }
             }
         }
+    }
+
+    pub fn apply_cursor(&mut self, stack: Option<Stack>) {
+        self.cursor_packets += 1;
+        if let Some(w) = self.window.as_mut() {
+            w.carried = stack.clone();
+            if w.container_id == 0 { self.player_carried = stack; }
+        } else { self.player_carried = stack; }
+    }
+
+    pub fn apply_player_inventory(&mut self, slot: usize, stack: Option<Stack>) {
+        let menu_slot = match slot {
+            0..=8 => 36 + slot,
+            9..=35 => slot,
+            36..=39 => 44 - slot,
+            40 => 45,
+            41..=42 => {
+                self.extra_equipment[slot - 41] = stack;
+                self.player_inventory_packets += 1;
+                return;
+            }
+            _ => return,
+        };
+        self.player_inventory_packets += 1;
+        self.write_player_slot(menu_slot, stack);
     }
 
     /// Apply CB 20 `container_set_data` to the currently open menu.
@@ -316,6 +387,7 @@ impl InventoryState {
 /// `36..=44` (hotbar); a container window orders it as `container + 0..=26`
 /// (main) then `container + 27..=35` (hotbar).
 fn window_player_slot(player_menu_slot: usize, w: &Window) -> Option<usize> {
+    if w.container_id == 0 { return (player_menu_slot < PLAYER_MENU_SLOTS).then_some(player_menu_slot); }
     let base = w.container_slots();
     match player_menu_slot {
         9..=35 => Some(base + (player_menu_slot - 9)),
@@ -374,9 +446,31 @@ pub fn decode_set_slot_checked(payload: &[u8]) -> Result<(u32,i32,i16,Option<Sta
     if payload.len() > component_core::MAX_WIRE_BYTES { return Err(Error::Limit); }
     let mut c=Cursor::new(payload,0);
     let container=c.varint()?; let state=c.varint()? as i32; let slot=c.i16()?;
+    if slot < 0 { return Err(Error::Invalid); }
     let mut off=c.pos; let stack=opt(read_stack_checked(payload,&mut off)?);
     if off != payload.len() { return Err(Error::Invalid); }
     Ok((container,state,slot,stack))
+}
+
+/// Standalone cursor packets address the currently active menu.
+pub fn decode_set_cursor_checked(payload: &[u8]) -> Result<Option<Stack>, component_core::Error> {
+    if payload.len() > component_core::MAX_WIRE_BYTES { return Err(component_core::Error::Limit); }
+    let mut off = 0;
+    let stack = opt(read_stack_checked(payload, &mut off)?);
+    if off != payload.len() { return Err(component_core::Error::Invalid); }
+    Ok(stack)
+}
+
+/// Player inventory packets use raw Inventory indices, not InventoryMenu indices.
+pub fn decode_set_player_inventory_checked(payload: &[u8]) -> Result<(usize, Option<Stack>), component_core::Error> {
+    if payload.len() > component_core::MAX_WIRE_BYTES { return Err(component_core::Error::Limit); }
+    let mut cursor = component_core::Cursor::new(payload, 0);
+    let slot = cursor.varint()? as usize;
+    if slot >= 43 { return Err(component_core::Error::Invalid); }
+    let mut off = cursor.pos;
+    let stack = opt(read_stack_checked(payload, &mut off)?);
+    if off != payload.len() { return Err(component_core::Error::Invalid); }
+    Ok((slot, stack))
 }
 
 /// CB 20 body → (container_id, property, value).

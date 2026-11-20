@@ -1,0 +1,228 @@
+[
+  {
+    "name": "empty",
+    "wire": "00",
+    "item_id": 0,
+    "count": 0,
+    "hashed_wire": "00",
+    "persistent": "<empty>",
+    "cursor_wire": "00",
+    "player_inventory_wire": "0900",
+    "hashes": {}
+  },
+  {
+    "name": "max_damage",
+    "wire": "010103000101027b0307",
+    "item_id": 1,
+    "count": 1,
+    "hashed_wire": "01010103015d50d71c0281946d2a039915c56e00",
+    "persistent": "{components:{\"minecraft:damage\":7,\"minecraft:max_damage\":123,\"minecraft:max_stack_size\":1},count:1,id:\"minecraft:stone\"}",
+    "cursor_wire": "010103000101027b0307",
+    "player_inventory_wire": "09010103000101027b0307",
+    "hashes": {
+      "1": 1565579036,
+      "2": -2120979158,
+      "3": -1726626450
+    }
+  },
+  {
+    "name": "item_name",
+    "wire": "01f9080100090a08000474657874000a42617365e4b8ade696870100066974616c69630100",
+    "item_id": 1145,
+    "count": 1,
+    "hashed_wire": "01f90801010988a021d500",
+    "persistent": "{components:{\"minecraft:item_name\":{italic:1b,text:\"Base中文\"}},count:1,id:\"minecraft:paper\"}",
+    "cursor_wire": "01f9080100090a08000474657874000a42617365e4b8ade696870100066974616c69630100",
+    "player_inventory_wire": "0901f9080100090a08000474657874000a42617365e4b8ade696870100066974616c69630100",
+    "hashes": {
+      "9": -2002771499
+    }
+  },
+  {
+    "name": "stored_enchantment",
+    "wire": "01f30a01002d012104",
+    "item_id": 1395,
+    "count": 1,
+    "hashed_wire": "01f30a01012d9297b5a700",
+    "persistent": "{components:{\"minecraft:stored_enchantments\":{\"minecraft:sharpness\":4}},count:1,id:\"minecraft:enchanted_book\"}",
+    "cursor_wire": "01f30a01002d012104",
+    "player_inventory_wire": "0901f30a01002d012104",
+    "hashes": {
+      "45": -1835551321
+    }
+  },
+  {
+    "name": "plain",
+    "wire": "019a080000",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a08010000",
+    "persistent": "{count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a080000",
+    "player_inventory_wire": "09019a080000",
+    "hashes": {}
+  },
+  {
+    "name": "damage_only",
+    "wire": "019a0801000378",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a08010103e3b6e41300",
+    "persistent": "{components:{\"minecraft:damage\":120},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a0801000378",
+    "player_inventory_wire": "09019a0801000378",
+    "hashes": {
+      "3": -474553325
+    }
+  },
+  {
+    "name": "repair_only",
+    "wire": "019a08010013ac02",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a080101137f17a94400",
+    "persistent": "{components:{\"minecraft:repair_cost\":300},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a08010013ac02",
+    "player_inventory_wire": "09019a08010013ac02",
+    "hashes": {
+      "19": 2132257092
+    }
+  },
+  {
+    "name": "legacy_safe",
+    "wire": "019a08030003780608000a526f7065eda0bdedb8801305",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a0801030622e3703e03e3b6e413132672e6ef00",
+    "persistent": "{components:{\"minecraft:custom_name\":\"Rope😀\",\"minecraft:damage\":120,\"minecraft:repair_cost\":5},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a08030003780608000a526f7065eda0bdedb8801305",
+    "player_inventory_wire": "09019a08030003780608000a526f7065eda0bdedb8801305",
+    "hashes": {
+      "3": -474553325,
+      "6": 585330750,
+      "19": 645064431
+    }
+  },
+  {
+    "name": "legacy",
+    "wire": "019a08030003780608000c526f7065c080eda0bdedb8801305",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a0801030690f0c1ec03e3b6e413132672e6ef00",
+    "persistent": "{components:{\"minecraft:custom_name\":\"Rope\\x00😀\",\"minecraft:damage\":120,\"minecraft:repair_cost\":5},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a08030003780608000c526f7065c080eda0bdedb8801305",
+    "player_inventory_wire": "09019a08030003780608000c526f7065c080eda0bdedb8801305",
+    "hashes": {
+      "3": -474553325,
+      "6": -1863269908,
+      "19": 645064431
+    }
+  },
+  {
+    "name": "custom_data",
+    "wire": "07010100000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c08000",
+    "item_id": 1,
+    "count": 7,
+    "hashed_wire": "0101070100e605117700",
+    "persistent": "{components:{\"minecraft:custom_data\":{longs:[L;-9223372036854775808L,42L],number:-57,text:\"中文😀\\x00\"}},count:7,id:\"minecraft:stone\"}",
+    "cursor_wire": "07010100000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c08000",
+    "player_inventory_wire": "0907010100000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c08000",
+    "hashes": {
+      "0": -435875465
+    }
+  },
+  {
+    "name": "lore",
+    "wire": "01f90801000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e64",
+    "item_id": 1145,
+    "count": 1,
+    "hashed_wire": "01f90801010b72065a6c00",
+    "persistent": "{components:{\"minecraft:lore\":[{bold:1b,text:\"第一行😀\"},\"second\"]},count:1,id:\"minecraft:paper\"}",
+    "cursor_wire": "01f90801000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e64",
+    "player_inventory_wire": "0901f90801000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e64",
+    "hashes": {
+      "11": 1913018988
+    }
+  },
+  {
+    "name": "enchantment",
+    "wire": "019a0801000d012105",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a0801010d66a963ef00",
+    "persistent": "{components:{\"minecraft:enchantments\":{\"minecraft:sharpness\":5}},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a0801000d012105",
+    "player_inventory_wire": "09019a0801000d012105",
+    "hashes": {
+      "13": 1722377199
+    }
+  },
+  {
+    "name": "potion",
+    "wire": "01f7090100350118000000",
+    "item_id": 1271,
+    "count": 1,
+    "hashed_wire": "01f709010135debffe7e00",
+    "persistent": "{components:{\"minecraft:potion_contents\":{potion:\"minecraft:healing\"}},count:1,id:\"minecraft:potion\"}",
+    "cursor_wire": "01f7090100350118000000",
+    "player_inventory_wire": "0901f7090100350118000000",
+    "hashes": {
+      "53": -557842818
+    }
+  },
+  {
+    "name": "potion_custom",
+    "wire": "01f70901003501180100ff00ff010001c80100010100010b45323334e88daff09f9880",
+    "item_id": 1271,
+    "count": 1,
+    "hashed_wire": "01f70901013564eb88d900",
+    "persistent": "{components:{\"minecraft:potion_contents\":{custom_color:16711935,custom_effects:[{amplifier:1b,duration:200,id:\"minecraft:speed\",show_icon:1b}],custom_name:\"E234药😀\",potion:\"minecraft:healing\"}},count:1,id:\"minecraft:potion\"}",
+    "cursor_wire": "01f70901003501180100ff00ff010001c80100010100010b45323334e88daff09f9880",
+    "player_inventory_wire": "0901f70901003501180100ff00ff010001c80100010100010b45323334e88daff09f9880",
+    "hashes": {
+      "53": 1693157593
+    }
+  },
+  {
+    "name": "removed",
+    "wire": "019a0800020313",
+    "item_id": 1050,
+    "count": 1,
+    "hashed_wire": "019a080100020313",
+    "persistent": "{components:{\"!minecraft:damage\":{},\"!minecraft:repair_cost\":{}},count:1,id:\"minecraft:diamond_sword\"}",
+    "cursor_wire": "019a0800020313",
+    "player_inventory_wire": "09019a0800020313",
+    "hashes": {}
+  },
+  {
+    "name": "overrides",
+    "wire": "0101030001010c0304",
+    "item_id": 1,
+    "count": 1,
+    "hashed_wire": "0101010304c574b4c8015d50d71c0cee8d827d00",
+    "persistent": "{components:{\"minecraft:max_stack_size\":1,\"minecraft:rarity\":\"epic\",\"minecraft:unbreakable\":{}},count:1,id:\"minecraft:stone\"}",
+    "cursor_wire": "0101030001010c0304",
+    "player_inventory_wire": "090101030001010c0304",
+    "hashes": {
+      "1": 1565579036,
+      "12": -292715907,
+      "4": -982207288
+    }
+  },
+  {
+    "name": "combined",
+    "wire": "07010401000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c080000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e640d012105011013",
+    "item_id": 1,
+    "count": 7,
+    "hashed_wire": "010107040d66a963ef0b72065a6c016971cc9900e60511770113",
+    "persistent": "{components:{\"!minecraft:repair_cost\":{},\"minecraft:custom_data\":{longs:[L;-9223372036854775808L,42L],number:-57,text:\"中文😀\\x00\"},\"minecraft:enchantments\":{\"minecraft:sharpness\":5},\"minecraft:lore\":[{bold:1b,text:\"第一行😀\"},\"second\"],\"minecraft:max_stack_size\":16},count:7,id:\"minecraft:stone\"}",
+    "cursor_wire": "07010401000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c080000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e640d012105011013",
+    "player_inventory_wire": "0907010401000a0300066e756d626572ffffffc70c00056c6f6e6773000000028000000000000000000000000000002a08000474657874000ee4b8ade69687eda0bdedb880c080000b020a08000474657874000fe7acace4b880e8a18ceda0bdedb880010004626f6c6401000800067365636f6e640d012105011013",
+    "hashes": {
+      "0": -435875465,
+      "11": 1913018988,
+      "13": 1722377199,
+      "1": 1769065625
+    }
+  }
+]

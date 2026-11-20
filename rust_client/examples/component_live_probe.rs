@@ -24,10 +24,12 @@ async fn main() {
     println!("{}", serde_json::json!({"event":"connected","name":"E234Patch"}));
     let started = Instant::now();
     let mut previous = String::new();
-    while started.elapsed() < Duration::from_secs(40) && !stop.load(Ordering::Relaxed) {
+    let seconds = std::env::var("MC_COMPONENT_PROBE_SECONDS").ok()
+        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(40).clamp(5, 120);
+    while started.elapsed() < Duration::from_secs(seconds) && !stop.load(Ordering::Relaxed) {
         {
             let inventory = session.inventory.lock().unwrap();
-            let fingerprint = format!("{:?}", inventory.player);
+            let fingerprint = format!("{:?}", *inventory);
             if fingerprint != previous {
                 previous = fingerprint;
                 let slots: Vec<_> = inventory.player.iter().enumerate().filter_map(|(slot, stack)| {
@@ -36,7 +38,10 @@ async fn main() {
                         "values":format!("{:?}",s.patch.added)}))
                 }).collect();
                 println!("{}", serde_json::json!({"event":"inventory","slots":slots,
-                    "content_packets":inventory.content_packets,"slot_packets":inventory.slot_packets}));
+                    "content_packets":inventory.content_packets,"slot_packets":inventory.slot_packets,
+                    "cursor_packets":inventory.cursor_packets,"player_inventory_packets":inventory.player_inventory_packets,
+                    "player_carried": inventory.player_carried.as_ref().map(|s| serde_json::json!({"item":s.item,"count":s.count,"values":format!("{:?}",s.patch)})),
+                    "player_state_id":inventory.player_state_id}));
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
