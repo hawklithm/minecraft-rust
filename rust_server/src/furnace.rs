@@ -90,6 +90,32 @@ pub fn recipe_for(kind: u8, input: u32) -> Option<&'static crate::crafting_data:
     })
 }
 
+pub fn recipe_experience(id: &str) -> f32 {
+    COOKING
+        .iter()
+        .find(|recipe| recipe.id == id)
+        .map(|recipe| recipe.experience)
+        .unwrap_or(0.0)
+}
+
+/// Vanilla `AbstractFurnaceBlockEntity.createExperience` for one RecipesUsed
+/// entry. Keep this per entry: Java performs the fractional roll and orb award
+/// before moving to the next recipe id.
+pub fn create_experience_points(
+    count: u32,
+    experience: f32,
+    mut next_float: impl FnMut() -> f32,
+) -> i32 {
+    let scaled = count as f32 * experience;
+    let whole = scaled.floor();
+    let mut points = whole as i32;
+    let fraction = scaled - whole;
+    if fraction != 0.0 && next_float() < fraction {
+        points += 1;
+    }
+    points
+}
+
 /// 26.3 `CookingFuel` 组件的燃烧时长（tick）。
 pub fn fuel_ticks(item: u32) -> Option<u32> {
     FUELS.iter().find(|(id, _)| *id == item).map(|(_, ticks)| *ticks)
@@ -124,6 +150,8 @@ pub struct FurnaceRuntime {
 pub struct FurnaceAward {
     /// Recipe ids handed to `player.awardRecipes` (`minecraft:*`).
     pub recipes: Vec<&'static str>,
+    /// Positive XP amounts awarded separately for each used recipe entry.
+    pub experience_awards: Vec<i32>,
     /// Experience points to spawn as orbs at the player's position.
     pub experience: i32,
 }
@@ -298,25 +326,22 @@ impl FurnaceRuntime {
         let mut award = FurnaceAward::default();
         let used = std::mem::take(&mut self.recipes_used);
         for (id, count) in used {
-            let experience = COOKING
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.experience)
-                .unwrap_or(0.0);
+            let experience = recipe_experience(id);
             award.recipes.push(id);
-            let scaled = count as f32 * experience;
-            let mut points = scaled.floor() as i32;
-            let fraction = scaled - scaled.floor();
-            if fraction != 0.0 && next_float() < fraction {
-                points += 1;
+            let points = create_experience_points(count, experience, &mut next_float);
+            if points > 0 {
+                award.experience_awards.push(points);
+                award.experience += points;
             }
-            award.experience += points;
         }
         // Legacy aggregated experience from a pre-R04.2d sidecar.
         if self.legacy_experience > 0.0 {
             let points = self.legacy_experience.floor() as i32;
             self.legacy_experience = 0.0;
-            award.experience += points;
+            if points > 0 {
+                award.experience_awards.push(points);
+                award.experience += points;
+            }
         }
         award
     }
@@ -683,6 +708,7 @@ mod tests {
         // createExperience: floor(1 * 0.7) = 0, frac 0.7 -> roll decides.
         let award = f.award_used_recipes(|| 0.5);
         assert_eq!(award.recipes, vec![recipe.id]);
+        assert_eq!(award.experience_awards, vec![1]);
         assert_eq!(award.experience, 1, "0.7 x 1 with a 0.5 roll rounds up");
         assert!(f.recipes_used.is_empty(), "vanilla clears recipesUsed");
         assert_eq!(f.award_used_recipes(|| 0.5).experience, 0, "never twice");
@@ -708,6 +734,27 @@ mod tests {
             f.tick();
         }
         assert_eq!(f.award_used_recipes(|| 0.5).experience, 2);
+    }
+
+    #[test]
+    fn used_recipe_experience_keeps_each_recipe_batch_separate() {
+        let mut f = FurnaceRuntime::new(SMELTING);
+        let ids = [
+            id("gold_ore"),
+            id("deepslate_gold_ore"),
+            id("nether_gold_ore"),
+        ];
+        for item in ids {
+            let recipe = recipe_for(SMELTING, item).expect("gold recipe");
+            assert_eq!(recipe.experience, 1.0);
+            f.recipes_used.insert(recipe.id, 1);
+        }
+
+        let award = f.award_used_recipes(|| panic!("whole XP has no fractional roll"));
+        assert_eq!(award.recipes.len(), 3);
+        assert_eq!(award.experience_awards, vec![1, 1, 1]);
+        assert_eq!(award.experience, 3);
+        assert!(f.recipes_used.is_empty());
     }
 
     #[test]

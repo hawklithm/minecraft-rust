@@ -2121,20 +2121,12 @@ impl BlockWorld {
             .unwrap_or(crate::inventory::Stack::EMPTY);
         let mut awarded_recipes = Vec::new();
         if output_after.count < output_before.count || output_after.item != output_before.item {
-            let mut rolls = Vec::with_capacity(8);
-            for _ in 0..8 {
-                rolls.push(self.next_orb_random() as f32 / u32::MAX as f32);
-            }
-            let mut it = rolls.into_iter();
-            let award = self
-                .furnaces
-                .get_mut(&fkey)
-                .map(|f| f.award_used_recipes(|| it.next().unwrap_or(0.5)))
-                .unwrap_or_default();
-            awarded_recipes = self.newly_known_recipe_ids(key, award.recipes);
-            if award.experience > 0 {
+            if let Some(mut runtime) = self.furnaces.remove(&fkey) {
                 let at = self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0));
-                self.award_experience_at(at, award.experience);
+                let used_recipes = self.settle_furnace_runtime(&mut runtime, at);
+                self.furnaces.insert(fkey, runtime);
+                self.furnaces_dirty = true;
+                awarded_recipes = self.newly_known_recipe_ids(key, used_recipes);
             }
         }
         let state_id = self
@@ -2158,6 +2150,37 @@ impl BlockWorld {
             prediction_ok,
             stale_state,
         })
+    }
+
+    /// `AbstractFurnaceBlockEntity#getRecipesToAwardAndPopExperience`.
+    /// Drain the pending map first, then perform each Java `createExperience`
+    /// and `ExperienceOrb.award` pair in sequence. This keeps recipe XP batches
+    /// separate and lets orb creation consume the world RNG before the next
+    /// recipe's fractional roll.
+    fn settle_furnace_runtime(
+        &mut self,
+        runtime: &mut crate::furnace::FurnaceRuntime,
+        at: (f64, f64, f64),
+    ) -> Vec<&'static str> {
+        let used = std::mem::take(&mut runtime.recipes_used);
+        let legacy_experience = std::mem::take(&mut runtime.legacy_experience);
+        let mut awarded_recipes = Vec::with_capacity(used.len());
+        for (id, count) in used {
+            awarded_recipes.push(id);
+            let points = crate::furnace::create_experience_points(
+                count,
+                crate::furnace::recipe_experience(id),
+                || self.next_orb_random() as f32 / u32::MAX as f32,
+            );
+            if points > 0 {
+                self.award_experience_at(at, points);
+            }
+        }
+        let legacy_points = legacy_experience.floor() as i32;
+        if legacy_points > 0 {
+            self.award_experience_at(at, legacy_points);
+        }
+        awarded_recipes
     }
 
     /// `AbstractFurnaceMenu` data slots: `[lit_time, lit_duration, progress,
@@ -6094,10 +6117,7 @@ impl BlockWorld {
         let at = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
         // Vanilla `AbstractFurnaceBlockEntity.preRemoveSideEffects` pops the
         // pending `RecipesUsed` experience when the block entity is removed.
-        let award = runtime.award_used_recipes(|| self.next_orb_random() as f32 / u32::MAX as f32);
-        if award.experience > 0 {
-            self.award_experience_at(at, award.experience);
-        }
+        self.settle_furnace_runtime(&mut runtime, at);
         for stack in [runtime.input, runtime.fuel, runtime.output] {
             let Some(item) = stack.item else { continue };
             if stack.count == 0 {
@@ -7918,6 +7938,62 @@ mod tests {
             assert_eq!(rt.burn_time, 321);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r042d_distinct_recipe_experience_keeps_orb_awards_separate() {
+        let player = 7351;
+        let pos = (31, 62, 9);
+        let gold_ore = pm_item("gold_ore");
+        let deepslate_gold_ore = pm_item("deepslate_gold_ore");
+        let nether_gold_ore = pm_item("nether_gold_ore");
+        let gold_ingot = pm_item("gold_ingot");
+        let gold_recipe = crate::furnace::recipe_for(crate::furnace::SMELTING, gold_ore)
+            .expect("gold ore smelting recipe");
+        let deepslate_recipe =
+            crate::furnace::recipe_for(crate::furnace::SMELTING, deepslate_gold_ore)
+                .expect("deepslate gold ore smelting recipe");
+        let nether_recipe =
+            crate::furnace::recipe_for(crate::furnace::SMELTING, nether_gold_ore)
+                .expect("nether gold ore smelting recipe");
+        assert_eq!(gold_recipe.result, gold_ingot);
+        assert_eq!(deepslate_recipe.result, gold_ingot);
+        assert_eq!(nether_recipe.result, gold_ingot);
+        assert_eq!(
+            (gold_recipe.experience, deepslate_recipe.experience, nether_recipe.experience),
+            (1.0, 1.0, 1.0),
+        );
+
+        let mut world = BlockWorld::new(7351);
+        world.open_container(player, pos, crate::containers::MenuKind::Furnace);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.output = crate::inventory::Stack::of(gold_ingot, 3);
+        runtime.recipes_used.insert(gold_recipe.id, 1);
+        runtime.recipes_used.insert(deepslate_recipe.id, 1);
+        runtime.recipes_used.insert(nether_recipe.id, 1);
+        world
+            .furnaces
+            .insert(crate::furnace::FurnaceKey::new(pos), runtime);
+
+        let click = furnace_click(
+            &world,
+            player,
+            crate::furnace::SLOT_OUTPUT,
+            0,
+            crate::containers::INPUT_PICKUP,
+        );
+        let outcome = world.click_furnace(player, &click).expect("valid result take");
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(gold_ingot, 3));
+
+        let mut values = world.xp_orbs.values().map(|orb| orb.value).collect::<Vec<_>>();
+        values.sort_unstable();
+        assert!(!values.is_empty(), "each recipe should award XP");
+        assert!(values.iter().all(|value| *value == 1), "per-recipe awards must remain 1 XP orbs: {values:?}");
+        assert_eq!(
+            world.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>(),
+            3,
+            "one result take awards each recipe exactly once",
+        );
     }
 
     #[test]
