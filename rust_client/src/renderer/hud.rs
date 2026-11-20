@@ -468,8 +468,8 @@ impl Default for HudState {
     }
 }
 
-/// 5×7 glyphs, one bit per pixel (bit 4 = leftmost column). Lowercase maps
-/// to uppercase; unknown characters render as a blank cell.
+/// Legacy resource-missing fallback only. The normal text path uses the local
+/// 26.3 bitmap/unihex cache with distinct case and Unicode glyph advances.
 const GLYPHS: &[(char, [u8; 7])] = &[
     (' ', [0, 0, 0, 0, 0, 0, 0]),
     ('A', [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),
@@ -533,8 +533,11 @@ pub fn glyph_for(c: char) -> [u8; 7] {
 }
 
 /// Width of one character at `scale` pixels per font pixel.
-pub const fn text_width(len: usize, scale: f32) -> f32 {
-    len as f32 * 6.0 * scale
+pub fn text_width(text: &str, scale: f32) -> f32 {
+    if let Some(font) = super::font::global() {
+        return font.width(text) * scale;
+    }
+    text.lines().map(|line| line.chars().count()).max().unwrap_or(0) as f32 * 6.0 * scale
 }
 
 fn push_text(
@@ -547,18 +550,40 @@ fn push_text(
     width: u32,
     height: u32,
 ) {
-    for (ci, c) in text.chars().enumerate() {
-        let bits = glyph_for(c);
-        let ox = x + ci as f32 * 6.0 * scale;
+    let font = super::font::global();
+    let (mut ox, mut oy) = (x, y);
+    for c in text.chars() {
+        if c == '\n' { ox = x; oy += 9.0 * scale; continue; }
+        if c == '\r' { continue; }
+        if let Some(glyph) = font.and_then(|font| font.glyph(c)) {
+            let pixel = glyph.pixel_scale * scale;
+            for (row, bits) in glyph.rows.iter().enumerate() {
+                let mut col = 0;
+                while col < glyph.width {
+                    if bits & (1u32 << col) == 0 { col += 1; continue; }
+                    let start = col;
+                    while col < glyph.width && bits & (1u32 << col) != 0 { col += 1; }
+                    let py = oy + glyph.top * scale + row as f32 * pixel;
+                    push_quad(out, ox + start as f32 * pixel, py,
+                              ox + col as f32 * pixel, py + pixel, color, width, height);
+                }
+            }
+            ox += glyph.advance * scale;
+            continue;
+        }
+        let mut bits = glyph_for(c);
+        // Missing Unicode must remain visible instead of becoming blank text.
+        if c != ' ' && bits == [0; 7] { bits = [31, 17, 17, 17, 17, 17, 31]; }
         for (row, byte) in bits.iter().enumerate() {
             for col in 0..5 {
                 if byte & (1 << (4 - col)) != 0 {
                     let px = ox + col as f32 * scale;
-                    let py = y + row as f32 * scale;
+                    let py = oy + row as f32 * scale;
                     push_quad(out, px, py, px + scale, py + scale, color, width, height);
                 }
             }
         }
+        ox += 6.0 * scale;
     }
 }
 
@@ -653,14 +678,14 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     let chat_base = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 44.0;
     for (i, line) in state.chat_lines.iter().rev().skip(state.chat_scroll).take(8).enumerate() {
         let y = chat_base - (i + 1) as f32 * 14.0;
-        push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(line.len(), 1.5) + 8.0, y + 12.0,
+        push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(line, 1.5) + 8.0, y + 12.0,
                   [0.0, 0.0, 0.0, 0.5], w, h);
         push_text(&mut out, 8.0, y, line, 1.5, white, w, h);
     }
     if state.chat_open {
         for (i, suggestion) in state.chat_suggestions.iter().take(5).enumerate() {
             let y = h as f32 - 32.0 - (i as f32 + 1.0) * 14.0;
-            push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(suggestion.len(), 1.5) + 8.0, y + 12.0,
+            push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(suggestion, 1.5) + 8.0, y + 12.0,
                       [0.0, 0.0, 0.0, 0.72], w, h);
             push_text(&mut out, 8.0, y, suggestion, 1.5, white, w, h);
         }
@@ -786,7 +811,7 @@ fn draw_slot(
             push_quad(out, x0 + pad, y0 + pad, x1 - pad, y1 - pad, item_color(item), w, h);
             if count > 1 {
                 let label = format!("{}", count);
-                let tw = text_width(label.len(), 1.5);
+                let tw = text_width(&label, 1.5);
                 push_quad(out, x1 - tw - 4.0, y1 - 14.0, x1 - 1.0, y1 - 1.0,
                           [0.0, 0.0, 0.0, 0.6], w, h);
                 push_text(out, x1 - tw - 3.0, y1 - 13.0, &label, 1.5,
@@ -1005,19 +1030,27 @@ mod tests {
         assert_eq!(glyph_for('A'), glyph_for('a'));
         assert_eq!(glyph_for('A')[3], 0x1F);
         assert_eq!(glyph_for(' '), [0u8; 7]);
-        assert_eq!(text_width(4, 2.0), 48.0);
+        assert_eq!(text_width("abcd", 2.0), 48.0);
         // unknown chars are blank but still advance the cursor
         assert_eq!(glyph_for('@'), [0u8; 7]);
     }
 
     #[test]
-    fn text_emits_one_quad_per_lit_pixel() {
+    fn text_geometry_preserves_the_source_glyph_pixel_area() {
         let mut out = (Vec::new(), Vec::new());
-        let bits = glyph_for('I');
-        let lit: usize = bits.iter().map(|b| b.count_ones() as usize).sum();
+        let area = if let Some(glyph) = super::super::font::global().and_then(|font| font.glyph('I')) {
+            glyph.rows.iter().map(|row| row.count_ones()).sum::<u32>() as f32
+                * glyph.pixel_scale * glyph.pixel_scale * 4.0
+        } else {
+            glyph_for('I').iter().map(|row| row.count_ones()).sum::<u32>() as f32 * 4.0
+        };
         push_text(&mut out, 0.0, 0.0, "I", 2.0, [1.0; 4], 800, 600);
-        assert_eq!(out.0.len(), lit * 4);
-        assert_eq!(out.1.len(), lit * 6);
+        let actual: f32 = out.0.chunks_exact(4).map(|quad| {
+            ((quad[2].pos[0] - quad[0].pos[0]) * 400.0
+                * (quad[2].pos[1] - quad[0].pos[1]) * 300.0).abs()
+        }).sum();
+        assert!((actual - area).abs() < 0.01, "glyph pixel area {actual} != {area}");
+        assert_eq!(out.1.len(), out.0.len() / 4 * 6);
     }
 
     #[test]

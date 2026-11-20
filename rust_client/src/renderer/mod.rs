@@ -13,6 +13,7 @@ pub mod shapes;
 pub mod skip;
 pub mod frame;
 pub mod hud;
+pub mod font;
 pub mod screens;
 pub mod options;
 pub mod servers;
