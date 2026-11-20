@@ -1123,7 +1123,7 @@ async fn configuration_stage(
                     &mut view_center,
                     &mut chunk_generation,
                 )
-                .await;
+                .await?;
                 // E65: `saveEverything` — autosave dirty chunks every 5 min of
                 // wall clock (vanilla autosavePeriod = 6000 ticks).
                 {
@@ -3025,20 +3025,15 @@ async fn sync_chunk_view(
     sent: &mut std::collections::BTreeSet<(i32, i32)>,
     center: &mut Option<(i32, i32)>,
     generation: &mut Option<ChunkGenerationTask>,
-) {
+) -> Result<(), std::io::Error> {
     use crate::chunk_streaming as cs;
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT,
     };
-    // A view transition must not stop this connection from processing input.
-    // Keep at most one finite CPU job per connection; do not queue a new job
-    // every tick or on every intervening teleport. Completed chunks may enter
-    // the cache, but only the player's CURRENT view is ever sent/published.
-    if generation.as_ref().is_some_and(|job| !job.is_finished()) {
-        return;
-    }
-    if let Some(job) = generation.take() {
-        let generated = job.await.expect("chunk generation task panicked");
+    // Collect only completed work, then sample the CURRENT position. Pending
+    // generation must not delay pruning the logical view's departed chunks.
+    if generation.as_ref().is_some_and(|job| job.is_finished()) {
+        let generated = generation.take().unwrap().await.map_err(std::io::Error::other)?;
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         for (cx, cz, chunk) in generated {
             world.insert_generated_chunk_if_missing(cx, cz, chunk);
@@ -3048,15 +3043,34 @@ async fn sync_chunk_view(
         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.players.get(&player_key).copied()
     };
-    let Some(pos) = pos else { return };
+    let Some(pos) = pos else { return Ok(()) };
     let new_center = cs::chunk_center_of(pos);
-    if *center == Some(new_center) {
-        return;
-    }
     let sync_started = std::time::Instant::now();
-    let mut write_failures = 0usize;
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
     let (add, remove) = cs::diff(sent, &next);
+    let old_center = *center;
+    let center_changed = *center != Some(new_center);
+    if center_changed || !remove.is_empty() {
+        sent.retain(|chunk| next.contains(chunk));
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        // ChunkMap.isChunkTracked = current view AND not pending delivery.
+        // The retained intersection satisfies both, without admitting new chunks.
+        world.set_player_tracked_chunks(player_key, sent);
+    }
+    if center_changed {
+        conn.write_packet_plain(cs::ID_SET_CHUNK_CACHE_CENTER,
+            &cs::encode_set_chunk_cache_center(new_center)).await?;
+        *center = Some(new_center);
+    }
+    for key in &remove {
+        conn.write_packet_plain(cs::ID_FORGET_LEVEL_CHUNK,
+            &cs::encode_forget_level_chunk(*key)).await?;
+    }
+    // Retained chunks stay usable while CPU work is held; entering chunks
+    // remain pending. A center match alone does not imply a complete batch.
+    if generation.is_some() || (add.is_empty() && !center_changed && remove.is_empty()) {
+        return Ok(());
+    }
     let cold: Vec<_> = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         add.iter().filter_map(|&(cx, cz)| {
@@ -3085,23 +3099,12 @@ async fn sync_chunk_view(
             generated.sort_by_key(|(cx, cz, _)| (*cx, *cz));
             generated
         }));
-        return;
+        return Ok(());
     }
     e153_trace(
         "chunk_sync_begin",
-        format!("player={} old_center={:?} new_center={:?} pending_add={} leaving={} sent_before={}", player_key, *center, new_center, add.len(), remove.len(), sent.len()),
+        format!("player={} old_center={:?} new_center={:?} pending_add={} leaving={} sent_before={}", player_key, old_center, new_center, add.len(), remove.len(), sent.len()),
     );
-    if conn
-        .write_packet_plain(
-            cs::ID_SET_CHUNK_CACHE_CENTER,
-            &cs::encode_set_chunk_cache_center(new_center),
-        )
-        .await
-        .is_err()
-    {
-        write_failures += 1;
-    }
-
     if !add.is_empty() {
         // All required chunks are ready. Build and publish the batch only now.
         let payloads: Vec<Vec<u8>> = {
@@ -3110,52 +3113,22 @@ async fn sync_chunk_view(
                 .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
                 .collect()
         };
-        if conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await.is_err() {
-            write_failures += 1;
-        }
+        conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
         for payload in &payloads {
-            if conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await.is_err() {
-                write_failures += 1;
-            }
+            conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await?;
         }
-        if conn
-            .write_packet_plain(
-                ID_CHUNK_BATCH_FINISHED,
-                &cs::encode_chunk_batch_finished(payloads.len()),
-            )
-            .await
-            .is_err()
-        {
-            write_failures += 1;
-        }
+        conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED,
+            &cs::encode_chunk_batch_finished(payloads.len())).await?;
         // E139: biome data for the chunks that just entered the view.
         let biomes = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             chunks_biomes_payload(&mut world, &add)
         };
-        if conn
-            .write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
-            .await
-            .is_err()
-        {
-            write_failures += 1;
-        }
-    }
-    for key in &remove {
-        if conn
-            .write_packet_plain(
-                cs::ID_FORGET_LEVEL_CHUNK,
-                &cs::encode_forget_level_chunk(*key),
-            )
-            .await
-            .is_err()
-        {
-            write_failures += 1;
-        }
+        conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes).await?;
     }
     *sent = next;
-    // E156: publish membership only after the chunk batch/forget writes finish,
-    // matching `isChunkTracked`'s exclusion of chunks still pending delivery.
+    // Entering membership is published only after successful delivery. Departed
+    // chunks were already pruned before any generation wait or socket writes.
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.set_player_tracked_chunks(player_key, sent);
@@ -3163,8 +3136,9 @@ async fn sync_chunk_view(
     *center = Some(new_center);
     e153_trace(
         "chunk_watchers_published",
-        format!("player={} center=({}, {}) tracked={} pending_add=0 leaving={} write_failures={} elapsed_ms={}", player_key, new_center.0, new_center.1, sent.len(), remove.len(), write_failures, sync_started.elapsed().as_millis()),
+        format!("player={} center=({}, {}) tracked={} pending_add=0 leaving={} write_failures=0 elapsed_ms={}", player_key, new_center.0, new_center.1, sent.len(), remove.len(), sync_started.elapsed().as_millis()),
     );
+    Ok(())
 }
 
 async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
@@ -7412,7 +7386,7 @@ mod r07_chunk_generation_tests {
         let mut center = Some((0, 0));
         tokio::time::timeout(std::time::Duration::from_millis(50),
             sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
-            .await.expect("view synchronization waited for the held generation job");
+            .await.expect("view synchronization waited for the held generation job").unwrap();
         assert!(job.as_ref().is_some_and(|job| !job.is_finished()));
         let mut frame = Vec::new();
         crate::protocol::write_varint(&mut frame, 2);
@@ -7427,6 +7401,71 @@ mod r07_chunk_generation_tests {
     }
 
     #[tokio::test]
+    async fn r08_pending_view_prunes_leaving_chunks_before_generation_finishes() {
+        let (client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        let desired = crate::chunk_streaming::view_for((3, 0), crate::chunk_streaming::VIEW_RADIUS);
+        let retained = sent.intersection(&desired).copied().collect::<std::collections::BTreeSet<_>>();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.set_player_tracked_chunks(1, &sent);
+            world.players.insert(1, (60.5, 64.0, 8.5));
+            assert!(world.entity_visible_to(1, (12.0, 62.0, 8.0), 128.0));
+        }
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async move {
+            let _ = held.await;
+            Vec::new()
+        }));
+        let mut center = Some((0, 0));
+        tokio::time::timeout(std::time::Duration::from_millis(50),
+            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
+            .await.expect("leaving-view cleanup waited for generation").unwrap();
+        {
+            let world = state.world.lock().unwrap();
+            assert!(!world.entity_visible_to(1, (12.0, 62.0, 8.0), 128.0),
+                "old chunk0 remained visible during held cold generation");
+            assert!(!world.entity_visible_to(1, (62.0, 62.0, 8.0), 128.0),
+                "new chunk3 must remain untracked until its batch is sent");
+            assert_eq!(world.player_tracked_chunks.get(&1), Some(&retained));
+        }
+        assert_eq!(sent, retained);
+        assert_eq!(center, Some((3, 0)));
+        assert!(job.as_ref().is_some_and(|job| !job.is_finished()));
+        let mut observer = GameConnection::new(client, 0);
+        let center_packet = observer.read_packet_plain().await.unwrap().unwrap();
+        assert_eq!(center_packet, (crate::chunk_streaming::ID_SET_CHUNK_CACHE_CENTER,
+            crate::chunk_streaming::encode_set_chunk_cache_center((3,0))));
+        for _ in 0..15 {
+            let packet = observer.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet.0, crate::chunk_streaming::ID_FORGET_LEVEL_CHUNK);
+        }
+        release.send(()).unwrap();
+        job.take().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r08_failed_view_write_does_not_admit_unsent_chunks() {
+        let (_client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        {
+            let mut world = state.world.lock().unwrap();
+            world.set_player_tracked_chunks(1, &sent);
+            world.players.insert(1, (60.5, 64.0, 8.5));
+        }
+        conn.stream.shutdown().await.unwrap();
+        let mut center = Some((0,0));
+        let mut job = None;
+        assert!(sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await.is_err());
+        let world = state.world.lock().unwrap();
+        assert!(!world.entity_visible_to(1, (62.0,62.0,8.0),128.0));
+        assert!(!world.entity_visible_to(1, (12.0,62.0,8.0),128.0));
+        assert!(job.is_none());
+    }
+
+    #[tokio::test]
     async fn r07_completed_obsolete_generation_does_not_publish_an_old_view() {
         let (client, mut conn) = socket_pair().await;
         let state = isolated_state();
@@ -7435,7 +7474,7 @@ mod r07_chunk_generation_tests {
         let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
         let expected = sent.clone();
         let mut center = Some((0, 0));
-        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await;
+        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await.unwrap();
         assert!(job.is_none());
         assert_eq!(center, Some((0, 0)));
         assert_eq!(sent, expected);
