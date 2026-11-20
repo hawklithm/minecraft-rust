@@ -8,7 +8,8 @@ pub mod hash_ops;
 pub mod value_hash;
 pub mod checked_output;
 pub mod prototypes;
-pub use checked_output::{encoded_stack_len, write_nbt_checked, write_stack_checked, CheckedWireStack};
+pub use checked_output::{encoded_stack_len, write_nbt_checked, write_nbt_file_checked,
+    write_named_nbt_file_checked, write_stack_checked, CheckedWireStack};
 use component_ids::*;
 pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
 pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
@@ -22,6 +23,9 @@ pub enum Tag {
     Compound(BTreeMap<Vec<u16>, Tag>), Ints(Vec<i32>), Longs(Vec<i64>),
 }
 impl Tag {
+    /// Canonical ListTag element type. Compound encoding also carries mixed
+    /// logical elements through the native single-empty-key wrapper format.
+    pub fn list(values: Vec<Tag>) -> Self { Self::List(list_kind(&values), values) }
     pub fn kind(&self) -> u8 {
         match self { Self::Byte(_) => 1, Self::Short(_) => 2, Self::Int(_) => 3,
             Self::Long(_) => 4, Self::Float(_) => 5, Self::Double(_) => 6,
@@ -30,6 +34,17 @@ impl Tag {
     }
     pub fn literal(text: &str) -> Self { Self::String(text.encode_utf16().collect()) }
 }
+
+pub(crate) fn list_kind(values: &[Tag]) -> u8 {
+    let Some(first) = values.first() else { return 0 };
+    let kind = first.kind();
+    if values.iter().all(|value| value.kind() == kind) { kind } else { 10 }
+}
+pub(crate) fn needs_list_wrapper(value: &Tag) -> bool {
+    match value { Tag::Compound(fields) => fields.len() == 1 && fields.contains_key(&Vec::new()), _ => true }
+}
+pub(crate) fn nbt_float_bits(bits: u32) -> u32 { if bits == 0x8000_0000 { 0 } else { bits } }
+pub(crate) fn nbt_double_bits(bits: u64) -> u64 { if bits == 0x8000_0000_0000_0000 { 0 } else { bits } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -146,14 +161,26 @@ impl<'a> Cursor<'a> {
         Ok(match kind {
             1 => Tag::Byte(self.byte()? as i8), 2 => Tag::Short(self.i16()?),
             3 => Tag::Int(self.i32()?), 4 => Tag::Long(self.i64()?),
-            5 => Tag::Float(self.i32()? as u32), 6 => Tag::Double(self.i64()? as u64),
+            5 => Tag::Float(nbt_float_bits(self.i32()? as u32)),
+            6 => Tag::Double(nbt_double_bits(self.i64()? as u64)),
             7 => { let n = self.length(1)?; Tag::Bytes(self.take(n)?.to_vec()) },
             8 => Tag::String(self.mutf8()?),
             9 => { let ty = self.byte()?; let n = self.length(1)?;
                 if ty > 12 || (ty == 0 && n != 0) { return Err(Error::Invalid); }
                 let mut values = Vec::new();
-                for _ in 0..n { values.push(self.tag(ty, depth+1)?); }
-                Tag::List(ty, values)
+                for _ in 0..n {
+                    let value = self.tag(ty, depth+1)?;
+                    // Unwrap once, only for a compound-list entry. An actual
+                    // singleton-empty-key compound is wrapped an extra level.
+                    let value = if ty == 10 {
+                        match value {
+                            Tag::Compound(mut fields) if fields.len() == 1 && fields.contains_key(&Vec::new()) => fields.remove(&Vec::new()).unwrap(),
+                            other => other,
+                        }
+                    } else { value };
+                    values.push(value);
+                }
+                Tag::list(values)
             },
             10 => { let mut fields = BTreeMap::new();
                 loop { let ty = self.byte()?; if ty == 0 { break; }
@@ -259,14 +286,51 @@ fn mutf8(out: &mut Vec<u8>, value: &[u16]) {
 }
 pub fn write_nbt(out: &mut Vec<u8>, tag: &Tag) { out.push(tag.kind()); tag_payload(out, tag); }
 fn tag_payload(out: &mut Vec<u8>, tag: &Tag) {
+    tag_payload_mode(out, tag, false);
+}
+pub(crate) fn write_nbt_file(out: &mut Vec<u8>, tag: &Tag) {
+    out.push(tag.kind()); tag_payload_mode(out, tag, true);
+}
+pub(crate) fn write_named_nbt_file(out: &mut Vec<u8>, name: &[u16], tag: &Tag) {
+    out.push(tag.kind()); mutf8(out, name); tag_payload_mode(out, tag, true);
+}
+/// Bounded owned named-root reader; preserves every Java UTF-16 name unit.
+/// Existing legacy world/NBT facade integration remains a separate migration.
+pub fn read_named_nbt(buf: &[u8], off: &mut usize) -> Result<(Vec<u16>, Tag), Error> {
+    let mut cursor = Cursor::new(buf, *off);
+    if cursor.remaining() > MAX_WIRE_BYTES { return Err(Error::Limit); }
+    if cursor.byte()? != 10 { return Err(Error::Invalid); }
+    let name = cursor.mutf8()?;
+    let value = cursor.tag(10, 0)?;
+    *off = cursor.pos;
+    Ok((name, value))
+}
+fn tag_payload_mode(out: &mut Vec<u8>, tag: &Tag, file: bool) {
     match tag {
         Tag::Byte(n) => out.push(*n as u8), Tag::Short(n) => out.extend(n.to_be_bytes()),
         Tag::Int(n) => out.extend(n.to_be_bytes()), Tag::Long(n) => out.extend(n.to_be_bytes()),
-        Tag::Float(n) => out.extend(n.to_be_bytes()), Tag::Double(n) => out.extend(n.to_be_bytes()),
+        Tag::Float(n) => {
+            let bits = nbt_float_bits(*n);
+            let bits = if file && f32::from_bits(bits).is_nan() { 0x7fc0_0000 } else { bits };
+            out.extend(bits.to_be_bytes());
+        },
+        Tag::Double(n) => {
+            let bits = nbt_double_bits(*n);
+            let bits = if file && f64::from_bits(bits).is_nan() { 0x7ff8_0000_0000_0000 } else { bits };
+            out.extend(bits.to_be_bytes());
+        },
         Tag::String(s) => mutf8(out,s),
         Tag::Bytes(v) => { out.extend((v.len() as i32).to_be_bytes()); out.extend(v); },
-        Tag::List(ty,v) => { out.push(*ty); out.extend((v.len() as i32).to_be_bytes()); for x in v { tag_payload(out,x); } },
-        Tag::Compound(v) => { for (key,value) in v { out.push(value.kind()); mutf8(out,key); tag_payload(out,value); } out.push(0); },
+        Tag::List(_,v) => {
+            let kind = list_kind(v); out.push(kind); out.extend((v.len() as i32).to_be_bytes());
+            for value in v {
+                if kind == 10 && needs_list_wrapper(value) {
+                    out.push(value.kind()); mutf8(out, &[]);
+                    tag_payload_mode(out, value, file); out.push(0);
+                } else { tag_payload_mode(out, value, file); }
+            }
+        },
+        Tag::Compound(v) => { for (key,value) in v { out.push(value.kind()); mutf8(out,key); tag_payload_mode(out,value,file); } out.push(0); },
         Tag::Ints(v) => { out.extend((v.len() as i32).to_be_bytes()); for n in v { out.extend(n.to_be_bytes()); } },
         Tag::Longs(v) => { out.extend((v.len() as i32).to_be_bytes()); for n in v { out.extend(n.to_be_bytes()); } },
     }

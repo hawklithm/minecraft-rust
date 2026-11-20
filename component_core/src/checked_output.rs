@@ -48,9 +48,15 @@ impl Size {
                 if *kind > 12 || (*kind == 0 && !values.is_empty()) { return Err(Error::Invalid); }
                 if values.len() > MAX_NBT_NODES { return Err(Error::Limit); }
                 self.add(5)?;
+                let encoded_kind = crate::list_kind(values);
                 for value in values {
-                    if value.kind() != *kind { return Err(Error::Invalid); }
-                    self.payload(value, depth + 1)?;
+                    if *kind != 10 && value.kind() != *kind { return Err(Error::Invalid); }
+                    if encoded_kind == 10 && crate::needs_list_wrapper(value) {
+                        self.nodes += 1;
+                        if depth + 1 > MAX_NBT_DEPTH || self.nodes > MAX_NBT_NODES { return Err(Error::Limit); }
+                        self.add(1)?; self.text(&[])?;
+                        self.payload(value, depth + 2)?; self.add(1)?;
+                    } else { self.payload(value, depth + 1)?; }
                 }
                 Ok(())
             }
@@ -148,6 +154,17 @@ pub fn write_stack_checked(out: &mut Vec<u8>, stack: &WireStack, item_count: u32
 pub fn write_nbt_checked(out: &mut Vec<u8>, value: &Tag) -> Result<(), Error> {
     let mut size = Size::default(); size.nbt(value)?;
     append(out, size.bytes, |out| crate::write_nbt(out, value))
+}
+/// Java DataOutputStream file semantics canonicalize NaN payload bits; Netty's
+/// network DataOutput preserves them. Framing/resource validation is shared.
+pub fn write_nbt_file_checked(out: &mut Vec<u8>, value: &Tag) -> Result<(), Error> {
+    let mut size = Size::default(); size.nbt(value)?;
+    append(out, size.bytes, |out| crate::write_nbt_file(out, value))
+}
+pub fn write_named_nbt_file_checked(out: &mut Vec<u8>, name: &[u16], root: &Tag) -> Result<(), Error> {
+    if !matches!(root, Tag::Compound(_)) { return Err(Error::Invalid); }
+    let mut size = Size::default(); size.add(1)?; size.text(name)?; size.payload(root, 0)?;
+    append(out, size.bytes, |out| crate::write_named_nbt_file(out, name, root))
 }
 
 /// Immutable owned wire shape, suitable for sharing through Arc. Validation is

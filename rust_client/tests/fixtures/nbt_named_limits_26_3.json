@@ -1,0 +1,23 @@
+[
+  {
+    "name": "nul_32767",
+    "units": 32767,
+    "accepted": true,
+    "encoded_bytes": 65538,
+    "decoded_units": 32767
+  },
+  {
+    "name": "nul_32768",
+    "units": 32768,
+    "accepted": false,
+    "error": "java.io.UTFDataFormatException: encoded string (\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000...\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000) too long: 65536 bytes"
+  },
+  {
+    "name": "unpaired_root",
+    "units": 3,
+    "accepted": true,
+    "encoded_bytes": 12,
+    "wire": "0a0008eda080c080edb08000",
+    "decoded_units": 3
+  }
+]

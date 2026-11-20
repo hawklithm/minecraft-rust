@@ -68,14 +68,14 @@ impl Budget {
             Tag::Short(v) => primitive(7, &v.to_le_bytes()),
             Tag::Int(v) => int(*v),
             Tag::Long(v) => primitive(9, &v.to_le_bytes()),
-            Tag::Float(v) => primitive(10, &v.to_le_bytes()),
-            Tag::Double(v) => primitive(11, &v.to_le_bytes()),
+            Tag::Float(v) => primitive(10, &crate::nbt_float_bits(*v).to_le_bytes()),
+            Tag::Double(v) => primitive(11, &crate::nbt_double_bits(*v).to_le_bytes()),
             Tag::String(v) => { self.text(v)?; string(v) },
             Tag::Bytes(v) => { self.array(v.len(), 1)?; let mut h = Hasher::new(14); h.bytes(v); h.bytes(&[15]); h.finish() },
             Tag::Ints(v) => { self.array(v.len(), 4)?; let mut h = Hasher::new(16); for n in v { h.bytes(&n.to_le_bytes()); } h.bytes(&[17]); h.finish() },
             Tag::Longs(v) => { self.array(v.len(), 8)?; let mut h = Hasher::new(18); for n in v { h.bytes(&n.to_le_bytes()); } h.bytes(&[19]); h.finish() },
             Tag::List(kind, values) => {
-                if *kind > 12 || (*kind == 0 && !values.is_empty()) || values.iter().any(|v| v.kind() != *kind) { return Err(Error::Invalid); }
+                if *kind > 12 || (*kind == 0 && !values.is_empty()) || (*kind != 10 && values.iter().any(|v| v.kind() != *kind)) { return Err(Error::Invalid); }
                 if values.len() > MAX_NBT_NODES { return Err(Error::Limit); }
                 let mut hashes = Vec::with_capacity(values.len());
                 for value in values { hashes.push(self.tag(value, depth + 1)?); }
