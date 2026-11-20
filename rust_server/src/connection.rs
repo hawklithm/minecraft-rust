@@ -3013,8 +3013,33 @@ async fn configuration_stage(
 /// P2 (E64): `ChunkMap.move(ServerPlayer)` → `applyChunkTrackingView`.
 /// Streams the chunks entering the player's 5×5 view (one vanilla chunk batch)
 /// and emits `forget_level_chunk` for those leaving it. Runs from the 20 TPS
-/// tick, but returns immediately unless the player's chunk centre changed.
-type ChunkGenerationTask = tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>;
+/// tick without waiting for cold generation, and completes pending batches even
+/// when the player's chunk centre has not changed.
+struct ChunkGenerationTask {
+    handle: tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>,
+    cold: std::collections::BTreeSet<(i32, i32)>,
+}
+impl ChunkGenerationTask {
+    fn new(cold: impl IntoIterator<Item = (i32, i32)>,
+        handle: tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>) -> Self {
+        Self { handle, cold: cold.into_iter().collect() }
+    }
+    fn is_finished(&self) -> bool { self.handle.is_finished() }
+}
+impl std::future::Future for ChunkGenerationTask {
+    type Output = Result<Vec<(i32, i32, crate::worldgen::WorldChunk)>, tokio::task::JoinError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>)
+        -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.handle).poll(cx)
+    }
+}
+impl Drop for ChunkGenerationTask {
+    fn drop(&mut self) {
+        // JoinSet drops cancel its async children. Blocking closures already in
+        // flight remain bounded by the permits THEY own until real completion.
+        self.handle.abort();
+    }
+}
 // Bound CPU work across ALL connections, including a task whose owner leaves.
 static VIEW_GENERATION_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -3043,7 +3068,7 @@ async fn sync_chunk_view(
         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.players.get(&player_key).copied()
     };
-    let Some(pos) = pos else { return Ok(()) };
+    let Some(pos) = pos else { *generation = None; return Ok(()) };
     let new_center = cs::chunk_center_of(pos);
     let sync_started = std::time::Instant::now();
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
@@ -3068,17 +3093,22 @@ async fn sync_chunk_view(
     }
     // Retained chunks stay usable while CPU work is held; entering chunks
     // remain pending. A center match alone does not imply a complete batch.
-    if generation.is_some() || (add.is_empty() && !center_changed && remove.is_empty()) {
-        return Ok(());
-    }
     let cold: Vec<_> = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         add.iter().filter_map(|&(cx, cz)| {
             world.chunk_generation_seed_if_missing(cx, cz).map(|seed| (cx, cz, seed))
         }).collect()
     };
+    if let Some(job) = generation.as_ref() {
+        if cold.iter().any(|&(cx, cz, _)| job.cold.contains(&(cx, cz))) {
+            return Ok(()); // Useful overlap: never restart the same queue each tick.
+        }
+        *generation = None; // Wholly obsolete, including a fully cached return view.
+    }
+    if add.is_empty() && !center_changed && remove.is_empty() { return Ok(()); }
     if !cold.is_empty() {
-        *generation = Some(tokio::spawn(async move {
+        let coordinates = cold.iter().map(|&(cx, cz, _)| (cx, cz)).collect::<Vec<_>>();
+        *generation = Some(ChunkGenerationTask::new(coordinates, tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             for (cx, cz, seed) in cold {
                 tasks.spawn(async move {
@@ -3098,7 +3128,7 @@ async fn sync_chunk_view(
             }
             generated.sort_by_key(|(cx, cz, _)| (*cx, *cz));
             generated
-        }));
+        })));
         return Ok(());
     }
     e153_trace(
@@ -7378,11 +7408,12 @@ mod r07_chunk_generation_tests {
         let (mut client, mut conn) = socket_pair().await;
         let state = isolated_state();
         let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async move {
+        let mut job: Option<ChunkGenerationTask> = Some(ChunkGenerationTask::new([(0,0), (3,0)], tokio::spawn(async move {
             let _ = held.await;
             Vec::new()
-        }));
+        })));
         let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        sent.remove(&(0,0));
         let mut center = Some((0, 0));
         tokio::time::timeout(std::time::Duration::from_millis(50),
             sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
@@ -7414,10 +7445,10 @@ mod r07_chunk_generation_tests {
             assert!(world.entity_visible_to(1, (12.0, 62.0, 8.0), 128.0));
         }
         let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async move {
+        let mut job: Option<ChunkGenerationTask> = Some(ChunkGenerationTask::new([(0,0), (3,0)], tokio::spawn(async move {
             let _ = held.await;
             Vec::new()
-        }));
+        })));
         let mut center = Some((0, 0));
         tokio::time::timeout(std::time::Duration::from_millis(50),
             sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
@@ -7469,7 +7500,7 @@ mod r07_chunk_generation_tests {
     async fn r07_completed_obsolete_generation_does_not_publish_an_old_view() {
         let (client, mut conn) = socket_pair().await;
         let state = isolated_state();
-        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async { Vec::new() }));
+        let mut job: Option<ChunkGenerationTask> = Some(ChunkGenerationTask::new([], tokio::spawn(async { Vec::new() })));
         while !job.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; }
         let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
         let expected = sent.clone();
@@ -7481,4 +7512,80 @@ mod r07_chunk_generation_tests {
         assert!(state.world.lock().unwrap().player_tracked_chunks.get(&1).is_none());
         assert_eq!(client.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
+    #[tokio::test]
+    async fn r08_owned_generation_drop_cancels_pending_work() {
+        struct Notice(tokio::sync::oneshot::Sender<()>);
+        impl Drop for Notice {
+            fn drop(&mut self) { let _ = std::mem::replace(&mut self.0, tokio::sync::oneshot::channel().0).send(()); }
+        }
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+        let job = ChunkGenerationTask::new([(50,50)], tokio::spawn(async move {
+            let _notice = Notice(stopped_tx);
+            started_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+            Vec::new()
+        }));
+        started.await.unwrap();
+        drop(job);
+        tokio::time::timeout(std::time::Duration::from_millis(250), stopped).await
+            .expect("dropping the view owner detached pending work").unwrap();
+    }
+
+    #[tokio::test]
+    async fn r08_unrelated_pending_generation_does_not_block_warm_view() {
+        let (client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        sent.remove(&(0,0));
+        {
+            let mut world = state.world.lock().unwrap();
+            world.get_or_generate(0,0);
+            world.set_player_tracked_chunks(1, &sent);
+        }
+        let mut job: Option<ChunkGenerationTask> = Some(ChunkGenerationTask::new([(50,50)], tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Vec::new()
+        })));
+        let mut center = Some((0,0));
+        let read = tokio::spawn(async move {
+            let mut observer = GameConnection::new(client, 0);
+            let mut ids = Vec::new();
+            for _ in 0..4 { ids.push(observer.read_packet_plain().await.unwrap().unwrap().0); }
+            ids
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2),
+            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job)).await.unwrap().unwrap();
+        assert!(sent.contains(&(0,0)), "cached entering chunk remained blocked by unrelated generation");
+        assert!(job.is_none());
+        assert!(state.world.lock().unwrap().entity_visible_to(1, (8.5,64.0,8.5),128.0));
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), read).await.unwrap().unwrap(), vec![
+            crate::worldgen::ID_CHUNK_BATCH_START, crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT,
+            crate::worldgen::ID_CHUNK_BATCH_FINISHED, crate::game_packets_data::CB_CHUNKS_BIOMES]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r08_cancelled_owner_keeps_blocking_permit_until_cpu_exit() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let owned = semaphore.clone();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let job = ChunkGenerationTask::new([(50,50)], tokio::spawn(async move {
+            let permit = owned.acquire_owned().await.unwrap();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                started_tx.send(()).unwrap();
+                let _ = held.recv();
+            }).await.unwrap();
+            Vec::new()
+        }));
+        started.await.unwrap();
+        drop(job);
+        tokio::task::yield_now().await;
+        assert!(semaphore.try_acquire().is_err(), "cancellation released a still-running CPU permit");
+        release.send(()).unwrap();
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire()).await
+            .expect("completed CPU work did not release its permit").unwrap();
+    }
+
 }
