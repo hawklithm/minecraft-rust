@@ -855,7 +855,7 @@ fn draw_slot(
             }
             // E71 durability bar: 13×2 px above the count, hue red→green with
             // the remaining fraction (`ItemStack.isDamaged` gates it).
-            let stack_ref = crate::inventory::Stack { item, count, damage };
+            let stack_ref = crate::inventory::Stack { item, count, damage, patch: Default::default() };
             if let Some(left) = stack_ref.durability() {
                 let bar_w = 13.0;
                 let (bx0, by) = (x0 + 3.0, y1 - 5.0);
@@ -963,7 +963,7 @@ fn draw_window(
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
                       1.5, [1.0, 1.0, 1.0, 0.98], w, h);
         }
-        let carried = crate::inventory::Stack { item, count, damage };
+        let carried = crate::inventory::Stack { item, count, damage, patch: Default::default() };
         if let Some(left) = carried.durability() {
             let bar_w = 26.0;
             let (bx0, by) = (cx - bar_w / 2.0, cy + s / 2.0 - 5.0);

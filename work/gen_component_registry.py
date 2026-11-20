@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 
@@ -20,6 +21,7 @@ def main():
     parser.add_argument('report', type=Path)
     parser.add_argument('--output', type=Path, default=Path('rust_server/src/components_data.rs'))
     parser.add_argument('--fixture', type=Path, default=Path('rust_server/tests/fixtures/data_components_26_3.json'))
+    parser.add_argument('--shared-output', type=Path, default=Path('component_core/src/component_ids.rs'))
     args = parser.parse_args()
     raw = args.report.read_bytes()
     paths = ordered_components(json.loads(raw))
@@ -27,7 +29,14 @@ def main():
             '// Registration IDs include non-literal registration keys. Do not edit by hand.\n\n'
             f'pub const COMPONENT_PATHS: [&str; {len(paths)}] = [\n')
     text += ''.join(f'    "{key}", // {i}\n' for i, key in enumerate(paths)) + '];\n'
-    args.output.write_text(text, encoding='utf8')
+    names = [re.sub(r'[^A-Za-z0-9]', '_', key).upper() for key in paths]
+    if len(set(names)) != len(names):
+        raise ValueError('component constant names collide')
+    text += '\n' + ''.join(f'pub const {name}: u32 = {i};\n' for i, name in enumerate(names))
+    args.shared_output.parent.mkdir(parents=True, exist_ok=True)
+    args.shared_output.write_text(text, encoding='utf8')
+    args.output.write_text('// Generated registry compatibility export; shared with the client codecs.\n'
+                           'pub use component_core::component_ids::COMPONENT_PATHS;\n', encoding='utf8')
     args.fixture.parent.mkdir(parents=True, exist_ok=True)
     args.fixture.write_text(json.dumps(dict(protocol=777, report_sha256=hashlib.sha256(raw).hexdigest(),
                                             paths=paths), indent=2) + '\n', encoding='utf8')

@@ -1469,7 +1469,7 @@ impl PlayApp {
             let inside_panel = layout.panel.contains(self.cursor.0, self.cursor.1);
             let target = slot.unwrap_or(crate::inventory::SLOT_OUTSIDE);
             let target_empty = slot.and_then(|i| w.slots.get(i.max(0) as usize)).is_none_or(Option::is_none);
-            (w.container_id, w.state_id, target, w.carried, target_empty, inside_panel, recipe_button)
+            (w.container_id, w.state_id, target, w.carried.clone(), target_empty, inside_panel, recipe_button)
         };
         if let Some(button_id) = recipe_button {
             self.session.queue_packet(
@@ -1513,7 +1513,7 @@ impl PlayApp {
             target,
             button_num,
             input,
-            carried.map(|s| crate::inventory::Stack { item: s.item, count: s.count, damage: s.damage }),
+            carried,
         );
         self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, payload);
     }
@@ -1522,7 +1522,7 @@ impl PlayApp {
         let (container_id, state_id, carried) = {
             let Ok(inv) = self.session.inventory.lock() else { return };
             let Some(window) = inv.window.as_ref() else { return };
-            (window.container_id, window.state_id, window.carried)
+            (window.container_id, window.state_id, window.carried.clone())
         };
         let Some((input, button)) = crate::inventory::container_action_packet(action, self.creative_mode) else { return };
         self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, crate::inventory::encode_click(container_id, state_id, slot, button, input, carried));
@@ -1533,7 +1533,7 @@ impl PlayApp {
         let slot_and_carried = {
             let Ok(inv) = self.session.inventory.lock() else { return };
             let Some(window) = inv.window.as_ref() else { return };
-            (crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1), window.carried)
+            (crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1), window.carried.clone())
         };
         let button_code = match button {
             winit::event::MouseButton::Left => 0,
@@ -1618,7 +1618,7 @@ impl PlayApp {
         let (container_id, state_id, carried) = {
             let Ok(inv) = self.session.inventory.lock() else { return };
             let Some(window) = inv.window.as_ref() else { return };
-            (window.container_id, window.state_id, window.carried)
+            (window.container_id, window.state_id, window.carried.clone())
         };
         self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, crate::inventory::encode_click(container_id, state_id, target, button, input, carried));
     }
@@ -1646,7 +1646,7 @@ impl PlayApp {
             let Some(slot) = layout.slot_at(self.cursor.0, self.cursor.1) else {
                 return;
             };
-            (window.container_id, window.state_id, slot, window.carried)
+            (window.container_id, window.state_id, slot, window.carried.clone())
         };
         let payload = crate::inventory::encode_click(
             cid,
@@ -1674,8 +1674,8 @@ impl PlayApp {
                 title: w.title.clone(),
                 menu_type: w.menu_type,
                 container_slots: w.container_slots(),
-                slots: w.slots.iter().map(|s| s.map(|s| (s.item, s.count, s.damage))).collect(),
-                carried: w.carried.map(|s| (s.item, s.count, s.damage)),
+                slots: w.slots.iter().map(|s| s.as_ref().map(|s| (s.item, s.count, s.damage))).collect(),
+                carried: w.carried.as_ref().map(|s| (s.item, s.count, s.damage)),
                 selected_recipe: w.selected_recipe,
             });
             (hotbar, inv.selected, panel)

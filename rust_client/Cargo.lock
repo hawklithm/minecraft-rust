@@ -391,6 +391,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "component_core"
+version = "26.3.0"
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2231,6 +2235,7 @@ version = "26.3.0"
 dependencies = [
  "aes",
  "base64",
+ "component_core",
  "der",
  "flate2",
  "generic-array",

@@ -90,7 +90,7 @@
 //!  - ItemStack
 //!    wire (ItemStack.OPTIONAL_STREAM_CODEC, L188-213):
 //!    `[varint
-//!    count (0 = empty)][varint item holder id + 1][component patch]`
+//!    count (0 = empty)][varint raw item registry id][component patch]`
 //!    with an empty patch = two zero
 //!    varints (added/removed counts).
 //!  -
@@ -591,20 +591,15 @@ pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8>
 
 /// CB 90 `set_entity_data` payload setting
 /// DATA_ITEM (index 8, ITEM_STACK):
-/// `[varint entityId][u8 8][varint 7][varint count][varint item id + 1]
+/// `[varint entityId][u8 8][varint 7][varint count][varint raw item registry id]
 /// [0][0][0xFF]`.
 pub fn encode_item_entity_data(entity_id: u32, item_registry_id: u32, count: u32) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, entity_id);
     out.push(ITEM_ENTITY_DATA_ITEM_INDEX);
     write_varint(&mut out, ITEM_STACK_SERIALIZER_ID);
-    write_varint(&mut out, count);
-    //
-// Item.STREAM_CODEC = holderRegistry(ITEM): a reference holder writes id+1.
-    write_varint(&mut out, item_registry_id.wrapping_add(1));
-    write_varint(&mut out, 0); // added component count
-    write_varint(&mut out, 0); // removed component count
-    out.push(0xFF); // EOF marker
+    crate::inventory::write_stack(&mut out,&crate::inventory::Stack::of(item_registry_id,count));
+    out.push(0xFF);
     out
 }
 
@@ -8937,7 +8932,7 @@ mod tests {
         off += 1;
         assert_eq!(read_varint(&out, &mut off), 7); // ITEM_STACK serializer
         assert_eq!(read_varint(&out, &mut off), 1); // count
-        assert_eq!(read_varint(&out, &mut off), dirt as u32 + 1); // holder id+1
+        assert_eq!(read_varint(&out, &mut off), dirt as u32); // raw registry item ID
         assert_eq!(read_varint(&out, &mut off), 0);
         assert_eq!(read_varint(&out, &mut off), 0);
         assert_eq!(out[off], 0xFF);

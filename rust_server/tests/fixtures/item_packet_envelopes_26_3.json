@@ -1,0 +1,9 @@
+{
+  "cursor_stone3": "03010000",
+  "cursor_empty": "00",
+  "cursor_air": "00",
+  "player_inventory": "0903010000",
+  "equipment": "0780030100000100",
+  "item_entity": "2a080703010000ff",
+  "empty_item_entity": "2a080700ff"
+}

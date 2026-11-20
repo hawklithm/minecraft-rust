@@ -488,7 +488,7 @@ impl HashedStack {
     pub fn as_stack(&self) -> Stack {
         match self.holder {
             Some(h) if h != 0 && self.count != 0 => Stack {
-                item: Some(h - 1),
+                item: Some(h),
                 count: self.count,
                 damage: 0,
                 custom_name: crate::inventory::ItemName::EMPTY,
@@ -505,7 +505,7 @@ impl HashedStack {
             HashedStack::EMPTY
         } else {
             HashedStack {
-                holder: Some(stack.item.unwrap_or(0).wrapping_add(1)),
+                holder: Some(stack.item.unwrap_or(0)),
                 count: stack.count,
                 added: Vec::new(),
                 removed: Vec::new(),
@@ -605,7 +605,7 @@ pub fn hashed_stack_matches(actual: &Stack, hashed: &HashedStack) -> bool {
     if actual.is_empty() || hashed.is_empty() {
         return actual.is_empty() && hashed.is_empty();
     }
-    if hashed.holder != Some(actual.item.unwrap_or(0).wrapping_add(1)) {
+    if hashed.holder != Some(actual.item.unwrap_or(0)) {
         return false;
     }
     if hashed.count != actual.count {
@@ -2106,7 +2106,7 @@ mod tests {
         assert_eq!(hs.count, 1);
         assert_eq!(hs.added, vec![(0, 1234), (1, 1234)]);
         assert_eq!(hs.removed, vec![0]);
-        assert_eq!(click.changed_slots[0].1, Stack::of(0, 1), "holder 1 = registry item 0");
+        assert_eq!(click.changed_slots[0].1, Stack::of(1, 1), "raw holder 1 = registry item 1");
         // Wire round trip preserves hashes.
         assert_eq!(decode_click(&encode_click(&click)).expect("re-decode"), click);
     }
@@ -2352,16 +2352,16 @@ mod tests {
 
     #[test]
     fn r01_hashed_stack_projection_matches_holder_convention() {
-        // holder is registry id + 1: holder 0 = absent, holder 1 = item 0.
+        // holder is registry id + 1: holder 0 = absent, holder 1 = stone (item 1).
         let empty = HashedStack::EMPTY;
         assert!(empty.is_empty());
         assert_eq!(empty.as_stack(), Stack::EMPTY);
         let h0 = HashedStack { holder: Some(0), count: 5, added: vec![], removed: vec![] };
         assert_eq!(h0.as_stack(), Stack::EMPTY, "holder 0 is direct/absent");
         let h1 = HashedStack { holder: Some(1), count: 5, added: vec![], removed: vec![] };
-        assert_eq!(h1.as_stack(), Stack::of(0, 5));
+        assert_eq!(h1.as_stack(), Stack::of(1, 5));
         let round = HashedStack::from_stack(&Stack::of(7, 3));
-        assert_eq!(round.holder, Some(8));
+        assert_eq!(round.holder, Some(7));
         assert_eq!(round.as_stack(), Stack::of(7, 3));
     }
 
@@ -2612,5 +2612,30 @@ mod tests {
         // Empty vs empty.
         assert!(hashed_stack_matches(&Stack::EMPTY, &HashedStack::EMPTY));
         assert!(!hashed_stack_matches(&planks, &HashedStack::EMPTY));
+    }
+}
+
+#[cfg(test)]
+mod official_hashed_stack_tests {
+    use super::*;
+    #[test]
+    fn official_hashed_stacks_use_raw_item_ids_and_known_hashes_match() {
+        let rows:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/component_patch_26_3.json")).unwrap();
+        for row in rows.as_array().unwrap() {
+            let mut payload=vec![0,0,0,0,0,0,0];
+            payload.extend(hex::decode(row["hashed_wire"].as_str().unwrap()).unwrap());
+            let click=decode_click(&payload).unwrap();
+            if row["count"].as_u64()==Some(0) {assert!(click.carried.is_empty());continue;}
+            let id=row["item_id"].as_u64().unwrap() as u32;
+            assert_eq!(click.carried.item,Some(id),"official {} identity",row["name"]);
+            assert_eq!(click.carried.count,row["count"].as_u64().unwrap() as u32);
+            let name=row["name"].as_str().unwrap();
+            if ["plain","damage_only","repair_only"].contains(&name) {
+                let mut actual=Stack::of(id,1);
+                if name=="damage_only" {actual.damage=120;}
+                if name=="repair_only" {actual.repair_cost=300;}
+                assert!(hashed_stack_matches(&actual,&click.carried_hashed),"official {name} hash mismatch");
+            }
+        }
     }
 }

@@ -18,6 +18,7 @@ name = "mc_client"
 path = "src/lib.rs"
 
 [dependencies]
+component_core = { path = "../component_core" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

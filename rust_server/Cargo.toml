@@ -10,6 +10,7 @@ name = "rust_server"
 path = "src/main.rs"
 
 [dependencies]
+component_core = { path = "../component_core" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

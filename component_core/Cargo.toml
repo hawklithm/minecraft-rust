@@ -1,0 +1,8 @@
+[package]
+name = "component_core"
+version = "26.3.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"

@@ -497,7 +497,7 @@ pub fn spawn_net_thread(
                             // E68: inventory + container window.
                             CB_CONTAINER_SET_CONTENT => {
                                 if let Some((cid, state, slots, carried)) =
-                                    crate::inventory::decode_set_content(&payload)
+                                    crate::inventory::decode_set_content_checked(&payload).map_err(|error| eprintln!("[inventory] set_content rejected: {error:?}")).ok()
                                 {
                                     inventory
                                         .lock()
@@ -507,7 +507,7 @@ pub fn spawn_net_thread(
                             }
                             CB_CONTAINER_SET_SLOT => {
                                 if let Some((cid, state, slot, stack)) =
-                                    crate::inventory::decode_set_slot(&payload)
+                                    crate::inventory::decode_set_slot_checked(&payload).map_err(|error| eprintln!("[inventory] set_slot rejected: {error:?}")).ok()
                                 {
                                     inventory
                                         .lock()

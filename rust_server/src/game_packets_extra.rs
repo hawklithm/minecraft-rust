@@ -392,7 +392,7 @@ pub fn encode_recipe_book_remove(indices: &[u32]) -> Vec<u8> {
 ///  [ItemStackTemplate icon][varint typeId][i32 flags][if flags&1: Identifier]`.
 ///
 /// Field order matters: **title and description come before the icon**.
-/// `ItemStackTemplate` = `[varint item id + 1][varint count][varint 0][varint 0]`
+/// `ItemStackTemplate` = `[varint raw item registry id][varint count][varint 0][varint 0]`
 /// (empty `DataComponentPatch` = two zero varints — same holder +1 rule as
 /// E103's `encode_item_entity_data`).
 /// `flags`: bit 0 = background present, bit 1 = showToast, bit 2 = hidden.
@@ -467,7 +467,7 @@ pub fn encode_update_advancements(
                 // DisplayInfo: title, description, icon, type, flags, background.
                 out.extend_from_slice(&text_component(d.title));
                 out.extend_from_slice(&text_component(d.description));
-                p::write_varint(&mut out, d.icon_item_id.wrapping_add(1));
+                p::write_varint(&mut out, d.icon_item_id);
                 p::write_varint(&mut out, d.icon_count);
                 p::write_varint(&mut out, 0); // added components
                 p::write_varint(&mut out, 0); // removed components
@@ -649,8 +649,8 @@ pub struct EquipmentSlot<'a> {
 /// `[varint entity] + {u8 slotId (| 0x80 when more follow), ItemStack
 /// OPTIONAL_STREAM_CODEC}×n`.
 ///
-/// A stack is `[varint count][varint item id + 1][varint 0][varint 0]`
-/// (E103 holder +1 rule); an empty stack is just `[varint 0]`.
+/// A stack is `[varint count][varint raw item registry id][varint 0][varint 0]`
+/// (official raw Item.STREAM_CODEC rule); an empty stack is just `[varint 0]`.
 pub fn encode_set_equipment(entity: u32, slots: &[EquipmentSlot<'_>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + slots.len() * 8);
     p::write_varint(&mut out, entity);
@@ -660,10 +660,7 @@ pub fn encode_set_equipment(entity: u32, slots: &[EquipmentSlot<'_>]) -> Vec<u8>
         out.push(entry.slot | continue_mask);
         match entry.item {
             Some((_, item_id)) => {
-                p::write_varint(&mut out, entry.count);
-                p::write_varint(&mut out, item_id.wrapping_add(1));
-                p::write_varint(&mut out, 0); // added components
-                p::write_varint(&mut out, 0); // removed components
+                crate::inventory::write_stack(&mut out,&crate::inventory::Stack::of(item_id,entry.count));
             }
             None => p::write_varint(&mut out, 0), // empty stack
         }
@@ -1119,16 +1116,9 @@ pub fn encode_pong_response(id: i32) -> Vec<u8> {
 /// CB 98 `set_cursor_item`: one ItemStack OPTIONAL_STREAM_CODEC
 /// (empty = bare `varint 0`).
 pub fn encode_set_cursor_item(item_registry_id: Option<u32>, count: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
-    match item_registry_id {
-        Some(id) => {
-            p::write_varint(&mut out, count);
-            p::write_varint(&mut out, id.wrapping_add(1));
-            p::write_varint(&mut out, 0);
-            p::write_varint(&mut out, 0);
-        }
-        None => p::write_varint(&mut out, 0),
-    }
+    let mut out = Vec::new();
+    let stack = item_registry_id.map_or(crate::inventory::Stack::EMPTY, |id| crate::inventory::Stack::of(id,count));
+    crate::inventory::write_stack(&mut out,&stack);
     out
 }
 
@@ -1463,7 +1453,7 @@ pub struct MerchantOfferWire {
 }
 
 fn write_item_cost(out: &mut Vec<u8>, item_id: u32, count: u32) {
-    p::write_varint(out, item_id.wrapping_add(1));
+    p::write_varint(out, item_id);
     p::write_varint(out, count);
     p::write_varint(out, 0); // empty DataComponentExactPredicate
 }
@@ -1489,7 +1479,7 @@ pub fn encode_merchant_offers(
         write_item_cost(&mut out, offer.cost_a.0, offer.cost_a.1);
         // result ItemStack: count first (ItemStack, not ItemStackTemplate).
         p::write_varint(&mut out, offer.result.1);
-        p::write_varint(&mut out, offer.result.0.wrapping_add(1));
+        p::write_varint(&mut out, offer.result.0);
         p::write_varint(&mut out, 0);
         p::write_varint(&mut out, 0);
         match offer.cost_b {
@@ -1723,17 +1713,17 @@ pub const RCAT_BLAST_MISC: u32 = 8;
 pub const RCAT_SMOKER_FOOD: u32 = 9;
 pub const RCAT_CAMPFIRE: u32 = 12;
 
-/// SlotDisplay `minecraft:item` (type 4): `[varint type][Item holder id+1]`.
+/// SlotDisplay `minecraft:item` (type 4): `[varint type][raw Item registry id]`.
 fn write_slot_display_item(out: &mut Vec<u8>, item_id: u32) {
     p::write_varint(out, 4);
-    p::write_varint(out, item_id.wrapping_add(1));
+    p::write_varint(out, item_id);
 }
 
 /// SlotDisplay `minecraft:item_stack` (type 5): a full ItemStackTemplate —
 /// `[varint type][Item holder][varint count][empty DataComponentPatch]`.
 fn write_slot_display_item_stack(out: &mut Vec<u8>, item_id: u32, count: u32) {
     p::write_varint(out, SDISP_ITEM_STACK);
-    p::write_varint(out, item_id.wrapping_add(1));
+    p::write_varint(out, item_id);
     p::write_varint(out, count);
     p::write_varint(out, 0); // positive component count
     p::write_varint(out, 0); // removed component count
@@ -2006,7 +1996,7 @@ mod tests {
         let stack = encode_set_player_inventory(4, &Stack::of(5, 7));
         assert_eq!(stack[0], 4);
         assert_eq!(stack[1], 7, "count");
-        assert_eq!(stack[2], 6, "item id + 1");
+        assert_eq!(stack[2], 5, "raw item registry ID");
     }
 
     /// E139: `chunks_biomes` = varint count + {BE i64 ChunkPos, byte array}.
@@ -2447,7 +2437,7 @@ mod tests {
         assert_eq!(core::str::from_utf8(&out[c.off..c.off + dlen]).unwrap(), "The story arc");
         c.off += dlen;
         // icon: item holder (id+1), count, empty patch
-        assert_eq!(c.varint(), 43);
+        assert_eq!(c.varint(), 42);
         assert_eq!(c.varint(), 1);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
@@ -2628,7 +2618,7 @@ mod tests {
         assert_eq!(c.varint(), 5); // entity id
         assert_eq!(c.byte(), 0 | 0x80); // mainhand, more follow
         assert_eq!(c.varint(), 1); // count
-        assert_eq!(c.varint(), 7789); // item holder (id + 1)
+        assert_eq!(c.varint(), 7788); // item holder (id + 1)
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.byte(), 1); // offhand, last
@@ -2946,7 +2936,7 @@ mod tests {
         let out = encode_set_cursor_item(Some(100), 3);
         let mut c = Cursor { buf: &out, off: 0 };
         assert_eq!(c.varint(), 3);
-        assert_eq!(c.varint(), 101);
+        assert_eq!(c.varint(), 100);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.off, out.len());
@@ -3170,12 +3160,12 @@ mod tests {
         assert_eq!(c.varint(), 1); // containerId
         assert_eq!(c.varint(), 1); // offer count
         // cost A: holder 340 + count 1 + empty predicate
-        assert_eq!(c.varint(), 340);
+        assert_eq!(c.varint(), 339);
         assert_eq!(c.varint(), 1);
         assert_eq!(c.varint(), 0);
         // result: count FIRST (ItemStack), then holder 7789.
         assert_eq!(c.varint(), 2);
-        assert_eq!(c.varint(), 7789);
+        assert_eq!(c.varint(), 7788);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.byte(), 0); // no cost B
@@ -3317,7 +3307,7 @@ mod tests {
         assert_eq!(c.varint(), 2); // cell count
         // cell 0 = item_stack: type 5 + holder 101 + count 1 + empty patch.
         assert_eq!(c.varint(), SDISP_ITEM_STACK);
-        assert_eq!(c.varint(), 101);
+        assert_eq!(c.varint(), 100);
         assert_eq!(c.varint(), 1);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
@@ -3325,13 +3315,13 @@ mod tests {
         assert_eq!(c.varint(), SDISP_EMPTY);
         // result item_stack.
         assert_eq!(c.varint(), SDISP_ITEM_STACK);
-        assert_eq!(c.varint(), 201);
+        assert_eq!(c.varint(), 200);
         assert_eq!(c.varint(), 3);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         // station = plain item display (type 4).
         assert_eq!(c.varint(), 4);
-        assert_eq!(c.varint(), 8); // 7+1
+        assert_eq!(c.varint(), 7); // 7+1
         assert_eq!(c.off, out.len());
 
         // furnace: ingredient + any_fuel + result + station + duration + xp.
@@ -3351,7 +3341,7 @@ mod tests {
         assert_eq!(c.varint(), SDISP_ANY_FUEL);
         c.off += 6; // result item_stack: type(1) + holder(2B) + count(1) + patch(2)
         assert_eq!(c.varint(), 4); // station type
-        assert_eq!(c.varint(), 8);
+        assert_eq!(c.varint(), 7);
         assert_eq!(c.varint(), 200);
         assert_eq!(c.f32(), 0.35);
         assert_eq!(c.off, out.len());
@@ -3398,17 +3388,37 @@ mod tests {
         assert_eq!(c.varint(), RDISP_SHAPELESS);
         assert_eq!(c.varint(), 1); // ingredient count
         assert_eq!(c.varint(), SDISP_ITEM_STACK);
-        assert_eq!(c.varint(), 101);
+        assert_eq!(c.varint(), 100);
         assert_eq!(c.varint(), 2);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), SDISP_ITEM_STACK);
-        assert_eq!(c.varint(), 201);
+        assert_eq!(c.varint(), 200);
         assert_eq!(c.varint(), 1);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 0);
         assert_eq!(c.varint(), 4);
-        assert_eq!(c.varint(), 8);
+        assert_eq!(c.varint(), 7);
         assert_eq!(c.off, out.len());
+    }
+}
+
+#[cfg(test)]
+mod official_item_packet_tests {
+    use super::*;
+    #[test]
+    fn optional_item_helpers_match_actual_official_packet_codecs() {
+        let f:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/item_packet_envelopes_26_3.json")).unwrap();
+        let expected=|name:&str| hex::decode(f[name].as_str().unwrap()).unwrap();
+        assert_eq!(encode_set_cursor_item(Some(1),3),expected("cursor_stone3"));
+        assert_eq!(encode_set_cursor_item(None,0),expected("cursor_empty"));
+        assert_eq!(encode_set_cursor_item(Some(0),1),expected("cursor_air"));
+        assert_eq!(encode_set_player_inventory(9,&crate::inventory::Stack::of(1,3)),expected("player_inventory"));
+        assert_eq!(encode_set_equipment(7,&[
+            EquipmentSlot {slot:0,item:Some(("stone",1)),count:3},
+            EquipmentSlot {slot:1,item:None,count:0},
+        ]),expected("equipment"));
+        assert_eq!(crate::block_interaction::encode_item_entity_data(42,1,3),expected("item_entity"));
+        assert_eq!(crate::block_interaction::encode_item_entity_data(42,0,0),expected("empty_item_entity"));
     }
 }

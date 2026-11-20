@@ -81,16 +81,18 @@ pub fn container_hotbar_swap_button(hotbar_slot: usize) -> Option<i8> {
 }
 
 /// `DataComponents.DAMAGE` component id (`data_components.rs`).
-pub const COMPONENT_DAMAGE: u32 = 3;
+pub const COMPONENT_DAMAGE: u32 = component_core::component_ids::DAMAGE;
 /// `DataComponents.CUSTOM_NAME` component id (`data_components.rs`). The client
 /// presently consumes the NBT string while keeping its compact render stack.
-pub const COMPONENT_CUSTOM_NAME: u32 = 6;
+pub const COMPONENT_CUSTOM_NAME: u32 = component_core::component_ids::CUSTOM_NAME;
 /// `DataComponents.REPAIR_COST` component id (`data_components.rs`).
-pub const COMPONENT_REPAIR_COST: u32 = 19;
+pub const COMPONENT_REPAIR_COST: u32 = component_core::component_ids::REPAIR_COST;
 
 /// One `ItemStack` as far as the client cares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stack {
+    /// Owned typed patch shared cheaply with UI snapshots; never interned globally.
+    pub patch: std::sync::Arc<component_core::Patch>,
     pub item: u32,
     pub count: u32,
     /// `ItemStack.getDamageValue()` (E71); 0 for a fresh stack.
@@ -99,12 +101,14 @@ pub struct Stack {
 
 impl Stack {
     pub fn of(item: u32, count: u32) -> Stack {
-        Stack { item, count, damage: 0 }
+        Stack { item, count: if item==0 {0} else {count}, damage: 0, patch: Default::default() }
     }
 
     /// `ItemStack.getMaxDamage()` — the client's own copy of the prototype
     /// component (the wire only diffs `DAMAGE`).
     pub fn max_damage(&self) -> u32 {
+        if self.patch.removed.contains(&2) { return 0; }
+        if let Some(component_core::Value::Int(value)) = self.patch.added.get(&2) { return *value as u32; }
         crate::item_damage_data::MAX_DAMAGE
             .iter()
             .find(|(id, _)| *id == self.item)
@@ -208,7 +212,7 @@ impl Default for InventoryState {
 impl InventoryState {
     /// Hotbar slot `i` (0..8) as shown in the HUD.
     pub fn hotbar(&self, i: usize) -> Option<Stack> {
-        self.player.get(PLAYER_HOTBAR_FIRST + i).copied().flatten()
+        self.player.get(PLAYER_HOTBAR_FIRST + i).cloned().flatten()
     }
 
     /// The stack in the player's hand.
@@ -233,7 +237,7 @@ impl InventoryState {
                 for (i, slot) in self.player.iter().enumerate() {
                     if let Some(wslot) = window_player_slot(i, w) {
                         if let Some(s) = w.slots.get_mut(wslot) {
-                            *s = *slot;
+                            *s = slot.clone();
                         }
                     }
                 }
@@ -325,51 +329,18 @@ fn window_player_slot(player_menu_slot: usize, w: &Window) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
-    if *off >= buf.len() {
-        return None;
-    }
-    let count = p::read_varint(buf, off);
-    if count == 0 {
-        return Some(Stack::of(0, 0));
-    }
-    let holder = p::read_varint(buf, off);
-    let added = p::read_varint(buf, off);
-    let mut damage = 0;
-    for _ in 0..added {
-        let ty = p::read_varint(buf, off);
-        match ty {
-            COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
-            COMPONENT_REPAIR_COST => {
-                // Keep the compact client stack unchanged while consuming the
-                // authoritative Anvil repair-cost component from the wire.
-                let _repair_cost = p::read_varint(buf, off);
-            }
-            COMPONENT_CUSTOM_NAME => {
-                // CUSTOM_NAME is ComponentSerialization.STREAM_CODEC: one
-                // unnamed TAG_String (tag id + big-endian u16 byte length).
-                if *buf.get(*off)? != 8 {
-                    return None;
-                }
-                *off += 1;
-                let length_end = (*off).checked_add(2)?;
-                let len = u16::from_be_bytes(buf.get(*off..length_end)?.try_into().ok()?) as usize;
-                *off += 2;
-                let end = (*off).checked_add(len)?;
-                buf.get(*off..end)?;
-                *off += len;
-            }
-            _ => return None,
-        }
-    }
-    let removed = p::read_varint(buf, off);
-    for _ in 0..removed {
-        let _ty = p::read_varint(buf, off);
-    }
-    Some(Stack { item: holder.wrapping_sub(1), count, damage })
+    read_stack_checked(buf,off).ok()
+}
+fn read_stack_checked(buf: &[u8], off: &mut usize) -> Result<Stack,component_core::Error> {
+    let stack = component_core::read_stack(buf,off,1658)?;
+    let damage = match stack.patch.added.get(&COMPONENT_DAMAGE) {
+        Some(component_core::Value::Int(value)) => *value as u32, _ => 0,
+    };
+    Ok(Stack { item: stack.item.unwrap_or(0), count: stack.count, damage, patch: std::sync::Arc::new(stack.patch) })
 }
 
 fn opt(stack: Stack) -> Option<Stack> {
-    if stack.count == 0 {
+    if stack.count == 0 || stack.item == 0 {
         None
     } else {
         Some(stack)
@@ -378,27 +349,34 @@ fn opt(stack: Stack) -> Option<Stack> {
 
 /// CB 19 body → (container_id, state_id, slots, carried).
 pub fn decode_set_content(payload: &[u8]) -> Option<(u32, i32, Vec<Option<Stack>>, Option<Stack>)> {
-    let mut off = 0usize;
-    let container_id = p::read_varint(payload, &mut off);
-    let state_id = p::read_varint(payload, &mut off) as i32;
-    let n = p::read_varint(payload, &mut off);
-    let mut slots = Vec::with_capacity(n as usize);
-    for _ in 0..n {
-        slots.push(opt(read_stack(payload, &mut off)?));
-    }
-    let carried = opt(read_stack(payload, &mut off)?);
-    Some((container_id, state_id, slots, carried))
+    decode_set_content_checked(payload).ok()
+}
+pub fn decode_set_content_checked(payload: &[u8]) -> Result<(u32,i32,Vec<Option<Stack>>,Option<Stack>),component_core::Error> {
+    use component_core::{Cursor,Error};
+    if payload.len() > component_core::MAX_WIRE_BYTES { return Err(Error::Limit); }
+    let mut c=Cursor::new(payload,0);
+    let container=c.varint()?; let state=c.varint()? as i32; let count=c.varint()? as usize;
+    // Protocol list sizes are bounded by remaining bytes before allocation.
+    if count > 4096 || count > c.remaining() { return Err(Error::Limit); }
+    let mut off=c.pos; let mut slots=Vec::new();
+    for _ in 0..count { slots.push(opt(read_stack_checked(payload,&mut off)?)); }
+    let carried=opt(read_stack_checked(payload,&mut off)?);
+    if off != payload.len() { return Err(Error::Invalid); }
+    Ok((container,state,slots,carried))
 }
 
-/// CB 21 body → (container_id, state_id, slot, stack).
+/// CB 21 body, requiring the complete component patch and exact consumption.
 pub fn decode_set_slot(payload: &[u8]) -> Option<(u32, i32, i16, Option<Stack>)> {
-    let mut off = 0usize;
-    let container_id = p::read_varint(payload, &mut off);
-    let state_id = p::read_varint(payload, &mut off) as i32;
-    let slot = i16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?);
-    off += 2;
-    let stack = opt(read_stack(payload, &mut off)?);
-    Some((container_id, state_id, slot, stack))
+    decode_set_slot_checked(payload).ok()
+}
+pub fn decode_set_slot_checked(payload: &[u8]) -> Result<(u32,i32,i16,Option<Stack>),component_core::Error> {
+    use component_core::{Cursor,Error};
+    if payload.len() > component_core::MAX_WIRE_BYTES { return Err(Error::Limit); }
+    let mut c=Cursor::new(payload,0);
+    let container=c.varint()?; let state=c.varint()? as i32; let slot=c.i16()?;
+    let mut off=c.pos; let stack=opt(read_stack_checked(payload,&mut off)?);
+    if off != payload.len() { return Err(Error::Invalid); }
+    Ok((container,state,slot,stack))
 }
 
 /// CB 20 body → (container_id, property, value).
@@ -463,7 +441,7 @@ fn write_hashed_stack(out: &mut Vec<u8>, stack: Option<Stack>) {
         None => out.push(0),
         Some(s) => {
             out.push(1);
-            p::write_varint(out, s.item.wrapping_add(1));
+            p::write_varint(out, s.item);
             p::write_varint(out, s.count);
             p::write_varint(out, 0); // no hashed component patch
             p::write_varint(out, 0);
@@ -731,7 +709,7 @@ mod tests {
         let mut out = Vec::new();
         p::write_varint(&mut out, count);
         if count > 0 {
-            p::write_varint(&mut out, item + 1);
+            p::write_varint(&mut out, item);
             p::write_varint(&mut out, 0);
             p::write_varint(&mut out, 0);
         }
@@ -742,22 +720,22 @@ mod tests {
     fn damaged_stack_bytes(item: u32, count: u32, damage: u32) -> Vec<u8> {
         let mut out = Vec::new();
         p::write_varint(&mut out, count);
-        p::write_varint(&mut out, item + 1);
+        p::write_varint(&mut out, item);
         p::write_varint(&mut out, 1); // one added component
+        p::write_varint(&mut out, 0); // removed count precedes entries
         p::write_varint(&mut out, COMPONENT_DAMAGE);
         p::write_varint(&mut out, damage);
-        p::write_varint(&mut out, 0);
         out
     }
 
     #[test]
     fn decodes_the_damage_component() {
         let bytes = damaged_stack_bytes(1047, 1, 120);
-        // count 1, then holder 1048 as a two-byte varint (0x98 0x08).
-        assert_eq!(&bytes[..3], &[1, 0x98, 0x08]);
+        // count 1, then raw item 1047 as a two-byte varint (0x97 0x08).
+        assert_eq!(&bytes[..3], &[1, 0x97, 0x08]);
         let mut off = 0;
         let s = read_stack(&bytes, &mut off).expect("decodes");
-        assert_eq!(s, Stack { item: 1047, count: 1, damage: 120 });
+        assert_eq!(s, Stack { item: 1047, count: 1, damage: 120, patch: std::sync::Arc::new(component_core::Patch { added: [(3,component_core::Value::Int(120))].into(), removed: Default::default() }) });
         assert_eq!(off, bytes.len());
         // A plain stack still round-trips.
         let mut off = 0;
@@ -767,20 +745,23 @@ mod tests {
     #[test]
     fn consumes_the_custom_name_nbt_string_component() {
         let text = b"Excalibur";
-        let mut bytes = vec![1, 8, 1, 6, 8];
+        let mut bytes = vec![1, 7, 1, 0, 6, 8];
         bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
         bytes.extend_from_slice(text);
-        bytes.push(0); // removed component count
         let mut off = 0;
-        assert_eq!(read_stack(&bytes, &mut off), Some(stack(7, 1)));
+        let decoded=read_stack(&bytes,&mut off).unwrap();
+        assert_eq!((decoded.item,decoded.count),(7,1));
+        assert_eq!(decoded.patch.added.get(&6),Some(&component_core::Value::Component(component_core::Tag::literal("Excalibur"))));
         assert_eq!(off, bytes.len());
     }
 
     #[test]
     fn consumes_repair_cost_as_a_varint_component() {
-        let bytes = [1, 8, 1, 19, 0xac, 0x02, 0];
+        let bytes = [1, 7, 1, 0, 19, 0xac, 0x02];
         let mut off = 0;
-        assert_eq!(read_stack(&bytes, &mut off), Some(stack(7, 1)));
+        let decoded=read_stack(&bytes,&mut off).unwrap();
+        assert_eq!((decoded.item,decoded.count),(7,1));
+        assert_eq!(decoded.patch.added.get(&19),Some(&component_core::Value::Int(300)));
         assert_eq!(off, bytes.len());
     }
 
@@ -792,9 +773,9 @@ mod tests {
         p::write_varint(&mut bytes, 1);
         p::write_varint(&mut bytes, 8);
         p::write_varint(&mut bytes, 1);
+        p::write_varint(&mut bytes, 0);
         p::write_varint(&mut bytes, 99);
         p::write_varint(&mut bytes, 7);
-        p::write_varint(&mut bytes, 0);
         let mut off = 0;
         assert_eq!(read_stack(&bytes, &mut off), None);
     }
@@ -802,12 +783,12 @@ mod tests {
     #[test]
     fn durability_fraction_follows_the_prototype_max_damage() {
         // iron_pickaxe = item 1047, `ToolMaterial.IRON` durability 250.
-        let fresh = Stack { item: 1047, count: 1, damage: 0 };
+        let fresh = Stack { item: 1047, count: 1, damage: 0, patch: Default::default() };
         assert_eq!(fresh.max_damage(), 250);
         assert_eq!(fresh.durability(), None, "a fresh stack shows no bar");
-        let half = Stack { item: 1047, count: 1, damage: 125 };
+        let half = Stack { item: 1047, count: 1, damage: 125, patch: Default::default() };
         assert_eq!(half.durability(), Some(0.5));
-        let nearly = Stack { item: 1047, count: 1, damage: 249 };
+        let nearly = Stack { item: 1047, count: 1, damage: 249, patch: Default::default() };
         let left = nearly.durability().unwrap();
         assert!((left - 0.004).abs() < 1e-6, "{left}");
         // A non-damageable item has no maximum at all.
@@ -815,7 +796,7 @@ mod tests {
         assert_eq!(dirt.max_damage(), 0);
         assert_eq!(dirt.durability(), None);
         // Golden tools are the fragile ones (32).
-        let gold = Stack { item: 1042, count: 1, damage: 1 };
+        let gold = Stack { item: 1042, count: 1, damage: 1, patch: Default::default() };
         assert_eq!(gold.max_damage(), 32);
     }
 
@@ -950,9 +931,9 @@ mod tests {
         assert_eq!(&bytes[6..], &[0, 0]);
 
         let carried = encode_click(2, 1, 0, 0, INPUT_PICKUP, Some(stack(55, 16)));
-        // present + holder 56 + count 16 + two zero patch counts
+        // present + raw item 55 + count 16 + two zero patch counts
         // [cid][state][short][button][input][changed 0][present 1][holder][count][0][0]
-        assert_eq!(&carried[7..], &[1, 56, 16, 0, 0]);
+        assert_eq!(&carried[7..], &[1, 55, 16, 0, 0]);
         assert_eq!(encode_set_carried_item(3), vec![0, 3]);
         assert_eq!(encode_close(1), vec![1]);
     }

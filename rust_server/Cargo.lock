@@ -139,6 +139,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "component_core"
+version = "26.3.0"
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1165,6 +1169,7 @@ dependencies = [
  "aes",
  "base64 0.22.1",
  "bytes",
+ "component_core",
  "der",
  "flate2",
  "futures-util",

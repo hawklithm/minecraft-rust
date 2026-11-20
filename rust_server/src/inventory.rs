@@ -63,11 +63,11 @@ pub const PICKUP_DELAY_TICKS: u32 = DEFAULT_PICKUP_DELAY_TICKS;
 pub const PLAYER_CONTAINER_ID: u32 = 0;
 
 /// `DataComponents.DAMAGE` registry id (`data_components.rs`; E71).
-pub const COMPONENT_DAMAGE: u32 = 3;
+pub const COMPONENT_DAMAGE: u32 = component_core::component_ids::DAMAGE;
 /// `DataComponents.CUSTOM_NAME` registry id (`data_components.rs`).
-pub const COMPONENT_CUSTOM_NAME: u32 = 6;
+pub const COMPONENT_CUSTOM_NAME: u32 = component_core::component_ids::CUSTOM_NAME;
 /// `DataComponents.REPAIR_COST` registry id (`data_components.rs`).
-pub const COMPONENT_REPAIR_COST: u32 = 19;
+pub const COMPONENT_REPAIR_COST: u32 = component_core::component_ids::REPAIR_COST;
 
 /// `AnvilMenu.MAX_NAME_LENGTH` is 50 UTF-16 code units. `StringUtil.filterText`
 /// removes chars below U+0020, DEL, and section sign before applying the limit.
@@ -116,66 +116,7 @@ impl ItemName {
         self.as_str().chars().all(char::is_whitespace)
     }
 
-    fn write_nbt_string_tag(&self, out: &mut Vec<u8>) {
-        let mut modified = Vec::with_capacity(self.as_str().len());
-        for unit in self.as_str().encode_utf16() {
-            match unit {
-                0 => modified.extend_from_slice(&[0xc0, 0x80]),
-                1..=0x7f => modified.push(unit as u8),
-                0x80..=0x7ff => {
-                    modified.push((0xc0 | (unit >> 6)) as u8);
-                    modified.push((0x80 | (unit & 0x3f)) as u8);
-                }
-                _ => {
-                    modified.push((0xe0 | (unit >> 12)) as u8);
-                    modified.push((0x80 | ((unit >> 6) & 0x3f)) as u8);
-                    modified.push((0x80 | (unit & 0x3f)) as u8);
-                }
-            }
-        }
-        out.push(8); // NBT TAG_String
-        out.extend_from_slice(&(modified.len() as u16).to_be_bytes());
-        out.extend_from_slice(&modified);
-    }
 
-    fn read_nbt_string_tag(buf: &[u8], off: &mut usize) -> Option<ItemName> {
-        if *buf.get(*off)? != 8 {
-            return None;
-        }
-        *off += 1;
-        let length_end = off.checked_add(2)?;
-        let len = u16::from_be_bytes(buf.get(*off..length_end)?.try_into().ok()?) as usize;
-        *off += 2;
-        let end = off.checked_add(len)?;
-        let bytes = buf.get(*off..end)?;
-        *off += len;
-        let mut units = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let b0 = bytes[i];
-            if b0 & 0x80 == 0 {
-                units.push(b0 as u16);
-                i += 1;
-            } else if b0 & 0xe0 == 0xc0 {
-                let b1 = *bytes.get(i + 1)?;
-                if b1 & 0xc0 != 0x80 { return None; }
-                units.push((((b0 & 0x1f) as u16) << 6) | (b1 & 0x3f) as u16);
-                i += 2;
-            } else if b0 & 0xf0 == 0xe0 {
-                let b1 = *bytes.get(i + 1)?;
-                let b2 = *bytes.get(i + 2)?;
-                if b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 { return None; }
-                units.push((((b0 & 0x0f) as u16) << 12)
-                    | (((b1 & 0x3f) as u16) << 6)
-                    | (b2 & 0x3f) as u16);
-                i += 3;
-            } else {
-                return None;
-            }
-        }
-        let decoded = String::from_utf16(&units).ok()?;
-        ItemName::from_anvil_request(&decoded)
-    }
 }
 
 impl Default for ItemName {
@@ -210,7 +151,7 @@ impl Stack {
     };
 
     pub fn of(item: u32, count: u32) -> Stack {
-        if count == 0 {
+        if count == 0 || item == 0 {
             Stack::EMPTY
         } else {
             Stack {
@@ -233,7 +174,7 @@ impl Stack {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.item.is_none() || self.count == 0
+        self.item.is_none() || self.item == Some(0) || self.count == 0
     }
 
     pub fn count(&self) -> u32 {
@@ -254,107 +195,41 @@ impl Stack {
 // ---------------------------------------------------------------------------
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC.encode`.
+pub fn component_patch(stack: &Stack) -> component_core::Patch {
+    use component_core::{Patch,Value,Tag};
+    let mut patch=Patch::default();
+    if stack.damage>0 { patch.set(COMPONENT_DAMAGE,Value::Int(stack.damage as i32)); }
+    if !stack.custom_name.is_empty() { patch.set(COMPONENT_CUSTOM_NAME,Value::Component(Tag::literal(stack.custom_name.as_str()))); }
+    if stack.repair_cost!=0 { patch.set(COMPONENT_REPAIR_COST,Value::Int(stack.repair_cost)); }
+    patch
+}
 pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
-    if stack.is_empty() {
-        p::write_varint(out, 0);
-        return;
-    }
-    p::write_varint(out, stack.count);
-    // `Item.STREAM_CODEC` = holderRegistry: a reference holder writes id + 1.
-    p::write_varint(out, stack.item.unwrap_or(0).wrapping_add(1));
-    // `DataComponentPatch.STREAM_CODEC` = `[added varint][(type, value)…]
-    // [removed varint][type…]`. Added entries are emitted in component-id order.
-    let added = (stack.damage > 0) as u32
-        + (!stack.custom_name.is_empty()) as u32
-        + (stack.repair_cost != 0) as u32;
-    p::write_varint(out, added);
-    if stack.damage > 0 {
-        p::write_varint(out, COMPONENT_DAMAGE);
-        p::write_varint(out, stack.damage);
-    }
-    if !stack.custom_name.is_empty() {
-        p::write_varint(out, COMPONENT_CUSTOM_NAME);
-        stack.custom_name.write_nbt_string_tag(out);
-    }
-    if stack.repair_cost != 0 {
-        p::write_varint(out, COMPONENT_REPAIR_COST);
-        p::write_varint(out, stack.repair_cost as u32);
-    }
-    p::write_varint(out, 0); // removed count
+    component_core::write_stack(out,&component_core::WireStack { item: stack.item,count: stack.count,patch: component_patch(stack) });
 }
 
-/// `ItemStack.OPTIONAL_STREAM_CODEC.decode` — the inverse, used by tests and by
-/// the Python probe's expectations. Reject truncated, oversized or unsupported
-/// patches without panicking or advancing the caller's cursor on failure.
+/// Bounded legacy adapter. Unsupported values/removals are rejected rather
+/// than projected into a lossy Copy Stack. Production writers share the schema.
 pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
-    fn varint(buf: &[u8], off: &mut usize) -> Option<u32> {
-        let mut value = 0;
-        for shift in 0..5 {
-            let byte = *buf.get(*off)?;
-            *off += 1;
-            if shift == 4 && byte > 0x0f {
-                return None;
-            }
-            value |= ((byte & 0x7f) as u32) << (shift * 7);
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-    let mut pos = *off;
-    let count = varint(buf, &mut pos)?;
-    if count == 0 {
-        *off = pos;
-        return Some(Stack::EMPTY);
-    }
-    if count > i32::MAX as u32 {
-        return None;
-    }
-    let holder = varint(buf, &mut pos)?;
-    if holder == 0 || crate::items::item_registry().by_id((holder - 1) as usize).is_none() {
-        return None;
-    }
-    let added = varint(buf, &mut pos)? as usize;
-    // Only three added codecs are modeled at present. Unknown values cannot be
-    // skipped: their payloads have no common length prefix.
-    if added > 3 || added > buf.len().saturating_sub(pos) / 2 {
-        return None;
-    }
-    let mut seen = 0u32;
-    let mut damage = 0;
-    let mut custom_name = ItemName::EMPTY;
-    let mut repair_cost = 0;
-    for _ in 0..added {
-        let kind = varint(buf, &mut pos)?;
-        if kind >= 32 || seen & (1 << kind) != 0 {
-            return None;
-        }
-        seen |= 1 << kind;
-        match kind {
-            COMPONENT_DAMAGE => damage = varint(buf, &mut pos)?,
-            COMPONENT_CUSTOM_NAME => custom_name = ItemName::read_nbt_string_tag(buf, &mut pos)?,
-            COMPONENT_REPAIR_COST => repair_cost = varint(buf, &mut pos)? as i32,
-            _ => return None,
+    use component_core::{Value,Tag};
+    let mut pos=*off;
+    let wire=component_core::read_stack(buf,&mut pos,crate::items::item_registry().len() as u32).ok()?;
+    if wire.item.is_none() { *off=pos;return Some(Stack::EMPTY); }
+    if !wire.patch.removed.is_empty() { return None; }
+    let mut stack=Stack::of(wire.item?,wire.count);
+    for (id,value) in wire.patch.added {
+        match (id,value) {
+            (COMPONENT_DAMAGE,Value::Int(n)) if n>=0 => stack.damage=n as u32,
+            (COMPONENT_REPAIR_COST,Value::Int(n)) if n>=0 => stack.repair_cost=n,
+            (COMPONENT_CUSTOM_NAME,Value::Component(Tag::String(units))) => {
+                let text=String::from_utf16(&units).ok()?;
+                let name=ItemName::from_anvil_request(&text)?;
+                if name.as_str()!=text { return None; } // no name filtering during packet decode
+                stack.custom_name=name;
+            },
+            _=>return None,
         }
     }
-    if damage > i32::MAX as u32 || repair_cost < 0 {
-        return None;
-    }
-    let removed = varint(buf, &mut pos)?;
-    // Until Stack has a typed removed set, accepting it would silently erase
-    // the caller's intent and serialize a different patch on the next sync.
-    if removed != 0 {
-        return None;
-    }
-    *off = pos;
-    Some(Stack {
-        item: Some(holder - 1),
-        count,
-        damage,
-        custom_name,
-        repair_cost,
-    })
+    *off=pos;Some(stack)
 }
 
 /// CB 19 `container_set_content` body.
@@ -793,7 +668,7 @@ mod tests {
     fn r011_stack_decoder_rejects_overflow_and_unrepresentable_removals() {
         for wire in [
             vec![0x80, 0x80, 0x80, 0x80, 0x10], // fifth-byte overflow
-            vec![1, 0, 0, 0], // invalid direct item holder
+            vec![1, 0xfa, 0x0c, 0, 0], // item1658 is outside the official1658-entry registry
             vec![1, 8, 1, 3, 1, 1, 3], // conflicting add/remove
             vec![1, 8, 2, 3, 1, 3, 2, 0], // repeated addition
             vec![1, 8, 0, 1, 3], // Stack cannot represent explicit removal yet
@@ -833,7 +708,7 @@ mod tests {
         // dirt = item registry id 0 in this project's table? use a fixed id.
         let mut out = Vec::new();
         write_stack(&mut out, &Stack::of(7, 3));
-        assert_eq!(out, vec![3, 8, 0, 0]);
+        assert_eq!(out, vec![3, 7, 0, 0]);
         let mut off = 0;
         assert_eq!(read_stack(&out, &mut off), Some(Stack::of(7, 3)));
         assert_eq!(off, out.len());
@@ -852,12 +727,12 @@ mod tests {
 
     #[test]
     fn a_damaged_stack_carries_one_damage_component() {
-        // `DataComponentPatch` = [added=1][type=3 (DAMAGE)][value][removed=0];
+        // `DataComponentPatch` = [added=1][removed=0][type=3 (DAMAGE)][value];
         // `DataComponents.java:127-129` wires DAMAGE to `ByteBufCodecs.VAR_INT`
         // and `data_components.rs` puts `damage` at registry id 3.
         let mut out = Vec::new();
         write_stack(&mut out, &Stack::damaged(7, 1, 120));
-        assert_eq!(out, vec![1, 8, 1, 3, 120, 0]);
+        assert_eq!(out, vec![1, 7, 1, 0, 3, 120]);
         let mut off = 0;
         assert_eq!(read_stack(&out, &mut off), Some(Stack::damaged(7, 1, 120)));
         assert_eq!(off, out.len());
@@ -866,7 +741,7 @@ mod tests {
     #[test]
     fn repair_cost_component_is_decoded_from_its_varint_codec() {
         // Java 26.3 DataComponents.REPAIR_COST (id 19) uses VAR_INT.
-        let wire = [1, 8, 1, 19, 0xac, 0x02, 0];
+        let wire = [1, 7, 1, 0, 19, 0xac, 0x02];
         let mut off = 0;
         let stack = read_stack(&wire, &mut off).expect("REPAIR_COST stack rejected");
         assert_eq!(stack.repair_cost, 300);
@@ -895,8 +770,8 @@ mod tests {
         let mut hurt = Vec::new();
         write_stack(&mut hurt, &Stack::damaged(7, 1, 1));
         assert_ne!(plain, hurt);
-        assert_eq!(plain, vec![1, 8, 0, 0]);
-        assert_eq!(hurt, vec![1, 8, 1, 3, 1, 0]);
+        assert_eq!(plain, vec![1, 7, 0, 0]);
+        assert_eq!(hurt, vec![1, 7, 1, 0, 3, 1]);
     }
 
     #[test]
@@ -991,5 +866,35 @@ mod tests {
         assert_eq!(decode_set_carried_item(&[0, 3]), Some(3));
         assert_eq!(decode_set_carried_item(&[0xFF, 0xFF]), None, "negative slot");
         assert_eq!(decode_set_carried_item(&[0]), None, "truncated");
+    }
+}
+
+#[cfg(test)]
+mod official_component_patch_tests {
+    use super::*;
+    #[test]
+    fn official_damage_and_repair_stack_framing() {
+        let rows: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/component_patch_26_3.json")).unwrap();
+        for row in rows.as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            if !["damage_only","repair_only","legacy_safe"].contains(&name) { continue; }
+            let wire = hex::decode(row["wire"].as_str().unwrap()).unwrap();
+            let mut stack = Stack::of(row["item_id"].as_u64().unwrap() as u32,1);
+            if name != "repair_only" { stack.damage=120; }
+            if name == "repair_only" { stack.repair_cost=300; }
+            if name == "legacy_safe" { stack.repair_cost=5;stack.custom_name=ItemName::from_anvil_request("Rope😀").unwrap(); }
+            let mut encoded=Vec::new();write_stack(&mut encoded,&stack);
+            assert_eq!(encoded,wire,"official {name} framing");
+            let mut off=0;assert_eq!(read_stack(&wire,&mut off),Some(stack));assert_eq!(off,wire.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod official_air_tests {
+    #[test]
+    fn raw_air_item_decodes_as_empty_like_the_official_optional_codec() {
+        let mut off=0;assert_eq!(super::read_stack(&[1,0,0,0],&mut off),Some(super::Stack::EMPTY));assert_eq!(off,4);
+        let mut encoded=Vec::new();super::write_stack(&mut encoded,&super::Stack::of(0,1));assert_eq!(encoded,[0]);
     }
 }

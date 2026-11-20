@@ -1,0 +1,286 @@
+//! Shared, owned component values. No process-global interning or leaked stacks.
+//! Unknown added codecs fail explicitly: component values are not length framed.
+use std::collections::{BTreeMap, BTreeSet};
+
+pub mod component_ids;
+use component_ids::*;
+pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
+pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NBT_DEPTH: usize = 64;
+const MAX_NBT_NODES: usize = 65536;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tag {
+    Byte(i8), Short(i16), Int(i32), Long(i64), Float(u32), Double(u64),
+    Bytes(Vec<u8>), String(Vec<u16>), List(u8, Vec<Tag>),
+    Compound(BTreeMap<Vec<u16>, Tag>), Ints(Vec<i32>), Longs(Vec<i64>),
+}
+impl Tag {
+    pub fn kind(&self) -> u8 {
+        match self { Self::Byte(_) => 1, Self::Short(_) => 2, Self::Int(_) => 3,
+            Self::Long(_) => 4, Self::Float(_) => 5, Self::Double(_) => 6,
+            Self::Bytes(_) => 7, Self::String(_) => 8, Self::List(..) => 9,
+            Self::Compound(_) => 10, Self::Ints(_) => 11, Self::Longs(_) => 12 }
+    }
+    pub fn literal(text: &str) -> Self { Self::String(text.encode_utf16().collect()) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Int(i32), Unit, Rarity(u32), CustomData(Tag), Component(Tag),
+    Lore(Vec<Tag>), Enchantments(BTreeMap<u32, u32>),
+    Potion(PotionContents),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectDetails {
+    pub amplifier: i32, pub duration: i32,
+    pub ambient: bool, pub particles: bool, pub icon: bool,
+    pub hidden: Option<Box<EffectDetails>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PotionContents {
+    pub potion: Option<u32>, pub color: Option<u32>,
+    pub effects: Vec<(u32, EffectDetails)>, pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Patch {
+    pub added: BTreeMap<u32, Value>,
+    pub removed: BTreeSet<u32>,
+}
+impl Patch {
+    /// Prototype fallback is separate from patch identity. A removal suppresses
+    /// even a prototype default; an explicit default-valued addition is retained.
+    pub fn effective<'a>(&'a self, id: u32, prototype: &'a BTreeMap<u32, Value>) -> Option<&'a Value> {
+        if self.removed.contains(&id) { None } else { self.added.get(&id).or_else(|| prototype.get(&id)) }
+    }
+    pub fn set(&mut self, id: u32, value: Value) {
+        self.removed.remove(&id); self.added.insert(id, value);
+    }
+    pub fn remove(&mut self, id: u32) {
+        self.added.remove(&id); self.removed.insert(id);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireStack { pub item: Option<u32>, pub count: u32, pub patch: Patch }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error { Truncated, VarInt, Limit, Invalid, Duplicate(u32), Unsupported(u32) }
+
+pub struct Cursor<'a> { buf: &'a [u8], pub pos: usize, nodes: usize }
+impl<'a> Cursor<'a> {
+    pub fn new(buf: &'a [u8], pos: usize) -> Self { Self { buf, pos, nodes: 0 } }
+    pub fn remaining(&self) -> usize { self.buf.len().saturating_sub(self.pos) }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.pos.checked_add(n).ok_or(Error::Limit)?;
+        let bytes = self.buf.get(self.pos..end).ok_or(Error::Truncated)?;
+        self.pos = end; Ok(bytes)
+    }
+    pub fn byte(&mut self) -> Result<u8, Error> { Ok(self.take(1)?[0]) }
+    fn boolean(&mut self) -> Result<bool, Error> { Ok(self.byte()? != 0) }
+    fn holder(&mut self, component: u32) -> Result<u32, Error> {
+        let id = self.varint()?;
+        let _ = component;
+        if id > i32::MAX as u32 { return Err(Error::Invalid); }
+        Ok(id) // holderRegistry is a raw registry ID, unlike direct-capable holder codecs.
+    }
+    fn effect_details(&mut self, depth: usize) -> Result<EffectDetails, Error> {
+        if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
+        Ok(EffectDetails { amplifier: self.varint()? as i32, duration: self.varint()? as i32,
+            ambient: self.boolean()?, particles: self.boolean()?, icon: self.boolean()?,
+            hidden: if self.boolean()? { Some(Box::new(self.effect_details(depth+1)?)) } else { None } })
+    }
+    pub fn varint(&mut self) -> Result<u32, Error> {
+        let mut value = 0;
+        for shift in 0..5 { let b = self.byte()?;
+            if shift == 4 && b > 15 { return Err(Error::VarInt); }
+            value |= ((b & 127) as u32) << (shift * 7);
+            if b & 128 == 0 { return Ok(value); }
+        }
+        Err(Error::VarInt)
+    }
+    pub fn i16(&mut self) -> Result<i16, Error> { Ok(i16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
+    fn u16(&mut self) -> Result<u16, Error> { Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
+    fn i32(&mut self) -> Result<i32, Error> { Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    fn i64(&mut self) -> Result<i64, Error> { Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap())) }
+    fn length(&mut self, width: usize) -> Result<usize, Error> {
+        let n = self.i32()?;
+        if n < 0 || n as usize > MAX_NBT_NODES || (n as usize).saturating_mul(width) > self.remaining() {
+            return Err(Error::Limit);
+        }
+        Ok(n as usize)
+    }
+    fn mutf8(&mut self) -> Result<Vec<u16>, Error> {
+        let n = self.u16()? as usize;
+        let bytes = self.take(n)?; let mut out = Vec::new(); let mut i = 0;
+        while i < n {
+            let b = bytes[i]; i += 1;
+            let value = if b & 128 == 0 { b as u16 }
+            else if b & 224 == 192 {
+                let c = *bytes.get(i).ok_or(Error::Invalid)?; i += 1;
+                if c & 192 != 128 { return Err(Error::Invalid); }
+                ((b & 31) as u16) << 6 | (c & 63) as u16
+            } else if b & 240 == 224 {
+                let c = *bytes.get(i).ok_or(Error::Invalid)?;
+                let d = *bytes.get(i+1).ok_or(Error::Invalid)?; i += 2;
+                if c & 192 != 128 || d & 192 != 128 { return Err(Error::Invalid); }
+                ((b & 15) as u16) << 12 | ((c & 63) as u16) << 6 | (d & 63) as u16
+            } else { return Err(Error::Invalid); };
+            out.push(value);
+        }
+        Ok(out)
+    }
+    pub fn nbt(&mut self) -> Result<Tag, Error> { let kind = self.byte()?; self.tag(kind, 0) }
+    fn tag(&mut self, kind: u8, depth: usize) -> Result<Tag, Error> {
+        self.nodes += 1;
+        if depth > MAX_NBT_DEPTH || self.nodes > MAX_NBT_NODES { return Err(Error::Limit); }
+        Ok(match kind {
+            1 => Tag::Byte(self.byte()? as i8), 2 => Tag::Short(self.i16()?),
+            3 => Tag::Int(self.i32()?), 4 => Tag::Long(self.i64()?),
+            5 => Tag::Float(self.i32()? as u32), 6 => Tag::Double(self.i64()? as u64),
+            7 => { let n = self.length(1)?; Tag::Bytes(self.take(n)?.to_vec()) },
+            8 => Tag::String(self.mutf8()?),
+            9 => { let ty = self.byte()?; let n = self.length(1)?;
+                if ty > 12 || (ty == 0 && n != 0) { return Err(Error::Invalid); }
+                let mut values = Vec::new();
+                for _ in 0..n { values.push(self.tag(ty, depth+1)?); }
+                Tag::List(ty, values)
+            },
+            10 => { let mut fields = BTreeMap::new();
+                loop { let ty = self.byte()?; if ty == 0 { break; }
+                    let name = self.mutf8()?;
+                    fields.insert(name, self.tag(ty, depth+1)?);
+                }
+                Tag::Compound(fields)
+            },
+            11 => { let n = self.length(4)?; let mut v = Vec::new(); for _ in 0..n { v.push(self.i32()?); } Tag::Ints(v) },
+            12 => { let n = self.length(8)?; let mut v = Vec::new(); for _ in 0..n { v.push(self.i64()?); } Tag::Longs(v) },
+            _ => return Err(Error::Invalid),
+        })
+    }
+    pub fn patch(&mut self) -> Result<Patch, Error> {
+        let start = self.pos;
+        let added = self.varint()?; let removed = self.varint()?;
+        if added > COMPONENT_COUNT || removed > COMPONENT_COUNT || added.saturating_add(removed) > COMPONENT_COUNT { return Err(Error::Limit); }
+        let mut patch = Patch::default();
+        for _ in 0..added {
+            let id = self.varint()?;
+            if id >= COMPONENT_COUNT { return Err(Error::Invalid); }
+            if patch.added.contains_key(&id) { return Err(Error::Duplicate(id)); }
+            let value = match id {
+                CUSTOM_DATA => { let tag = self.nbt()?; if tag.kind() != 10 { return Err(Error::Invalid); } Value::CustomData(tag) },
+                MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
+                    if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
+                UNBREAKABLE => Value::Unit,
+                CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
+                LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
+                    let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
+                RARITY => { let n = self.varint()?; if n > 3 { return Err(Error::Invalid); } Value::Rarity(n) },
+                ENCHANTMENTS | STORED_ENCHANTMENTS => { let n = self.varint()?; if n > 256 || n as usize > self.remaining()/2 { return Err(Error::Limit); }
+                    let mut levels = BTreeMap::new();
+                    for _ in 0..n { let holder = self.varint()?; let level = self.varint()?;
+                        if holder > i32::MAX as u32 { return Err(Error::Invalid); }
+                        if level > i32::MAX as u32 { return Err(Error::Invalid); }
+                        if levels.insert(holder, level).is_some() { return Err(Error::Duplicate(id)); }
+                    } Value::Enchantments(levels) },
+                POTION_CONTENTS => {
+                    let potion = if self.boolean()? { Some(self.holder(id)?) } else { None };
+                    let color = if self.boolean()? { Some(self.i32()? as u32) } else { None };
+                    let n = self.varint()?;
+                    if n > 256 || n as usize > self.remaining()/7 { return Err(Error::Limit); }
+                    let mut effects = Vec::new();
+                    for _ in 0..n { effects.push((self.varint()?, self.effect_details(0)?)); }
+                    let name = if self.boolean()? {
+                        let len = self.varint()? as usize;
+                        if len > 32767 * 3 { return Err(Error::Limit); }
+                        let text = std::str::from_utf8(self.take(len)?).map_err(|_| Error::Invalid)?;
+                        if text.encode_utf16().count() > 32767 { return Err(Error::Limit); }
+                        Some(text.to_owned())
+                    } else { None };
+                    Value::Potion(PotionContents { potion, color, effects, name })
+                },
+                _ => return Err(Error::Unsupported(id)),
+            };
+            patch.added.insert(id, value);
+            if self.pos - start > MAX_WIRE_BYTES { return Err(Error::Limit); }
+        }
+        for _ in 0..removed {
+            let id = self.varint()?;
+            if id >= COMPONENT_COUNT { return Err(Error::Invalid); }
+            if patch.added.contains_key(&id) || !patch.removed.insert(id) { return Err(Error::Duplicate(id)); }
+        }
+        Ok(patch)
+    }
+}
+
+pub fn read_stack(buf: &[u8], off: &mut usize, item_count: u32) -> Result<WireStack, Error> {
+    if buf.len() > MAX_WIRE_BYTES { return Err(Error::Limit); }
+    let mut c = Cursor::new(buf, *off);
+    let count = c.varint()?;
+    if count == 0 { *off = c.pos; return Ok(WireStack { item: None, count: 0, patch: Patch::default() }); }
+    if count > i32::MAX as u32 { return Err(Error::Invalid); }
+    let holder = c.varint()?;
+    if holder >= item_count { return Err(Error::Invalid); }
+    let patch = c.patch()?;
+    *off = c.pos;
+    if holder == 0 { return Ok(WireStack { item: None, count: 0, patch: Patch::default() }); }
+    Ok(WireStack { item: Some(holder), count, patch })
+}
+
+pub fn varint(out: &mut Vec<u8>, mut n: u32) {
+    while n >= 128 { out.push((n as u8) | 128); n >>= 7; } out.push(n as u8);
+}
+fn mutf8(out: &mut Vec<u8>, value: &[u16]) {
+    let mut bytes = Vec::new();
+    for &c in value { if c != 0 && c < 128 { bytes.push(c as u8); }
+        else if c < 2048 { bytes.extend_from_slice(&[192 | (c >> 6) as u8, 128 | (c & 63) as u8]); }
+        else { bytes.extend_from_slice(&[224 | (c >> 12) as u8,128 | ((c >> 6) & 63) as u8,128 | (c & 63) as u8]); }
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes()); out.extend(bytes);
+}
+pub fn write_nbt(out: &mut Vec<u8>, tag: &Tag) { out.push(tag.kind()); tag_payload(out, tag); }
+fn tag_payload(out: &mut Vec<u8>, tag: &Tag) {
+    match tag {
+        Tag::Byte(n) => out.push(*n as u8), Tag::Short(n) => out.extend(n.to_be_bytes()),
+        Tag::Int(n) => out.extend(n.to_be_bytes()), Tag::Long(n) => out.extend(n.to_be_bytes()),
+        Tag::Float(n) => out.extend(n.to_be_bytes()), Tag::Double(n) => out.extend(n.to_be_bytes()),
+        Tag::String(s) => mutf8(out,s),
+        Tag::Bytes(v) => { out.extend((v.len() as i32).to_be_bytes()); out.extend(v); },
+        Tag::List(ty,v) => { out.push(*ty); out.extend((v.len() as i32).to_be_bytes()); for x in v { tag_payload(out,x); } },
+        Tag::Compound(v) => { for (key,value) in v { out.push(value.kind()); mutf8(out,key); tag_payload(out,value); } out.push(0); },
+        Tag::Ints(v) => { out.extend((v.len() as i32).to_be_bytes()); for n in v { out.extend(n.to_be_bytes()); } },
+        Tag::Longs(v) => { out.extend((v.len() as i32).to_be_bytes()); for n in v { out.extend(n.to_be_bytes()); } },
+    }
+}
+pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
+    varint(out,patch.added.len() as u32); varint(out,patch.removed.len() as u32);
+    for (id,value) in &patch.added {
+        varint(out,*id);
+        match value {
+            Value::Int(n) => varint(out,*n as u32), Value::Unit => {}, Value::Rarity(n) => varint(out,*n),
+            Value::CustomData(tag) | Value::Component(tag) => write_nbt(out,tag),
+            Value::Lore(lines) => { varint(out,lines.len() as u32); for line in lines { write_nbt(out,line); } },
+            Value::Enchantments(levels) => { varint(out,levels.len() as u32); for (id,level) in levels { varint(out,*id); varint(out,*level); } },
+            Value::Potion(p) => {
+                out.push(p.potion.is_some() as u8); if let Some(id) = p.potion { varint(out,id); }
+                out.push(p.color.is_some() as u8); if let Some(color) = p.color { out.extend(color.to_be_bytes()); }
+                varint(out,p.effects.len() as u32);
+                for (id,details) in &p.effects { varint(out,*id); write_details(out,details); }
+                out.push(p.name.is_some() as u8);
+                if let Some(name) = &p.name { varint(out,name.len() as u32); out.extend(name.as_bytes()); }
+            },
+        }
+    }
+    for id in &patch.removed { varint(out,*id); }
+}
+fn write_details(out: &mut Vec<u8>, d: &EffectDetails) {
+    varint(out,d.amplifier as u32); varint(out,d.duration as u32);
+    out.extend_from_slice(&[d.ambient as u8,d.particles as u8,d.icon as u8,d.hidden.is_some() as u8]);
+    if let Some(hidden) = &d.hidden { write_details(out,hidden); }
+}
+pub fn write_stack(out: &mut Vec<u8>, stack: &WireStack) {
+    if stack.item.is_none() || stack.item == Some(0) || stack.count == 0 { varint(out,0); return; }
+    varint(out,stack.count); varint(out,stack.item.unwrap()); write_patch(out,&stack.patch);
+}
