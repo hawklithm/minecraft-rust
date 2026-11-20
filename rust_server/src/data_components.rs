@@ -2,9 +2,10 @@
 //! `net.minecraft.core.component.DataComponents` (decompiled server-26.3.jar).
 //!
 //! Evidence (work/FINDINGS_LEDGER.md E16/E17):
-//!  - 121 `DataComponentType` constants, declaration order == registry ID
+//!  - 122 registered component types, official runtime report order == registry ID
 //!    (custom_data=0). LOCK registers via `LockCode.TAG_LOCK` = "lock"
-//!    (LockCode.java L21) — the only non-literal id.
+//!    (LockCode.java L21). BLOCK_STATE also registers with a non-literal key;
+//!    declaration-text extraction previously missed it (runtime ID 78).
 //!  - `COMMON_ITEM_COMPONENTS` (DataComponents.java L484) sets the default
 //!    component values every item starts with, notably MAX_STACK_SIZE=64 —
 //!    corroborating `Item.DEFAULT_MAX_STACK_SIZE = 64` (Item.java L133).
@@ -83,7 +84,7 @@ mod tests {
     #[test]
     fn registry_size_and_first() {
         let r = reg();
-        assert_eq!(r.len(), 121);
+        assert_eq!(r.len(), 122);
         assert_eq!(r.path_of(0), Some("custom_data"));
         assert_eq!(r.id_of("custom_data"), Some(0));
     }
@@ -105,8 +106,28 @@ mod tests {
     fn lock_component_uses_lockcode_tag() {
         let r = reg();
         // LOCK = register(LockCode.TAG_LOCK, ...) and TAG_LOCK = "lock"
-        assert_eq!(r.id_of("lock"), Some(80));
-        assert_eq!(r.path_of(80), Some("lock"));
+        assert_eq!(r.id_of("lock"), Some(81));
+        assert_eq!(r.path_of(81), Some("lock"));
+    }
+
+    #[test]
+    fn r0441_component_ids_match_official_runtime_report() {
+        let r = reg();
+        // net.minecraft.data.Main --reports, server-26.3.jar. BLOCK_STATE is
+        // registered with a non-literal key and was missed by the old extractor.
+        assert_eq!(r.len(), 122);
+        assert_eq!(r.path_of(78), Some("block_state"));
+        assert_eq!(r.id_of("bees"), Some(79));
+        assert_eq!(r.id_of("lock"), Some(81));
+        assert_eq!(r.id_of("cushion/color"), Some(121));
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/data_components_26_3.json"
+        )).unwrap();
+        let paths = fixture["paths"].as_array().unwrap();
+        assert_eq!(r.len(), paths.len());
+        for (id, path) in paths.iter().enumerate() {
+            assert_eq!(r.path_of(id), path.as_str(), "official ID {id}");
+        }
     }
 
     #[test]
@@ -120,7 +141,7 @@ mod tests {
         let mut sorted = seen.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 121, "component paths must be unique");
+        assert_eq!(sorted.len(), 122, "component paths must be unique");
     }
 
     #[test]
