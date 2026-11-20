@@ -4805,11 +4805,9 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                 Some(item) => {
                                     let mut slots = w.block_entities.slots_of(pos).unwrap_or_default();
                                     if slot >= slots.len() {
-                                        slots.resize(slot + 1, crate::block_entities::ItemStack { item: 0, count: 0 });
+                                        slots.resize(slot + 1, crate::block_entities::ItemStack::EMPTY);
                                     }
-                                    slots[slot] = crate::block_entities::ItemStack {
-                                        item: item as u32, count,
-                                    };
+                                    slots[slot] = crate::block_entities::ItemStack::of(item as u32, count);
                                     w.block_entities.set_slots(pos, &slots);
                                     w.mark_chunk_dirty(pos.0 >> 4, pos.2 >> 4);
                                     lines.push(format!("container put {name} x{count} at slot {slot}"));
@@ -4821,10 +4819,10 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             match w.block_entities.slots_of(pos) {
                                 Some(slots) => {
                                     let entries: Vec<String> = slots.iter().enumerate()
-                                        .filter(|(_, s)| s.count > 0 && s.item != 0)
+                                        .filter(|(_, s)| !s.is_empty())
                                         .map(|(i, s)| {
                                             let name = crate::items::item_registry()
-                                                .name_of(s.item as usize).unwrap_or("air");
+                                                .name_of(s.item.unwrap_or(0) as usize).unwrap_or("air");
                                             format!("{}:{}x{}", i, name, s.count)
                                         }).collect();
                                     lines.push(format!("container {:?} [{}]", pos, entries.join(" ")));
@@ -7358,7 +7356,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                         "empty".to_string()
                     } else {
                         let name = crate::items::item_registry()
-                            .name_of(s.item as usize)
+                            .name_of(s.item.unwrap_or(0) as usize)
                             .unwrap_or("?");
                         format!("{name}x{}", s.count)
                     }

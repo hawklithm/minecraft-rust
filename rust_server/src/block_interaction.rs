@@ -1553,16 +1553,17 @@ impl BlockWorld {
             let Some(slots) = self.block_entities.slots_of(pos) else { continue };
             let mut items = Vec::new();
             for (index, stack) in slots.iter().enumerate() {
-                if stack.count == 0 || stack.item == 0 {
+                if stack.is_empty() {
                     continue;
                 }
                 let mut entry = crate::nbt::Compound::new();
                 entry.put_byte("Slot", index as i8);
                 let name = crate::items::item_registry()
-                    .name_of(stack.item as usize)
+                    .name_of(stack.item.unwrap_or(0) as usize)
                     .unwrap_or("air");
                 entry.put_string("id", &format!("minecraft:{name}"));
                 entry.put_int("count", stack.count as i32);
+                if let Some(components)=crate::inventory::modeled_components_to_nbt(stack){entry.put_compound("components",components);}
                 items.push(crate::nbt::Tag::Compound(entry));
             }
             be.data.put_list("Items", items);
@@ -1576,7 +1577,7 @@ impl BlockWorld {
         for be in &chunk.block_entities {
             let Some(list) = be.data.get_list("Items") else { continue };
             let mut slots = vec![
-                crate::block_entities::ItemStack { item: 0, count: 0 };
+                crate::block_entities::ItemStack::EMPTY;
                 if be.id.contains("hopper") { 5 } else { 27 }
             ];
             for tag in list {
@@ -1593,7 +1594,9 @@ impl BlockWorld {
                     _ => 1,
                 };
                 if slot < slots.len() {
-                    slots[slot] = crate::block_entities::ItemStack { item: item as u32, count };
+                    let mut stack=crate::inventory::Stack::of(item as u32,count);
+                    if let Some(components)=entry.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
+                    slots[slot]=stack;
                 }
             }
             out.push(((be.x, be.y, be.z), slots));
@@ -2340,19 +2343,19 @@ impl BlockWorld {
     fn merchant_container(&mut self, villager: u32) -> &mut Vec<crate::block_entities::ItemStack> {
         self.merchant_slots.entry(villager).or_insert_with(|| {
             vec![
-                crate::block_entities::ItemStack { item: 0, count: 0 };
+                crate::block_entities::ItemStack::EMPTY;
                 crate::containers::MERCHANT_SLOTS
             ]
         })
     }
 
     fn item_pair(
-        stack: crate::block_entities::ItemStack,
+        stack: &crate::block_entities::ItemStack,
     ) -> (Option<u32>, u32) {
         if stack.count == 0 {
             (None, 0)
         } else {
-            (Some(stack.item), stack.count)
+            (stack.item, stack.count)
         }
     }
 
@@ -2362,8 +2365,8 @@ impl BlockWorld {
         &self,
         villager: u32,
         selected: u32,
-        buy_a: crate::block_entities::ItemStack,
-        buy_b: crate::block_entities::ItemStack,
+        buy_a: &crate::block_entities::ItemStack,
+        buy_b: &crate::block_entities::ItemStack,
     ) -> Option<usize> {
         let offers = &self.merchants.get(&villager)?.offers;
         let a = Self::item_pair(buy_a);
@@ -2388,26 +2391,26 @@ impl BlockWorld {
             let slots = self.merchant_container(villager);
             if slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count == 0 {
                 (
-                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
-                    crate::block_entities::ItemStack { item: 0, count: 0 },
+                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].clone(),
+                    crate::block_entities::ItemStack::EMPTY,
                 )
             } else {
                 (
-                    slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize],
-                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+                    slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].clone(),
+                    slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].clone(),
                 )
             }
         };
         let result = if buy_a.count == 0 {
             (0, 0)
         } else {
-            self.merchant_active_offer_index(villager, selected, buy_a, buy_b)
+            self.merchant_active_offer_index(villager, selected, &buy_a, &buy_b)
                 .and_then(|i| self.merchants.get(&villager)?.offers.get(i))
                 .map(|o| o.assemble())
                 .unwrap_or((0, 0))
         };
         self.merchant_container(villager)[crate::containers::MERCHANT_RESULT_SLOT as usize] =
-            crate::block_entities::ItemStack { item: result.0, count: result.1 };
+            crate::block_entities::ItemStack::of(result.0, result.1);
         if result.1 == 0 {
             crate::inventory::Stack::EMPTY
         } else {
@@ -2434,24 +2437,24 @@ impl BlockWorld {
         }
         let (buy_a, buy_b) = if slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].count == 0 {
             (
-                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
-                crate::block_entities::ItemStack { item: 0, count: 0 },
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].clone(),
+                crate::block_entities::ItemStack::EMPTY,
             )
         } else {
             (
-                slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize],
-                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize],
+                slots[crate::containers::MERCHANT_PAYMENT1_SLOT as usize].clone(),
+                slots[crate::containers::MERCHANT_PAYMENT2_SLOT as usize].clone(),
             )
         };
-        let index = self.merchant_active_offer_index(villager, selected, buy_a, buy_b)?;
+        let index = self.merchant_active_offer_index(villager, selected, &buy_a, &buy_b)?;
         let offer = *self.merchants.get(&villager)?.offers.get(index)?;
         let (spent_a, spent_b) = {
             let m = self.merchants.get_mut(&villager)?;
             let o = m.offers.get_mut(index)?;
             o.try_take(
-                Self::item_pair(buy_a).0,
+                Self::item_pair(&buy_a).0,
                 buy_a.count,
-                Self::item_pair(buy_b).0,
+                Self::item_pair(&buy_b).0,
                 buy_b.count,
             )?
         };
@@ -3463,15 +3466,9 @@ impl BlockWorld {
                 .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             vec![
-                crate::block_entities::ItemStack {
-                    item: inputs[0].item.unwrap_or(0),
-                    count: inputs[0].count,
-                },
-                crate::block_entities::ItemStack {
-                    item: inputs[1].item.unwrap_or(0),
-                    count: inputs[1].count,
-                },
-                crate::block_entities::ItemStack { item: 0, count: 0 },
+                inputs[0].clone(),
+                inputs[1].clone(),
+                crate::block_entities::ItemStack::EMPTY,
             ]
         } else if kind.is_furnace() {
             let rt = self
@@ -3480,48 +3477,27 @@ impl BlockWorld {
                 .cloned()
                 .unwrap_or_else(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
             vec![
-                crate::block_entities::ItemStack {
-                    item: rt.input.item.unwrap_or(0),
-                    count: rt.input.count,
-                },
-                crate::block_entities::ItemStack {
-                    item: rt.fuel.item.unwrap_or(0),
-                    count: rt.fuel.count,
-                },
-                crate::block_entities::ItemStack {
-                    item: rt.output.item.unwrap_or(0),
-                    count: rt.output.count,
-                },
+                rt.input.clone(),
+                rt.fuel.clone(),
+                rt.output.clone(),
             ]
         } else if kind == crate::containers::MenuKind::Stonecutter {
             let rt = self.stonecutters.entry(key).or_default().clone();
             carried = rt.carried;
             vec![
-                crate::block_entities::ItemStack {
-                    item: rt.input.item.unwrap_or(0),
-                    count: rt.input.count,
-                },
-                crate::block_entities::ItemStack {
-                    item: rt.result.item.unwrap_or(0),
-                    count: rt.result.count,
-                },
+                rt.input.clone(),
+                rt.result.clone(),
             ]
         } else if kind == crate::containers::MenuKind::Crafting {
             let rt = self.workbenches.entry(key).or_default().clone();
             carried = rt.carried;
             let mut slots = vec![
-                crate::block_entities::ItemStack { item: 0, count: 0 };
+                crate::block_entities::ItemStack::EMPTY;
                 crate::containers::CRAFTING_SLOTS
             ];
-            slots[0] = crate::block_entities::ItemStack {
-                item: rt.result.item.unwrap_or(0),
-                count: rt.result.count,
-            };
+            slots[0] = rt.result.clone();
             for (i, stack) in rt.grid.iter().enumerate() {
-                slots[1 + i] = crate::block_entities::ItemStack {
-                    item: stack.item.unwrap_or(0),
-                    count: stack.count,
-                };
+                slots[1 + i] = stack.clone();
             }
             slots
         } else {
@@ -3584,18 +3560,9 @@ impl BlockWorld {
                 .cloned()
                 .unwrap_or_else(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
             vec![
-                crate::block_entities::ItemStack {
-                    item: rt.input.item.unwrap_or(0),
-                    count: rt.input.count,
-                },
-                crate::block_entities::ItemStack {
-                    item: rt.fuel.item.unwrap_or(0),
-                    count: rt.fuel.count,
-                },
-                crate::block_entities::ItemStack {
-                    item: rt.output.item.unwrap_or(0),
-                    count: rt.output.count,
-                },
+                rt.input.clone(),
+                rt.fuel.clone(),
+                rt.output.clone(),
             ]
         } else if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots.get(&(pos.0 as u32)).cloned().unwrap_or_default()
@@ -4058,7 +4025,7 @@ impl BlockWorld {
                     let leftover = self
                         .inventories
                         .get_mut(&key)
-                        .map(|inv| inv.add(slot.item, slot.count))
+                        .map(|inv| inv.add_stack(slot.clone()))
                         .unwrap_or(slot.count);
                     if leftover > 0 {
                         let id = self.take_entity_id();
@@ -4067,7 +4034,7 @@ impl BlockWorld {
                             crate::inventory::DroppedItem::new(
                                 id,
                                 (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64, menu.pos.2 as f64 + 0.5),
-                                slot.item,
+                                slot.item.unwrap_or(0),
                                 leftover,
                             ),
                         );
@@ -5546,6 +5513,22 @@ impl BlockWorld {
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
         chunk.set_block_in_section(lx, y, lz, id);
+        // Register persistent containers at placement, independently of menu
+        // opening. Generated/loaded records and their contents stay intact.
+        let persistent_container = match block_name_of(id) {
+            "chest" | "trapped_chest" => Some((crate::block_entities::ContainerKind::Chest, "minecraft:chest")),
+            "barrel" => Some((crate::block_entities::ContainerKind::Chest, "minecraft:barrel")),
+            "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
+            _ => None,
+        };
+        if let Some((kind, entity_id)) = persistent_container {
+            if !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
+                chunk.block_entities.push(crate::feature_placement::BlockEntity {
+                    x, y, z, id: entity_id.into(), data: crate::nbt::Compound::new(),
+                });
+            }
+            self.block_entities.ensure_container(pos, kind);
+        }
         // A block write resets the fluid state: a fluid block becomes a
 // source.
         self.fluid_levels.remove(&pos);
@@ -6054,6 +6037,11 @@ impl BlockWorld {
         let mut rt = std::mem::take(&mut self.block_entities);
         let outcome = rt.tick(self);
         self.block_entities = rt;
+        for movement in &outcome.moves {
+            for pos in [movement.from, movement.to] {
+                self.dirty_chunks.insert((pos.0 >> 4, pos.2 >> 4));
+            }
+        }
         outcome
     }
 
@@ -6795,7 +6783,7 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].0, pos);
         for (slot, (id, _, _)) in templates.iter().enumerate() {
-            assert_eq!(restored[0].1[slot], crate::block_entities::ItemStack { item: *id as u32, count: 2 });
+            assert_eq!(restored[0].1[slot], crate::block_entities::ItemStack::of(*id as u32, 2));
         }
         let mut world = BlockWorld::new(42);
         world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
@@ -6811,13 +6799,56 @@ mod tests {
     }
 
     #[test]
+    fn common_stack_ordinary_placement_registers_hoppers_without_opening_windows(){
+        let mut world=BlockWorld::new(42);let(source,hopper,dest)=((4,66,4),(4,65,4),(4,64,4));
+        for(pos,name)in[(source,"chest"),(hopper,"hopper"),(dest,"chest")]{
+            assert!(world.set_block(pos,block_registry().id_of(name).unwrap()as u32));
+        }
+        assert_eq!(world.block_entities.containers.len(),3,"ordinary placement must create ticking runtime state before any menu opens");
+        let chunk=world.get_or_generate(0,0);assert_eq!(chunk.block_entities.iter().filter(|be|[(source),(hopper),(dest)].contains(&(be.x,be.y,be.z))).count(),3,"ordinary placements must also have persisted BE records");
+        let mut stack=crate::inventory::Stack::damaged(pm_item("diamond_sword"),1,37);stack.set_repair_cost(1);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("Unopened").unwrap());
+        world.block_entities.containers.get_mut(&source).unwrap().slots[0]=stack.clone();
+        world.dirty_chunks.clear();
+        for _ in 0..20{world.tick_block_entities();}
+        assert_eq!(world.block_entities.containers[&dest].slots[0],stack);
+        assert!(world.dirty_chunks.contains(&(0,0)), "hopper mutations must be saved even without menu writes");
+        assert!(world.set_block(dest,block_registry().id_of("chest").unwrap()as u32));
+        assert_eq!(world.block_entities.containers[&dest].slots[0],stack,"same-kind writes preserve existing contents");
+        assert_eq!(world.get_or_generate(0,0).block_entities.iter().filter(|be|(be.x,be.y,be.z)==dest).count(),1);
+    }
+
+    #[test]
+    fn common_stack_chest_persistent_roundtrip_preserves_three_components(){
+        let pos=(4,64,4);let mut world=BlockWorld::new(42);
+        world.block_entities.ensure_container(pos,crate::block_entities::ContainerKind::Chest);
+        let mut slots=vec![crate::inventory::Stack::EMPTY;27];
+        for(index,(id,count,damage,cost,name))in [
+            ("iron_pickaxe",1,37,5,"箱子😀"),("diamond_sword",1,120,300,"守住值"),("paper",20,0,9,"Letters汉"),
+        ].into_iter().enumerate(){
+            let mut stack=crate::inventory::Stack::damaged(crate::items::item_registry().id_of(id).unwrap()as u32,count,damage);
+            stack.set_repair_cost(cost);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request(name).unwrap());slots[index]=stack;
+        }
+        world.block_entities.set_slots(pos,&slots);
+        let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}]};
+        world.embed_container_items(&mut chunk);
+        let bytes=crate::nbt::to_bytes(&chunk.block_entities[0].data,"");
+        let(_,restored)=crate::nbt::from_bytes(&bytes).unwrap();chunk.block_entities[0].data=restored;
+        let after=BlockWorld::container_items_from_chunk(&chunk);assert_eq!(after[0].1,slots);
+        if let Ok(prefix)=std::env::var("MC_CONTAINER_PERSISTENCE_PREFIX"){
+            std::fs::write(format!("{prefix}.chest.nbt"),bytes).unwrap();
+            let expected:Vec<_>=slots.iter().filter(|s|!s.is_empty()).map(|s|serde_json::json!({"item":s.item.unwrap(),"count":s.count,"damage":s.damage(),"repair_cost":s.repair_cost(),"name":s.custom_name().as_str()})).collect();
+            std::fs::write(format!("{prefix}.chest.expected.json"),serde_json::to_vec_pretty(&expected).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
         let mut world = BlockWorld::new(166);
         let key = 77;
         let pos = (4, 64, 4);
         world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
-        let mut initial = vec![crate::block_entities::ItemStack { item: 0, count: 0 }; 27];
-        initial[0] = crate::block_entities::ItemStack { item: 5, count: 20 };
+        let mut initial = vec![crate::block_entities::ItemStack::EMPTY; 27];
+        initial[0] = crate::block_entities::ItemStack::of(5, 20);
         world.block_entities.set_slots(pos, &initial);
         let container_id = world.open_container(key, pos, crate::containers::MenuKind::Chest);
         let _initial_snapshot = world.menu_content_payload(key).expect("open menu snapshot");
@@ -10201,13 +10232,13 @@ mod e71_tests {
     }
 
     fn payment(item: &str, count: u32) -> crate::block_entities::ItemStack {
-        crate::block_entities::ItemStack { item: item_id(item) as u32, count }
+        crate::block_entities::ItemStack::of(item_id(item) as u32, count)
     }
 
     #[test]
     fn merchant_container_preview_needs_both_payments() {
         let (mut w, _key, villager) = merchant_world();
-        let empty = crate::block_entities::ItemStack { item: 0, count: 0 };
+        let empty = crate::block_entities::ItemStack::EMPTY;
         w.merchant_slots.insert(
             villager,
             vec![payment("gravel", 10), payment("emerald", 0), empty],
@@ -10229,7 +10260,7 @@ mod e71_tests {
         let (mut w, _key, villager) = merchant_world();
         w.merchant_slots.insert(
             villager,
-            vec![payment("gravel", 10), payment("stick", 1), crate::block_entities::ItemStack { item: 0, count: 0 }],
+            vec![payment("gravel", 10), payment("stick", 1), crate::block_entities::ItemStack::EMPTY],
         );
         assert!(
             w.refresh_merchant_result(villager, 2).is_empty(),
@@ -10245,15 +10276,15 @@ mod e71_tests {
             vec![
                 payment("gravel", 12),
                 payment("emerald", 3),
-                crate::block_entities::ItemStack { item: 0, count: 0 },
+                crate::block_entities::ItemStack::EMPTY,
             ],
         );
         w.refresh_merchant_result(villager, 2);
         let out = w.take_merchant_result(key).expect("settles from the slots");
         assert_eq!(out, (10, 1, item_id("flint") as u32, 10, 1));
         let slots = &w.merchant_slots[&villager];
-        assert_eq!((slots[0].item, slots[0].count), (item_id("gravel") as u32, 2));
-        assert_eq!((slots[1].item, slots[1].count), (item_id("emerald") as u32, 2));
+        assert_eq!((slots[0].item, slots[0].count), (Some(item_id("gravel") as u32), 2));
+        assert_eq!((slots[1].item, slots[1].count), (Some(item_id("emerald") as u32), 2));
         assert_eq!(slots[2].count, 0, "preview cleared");
         assert_eq!(w.merchants[&villager].offers[2].uses, 1, "uses advanced");
         assert_eq!(w.merchants[&villager].villager_xp, 1, "offer xp awarded");
@@ -10275,7 +10306,7 @@ mod e71_tests {
             vec![
                 payment("gravel", 5),
                 payment("emerald", 2),
-                crate::block_entities::ItemStack { item: 0, count: 0 },
+                crate::block_entities::ItemStack::EMPTY,
             ],
         );
         w.join_inventory(key);

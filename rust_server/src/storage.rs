@@ -231,21 +231,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         entry.put_byte("Slot", slot as i8);
         entry.put_string("id", &format!("minecraft:{name}"));
         entry.put_int("count", stack.count as i32);
-        if stack.damage() > 0 || !stack.custom_name().is_empty() || stack.repair_cost() != 0 {
-            // `DataComponentPatch.CODEC` is a dispatched map keyed by the
-            // component id (`"!"`-prefixed entries are removals).
-            let mut components = Compound::new();
-            if stack.damage() > 0 {
-                components.put_int("minecraft:damage", stack.damage() as i32);
-            }
-            if !stack.custom_name().is_empty() {
-                components.put_string("minecraft:custom_name", stack.custom_name().as_str());
-            }
-            if stack.repair_cost() != 0 {
-                components.put_int("minecraft:repair_cost", stack.repair_cost());
-            }
-            entry.put_compound("components", components);
-        }
+        if let Some(components)=crate::inventory::modeled_components_to_nbt(&stack){entry.put_compound("components",components);}
         list.push(Tag::Compound(entry));
     }
     root.put_list("Inventory", list);
@@ -381,29 +367,8 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
             if count == 0 {
                 continue;
             }
-            let (damage, custom_name, repair_cost) = match entry.get("components") {
-                Some(Tag::Compound(components)) => {
-                    let damage = match components.get("minecraft:damage") {
-                        Some(Tag::Int(v)) => (*v).max(0) as u32,
-                        Some(Tag::Short(v)) => (*v).max(0) as u32,
-                        _ => 0,
-                    };
-                    let custom_name = match components.get("minecraft:custom_name") {
-                        Some(Tag::String(value)) => crate::inventory::ItemName::from_anvil_request(value)
-                            .unwrap_or(crate::inventory::ItemName::EMPTY),
-                        _ => crate::inventory::ItemName::EMPTY,
-                    };
-                    let repair_cost = match components.get("minecraft:repair_cost") {
-                        Some(Tag::Int(value)) => (*value).max(0),
-                        _ => 0,
-                    };
-                    (damage, custom_name, repair_cost)
-                }
-                _ => (0, crate::inventory::ItemName::EMPTY, 0),
-            };
-            let mut stack = crate::inventory::Stack::damaged(item as u32, count, damage);
-            stack.set_custom_name(custom_name);
-            stack.set_repair_cost(repair_cost);
+            let mut stack=crate::inventory::Stack::of(item as u32,count);
+            if let Some(components)=entry.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
             entries.push((slot, stack));
         }
     }

@@ -409,6 +409,7 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 item.put_int("Count", stack.count as i32);
                 item.put_int("Damage", stack.damage() as i32);
                 item.put_int("RepairCost", stack.repair_cost());
+                if let Some(components)=crate::inventory::modeled_components_to_nbt(&stack){item.put_compound("components",components);}
                 Tag::Compound(item)
             })
             .collect();
@@ -471,7 +472,9 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
                 slot,
                 {
                     let mut stack=Stack::damaged(item_id as u32,count as u32,item.get_int_or("Damage",0).max(0) as u32);
-                    stack.set_repair_cost(item.get_int_or("RepairCost",0).max(0));stack
+                    stack.set_repair_cost(item.get_int_or("RepairCost",0).max(0));
+                    if let Some(components)=item.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
+                    stack
                 },
             );
         }
@@ -518,6 +521,20 @@ mod tests {
     }
     fn s(name: &str, count: u32) -> Stack {
         Stack::of(id(name), count)
+    }
+
+    #[test]
+    fn common_stack_furnace_sidecar_preserves_name_damage_and_repair_cost(){
+        let key=FurnaceKey::new((4,64,4));let mut rt=FurnaceRuntime::new(SMELTING);
+        let mut input=Stack::damaged(id("iron_pickaxe"),1,37);input.set_repair_cost(7);
+        input.set_custom_name(crate::inventory::ItemName::from_anvil_request("火炉😀").unwrap());rt.input=input.clone();
+        let root=furnaces_to_nbt(&[(key,rt)]);let bytes=crate::nbt::to_bytes(&root,"");let(_,loaded)=crate::nbt::from_bytes(&bytes).unwrap();
+        let back=furnaces_from_nbt(&loaded);assert_eq!(back[0].1.input,input);
+        if let Ok(prefix)=std::env::var("MC_CONTAINER_PERSISTENCE_PREFIX"){
+            std::fs::write(format!("{prefix}.furnace.nbt"),bytes).unwrap();
+            let expected=vec![serde_json::json!({"item":input.item.unwrap(),"count":input.count,"damage":input.damage(),"repair_cost":input.repair_cost(),"name":input.custom_name().as_str()})];
+            std::fs::write(format!("{prefix}.furnace.expected.json"),serde_json::to_vec_pretty(&expected).unwrap()).unwrap();
+        }
     }
 
     #[test]

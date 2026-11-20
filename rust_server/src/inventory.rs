@@ -165,6 +165,27 @@ impl Stack {
     pub(crate) fn same_item(&self,other:&Stack)->bool{!self.is_empty()&&self.item==other.item&&self.patch==other.patch}
 }
 
+/// Canonical persistent fields for the three components admitted by the
+/// current runtime adapter. Full typed persistence/context remains separate.
+pub fn modeled_components_to_nbt(stack:&Stack)->Option<crate::nbt::Compound>{
+    let mut components=crate::nbt::Compound::new();
+    if stack.damage()>0{components.put_int("minecraft:damage",stack.damage()as i32);}
+    let name=stack.custom_name();
+    if !name.is_empty(){components.put_string("minecraft:custom_name",name.as_str());}
+    if stack.repair_cost()!=0{components.put_int("minecraft:repair_cost",stack.repair_cost());}
+    (!components.is_empty()).then_some(components)
+}
+
+/// Preserve the existing player-loader compatibility while sharing it with
+/// containers and furnace sidecars. This is not a generic122-component codec.
+pub fn apply_modeled_components_nbt(stack:&mut Stack,components:&crate::nbt::Compound){
+    use crate::nbt::Tag;
+    let damage=match components.get("minecraft:damage"){Some(Tag::Int(v))=>(*v).max(0)as u32,Some(Tag::Short(v))=>(*v).max(0)as u32,_=>0};
+    let name=match components.get("minecraft:custom_name"){Some(Tag::String(v))=>ItemName::from_anvil_request(v).unwrap_or_default(),_=>ItemName::EMPTY};
+    let repair_cost=match components.get("minecraft:repair_cost"){Some(Tag::Int(v))=>(*v).max(0),_=>0};
+    stack.set_damage(damage);stack.set_custom_name(name);stack.set_repair_cost(repair_cost);
+}
+
 // ---------------------------------------------------------------------------
 // Wire codecs
 // ---------------------------------------------------------------------------

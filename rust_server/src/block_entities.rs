@@ -22,8 +22,8 @@
 //!   (ChestBlock.java:323-325) — the lid animation tick only.
 //!
 //! ## Documented boundaries
-//! - The item stack is `(registry id, count)`; components, NBT, max-stack
-//!   overrides per item and the `ItemStack` component map are not modelled.
+//! - Containers share the owned inventory Stack; full component admission,
+//!   max-stack overrides and complete persistent codecs remain separate.
 //! - Hopper direction is reduced to UP (suck) / DOWN (eject); other FACING
 //!   directions and the hopper-to-hopper 7-tick de-bounce are exposed as
 //!   constants/tests but not in the world placement path.
@@ -51,11 +51,8 @@ pub const CONTAINER_MAX_STACK_SIZE: u32 = 99;
 pub const ITEM_DEFAULT_MAX_STACK_SIZE: u32 = 64;
 pub const ITEM_ABSOLUTE_MAX_STACK_SIZE: u32 = 99;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ItemStack {
-    pub item: u32,
-    pub count: u32,
-}
+/// Containers and player inventories share one owned component payload.
+pub use crate::inventory::Stack as ItemStack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerKind {
@@ -81,7 +78,7 @@ impl Container {
         };
         Container {
             kind,
-            slots: vec![ItemStack { item: 0, count: 0 }; size],
+            slots: vec![ItemStack::EMPTY; size],
             cooldown: NO_COOLDOWN_TIME,
             open_count: 0,
             facing: Direction::Down,
@@ -97,7 +94,7 @@ impl Container {
     }
 
     pub fn inventory_full(&self) -> bool {
-        self.slots.iter().all(|s| s.count >= ITEM_DEFAULT_MAX_STACK_SIZE)
+        self.slots.iter().all(|s| !s.is_empty() && s.count >= crate::inventory::max_stack_size(s.item.unwrap()).min(CONTAINER_MAX_STACK_SIZE))
     }
 
     pub fn is_on_cooldown(&self) -> bool {
@@ -111,44 +108,33 @@ impl Container {
     /// `Container.addItem`: fill matching stacks first, then an empty slot.
     /// Returns the number of items actually inserted.
     pub fn insert(&mut self, item: u32, count: u32) -> u32 {
-        // `ItemStack#getMaxStackSize` (DataComponents.MAX_STACK_SIZE): a hopper
-        // must not merge a 16-stack item into a 64-sized slot.
-        let max_stack = crate::inventory::max_stack_size(item);
-        let mut left = count.min(CONTAINER_MAX_STACK_SIZE);
-        for slot in self.slots.iter_mut() {
-            if left == 0 {
-                break;
-            }
-            if slot.count > 0 && slot.item == item && slot.count < max_stack {
-                let add = left.min(max_stack - slot.count);
-                slot.count += add;
-                left -= add;
-            }
-        }
-        for slot in self.slots.iter_mut() {
-            if left == 0 {
-                break;
-            }
-            if slot.count == 0 {
-                let add = left.min(max_stack);
-                *slot = ItemStack { item, count: add };
-                left -= add;
-            }
-        }
-        count - left
+        self.insert_stack(&ItemStack::of(item,count))
     }
 
-    /// `removeItem(slot, 1)` — take exactly one item from the first non-empty
-    /// slot and return what was removed.
+    /// Merge only complete component matches, preserving the shared payload
+    /// when filling an empty slot. The container limit is per slot, not per call.
+    pub fn insert_stack(&mut self, stack: &ItemStack) -> u32 {
+        if stack.is_empty(){return 0;}
+        let max_stack=crate::inventory::max_stack_size(stack.item.unwrap()).min(CONTAINER_MAX_STACK_SIZE);
+        let mut left=stack.count;
+        for slot in &mut self.slots {
+            if left==0{break;}
+            if slot.same_item(stack)&&slot.count<max_stack {
+                let moved=left.min(max_stack-slot.count);slot.count+=moved;left-=moved;
+            }
+        }
+        for slot in &mut self.slots {
+            if left==0{break;}
+            if slot.is_empty(){let moved=left.min(max_stack);let mut inserted=stack.clone();inserted.count=moved;*slot=inserted;left-=moved;}
+        }
+        stack.count-left
+    }
+
     pub fn take_one(&mut self) -> Option<ItemStack> {
-        for slot in self.slots.iter_mut() {
-            if slot.count > 0 {
-                let item = slot.item;
-                slot.count -= 1;
-                if slot.count == 0 {
-                    slot.item = 0;
-                }
-                return Some(ItemStack { item, count: 1 });
+        for slot in &mut self.slots {
+            if !slot.is_empty(){
+                let mut taken=slot.clone();taken.count=1;slot.count-=1;
+                if slot.count==0{*slot=ItemStack::EMPTY;}return Some(taken);
             }
         }
         None
@@ -226,7 +212,7 @@ impl BlockEntityRuntime {
         match self.containers.get_mut(&pos) {
             Some(c) => {
                 let n = c.slots.len().min(slots.len());
-                c.slots[..n].copy_from_slice(&slots[..n]);
+                c.slots[..n].clone_from_slice(&slots[..n]);
                 true
             }
             None => false,
@@ -260,54 +246,30 @@ impl BlockEntityRuntime {
         (pos.0 + v.0, pos.1 + v.1, pos.2 + v.2)
     }
 
-    /// `HopperBlockEntity.tryMoveItems`: eject first, then suck in. Returns
-    /// true when an item moved (and sets the 8-tick cooldown).
-    fn try_move_items(
-        &mut self,
-        pos: Pos,
-        outcome: &mut BlockEntityOutcome,
-    ) -> bool {
-        // `ejectItems`: hopper -> the container it faces (DOWN by default).
-        let eject_to = Self::shift(pos, self.containers[&pos].facing);
-        if let Some(taken) = self.containers.get_mut(&pos).and_then(Container::take_one) {
-            if let Some(dst) = self.containers.get_mut(&eject_to) {
-                let inserted = dst.insert(taken.item, taken.count);
-                if inserted > 0 {
-                    // Put back any part that did not fit.
-                    if inserted < taken.count {
-                        self.containers.get_mut(&pos).unwrap().insert(taken.item, taken.count - inserted);
-                    }
-                    outcome.moves.push(ItemMove {
-                        from: pos,
-                        to: eject_to,
-                        item: taken.item,
-                        count: inserted,
-                    });
-                    return true;
-                }
-            }
-            // No destination container: return the item.
-            self.containers.get_mut(&pos).unwrap().insert(taken.item, taken.count);
-        }
-        // `suckInItems`: the container above -> hopper.
-        let suck_from = Self::shift(pos, Direction::Up);
-        let taken = self.containers.get_mut(&suck_from).and_then(Container::take_one);
-        if let Some(taken) = taken {
-            let inserted = self.containers.get_mut(&pos).unwrap().insert(taken.item, taken.count);
-            if inserted > 0 {
-                if inserted < taken.count {
-                    self.containers.get_mut(&suck_from).unwrap().insert(taken.item, taken.count - inserted);
-                }
-                outcome.moves.push(ItemMove {
-                    from: suck_from,
-                    to: pos,
-                    item: taken.item,
-                    count: inserted,
-                });
-                return true;
-            }
+    /// Commit destination insertion before shrinking the exact source slot.
+    /// A failed insertion cannot reorder source slots or drop component values.
+    fn transfer_one(&mut self,from:Pos,to:Pos,outcome:&mut BlockEntityOutcome)->bool {
+        if from==to||!self.containers.contains_key(&to){return false;}
+        let Some(source)=self.containers.get(&from)else{return false;};
+        let slots=source.slots.len();
+        for index in 0..slots {
+            let mut one=self.containers[&from].slots[index].clone();
+            if one.is_empty(){continue;}one.count=1;
+            if self.containers.get_mut(&to).unwrap().insert_stack(&one)==0{continue;}
+            let source=&mut self.containers.get_mut(&from).unwrap().slots[index];
+            source.count-=1;if source.count==0{*source=ItemStack::EMPTY;}
+            outcome.moves.push(ItemMove{from,to,item:one.item.unwrap(),count:1});return true;
         }
         false
+    }
+
+    /// Preserve the existing one-transfer/cooldown schedule while sharing owned
+    /// stacks. Full native sided/two-direction tick semantics remain separate.
+    fn try_move_items(&mut self,pos:Pos,outcome:&mut BlockEntityOutcome)->bool {
+        let eject_to=Self::shift(pos,self.containers[&pos].facing);
+        if self.transfer_one(pos,eject_to,outcome){return true;}
+        let suck_from=Self::shift(pos,Direction::Up);
+        self.transfer_one(suck_from,pos,outcome)
     }
 
     /// One server tick for every container in the world.
@@ -319,12 +281,12 @@ impl BlockEntityRuntime {
         let mut sorted = positions;
         sorted.sort_unstable();
         for pos in sorted {
-            let Some(c) = self.containers.get(&pos).cloned() else { continue };
+            let Some((kind,open_count)) = self.containers.get(&pos).map(|c|(c.kind,c.open_count)) else { continue };
             // Chest lid animation / open-count event (ChestBlockEntity:123).
-            if c.kind == ContainerKind::Chest && c.open_count > 0 {
-                outcome.open_events.push((pos, c.open_count));
+            if kind == ContainerKind::Chest && open_count > 0 {
+                outcome.open_events.push((pos, open_count));
             }
-            if c.kind != ContainerKind::Hopper {
+            if kind != ContainerKind::Hopper {
                 continue;
             }
             // pushItemsTick (:99-107): `cooldownTime--` is written first,
@@ -391,15 +353,43 @@ mod tests {
     }
 
     #[test]
+    fn common_stack_hopper_chain_preserves_components_and_failed_source_slots() {
+        let mut world=BlockWorld::new(42);let mut rt=BlockEntityRuntime::new();
+        let(source,hopper,dest)=((0,66,0),(0,65,0),(0,64,0));
+        rt.add_chest(source);rt.add_hopper(hopper,Direction::Down);rt.add_chest(dest);
+        let mut named=ItemStack::damaged(1,4,17);named.set_repair_cost(7);
+        named.set_custom_name(crate::inventory::ItemName::from_anvil_request("Shared relic").unwrap());
+        rt.containers.get_mut(&source).unwrap().slots[2]=named.clone();
+        for _ in 0..72{rt.tick(&mut world);}
+        assert_eq!(rt.containers[&dest].slots[0],named);assert!(rt.containers[&source].is_empty());assert!(rt.containers[&hopper].is_empty());
+        let before=rt.containers[&dest].slots.clone();
+        assert!(!rt.transfer_one(dest,(90,90,90),&mut BlockEntityOutcome::default()));assert_eq!(rt.containers[&dest].slots,before);
+        let destination=rt.containers.get_mut(&source).unwrap();
+        for slot in &mut destination.slots{*slot=ItemStack::of(2,64);}
+        assert!(!rt.transfer_one(dest,source,&mut BlockEntityOutcome::default()));assert_eq!(rt.containers[&dest].slots,before);
+        println!("container_slot_bytes={}",std::mem::size_of::<ItemStack>());
+    }
+
+    #[test]
+    fn common_stack_insert_conserves_large_counts_and_keeps_different_components_separate(){
+        let mut hopper=Container::new(ContainerKind::Hopper);
+        assert_eq!(hopper.insert(1,350),320);assert_eq!(hopper.total_count(),320);assert!(hopper.inventory_full());
+        let mut chest=Container::new(ContainerKind::Chest);
+        let mut named=ItemStack::of(1,70);named.set_repair_cost(5);assert_eq!(chest.insert_stack(&named),70);
+        assert_eq!(chest.insert(1,10),10);assert_eq!(chest.slots[0].count,64);assert_eq!(chest.slots[1].count,6);assert_eq!(chest.slots[2],ItemStack::of(1,10));
+        assert_eq!(chest.slots[0].repair_cost(),5);assert_eq!(chest.slots[1].repair_cost(),5);
+    }
+
+    #[test]
     fn insert_respects_stack_size_and_merges() {
         let mut c = Container::new(ContainerKind::Chest);
         // Container.addItem spreads across empty slots: 70 items fill one
         // 64-stack plus a 6-stack (each slot is capped at the 64 item limit).
         assert_eq!(c.insert(3, 70), 70);
-        assert_eq!(c.slots[0], ItemStack { item: 3, count: 64 });
-        assert_eq!(c.slots[1], ItemStack { item: 3, count: 6 });
+        assert_eq!(c.slots[0], ItemStack::of(3, 64));
+        assert_eq!(c.slots[1], ItemStack::of(3, 6));
         assert_eq!(c.insert(3, 5), 5);
-        assert_eq!(c.slots[1], ItemStack { item: 3, count: 11 });
+        assert_eq!(c.slots[1], ItemStack::of(3, 11));
         assert_eq!(c.total_count(), 75);
         assert_eq!(c.insert(4, 2), 2);
     }
@@ -408,10 +398,10 @@ mod tests {
     fn take_one_removes_exactly_one_item() {
         let mut c = Container::new(ContainerKind::Hopper);
         c.insert(7, 3);
-        assert_eq!(c.take_one(), Some(ItemStack { item: 7, count: 1 }));
+        assert_eq!(c.take_one(), Some(ItemStack::of(7, 1)));
         assert_eq!(c.total_count(), 2);
-        assert_eq!(c.take_one(), Some(ItemStack { item: 7, count: 1 }));
-        assert_eq!(c.take_one(), Some(ItemStack { item: 7, count: 1 }));
+        assert_eq!(c.take_one(), Some(ItemStack::of(7, 1)));
+        assert_eq!(c.take_one(), Some(ItemStack::of(7, 1)));
         assert_eq!(c.take_one(), None);
         assert!(c.is_empty());
     }

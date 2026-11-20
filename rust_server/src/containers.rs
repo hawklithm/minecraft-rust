@@ -842,10 +842,8 @@ pub struct MenuView<'a> {
     pub no_place_slots: &'a [i16],
 }
 
-/// Authoritative view of the per-player `AnvilMenu` inputs. The shared
-/// block-entity `ItemStack` projection only carries item/count, so routing an
-/// anvil click through `MenuView` would silently strip modeled components such
-/// as DAMAGE.
+/// Authoritative view of per-player anvil inputs. All menus now share the owned
+/// Stack; this dedicated view keeps the derived result and take-cost hooks.
 pub struct AnvilMenuView<'a> {
     pub inputs: &'a mut [Stack; 2],
     pub result: Stack,
@@ -859,12 +857,7 @@ impl MenuView<'_> {
         }
         let m = menu_slot as usize;
         if m < self.kind.container_slots() {
-            let s = self.container.get(m).copied().unwrap_or(ItemStack { item: 0, count: 0 });
-            if s.count == 0 {
-                Stack::EMPTY
-            } else {
-                Stack::of(s.item, s.count)
-            }
+            self.container.get(m).cloned().unwrap_or(Stack::EMPTY)
         } else if let Some(inv) = self.kind.player_inventory_slot(menu_slot) {
             self.inventory.slot(inv)
         } else {
@@ -881,11 +874,7 @@ impl MenuView<'_> {
         let m = menu_slot as usize;
         if m < self.kind.container_slots() {
             if let Some(slot) = self.container.get_mut(m) {
-                *slot = if stack.is_empty() {
-                    ItemStack { item: 0, count: 0 }
-                } else {
-                    ItemStack { item: stack.item.unwrap_or(0), count: stack.count }
-                };
+                *slot = if stack.is_empty() {Stack::EMPTY} else {stack};
             }
         } else if let Some(inv) = self.kind.player_inventory_slot(menu_slot) {
             self.inventory.set_slot(inv, stack);
@@ -954,7 +943,7 @@ pub fn menu_content(kind: MenuKind, container: &[ItemStack], inv: &crate::invent
         out.push(if slot.count == 0 {
             Stack::EMPTY
         } else {
-            Stack::of(slot.item, slot.count)
+            slot.clone()
         });
     }
     for k in 0..36 {
@@ -976,12 +965,7 @@ pub fn read_menu_slot(
     }
     let m = menu_slot as usize;
     if m < kind.container_slots() {
-        let s = container.get(m).copied().unwrap_or(ItemStack { item: 0, count: 0 });
-        if s.count == 0 {
-            Stack::EMPTY
-        } else {
-            Stack::of(s.item, s.count)
-        }
+        container.get(m).cloned().unwrap_or(Stack::EMPTY)
     } else {
         kind.player_inventory_slot(menu_slot)
             .map(|i| inv.slot(i))
@@ -1776,7 +1760,7 @@ mod tests {
 
     fn chest_view(kind: MenuKind) -> (Vec<ItemStack>, PlayerInventory) {
         (
-            vec![ItemStack { item: 0, count: 0 }; kind.container_slots()],
+            vec![ItemStack::EMPTY; kind.container_slots()],
             PlayerInventory::new(),
         )
     }
@@ -1823,7 +1807,7 @@ mod tests {
     #[test]
     fn no_place_slots_refuse_items_without_eating_the_carried_stack() {
         let (mut container, mut inv) = chest_view(MenuKind::Merchant);
-        container[2] = ItemStack { item: 7, count: 4 };
+        container[2] = ItemStack::of(7, 4);
         let mut carried = Stack::of(3, 5);
         let changed = {
             let mut view = MenuView {
@@ -1835,7 +1819,7 @@ mod tests {
             apply_click(&mut view, &mut carried, &pickup(2, 0, INPUT_PICKUP))
         };
         assert!(changed.is_empty(), "nothing changed");
-        assert_eq!(container[2], ItemStack { item: 7, count: 4 });
+        assert_eq!(container[2], ItemStack::of(7, 4));
         assert_eq!((carried.item, carried.count), (Some(3), 5), "carried kept");
         // Picking the slot up is allowed (`mayPickup` is a trade-time check).
         let mut empty_carried = Stack::EMPTY;
@@ -1916,7 +1900,7 @@ mod tests {
         let mut c = pickup(54, 0, INPUT_QUICK_MOVE);
         c.container_id = 1; c.state_id = 1;
         let changed = click(kind, &mut container, &mut inv, &mut carried, &c);
-        assert_eq!(container[0], ItemStack { item: 55, count: 16 }, "chest slot 0 gets the dirt");
+        assert_eq!(container[0], ItemStack::of(55, 16), "chest slot 0 gets the dirt");
         assert_eq!(inv.slot(0), Stack::EMPTY, "hotbar 0 emptied");
         assert!(changed.contains(&0) && changed.contains(&54));
     }
@@ -2261,7 +2245,7 @@ mod tests {
         // by the guard before it reaches apply_click. Inventory stays intact.
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 7, count: 8 };
+        container[0] = ItemStack::of(7, 8);
         let mut carried = Stack::EMPTY;
         let ctx = menu_ctx(1, 9, kind.total_slots() as i16);
         let mut stale = pickup(0, 0, INPUT_PICKUP);
@@ -2271,7 +2255,7 @@ mod tests {
         if validate_menu_click(&ctx, &stale).is_ok() {
             click(kind, &mut container, &mut inv, &mut carried, &stale);
         }
-        assert_eq!(container[0], ItemStack { item: 7, count: 8 }, "stale click did not touch authoritative slot");
+        assert_eq!(container[0], ItemStack::of(7, 8), "stale click did not touch authoritative slot");
         assert!(carried.is_empty());
     }
 
@@ -2326,7 +2310,7 @@ mod tests {
     fn left_click_picks_up_and_places_whole_stacks() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 3, count: 16 };
+        container[0] = ItemStack::of(3, 16);
         let mut carried = Stack::EMPTY;
         let c = pickup(0, 0, INPUT_PICKUP);
         let changed = click(kind, &mut container, &mut inv, &mut carried, &c);
@@ -2337,20 +2321,20 @@ mod tests {
         let changed = click(kind, &mut container, &mut inv, &mut carried, &c);
         assert_eq!(changed, vec![0]);
         assert!(carried.is_empty());
-        assert_eq!(container[0], ItemStack { item: 3, count: 16 });
+        assert_eq!(container[0], ItemStack::of(3, 16));
     }
 
     #[test]
     fn right_click_takes_half_and_places_one() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 3, count: 15 };
+        container[0] = ItemStack::of(3, 15);
         let mut carried = Stack::EMPTY;
         click(kind, &mut container, &mut inv, &mut carried, &pickup(0, 1, INPUT_PICKUP));
         assert_eq!(carried, Stack::of(3, 8), "ceil(15/2)");
         assert_eq!(container[0].count, 7);
         click(kind, &mut container, &mut inv, &mut carried, &pickup(1, 1, INPUT_PICKUP));
-        assert_eq!(container[1], ItemStack { item: 3, count: 1 });
+        assert_eq!(container[1], ItemStack::of(3, 1));
         assert_eq!(carried, Stack::of(3, 7));
     }
 
@@ -2364,6 +2348,35 @@ mod tests {
         click(kind,&mut container,&mut inv,&mut carried,&pickup(27,0,INPUT_PICKUP));
         assert_eq!(inv.slot(9),incoming,"different component maps cannot merge");
         assert_eq!(carried,original,"swap preserves both component maps and counts");
+    }
+
+    #[test]
+    fn common_stack_cursor_chest_split_merge_retains_all_modeled_components() {
+        let kind=MenuKind::Chest;let(mut container,mut inv)=chest_view(kind);
+        let mut carried=Stack::damaged(1,4,17);carried.set_repair_cost(5);
+        carried.set_custom_name(crate::inventory::ItemName::from_anvil_request("Kept relic").unwrap());
+        let original=carried.clone();
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(0,1,INPUT_PICKUP));
+        let stored=MenuView{kind,container:&mut container,inventory:&mut inv,no_place_slots:&[]}.get(0);
+        let mut one=original.clone();one.count=1;assert_eq!(stored,one,"real chest click must retain the component map");
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(0,0,INPUT_PICKUP));
+        assert!(carried.is_empty());
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(0,1,INPUT_PICKUP));
+        let mut half=original.clone();half.count=2;assert_eq!(carried,half);
+        let stored=MenuView{kind,container:&mut container,inventory:&mut inv,no_place_slots:&[]}.get(0);assert_eq!(stored,half);
+    }
+
+    #[test]
+    fn common_stack_quick_move_roundtrip_preserves_components_and_count() {
+        let kind=MenuKind::Chest;let(mut container,mut inv)=chest_view(kind);
+        let mut original=Stack::damaged(1,20,7);original.set_repair_cost(9);
+        original.set_custom_name(crate::inventory::ItemName::from_anvil_request("Transfer").unwrap());
+        inv.set_slot(9,original.clone());let mut carried=Stack::EMPTY;
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(27,0,INPUT_QUICK_MOVE));
+        let stored=MenuView{kind,container:&mut container,inventory:&mut inv,no_place_slots:&[]}.get(0);
+        assert_eq!(stored,original,"quick-move into the shared container must not project item/count");
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(0,0,INPUT_QUICK_MOVE));
+        assert!(container.iter().all(|s|s.count==0));assert_eq!(inv.slot(9),original);assert!(carried.is_empty());
     }
 
     #[test]
@@ -2404,7 +2417,7 @@ mod tests {
     fn quick_move_moves_the_whole_stack_to_the_other_section() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[3] = ItemStack { item: 5, count: 40 };
+        container[3] = ItemStack::of(5, 40);
         let mut carried = Stack::EMPTY;
         let changed = click(kind, &mut container, &mut inv, &mut carried, &pickup(3, 0, INPUT_QUICK_MOVE));
         assert_eq!(container[3].count, 0);
@@ -2413,18 +2426,18 @@ mod tests {
         // Moving it back out of the player section lands in the chest again.
         click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 0, INPUT_QUICK_MOVE));
         assert_eq!(inv.slot(9).count, 0);
-        assert_eq!(container[0], ItemStack { item: 5, count: 40 });
+        assert_eq!(container[0], ItemStack::of(5, 40));
     }
 
     #[test]
     fn swap_exchanges_with_a_hotbar_slot() {
         let kind = MenuKind::Hopper;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 7, count: 2 };
+        container[0] = ItemStack::of(7, 2);
         inv.add(11, 5); // inventory slot 0 (hotbar 0)
         let mut carried = Stack::EMPTY;
         let changed = click(kind, &mut container, &mut inv, &mut carried, &pickup(0, 0, INPUT_SWAP));
-        assert_eq!(container[0], ItemStack { item: 11, count: 5 });
+        assert_eq!(container[0], ItemStack::of(11, 5));
         assert_eq!(inv.slot(0), Stack::of(7, 2));
         assert_eq!(changed, vec![0, 32], "hopper: hotbar 0 is menu slot 32");
     }
@@ -2433,8 +2446,8 @@ mod tests {
     fn pickup_all_collects_partial_then_full_stacks_without_losing_items() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 5, count: 64 };
-        container[1] = ItemStack { item: 5, count: 16 };
+        container[0] = ItemStack::of(5, 64);
+        container[1] = ItemStack::of(5, 16);
         inv.set_slot(9, Stack::of(5, 10));
         let mut carried = Stack::of(5, 10);
         let changed = click(
@@ -2445,8 +2458,8 @@ mod tests {
             &pickup(2, 0, INPUT_PICKUP_ALL),
         );
         assert_eq!(carried, Stack::of(5, 64));
-        assert_eq!(container[0], ItemStack { item: 5, count: 36 });
-        assert_eq!(container[1], ItemStack { item: 0, count: 0 });
+        assert_eq!(container[0], ItemStack::of(5, 36));
+        assert_eq!(container[1], ItemStack::EMPTY);
         assert_eq!(inv.slot(9), Stack::EMPTY);
         assert_eq!(changed, vec![1, 27, 0]);
         let total = carried.count + container.iter().map(|s| s.count).sum::<u32>()
@@ -2458,8 +2471,8 @@ mod tests {
     fn pickup_all_respects_reverse_direction_and_merchant_gate() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 5, count: 30 };
-        container[26] = ItemStack { item: 5, count: 30 };
+        container[0] = ItemStack::of(5, 30);
+        container[26] = ItemStack::of(5, 30);
         let mut carried = Stack::of(5, 10);
         let changed = click(
             kind,
@@ -2475,7 +2488,7 @@ mod tests {
 
         let kind = MenuKind::Merchant;
         let (mut merchant, mut inventory) = chest_view(kind);
-        merchant[0] = ItemStack { item: 5, count: 4 };
+        merchant[0] = ItemStack::of(5, 4);
         let mut carried = Stack::of(5, 10);
         assert!(click(
             kind,
@@ -2492,12 +2505,12 @@ mod tests {
     fn unknown_inputs_change_nothing() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
-        container[0] = ItemStack { item: 3, count: 1 };
+        container[0] = ItemStack::of(3, 1);
         let mut carried = Stack::of(1, 1);
         for input in [INPUT_CLONE, INPUT_THROW, INPUT_QUICK_CRAFT, INPUT_PICKUP_ALL, 99] {
             assert!(click(kind, &mut container, &mut inv, &mut carried, &pickup(0, 0, input)).is_empty());
         }
-        assert_eq!(container[0], ItemStack { item: 3, count: 1 });
+        assert_eq!(container[0], ItemStack::of(3, 1));
         assert_eq!(carried, Stack::of(1, 1));
     }
 
