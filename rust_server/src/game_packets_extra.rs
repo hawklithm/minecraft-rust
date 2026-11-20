@@ -229,14 +229,47 @@ pub fn encode_sound_entity(
 
 // ---------------------------------------------------------------- E110 ----
 
-/// E110: a text `Component` — the E93 convention for `TRUSTED_STREAM_CODEC`
-/// (NBT with an un-named TAG_String root + a 1-byte overlay flag).
+/// Literal `Component` in the official 26.3 stream codec: unnamed NBT TAG_String.
+/// Packet fields such as SystemChat's overlay flag belong to their callers.
 fn text_component(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() + 4);
+    let mut out = Vec::with_capacity(text.len() + 3);
     out.push(crate::nbt::TAG_STRING);
     crate::nbt::write_java_utf(&mut out, text);
-    out.push(0); // overlay = false
     out
+}
+
+#[cfg(test)]
+mod component_oracle_tests {
+    #[test]
+    fn r111_literal_component_matches_official_codec_without_packet_fields() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/literal_components_26_3.json"
+        )).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let expected = hex::decode(case["hex"].as_str().unwrap()).unwrap();
+            let actual = super::text_component(case["text"].as_str().unwrap());
+            assert_eq!(actual, expected, "official component: {}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn r111_packet_component_boundaries_match_official_codecs() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/literal_components_26_3.json"
+        )).unwrap();
+        for case in fixture["packet_cases"].as_array().unwrap() {
+            let actual = match case["name"].as_str().unwrap() {
+                "server_data" => super::encode_server_data("hello", None),
+                "title" => super::encode_title_text("hello"),
+                "tab_list" => super::encode_tab_list("H", "F"),
+                // Unlike a Component, SystemChat has its own overlay field.
+                "system_chat" => crate::client_info::encode_system_chat("hello", true),
+                name => panic!("unhandled official packet fixture {name}"),
+            };
+            assert_eq!(actual, hex::decode(case["hex"].as_str().unwrap()).unwrap(),
+                "official packet: {}", case["name"]);
+        }
+    }
 }
 
 /// CB 108 `set_objective` (from `ClientboundSetObjectivePacket.write`):
@@ -1953,13 +1986,12 @@ mod tests {
     #[test]
     fn server_data_layout() {
         let out = encode_server_data("Hello", None);
-        // TAG_String(8) + u16 len(5) + "Hello" + overlay(0) + optional-empty(0)
+        // TAG_String(8) + u16 len(5) + "Hello" + optional-empty(0)
         assert_eq!(out[0], 8);
         assert_eq!(&out[1..3], &5u16.to_be_bytes());
         assert_eq!(&out[3..8], b"Hello");
-        assert_eq!(out[8], 0, "overlay");
-        assert_eq!(out[9], 0, "no icon");
-        assert_eq!(out.len(), 10);
+        assert_eq!(out[8], 0, "no icon");
+        assert_eq!(out.len(), 9);
         let with_icon = encode_server_data("", Some(&[0xAA, 0xBB]));
         assert_eq!(with_icon[with_icon.len() - 4], 1, "icon present");
         assert_eq!(&with_icon[with_icon.len() - 3..], &[2, 0xAA, 0xBB]);
@@ -2259,13 +2291,12 @@ mod tests {
         };
         assert_eq!(name, "kills");
         assert_eq!(c.byte(), 0); // method ADD
-        // Component = TAG_String header + u16 BE length + text + overlay byte.
+        // Component = TAG_String header + u16 BE MUTF-8 length + text.
         assert_eq!(c.byte(), crate::nbt::TAG_STRING);
         let dlen = u16::from_be_bytes(out[c.off..c.off + 2].try_into().unwrap()) as usize;
         c.off += 2;
         assert_eq!(core::str::from_utf8(&out[c.off..c.off + dlen]).unwrap(), "Kill Count");
         c.off += dlen;
-        assert_eq!(c.byte(), 0); // overlay false
         assert_eq!(c.varint(), 0); // renderType INTEGER
         assert_eq!(c.byte(), 0); // empty NumberFormat
         assert_eq!(c.off, out.len());
@@ -2321,11 +2352,10 @@ mod tests {
         ] {
             let out = encode_title_text("Hello");
             assert_eq!(out[0], crate::nbt::TAG_STRING);
-            // u16 BE len 5 + "Hello" + overlay
+            // u16 BE len 5 + "Hello"; no packet-specific fields.
             assert_eq!(&out[1..3], &[0, 5]);
             assert_eq!(&out[3..8], b"Hello");
-            assert_eq!(out[8], 0);
-            assert_eq!(out.len(), 9);
+            assert_eq!(out.len(), 8);
         }
     }
 
@@ -2410,14 +2440,12 @@ mod tests {
         c.off += 2;
         assert_eq!(core::str::from_utf8(&out[c.off..c.off + tlen]).unwrap(), "Story");
         c.off += tlen;
-        assert_eq!(c.byte(), 0); // overlay
         // description
         assert_eq!(c.byte(), crate::nbt::TAG_STRING);
         let dlen = u16::from_be_bytes(out[c.off..c.off + 2].try_into().unwrap()) as usize;
         c.off += 2;
         assert_eq!(core::str::from_utf8(&out[c.off..c.off + dlen]).unwrap(), "The story arc");
         c.off += dlen;
-        assert_eq!(c.byte(), 0); // overlay
         // icon: item holder (id+1), count, empty patch
         assert_eq!(c.varint(), 43);
         assert_eq!(c.varint(), 1);
@@ -2580,7 +2608,7 @@ mod tests {
         assert_eq!(disc[0], crate::nbt::TAG_STRING);
         assert_eq!(&disc[1..3], &[0, 3]);
         assert_eq!(&disc[3..6], b"Bye");
-        assert_eq!(disc[6], 0);
+        assert_eq!(disc.len(), 6);
         // ping: bare i32.
         assert_eq!(encode_ping(7), [0, 0, 0, 7]);
         // open_book: varint hand.
@@ -2822,15 +2850,14 @@ mod tests {
         let both = encode_stop_sound(Some(0), Some("minecraft:ui.click"));
         assert_eq!(both[0], 3);
         assert_eq!(both[1], 0);
-        // tab_list: two components (header 5 bytes + footer 5 bytes).
+        // tab_list: two components (header 4 bytes + footer 4 bytes).
         let tab = encode_tab_list("H", "F");
         assert_eq!(tab[0], crate::nbt::TAG_STRING);
         assert_eq!(tab[1..3], [0, 1]); // u16 len 1
         assert_eq!(tab[3], b'H');
-        assert_eq!(tab[4], 0); // header overlay
-        assert_eq!(tab[5], crate::nbt::TAG_STRING); // footer
-        assert_eq!(tab[8], b'F');
-        assert_eq!(tab.len(), 10);
+        assert_eq!(tab[4], crate::nbt::TAG_STRING); // footer
+        assert_eq!(tab[7], b'F');
+        assert_eq!(tab.len(), 8);
     }
 
     #[test]
@@ -2938,7 +2965,6 @@ mod tests {
         c.off += 2;
         assert_eq!(core::str::from_utf8(&add[c.off..c.off + n]).unwrap(), "Wither");
         c.off += n;
-        assert_eq!(c.byte(), 0); // overlay false
         assert_eq!(c.f32(), 0.5);
         assert_eq!(c.varint(), 2); // RED
         assert_eq!(c.varint(), 0); // PROGRESS
@@ -3246,7 +3272,6 @@ mod tests {
         c.off += 2;
         assert_eq!(core::str::from_utf8(&pc[c.off..c.off + tlen]).unwrap(), "hi");
         c.off += tlen;
-        assert_eq!(c.byte(), 0); // overlay
         assert_eq!(c.byte(), 0); // no target
         assert_eq!(c.off, pc.len());
         // disguised_chat: message component + holder + name component + no target.
@@ -3263,7 +3288,7 @@ mod tests {
         while comps < 3 {
             assert_eq!(c.byte(), crate::nbt::TAG_STRING);
             let l = u16::from_be_bytes(ta[c.off..c.off + 2].try_into().unwrap()) as usize;
-            c.off += 2 + l + 1;
+            c.off += 2 + l;
             comps += 1;
         }
         assert_eq!(c.varint(), 0); // nametagVisibility

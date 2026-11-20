@@ -1,0 +1,40 @@
+{
+  "protocol": 777,
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "oracle": "ComponentSerialization.TRUSTED_CONTEXT_FREE_STREAM_CODEC with strict decode-to-end",
+  "cases": [
+    {
+      "name": "ascii",
+      "text": "hello",
+      "hex": "08000568656c6c6f"
+    },
+    {
+      "name": "unicode",
+      "text": "abc ABC \u4f60\u597d \u2665 123",
+      "hex": "0800166162632041424320e4bda0e5a5bd20e299a520313233"
+    },
+    {
+      "name": "nul_astral",
+      "text": "A\u0000\ud83c\udf0d",
+      "hex": "08000941c080eda0bcedbc8d"
+    }
+  ],
+  "packet_cases": [
+    {
+      "name": "server_data",
+      "hex": "08000568656c6c6f00"
+    },
+    {
+      "name": "title",
+      "hex": "08000568656c6c6f"
+    },
+    {
+      "name": "tab_list",
+      "hex": "0800014808000146"
+    },
+    {
+      "name": "system_chat",
+      "hex": "08000568656c6c6f01"
+    }
+  ]
+}
