@@ -370,8 +370,7 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
                 _ => 0,
             };
             let Some(Tag::String(id)) = entry.get("id") else { continue };
-            let path = id.split(':').nth(1).unwrap_or(id.as_str());
-            let Some(item) = crate::items::item_registry().id_of(path) else {
+            let Some(item) = crate::items::item_registry().id_of_persisted(id) else {
                 continue; // unknown item: skip the stack, keep the rest
             };
             let count = match entry.get("count") {
@@ -573,8 +572,7 @@ fn item_name(id: u32) -> String {
 }
 
 fn item_id(name: &str) -> u32 {
-    let path = name.split(':').nth(1).unwrap_or(name);
-    crate::items::item_registry().id_of(path).unwrap_or(0) as u32
+    crate::items::item_registry().id_of_persisted(name).unwrap_or(0) as u32
 }
 
 fn item_cost_nbt(item: (u32, u32)) -> Compound {
@@ -1406,6 +1404,32 @@ mod tests {
 
     fn item(name: &str) -> u32 {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    #[test]
+    fn legacy_template_player_and_merchant_items_resave_canonically() {
+        let registry = crate::items::item_registry();
+        let mut migrated = 0;
+        for (id, _, item) in registry.iter() {
+            let Some(pattern) = item.name.strip_suffix("_armor_trim_smithing_template") else { continue };
+            migrated += 1;
+            let canonical = format!("minecraft:{}", item.name);
+            let mut entry = Compound::new();
+            entry.put_byte("Slot", 3);
+            entry.put_string("id", &format!("minecraft:{pattern}_smithing_template"));
+            entry.put_int("count", 2);
+            let mut root = Compound::new();
+            root.put_list("Inventory", vec![Tag::Compound(entry.clone())]);
+            let loaded = player_data_from_nbt(&root);
+            assert_eq!(loaded.inventory.entries(), vec![(3, crate::inventory::Stack::of(id as u32, 2))]);
+            let saved = player_data_to_nbt(&loaded);
+            let Tag::Compound(saved_item) = &saved.get_list("Inventory").unwrap()[0] else { panic!("item compound") };
+            assert_eq!(saved_item.get_string("id"), Some(canonical.as_str()));
+            let cost = item_cost_from_nbt(&entry).unwrap();
+            assert_eq!(cost, (id as u32, 2));
+            assert_eq!(item_cost_nbt(cost).get_string("id"), Some(canonical.as_str()));
+        }
+        assert_eq!(migrated, 18);
     }
 
     #[test]

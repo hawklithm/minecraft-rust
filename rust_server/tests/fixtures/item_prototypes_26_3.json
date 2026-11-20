@@ -1,0 +1,9950 @@
+[
+  {
+    "id": 0,
+    "name": "minecraft:air",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1,
+    "name": "minecraft:stone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 2,
+    "name": "minecraft:granite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 3,
+    "name": "minecraft:polished_granite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 4,
+    "name": "minecraft:diorite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 5,
+    "name": "minecraft:polished_diorite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 6,
+    "name": "minecraft:andesite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 7,
+    "name": "minecraft:polished_andesite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 8,
+    "name": "minecraft:deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 9,
+    "name": "minecraft:cobbled_deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 10,
+    "name": "minecraft:polished_deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 11,
+    "name": "minecraft:calcite",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 12,
+    "name": "minecraft:tuff",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 13,
+    "name": "minecraft:tuff_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 14,
+    "name": "minecraft:tuff_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 15,
+    "name": "minecraft:tuff_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 16,
+    "name": "minecraft:chiseled_tuff",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 17,
+    "name": "minecraft:polished_tuff",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 18,
+    "name": "minecraft:polished_tuff_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 19,
+    "name": "minecraft:polished_tuff_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 20,
+    "name": "minecraft:polished_tuff_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 21,
+    "name": "minecraft:tuff_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 22,
+    "name": "minecraft:tuff_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 23,
+    "name": "minecraft:tuff_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 24,
+    "name": "minecraft:tuff_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 25,
+    "name": "minecraft:chiseled_tuff_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 26,
+    "name": "minecraft:sulfur",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 27,
+    "name": "minecraft:potent_sulfur",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 28,
+    "name": "minecraft:sulfur_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 29,
+    "name": "minecraft:sulfur_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 30,
+    "name": "minecraft:sulfur_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 31,
+    "name": "minecraft:polished_sulfur",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 32,
+    "name": "minecraft:polished_sulfur_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 33,
+    "name": "minecraft:polished_sulfur_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 34,
+    "name": "minecraft:polished_sulfur_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 35,
+    "name": "minecraft:sulfur_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 36,
+    "name": "minecraft:sulfur_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 37,
+    "name": "minecraft:sulfur_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 38,
+    "name": "minecraft:sulfur_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 39,
+    "name": "minecraft:chiseled_sulfur",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 40,
+    "name": "minecraft:cinnabar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 41,
+    "name": "minecraft:cinnabar_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 42,
+    "name": "minecraft:cinnabar_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 43,
+    "name": "minecraft:cinnabar_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 44,
+    "name": "minecraft:polished_cinnabar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 45,
+    "name": "minecraft:polished_cinnabar_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 46,
+    "name": "minecraft:polished_cinnabar_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 47,
+    "name": "minecraft:polished_cinnabar_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 48,
+    "name": "minecraft:cinnabar_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 49,
+    "name": "minecraft:cinnabar_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 50,
+    "name": "minecraft:cinnabar_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 51,
+    "name": "minecraft:cinnabar_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 52,
+    "name": "minecraft:chiseled_cinnabar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 53,
+    "name": "minecraft:dripstone_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 54,
+    "name": "minecraft:grass_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 55,
+    "name": "minecraft:dirt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 56,
+    "name": "minecraft:coarse_dirt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 57,
+    "name": "minecraft:podzol",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 58,
+    "name": "minecraft:rooted_dirt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 59,
+    "name": "minecraft:mud",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 60,
+    "name": "minecraft:crimson_nylium",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 61,
+    "name": "minecraft:warped_nylium",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 62,
+    "name": "minecraft:cobblestone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 63,
+    "name": "minecraft:oak_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 64,
+    "name": "minecraft:spruce_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 65,
+    "name": "minecraft:birch_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 66,
+    "name": "minecraft:jungle_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 67,
+    "name": "minecraft:acacia_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 68,
+    "name": "minecraft:cherry_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 69,
+    "name": "minecraft:dark_oak_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 70,
+    "name": "minecraft:pale_oak_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 71,
+    "name": "minecraft:mangrove_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 72,
+    "name": "minecraft:poplar_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 73,
+    "name": "minecraft:bamboo_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 74,
+    "name": "minecraft:crimson_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 75,
+    "name": "minecraft:warped_planks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 76,
+    "name": "minecraft:bamboo_mosaic",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 77,
+    "name": "minecraft:oak_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 78,
+    "name": "minecraft:spruce_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 79,
+    "name": "minecraft:birch_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 80,
+    "name": "minecraft:jungle_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 81,
+    "name": "minecraft:acacia_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 82,
+    "name": "minecraft:cherry_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 83,
+    "name": "minecraft:dark_oak_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 84,
+    "name": "minecraft:pale_oak_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 85,
+    "name": "minecraft:mangrove_propagule",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 86,
+    "name": "minecraft:poplar_sapling",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 87,
+    "name": "minecraft:bedrock",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 88,
+    "name": "minecraft:sand",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 89,
+    "name": "minecraft:suspicious_sand",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 90,
+    "name": "minecraft:suspicious_gravel",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 91,
+    "name": "minecraft:red_sand",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 92,
+    "name": "minecraft:gravel",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 93,
+    "name": "minecraft:coal_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 94,
+    "name": "minecraft:deepslate_coal_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 95,
+    "name": "minecraft:iron_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 96,
+    "name": "minecraft:deepslate_iron_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 97,
+    "name": "minecraft:copper_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 98,
+    "name": "minecraft:deepslate_copper_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 99,
+    "name": "minecraft:gold_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 100,
+    "name": "minecraft:deepslate_gold_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 101,
+    "name": "minecraft:redstone_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 102,
+    "name": "minecraft:deepslate_redstone_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 103,
+    "name": "minecraft:emerald_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 104,
+    "name": "minecraft:deepslate_emerald_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 105,
+    "name": "minecraft:lapis_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 106,
+    "name": "minecraft:deepslate_lapis_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 107,
+    "name": "minecraft:diamond_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 108,
+    "name": "minecraft:deepslate_diamond_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 109,
+    "name": "minecraft:nether_gold_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 110,
+    "name": "minecraft:nether_quartz_ore",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 111,
+    "name": "minecraft:ancient_debris",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 112,
+    "name": "minecraft:coal_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 113,
+    "name": "minecraft:raw_iron_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 114,
+    "name": "minecraft:raw_copper_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 115,
+    "name": "minecraft:raw_gold_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 116,
+    "name": "minecraft:heavy_core",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 117,
+    "name": "minecraft:amethyst_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 118,
+    "name": "minecraft:budding_amethyst",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 119,
+    "name": "minecraft:iron_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 120,
+    "name": "minecraft:copper_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 121,
+    "name": "minecraft:exposed_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 122,
+    "name": "minecraft:weathered_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 123,
+    "name": "minecraft:oxidized_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 124,
+    "name": "minecraft:waxed_copper_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 125,
+    "name": "minecraft:waxed_exposed_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 126,
+    "name": "minecraft:waxed_weathered_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 127,
+    "name": "minecraft:waxed_oxidized_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 128,
+    "name": "minecraft:gold_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 129,
+    "name": "minecraft:diamond_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 130,
+    "name": "minecraft:netherite_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 131,
+    "name": "minecraft:chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 132,
+    "name": "minecraft:exposed_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 133,
+    "name": "minecraft:weathered_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 134,
+    "name": "minecraft:oxidized_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 135,
+    "name": "minecraft:waxed_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 136,
+    "name": "minecraft:waxed_exposed_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 137,
+    "name": "minecraft:waxed_weathered_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 138,
+    "name": "minecraft:waxed_oxidized_chiseled_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 139,
+    "name": "minecraft:cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 140,
+    "name": "minecraft:exposed_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 141,
+    "name": "minecraft:weathered_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 142,
+    "name": "minecraft:oxidized_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 143,
+    "name": "minecraft:waxed_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 144,
+    "name": "minecraft:waxed_exposed_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 145,
+    "name": "minecraft:waxed_weathered_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 146,
+    "name": "minecraft:waxed_oxidized_cut_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 147,
+    "name": "minecraft:cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 148,
+    "name": "minecraft:exposed_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 149,
+    "name": "minecraft:weathered_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 150,
+    "name": "minecraft:oxidized_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 151,
+    "name": "minecraft:waxed_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 152,
+    "name": "minecraft:waxed_exposed_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 153,
+    "name": "minecraft:waxed_weathered_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 154,
+    "name": "minecraft:waxed_oxidized_cut_copper_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 155,
+    "name": "minecraft:cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 156,
+    "name": "minecraft:exposed_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 157,
+    "name": "minecraft:weathered_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 158,
+    "name": "minecraft:oxidized_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 159,
+    "name": "minecraft:waxed_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 160,
+    "name": "minecraft:waxed_exposed_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 161,
+    "name": "minecraft:waxed_weathered_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 162,
+    "name": "minecraft:waxed_oxidized_cut_copper_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 163,
+    "name": "minecraft:oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 164,
+    "name": "minecraft:spruce_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 165,
+    "name": "minecraft:birch_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 166,
+    "name": "minecraft:jungle_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 167,
+    "name": "minecraft:acacia_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 168,
+    "name": "minecraft:cherry_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 169,
+    "name": "minecraft:pale_oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 170,
+    "name": "minecraft:dark_oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 171,
+    "name": "minecraft:mangrove_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 172,
+    "name": "minecraft:poplar_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 173,
+    "name": "minecraft:mangrove_roots",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 174,
+    "name": "minecraft:muddy_mangrove_roots",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 175,
+    "name": "minecraft:crimson_stem",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 176,
+    "name": "minecraft:warped_stem",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 177,
+    "name": "minecraft:bamboo_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 178,
+    "name": "minecraft:stripped_oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 179,
+    "name": "minecraft:stripped_spruce_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 180,
+    "name": "minecraft:stripped_birch_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 181,
+    "name": "minecraft:stripped_jungle_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 182,
+    "name": "minecraft:stripped_acacia_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 183,
+    "name": "minecraft:stripped_cherry_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 184,
+    "name": "minecraft:stripped_dark_oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 185,
+    "name": "minecraft:stripped_pale_oak_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 186,
+    "name": "minecraft:stripped_mangrove_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 187,
+    "name": "minecraft:stripped_poplar_log",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 188,
+    "name": "minecraft:stripped_crimson_stem",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 189,
+    "name": "minecraft:stripped_warped_stem",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 190,
+    "name": "minecraft:stripped_oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 191,
+    "name": "minecraft:stripped_spruce_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 192,
+    "name": "minecraft:stripped_birch_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 193,
+    "name": "minecraft:stripped_jungle_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 194,
+    "name": "minecraft:stripped_acacia_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 195,
+    "name": "minecraft:stripped_cherry_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 196,
+    "name": "minecraft:stripped_dark_oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 197,
+    "name": "minecraft:stripped_pale_oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 198,
+    "name": "minecraft:stripped_mangrove_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 199,
+    "name": "minecraft:stripped_poplar_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 200,
+    "name": "minecraft:stripped_crimson_hyphae",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 201,
+    "name": "minecraft:stripped_warped_hyphae",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 202,
+    "name": "minecraft:stripped_bamboo_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 203,
+    "name": "minecraft:oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 204,
+    "name": "minecraft:spruce_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 205,
+    "name": "minecraft:birch_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 206,
+    "name": "minecraft:jungle_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 207,
+    "name": "minecraft:acacia_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 208,
+    "name": "minecraft:cherry_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 209,
+    "name": "minecraft:pale_oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 210,
+    "name": "minecraft:dark_oak_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 211,
+    "name": "minecraft:mangrove_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 212,
+    "name": "minecraft:poplar_wood",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 213,
+    "name": "minecraft:crimson_hyphae",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 214,
+    "name": "minecraft:warped_hyphae",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 215,
+    "name": "minecraft:oak_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 216,
+    "name": "minecraft:spruce_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 217,
+    "name": "minecraft:birch_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 218,
+    "name": "minecraft:jungle_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 219,
+    "name": "minecraft:acacia_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 220,
+    "name": "minecraft:cherry_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 221,
+    "name": "minecraft:dark_oak_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 222,
+    "name": "minecraft:pale_oak_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 223,
+    "name": "minecraft:mangrove_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 224,
+    "name": "minecraft:red_poplar_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 225,
+    "name": "minecraft:orange_poplar_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 226,
+    "name": "minecraft:yellow_poplar_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 227,
+    "name": "minecraft:azalea_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 228,
+    "name": "minecraft:flowering_azalea_leaves",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 229,
+    "name": "minecraft:sponge",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 230,
+    "name": "minecraft:wet_sponge",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 231,
+    "name": "minecraft:glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 232,
+    "name": "minecraft:tinted_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 233,
+    "name": "minecraft:lapis_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 234,
+    "name": "minecraft:sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 235,
+    "name": "minecraft:chiseled_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 236,
+    "name": "minecraft:cut_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 237,
+    "name": "minecraft:cobweb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 238,
+    "name": "minecraft:short_grass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 239,
+    "name": "minecraft:fern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 240,
+    "name": "minecraft:bush",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 241,
+    "name": "minecraft:red_shrub",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 242,
+    "name": "minecraft:azalea",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 243,
+    "name": "minecraft:flowering_azalea",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 244,
+    "name": "minecraft:dead_bush",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 245,
+    "name": "minecraft:firefly_bush",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 246,
+    "name": "minecraft:short_dry_grass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 247,
+    "name": "minecraft:tall_dry_grass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 248,
+    "name": "minecraft:seagrass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 249,
+    "name": "minecraft:sea_pickle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 250,
+    "name": "minecraft:white_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 251,
+    "name": "minecraft:orange_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 252,
+    "name": "minecraft:magenta_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 253,
+    "name": "minecraft:light_blue_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 254,
+    "name": "minecraft:yellow_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 255,
+    "name": "minecraft:lime_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 256,
+    "name": "minecraft:pink_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 257,
+    "name": "minecraft:gray_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 258,
+    "name": "minecraft:light_gray_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 259,
+    "name": "minecraft:cyan_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 260,
+    "name": "minecraft:purple_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 261,
+    "name": "minecraft:blue_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 262,
+    "name": "minecraft:brown_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 263,
+    "name": "minecraft:green_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 264,
+    "name": "minecraft:red_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 265,
+    "name": "minecraft:black_wool",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 266,
+    "name": "minecraft:white_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 267,
+    "name": "minecraft:orange_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 268,
+    "name": "minecraft:magenta_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 269,
+    "name": "minecraft:light_blue_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 270,
+    "name": "minecraft:yellow_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 271,
+    "name": "minecraft:lime_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 272,
+    "name": "minecraft:pink_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 273,
+    "name": "minecraft:gray_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 274,
+    "name": "minecraft:light_gray_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 275,
+    "name": "minecraft:cyan_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 276,
+    "name": "minecraft:purple_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 277,
+    "name": "minecraft:blue_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 278,
+    "name": "minecraft:brown_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 279,
+    "name": "minecraft:green_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 280,
+    "name": "minecraft:red_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 281,
+    "name": "minecraft:black_wool_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 282,
+    "name": "minecraft:white_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 283,
+    "name": "minecraft:orange_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 284,
+    "name": "minecraft:magenta_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 285,
+    "name": "minecraft:light_blue_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 286,
+    "name": "minecraft:yellow_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 287,
+    "name": "minecraft:lime_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 288,
+    "name": "minecraft:pink_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 289,
+    "name": "minecraft:gray_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 290,
+    "name": "minecraft:light_gray_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 291,
+    "name": "minecraft:cyan_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 292,
+    "name": "minecraft:purple_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 293,
+    "name": "minecraft:blue_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 294,
+    "name": "minecraft:brown_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 295,
+    "name": "minecraft:green_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 296,
+    "name": "minecraft:red_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 297,
+    "name": "minecraft:black_wool_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 298,
+    "name": "minecraft:dandelion",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 299,
+    "name": "minecraft:golden_dandelion",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 300,
+    "name": "minecraft:open_eyeblossom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 301,
+    "name": "minecraft:closed_eyeblossom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 302,
+    "name": "minecraft:poppy",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 303,
+    "name": "minecraft:blue_orchid",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 304,
+    "name": "minecraft:allium",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 305,
+    "name": "minecraft:azure_bluet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 306,
+    "name": "minecraft:red_tulip",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 307,
+    "name": "minecraft:orange_tulip",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 308,
+    "name": "minecraft:white_tulip",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 309,
+    "name": "minecraft:pink_tulip",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 310,
+    "name": "minecraft:oxeye_daisy",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 311,
+    "name": "minecraft:cornflower",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 312,
+    "name": "minecraft:lily_of_the_valley",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 313,
+    "name": "minecraft:wither_rose",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 314,
+    "name": "minecraft:torchflower",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 315,
+    "name": "minecraft:pitcher_plant",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 316,
+    "name": "minecraft:spore_blossom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 317,
+    "name": "minecraft:brown_mushroom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 318,
+    "name": "minecraft:red_mushroom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 319,
+    "name": "minecraft:shelf_mushroom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 320,
+    "name": "minecraft:crimson_fungus",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 321,
+    "name": "minecraft:warped_fungus",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 322,
+    "name": "minecraft:crimson_roots",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 323,
+    "name": "minecraft:warped_roots",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 324,
+    "name": "minecraft:nether_sprouts",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 325,
+    "name": "minecraft:weeping_vines",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 326,
+    "name": "minecraft:twisting_vines",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 327,
+    "name": "minecraft:sugar_cane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 328,
+    "name": "minecraft:kelp",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 329,
+    "name": "minecraft:pink_petals",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 330,
+    "name": "minecraft:wildflowers",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 331,
+    "name": "minecraft:leaf_litter",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 332,
+    "name": "minecraft:moss_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 333,
+    "name": "minecraft:moss_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 334,
+    "name": "minecraft:pale_moss_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 335,
+    "name": "minecraft:pale_hanging_moss",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 336,
+    "name": "minecraft:pale_moss_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 337,
+    "name": "minecraft:hanging_roots",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 338,
+    "name": "minecraft:big_dripleaf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 339,
+    "name": "minecraft:small_dripleaf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 340,
+    "name": "minecraft:bamboo",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 341,
+    "name": "minecraft:oak_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 342,
+    "name": "minecraft:spruce_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 343,
+    "name": "minecraft:birch_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 344,
+    "name": "minecraft:jungle_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 345,
+    "name": "minecraft:acacia_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 346,
+    "name": "minecraft:cherry_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 347,
+    "name": "minecraft:dark_oak_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 348,
+    "name": "minecraft:pale_oak_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 349,
+    "name": "minecraft:mangrove_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 350,
+    "name": "minecraft:poplar_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 351,
+    "name": "minecraft:bamboo_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 352,
+    "name": "minecraft:bamboo_mosaic_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 353,
+    "name": "minecraft:crimson_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 354,
+    "name": "minecraft:warped_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 355,
+    "name": "minecraft:stone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 356,
+    "name": "minecraft:smooth_stone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 357,
+    "name": "minecraft:sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 358,
+    "name": "minecraft:cut_sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 359,
+    "name": "minecraft:petrified_oak_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 360,
+    "name": "minecraft:cobblestone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 361,
+    "name": "minecraft:brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 362,
+    "name": "minecraft:stone_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 363,
+    "name": "minecraft:mud_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 364,
+    "name": "minecraft:nether_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 365,
+    "name": "minecraft:quartz_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 366,
+    "name": "minecraft:red_sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 367,
+    "name": "minecraft:cut_red_sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 368,
+    "name": "minecraft:purpur_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 369,
+    "name": "minecraft:prismarine_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 370,
+    "name": "minecraft:prismarine_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 371,
+    "name": "minecraft:dark_prismarine_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 372,
+    "name": "minecraft:smooth_quartz",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 373,
+    "name": "minecraft:smooth_red_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 374,
+    "name": "minecraft:smooth_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 375,
+    "name": "minecraft:smooth_stone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 376,
+    "name": "minecraft:bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 377,
+    "name": "minecraft:acacia_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 378,
+    "name": "minecraft:bamboo_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 379,
+    "name": "minecraft:birch_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 380,
+    "name": "minecraft:cherry_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 381,
+    "name": "minecraft:crimson_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 382,
+    "name": "minecraft:dark_oak_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 383,
+    "name": "minecraft:jungle_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 384,
+    "name": "minecraft:mangrove_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 385,
+    "name": "minecraft:poplar_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 386,
+    "name": "minecraft:oak_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 387,
+    "name": "minecraft:pale_oak_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 388,
+    "name": "minecraft:spruce_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 389,
+    "name": "minecraft:warped_shelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 390,
+    "name": "minecraft:bookshelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 391,
+    "name": "minecraft:chiseled_bookshelf",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 392,
+    "name": "minecraft:decorated_pot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 393,
+    "name": "minecraft:mossy_cobblestone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 394,
+    "name": "minecraft:obsidian",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 395,
+    "name": "minecraft:torch",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 396,
+    "name": "minecraft:end_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 397,
+    "name": "minecraft:chorus_plant",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 398,
+    "name": "minecraft:chorus_flower",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 399,
+    "name": "minecraft:purpur_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 400,
+    "name": "minecraft:purpur_pillar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 401,
+    "name": "minecraft:purpur_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 402,
+    "name": "minecraft:spawner",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 403,
+    "name": "minecraft:creaking_heart",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 404,
+    "name": "minecraft:chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 405,
+    "name": "minecraft:crafting_table",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 406,
+    "name": "minecraft:farmland",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 407,
+    "name": "minecraft:furnace",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 408,
+    "name": "minecraft:ladder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 409,
+    "name": "minecraft:cobblestone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 410,
+    "name": "minecraft:snow",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 411,
+    "name": "minecraft:ice",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 412,
+    "name": "minecraft:snow_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 413,
+    "name": "minecraft:cactus",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 414,
+    "name": "minecraft:cactus_flower",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 415,
+    "name": "minecraft:clay",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 416,
+    "name": "minecraft:jukebox",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 417,
+    "name": "minecraft:oak_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 418,
+    "name": "minecraft:spruce_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 419,
+    "name": "minecraft:birch_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 420,
+    "name": "minecraft:jungle_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 421,
+    "name": "minecraft:acacia_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 422,
+    "name": "minecraft:cherry_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 423,
+    "name": "minecraft:dark_oak_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 424,
+    "name": "minecraft:pale_oak_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 425,
+    "name": "minecraft:mangrove_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 426,
+    "name": "minecraft:poplar_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 427,
+    "name": "minecraft:bamboo_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 428,
+    "name": "minecraft:crimson_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 429,
+    "name": "minecraft:warped_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 430,
+    "name": "minecraft:pumpkin",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 431,
+    "name": "minecraft:carved_pumpkin",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 432,
+    "name": "minecraft:jack_o_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 433,
+    "name": "minecraft:netherrack",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 434,
+    "name": "minecraft:soul_sand",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 435,
+    "name": "minecraft:soul_soil",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 436,
+    "name": "minecraft:basalt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 437,
+    "name": "minecraft:polished_basalt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 438,
+    "name": "minecraft:smooth_basalt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 439,
+    "name": "minecraft:soul_torch",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 440,
+    "name": "minecraft:copper_torch",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 441,
+    "name": "minecraft:glowstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 442,
+    "name": "minecraft:infested_stone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 443,
+    "name": "minecraft:infested_cobblestone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 444,
+    "name": "minecraft:infested_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 445,
+    "name": "minecraft:infested_mossy_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 446,
+    "name": "minecraft:infested_cracked_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 447,
+    "name": "minecraft:infested_chiseled_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 448,
+    "name": "minecraft:infested_deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 449,
+    "name": "minecraft:stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 450,
+    "name": "minecraft:mossy_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 451,
+    "name": "minecraft:cracked_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 452,
+    "name": "minecraft:chiseled_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 453,
+    "name": "minecraft:packed_mud",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 454,
+    "name": "minecraft:mud_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 455,
+    "name": "minecraft:deepslate_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 456,
+    "name": "minecraft:cracked_deepslate_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 457,
+    "name": "minecraft:deepslate_tiles",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 458,
+    "name": "minecraft:cracked_deepslate_tiles",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 459,
+    "name": "minecraft:chiseled_deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 460,
+    "name": "minecraft:reinforced_deepslate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 461,
+    "name": "minecraft:brown_mushroom_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 462,
+    "name": "minecraft:red_mushroom_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 463,
+    "name": "minecraft:mushroom_stem",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 464,
+    "name": "minecraft:iron_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 465,
+    "name": "minecraft:copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 466,
+    "name": "minecraft:exposed_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 467,
+    "name": "minecraft:weathered_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 468,
+    "name": "minecraft:oxidized_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 469,
+    "name": "minecraft:waxed_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 470,
+    "name": "minecraft:waxed_exposed_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 471,
+    "name": "minecraft:waxed_weathered_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 472,
+    "name": "minecraft:waxed_oxidized_copper_bars",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 473,
+    "name": "minecraft:iron_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 474,
+    "name": "minecraft:copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 475,
+    "name": "minecraft:exposed_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 476,
+    "name": "minecraft:weathered_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 477,
+    "name": "minecraft:oxidized_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 478,
+    "name": "minecraft:waxed_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 479,
+    "name": "minecraft:waxed_exposed_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 480,
+    "name": "minecraft:waxed_weathered_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 481,
+    "name": "minecraft:waxed_oxidized_copper_chain",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 482,
+    "name": "minecraft:glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 483,
+    "name": "minecraft:melon",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 484,
+    "name": "minecraft:vine",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 485,
+    "name": "minecraft:glow_lichen",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 486,
+    "name": "minecraft:resin_clump",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 487,
+    "name": "minecraft:resin_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 488,
+    "name": "minecraft:resin_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 489,
+    "name": "minecraft:resin_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 490,
+    "name": "minecraft:resin_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 491,
+    "name": "minecraft:resin_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 492,
+    "name": "minecraft:chiseled_resin_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 493,
+    "name": "minecraft:brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 494,
+    "name": "minecraft:stone_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 495,
+    "name": "minecraft:mud_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 496,
+    "name": "minecraft:mycelium",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 497,
+    "name": "minecraft:lily_pad",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 498,
+    "name": "minecraft:nether_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 499,
+    "name": "minecraft:cracked_nether_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 500,
+    "name": "minecraft:chiseled_nether_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 501,
+    "name": "minecraft:nether_brick_fence",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 502,
+    "name": "minecraft:nether_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 503,
+    "name": "minecraft:sculk",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 504,
+    "name": "minecraft:sculk_vein",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 505,
+    "name": "minecraft:sculk_catalyst",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 506,
+    "name": "minecraft:sculk_shrieker",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 507,
+    "name": "minecraft:enchanting_table",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 508,
+    "name": "minecraft:end_portal_frame",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 509,
+    "name": "minecraft:end_stone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 510,
+    "name": "minecraft:end_stone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 511,
+    "name": "minecraft:dragon_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 512,
+    "name": "minecraft:sandstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 513,
+    "name": "minecraft:ender_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 514,
+    "name": "minecraft:emerald_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 515,
+    "name": "minecraft:oak_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 516,
+    "name": "minecraft:spruce_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 517,
+    "name": "minecraft:birch_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 518,
+    "name": "minecraft:jungle_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 519,
+    "name": "minecraft:acacia_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 520,
+    "name": "minecraft:cherry_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 521,
+    "name": "minecraft:dark_oak_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 522,
+    "name": "minecraft:pale_oak_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 523,
+    "name": "minecraft:mangrove_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 524,
+    "name": "minecraft:poplar_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 525,
+    "name": "minecraft:bamboo_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 526,
+    "name": "minecraft:bamboo_mosaic_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 527,
+    "name": "minecraft:crimson_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 528,
+    "name": "minecraft:warped_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 529,
+    "name": "minecraft:command_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 530,
+    "name": "minecraft:beacon",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 531,
+    "name": "minecraft:cobblestone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 532,
+    "name": "minecraft:mossy_cobblestone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 533,
+    "name": "minecraft:brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 534,
+    "name": "minecraft:prismarine_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 535,
+    "name": "minecraft:red_sandstone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 536,
+    "name": "minecraft:mossy_stone_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 537,
+    "name": "minecraft:granite_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 538,
+    "name": "minecraft:stone_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 539,
+    "name": "minecraft:mud_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 540,
+    "name": "minecraft:nether_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 541,
+    "name": "minecraft:andesite_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 542,
+    "name": "minecraft:red_nether_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 543,
+    "name": "minecraft:sandstone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 544,
+    "name": "minecraft:end_stone_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 545,
+    "name": "minecraft:diorite_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 546,
+    "name": "minecraft:blackstone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 547,
+    "name": "minecraft:polished_blackstone_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 548,
+    "name": "minecraft:polished_blackstone_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 549,
+    "name": "minecraft:cobbled_deepslate_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 550,
+    "name": "minecraft:polished_deepslate_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 551,
+    "name": "minecraft:deepslate_brick_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 552,
+    "name": "minecraft:deepslate_tile_wall",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 553,
+    "name": "minecraft:anvil",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 554,
+    "name": "minecraft:chipped_anvil",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 555,
+    "name": "minecraft:damaged_anvil",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 556,
+    "name": "minecraft:chiseled_quartz_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 557,
+    "name": "minecraft:quartz_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 558,
+    "name": "minecraft:quartz_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 559,
+    "name": "minecraft:quartz_pillar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 560,
+    "name": "minecraft:quartz_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 561,
+    "name": "minecraft:white_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 562,
+    "name": "minecraft:orange_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 563,
+    "name": "minecraft:magenta_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 564,
+    "name": "minecraft:light_blue_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 565,
+    "name": "minecraft:yellow_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 566,
+    "name": "minecraft:lime_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 567,
+    "name": "minecraft:pink_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 568,
+    "name": "minecraft:gray_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 569,
+    "name": "minecraft:light_gray_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 570,
+    "name": "minecraft:cyan_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 571,
+    "name": "minecraft:purple_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 572,
+    "name": "minecraft:blue_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 573,
+    "name": "minecraft:brown_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 574,
+    "name": "minecraft:green_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 575,
+    "name": "minecraft:red_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 576,
+    "name": "minecraft:black_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 577,
+    "name": "minecraft:barrier",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 578,
+    "name": "minecraft:light",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 579,
+    "name": "minecraft:hay_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 580,
+    "name": "minecraft:white_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 581,
+    "name": "minecraft:orange_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 582,
+    "name": "minecraft:magenta_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 583,
+    "name": "minecraft:light_blue_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 584,
+    "name": "minecraft:yellow_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 585,
+    "name": "minecraft:lime_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 586,
+    "name": "minecraft:pink_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 587,
+    "name": "minecraft:gray_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 588,
+    "name": "minecraft:light_gray_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 589,
+    "name": "minecraft:cyan_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 590,
+    "name": "minecraft:purple_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 591,
+    "name": "minecraft:blue_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 592,
+    "name": "minecraft:brown_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 593,
+    "name": "minecraft:green_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 594,
+    "name": "minecraft:red_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 595,
+    "name": "minecraft:black_carpet",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 596,
+    "name": "minecraft:terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 597,
+    "name": "minecraft:packed_ice",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 598,
+    "name": "minecraft:dirt_path",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 599,
+    "name": "minecraft:sunflower",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 600,
+    "name": "minecraft:lilac",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 601,
+    "name": "minecraft:rose_bush",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 602,
+    "name": "minecraft:peony",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 603,
+    "name": "minecraft:tall_grass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 604,
+    "name": "minecraft:large_fern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 605,
+    "name": "minecraft:white_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 606,
+    "name": "minecraft:orange_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 607,
+    "name": "minecraft:magenta_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 608,
+    "name": "minecraft:light_blue_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 609,
+    "name": "minecraft:yellow_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 610,
+    "name": "minecraft:lime_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 611,
+    "name": "minecraft:pink_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 612,
+    "name": "minecraft:gray_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 613,
+    "name": "minecraft:light_gray_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 614,
+    "name": "minecraft:cyan_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 615,
+    "name": "minecraft:purple_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 616,
+    "name": "minecraft:blue_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 617,
+    "name": "minecraft:brown_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 618,
+    "name": "minecraft:green_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 619,
+    "name": "minecraft:red_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 620,
+    "name": "minecraft:black_stained_glass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 621,
+    "name": "minecraft:white_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 622,
+    "name": "minecraft:orange_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 623,
+    "name": "minecraft:magenta_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 624,
+    "name": "minecraft:light_blue_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 625,
+    "name": "minecraft:yellow_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 626,
+    "name": "minecraft:lime_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 627,
+    "name": "minecraft:pink_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 628,
+    "name": "minecraft:gray_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 629,
+    "name": "minecraft:light_gray_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 630,
+    "name": "minecraft:cyan_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 631,
+    "name": "minecraft:purple_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 632,
+    "name": "minecraft:blue_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 633,
+    "name": "minecraft:brown_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 634,
+    "name": "minecraft:green_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 635,
+    "name": "minecraft:red_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 636,
+    "name": "minecraft:black_stained_glass_pane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 637,
+    "name": "minecraft:prismarine",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 638,
+    "name": "minecraft:prismarine_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 639,
+    "name": "minecraft:dark_prismarine",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 640,
+    "name": "minecraft:prismarine_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 641,
+    "name": "minecraft:prismarine_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 642,
+    "name": "minecraft:dark_prismarine_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 643,
+    "name": "minecraft:sea_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 644,
+    "name": "minecraft:red_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 645,
+    "name": "minecraft:chiseled_red_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 646,
+    "name": "minecraft:cut_red_sandstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 647,
+    "name": "minecraft:red_sandstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 648,
+    "name": "minecraft:repeating_command_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 649,
+    "name": "minecraft:chain_command_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 650,
+    "name": "minecraft:magma_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 651,
+    "name": "minecraft:nether_wart_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 652,
+    "name": "minecraft:warped_wart_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 653,
+    "name": "minecraft:red_nether_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 654,
+    "name": "minecraft:bone_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 655,
+    "name": "minecraft:structure_void",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 656,
+    "name": "minecraft:shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 657,
+    "name": "minecraft:white_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 658,
+    "name": "minecraft:orange_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 659,
+    "name": "minecraft:magenta_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 660,
+    "name": "minecraft:light_blue_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 661,
+    "name": "minecraft:yellow_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 662,
+    "name": "minecraft:lime_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 663,
+    "name": "minecraft:pink_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 664,
+    "name": "minecraft:gray_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 665,
+    "name": "minecraft:light_gray_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 666,
+    "name": "minecraft:cyan_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 667,
+    "name": "minecraft:purple_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 668,
+    "name": "minecraft:blue_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 669,
+    "name": "minecraft:brown_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 670,
+    "name": "minecraft:green_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 671,
+    "name": "minecraft:red_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 672,
+    "name": "minecraft:black_shulker_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 673,
+    "name": "minecraft:white_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 674,
+    "name": "minecraft:orange_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 675,
+    "name": "minecraft:magenta_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 676,
+    "name": "minecraft:light_blue_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 677,
+    "name": "minecraft:yellow_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 678,
+    "name": "minecraft:lime_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 679,
+    "name": "minecraft:pink_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 680,
+    "name": "minecraft:gray_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 681,
+    "name": "minecraft:light_gray_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 682,
+    "name": "minecraft:cyan_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 683,
+    "name": "minecraft:purple_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 684,
+    "name": "minecraft:blue_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 685,
+    "name": "minecraft:brown_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 686,
+    "name": "minecraft:green_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 687,
+    "name": "minecraft:red_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 688,
+    "name": "minecraft:black_glazed_terracotta",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 689,
+    "name": "minecraft:white_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 690,
+    "name": "minecraft:orange_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 691,
+    "name": "minecraft:magenta_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 692,
+    "name": "minecraft:light_blue_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 693,
+    "name": "minecraft:yellow_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 694,
+    "name": "minecraft:lime_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 695,
+    "name": "minecraft:pink_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 696,
+    "name": "minecraft:gray_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 697,
+    "name": "minecraft:light_gray_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 698,
+    "name": "minecraft:cyan_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 699,
+    "name": "minecraft:purple_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 700,
+    "name": "minecraft:blue_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 701,
+    "name": "minecraft:brown_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 702,
+    "name": "minecraft:green_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 703,
+    "name": "minecraft:red_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 704,
+    "name": "minecraft:black_concrete",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 705,
+    "name": "minecraft:white_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 706,
+    "name": "minecraft:orange_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 707,
+    "name": "minecraft:magenta_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 708,
+    "name": "minecraft:light_blue_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 709,
+    "name": "minecraft:yellow_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 710,
+    "name": "minecraft:lime_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 711,
+    "name": "minecraft:pink_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 712,
+    "name": "minecraft:gray_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 713,
+    "name": "minecraft:light_gray_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 714,
+    "name": "minecraft:cyan_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 715,
+    "name": "minecraft:purple_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 716,
+    "name": "minecraft:blue_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 717,
+    "name": "minecraft:brown_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 718,
+    "name": "minecraft:green_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 719,
+    "name": "minecraft:red_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 720,
+    "name": "minecraft:black_concrete_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 721,
+    "name": "minecraft:white_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 722,
+    "name": "minecraft:orange_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 723,
+    "name": "minecraft:magenta_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 724,
+    "name": "minecraft:light_blue_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 725,
+    "name": "minecraft:yellow_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 726,
+    "name": "minecraft:lime_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 727,
+    "name": "minecraft:pink_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 728,
+    "name": "minecraft:gray_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 729,
+    "name": "minecraft:light_gray_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 730,
+    "name": "minecraft:cyan_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 731,
+    "name": "minecraft:purple_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 732,
+    "name": "minecraft:blue_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 733,
+    "name": "minecraft:brown_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 734,
+    "name": "minecraft:green_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 735,
+    "name": "minecraft:red_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 736,
+    "name": "minecraft:black_concrete_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 737,
+    "name": "minecraft:white_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 738,
+    "name": "minecraft:orange_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 739,
+    "name": "minecraft:magenta_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 740,
+    "name": "minecraft:light_blue_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 741,
+    "name": "minecraft:yellow_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 742,
+    "name": "minecraft:lime_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 743,
+    "name": "minecraft:pink_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 744,
+    "name": "minecraft:gray_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 745,
+    "name": "minecraft:light_gray_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 746,
+    "name": "minecraft:cyan_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 747,
+    "name": "minecraft:purple_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 748,
+    "name": "minecraft:blue_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 749,
+    "name": "minecraft:brown_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 750,
+    "name": "minecraft:green_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 751,
+    "name": "minecraft:red_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 752,
+    "name": "minecraft:black_concrete_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 753,
+    "name": "minecraft:turtle_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 754,
+    "name": "minecraft:sniffer_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 755,
+    "name": "minecraft:dried_ghast",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 756,
+    "name": "minecraft:dead_tube_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 757,
+    "name": "minecraft:dead_brain_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 758,
+    "name": "minecraft:dead_bubble_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 759,
+    "name": "minecraft:dead_fire_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 760,
+    "name": "minecraft:dead_horn_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 761,
+    "name": "minecraft:tube_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 762,
+    "name": "minecraft:brain_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 763,
+    "name": "minecraft:bubble_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 764,
+    "name": "minecraft:fire_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 765,
+    "name": "minecraft:horn_coral_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 766,
+    "name": "minecraft:tube_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 767,
+    "name": "minecraft:brain_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 768,
+    "name": "minecraft:bubble_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 769,
+    "name": "minecraft:fire_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 770,
+    "name": "minecraft:horn_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 771,
+    "name": "minecraft:dead_brain_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 772,
+    "name": "minecraft:dead_bubble_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 773,
+    "name": "minecraft:dead_fire_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 774,
+    "name": "minecraft:dead_horn_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 775,
+    "name": "minecraft:dead_tube_coral",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 776,
+    "name": "minecraft:tube_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 777,
+    "name": "minecraft:brain_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 778,
+    "name": "minecraft:bubble_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 779,
+    "name": "minecraft:fire_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 780,
+    "name": "minecraft:horn_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 781,
+    "name": "minecraft:dead_tube_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 782,
+    "name": "minecraft:dead_brain_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 783,
+    "name": "minecraft:dead_bubble_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 784,
+    "name": "minecraft:dead_fire_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 785,
+    "name": "minecraft:dead_horn_coral_fan",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 786,
+    "name": "minecraft:blue_ice",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 787,
+    "name": "minecraft:conduit",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 788,
+    "name": "minecraft:polished_granite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 789,
+    "name": "minecraft:smooth_red_sandstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 790,
+    "name": "minecraft:mossy_stone_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 791,
+    "name": "minecraft:polished_diorite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 792,
+    "name": "minecraft:mossy_cobblestone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 793,
+    "name": "minecraft:end_stone_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 794,
+    "name": "minecraft:stone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 795,
+    "name": "minecraft:smooth_sandstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 796,
+    "name": "minecraft:smooth_quartz_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 797,
+    "name": "minecraft:granite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 798,
+    "name": "minecraft:andesite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 799,
+    "name": "minecraft:red_nether_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 800,
+    "name": "minecraft:polished_andesite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 801,
+    "name": "minecraft:diorite_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 802,
+    "name": "minecraft:cobbled_deepslate_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 803,
+    "name": "minecraft:polished_deepslate_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 804,
+    "name": "minecraft:deepslate_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 805,
+    "name": "minecraft:deepslate_tile_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 806,
+    "name": "minecraft:polished_granite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 807,
+    "name": "minecraft:smooth_red_sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 808,
+    "name": "minecraft:mossy_stone_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 809,
+    "name": "minecraft:polished_diorite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 810,
+    "name": "minecraft:mossy_cobblestone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 811,
+    "name": "minecraft:end_stone_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 812,
+    "name": "minecraft:smooth_sandstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 813,
+    "name": "minecraft:smooth_quartz_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 814,
+    "name": "minecraft:granite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 815,
+    "name": "minecraft:andesite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 816,
+    "name": "minecraft:red_nether_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 817,
+    "name": "minecraft:polished_andesite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 818,
+    "name": "minecraft:diorite_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 819,
+    "name": "minecraft:cobbled_deepslate_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 820,
+    "name": "minecraft:polished_deepslate_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 821,
+    "name": "minecraft:deepslate_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 822,
+    "name": "minecraft:deepslate_tile_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 823,
+    "name": "minecraft:scaffolding",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 824,
+    "name": "minecraft:redstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 825,
+    "name": "minecraft:redstone_torch",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 826,
+    "name": "minecraft:redstone_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 827,
+    "name": "minecraft:repeater",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 828,
+    "name": "minecraft:comparator",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 829,
+    "name": "minecraft:piston",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 830,
+    "name": "minecraft:sticky_piston",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 831,
+    "name": "minecraft:slime_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 832,
+    "name": "minecraft:honey_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 833,
+    "name": "minecraft:observer",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 834,
+    "name": "minecraft:hopper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 835,
+    "name": "minecraft:dispenser",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 836,
+    "name": "minecraft:dropper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 837,
+    "name": "minecraft:lectern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 838,
+    "name": "minecraft:target",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 839,
+    "name": "minecraft:lever",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 840,
+    "name": "minecraft:lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 841,
+    "name": "minecraft:exposed_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 842,
+    "name": "minecraft:weathered_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 843,
+    "name": "minecraft:oxidized_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 844,
+    "name": "minecraft:waxed_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 845,
+    "name": "minecraft:waxed_exposed_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 846,
+    "name": "minecraft:waxed_weathered_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 847,
+    "name": "minecraft:waxed_oxidized_lightning_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 848,
+    "name": "minecraft:daylight_detector",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 849,
+    "name": "minecraft:sculk_sensor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 850,
+    "name": "minecraft:calibrated_sculk_sensor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 851,
+    "name": "minecraft:tripwire_hook",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 852,
+    "name": "minecraft:trapped_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 853,
+    "name": "minecraft:tnt",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 854,
+    "name": "minecraft:redstone_lamp",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 855,
+    "name": "minecraft:note_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 856,
+    "name": "minecraft:stone_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 857,
+    "name": "minecraft:polished_blackstone_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 858,
+    "name": "minecraft:oak_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 859,
+    "name": "minecraft:spruce_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 860,
+    "name": "minecraft:birch_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 861,
+    "name": "minecraft:jungle_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 862,
+    "name": "minecraft:acacia_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 863,
+    "name": "minecraft:cherry_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 864,
+    "name": "minecraft:dark_oak_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 865,
+    "name": "minecraft:pale_oak_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 866,
+    "name": "minecraft:mangrove_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 867,
+    "name": "minecraft:poplar_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 868,
+    "name": "minecraft:bamboo_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 869,
+    "name": "minecraft:crimson_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 870,
+    "name": "minecraft:warped_button",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 871,
+    "name": "minecraft:stone_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 872,
+    "name": "minecraft:polished_blackstone_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 873,
+    "name": "minecraft:light_weighted_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 874,
+    "name": "minecraft:heavy_weighted_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 875,
+    "name": "minecraft:oak_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 876,
+    "name": "minecraft:spruce_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 877,
+    "name": "minecraft:birch_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 878,
+    "name": "minecraft:jungle_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 879,
+    "name": "minecraft:acacia_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 880,
+    "name": "minecraft:cherry_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 881,
+    "name": "minecraft:dark_oak_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 882,
+    "name": "minecraft:pale_oak_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 883,
+    "name": "minecraft:mangrove_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 884,
+    "name": "minecraft:poplar_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 885,
+    "name": "minecraft:bamboo_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 886,
+    "name": "minecraft:crimson_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 887,
+    "name": "minecraft:warped_pressure_plate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 888,
+    "name": "minecraft:iron_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 889,
+    "name": "minecraft:oak_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 890,
+    "name": "minecraft:spruce_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 891,
+    "name": "minecraft:birch_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 892,
+    "name": "minecraft:jungle_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 893,
+    "name": "minecraft:acacia_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 894,
+    "name": "minecraft:cherry_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 895,
+    "name": "minecraft:dark_oak_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 896,
+    "name": "minecraft:pale_oak_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 897,
+    "name": "minecraft:mangrove_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 898,
+    "name": "minecraft:poplar_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 899,
+    "name": "minecraft:bamboo_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 900,
+    "name": "minecraft:crimson_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 901,
+    "name": "minecraft:warped_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 902,
+    "name": "minecraft:copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 903,
+    "name": "minecraft:exposed_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 904,
+    "name": "minecraft:weathered_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 905,
+    "name": "minecraft:oxidized_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 906,
+    "name": "minecraft:waxed_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 907,
+    "name": "minecraft:waxed_exposed_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 908,
+    "name": "minecraft:waxed_weathered_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 909,
+    "name": "minecraft:waxed_oxidized_copper_door",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 910,
+    "name": "minecraft:iron_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 911,
+    "name": "minecraft:oak_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 912,
+    "name": "minecraft:spruce_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 913,
+    "name": "minecraft:birch_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 914,
+    "name": "minecraft:jungle_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 915,
+    "name": "minecraft:acacia_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 916,
+    "name": "minecraft:cherry_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 917,
+    "name": "minecraft:dark_oak_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 918,
+    "name": "minecraft:pale_oak_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 919,
+    "name": "minecraft:mangrove_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 920,
+    "name": "minecraft:poplar_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 921,
+    "name": "minecraft:bamboo_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 922,
+    "name": "minecraft:crimson_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 923,
+    "name": "minecraft:warped_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 924,
+    "name": "minecraft:copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 925,
+    "name": "minecraft:exposed_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 926,
+    "name": "minecraft:weathered_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 927,
+    "name": "minecraft:oxidized_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 928,
+    "name": "minecraft:waxed_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 929,
+    "name": "minecraft:waxed_exposed_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 930,
+    "name": "minecraft:waxed_weathered_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 931,
+    "name": "minecraft:waxed_oxidized_copper_trapdoor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 932,
+    "name": "minecraft:oak_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 933,
+    "name": "minecraft:spruce_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 934,
+    "name": "minecraft:birch_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 935,
+    "name": "minecraft:jungle_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 936,
+    "name": "minecraft:acacia_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 937,
+    "name": "minecraft:cherry_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 938,
+    "name": "minecraft:dark_oak_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 939,
+    "name": "minecraft:pale_oak_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 940,
+    "name": "minecraft:mangrove_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 941,
+    "name": "minecraft:poplar_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 942,
+    "name": "minecraft:bamboo_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 943,
+    "name": "minecraft:crimson_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 944,
+    "name": "minecraft:warped_fence_gate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 945,
+    "name": "minecraft:powered_rail",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 946,
+    "name": "minecraft:detector_rail",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 947,
+    "name": "minecraft:rail",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 948,
+    "name": "minecraft:activator_rail",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 949,
+    "name": "minecraft:saddle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 950,
+    "name": "minecraft:white_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 951,
+    "name": "minecraft:orange_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 952,
+    "name": "minecraft:magenta_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 953,
+    "name": "minecraft:light_blue_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 954,
+    "name": "minecraft:yellow_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 955,
+    "name": "minecraft:lime_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 956,
+    "name": "minecraft:pink_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 957,
+    "name": "minecraft:gray_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 958,
+    "name": "minecraft:light_gray_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 959,
+    "name": "minecraft:cyan_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 960,
+    "name": "minecraft:purple_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 961,
+    "name": "minecraft:blue_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 962,
+    "name": "minecraft:brown_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 963,
+    "name": "minecraft:green_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 964,
+    "name": "minecraft:red_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 965,
+    "name": "minecraft:black_harness",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 966,
+    "name": "minecraft:minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 967,
+    "name": "minecraft:chest_minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 968,
+    "name": "minecraft:furnace_minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 969,
+    "name": "minecraft:tnt_minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 970,
+    "name": "minecraft:hopper_minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 971,
+    "name": "minecraft:carrot_on_a_stick",
+    "max_stack": 1,
+    "max_damage": 25
+  },
+  {
+    "id": 972,
+    "name": "minecraft:warped_fungus_on_a_stick",
+    "max_stack": 1,
+    "max_damage": 100
+  },
+  {
+    "id": 973,
+    "name": "minecraft:phantom_membrane",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 974,
+    "name": "minecraft:elytra",
+    "max_stack": 1,
+    "max_damage": 432
+  },
+  {
+    "id": 975,
+    "name": "minecraft:oak_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 976,
+    "name": "minecraft:oak_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 977,
+    "name": "minecraft:spruce_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 978,
+    "name": "minecraft:spruce_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 979,
+    "name": "minecraft:birch_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 980,
+    "name": "minecraft:birch_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 981,
+    "name": "minecraft:jungle_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 982,
+    "name": "minecraft:jungle_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 983,
+    "name": "minecraft:acacia_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 984,
+    "name": "minecraft:acacia_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 985,
+    "name": "minecraft:cherry_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 986,
+    "name": "minecraft:cherry_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 987,
+    "name": "minecraft:dark_oak_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 988,
+    "name": "minecraft:dark_oak_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 989,
+    "name": "minecraft:pale_oak_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 990,
+    "name": "minecraft:pale_oak_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 991,
+    "name": "minecraft:mangrove_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 992,
+    "name": "minecraft:mangrove_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 993,
+    "name": "minecraft:poplar_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 994,
+    "name": "minecraft:poplar_chest_boat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 995,
+    "name": "minecraft:bamboo_raft",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 996,
+    "name": "minecraft:bamboo_chest_raft",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 997,
+    "name": "minecraft:structure_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 998,
+    "name": "minecraft:jigsaw",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 999,
+    "name": "minecraft:test_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1000,
+    "name": "minecraft:test_instance_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1001,
+    "name": "minecraft:turtle_helmet",
+    "max_stack": 1,
+    "max_damage": 275
+  },
+  {
+    "id": 1002,
+    "name": "minecraft:turtle_scute",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1003,
+    "name": "minecraft:armadillo_scute",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1004,
+    "name": "minecraft:wolf_armor",
+    "max_stack": 1,
+    "max_damage": 64
+  },
+  {
+    "id": 1005,
+    "name": "minecraft:flint_and_steel",
+    "max_stack": 1,
+    "max_damage": 64
+  },
+  {
+    "id": 1006,
+    "name": "minecraft:bowl",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1007,
+    "name": "minecraft:apple",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1008,
+    "name": "minecraft:bow",
+    "max_stack": 1,
+    "max_damage": 384
+  },
+  {
+    "id": 1009,
+    "name": "minecraft:arrow",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1010,
+    "name": "minecraft:coal",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1011,
+    "name": "minecraft:charcoal",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1012,
+    "name": "minecraft:diamond",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1013,
+    "name": "minecraft:emerald",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1014,
+    "name": "minecraft:lapis_lazuli",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1015,
+    "name": "minecraft:quartz",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1016,
+    "name": "minecraft:amethyst_shard",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1017,
+    "name": "minecraft:raw_iron",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1018,
+    "name": "minecraft:iron_ingot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1019,
+    "name": "minecraft:raw_copper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1020,
+    "name": "minecraft:copper_ingot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1021,
+    "name": "minecraft:raw_gold",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1022,
+    "name": "minecraft:gold_ingot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1023,
+    "name": "minecraft:netherite_ingot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1024,
+    "name": "minecraft:netherite_scrap",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1025,
+    "name": "minecraft:wooden_sword",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1026,
+    "name": "minecraft:wooden_shovel",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1027,
+    "name": "minecraft:wooden_pickaxe",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1028,
+    "name": "minecraft:wooden_axe",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1029,
+    "name": "minecraft:wooden_hoe",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1030,
+    "name": "minecraft:copper_sword",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1031,
+    "name": "minecraft:copper_shovel",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1032,
+    "name": "minecraft:copper_pickaxe",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1033,
+    "name": "minecraft:copper_axe",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1034,
+    "name": "minecraft:copper_hoe",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1035,
+    "name": "minecraft:stone_sword",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1036,
+    "name": "minecraft:stone_shovel",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1037,
+    "name": "minecraft:stone_pickaxe",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1038,
+    "name": "minecraft:stone_axe",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1039,
+    "name": "minecraft:stone_hoe",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1040,
+    "name": "minecraft:golden_sword",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1041,
+    "name": "minecraft:golden_shovel",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1042,
+    "name": "minecraft:golden_pickaxe",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1043,
+    "name": "minecraft:golden_axe",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1044,
+    "name": "minecraft:golden_hoe",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1045,
+    "name": "minecraft:iron_sword",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1046,
+    "name": "minecraft:iron_shovel",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1047,
+    "name": "minecraft:iron_pickaxe",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1048,
+    "name": "minecraft:iron_axe",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1049,
+    "name": "minecraft:iron_hoe",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1050,
+    "name": "minecraft:diamond_sword",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1051,
+    "name": "minecraft:diamond_shovel",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1052,
+    "name": "minecraft:diamond_pickaxe",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1053,
+    "name": "minecraft:diamond_axe",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1054,
+    "name": "minecraft:diamond_hoe",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1055,
+    "name": "minecraft:netherite_sword",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1056,
+    "name": "minecraft:netherite_shovel",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1057,
+    "name": "minecraft:netherite_pickaxe",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1058,
+    "name": "minecraft:netherite_axe",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1059,
+    "name": "minecraft:netherite_hoe",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1060,
+    "name": "minecraft:stick",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1061,
+    "name": "minecraft:mushroom_stew",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1062,
+    "name": "minecraft:string",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1063,
+    "name": "minecraft:feather",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1064,
+    "name": "minecraft:gunpowder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1065,
+    "name": "minecraft:wheat_seeds",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1066,
+    "name": "minecraft:wheat",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1067,
+    "name": "minecraft:bread",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1068,
+    "name": "minecraft:leather_helmet",
+    "max_stack": 1,
+    "max_damage": 55
+  },
+  {
+    "id": 1069,
+    "name": "minecraft:leather_chestplate",
+    "max_stack": 1,
+    "max_damage": 80
+  },
+  {
+    "id": 1070,
+    "name": "minecraft:leather_leggings",
+    "max_stack": 1,
+    "max_damage": 75
+  },
+  {
+    "id": 1071,
+    "name": "minecraft:leather_boots",
+    "max_stack": 1,
+    "max_damage": 65
+  },
+  {
+    "id": 1072,
+    "name": "minecraft:copper_helmet",
+    "max_stack": 1,
+    "max_damage": 121
+  },
+  {
+    "id": 1073,
+    "name": "minecraft:copper_chestplate",
+    "max_stack": 1,
+    "max_damage": 176
+  },
+  {
+    "id": 1074,
+    "name": "minecraft:copper_leggings",
+    "max_stack": 1,
+    "max_damage": 165
+  },
+  {
+    "id": 1075,
+    "name": "minecraft:copper_boots",
+    "max_stack": 1,
+    "max_damage": 143
+  },
+  {
+    "id": 1076,
+    "name": "minecraft:chainmail_helmet",
+    "max_stack": 1,
+    "max_damage": 165
+  },
+  {
+    "id": 1077,
+    "name": "minecraft:chainmail_chestplate",
+    "max_stack": 1,
+    "max_damage": 240
+  },
+  {
+    "id": 1078,
+    "name": "minecraft:chainmail_leggings",
+    "max_stack": 1,
+    "max_damage": 225
+  },
+  {
+    "id": 1079,
+    "name": "minecraft:chainmail_boots",
+    "max_stack": 1,
+    "max_damage": 195
+  },
+  {
+    "id": 1080,
+    "name": "minecraft:iron_helmet",
+    "max_stack": 1,
+    "max_damage": 165
+  },
+  {
+    "id": 1081,
+    "name": "minecraft:iron_chestplate",
+    "max_stack": 1,
+    "max_damage": 240
+  },
+  {
+    "id": 1082,
+    "name": "minecraft:iron_leggings",
+    "max_stack": 1,
+    "max_damage": 225
+  },
+  {
+    "id": 1083,
+    "name": "minecraft:iron_boots",
+    "max_stack": 1,
+    "max_damage": 195
+  },
+  {
+    "id": 1084,
+    "name": "minecraft:diamond_helmet",
+    "max_stack": 1,
+    "max_damage": 363
+  },
+  {
+    "id": 1085,
+    "name": "minecraft:diamond_chestplate",
+    "max_stack": 1,
+    "max_damage": 528
+  },
+  {
+    "id": 1086,
+    "name": "minecraft:diamond_leggings",
+    "max_stack": 1,
+    "max_damage": 495
+  },
+  {
+    "id": 1087,
+    "name": "minecraft:diamond_boots",
+    "max_stack": 1,
+    "max_damage": 429
+  },
+  {
+    "id": 1088,
+    "name": "minecraft:golden_helmet",
+    "max_stack": 1,
+    "max_damage": 77
+  },
+  {
+    "id": 1089,
+    "name": "minecraft:golden_chestplate",
+    "max_stack": 1,
+    "max_damage": 112
+  },
+  {
+    "id": 1090,
+    "name": "minecraft:golden_leggings",
+    "max_stack": 1,
+    "max_damage": 105
+  },
+  {
+    "id": 1091,
+    "name": "minecraft:golden_boots",
+    "max_stack": 1,
+    "max_damage": 91
+  },
+  {
+    "id": 1092,
+    "name": "minecraft:netherite_helmet",
+    "max_stack": 1,
+    "max_damage": 407
+  },
+  {
+    "id": 1093,
+    "name": "minecraft:netherite_chestplate",
+    "max_stack": 1,
+    "max_damage": 592
+  },
+  {
+    "id": 1094,
+    "name": "minecraft:netherite_leggings",
+    "max_stack": 1,
+    "max_damage": 555
+  },
+  {
+    "id": 1095,
+    "name": "minecraft:netherite_boots",
+    "max_stack": 1,
+    "max_damage": 481
+  },
+  {
+    "id": 1096,
+    "name": "minecraft:flint",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1097,
+    "name": "minecraft:porkchop",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1098,
+    "name": "minecraft:cooked_porkchop",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1099,
+    "name": "minecraft:painting",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1100,
+    "name": "minecraft:golden_apple",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1101,
+    "name": "minecraft:enchanted_golden_apple",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1102,
+    "name": "minecraft:oak_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1103,
+    "name": "minecraft:spruce_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1104,
+    "name": "minecraft:birch_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1105,
+    "name": "minecraft:jungle_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1106,
+    "name": "minecraft:acacia_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1107,
+    "name": "minecraft:cherry_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1108,
+    "name": "minecraft:dark_oak_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1109,
+    "name": "minecraft:pale_oak_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1110,
+    "name": "minecraft:mangrove_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1111,
+    "name": "minecraft:poplar_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1112,
+    "name": "minecraft:bamboo_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1113,
+    "name": "minecraft:crimson_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1114,
+    "name": "minecraft:warped_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1115,
+    "name": "minecraft:oak_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1116,
+    "name": "minecraft:spruce_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1117,
+    "name": "minecraft:birch_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1118,
+    "name": "minecraft:jungle_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1119,
+    "name": "minecraft:acacia_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1120,
+    "name": "minecraft:cherry_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1121,
+    "name": "minecraft:dark_oak_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1122,
+    "name": "minecraft:pale_oak_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1123,
+    "name": "minecraft:mangrove_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1124,
+    "name": "minecraft:poplar_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1125,
+    "name": "minecraft:bamboo_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1126,
+    "name": "minecraft:crimson_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1127,
+    "name": "minecraft:warped_hanging_sign",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1128,
+    "name": "minecraft:bucket",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1129,
+    "name": "minecraft:water_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1130,
+    "name": "minecraft:lava_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1131,
+    "name": "minecraft:powder_snow_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1132,
+    "name": "minecraft:snowball",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1133,
+    "name": "minecraft:leather",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1134,
+    "name": "minecraft:milk_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1135,
+    "name": "minecraft:pufferfish_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1136,
+    "name": "minecraft:salmon_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1137,
+    "name": "minecraft:cod_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1138,
+    "name": "minecraft:tropical_fish_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1139,
+    "name": "minecraft:axolotl_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1140,
+    "name": "minecraft:sulfur_cube_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1141,
+    "name": "minecraft:tadpole_bucket",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1142,
+    "name": "minecraft:brick",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1143,
+    "name": "minecraft:clay_ball",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1144,
+    "name": "minecraft:dried_kelp_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1145,
+    "name": "minecraft:paper",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1146,
+    "name": "minecraft:book",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1147,
+    "name": "minecraft:slime_ball",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1148,
+    "name": "minecraft:egg",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1149,
+    "name": "minecraft:blue_egg",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1150,
+    "name": "minecraft:brown_egg",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1151,
+    "name": "minecraft:compass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1152,
+    "name": "minecraft:recovery_compass",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1153,
+    "name": "minecraft:bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1154,
+    "name": "minecraft:white_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1155,
+    "name": "minecraft:orange_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1156,
+    "name": "minecraft:magenta_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1157,
+    "name": "minecraft:light_blue_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1158,
+    "name": "minecraft:yellow_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1159,
+    "name": "minecraft:lime_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1160,
+    "name": "minecraft:pink_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1161,
+    "name": "minecraft:gray_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1162,
+    "name": "minecraft:light_gray_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1163,
+    "name": "minecraft:cyan_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1164,
+    "name": "minecraft:purple_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1165,
+    "name": "minecraft:blue_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1166,
+    "name": "minecraft:brown_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1167,
+    "name": "minecraft:green_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1168,
+    "name": "minecraft:red_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1169,
+    "name": "minecraft:black_bundle",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1170,
+    "name": "minecraft:white_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1171,
+    "name": "minecraft:orange_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1172,
+    "name": "minecraft:magenta_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1173,
+    "name": "minecraft:light_blue_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1174,
+    "name": "minecraft:yellow_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1175,
+    "name": "minecraft:lime_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1176,
+    "name": "minecraft:pink_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1177,
+    "name": "minecraft:gray_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1178,
+    "name": "minecraft:light_gray_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1179,
+    "name": "minecraft:cyan_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1180,
+    "name": "minecraft:purple_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1181,
+    "name": "minecraft:blue_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1182,
+    "name": "minecraft:brown_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1183,
+    "name": "minecraft:green_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1184,
+    "name": "minecraft:red_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1185,
+    "name": "minecraft:black_cushion",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1186,
+    "name": "minecraft:fishing_rod",
+    "max_stack": 1,
+    "max_damage": 64
+  },
+  {
+    "id": 1187,
+    "name": "minecraft:clock",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1188,
+    "name": "minecraft:spyglass",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1189,
+    "name": "minecraft:glowstone_dust",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1190,
+    "name": "minecraft:cod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1191,
+    "name": "minecraft:salmon",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1192,
+    "name": "minecraft:tropical_fish",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1193,
+    "name": "minecraft:pufferfish",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1194,
+    "name": "minecraft:cooked_cod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1195,
+    "name": "minecraft:cooked_salmon",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1196,
+    "name": "minecraft:ink_sac",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1197,
+    "name": "minecraft:glow_ink_sac",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1198,
+    "name": "minecraft:cocoa_beans",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1199,
+    "name": "minecraft:white_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1200,
+    "name": "minecraft:orange_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1201,
+    "name": "minecraft:magenta_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1202,
+    "name": "minecraft:light_blue_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1203,
+    "name": "minecraft:yellow_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1204,
+    "name": "minecraft:lime_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1205,
+    "name": "minecraft:pink_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1206,
+    "name": "minecraft:gray_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1207,
+    "name": "minecraft:light_gray_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1208,
+    "name": "minecraft:cyan_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1209,
+    "name": "minecraft:purple_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1210,
+    "name": "minecraft:blue_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1211,
+    "name": "minecraft:brown_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1212,
+    "name": "minecraft:green_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1213,
+    "name": "minecraft:red_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1214,
+    "name": "minecraft:black_dye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1215,
+    "name": "minecraft:bone_meal",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1216,
+    "name": "minecraft:bone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1217,
+    "name": "minecraft:sugar",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1218,
+    "name": "minecraft:cake",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1219,
+    "name": "minecraft:white_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1220,
+    "name": "minecraft:orange_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1221,
+    "name": "minecraft:magenta_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1222,
+    "name": "minecraft:light_blue_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1223,
+    "name": "minecraft:yellow_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1224,
+    "name": "minecraft:lime_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1225,
+    "name": "minecraft:pink_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1226,
+    "name": "minecraft:gray_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1227,
+    "name": "minecraft:light_gray_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1228,
+    "name": "minecraft:cyan_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1229,
+    "name": "minecraft:purple_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1230,
+    "name": "minecraft:blue_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1231,
+    "name": "minecraft:brown_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1232,
+    "name": "minecraft:green_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1233,
+    "name": "minecraft:red_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1234,
+    "name": "minecraft:black_bed",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1235,
+    "name": "minecraft:straw_bed",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1236,
+    "name": "minecraft:cookie",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1237,
+    "name": "minecraft:crafter",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1238,
+    "name": "minecraft:filled_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1239,
+    "name": "minecraft:ocean_monument_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1240,
+    "name": "minecraft:woodland_mansion_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1241,
+    "name": "minecraft:buried_trial_chambers_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1242,
+    "name": "minecraft:jungle_pyramid_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1243,
+    "name": "minecraft:swamp_hut_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1244,
+    "name": "minecraft:desert_village_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1245,
+    "name": "minecraft:plains_village_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1246,
+    "name": "minecraft:savanna_village_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1247,
+    "name": "minecraft:snowy_village_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1248,
+    "name": "minecraft:taiga_village_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1249,
+    "name": "minecraft:buried_treasure_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1250,
+    "name": "minecraft:buried_ancient_city_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1251,
+    "name": "minecraft:buried_mineshaft_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1252,
+    "name": "minecraft:desert_pyramid_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1253,
+    "name": "minecraft:abandoned_camp_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1254,
+    "name": "minecraft:warm_ocean_ruins_map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1255,
+    "name": "minecraft:shears",
+    "max_stack": 1,
+    "max_damage": 238
+  },
+  {
+    "id": 1256,
+    "name": "minecraft:melon_slice",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1257,
+    "name": "minecraft:dried_kelp",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1258,
+    "name": "minecraft:pumpkin_seeds",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1259,
+    "name": "minecraft:melon_seeds",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1260,
+    "name": "minecraft:beef",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1261,
+    "name": "minecraft:cooked_beef",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1262,
+    "name": "minecraft:chicken",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1263,
+    "name": "minecraft:cooked_chicken",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1264,
+    "name": "minecraft:rotten_flesh",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1265,
+    "name": "minecraft:ender_pearl",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1266,
+    "name": "minecraft:blaze_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1267,
+    "name": "minecraft:ghast_tear",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1268,
+    "name": "minecraft:gold_nugget",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1269,
+    "name": "minecraft:nether_wart",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1270,
+    "name": "minecraft:glass_bottle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1271,
+    "name": "minecraft:potion",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1272,
+    "name": "minecraft:spider_eye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1273,
+    "name": "minecraft:fermented_spider_eye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1274,
+    "name": "minecraft:blaze_powder",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1275,
+    "name": "minecraft:magma_cream",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1276,
+    "name": "minecraft:brewing_stand",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1277,
+    "name": "minecraft:cauldron",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1278,
+    "name": "minecraft:ender_eye",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1279,
+    "name": "minecraft:glistering_melon_slice",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1280,
+    "name": "minecraft:chicken_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1281,
+    "name": "minecraft:cow_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1282,
+    "name": "minecraft:pig_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1283,
+    "name": "minecraft:sheep_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1284,
+    "name": "minecraft:camel_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1285,
+    "name": "minecraft:donkey_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1286,
+    "name": "minecraft:horse_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1287,
+    "name": "minecraft:mule_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1288,
+    "name": "minecraft:cat_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1289,
+    "name": "minecraft:parrot_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1290,
+    "name": "minecraft:wolf_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1291,
+    "name": "minecraft:armadillo_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1292,
+    "name": "minecraft:bat_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1293,
+    "name": "minecraft:bee_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1294,
+    "name": "minecraft:fox_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1295,
+    "name": "minecraft:goat_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1296,
+    "name": "minecraft:llama_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1297,
+    "name": "minecraft:ocelot_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1298,
+    "name": "minecraft:panda_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1299,
+    "name": "minecraft:polar_bear_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1300,
+    "name": "minecraft:rabbit_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1301,
+    "name": "minecraft:axolotl_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1302,
+    "name": "minecraft:cod_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1303,
+    "name": "minecraft:dolphin_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1304,
+    "name": "minecraft:frog_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1305,
+    "name": "minecraft:glow_squid_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1306,
+    "name": "minecraft:nautilus_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1307,
+    "name": "minecraft:pufferfish_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1308,
+    "name": "minecraft:salmon_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1309,
+    "name": "minecraft:squid_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1310,
+    "name": "minecraft:tadpole_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1311,
+    "name": "minecraft:tropical_fish_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1312,
+    "name": "minecraft:turtle_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1313,
+    "name": "minecraft:allay_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1314,
+    "name": "minecraft:mooshroom_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1315,
+    "name": "minecraft:sniffer_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1316,
+    "name": "minecraft:sulfur_cube_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1317,
+    "name": "minecraft:copper_golem_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1318,
+    "name": "minecraft:iron_golem_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1319,
+    "name": "minecraft:snow_golem_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1320,
+    "name": "minecraft:trader_llama_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1321,
+    "name": "minecraft:villager_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1322,
+    "name": "minecraft:wandering_trader_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1323,
+    "name": "minecraft:bogged_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1324,
+    "name": "minecraft:camel_husk_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1325,
+    "name": "minecraft:drowned_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1326,
+    "name": "minecraft:husk_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1327,
+    "name": "minecraft:parched_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1328,
+    "name": "minecraft:skeleton_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1329,
+    "name": "minecraft:skeleton_horse_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1330,
+    "name": "minecraft:stray_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1331,
+    "name": "minecraft:wither_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1332,
+    "name": "minecraft:wither_skeleton_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1333,
+    "name": "minecraft:zombie_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1334,
+    "name": "minecraft:zombie_horse_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1335,
+    "name": "minecraft:zombie_nautilus_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1336,
+    "name": "minecraft:zombie_villager_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1337,
+    "name": "minecraft:cave_spider_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1338,
+    "name": "minecraft:spider_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1339,
+    "name": "minecraft:breeze_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1340,
+    "name": "minecraft:creaking_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1341,
+    "name": "minecraft:creeper_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1342,
+    "name": "minecraft:elder_guardian_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1343,
+    "name": "minecraft:guardian_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1344,
+    "name": "minecraft:phantom_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1345,
+    "name": "minecraft:silverfish_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1346,
+    "name": "minecraft:slime_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1347,
+    "name": "minecraft:warden_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1348,
+    "name": "minecraft:witch_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1349,
+    "name": "minecraft:evoker_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1350,
+    "name": "minecraft:pillager_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1351,
+    "name": "minecraft:ravager_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1352,
+    "name": "minecraft:vindicator_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1353,
+    "name": "minecraft:vex_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1354,
+    "name": "minecraft:blaze_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1355,
+    "name": "minecraft:ghast_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1356,
+    "name": "minecraft:happy_ghast_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1357,
+    "name": "minecraft:hoglin_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1358,
+    "name": "minecraft:magma_cube_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1359,
+    "name": "minecraft:piglin_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1360,
+    "name": "minecraft:piglin_brute_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1361,
+    "name": "minecraft:strider_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1362,
+    "name": "minecraft:zoglin_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1363,
+    "name": "minecraft:zombified_piglin_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1364,
+    "name": "minecraft:ender_dragon_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1365,
+    "name": "minecraft:enderman_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1366,
+    "name": "minecraft:endermite_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1367,
+    "name": "minecraft:shulker_spawn_egg",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1368,
+    "name": "minecraft:experience_bottle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1369,
+    "name": "minecraft:fire_charge",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1370,
+    "name": "minecraft:wind_charge",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1371,
+    "name": "minecraft:writable_book",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1372,
+    "name": "minecraft:written_book",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1373,
+    "name": "minecraft:breeze_rod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1374,
+    "name": "minecraft:mace",
+    "max_stack": 1,
+    "max_damage": 500
+  },
+  {
+    "id": 1375,
+    "name": "minecraft:item_frame",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1376,
+    "name": "minecraft:glow_item_frame",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1377,
+    "name": "minecraft:flower_pot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1378,
+    "name": "minecraft:carrot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1379,
+    "name": "minecraft:potato",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1380,
+    "name": "minecraft:baked_potato",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1381,
+    "name": "minecraft:poisonous_potato",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1382,
+    "name": "minecraft:map",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1383,
+    "name": "minecraft:golden_carrot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1384,
+    "name": "minecraft:skeleton_skull",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1385,
+    "name": "minecraft:wither_skeleton_skull",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1386,
+    "name": "minecraft:player_head",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1387,
+    "name": "minecraft:zombie_head",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1388,
+    "name": "minecraft:creeper_head",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1389,
+    "name": "minecraft:dragon_head",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1390,
+    "name": "minecraft:piglin_head",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1391,
+    "name": "minecraft:nether_star",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1392,
+    "name": "minecraft:pumpkin_pie",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1393,
+    "name": "minecraft:firework_rocket",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1394,
+    "name": "minecraft:firework_star",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1395,
+    "name": "minecraft:enchanted_book",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1396,
+    "name": "minecraft:nether_brick",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1397,
+    "name": "minecraft:resin_brick",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1398,
+    "name": "minecraft:prismarine_shard",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1399,
+    "name": "minecraft:prismarine_crystals",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1400,
+    "name": "minecraft:rabbit",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1401,
+    "name": "minecraft:cooked_rabbit",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1402,
+    "name": "minecraft:rabbit_stew",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1403,
+    "name": "minecraft:rabbit_foot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1404,
+    "name": "minecraft:rabbit_hide",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1405,
+    "name": "minecraft:armor_stand",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1406,
+    "name": "minecraft:copper_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1407,
+    "name": "minecraft:iron_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1408,
+    "name": "minecraft:golden_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1409,
+    "name": "minecraft:diamond_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1410,
+    "name": "minecraft:netherite_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1411,
+    "name": "minecraft:leather_horse_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1412,
+    "name": "minecraft:lead",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1413,
+    "name": "minecraft:name_tag",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1414,
+    "name": "minecraft:command_block_minecart",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1415,
+    "name": "minecraft:mutton",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1416,
+    "name": "minecraft:cooked_mutton",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1417,
+    "name": "minecraft:white_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1418,
+    "name": "minecraft:orange_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1419,
+    "name": "minecraft:magenta_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1420,
+    "name": "minecraft:light_blue_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1421,
+    "name": "minecraft:yellow_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1422,
+    "name": "minecraft:lime_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1423,
+    "name": "minecraft:pink_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1424,
+    "name": "minecraft:gray_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1425,
+    "name": "minecraft:light_gray_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1426,
+    "name": "minecraft:cyan_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1427,
+    "name": "minecraft:purple_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1428,
+    "name": "minecraft:blue_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1429,
+    "name": "minecraft:brown_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1430,
+    "name": "minecraft:green_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1431,
+    "name": "minecraft:red_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1432,
+    "name": "minecraft:black_banner",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1433,
+    "name": "minecraft:end_crystal",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1434,
+    "name": "minecraft:chorus_fruit",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1435,
+    "name": "minecraft:popped_chorus_fruit",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1436,
+    "name": "minecraft:torchflower_seeds",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1437,
+    "name": "minecraft:pitcher_pod",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1438,
+    "name": "minecraft:beetroot",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1439,
+    "name": "minecraft:beetroot_seeds",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1440,
+    "name": "minecraft:beetroot_soup",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1441,
+    "name": "minecraft:dragon_breath",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1442,
+    "name": "minecraft:splash_potion",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1443,
+    "name": "minecraft:spectral_arrow",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1444,
+    "name": "minecraft:tipped_arrow",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1445,
+    "name": "minecraft:lingering_potion",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1446,
+    "name": "minecraft:shield",
+    "max_stack": 1,
+    "max_damage": 336
+  },
+  {
+    "id": 1447,
+    "name": "minecraft:wooden_spear",
+    "max_stack": 1,
+    "max_damage": 59
+  },
+  {
+    "id": 1448,
+    "name": "minecraft:stone_spear",
+    "max_stack": 1,
+    "max_damage": 131
+  },
+  {
+    "id": 1449,
+    "name": "minecraft:copper_spear",
+    "max_stack": 1,
+    "max_damage": 190
+  },
+  {
+    "id": 1450,
+    "name": "minecraft:iron_spear",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1451,
+    "name": "minecraft:golden_spear",
+    "max_stack": 1,
+    "max_damage": 32
+  },
+  {
+    "id": 1452,
+    "name": "minecraft:diamond_spear",
+    "max_stack": 1,
+    "max_damage": 1561
+  },
+  {
+    "id": 1453,
+    "name": "minecraft:netherite_spear",
+    "max_stack": 1,
+    "max_damage": 2031
+  },
+  {
+    "id": 1454,
+    "name": "minecraft:totem_of_undying",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1455,
+    "name": "minecraft:shulker_shell",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1456,
+    "name": "minecraft:iron_nugget",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1457,
+    "name": "minecraft:copper_nugget",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1458,
+    "name": "minecraft:knowledge_book",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1459,
+    "name": "minecraft:debug_stick",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1460,
+    "name": "minecraft:music_disc_13",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1461,
+    "name": "minecraft:music_disc_cat",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1462,
+    "name": "minecraft:music_disc_blocks",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1463,
+    "name": "minecraft:music_disc_bounce",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1464,
+    "name": "minecraft:music_disc_chirp",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1465,
+    "name": "minecraft:music_disc_creator",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1466,
+    "name": "minecraft:music_disc_creator_music_box",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1467,
+    "name": "minecraft:music_disc_far",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1468,
+    "name": "minecraft:music_disc_lava_chicken",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1469,
+    "name": "minecraft:music_disc_mall",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1470,
+    "name": "minecraft:music_disc_mellohi",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1471,
+    "name": "minecraft:music_disc_stal",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1472,
+    "name": "minecraft:music_disc_strad",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1473,
+    "name": "minecraft:music_disc_ward",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1474,
+    "name": "minecraft:music_disc_11",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1475,
+    "name": "minecraft:music_disc_wait",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1476,
+    "name": "minecraft:music_disc_otherside",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1477,
+    "name": "minecraft:music_disc_relic",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1478,
+    "name": "minecraft:music_disc_5",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1479,
+    "name": "minecraft:music_disc_pigstep",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1480,
+    "name": "minecraft:music_disc_precipice",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1481,
+    "name": "minecraft:music_disc_tears",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1482,
+    "name": "minecraft:disc_fragment_5",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1483,
+    "name": "minecraft:trident",
+    "max_stack": 1,
+    "max_damage": 250
+  },
+  {
+    "id": 1484,
+    "name": "minecraft:nautilus_shell",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1485,
+    "name": "minecraft:iron_nautilus_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1486,
+    "name": "minecraft:golden_nautilus_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1487,
+    "name": "minecraft:diamond_nautilus_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1488,
+    "name": "minecraft:netherite_nautilus_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1489,
+    "name": "minecraft:copper_nautilus_armor",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1490,
+    "name": "minecraft:heart_of_the_sea",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1491,
+    "name": "minecraft:crossbow",
+    "max_stack": 1,
+    "max_damage": 465
+  },
+  {
+    "id": 1492,
+    "name": "minecraft:suspicious_stew",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1493,
+    "name": "minecraft:loom",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1494,
+    "name": "minecraft:flower_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1495,
+    "name": "minecraft:creeper_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1496,
+    "name": "minecraft:skull_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1497,
+    "name": "minecraft:mojang_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1498,
+    "name": "minecraft:globe_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1499,
+    "name": "minecraft:piglin_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1500,
+    "name": "minecraft:flow_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1501,
+    "name": "minecraft:guster_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1502,
+    "name": "minecraft:field_masoned_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1503,
+    "name": "minecraft:bordure_indented_banner_pattern",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1504,
+    "name": "minecraft:goat_horn",
+    "max_stack": 1,
+    "max_damage": 0
+  },
+  {
+    "id": 1505,
+    "name": "minecraft:composter",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1506,
+    "name": "minecraft:barrel",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1507,
+    "name": "minecraft:smoker",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1508,
+    "name": "minecraft:blast_furnace",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1509,
+    "name": "minecraft:cartography_table",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1510,
+    "name": "minecraft:fletching_table",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1511,
+    "name": "minecraft:grindstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1512,
+    "name": "minecraft:smithing_table",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1513,
+    "name": "minecraft:stonecutter",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1514,
+    "name": "minecraft:bell",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1515,
+    "name": "minecraft:lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1516,
+    "name": "minecraft:soul_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1517,
+    "name": "minecraft:copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1518,
+    "name": "minecraft:exposed_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1519,
+    "name": "minecraft:weathered_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1520,
+    "name": "minecraft:oxidized_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1521,
+    "name": "minecraft:waxed_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1522,
+    "name": "minecraft:waxed_exposed_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1523,
+    "name": "minecraft:waxed_weathered_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1524,
+    "name": "minecraft:waxed_oxidized_copper_lantern",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1525,
+    "name": "minecraft:sweet_berries",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1526,
+    "name": "minecraft:glow_berries",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1527,
+    "name": "minecraft:campfire",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1528,
+    "name": "minecraft:soul_campfire",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1529,
+    "name": "minecraft:shroomlight",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1530,
+    "name": "minecraft:honeycomb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1531,
+    "name": "minecraft:bee_nest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1532,
+    "name": "minecraft:beehive",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1533,
+    "name": "minecraft:honey_bottle",
+    "max_stack": 16,
+    "max_damage": 0
+  },
+  {
+    "id": 1534,
+    "name": "minecraft:honeycomb_block",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1535,
+    "name": "minecraft:lodestone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1536,
+    "name": "minecraft:crying_obsidian",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1537,
+    "name": "minecraft:blackstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1538,
+    "name": "minecraft:blackstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1539,
+    "name": "minecraft:blackstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1540,
+    "name": "minecraft:gilded_blackstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1541,
+    "name": "minecraft:polished_blackstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1542,
+    "name": "minecraft:polished_blackstone_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1543,
+    "name": "minecraft:polished_blackstone_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1544,
+    "name": "minecraft:chiseled_polished_blackstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1545,
+    "name": "minecraft:polished_blackstone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1546,
+    "name": "minecraft:polished_blackstone_brick_slab",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1547,
+    "name": "minecraft:polished_blackstone_brick_stairs",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1548,
+    "name": "minecraft:cracked_polished_blackstone_bricks",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1549,
+    "name": "minecraft:respawn_anchor",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1550,
+    "name": "minecraft:candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1551,
+    "name": "minecraft:white_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1552,
+    "name": "minecraft:orange_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1553,
+    "name": "minecraft:magenta_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1554,
+    "name": "minecraft:light_blue_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1555,
+    "name": "minecraft:yellow_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1556,
+    "name": "minecraft:lime_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1557,
+    "name": "minecraft:pink_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1558,
+    "name": "minecraft:gray_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1559,
+    "name": "minecraft:light_gray_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1560,
+    "name": "minecraft:cyan_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1561,
+    "name": "minecraft:purple_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1562,
+    "name": "minecraft:blue_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1563,
+    "name": "minecraft:brown_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1564,
+    "name": "minecraft:green_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1565,
+    "name": "minecraft:red_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1566,
+    "name": "minecraft:black_candle",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1567,
+    "name": "minecraft:small_amethyst_bud",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1568,
+    "name": "minecraft:medium_amethyst_bud",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1569,
+    "name": "minecraft:large_amethyst_bud",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1570,
+    "name": "minecraft:amethyst_cluster",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1571,
+    "name": "minecraft:pointed_dripstone",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1572,
+    "name": "minecraft:sulfur_spike",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1573,
+    "name": "minecraft:ochre_froglight",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1574,
+    "name": "minecraft:verdant_froglight",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1575,
+    "name": "minecraft:pearlescent_froglight",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1576,
+    "name": "minecraft:frogspawn",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1577,
+    "name": "minecraft:echo_shard",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1578,
+    "name": "minecraft:brush",
+    "max_stack": 1,
+    "max_damage": 64
+  },
+  {
+    "id": 1579,
+    "name": "minecraft:netherite_upgrade_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1580,
+    "name": "minecraft:sentry_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1581,
+    "name": "minecraft:dune_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1582,
+    "name": "minecraft:coast_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1583,
+    "name": "minecraft:wild_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1584,
+    "name": "minecraft:ward_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1585,
+    "name": "minecraft:eye_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1586,
+    "name": "minecraft:vex_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1587,
+    "name": "minecraft:tide_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1588,
+    "name": "minecraft:snout_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1589,
+    "name": "minecraft:rib_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1590,
+    "name": "minecraft:spire_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1591,
+    "name": "minecraft:wayfinder_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1592,
+    "name": "minecraft:shaper_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1593,
+    "name": "minecraft:silence_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1594,
+    "name": "minecraft:raiser_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1595,
+    "name": "minecraft:host_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1596,
+    "name": "minecraft:flow_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1597,
+    "name": "minecraft:bolt_armor_trim_smithing_template",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1598,
+    "name": "minecraft:angler_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1599,
+    "name": "minecraft:archer_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1600,
+    "name": "minecraft:arms_up_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1601,
+    "name": "minecraft:blade_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1602,
+    "name": "minecraft:brewer_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1603,
+    "name": "minecraft:burn_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1604,
+    "name": "minecraft:danger_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1605,
+    "name": "minecraft:explorer_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1606,
+    "name": "minecraft:flow_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1607,
+    "name": "minecraft:friend_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1608,
+    "name": "minecraft:guster_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1609,
+    "name": "minecraft:heart_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1610,
+    "name": "minecraft:heartbreak_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1611,
+    "name": "minecraft:howl_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1612,
+    "name": "minecraft:miner_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1613,
+    "name": "minecraft:mourner_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1614,
+    "name": "minecraft:plenty_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1615,
+    "name": "minecraft:prize_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1616,
+    "name": "minecraft:scrape_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1617,
+    "name": "minecraft:sheaf_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1618,
+    "name": "minecraft:shelter_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1619,
+    "name": "minecraft:skull_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1620,
+    "name": "minecraft:snort_pottery_sherd",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1621,
+    "name": "minecraft:copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1622,
+    "name": "minecraft:exposed_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1623,
+    "name": "minecraft:weathered_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1624,
+    "name": "minecraft:oxidized_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1625,
+    "name": "minecraft:waxed_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1626,
+    "name": "minecraft:waxed_exposed_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1627,
+    "name": "minecraft:waxed_weathered_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1628,
+    "name": "minecraft:waxed_oxidized_copper_grate",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1629,
+    "name": "minecraft:copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1630,
+    "name": "minecraft:exposed_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1631,
+    "name": "minecraft:weathered_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1632,
+    "name": "minecraft:oxidized_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1633,
+    "name": "minecraft:waxed_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1634,
+    "name": "minecraft:waxed_exposed_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1635,
+    "name": "minecraft:waxed_weathered_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1636,
+    "name": "minecraft:waxed_oxidized_copper_bulb",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1637,
+    "name": "minecraft:copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1638,
+    "name": "minecraft:exposed_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1639,
+    "name": "minecraft:weathered_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1640,
+    "name": "minecraft:oxidized_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1641,
+    "name": "minecraft:waxed_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1642,
+    "name": "minecraft:waxed_exposed_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1643,
+    "name": "minecraft:waxed_weathered_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1644,
+    "name": "minecraft:waxed_oxidized_copper_chest",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1645,
+    "name": "minecraft:copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1646,
+    "name": "minecraft:exposed_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1647,
+    "name": "minecraft:weathered_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1648,
+    "name": "minecraft:oxidized_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1649,
+    "name": "minecraft:waxed_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1650,
+    "name": "minecraft:waxed_exposed_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1651,
+    "name": "minecraft:waxed_weathered_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1652,
+    "name": "minecraft:waxed_oxidized_copper_golem_statue",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1653,
+    "name": "minecraft:trial_spawner",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1654,
+    "name": "minecraft:trial_key",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1655,
+    "name": "minecraft:ominous_trial_key",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1656,
+    "name": "minecraft:vault",
+    "max_stack": 64,
+    "max_damage": 0
+  },
+  {
+    "id": 1657,
+    "name": "minecraft:ominous_bottle",
+    "max_stack": 64,
+    "max_damage": 0
+  }
+]

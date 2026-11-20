@@ -9,7 +9,7 @@
 //!    `45` = offhand (40) — i.e. **menu slot m maps to inventory slot**
 //!    `m <= 35 ? m : (m <= 44 ? m - 36 : 40)` for the 36+offhand part we model.
 //!  - `ItemStack.java:189-214` `OPTIONAL_STREAM_CODEC`: `[VarInt count]`, `0` =
-//!    empty, else `Item.STREAM_CODEC` (holder: registry id + 1 as VarInt) then
+//!    empty, else `Item.STREAM_CODEC` (raw registry id as VarInt) then
 //!    `DataComponentPatch.STREAM_CODEC` = `[VarInt added][VarInt removed]`
 //!    (`DataComponentPatch.java:73-92`, both `0` for a plain stack).
 //!  - `ClientboundContainerSetContentPacket` (CB 19):

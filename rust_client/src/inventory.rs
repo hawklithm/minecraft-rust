@@ -8,7 +8,7 @@
 //!  - CB 56 `open_screen` / CB 18 `container_close` → window lifecycle.
 //!
 //! Wire formats are the ones verified in ledger E66/E67 (`ItemStack
-//! OPTIONAL_STREAM_CODEC` = `[count]` or `[count][holder id+1][0][0]`).
+//! OPTIONAL_STREAM_CODEC` = `[count]` or `[count][raw item id][added count][removed count]`).
 //!
 //! Scope (ledger E68): the client keeps the raw numeric item id — it has no
 //! item registry, so the HUD paints a colour derived from the id instead of an

@@ -1587,8 +1587,7 @@ impl BlockWorld {
                     _ => continue,
                 };
                 let Some(crate::nbt::Tag::String(id)) = entry.get("id") else { continue };
-                let path = id.split(':').nth(1).unwrap_or(id.as_str());
-                let Some(item) = crate::items::item_registry().id_of(path) else { continue };
+                let Some(item) = crate::items::item_registry().id_of_persisted(id) else { continue };
                 let count = match entry.get("count") {
                     Some(crate::nbt::Tag::Int(v)) => (*v).max(0) as u32,
                     _ => 1,
@@ -6771,6 +6770,48 @@ pub fn block_registry() -> &'static crate::blocks::BlockRegistry {
 mod tests {
     use super::*;
     use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
+
+    #[test]
+    fn legacy_template_chest_items_survive_load_and_canonical_resave() {
+        use crate::nbt::{Compound, Tag};
+        let pos = (4, 64, 4);
+        let registry = crate::items::item_registry();
+        let templates: Vec<_> = registry.iter().filter_map(|(id, _, item)| {
+            item.name.strip_suffix("_armor_trim_smithing_template").map(|pattern| (id, item.name, pattern))
+        }).collect();
+        assert_eq!(templates.len(), 18);
+        let mut data = Compound::new();
+        data.put_list("Items", templates.iter().enumerate().map(|(slot, (_, _, pattern))| {
+            let mut entry = Compound::new();
+            entry.put_byte("Slot", slot as i8);
+            entry.put_string("id", &format!("minecraft:{pattern}_smithing_template"));
+            entry.put_int("count", 2);
+            Tag::Compound(entry)
+        }).collect());
+        let mut chunk = crate::worldgen::WorldChunk {
+            x: 0, z: 0, seed: 42, sections: Vec::new(), heightmaps: Vec::new(),
+            block_entities: vec![crate::feature_placement::BlockEntity {
+                x: pos.0, y: pos.1, z: pos.2, id: "minecraft:chest".into(), data,
+            }],
+        };
+        let restored = BlockWorld::container_items_from_chunk(&chunk);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].0, pos);
+        for (slot, (id, _, _)) in templates.iter().enumerate() {
+            assert_eq!(restored[0].1[slot], crate::block_entities::ItemStack { item: *id as u32, count: 2 });
+        }
+        let mut world = BlockWorld::new(42);
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        world.block_entities.set_slots(pos, &restored[0].1);
+        world.embed_container_items(&mut chunk);
+        let saved = chunk.block_entities[0].data.get_list("Items").unwrap();
+        assert_eq!(saved.len(), 18);
+        for (entry, (_, canonical, _)) in saved.iter().zip(&templates) {
+            let Tag::Compound(entry) = entry else { panic!("item compound") };
+            assert_eq!(entry.get_string("id"), Some(format!("minecraft:{canonical}").as_str()));
+        }
+        assert_eq!(BlockWorld::container_items_from_chunk(&chunk), restored);
+    }
 
     #[test]
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {

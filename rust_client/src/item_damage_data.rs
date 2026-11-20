@@ -5,11 +5,13 @@
 // prototype), so the client needs its own copy to draw a durability bar.
 // Ids are the server's item registry ids (`items_data.rs`).
 
-/// `(item id, MAX_DAMAGE)` for every damageable item (47 entries).
-pub const MAX_DAMAGE: [(u32, u32); 47] = [
+/// `(item id, MAX_DAMAGE)` for every damageable item (84 entries).
+pub const MAX_DAMAGE: [(u32, u32); 84] = [
     (971, 25), // carrot_on_a_stick
     (972, 100), // warped_fungus_on_a_stick
     (974, 432), // elytra
+    (1001, 275), // turtle_helmet
+    (1004, 64), // wolf_armor
     (1005, 64), // flint_and_steel
     (1008, 384), // bow
     (1025, 59), // wooden_sword
@@ -47,10 +49,45 @@ pub const MAX_DAMAGE: [(u32, u32); 47] = [
     (1057, 2031), // netherite_pickaxe
     (1058, 2031), // netherite_axe
     (1059, 2031), // netherite_hoe
+    (1068, 55), // leather_helmet
+    (1069, 80), // leather_chestplate
+    (1070, 75), // leather_leggings
+    (1071, 65), // leather_boots
+    (1072, 121), // copper_helmet
+    (1073, 176), // copper_chestplate
+    (1074, 165), // copper_leggings
+    (1075, 143), // copper_boots
+    (1076, 165), // chainmail_helmet
+    (1077, 240), // chainmail_chestplate
+    (1078, 225), // chainmail_leggings
+    (1079, 195), // chainmail_boots
+    (1080, 165), // iron_helmet
+    (1081, 240), // iron_chestplate
+    (1082, 225), // iron_leggings
+    (1083, 195), // iron_boots
+    (1084, 363), // diamond_helmet
+    (1085, 528), // diamond_chestplate
+    (1086, 495), // diamond_leggings
+    (1087, 429), // diamond_boots
+    (1088, 77), // golden_helmet
+    (1089, 112), // golden_chestplate
+    (1090, 105), // golden_leggings
+    (1091, 91), // golden_boots
+    (1092, 407), // netherite_helmet
+    (1093, 592), // netherite_chestplate
+    (1094, 555), // netherite_leggings
+    (1095, 481), // netherite_boots
     (1186, 64), // fishing_rod
     (1255, 238), // shears
     (1374, 500), // mace
     (1446, 336), // shield
+    (1447, 59), // wooden_spear
+    (1448, 131), // stone_spear
+    (1449, 190), // copper_spear
+    (1450, 250), // iron_spear
+    (1451, 32), // golden_spear
+    (1452, 1561), // diamond_spear
+    (1453, 2031), // netherite_spear
     (1483, 250), // trident
     (1491, 465), // crossbow
     (1578, 64), // brush

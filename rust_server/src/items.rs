@@ -101,6 +101,19 @@ impl ItemRegistry {
         self.by_name.get(name).copied()
     }
 
+    /// Read older replica save names without admitting aliases in commands or wire IDs.
+    /// Only the eighteen historical armor-trim template spellings can fall back.
+    pub fn id_of_persisted(&self, name: &str) -> Option<usize> {
+        let path = name.strip_prefix("minecraft:").unwrap_or(name);
+        if path.contains(':') {
+            return None;
+        }
+        self.id_of(path).or_else(|| {
+            let pattern = path.strip_suffix("_smithing_template")?;
+            self.id_of(&format!("{pattern}_armor_trim_smithing_template"))
+        })
+    }
+
     /// `Registry#getValue(id)`.
     pub fn by_id(&self, id: usize) -> Option<&Item> {
         self.registry.by_id(id)
@@ -141,6 +154,48 @@ mod tests {
         assert_eq!(r.len(), 1658);
         assert_eq!(r.name_of(0), Some("air"));
         assert_eq!(r.id_of("air"), Some(0));
+    }
+
+    #[test]
+    fn legacy_template_aliases_are_persistence_only() {
+        let r = reg();
+        let mut aliases = 0;
+        for (id, _, item) in r.iter() {
+            assert_eq!(r.id_of_persisted(item.name), Some(id));
+            assert_eq!(r.id_of_persisted(&format!("minecraft:{}", item.name)), Some(id));
+            if let Some(pattern) = item.name.strip_suffix("_armor_trim_smithing_template") {
+                aliases += 1;
+                let legacy = format!("{pattern}_smithing_template");
+                assert_eq!(r.id_of_persisted(&legacy), Some(id));
+                assert_eq!(r.id_of_persisted(&format!("minecraft:{legacy}")), Some(id));
+                assert!(r.id_of(&legacy).is_none());
+                assert!(r.get(&legacy).is_none());
+                assert!(r.id_of_persisted(&format!("other:{legacy}")).is_none());
+            }
+        }
+        assert_eq!(aliases, 18);
+        assert!(r.id_of_persisted("unknown_smithing_template").is_none());
+        assert!(r.id_of_persisted("other:stone").is_none());
+        assert!(r.id_of_persisted("minecraft:minecraft:stone").is_none());
+    }
+
+    #[test]
+    fn official_all_item_ids_and_prototypes() {
+        let expected: Vec<serde_json::Value> = serde_json::from_str(
+            include_str!("../tests/fixtures/item_prototypes_26_3.json")
+        ).unwrap();
+        let r = reg();
+        assert_eq!(expected.len(), 1658);
+        assert_eq!(r.len(), expected.len());
+        for row in expected {
+            let id = row["id"].as_u64().unwrap() as usize;
+            let name = row["name"].as_str().unwrap().strip_prefix("minecraft:").unwrap();
+            let item = r.by_id(id).unwrap();
+            assert_eq!(item.name, name, "registry id {id}");
+            assert_eq!(r.id_of(name), Some(id));
+            assert_eq!(item.max_stack_size as u64, row["max_stack"].as_u64().unwrap(), "{name}");
+            assert_eq!(item.max_damage as u64, row["max_damage"].as_u64().unwrap(), "{name}");
+        }
     }
 
     #[test]
@@ -211,7 +266,7 @@ mod tests {
         // music disc: "music_disc_" + song path
         assert!(r.get("music_disc_blocks").is_some(), "blocks disc");
         // armor trim template: pattern + "_smithing_template"
-        assert!(r.get("sentry_smithing_template").is_some());
+        assert!(r.get("sentry_armor_trim_smithing_template").is_some());
         assert!(r.get("netherite_upgrade_smithing_template").is_some());
         // pottery sherd: pattern + "_pottery_sherd"
         assert!(r.get("angler_pottery_sherd").is_some());
