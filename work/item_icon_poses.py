@@ -62,8 +62,6 @@ def flatten_gui_models(root):
             for child in children:
                 visit(child, local, depth + 1)
         elif kind == "minecraft:model":
-            if node.get("tints"):
-                raise Unsupported("tinted model requires stack/context tint source")
             if len(result) >= 64:
                 raise Unsupported("composite model part count exceeds bound")
             result.append((node, local))
@@ -73,7 +71,8 @@ def flatten_gui_models(root):
     return result
 
 
-def translated_generated_layers(pack, node, model, local):
+def translated_generated_layers(pack, node, model, local, colors=None):
+    from item_icon_tints import tinted_generated_layers
     matrix, normal, _ = gui_matrices(model)
     matrix, _ = compose_gui_pose(matrix, normal, local)
     if not np.array_equal(matrix[:3, :3], np.diag(np.array([1, -1, 1], dtype=np.float32))):
@@ -84,7 +83,7 @@ def translated_generated_layers(pack, node, model, local):
         raise Unsupported("fractional generated GUI translation requires sprite mesh raster")
     dx, dy = (int(v) for v in offsets)
     layers = []
-    for source, image in pack.generated_model_layers(model):
+    for source, image in tinted_generated_layers(pack.generated_model_layers(model), colors or []):
         scaled = image.resize((32, 32), Image.Resampling.NEAREST)
         canvas = Image.new("RGBA", (32, 32))
         # Native ordinary GUI items render through a slot-sized scissor;

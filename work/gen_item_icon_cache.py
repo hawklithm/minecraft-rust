@@ -171,20 +171,23 @@ class Pack:
         if definition.get("oversized_in_gui", False):
             raise Unsupported("oversized item requires direct GUI renderer")
         from item_icon_poses import flatten_gui_models, is_identity_pose, translated_generated_layers
-        parts = [(node, translation, self.model(node["model"])) for node, translation in flatten_gui_models(definition.get("model", {}))]
+        from item_icon_tints import static_tints, tinted_generated_layers
+        parts = [(node, translation, self.model(node["model"]), static_tints(self, node.get("tints", []))) for node, translation in flatten_gui_models(definition.get("model", {}))]
         if len(parts) == 1 and parts[0][2].get("generated"):
-            node, translation, model = parts[0]
+            node, translation, model, colors = parts[0]
             gui = model.get("display", {}).get("gui", {})
             identity = all(gui.get(field, default) == default for field, default in (("rotation", [0, 0, 0]), ("translation", [0, 0, 0]), ("scale", [1, 1, 1])))
             if identity and is_identity_pose(translation):
-                return "GENERATED_STATIC", self.generated_model_layers(model)
-            return "GENERATED_STATIC", translated_generated_layers(self, node, model, translation)
-        if any(model.get("generated") for _, _, model in parts):
+                return "GENERATED_STATIC", tinted_generated_layers(self.generated_model_layers(model), colors)
+            return "GENERATED_STATIC", translated_generated_layers(self, node, model, translation, colors)
+        if any(model.get("generated") for _, _, model, _ in parts):
             raise Unsupported("mixed generated/composite models require shared sprite mesh depth")
         from cuboid_icon_raster import raster_parts
-        image = raster_parts(self, [(model, translation) for _, translation, model in parts])
+        image = raster_parts(self, [(model, translation, colors) for _, translation, model, colors in parts])
         if len(parts) == 1 and is_identity_pose(parts[0][1]):
             source = "cuboid:" + canonical(parts[0][0]["model"])
+            if parts[0][3]:
+                source += ":static_tints:" + hashlib.sha256(json.dumps(parts[0][3]).encode()).hexdigest()
         else:
             source = "posed_cuboid:" + hashlib.sha256(json.dumps(definition["model"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return "CUBOID_STATIC", [(source, image)]

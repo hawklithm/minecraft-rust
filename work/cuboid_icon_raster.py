@@ -10,6 +10,7 @@ from PIL import Image
 
 from cuboid_icon_geometry import bake_geometry
 from item_icon_errors import Unsupported
+from item_icon_tints import rgb_multiplier
 
 SIDE = 32
 # Actual Lighting private vectors transformed by its ITEMS_3D/ITEMS_FLAT poses.
@@ -31,19 +32,21 @@ def raster_parts(pack, parts):
     if lights is None:
         raise Unsupported("unknown cuboid GUI lighting")
     records = []
-    for model, translation in parts:
+    for part in parts:
+        model, translation = part[:2]
+        colors = part[2] if len(part) == 3 else []
         if model.get("gui_light", "side") != lighting:
             raise Unsupported("mixed composite GUI lighting requires native first-layer lighting")
         _, quads = bake_geometry(model, translation)
         textures = {}
-        records.extend((quad, model, textures) for quad in quads)
+        records.extend((quad, model, textures, colors) for quad in quads)
         if len(records) > 4096:
             raise Unsupported("composite quad count exceeds cache bound")
     if not records:
         raise Unsupported("cuboid model has no renderable faces")
     pixels = np.zeros((SIDE, SIDE, 4), dtype=np.uint8)
     depth = np.full((SIDE, SIDE), -np.inf)
-    for quad, model, textures in records:
+    for quad, model, textures, colors in records:
         reference = quad["texture_reference"]
         if reference not in textures:
             # CuboidFace.texture is a slot name; Native TextureSlots accepts
@@ -62,6 +65,7 @@ def raster_parts(pack, parts):
         if np.any(uv < 0) or np.any(uv > 1):
             raise Unsupported("cuboid UV outside single sprite bounds")
         light = min(1., .4 + .6 * sum(max(0., float(np.dot(direction, quad["gui_normal"]))) for direction in lights))
+        tint = rgb_multiplier(colors, quad["tint_index"])
         for indices in ((0, 1, 2), (0, 2, 3)):
             triangle = points[list(indices)]
             a, b, c = triangle[:, :2]
@@ -89,7 +93,7 @@ def raster_parts(pack, parts):
                     color = texture[ty, tx]
                     if color[3] == 0:
                         continue
-                    pixels[y, x, :3] = np.rint(color[:3].astype(float) * light).clip(0, 255).astype(np.uint8)
+                    pixels[y, x, :3] = np.rint(color[:3].astype(float) * tint * light).clip(0, 255).astype(np.uint8)
                     pixels[y, x, 3] = 255
                     depth[y, x] = z
     if not np.any(pixels[:, :, 3]):

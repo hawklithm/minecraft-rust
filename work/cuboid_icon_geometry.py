@@ -208,6 +208,6 @@ def bake_geometry(model, local_transform=None):
                         raise Unsupported("cannot reconstruct cuboid winding")
                     vertices[i], vertices[found] = vertices[found], vertices[i]
             result.append({"element": index, "face": direction, "direction": actual_direction,
-                           "texture_reference": face["texture"], "vertices": vertices,
+                           "texture_reference": face["texture"], "tint_index": face.get("tintindex", -1), "vertices": vertices,
                            "gui_normal": transform_normal(normal_matrix, NORMALS[DIRECTIONS.index(actual_direction)], trusted)})
     return matrix, result
