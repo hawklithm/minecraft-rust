@@ -99,31 +99,76 @@ pub struct Stack {
     pub damage: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurabilityBar {
+    pub width: u32,
+    pub color_rgb: u32,
+}
+
+fn durability_rgb(remaining: f32) -> u32 {
+    let hue = remaining / 3.0;
+    let sector = (hue * 6.0) as i32 % 6;
+    let fraction = hue * 6.0 - sector as f32;
+    let saturation = 1.0_f32;
+    let value = 1.0_f32;
+    let p = value * (1.0 - saturation);
+    let q = value * (1.0 - fraction * saturation);
+    let t = value * (1.0 - (1.0 - fraction) * saturation);
+    let (red, green, blue) = match sector {
+        0 => (value, t, p), 1 => (q, value, p), 2 => (p, value, t),
+        3 => (p, q, value), 4 => (t, p, value), _ => (value, p, q),
+    };
+    let byte = |channel: f32| ((channel * 255.0) as i32).clamp(0, 255) as u32;
+    (byte(red) << 16) | (byte(green) << 8) | byte(blue)
+}
+
 impl Stack {
     pub fn of(item: u32, count: u32) -> Stack {
         Stack { item, count: if item==0 {0} else {count}, damage: 0, patch: Default::default() }
     }
 
-    /// `ItemStack.getMaxDamage()` — the client's own copy of the prototype
-    /// component (the wire only diffs `DAMAGE`).
+    fn effective_component(&self, id: u32) -> Option<&component_core::Value> {
+        if self.item == 0 || self.count == 0 || self.patch.removed.contains(&id) { return None; }
+        self.patch.added_value(id).or_else(|| component_core::prototypes::item(self.item)?.added_value(id))
+    }
+
+    /// Shared immutable native defaults plus this stack's actual patch.
     pub fn max_damage(&self) -> u32 {
-        if self.patch.removed.contains(&2) { return 0; }
-        if let Some(component_core::Value::Int(value)) = self.patch.added_value(2) { return *value as u32; }
-        crate::item_damage_data::MAX_DAMAGE
-            .iter()
-            .find(|(id, _)| *id == self.item)
-            .map_or(0, |(_, max)| *max)
+        match self.effective_component(2) { Some(component_core::Value::Int(value)) => (*value).max(0) as u32, _ => 0 }
+    }
+
+    fn raw_damage_value(&self) -> u32 {
+        if self.item == 0 || self.count == 0 || self.patch.removed.contains(&3) { return 0; }
+        if let Some(component_core::Value::Int(value)) = self.patch.added_value(3) { return (*value).max(0) as u32; }
+        if self.damage != 0 { return self.damage; } // Legacy in-process constructors.
+        match self.effective_component(3) { Some(component_core::Value::Int(value)) => (*value).max(0) as u32, _ => 0 }
+    }
+
+    pub fn damage_value(&self) -> u32 { self.raw_damage_value().min(self.max_damage()) }
+
+    pub fn is_damageable(&self) -> bool {
+        self.effective_component(2).is_some()
+            && !self.patch.removed.contains(&3)
+            && (self.effective_component(3).is_some() || self.damage != 0)
+            && self.effective_component(4).is_none()
     }
 
     /// Remaining durability in `0.0..=1.0`, or `None` when the stack is not
     /// damageable / not damaged (`ItemStack.isDamaged`).
     pub fn durability(&self) -> Option<f32> {
         let max = self.max_damage();
-        if max == 0 || self.damage == 0 {
+        let damage = self.damage_value();
+        if !self.is_damageable() || max == 0 || damage == 0 {
             return None;
         }
-        let left = max.saturating_sub(self.damage);
-        Some(left as f32 / max as f32)
+        Some((max as f32 - damage as f32) / max as f32)
+    }
+
+    pub fn durability_bar(&self) -> Option<DurabilityBar> {
+        let remaining = self.durability()?;
+        let max = self.max_damage() as f32;
+        let width = (13.0_f32 - self.damage_value() as f32 * 13.0 / max).round().clamp(0.0, 13.0) as u32;
+        Some(DurabilityBar { width, color_rgb: durability_rgb(remaining.max(0.0)) })
     }
     /// A colour for the item swatch. The client has no item textures (or even
     /// an item registry), so the icon is a deterministic hue per item id.
@@ -1185,5 +1230,37 @@ mod tests {
         for c in [a, c] {
             assert!(c[0] <= 1.0 && c[1] <= 1.0 && c[2] <= 1.0 && c[3] > 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod e255_native_bar_tests {
+    use super::*;
+    #[test]
+    fn e255_client_effective_damage_matches_native_bar_visibility() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/native_damage_bars_26_3.json")).unwrap();
+        let mut mismatches=Vec::new();
+        let mut results=Vec::new();
+        for row in fixture["items"].as_array().unwrap() {
+            let text=row["patch"].as_str().unwrap();
+            let bytes:Vec<u8>=(0..text.len()).step_by(2).map(|i|u8::from_str_radix(&text[i..i+2],16).unwrap()).collect();
+            let mut cursor=component_core::Cursor::new(&bytes,0);
+            let patch=cursor.patch().unwrap();assert_eq!(cursor.remaining(),0);
+            let stack=Stack{item:row["item"].as_u64().unwrap()as u32,count:row["count"].as_u64().unwrap()as u32,damage:row["raw_damage"].as_u64().unwrap()as u32,patch:std::sync::Arc::new(patch)};
+            let bar=stack.durability_bar();
+            let expected_visible=row["visible"].as_bool().unwrap();
+            let mut matched=stack.max_damage()==row["max_damage"].as_u64().unwrap()as u32
+                && stack.damage_value()==row["damage"].as_u64().unwrap()as u32
+                && stack.is_damageable()==row["damageable"].as_bool().unwrap()
+                && bar.is_some()==expected_visible;
+            if let Some(value)=bar {
+                matched &= Some(value.width as u64)==row["width"].as_u64() && Some(value.color_rgb as u64)==row["color_rgb"].as_u64();
+            }
+            if !matched { mismatches.push(row["name"].as_str().unwrap().to_string()); }
+            results.push(serde_json::json!({"name":row["name"],"max_damage":stack.max_damage(),"damage":stack.damage_value(),"damageable":stack.is_damageable(),"visible":bar.is_some(),"width":bar.map(|value|value.width),"color_rgb":bar.map(|value|value.color_rgb),"matched":matched}));
+        }
+        assert_eq!(results.len(),80);
+        if let Some(path)=std::env::var_os("MC_E255_CLIENT_BAR_RESULTS") { std::fs::write(path,serde_json::to_vec_pretty(&results).unwrap()).unwrap(); }
+        assert!(mismatches.is_empty(),"Native bar property mismatch: {mismatches:?}");
     }
 }

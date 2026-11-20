@@ -455,9 +455,8 @@ pub struct HudState {
     pub server_feedback: String,
     pub fov_degrees: f32,
     pub client_options: super::options::ClientOptions,
-    /// Hotbar projection; generated item icons use the native resource cache.
-    /// Full component/context model selection remains a separate consumer.
-    pub hotbar: Vec<Option<(u32, u32, u32)>>,
+    /// Owned stack snapshots preserve immutable component patches for rendering.
+    pub hotbar: Vec<Option<crate::inventory::Stack>>,
     /// E68: an open container window (chest / hopper), `None` when closed.
     pub window: Option<WindowPanel>,
     /// Cursor position in screen pixels (for the hover highlight + carried item).
@@ -477,10 +476,22 @@ pub struct WindowPanel {
     /// Container slots (27 for a chest, 5 for a hopper).
     pub container_slots: usize,
     /// Menu slots in wire order (container… then the 36 player slots).
-    pub slots: Vec<Option<(u32, u32, u32)>>,
-    pub carried: Option<(u32, u32, u32)>,
+    pub slots: Vec<Option<crate::inventory::Stack>>,
+    pub carried: Option<crate::inventory::Stack>,
     /// Stonecutter recipe index acknowledged by CB 20 (negative means none).
     pub selected_recipe: Option<i16>,
+}
+
+impl HudState {
+    pub fn inventory_projection(inv: &crate::inventory::InventoryState) -> (Vec<Option<crate::inventory::Stack>>, usize, Option<WindowPanel>) {
+        let hotbar = (0..9).map(|index| inv.hotbar(index)).collect();
+        let panel = inv.window.as_ref().map(|window| WindowPanel {
+            title: window.title.clone(), menu_type: window.menu_type,
+            container_slots: window.container_slots(), slots: window.slots.clone(),
+            carried: window.carried.clone(), selected_recipe: window.selected_recipe,
+        });
+        (hotbar, inv.selected, panel)
+    }
 }
 
 impl Default for HudState {
@@ -857,11 +868,24 @@ fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),item:u32,w
     }
 }
 
+fn draw_durability_bar(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32, f32), stack: &crate::inventory::Stack, w: u32, h: u32) {
+    let Some(bar) = stack.durability_bar() else { return; };
+    let sx = (rect.2 - rect.0) / 16.0;
+    let sy = (rect.3 - rect.1) / 16.0;
+    let x = rect.0 + 2.0 * sx;
+    let y = rect.1 + 13.0 * sy;
+    push_quad(out, x, y, x + 13.0 * sx, y + 2.0 * sy, [0.0, 0.0, 0.0, 1.0], w, h);
+    if bar.width != 0 {
+        let color = [((bar.color_rgb >> 16) & 255) as f32 / 255.0, ((bar.color_rgb >> 8) & 255) as f32 / 255.0, (bar.color_rgb & 255) as f32 / 255.0, 1.0];
+        push_quad(out, x, y, x + bar.width as f32 * sx, y + sy, color, w, h);
+    }
+}
+
 /// One slot: background, item layers, count, durability and highlight.
 fn draw_slot(
     out: &mut (Vec<HudVertex>, Vec<u32>),
     rect: (f32, f32, f32, f32),
-    stack: Option<(u32, u32, u32)>,
+    stack: Option<&crate::inventory::Stack>,
     bg: [f32; 4],
     highlight: bool,
     w: u32,
@@ -869,10 +893,13 @@ fn draw_slot(
 ) {
     let (x0, y0, x1, y1) = rect;
     push_quad(out, x0, y0, x1, y1, bg, w, h);
-    if let Some((item, count, damage)) = stack {
+    if let Some(stack) = stack {
+        let (item, count) = (stack.item, stack.count);
         if count > 0 {
             let pad = 6.0;
-            draw_item(out,(x0+pad,y0+pad,x1-pad,y1-pad),item,w,h);
+            let icon = (x0+pad,y0+pad,x1-pad,y1-pad);
+            draw_item(out,icon,item,w,h);
+            draw_durability_bar(out, icon, stack, w, h);
             if count > 1 {
                 let label = format!("{}", count);
                 let tw = text_width(&label, 1.5);
@@ -880,19 +907,6 @@ fn draw_slot(
                           [0.0, 0.0, 0.0, 0.6], w, h);
                 push_text(out, x1 - tw - 3.0, y1 - 13.0, &label, 1.5,
                           [1.0, 1.0, 1.0, 0.98], w, h);
-            }
-            // E71 durability bar: 13×2 px above the count, hue red→green with
-            // the remaining fraction (`ItemStack.isDamaged` gates it).
-            let stack_ref = crate::inventory::Stack { item, count, damage, patch: Default::default() };
-            if let Some(left) = stack_ref.durability() {
-                let bar_w = 13.0;
-                let (bx0, by) = (x0 + 3.0, y1 - 5.0);
-                push_quad(out, bx0, by, bx0 + bar_w, by + 2.0, [0.0, 0.0, 0.0, 0.85], w, h);
-                let filled = (bar_w * left).round().max(1.0);
-                // `Mth.hsvToRgb(remaining/3, 1, 1)`: red at 0, green at full.
-                let hue = left / 3.0;
-                let (r, g, b) = hsv_to_rgb(hue, 1.0, 1.0);
-                push_quad(out, bx0, by, bx0 + filled, by + 1.0, [r, g, b, 0.95], w, h);
             }
         }
     }
@@ -930,7 +944,7 @@ fn draw_hotbar_items(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32, state
     let bar_x = w as f32 / 2.0 - bar_w / 2.0;
     let bar_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX;
     for i in 0..HOTBAR_SLOTS {
-        let stack = state.hotbar.get(i).copied().flatten();
+        let stack = state.hotbar.get(i).and_then(Option::as_ref);
         if stack.is_none() {
             continue;
         }
@@ -973,7 +987,7 @@ fn draw_window(
     }
     let hover = layout.slot_at(cursor.0, cursor.1);
     for (slot, r) in &layout.slots {
-        let stack = panel.slots.get(*slot as usize).copied().flatten();
+        let stack = panel.slots.get(*slot as usize).and_then(Option::as_ref);
         draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
                   [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), w, h);
         // Separator row between the container grid and the player inventory.
@@ -982,22 +996,16 @@ fn draw_window(
                       [0.35, 0.35, 0.38, 0.9], w, h);
         }
     }
-    if let Some((item, count, damage)) = panel.carried {
+    if let Some(stack) = panel.carried.as_ref() {
+        let (item, count) = (stack.item, stack.count);
         let s = 32.0;
         let (cx, cy) = cursor;
-        draw_item(out,(cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0),item,w,h);
+        let icon = (cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0);
+        draw_item(out,icon,item,w,h);
+        draw_durability_bar(out, icon, stack, w, h);
         if count > 1 {
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
                       1.5, [1.0, 1.0, 1.0, 0.98], w, h);
-        }
-        let carried = crate::inventory::Stack { item, count, damage, patch: Default::default() };
-        if let Some(left) = carried.durability() {
-            let bar_w = 26.0;
-            let (bx0, by) = (cx - bar_w / 2.0, cy + s / 2.0 - 5.0);
-            push_quad(out, bx0, by, bx0 + bar_w, by + 3.0, [0.0, 0.0, 0.0, 0.85], w, h);
-            let (r, g, b) = hsv_to_rgb(left / 3.0, 1.0, 1.0);
-            push_quad(out, bx0, by, bx0 + (bar_w * left).round().max(1.0), by + 1.5,
-                      [r, g, b, 0.95], w, h);
         }
     }
     push_text(out, p.x + 10.0, p.y + p.h + 4.0,
@@ -1025,7 +1033,7 @@ mod tests {
 
     #[test]
     fn e250_item_slots_use_texture_coordinates_instead_of_solid_swatch(){
-        let mut state=HudState::default();state.hotbar=vec![Some((1050,1,0))];
+        let mut state=HudState::default();state.hotbar=vec![Some(crate::inventory::Stack::of(1050,1))];
         let(vertices,_)=build_hud_ex(1024,768,&state);
         assert!(vertices.iter().any(|vertex|vertex.tex[2]<0.0),"item slot contains no item texture draw");
     }
@@ -1198,5 +1206,45 @@ mod tests {
         assert_eq!(adjust_fov(70.0, -1), 65.0);
         assert_eq!(adjust_fov(110.0, 1), 110.0);
         assert_eq!(adjust_fov(30.0, -1), 30.0);
+    }
+}
+
+#[cfg(test)]
+mod e255_rich_stack_tests {
+    use super::*;
+    use crate::inventory::{InventoryState,Stack,PLAYER_HOTBAR_FIRST};
+    fn native_stack(name:&str)->Stack {
+        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../tests/data/native_damage_bars_26_3.json")).unwrap();
+        let row=fixture["items"].as_array().unwrap().iter().find(|row|row["name"]==name).unwrap();
+        let text=row["patch"].as_str().unwrap();let bytes:Vec<u8>=(0..text.len()).step_by(2).map(|i|u8::from_str_radix(&text[i..i+2],16).unwrap()).collect();
+        let patch=component_core::Cursor::new(&bytes,0).patch().unwrap();
+        Stack{item:row["item"].as_u64().unwrap()as u32,count:1,damage:row["raw_damage"].as_u64().unwrap()as u32,patch:std::sync::Arc::new(patch)}
+    }
+    #[test]
+    fn e255_hotbar_menu_and_cursor_keep_the_owned_component_patch() {
+        let stack=native_stack("custom_unbreakable");let patch=stack.patch.clone();
+        let mut inv=InventoryState::default();inv.player[PLAYER_HOTBAR_FIRST]=Some(stack.clone());inv.open_window(1,0,"Native patch".into());
+        let window=inv.window.as_mut().unwrap();window.slots[0]=Some(stack.clone());window.carried=Some(stack);
+        let(hotbar,_,panel)=HudState::inventory_projection(&inv);let panel=panel.unwrap();
+        for projected in [hotbar[0].as_ref().unwrap(),panel.slots[0].as_ref().unwrap(),panel.carried.as_ref().unwrap()] {
+            assert!(std::sync::Arc::ptr_eq(&patch,&projected.patch));assert_eq!(projected.max_damage(),100);assert_eq!(projected.durability_bar(),None);
+        }
+    }
+    #[test]
+    fn e255_zero_width_bar_has_only_background_and_uses_icon_relative_position() {
+        let stack=native_stack("extra_diamond_sword_max100_damage150");let mut out=(Vec::new(),Vec::new());
+        draw_durability_bar(&mut out,(100.0,200.0,132.0,232.0),&stack,800,600);
+        assert_eq!(out.0.len(),4);assert_eq!(out.1.len(),6);assert!(out.0.iter().all(|vertex|vertex.color==[0.0,0.0,0.0,1.0]));
+        let mut expected=(Vec::new(),Vec::new());push_quad(&mut expected,104.0,226.0,130.0,230.0,[0.0,0.0,0.0,1.0],800,600);
+        assert_eq!(out.0.iter().map(|v|v.pos).collect::<Vec<_>>(),expected.0.iter().map(|v|v.pos).collect::<Vec<_>>());
+    }
+    #[test]
+    fn e255_slot_draw_does_not_recreate_an_unbreakable_stack_without_its_patch() {
+        let stack=native_stack("custom_unbreakable");let mut out=(Vec::new(),Vec::new());
+        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,800,600);
+        assert!(!out.0.iter().any(|vertex|vertex.color==[0.0,0.0,0.0,1.0]));
+        let stack=native_stack("extra_stone_max100_damage75");let mut out=(Vec::new(),Vec::new());
+        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,800,600);
+        assert_eq!(out.0.iter().filter(|vertex|vertex.color==[0.0,0.0,0.0,1.0]).count(),4);
     }
 }

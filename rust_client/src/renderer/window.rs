@@ -35,7 +35,6 @@ use crate::renderer::frame::{
 };
 use crate::renderer::hud::{
     adjust_fov, build_hud_ex, HudPipeline, HudState, HudVertex,
-    WindowPanel,
 };
 use crate::renderer::options::{options_path, ClientOptions};
 use crate::renderer::pipeline::BlockPipeline;
@@ -1673,18 +1672,7 @@ impl PlayApp {
                 Ok(inv) => inv,
                 Err(_) => return,
             };
-            let hotbar: Vec<Option<(u32, u32, u32)>> = (0..9)
-                .map(|i| inv.hotbar(i).map(|s| (s.item, s.count, s.damage)))
-                .collect();
-            let panel = inv.window.as_ref().map(|w| WindowPanel {
-                title: w.title.clone(),
-                menu_type: w.menu_type,
-                container_slots: w.container_slots(),
-                slots: w.slots.iter().map(|s| s.as_ref().map(|s| (s.item, s.count, s.damage))).collect(),
-                carried: w.carried.as_ref().map(|s| (s.item, s.count, s.damage)),
-                selected_recipe: w.selected_recipe,
-            });
-            (hotbar, inv.selected, panel)
+            HudState::inventory_projection(&inv)
         };
         self.hud.hotbar = hotbar;
         self.hud.selected_slot = selected;
