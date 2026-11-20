@@ -913,6 +913,7 @@ async fn configuration_stage(
     let mut sent_chunks: std::collections::BTreeSet<(i32, i32)> =
         std::collections::BTreeSet::new();
     let mut view_center: Option<(i32, i32)> = None;
+    let mut chunk_generation: Option<ChunkGenerationTask> = None;
     // E73: the vitals this connection has already been told about (`None` until
     // the first sync, so a returning player's restored state is pushed).
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
@@ -1119,6 +1120,7 @@ async fn configuration_stage(
                     player_key,
                     &mut sent_chunks,
                     &mut view_center,
+                    &mut chunk_generation,
                 )
                 .await;
                 // E65: `saveEverything` — autosave dirty chunks every 5 min of
@@ -2963,17 +2965,36 @@ async fn configuration_stage(
 /// Streams the chunks entering the player's 5×5 view (one vanilla chunk batch)
 /// and emits `forget_level_chunk` for those leaving it. Runs from the 20 TPS
 /// tick, but returns immediately unless the player's chunk centre changed.
+type ChunkGenerationTask = tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>;
+// Bound CPU work across ALL connections, including a task whose owner leaves.
+static VIEW_GENERATION_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn sync_chunk_view(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
     player_key: u64,
     sent: &mut std::collections::BTreeSet<(i32, i32)>,
     center: &mut Option<(i32, i32)>,
+    generation: &mut Option<ChunkGenerationTask>,
 ) {
     use crate::chunk_streaming as cs;
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT,
     };
+    // A view transition must not stop this connection from processing input.
+    // Keep at most one finite CPU job per connection; do not queue a new job
+    // every tick or on every intervening teleport. Completed chunks may enter
+    // the cache, but only the player's CURRENT view is ever sent/published.
+    if generation.as_ref().is_some_and(|job| !job.is_finished()) {
+        return;
+    }
+    if let Some(job) = generation.take() {
+        let generated = job.await.expect("chunk generation task panicked");
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        for (cx, cz, chunk) in generated {
+            world.insert_generated_chunk_if_missing(cx, cz, chunk);
+        }
+    }
     let pos = {
         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.players.get(&player_key).copied()
@@ -2987,6 +3008,36 @@ async fn sync_chunk_view(
     let mut write_failures = 0usize;
     let next = cs::view_for(new_center, cs::VIEW_RADIUS);
     let (add, remove) = cs::diff(sent, &next);
+    let cold: Vec<_> = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        add.iter().filter_map(|&(cx, cz)| {
+            world.chunk_generation_seed_if_missing(cx, cz).map(|seed| (cx, cz, seed))
+        }).collect()
+    };
+    if !cold.is_empty() {
+        *generation = Some(tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (cx, cz, seed) in cold {
+                tasks.spawn(async move {
+                    let permit = VIEW_GENERATION_WORKERS.acquire().await
+                        .expect("view generation semaphore closed");
+                    tokio::task::spawn_blocking(move || {
+                        // Hold the permit until the CPU work really ends even
+                        // if the surrounding async task is cancelled.
+                        let _permit = permit;
+                        (cx, cz, crate::worldgen::generate_chunk(cx, cz, seed))
+                    }).await.expect("chunk generation task panicked")
+                });
+            }
+            let mut generated = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                generated.push(result.expect("view generation task panicked"));
+            }
+            generated.sort_by_key(|(cx, cz, _)| (*cx, *cz));
+            generated
+        }));
+        return;
+    }
     e153_trace(
         "chunk_sync_begin",
         format!("player={} old_center={:?} new_center={:?} pending_add={} leaving={} sent_before={}", player_key, *center, new_center, add.len(), remove.len(), sent.len()),
@@ -3003,26 +3054,7 @@ async fn sync_chunk_view(
     }
 
     if !add.is_empty() {
-        // A new player view can require up to 25 cold chunks. Resolve disk
-        // hits under the world lock, but run the expensive density/biome
-        // generation on Tokio's blocking pool without monopolizing that lock.
-        // RCON commands such as `pos` share the world mutex and must remain
-        // responsive while a player walks into an unexplored region.
-        for &(cx, cz) in &add {
-            let seed = {
-                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                world.chunk_generation_seed_if_missing(cx, cz)
-            };
-            if let Some(seed) = seed {
-                let generated = tokio::task::spawn_blocking(move || {
-                    crate::worldgen::generate_chunk(cx, cz, seed)
-                })
-                .await
-                .expect("chunk generation task panicked");
-                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                world.insert_generated_chunk_if_missing(cx, cz, generated);
-            }
-        }
+        // All required chunks are ready. Build and publish the batch only now.
         let payloads: Vec<Vec<u8>> = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             add.iter()
@@ -7274,5 +7306,77 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
 
         "help" => "Available commands: list, say, stop, sim, help".into(),
         _ => format!("Unknown command: {}", head),
+    }
+}
+
+
+#[cfg(test)]
+mod r07_chunk_generation_tests {
+    use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Mutex;
+
+    fn isolated_state() -> Arc<ServerState> {
+        let (rsa_public, rsa_private) = crate::crypt::generate_rsa512();
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.players.insert(1, (8.5, 64.0, 8.5));
+        Arc::new(ServerState {
+            properties: BTreeMap::new(), players_mutex: Mutex::new(Vec::new()),
+            max_players: 20, session_id: [0; 16], rsa_public, rsa_private,
+            console_commands: Mutex::new(VecDeque::new()),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            status_heartbeat_interval: 0, world: Mutex::new(world),
+        })
+    }
+
+    async fn socket_pair() -> (TcpStream, GameConnection) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, GameConnection::new(server, 0))
+    }
+
+    #[tokio::test]
+    async fn r07_pending_generation_keeps_real_socket_input_responsive() {
+        let (mut client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async move {
+            let _ = held.await;
+            Vec::new()
+        }));
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        let mut center = Some((0, 0));
+        tokio::time::timeout(std::time::Duration::from_millis(50),
+            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
+            .await.expect("view synchronization waited for the held generation job");
+        assert!(job.as_ref().is_some_and(|job| !job.is_finished()));
+        let mut frame = Vec::new();
+        crate::protocol::write_varint(&mut frame, 2);
+        crate::protocol::write_varint(&mut frame, crate::game_packets_data::SB_PLAYER_INPUT);
+        frame.push(0x20);
+        client.write_all(&frame).await.unwrap();
+        let packet = tokio::time::timeout(std::time::Duration::from_millis(50), conn.read_packet_plain())
+            .await.expect("input stalled behind generation").unwrap().unwrap();
+        assert_eq!(packet, (crate::game_packets_data::SB_PLAYER_INPUT, vec![0x20]));
+        release.send(()).unwrap();
+        job.take().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r07_completed_obsolete_generation_does_not_publish_an_old_view() {
+        let (client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let mut job: Option<ChunkGenerationTask> = Some(tokio::spawn(async { Vec::new() }));
+        while !job.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; }
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        let expected = sent.clone();
+        let mut center = Some((0, 0));
+        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await;
+        assert!(job.is_none());
+        assert_eq!(center, Some((0, 0)));
+        assert_eq!(sent, expected);
+        assert!(state.world.lock().unwrap().player_tracked_chunks.get(&1).is_none());
+        assert_eq!(client.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }
