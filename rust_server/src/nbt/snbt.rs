@@ -17,14 +17,15 @@ pub fn to_snbt(tag: &Tag) -> String {
             v.iter().map(|b| format!("{}b", b)).collect::<Vec<_>>().join(",")
         ),
         Tag::String(s) => format!("\"{}\"", escape(s)),
+        Tag::String16(units)=>quote_utf16(units),
         Tag::List(items) => format!(
             "[{}]",
             items.iter().map(to_snbt).collect::<Vec<_>>().join(",")
         ),
         Tag::Compound(c) => {
             let body: Vec<String> = c
-                .iter()
-                .map(|(k, v)| format!("{}:{}", quote_key(k), to_snbt(v)))
+                .iter_utf16()
+                .map(|(k, v)| format!("{}:{}", String::from_utf16(&k).map(|s|quote_key(&s)).unwrap_or_else(|_|quote_utf16(&k)), to_snbt(v)))
                 .collect();
             format!("{{{}}}", body.join(","))
         }
@@ -39,6 +40,10 @@ pub fn to_snbt(tag: &Tag) -> String {
     }
 }
 
+fn quote_utf16(units:&[u16])->String{
+    let mut out=String::from("\"");
+    for unit in units{out.push_str(&format!("\\u{unit:04x}"));}out.push('"');out
+}
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }

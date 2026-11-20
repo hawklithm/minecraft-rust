@@ -1,0 +1,74 @@
+[
+  {
+    "wire": "0a000007000178ffffffff00",
+    "name": "type7_countffffffff",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a0000070001788000000000",
+    "name": "type7_count80000000",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a0000070001787fffffff00",
+    "name": "type7_count7fffffff",
+    "accepted": false,
+    "error": "NbtAccounterException"
+  },
+  {
+    "wire": "0a00000900017803ffffffff00",
+    "name": "type9_countffffffff",
+    "accepted": false,
+    "error": "NbtFormatException"
+  },
+  {
+    "wire": "0a000009000178038000000000",
+    "name": "type9_count80000000",
+    "accepted": false,
+    "error": "NbtFormatException"
+  },
+  {
+    "wire": "0a000009000178037fffffff00",
+    "name": "type9_count7fffffff",
+    "accepted": false,
+    "error": "NbtAccounterException"
+  },
+  {
+    "wire": "0a00000b000178ffffffff00",
+    "name": "type11_countffffffff",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a00000b0001788000000000",
+    "name": "type11_count80000000",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a00000b0001787fffffff00",
+    "name": "type11_count7fffffff",
+    "accepted": false,
+    "error": "NbtAccounterException"
+  },
+  {
+    "wire": "0a00000c000178ffffffff00",
+    "name": "type12_countffffffff",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a00000c0001788000000000",
+    "name": "type12_count80000000",
+    "accepted": false,
+    "error": "IllegalArgumentException"
+  },
+  {
+    "wire": "0a00000c0001787fffffff00",
+    "name": "type12_count7fffffff",
+    "accepted": false,
+    "error": "NbtAccounterException"
+  }
+]

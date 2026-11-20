@@ -14,6 +14,10 @@
 
 pub mod compound;
 pub mod snbt;
+mod bridge;
+pub use bridge::{to_bytes_checked,to_bytes_utf16_checked,write_nbt_network_checked};
+#[cfg(test)]
+mod native_bridge_tests;
 
 pub use compound::Compound;
 
@@ -44,6 +48,8 @@ pub enum Tag {
     Double(f64),
     ByteArray(Vec<i8>),
     String(String),
+    /// An unpaired Java UTF16 string cannot be stored in Rust String.
+    String16(Vec<u16>),
     List(Vec<Tag>),
     Compound(Compound),
     IntArray(Vec<i32>),
@@ -60,7 +66,7 @@ impl Tag {
             Tag::Float(_) => TAG_FLOAT,
             Tag::Double(_) => TAG_DOUBLE,
             Tag::ByteArray(_) => TAG_BYTE_ARRAY,
-            Tag::String(_) => TAG_STRING,
+            Tag::String(_) | Tag::String16(_) => TAG_STRING,
             Tag::List(_) => TAG_LIST,
             Tag::Compound(_) => TAG_COMPOUND,
             Tag::IntArray(_) => TAG_INT_ARRAY,
@@ -75,6 +81,10 @@ pub enum NbtError {
     BadType(u8),
     QuotaExceeded,
     TooDeep,
+    InvalidUtf8,
+    InvalidUtf16,
+    StringTooLong,
+    InvalidValue,
 }
 
 // ---------------------------------------------------------------------------
@@ -109,57 +119,59 @@ pub fn write_java_utf(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&bytes);
 }
 
-pub fn read_java_utf(buf: &[u8], off: &mut usize) -> Result<String, NbtError> {
-    if *off + 2 > buf.len() {
-        return Err(NbtError::Eof);
-    }
-    let len = u16::from_be_bytes([buf[*off], buf[*off + 1]]) as usize;
-    *off += 2;
-    if *off + len > buf.len() {
-        return Err(NbtError::Eof);
-    }
-    let data = &buf[*off..*off + len];
-    *off += len;
-    let mut units: Vec<u16> = Vec::with_capacity(len);
-    let mut i = 0;
-    while i < data.len() {
-        let b = data[i];
-        if b & 0x80 == 0 {
-            units.push(b as u16);
-            i += 1;
-        } else if b & 0xE0 == 0xC0 {
-            if i + 1 < data.len() {
-                units.push((((b & 0x1F) as u16) << 6) | (data[i + 1] & 0x3F) as u16);
-            }
-            i += 2;
-        } else if b & 0xF0 == 0xE0 {
-            if i + 2 < data.len() {
-                units.push(
-                    (((b & 0x0F) as u16) << 12)
-                        | (((data[i + 1] & 0x3F) as u16) << 6)
-                        | (data[i + 2] & 0x3F) as u16,
-                );
-            }
-            i += 3;
-        } else {
-            i += 1;
+pub fn read_java_utf16(buf:&[u8],off:&mut usize)->Result<Vec<u16>,NbtError>{
+    let start=*off;let header=buf.get(start..start.checked_add(2).ok_or(NbtError::Eof)?).ok_or(NbtError::Eof)?;
+    let len=u16::from_be_bytes([header[0],header[1]])as usize;
+    let end=start.checked_add(2).and_then(|v|v.checked_add(len)).ok_or(NbtError::Eof)?;
+    let data=buf.get(start+2..end).ok_or(NbtError::Eof)?;
+    let mut units=Vec::with_capacity(len);let mut i=0;
+    while i<data.len(){
+        let b=data[i];match b>>4{
+            0..=7=>{units.push(b as u16);i+=1;},
+            12|13=>{
+                let second=*data.get(i+1).ok_or(NbtError::InvalidUtf8)?;
+                if second&0xc0!=0x80{return Err(NbtError::InvalidUtf8);}
+                units.push(((b&0x1f)as u16)<<6|(second&0x3f)as u16);i+=2;
+            },
+            14=>{
+                let second=*data.get(i+1).ok_or(NbtError::InvalidUtf8)?;let third=*data.get(i+2).ok_or(NbtError::InvalidUtf8)?;
+                if second&0xc0!=0x80||third&0xc0!=0x80{return Err(NbtError::InvalidUtf8);}
+                units.push(((b&0x0f)as u16)<<12|((second&0x3f)as u16)<<6|(third&0x3f)as u16);i+=3;
+            },
+            _=>return Err(NbtError::InvalidUtf8),
         }
     }
-    Ok(String::from_utf16_lossy(&units))
+    *off=end;Ok(units)
 }
+pub fn read_java_utf(buf:&[u8],off:&mut usize)->Result<String,NbtError>{
+    let mut pos=*off;let units=read_java_utf16(buf,&mut pos)?;
+    let text=String::from_utf16(&units).map_err(|_|NbtError::InvalidUtf16)?;*off=pos;Ok(text)
+}
+/// Java writeUTF's encoded-byte bound is checked before touching caller output.
+pub fn write_java_utf16_checked(out:&mut Vec<u8>,units:&[u16])->Result<(),NbtError>{
+    let mut len=0usize;for &unit in units{len=len.checked_add(if unit!=0&&unit<128{1}else if unit<2048{2}else{3}).ok_or(NbtError::StringTooLong)?;if len>65535{return Err(NbtError::StringTooLong);}}
+    write_java_utf16_unchecked(out,units);Ok(())
+}
+fn write_java_utf16_unchecked(out:&mut Vec<u8>,units:&[u16]){
+    let len:usize=units.iter().map(|unit|if *unit!=0&&*unit<128{1}else if *unit<2048{2}else{3}).sum();
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    for &unit in units{if unit!=0&&unit<128{out.push(unit as u8);}else if unit<2048{out.extend_from_slice(&[0xc0|(unit>>6)as u8,0x80|(unit&63)as u8]);}else{out.extend_from_slice(&[0xe0|(unit>>12)as u8,0x80|((unit>>6)&63)as u8,0x80|(unit&63)as u8]);}}
+}
+fn utf16_tag(units:Vec<u16>)->Tag{match String::from_utf16(&units){Ok(text)=>Tag::String(text),Err(_)=>Tag::String16(units)}}
 
 // ---------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------
 
-pub fn write_tag_payload(tag: &Tag, out: &mut Vec<u8>) {
+pub fn write_tag_payload(tag: &Tag, out: &mut Vec<u8>) {write_tag_payload_mode(tag,out,false);}
+fn write_tag_payload_mode(tag:&Tag,out:&mut Vec<u8>,file:bool){
     match tag {
         Tag::Byte(v) => out.push(*v as u8),
         Tag::Short(v) => out.extend_from_slice(&v.to_be_bytes()),
         Tag::Int(v) => out.extend_from_slice(&v.to_be_bytes()),
         Tag::Long(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Tag::Float(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Tag::Double(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Float(v) => {let value=if *v==0.0{0.0}else if file&&v.is_nan(){f32::from_bits(0x7fc00000)}else{*v};out.extend_from_slice(&value.to_be_bytes());},
+        Tag::Double(v) => {let value=if *v==0.0{0.0}else if file&&v.is_nan(){f64::from_bits(0x7ff8000000000000)}else{*v};out.extend_from_slice(&value.to_be_bytes());},
         Tag::ByteArray(v) => {
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
             for b in v {
@@ -167,15 +179,19 @@ pub fn write_tag_payload(tag: &Tag, out: &mut Vec<u8>) {
             }
         }
         Tag::String(s) => write_java_utf(out, s),
+        Tag::String16(units)=>write_java_utf16_unchecked(out,units),
         Tag::List(items) => {
-            let elem_type = items.first().map(|t| t.type_id()).unwrap_or(TAG_END);
-            out.push(elem_type);
-            out.extend_from_slice(&(items.len() as i32).to_be_bytes());
-            for it in items {
-                write_tag_payload(it, out);
+            let first=items.first().map(Tag::type_id).unwrap_or(TAG_END);
+            let elem_type=if items.iter().all(|tag|tag.type_id()==first){first}else{TAG_COMPOUND};
+            out.push(elem_type);out.extend_from_slice(&(items.len()as i32).to_be_bytes());
+            for tag in items{
+                let needs_wrapper=match tag{Tag::Compound(c)=>c.len()==1&&c.contains(""),_=>true};
+                if elem_type==TAG_COMPOUND&&needs_wrapper{
+                    out.push(tag.type_id());write_java_utf(out,"");write_tag_payload_mode(tag,out,file);out.push(TAG_END);
+                }else{write_tag_payload_mode(tag,out,file);}
             }
         }
-        Tag::Compound(c) => write_compound(c, out),
+        Tag::Compound(c) => write_compound_mode(c,out,file),
         Tag::IntArray(v) => {
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
             for x in v {
@@ -191,12 +207,10 @@ pub fn write_tag_payload(tag: &Tag, out: &mut Vec<u8>) {
     }
 }
 
-pub fn write_compound(c: &Compound, out: &mut Vec<u8>) {
-    for (name, tag) in c.iter() {
-        out.push(tag.type_id());
-        write_java_utf(out, name);
-        write_tag_payload(tag, out);
-    }
+pub fn write_compound(c:&Compound,out:&mut Vec<u8>){write_compound_mode(c,out,false);}
+fn write_compound_mode(c:&Compound,out:&mut Vec<u8>,file:bool){
+    for(name,tag)in c.iter(){out.push(tag.type_id());write_java_utf(out,name);write_tag_payload_mode(tag,out,file);}
+    for(name,tag)in c.raw_utf16_entries(){out.push(tag.type_id());write_java_utf16_unchecked(out,name);write_tag_payload_mode(tag,out,file);}
     out.push(TAG_END);
 }
 
@@ -205,7 +219,7 @@ pub fn to_bytes(root: &Compound, name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(TAG_COMPOUND);
     write_java_utf(&mut out, name);
-    write_compound(root, &mut out);
+    write_compound_mode(root,&mut out,true);
     out
 }
 
@@ -281,20 +295,19 @@ fn read_tag(
                 buf[*off + 3],
             ]));
             *off += 4;
-            Ok(Tag::Float(v))
+            Ok(Tag::Float(if v==0.0{0.0}else{v}))
         }
         TAG_DOUBLE => {
             need!(8);
             let mut b = [0u8; 8];
             b.copy_from_slice(&buf[*off..*off + 8]);
             *off += 8;
-            Ok(Tag::Double(f64::from_bits(u64::from_be_bytes(b))))
+            let value=f64::from_bits(u64::from_be_bytes(b));Ok(Tag::Double(if value==0.0{0.0}else{value}))
         }
         TAG_BYTE_ARRAY => {
             need!(4);
-            let n =
-                i32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]).max(0)
-                    as usize;
+            let count=i32::from_be_bytes([buf[*off],buf[*off+1],buf[*off+2],buf[*off+3]]);
+            if count<0{return Err(NbtError::InvalidValue);}let n=count as usize;
             *off += 4;
             if n as u64 > quota {
                 return Err(NbtError::QuotaExceeded);
@@ -306,25 +319,28 @@ fn read_tag(
             Ok(Tag::ByteArray(v))
         }
         TAG_STRING => {
-            let s = read_java_utf(buf, off)?;
-            *used += s.len() as u64;
-            Ok(Tag::String(s))
+            let units=read_java_utf16(buf,off)?;
+            *used+=units.len()as u64*2;if *used>quota{return Err(NbtError::QuotaExceeded);}
+            Ok(utf16_tag(units))
         }
         TAG_LIST => {
             need!(1);
             let elem = buf[*off];
             *off += 1;
             need!(4);
-            let n =
-                i32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]).max(0)
-                    as usize;
+            let count=i32::from_be_bytes([buf[*off],buf[*off+1],buf[*off+2],buf[*off+3]]);
+            if count<0{return Err(NbtError::InvalidValue);}let n=count as usize;
             *off += 4;
             if n as u64 > quota {
                 return Err(NbtError::QuotaExceeded);
             }
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                items.push(read_tag(buf, off, elem, depth + 1, used, quota)?);
+                let tag=read_tag(buf, off, elem, depth + 1, used, quota)?;
+                let tag=if elem==TAG_COMPOUND{match tag{
+                    Tag::Compound(mut c)if c.len()==1&&c.contains("")=>c.remove("").expect("existing empty key"),
+                    other=>other,
+                }}else{tag};items.push(tag);
             }
             Ok(Tag::List(items))
         }
@@ -340,17 +356,17 @@ fn read_tag(
                 if t > TAG_LONG_ARRAY {
                     return Err(NbtError::BadType(t));
                 }
-                let name = read_java_utf(buf, off)?;
+                let name=read_java_utf16(buf,off)?;
+                *used+=name.len()as u64*2;if *used>quota{return Err(NbtError::QuotaExceeded);}
                 let v = read_tag(buf, off, t, depth + 1, used, quota)?;
-                c.put(&name, v);
+                c.put_utf16(&name, v);
             }
             Ok(Tag::Compound(c))
         }
         TAG_INT_ARRAY => {
             need!(4);
-            let n =
-                i32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]).max(0)
-                    as usize;
+            let count=i32::from_be_bytes([buf[*off],buf[*off+1],buf[*off+2],buf[*off+3]]);
+            if count<0{return Err(NbtError::InvalidValue);}let n=count as usize;
             *off += 4;
             if (n as u64) * 4 > quota {
                 return Err(NbtError::QuotaExceeded);
@@ -371,9 +387,8 @@ fn read_tag(
         }
         TAG_LONG_ARRAY => {
             need!(4);
-            let n =
-                i32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]).max(0)
-                    as usize;
+            let count=i32::from_be_bytes([buf[*off],buf[*off+1],buf[*off+2],buf[*off+3]]);
+            if count<0{return Err(NbtError::InvalidValue);}let n=count as usize;
             *off += 4;
             if (n as u64) * 8 > quota {
                 return Err(NbtError::QuotaExceeded);
@@ -394,20 +409,17 @@ fn read_tag(
 }
 
 /// Read a named root compound.
-pub fn from_bytes(buf: &[u8]) -> Result<(String, Compound), NbtError> {
-    if buf.is_empty() {
-        return Err(NbtError::Eof);
+pub fn from_bytes_utf16(buf:&[u8])->Result<(Vec<u16>,Compound),NbtError>{
+    let Some(&kind)=buf.first()else{return Err(NbtError::Eof)};
+    if kind!=TAG_COMPOUND{return Err(NbtError::BadType(kind));}
+    let mut off=1;let name=read_java_utf16(buf,&mut off)?;let mut used=0;
+    match read_tag(buf,&mut off,TAG_COMPOUND,0,&mut used,DEFAULT_QUOTA)?{
+        Tag::Compound(root)=>Ok((name,root)),_=>Err(NbtError::InvalidValue),
     }
-    if buf[0] != TAG_COMPOUND {
-        return Err(NbtError::BadType(buf[0]));
-    }
-    let mut off = 1usize;
-    let name = read_java_utf(buf, &mut off)?;
-    let mut used = 0u64;
-    match read_tag(buf, &mut off, TAG_COMPOUND, 0, &mut used, DEFAULT_QUOTA)? {
-        Tag::Compound(c) => Ok((name, c)),
-        _ => Err(NbtError::Eof),
-    }
+}
+pub fn from_bytes(buf:&[u8])->Result<(String,Compound),NbtError>{
+    let(name,root)=from_bytes_utf16(buf)?;
+    Ok((String::from_utf16(&name).map_err(|_|NbtError::InvalidUtf16)?,root))
 }
 
 /// Read an unnamed root compound.

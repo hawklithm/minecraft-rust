@@ -456,7 +456,7 @@ pub fn chunk_bytes(c: &Compound) -> Vec<u8> {
 }
 
 pub fn chunk_from_bytes(buf: &[u8]) -> Result<Compound, nbt::NbtError> {
-    let (_name, c) = nbt::from_bytes(buf)?;
+    let (_name, c) = nbt::from_bytes_utf16(buf)?;
     Ok(c)
 }
 

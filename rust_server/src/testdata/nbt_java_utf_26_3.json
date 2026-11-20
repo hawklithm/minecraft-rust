@@ -1,0 +1,73 @@
+[
+  {
+    "wire": "000100",
+    "accepted": true,
+    "units": [
+      0
+    ]
+  },
+  {
+    "wire": "0002c181",
+    "accepted": true,
+    "units": [
+      65
+    ]
+  },
+  {
+    "wire": "0001c0",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "0002c041",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "000180",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "0004f09f9880",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "0006eda0bdedb880",
+    "accepted": true,
+    "units": [
+      55357,
+      56832
+    ]
+  },
+  {
+    "wire": "0003eda080",
+    "accepted": true,
+    "units": [
+      55296
+    ]
+  },
+  {
+    "wire": "0004eda080",
+    "accepted": false,
+    "error": "EOFException"
+  },
+  {
+    "wire": "0001ff",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "0003e08041",
+    "accepted": false,
+    "error": "UTFDataFormatException"
+  },
+  {
+    "wire": "0003e08080",
+    "accepted": true,
+    "units": [
+      0
+    ]
+  }
+]

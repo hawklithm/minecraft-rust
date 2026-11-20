@@ -792,7 +792,7 @@ impl WorldStorage {
         let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
         let mut plain = Vec::new();
         std::io::Read::read_to_end(&mut decoder, &mut plain).ok()?;
-        let (_name, root) = nbt::from_bytes(&plain).ok()?;
+        let (_name, root) = nbt::from_bytes_utf16(&plain).ok()?;
         Some(level_data_from_nbt(&root))
     }
 
@@ -851,7 +851,7 @@ impl WorldStorage {
         let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut decoder, &mut buf).ok()?;
-        let (_name, root) = crate::nbt::from_bytes(&buf).ok()?;
+        let (_name, root) = crate::nbt::from_bytes_utf16(&buf).ok()?;
         self.players_loaded += 1;
         Some(player_data_from_nbt(&root))
     }
@@ -970,7 +970,7 @@ impl WorldStorage {
         if std::io::Read::read_to_end(&mut decoder, &mut buf).is_err() {
             return Vec::new();
         }
-        let Ok((_name, root)) = crate::nbt::from_bytes(&buf) else {
+        let Ok((_name, root)) = crate::nbt::from_bytes_utf16(&buf) else {
             return Vec::new();
         };
         villager_data_from_nbt(&root)
@@ -1113,7 +1113,7 @@ impl WorldStorage {
         let Ok(bytes) = std::fs::read(&path) else {
             return Vec::new();
         };
-        let Ok((_, root)) = nbt::from_bytes(&bytes) else {
+        let Ok((_, root)) = nbt::from_bytes_utf16(&bytes) else {
             return Vec::new();
         };
         crate::furnace::furnaces_from_nbt(&root)
@@ -1166,7 +1166,7 @@ impl WorldStorage {
         if std::io::Read::read_to_end(&mut decoder, &mut buf).is_err() {
             return Vec::new();
         }
-        let Ok((_, root)) = nbt::from_bytes(&buf) else {
+        let Ok((_, root)) = nbt::from_bytes_utf16(&buf) else {
             return Vec::new();
         };
         crate::xp_orb::experience_orbs_from_nbt(&root)

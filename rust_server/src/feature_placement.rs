@@ -414,7 +414,7 @@ pub fn load_structure_template() -> Option<StructureTemplate> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&pack().structure.nbt_base64)
         .ok()?;
-    let (_, root) = nbt::from_bytes(&bytes).ok()?;
+    let (_, root) = nbt::from_bytes_utf16(&bytes).ok()?;
     StructureTemplate::load(&root)
 }
 
@@ -422,7 +422,7 @@ fn load_igloo_template(piece: &str) -> Option<StructureTemplate> {
     use base64::Engine;
     let rule = pack().igloo_templates.iter().find(|r| r.name == format!("igloo/{piece}.nbt"))?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(&rule.nbt_base64).ok()?;
-    let (_, root) = nbt::from_bytes(&bytes).ok()?;
+    let (_, root) = nbt::from_bytes_utf16(&bytes).ok()?;
     StructureTemplate::load(&root)
 }
 
