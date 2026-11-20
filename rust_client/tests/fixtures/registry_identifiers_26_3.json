@@ -1,0 +1,44 @@
+[
+  {
+    "input": "",
+    "name": "minecraft:",
+    "accepted": true
+  },
+  {
+    "input": ":",
+    "name": "minecraft:",
+    "accepted": true
+  },
+  {
+    "input": ":sharpness",
+    "name": "minecraft:sharpness",
+    "accepted": true
+  },
+  {
+    "input": "sharpness",
+    "name": "minecraft:sharpness",
+    "accepted": true
+  },
+  {
+    "input": "minecraft:",
+    "name": "minecraft:",
+    "accepted": true
+  },
+  {
+    "input": "minecraft:foo/bar",
+    "name": "minecraft:foo/bar",
+    "accepted": true
+  },
+  {
+    "input": "SHARPNESS",
+    "accepted": false
+  },
+  {
+    "input": "minecraft:has space",
+    "accepted": false
+  },
+  {
+    "input": "a:b:c",
+    "accepted": false
+  }
+]

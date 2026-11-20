@@ -715,6 +715,7 @@ impl FeedOutcome {
 
 pub struct BlockWorld {
     pub seed: u64,
+    pub component_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
     pub chunks: HashMap<(i32, i32), WorldChunk>,
     pub next_entity_id: u32,
     ///
@@ -997,6 +998,7 @@ impl BlockWorld {
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
+            component_context: std::sync::Arc::new(component_core::registry_context::RegistryContext::default()),
             chunks: HashMap::new(),
             next_entity_id: 1001,
             fluid_levels: HashMap::new(),
@@ -1829,11 +1831,12 @@ impl BlockWorld {
         // `Player#drop(..., PREDICTED)`: real item entities, never a silent
         // deletion. Dropping happens after the menu borrow ends.
         self.spawn_menu_drops(key, &dropped);
-        let prediction_ok = crate::containers::prediction_matches(
+        let prediction_ok = crate::containers::prediction_matches_with_context(
             &click.changed_hashed,
             &click.carried_hashed,
             &updates,
             &carried,
+            self.component_context.as_ref(),
         );
         Some(PlayerMenuOutcome {
             state_id,
@@ -1925,11 +1928,12 @@ impl BlockWorld {
             (state, updates, carried, effect.dropped, applied)
         };
         self.spawn_menu_drops(key, &dropped);
-        let prediction_ok = crate::containers::prediction_matches(
+        let prediction_ok = crate::containers::prediction_matches_with_context(
             &click.changed_hashed,
             &click.carried_hashed,
             &updates,
             &carried,
+            self.component_context.as_ref(),
         );
         Some(PlayerMenuOutcome {
             state_id: new_state,
@@ -2009,11 +2013,12 @@ impl BlockWorld {
         } else {
             new_state
         };
-        let prediction_ok = crate::containers::prediction_matches(
+        let prediction_ok = crate::containers::prediction_matches_with_context(
             &click.changed_hashed,
             &click.carried_hashed,
             &updates,
             &carried,
+            self.component_context.as_ref(),
         );
         Some(PlayerMenuOutcome {
             state_id: state,
@@ -2135,11 +2140,12 @@ impl BlockWorld {
             .get(&key)
             .map(|m| m.state_id)
             .unwrap_or(state_id);
-        let prediction_ok = crate::containers::prediction_matches(
+        let prediction_ok = crate::containers::prediction_matches_with_context(
             &click.changed_hashed,
             &click.carried_hashed,
             &updates,
             &carried,
+            self.component_context.as_ref(),
         );
         Some(PlayerMenuOutcome {
             state_id,
@@ -3950,7 +3956,11 @@ impl BlockWorld {
     /// wins over the argument so a restarted server regenerates the same
 /// world.
     pub fn with_storage(seed: u64, dir: impl AsRef<std::path::Path>) -> Self {
+        Self::with_storage_context(seed,dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default()))
+    }
+    pub fn with_storage_context(seed:u64,dir:impl AsRef<std::path::Path>,context:std::sync::Arc<component_core::registry_context::RegistryContext>)->Self{
         let mut world = BlockWorld::new(seed);
+        world.component_context=context;
         let storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
         world.seed = storage.level.seed as u64;
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);

@@ -42,20 +42,9 @@ fn put(map: &mut BTreeMap<Vec<u16>, Tag>, name: &str, value: Tag) {
     map.insert(key(name), value);
 }
 fn identifier(name: &str) -> Result<String, Error> {
-    let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
-    let ns = if ns.is_empty() { "minecraft" } else { ns };
-    if path.is_empty()
-        || !ns
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
-        || !path
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_./-".contains(&c))
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(format!("{ns}:{path}"))
+    crate::identifier::canonical(name)
 }
+
 fn component(name: &str) -> Result<u32, Error> {
     let name = identifier(name)?;
     let Some(path) = name.strip_prefix("minecraft:") else {

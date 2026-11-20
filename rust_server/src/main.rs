@@ -122,6 +122,7 @@ mod mojang_session;
 mod e127;
 mod nbt;
 mod registry;
+mod registry_snapshot;
 mod chat;
 mod core;
 mod packs;

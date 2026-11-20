@@ -42,6 +42,7 @@ pub struct ServerState {
     /// edits, shared by every game-phase connection. Fresh-world seed comes
     /// from `level-seed`; existing worlds keep the seed in level.dat.
     pub world: Mutex<crate::block_interaction::BlockWorld>,
+    pub registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>,String>,
 }
 
 impl ServerState {
@@ -63,7 +64,10 @@ impl ServerState {
             .cloned()
             .unwrap_or_else(|| "easy".to_string());
         let fresh_seed = parse_level_seed(properties.get("level-seed").map(String::as_str));
+        let registry_snapshot=crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new);
+        let component_context=registry_snapshot.as_ref().map(|s|s.context.clone()).unwrap_or_else(|_|Arc::new(component_core::registry_context::RegistryContext::default()));
         Arc::new(Self {
+            registry_snapshot,
             properties,
             players_mutex: Mutex::new(Vec::new()),
             max_players,
@@ -78,9 +82,10 @@ impl ServerState {
             // level.dat). `MC_WORLD_DIR` overrides the directory, which the
             // probes use to keep a throwaway world per run.
             world: Mutex::new({
-                let mut world = crate::block_interaction::BlockWorld::with_storage(
+                let mut world = crate::block_interaction::BlockWorld::with_storage_context(
                     fresh_seed as u64,
                     world_directory(),
+                    component_context,
                 );
                 world.seed_fresh_level_difficulty(&difficulty_name);
                 world

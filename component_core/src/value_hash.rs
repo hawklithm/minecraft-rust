@@ -21,12 +21,8 @@ fn text(value: &str) -> u32 { ops::string(&value.encode_utf16().collect::<Vec<_>
 fn field(name: &str, hash: u32) -> (u32, u32) { (text(name), hash) }
 fn reference(context: &impl RegistryNames, registry: ReferenceRegistry, id: u32) -> Result<u32, Error> {
     let name = context.name(registry, id).ok_or(Error::UnknownReference(registry.key(), id))?;
-    if name.len() > 32767 { return Err(Error::Limit); }
-    let (namespace, path) = name.split_once(':').ok_or(Error::Invalid)?;
-    if namespace.is_empty() || path.is_empty()
-        || !namespace.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
-        || !path.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_./-".contains(&c)) { return Err(Error::Invalid); }
-    Ok(text(name))
+    let name=crate::identifier::canonical(name)?;
+    if name.len()>32767{return Err(Error::Limit);}Ok(text(&name))
 }
 
 fn literal_component(tag: &Tag, component: u32, depth: usize) -> Result<u32, Error> {

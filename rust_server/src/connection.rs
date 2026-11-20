@@ -736,6 +736,8 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         conn.write_packet_plain(2, &finished).await?;
         let _ = conn.read_packet_plain().await?; // acknowledged
     }
+    // An unavailable configuration epoch must fail before registering a player.
+    state.registry_snapshot.as_ref().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error.clone()))?;
     // PlayerList.addPlayer: register the profile for the online count/sample.
     state.register_player(&crate::server::GameProfile {
         uuid: profile_uuid,
@@ -816,58 +818,12 @@ async fn configuration_stage(
     p::write_string(&mut packs, VERSION_NAME);
     p::write_string(&mut packs, "1");
     conn.write_packet_plain(0x0F, &packs).await?;
-    // E94: a vanilla client validates every synchronized registry
-    // (`RegistryValidator`: "Registry must be non-empty"), so replay the
-    // complete stream captured from a real 26.3 server
-    // (`work/capture_registry.py` -> `work/registry_data/`): 32 `registry_data`
-    // packets + `update_tags` (config id 0x0E). `MC_REGISTRY_DIR` overrides
-    // the default (`../registry_data`, relative to the server's cwd
-    // `work/test-run/`).
-    //
-    // `MC_CONFIG_LEGACY=1` restores the old 4-packet sequence (single empty
-    // biome, no tags). The 30 batch probes assert that exact sequence, so the
-    // regression runner sets this flag; T2 runs with the full registry.
-    let legacy_config = std::env::var("MC_CONFIG_LEGACY")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    if legacy_config {
-        let mut reg = Vec::new();
-        p::write_string(&mut reg, "minecraft:worldgen/biome");
-        p::write_varint(&mut reg, 0); // empty entry list
-        conn.write_packet_plain(0x07, &reg).await?;
-    } else {
-        let registry_dir = std::env::var("MC_REGISTRY_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("../registry_data"));
-        let mut replayed = 0usize;
-        if let Ok(manifest) = std::fs::read_to_string(registry_dir.join("manifest.txt")) {
-            for line in manifest.lines() {
-                let mut parts = line.split('\t');
-                let (Some(file), Some(_size)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                match std::fs::read(registry_dir.join(file)) {
-                    Ok(payload) => {
-                        conn.write_packet_plain(0x07, &payload).await?;
-                        replayed += 1;
-                    }
-                    Err(e) => eprintln!("[registry] cannot read {file}: {e}"),
-                }
-            }
-        }
-        if replayed == 0 {
-            let mut reg = Vec::new();
-            p::write_string(&mut reg, "minecraft:worldgen/biome");
-            p::write_varint(&mut reg, 0); // empty entry list
-            conn.write_packet_plain(0x07, &reg).await?;
-        } else {
-            println!("[registry] replayed {replayed} registry_data packets");
-        }
-        if let Ok(tags) = std::fs::read(registry_dir.join("update_tags.bin")) {
-            conn.write_packet_plain(0x0E, &tags).await?;
-            println!("[registry] replayed update_tags ({} bytes)", tags.len());
-        }
-    }
+    // Replay the same immutable bytes that established the world's reference
+    // context at startup. A later filesystem edit cannot rebind one peer.
+    let snapshot=state.registry_snapshot.as_ref().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error.clone()))?;
+    for payload in &snapshot.packets{conn.write_packet_plain(0x07,payload.as_ref()).await?;}
+    if !snapshot.legacy{println!("[registry] replayed {} registry_data packets (epoch {:08x})",snapshot.packets.len(),snapshot.wire_crc32c);}
+    if let Some(tags)=&snapshot.tags{conn.write_packet_plain(0x0E,tags.as_ref()).await?;println!("[registry] replayed update_tags ({} bytes)",tags.len());}
     // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
     // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
     // *then* waiting for the client's `ServerboundFinishConfigurationPacket`.
@@ -7395,7 +7351,10 @@ mod r07_chunk_generation_tests {
         let (rsa_public, rsa_private) = crate::crypt::generate_rsa512();
         let mut world = crate::block_interaction::BlockWorld::new(42);
         world.players.insert(1, (8.5, 64.0, 8.5));
+        let registry_snapshot=Arc::new(crate::registry_snapshot::RegistrySnapshot::legacy_fixture());
+        world.component_context=registry_snapshot.context.clone();
         Arc::new(ServerState {
+            registry_snapshot:Ok(registry_snapshot),
             properties: BTreeMap::new(), players_mutex: Mutex::new(Vec::new()),
             max_players: 20, session_id: [0; 16], rsa_public, rsa_private,
             console_commands: Mutex::new(VecDeque::new()),

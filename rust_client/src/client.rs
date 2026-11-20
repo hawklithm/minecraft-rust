@@ -42,6 +42,10 @@ pub struct ClientResult {
     pub login_uuid: Option<String>,
     pub login_name: Option<String>,
     pub configuration_packets: Vec<u32>,
+    pub registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
+    pub configuration_error: Option<String>,
+    pub registry_packet_crc32c: Vec<u32>,
+    pub tag_packet_crc32c: Vec<u32>,
     pub finish_configuration: bool,
     pub login_first_batch: Option<LoginFirstBatch>,
     pub chunk_batch_start: bool,
@@ -509,16 +513,28 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     // E88 (M6-6)：原版会一直等到 `select_known_packs` 的应答才继续，所以这里
     // 必须逐包响应，而不是"读满 4 个就发 finish"。
     let mut cfg_ids = Vec::new();
+    let mut configuration_bytes=0usize;
     loop {
         let Some((id, payload)) = conn.recv().await else { break };
         cfg_ids.push(id);
+        configuration_bytes=configuration_bytes.saturating_add(payload.len());
+        if cfg_ids.len()>4096||configuration_bytes>64*1024*1024{
+            r.configuration_packets=cfg_ids;r.configuration_error=Some("configuration budget exceeded".into());return(r,None);
+        }
         match id {
+            7=>{
+                r.registry_packet_crc32c.push(component_core::hash_ops::crc32c(&payload));
+                if let Err(error)=std::sync::Arc::make_mut(&mut r.registry_context).observe_registry_data(&payload){
+                    r.configuration_packets=cfg_ids;r.configuration_error=Some(format!("registry_data: {error:?}"));return(r,None);
+                }
+            },
             3 => {
                 // finish_configuration → 回同 id 的空包
                 let _ = conn.send(3, &[]).await;
                 r.finish_configuration = true;
                 break;
             }
+            14=>{r.tag_packet_crc32c.push(component_core::hash_ops::crc32c(&payload));},
             4 => {
                 // keep_alive: [long id] → 原样回
                 let _ = conn.send(4, &payload).await;
@@ -539,9 +555,6 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             }
             2 => break, // disconnect
             _ => {}
-        }
-        if cfg_ids.len() > 64 {
-            break; // 防跑飞
         }
     }
     r.configuration_packets = cfg_ids.clone();
@@ -672,14 +685,18 @@ pub enum GameEvent {
 pub struct LiveClient {
     conn: Conn,
     player_position: Option<PlayerPosition>,
+    registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
 }
 
 impl LiveClient {
     pub async fn connect(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<LiveClient>) {
         let (r, conn) = establish(host, port, name, online).await;
         let player_position = r.player_position;
-        (r, conn.map(|conn| LiveClient { conn, player_position }))
+        let registry_context=r.registry_context.clone();
+        (r, conn.map(|conn| LiveClient { conn, player_position,registry_context }))
     }
+
+    pub fn registry_context(&self)->std::sync::Arc<component_core::registry_context::RegistryContext>{self.registry_context.clone()}
 
     /// SB 27 `move_player_pos_rot`:
     /// `[double x][double y][double z][float yRot][float xRot][byte flags]`,

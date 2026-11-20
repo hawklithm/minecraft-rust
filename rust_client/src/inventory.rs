@@ -189,6 +189,7 @@ impl Window {
 /// optional open window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InventoryState {
+    pub registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
     pub player: Vec<Option<Stack>>,
     pub selected: usize,
     pub window: Option<Window>,
@@ -207,6 +208,7 @@ pub struct InventoryState {
 impl Default for InventoryState {
     fn default() -> Self {
         InventoryState {
+            registry_context: std::sync::Arc::default(),
             player: vec![None; PLAYER_MENU_SLOTS],
             selected: 0,
             window: None,

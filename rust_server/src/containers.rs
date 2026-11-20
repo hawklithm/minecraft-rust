@@ -419,7 +419,21 @@ pub fn prediction_matches(
     authoritative_changed: &[(i16, Stack)],
     authoritative_carried: &Stack,
 ) -> bool {
-    if !hashed_stack_matches(authoritative_carried, predicted_carried) {
+    prediction_matches_using(predicted_changed,predicted_carried,authoritative_changed,authoritative_carried,hashed_stack_matches)
+}
+pub fn prediction_matches_with_context(
+    predicted_changed:&[(i16,HashedStack)],predicted_carried:&HashedStack,
+    authoritative_changed:&[(i16,Stack)],authoritative_carried:&Stack,
+    context:&impl component_core::value_hash::RegistryNames,
+)->bool{
+    prediction_matches_using(predicted_changed,predicted_carried,authoritative_changed,authoritative_carried,|actual,hashed|hashed_stack_matches_with_context(actual,hashed,context))
+}
+fn prediction_matches_using(
+    predicted_changed:&[(i16,HashedStack)],predicted_carried:&HashedStack,
+    authoritative_changed:&[(i16,Stack)],authoritative_carried:&Stack,
+    matcher:impl Fn(&Stack,&HashedStack)->bool,
+)->bool{
+    if !matcher(authoritative_carried, predicted_carried) {
         return false;
     }
     for (slot, hashed) in predicted_changed {
@@ -428,7 +442,7 @@ pub fn prediction_matches(
         // slots the server reports are checked for equality.
         match authoritative_changed.iter().find(|(s, _)| s == slot) {
             Some((_, stack)) => {
-                if !hashed_stack_matches(stack, hashed) {
+                if !matcher(stack, hashed) {
                     return false;
                 }
             }
@@ -537,11 +551,14 @@ pub fn int_component_hash(value: i32) -> i32 { component_core::hash_ops::int(val
 /// (`DataComponentPatch` diffed against the item prototype). The modeled
 /// integer components are emitted in registry-id order.
 pub fn expected_component_hashes(stack: &Stack) -> Result<(Vec<(u32, i32)>, Vec<u32>), component_core::Error> {
+    expected_component_hashes_with_context(stack,&())
+}
+pub fn expected_component_hashes_with_context(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<(Vec<(u32,i32)>,Vec<u32>),component_core::Error>{
     if stack.is_empty() { return Ok((Vec::new(), Vec::new())); }
     let patch = crate::inventory::component_patch(stack);
     let mut added = Vec::with_capacity(patch.added.len());
     for (id, value) in &patch.added {
-        added.push((*id, component_core::value_hash::hash(*id, value, &())? as i32));
+        added.push((*id, component_core::value_hash::hash(*id, value, context)? as i32));
     }
     Ok((added, patch.removed.into_iter().collect()))
 }
@@ -572,6 +589,9 @@ pub fn hashed_stack_supported(hashed: &HashedStack) -> bool {
 ///
 /// Order of the `added` map does not matter (it is a map on the wire).
 pub fn hashed_stack_matches(actual: &Stack, hashed: &HashedStack) -> bool {
+    hashed_stack_supported(hashed)&&hashed_stack_matches_with_context(actual,hashed,&())
+}
+pub fn hashed_stack_matches_with_context(actual:&Stack,hashed:&HashedStack,context:&impl component_core::value_hash::RegistryNames)->bool{
     if actual.is_empty() || hashed.is_empty() {
         return actual.is_empty() && hashed.is_empty();
     }
@@ -581,11 +601,9 @@ pub fn hashed_stack_matches(actual: &Stack, hashed: &HashedStack) -> bool {
     if hashed.count != actual.count {
         return false;
     }
-    if !hashed_stack_supported(hashed) {
-        return false;
-    }
-    let Ok((mut expected_added, expected_removed)) = expected_component_hashes(actual) else { return false };
-    if hashed.removed != expected_removed {
+    let Ok((mut expected_added, expected_removed)) = expected_component_hashes_with_context(actual,context) else { return false };
+    let mut got_removed=hashed.removed.clone();got_removed.sort_unstable();
+    if got_removed != expected_removed {
         return false;
     }
     if hashed.added.len() != expected_added.len() {

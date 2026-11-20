@@ -335,6 +335,7 @@ pub fn spawn_net_thread(
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
+    inventory.lock().unwrap().registry_context=live.registry_context();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("net thread runtime");
         rt.block_on(async move {

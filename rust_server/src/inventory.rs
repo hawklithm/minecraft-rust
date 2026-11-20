@@ -573,6 +573,23 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native24_hashes_use_actual_sent_registry_context(){
+        use component_core::registry_context::RegistryContext;
+        let registry:serde_json::Value=serde_json::from_str(include_str!("testdata/registry_context_26_3.json")).unwrap();
+        let rows:serde_json::Value=serde_json::from_str(include_str!("testdata/registry_hash_values24_26_3.json")).unwrap();
+        let hex=|s:&str|s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect::<Vec<_>>();
+        let mut context=RegistryContext::default();for row in registry["frames"].as_array().unwrap(){context.observe_registry_data(&hex(row["wire_hex"].as_str().unwrap())).unwrap();}
+        for row in rows.as_array().unwrap(){
+            let bytes=hex(row["wire"].as_str().unwrap());let mut off=0;let wire=component_core::read_stack(&bytes,&mut off,1658).unwrap();
+            let actual=Stack{item:wire.item,count:wire.count,patch:(!wire.patch.added.is_empty()||!wire.patch.removed.is_empty()).then(||std::sync::Arc::new(wire.patch))};
+            let(mut added,removed)=crate::containers::expected_component_hashes_with_context(&actual,&context).unwrap();
+            let mut expected=row["hashes"].as_object().unwrap().iter().map(|(id,value)|(id.parse::<u32>().unwrap(),value.as_i64().unwrap()as i32)).collect::<Vec<_>>();added.sort_unstable();expected.sort_unstable();assert_eq!(added,expected,"{}",row["name"]);
+            let mut hashed=crate::containers::HashedStack{holder:actual.item,count:actual.count,added:expected,removed};
+            assert!(crate::containers::hashed_stack_matches_with_context(&actual,&hashed,&context),"{}",row["name"]);hashed.removed.reverse();assert!(crate::containers::hashed_stack_matches_with_context(&actual,&hashed,&context));
+        }
+    }
+
+    #[test]
     fn owned_stack_payload_is_compact_for_inventory_snapshots() {
         let bytes = std::mem::size_of::<super::Stack>();
         assert!(bytes <= 32, "Stack currently occupies {bytes} bytes; inventory snapshots require a compact shared payload");
