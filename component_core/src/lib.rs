@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod component_ids;
 pub mod hash_ops;
 pub mod value_hash;
+pub mod checked_output;
+pub use checked_output::{encoded_stack_len, write_nbt_checked, write_stack_checked, CheckedWireStack};
 use component_ids::*;
 pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
 pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
@@ -221,8 +223,8 @@ pub fn read_stack(buf: &[u8], off: &mut usize, item_count: u32) -> Result<WireSt
     if buf.len() > MAX_WIRE_BYTES { return Err(Error::Limit); }
     let mut c = Cursor::new(buf, *off);
     let count = c.varint()?;
-    if count == 0 { *off = c.pos; return Ok(WireStack { item: None, count: 0, patch: Patch::default() }); }
-    if count > i32::MAX as u32 { return Err(Error::Invalid); }
+    // OPTIONAL_STREAM_CODEC treats every non-positive signed count as empty.
+    if count as i32 <= 0 { *off = c.pos; return Ok(WireStack { item: None, count: 0, patch: Patch::default() }); }
     let holder = c.varint()?;
     if holder >= item_count { return Err(Error::Invalid); }
     let patch = c.patch()?;

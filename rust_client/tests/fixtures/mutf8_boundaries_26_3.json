@@ -1,0 +1,12 @@
+[
+  {
+    "nul_units": 32767,
+    "accepted": true,
+    "bytes": 65537
+  },
+  {
+    "nul_units": 32768,
+    "accepted": false,
+    "error": "java.io.UTFDataFormatException: encoded string (\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000...\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000) too long: 65536 bytes"
+  }
+]
