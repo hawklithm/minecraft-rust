@@ -198,7 +198,17 @@ impl<'a> Cursor<'a> {
                     let n = self.varint()?;
                     if n > 256 || n as usize > self.remaining()/7 { return Err(Error::Limit); }
                     let mut effects = Vec::new();
-                    for _ in 0..n { effects.push((self.varint()?, self.effect_details(0)?)); }
+                    for _ in 0..n {
+                        let id = self.varint()?;
+                        // Parse the complete hidden tree first, preserving bounds and
+                        // framing checks. MobEffectInstance clamps its main amplifier;
+                        // PotionContents.customEffects returns copies without hidden
+                        // state, which both its stream and persistent codecs observe.
+                        let mut details = self.effect_details(0)?;
+                        details.amplifier = details.amplifier.clamp(0, 255);
+                        details.hidden = None;
+                        effects.push((id, details));
+                    }
                     let name = if self.boolean()? {
                         let len = self.varint()? as usize;
                         if len > 32767 * 3 { return Err(Error::Limit); }

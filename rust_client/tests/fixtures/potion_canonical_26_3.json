@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "name": "hidden_effect",
+      "input_wire": "01f709010035000001000214000101010090030100000000",
+      "accepted": true,
+      "canonical_wire": "01f7090100350000010002140001010000",
+      "persistent": "{components:{\"minecraft:potion_contents\":{custom_effects:[{amplifier:2b,duration:20,id:\"minecraft:speed\",show_icon:1b}]}},count:1,id:\"minecraft:potion\"}",
+      "hash": -815334379,
+      "amplifier": 2,
+      "duration": 20
+    },
+    {
+      "name": "amp_256",
+      "input_wire": "01f709010035000001008002140001010000",
+      "accepted": true,
+      "canonical_wire": "01f70901003500000100ff01140001010000",
+      "persistent": "{components:{\"minecraft:potion_contents\":{custom_effects:[{amplifier:-1b,duration:20,id:\"minecraft:speed\",show_icon:1b}]}},count:1,id:\"minecraft:potion\"}",
+      "hash": 1953505262,
+      "amplifier": 255,
+      "duration": 20
+    },
+    {
+      "name": "amp_negative_one",
+      "input_wire": "01f70901003500000100ffffffff0f140001010000",
+      "accepted": true,
+      "canonical_wire": "01f7090100350000010000140001010000",
+      "persistent": "{components:{\"minecraft:potion_contents\":{custom_effects:[{duration:20,id:\"minecraft:speed\",show_icon:1b}]}},count:1,id:\"minecraft:potion\"}",
+      "hash": 1831964551,
+      "amplifier": 0,
+      "duration": 20
+    },
+    {
+      "name": "amp_signed_max",
+      "input_wire": "01f70901003500000100ffffffff07140001010000",
+      "accepted": true,
+      "canonical_wire": "01f70901003500000100ff01140001010000",
+      "persistent": "{components:{\"minecraft:potion_contents\":{custom_effects:[{amplifier:-1b,duration:20,id:\"minecraft:speed\",show_icon:1b}]}},count:1,id:\"minecraft:potion\"}",
+      "hash": 1953505262,
+      "amplifier": 255,
+      "duration": 20
+    },
+    {
+      "name": "amp_zero_negative_duration",
+      "input_wire": "01f7090100350000010000ffffffff0f0001010000",
+      "accepted": true,
+      "canonical_wire": "01f7090100350000010000ffffffff0f0001010000",
+      "persistent": "{components:{\"minecraft:potion_contents\":{custom_effects:[{duration:-1,id:\"minecraft:speed\",show_icon:1b}]}},count:1,id:\"minecraft:potion\"}",
+      "hash": -121105077,
+      "amplifier": 0,
+      "duration": -1
+    }
+  ],
+  "direct_vs_potion_accessor": {
+    "direct_persistent": "{amplifier:2b,duration:20,hidden_effect:{ambient:1b,duration:400,show_icon:0b,show_particles:0b},id:\"minecraft:speed\",show_icon:1b}",
+    "accessor_persistent": "{amplifier:2b,duration:20,id:\"minecraft:speed\",show_icon:1b}"
+  }
+}

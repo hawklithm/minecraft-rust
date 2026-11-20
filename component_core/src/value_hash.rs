@@ -74,6 +74,12 @@ fn literal_component(tag: &Tag, component: u32, depth: usize) -> Result<u32, Err
     }
 }
 
+fn bound_hidden_details(value: &EffectDetails, depth: usize) -> Result<(), Error> {
+    if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
+    if let Some(hidden) = &value.hidden { bound_hidden_details(hidden, depth + 1)?; }
+    Ok(())
+}
+
 fn details(value: &EffectDetails, depth: usize) -> Result<Vec<(u32, u32)>, Error> {
     if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
     if !(0..=255).contains(&value.amplifier) { return Err(Error::Invalid); }
@@ -88,7 +94,9 @@ fn details(value: &EffectDetails, depth: usize) -> Result<Vec<(u32, u32)>, Error
     // The official getter is Optional.of(showIcon), so this is always encoded.
     fields.push(field("show_icon", ops::boolean(value.icon)));
     if let Some(hidden) = &value.hidden {
-        fields.push(field("hidden_effect", ops::map(&details(hidden, depth + 1)?)));
+        // The effect's own CODEC includes hidden_effect, but PotionContents'
+        // copying accessor omits it. Hash the actual component codec view.
+        bound_hidden_details(hidden, depth + 1)?;
     }
     Ok(fields)
 }
