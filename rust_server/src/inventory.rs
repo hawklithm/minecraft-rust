@@ -146,7 +146,35 @@ impl Stack {
     }
     pub fn is_empty(&self) -> bool { self.item.is_none() || self.item==Some(0) || self.count==0 }
     pub fn count(&self) -> u32 { if self.is_empty() {0} else {self.count} }
-    pub fn damage(&self) -> u32 { match self.value(COMPONENT_DAMAGE) {Some(component_core::Value::Int(n))=>*n as u32,_=>0} }
+    /// Effective prototype + patch lookup. Removals suppress prototype values.
+    pub(crate) fn effective_value(&self,id:u32)->Option<&component_core::Value>{
+        if self.is_empty(){return None;}
+        if let Some(patch)=self.patch.as_deref(){
+            if patch.removed.contains(&id){return None;}
+            if let Some(value)=patch.added_value(id){return Some(value);}
+        }
+        component_core::prototypes::item(self.item?)?.added_value(id)
+    }
+    pub fn max_stack_size(&self)->u32{
+        match self.effective_value(component_core::component_ids::MAX_STACK_SIZE){Some(component_core::Value::Int(n))=>(*n).max(0)as u32,_=>1}
+    }
+    pub fn max_damage(&self)->u32{
+        match self.effective_value(component_core::component_ids::MAX_DAMAGE){Some(component_core::Value::Int(n))=>(*n).max(0)as u32,_=>0}
+    }
+    pub fn is_damageable(&self)->bool{
+        self.effective_value(component_core::component_ids::MAX_DAMAGE).is_some()
+            &&self.effective_value(component_core::component_ids::UNBREAKABLE).is_none()
+            &&self.effective_value(COMPONENT_DAMAGE).is_some()
+    }
+    pub fn is_damaged(&self)->bool{self.is_damageable()&&self.damage()>0}
+    pub fn is_stackable(&self)->bool{self.max_stack_size()>1&&!self.is_damaged()}
+    /// getDamageValue clamps the effective value; it does not rewrite the patch.
+    pub fn damage(&self)->u32{
+        match self.effective_value(COMPONENT_DAMAGE){Some(component_core::Value::Int(n))=>(*n).max(0)as u32,_=>0}.min(self.max_damage())
+    }
+    /// Raw component value is distinct from the clamped gameplay getter.
+    pub fn raw_damage(&self)->u32{match self.value(COMPONENT_DAMAGE){Some(component_core::Value::Int(n))=>*n as u32,_=>0}}
+    pub fn set_damage_value(&mut self,n:u32){self.set_legacy(COMPONENT_DAMAGE,Some(component_core::Value::Int(n.min(self.max_damage())as i32)));}
     pub fn repair_cost(&self) -> i32 {match self.value(COMPONENT_REPAIR_COST) {Some(component_core::Value::Int(n))=>*n,_=>0}}
     pub fn custom_name(&self) -> ItemName {
         match self.value(COMPONENT_CUSTOM_NAME) {
@@ -159,9 +187,15 @@ impl Stack {
         if self.is_empty(){return;}
         if value.is_none() && self.patch.is_none(){return;}
         let patch=std::sync::Arc::make_mut(self.patch.get_or_insert_with(Default::default));
-        if let Some(value)=value {patch.set(id,value);} else {patch.added.remove(&id);patch.removed.remove(&id);}
+        if let Some(value)=value {
+            let same_default=component_core::prototypes::item(self.item.unwrap()).and_then(|p|p.added_value(id))==Some(&value);
+            patch.removed.remove(&id);
+            if same_default{patch.added.remove(&id);}else{patch.set(id,value);}
+        } else {patch.added.remove(&id);patch.removed.remove(&id);}
         if patch.added.is_empty()&&patch.removed.is_empty(){self.patch=None;}
     }
+    /// Legacy raw DAMAGE mutation, with zero restoring the prototype; use
+    /// set_damage_value for the ItemStack.setDamageValue gameplay operation.
     pub fn set_damage(&mut self,n:u32){self.set_legacy(COMPONENT_DAMAGE,(n!=0).then_some(component_core::Value::Int(n as i32)));}
     pub fn set_repair_cost(&mut self,n:i32){self.set_legacy(COMPONENT_REPAIR_COST,(n!=0).then_some(component_core::Value::Int(n)));}
     pub fn set_custom_name(&mut self,name:ItemName){self.set_legacy(COMPONENT_CUSTOM_NAME,(!name.is_empty()).then(||component_core::Value::Component(component_core::Tag::literal(name.as_str()))));}
@@ -172,7 +206,7 @@ impl Stack {
 /// current runtime adapter. Full typed persistence/context remains separate.
 pub fn modeled_components_to_nbt(stack:&Stack)->Option<crate::nbt::Compound>{
     let mut components=crate::nbt::Compound::new();
-    if stack.damage()>0{components.put_int("minecraft:damage",stack.damage()as i32);}
+    if stack.raw_damage()>0{components.put_int("minecraft:damage",stack.raw_damage()as i32);}
     let name=stack.custom_name();
     if !name.is_empty(){components.put_string("minecraft:custom_name",name.as_str());}
     if stack.repair_cost()!=0{components.put_int("minecraft:repair_cost",stack.repair_cost());}
@@ -394,10 +428,10 @@ impl PlayerInventory {
     /// modeled components. Unlike `add(item, count)`, this preserves component
     /// values when a menu returns an item to the player.
     pub fn add_stack(&mut self, stack: Stack) -> u32 {
-        let Some(item) = stack.item.filter(|_| !stack.is_empty()) else {
+        let Some(_) = stack.item.filter(|_| !stack.is_empty()) else {
             return 0;
         };
-        let max_stack = max_stack_size(item);
+        let max_stack = stack.max_stack_size();
         let mut left = stack.count;
         for slot in &mut self.slots {
             if left == 0 {
@@ -572,6 +606,80 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    fn e248_stack(row:&serde_json::Value)->Stack {
+        let bytes=(0..row["patch"].as_str().unwrap().len()).step_by(2).map(|i|u8::from_str_radix(&row["patch"].as_str().unwrap()[i..i+2],16).unwrap()).collect::<Vec<_>>();
+        let patch=component_core::Cursor::new(&bytes,0).patch().unwrap();
+        Stack{item:Some(row["item"].as_u64().unwrap()as u32),count:1,patch:Some(std::sync::Arc::new(patch))}
+    }
+    #[test]
+    fn e248_all_native_effective_getters() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        assert_eq!(rows.len(),36);
+        for row in rows {
+            let stack=e248_stack(&row);
+            assert_eq!(stack.max_stack_size()as u64,row["max_stack"].as_u64().unwrap(),"{}",row["name"]);
+            assert_eq!(stack.max_damage()as u64,row["max_damage"].as_u64().unwrap(),"{}",row["name"]);
+            assert_eq!(stack.is_damageable(),row["damageable"].as_bool().unwrap(),"{}",row["name"]);
+            assert_eq!(stack.is_damaged(),row["damaged"].as_bool().unwrap(),"{}",row["name"]);
+            assert_eq!(stack.is_stackable(),row["stackable"].as_bool().unwrap(),"{}",row["name"]);
+        }
+    }
+    #[test]
+    fn e248_container_capacity_and_actual_click_use_overrides() {
+        use crate::block_entities::{Container,ContainerKind};
+        use crate::containers::*;
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        for name in ["stone_limit7","stone_no_limit"] {
+            let row=rows.iter().find(|row|row["name"]==name).unwrap();let source=e248_stack(row);let limit=row["max_stack"].as_u64().unwrap()as u32;
+            let mut hopper=Container::new(ContainerKind::Hopper);
+            assert_eq!(hopper.insert_stack(&source.with_count(limit*5+3)),limit*5);
+            assert!(hopper.inventory_full());assert_eq!(hopper.insert_stack(&source),0);
+            let mut carried=source.with_count(limit+3);let mut slots=vec![Stack::EMPTY;27];let mut inv=PlayerInventory::new();
+            let click=Click{container_id:1,state_id:0,slot:0,button:0,input:INPUT_PICKUP,changed_slots:vec![],carried:Stack::EMPTY,changed_hashed:vec![],carried_hashed:HashedStack::EMPTY};
+            let mut view=MenuView{kind:MenuKind::Chest,container:&mut slots,inventory:&mut inv,no_place_slots:&[]};
+            apply_click(&mut view,&mut carried,&click);
+            assert_eq!(slots[0].count,limit);assert_eq!(carried.count,3);assert_eq!(component_patch(&slots[0]),component_patch(&source));
+        }
+    }
+    #[test]
+    fn e248_tool_and_armor_honor_effective_durability() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        let mut world=crate::block_interaction::BlockWorld::new(248);
+        for name in ["diamond_sword_unbreakable","diamond_sword_no_damage","diamond_sword_no_max","diamond_sword_damage15_max12"] {
+            let row=rows.iter().find(|row|row["name"]==name).unwrap();let source=e248_stack(row);
+            world.join_inventory(248).set_slot(0,source.clone());
+            let broken=world.hurt_held_tool(248,1);
+            if source.is_damageable(){assert_eq!(broken,source.item);assert!(world.inventories[&248].slot(0).is_empty());}
+            else {assert_eq!(broken,None);assert_eq!(world.inventories[&248].slot(0),source);}
+        }
+        for name in ["diamond_chestplate_unbreakable","diamond_chestplate_no_damage","diamond_chestplate_no_max","diamond_chestplate_damage15_max12"] {
+            let row=rows.iter().find(|row|row["name"]==name).unwrap();let source=e248_stack(row);let mut equipped=vec![source.clone()];
+            let broken=crate::armor_data::hurt_armor(&mut equipped,4.0);
+            if source.is_damageable(){assert_eq!(broken,vec![0]);assert!(equipped[0].is_empty());}else{assert!(broken.is_empty());assert_eq!(equipped[0],source);}
+        }
+    }
+    #[test]
+    fn e248_native_set_damage_value_preserves_zero_override() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        for name in ["stone","ender_pearl","diamond_sword","diamond_chestplate"] {
+            let base=rows.iter().find(|row|row["name"]==name).unwrap();let expected=rows.iter().find(|row|row["name"]==format!("{name}_set2000")).unwrap();let mut actual=e248_stack(base);actual.set_damage_value(2000);
+            assert_eq!(component_patch(&actual),component_patch(&e248_stack(expected)),"{name}");
+        }
+    }
+    #[test]
+    fn e248_native_damage_getter() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        for row in rows {assert_eq!(e248_stack(&row).damage()as u64,row["damage"].as_u64().unwrap(),"{}",row["name"]);}
+    }
+    #[test]
+    fn e248_inventory_uses_stack_override() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
+        let row=rows.iter().find(|row|row["name"]=="stone_limit7").unwrap();
+        let source=e248_stack(row).with_count(20);let mut inventory=PlayerInventory::new();
+        assert_eq!(inventory.add_stack(source),0);
+        assert_eq!((inventory.slot(0).count,inventory.slot(1).count,inventory.slot(2).count),(7,7,6));
+    }
+
     #[test]
     fn native24_hashes_use_actual_sent_registry_context(){
         use component_core::registry_context::RegistryContext;
@@ -608,10 +716,10 @@ mod tests {
         assert!(Arc::ptr_eq(original.patch.as_ref().unwrap(),view[36].patch.as_ref().unwrap()));
         assert!(Arc::ptr_eq(original.patch.as_ref().unwrap(),entries[0].1.patch.as_ref().unwrap()));
         let mut changed=before.clone();changed.set_damage(15);inv.set_slot(0,changed);
-        assert_eq!(original.damage(),12);assert_eq!(before.damage(),12);assert_eq!(inv.slot(0).damage(),15);
+        assert_eq!(original.raw_damage(),12);assert_eq!(before.raw_damage(),12);assert_eq!(inv.slot(0).raw_damage(),15);
         assert_eq!(inv.slot(0).custom_name(),original.custom_name());assert_eq!(inv.slot(0).repair_cost(),5);
         drop(original);drop(before);assert!(weak.upgrade().is_some());drop(view);drop(entries);assert!(weak.upgrade().is_none());
-        assert_eq!(inv.slot(0).damage(),15);
+        assert_eq!(inv.slot(0).raw_damage(),15);
         println!("owned_stack_bytes={}",std::mem::size_of::<Stack>());
     }
 

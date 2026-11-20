@@ -41,7 +41,7 @@
 //! authoritative mutation path.
 
 use crate::block_entities::{ContainerKind, ItemStack};
-use crate::inventory::{max_stack_size, Stack, DEFAULT_MAX_STACK_SIZE};
+use crate::inventory::{ Stack, DEFAULT_MAX_STACK_SIZE};
 use crate::protocol as p;
 
 /// `MenuType.GENERIC_9X3` (chest) registry id.
@@ -1104,7 +1104,7 @@ pub trait SlotAccess {
         }
         if !carried.is_empty()
             && (!carried.same_item(&current)
-                || carried.count + current.count > max_stack_size(current.item.unwrap_or(0)))
+                || carried.count + current.count > current.max_stack_size())
         {
             return Vec::new();
         }
@@ -1140,7 +1140,6 @@ fn merge_into<V: SlotAccess + ?Sized>(
     if stack.is_empty() {
         return 0;
     }
-    let item = stack.item.unwrap_or(0);
     let mut remaining = stack.count;
     for target in targets {
         if remaining == 0 {
@@ -1152,7 +1151,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         {
             continue;
         }
-        let space = max_stack_size(item).saturating_sub(t.count);
+        let space = stack.max_stack_size().saturating_sub(t.count);
         if space == 0 {
             continue;
         }
@@ -1169,7 +1168,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         if !t.is_empty() {
             continue;
         }
-        let moved = max_stack_size(item).min(remaining);
+        let moved = stack.max_stack_size().min(remaining);
         view.set(*target, stack_with_count(stack.clone(), moved));
         effect.touch(*target);
         remaining -= moved;
@@ -1227,7 +1226,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 // stack, SECONDARY a single item; the rest stays on the cursor.
                 if !carried.is_empty() && view.may_place(slot, carried) {
                     let amount = if click.button == 0 { carried.count } else { 1 };
-                    let moved = amount.min(max_stack_size(carried.item.unwrap_or(0)));
+                    let moved = amount.min(carried.max_stack_size());
                     if moved > 0 {
                         view.set(slot, stack_with_count(carried.clone(), moved));
                         effect.touch(slot);
@@ -1252,7 +1251,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             {
                 // Same item + components: merge PRIMARY=all / SECONDARY=1.
                 let amount = if click.button == 0 { carried.count } else { 1 };
-                let space = max_stack_size(current.item.unwrap_or(0)).saturating_sub(current.count);
+                let space = current.max_stack_size().saturating_sub(current.count);
                 let moved = amount.min(space);
                 if moved > 0 {
                     view.set(slot, stack_with_count(current.clone(), current.count + moved));
@@ -1261,7 +1260,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 }
             } else if view.may_place(slot, carried)
                 && view.may_pickup(slot)
-                && carried.count <= max_stack_size(carried.item.unwrap_or(0))
+                && carried.count <= carried.max_stack_size()
             {
                 // Different item: swap cursor and slot.
                 view.set(slot, carried.clone());
@@ -1367,7 +1366,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             }
             if target.is_empty() {
                 if view.may_place(from, &source) {
-                    let limit = max_stack_size(source.item.unwrap_or(0));
+                    let limit = source.max_stack_size();
                     if source.count > limit {
                         view.set(from, stack_with_count(source.clone(), limit));
                         view.set_hotbar_stack(inv_slot, stack_with_count(source.clone(), source.count - limit));
@@ -1454,7 +1453,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 return effect;
             }
             // `AbstractContainerMenu`: `slot.getItem().copyWithCount(getMaxStackSize())`.
-            *carried = stack_with_count(current.clone(), max_stack_size(current.item.unwrap_or(0)));
+            *carried = stack_with_count(current.clone(), current.max_stack_size());
         }
         INPUT_PICKUP_ALL => {
             if !(0..=1).contains(&click.button) || click.slot < 0 || carried.is_empty() {
@@ -1472,7 +1471,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             }
             for full_stack_pass in [false, true] {
                 for slot in &candidates {
-                    if carried.count >= max_stack_size(carried.item.unwrap_or(0)) {
+                    if carried.count >= carried.max_stack_size() {
                         break;
                     }
                     let stack = view.get(*slot);
@@ -1481,7 +1480,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     {
                         continue;
                     }
-                    let limit = max_stack_size(stack.item.unwrap_or(0));
+                    let limit = stack.max_stack_size();
                     if !full_stack_pass && stack.count == limit {
                         continue;
                     }
@@ -1680,7 +1679,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
             // `canItemQuickReplace(slot, carried, true)`.
             let replaceable = current.is_empty()
                 || (same_item
-                    && current.count <= max_stack_size(current.item.unwrap_or(0)));
+                    && current.count <= current.max_stack_size());
             if replaceable
                 && view.may_place(slot, carried)
                 && (drag.kind == 2 || carried.count > drag.slots.len() as u32)
@@ -1720,7 +1719,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                         if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
                             continue;
                         }
-                        let limit = max_stack_size(item);
+                        let limit = source.max_stack_size();
                         let place = quickcraft_place_count(
                             slot_count,
                             drag.kind,

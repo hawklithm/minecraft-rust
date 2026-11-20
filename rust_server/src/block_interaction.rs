@@ -2872,21 +2872,20 @@ impl BlockWorld {
         if stack.count == 0 {
             return None;
         }
-        let max = crate::items::item_registry()
-            .by_id(item as usize)
-            .map_or(0, |i| i.max_damage as u32);
-        if max == 0 {
+        let max = stack.max_damage();
+        if !stack.is_damageable() {
             return None; // not a damageable item
         }
         let damage = stack.damage().saturating_add(amount).min(max);
-        let mut damaged=stack.clone();damaged.set_damage(damage);
+        let mut damaged=stack.clone();damaged.set_damage_value(damage);
         inv.set_slot(selected,damaged);
         inv.bump_state();
         if damage >= max {
             // the slot ends up
 // empty.
             let left = stack.count - 1;
-            inv.set_slot(selected, crate::inventory::Stack::of(item, left));
+            let mut remainder=stack.with_count(left);remainder.set_damage_value(0);
+            inv.set_slot(selected,remainder);
             inv.bump_state();
             return Some(item);
         }
@@ -2904,16 +2903,13 @@ impl BlockWorld {
         if ids.len() < 2 {
             return outcome;
         }
-        let items = crate::items::ItemRegistry::builtin();
         let mut removed = std::collections::BTreeSet::new();
         for (index, &left_id) in ids.iter().enumerate() {
             if removed.contains(&left_id) {
                 continue;
             }
             let Some(mut left) = self.dropped_items.get(&left_id).cloned() else { continue };
-            let max_stack = items.by_id(left.stack.item.unwrap_or(0) as usize)
-                .map(|item| item.max_stack_size as u32)
-                .unwrap_or(64);
+            let max_stack = left.stack.max_stack_size();
             if left.stack.count == 0
                 || left.stack.count >= max_stack
                 || left.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
@@ -3168,11 +3164,8 @@ impl BlockWorld {
         if inputs[0].is_empty() || inputs[1].is_empty() {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
-        let max_damage = crate::items::item_registry()
-            .by_id(item as usize)
-            .map(|definition| definition.max_damage as u32)
-            .unwrap_or(0);
-        if max_damage == 0 {
+        let max_damage = inputs[0].max_damage();
+        if !inputs[0].is_damageable() {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
 

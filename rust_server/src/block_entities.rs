@@ -94,7 +94,7 @@ impl Container {
     }
 
     pub fn inventory_full(&self) -> bool {
-        self.slots.iter().all(|s| !s.is_empty() && s.count >= crate::inventory::max_stack_size(s.item.unwrap()).min(CONTAINER_MAX_STACK_SIZE))
+        self.slots.iter().all(|s| !s.is_empty() && s.count >= s.max_stack_size().min(CONTAINER_MAX_STACK_SIZE))
     }
 
     pub fn is_on_cooldown(&self) -> bool {
@@ -115,7 +115,7 @@ impl Container {
     /// when filling an empty slot. The container limit is per slot, not per call.
     pub fn insert_stack(&mut self, stack: &ItemStack) -> u32 {
         if stack.is_empty(){return 0;}
-        let max_stack=crate::inventory::max_stack_size(stack.item.unwrap()).min(CONTAINER_MAX_STACK_SIZE);
+        let max_stack=stack.max_stack_size().min(CONTAINER_MAX_STACK_SIZE);
         let mut left=stack.count;
         for slot in &mut self.slots {
             if left==0{break;}

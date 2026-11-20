@@ -83,11 +83,12 @@ pub fn hurt_armor(equipped: &mut [crate::inventory::Stack], damage: f32) -> Vec<
     let mut broken = Vec::new();
     for (index, stack) in equipped.iter_mut().take(4).enumerate() {
         let Some(item) = stack.item else { continue };
-        let Some(info) = armor_info(item) else { continue };
-        if info.max_damage == 0 { continue };
-        stack.set_damage(stack.damage().saturating_add(durability_damage));
-        if stack.damage() >= info.max_damage {
-            *stack = crate::inventory::Stack::EMPTY;
+        let Some(_) = armor_info(item) else { continue };
+        if !stack.is_damageable() { continue };
+        stack.set_damage_value(stack.damage().saturating_add(durability_damage));
+        if stack.damage() >= stack.max_damage() {
+            *stack = stack.with_count(stack.count.saturating_sub(1));
+            stack.set_damage_value(0);
             broken.push(index);
         }
     }
