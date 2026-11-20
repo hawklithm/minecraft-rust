@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod component_ids;
 pub mod hash_ops;
+pub mod value_hash;
 use component_ids::*;
 pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
 pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
@@ -68,7 +69,7 @@ impl Patch {
 pub struct WireStack { pub item: Option<u32>, pub count: u32, pub patch: Patch }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error { Truncated, VarInt, Limit, Invalid, Duplicate(u32), Unsupported(u32) }
+pub enum Error { Truncated, VarInt, Limit, Invalid, Duplicate(u32), Unsupported(u32), UnknownReference(&'static str, u32) }
 
 pub struct Cursor<'a> { buf: &'a [u8], pub pos: usize, nodes: usize }
 impl<'a> Cursor<'a> {

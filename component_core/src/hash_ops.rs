@@ -95,3 +95,9 @@ impl Budget {
 /// Schema codecs may use boolean/string alternatives; this alone is not a
 /// component codec, and is never used as a universal hash of wire NBT.
 pub fn nbt(tag: &Tag) -> Result<u32, Error> { Budget::default().tag(tag, 0) }
+
+pub(crate) fn nbt_many<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Result<(), Error> {
+    let mut budget = Budget::default();
+    for tag in tags { budget.tag(tag, 0)?; }
+    Ok(())
+}

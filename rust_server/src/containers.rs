@@ -542,28 +542,14 @@ pub fn int_component_hash(value: i32) -> i32 { component_core::hash_ops::int(val
 /// The component-hash patch the server would produce for `stack`
 /// (`DataComponentPatch` diffed against the item prototype). The modeled
 /// integer components are emitted in registry-id order.
-pub fn expected_component_hashes(stack: &Stack) -> (Vec<(u32, i32)>, Vec<u32>) {
-    if stack.is_empty() {
-        return (Vec::new(), Vec::new());
+pub fn expected_component_hashes(stack: &Stack) -> Result<(Vec<(u32, i32)>, Vec<u32>), component_core::Error> {
+    if stack.is_empty() { return Ok((Vec::new(), Vec::new())); }
+    let patch = crate::inventory::component_patch(stack);
+    let mut added = Vec::with_capacity(patch.added.len());
+    for (id, value) in &patch.added {
+        added.push((*id, component_core::value_hash::hash(*id, value, &())? as i32));
     }
-    let mut added = Vec::with_capacity(3);
-    if stack.damage > 0 {
-        added.push((
-            crate::inventory::COMPONENT_DAMAGE,
-            damage_component_hash(stack.damage),
-        ));
-    }
-    if !stack.custom_name.is_empty() {
-        let units: Vec<u16> = stack.custom_name.as_str().encode_utf16().collect();
-        added.push((crate::inventory::COMPONENT_CUSTOM_NAME, component_core::hash_ops::string(&units) as i32));
-    }
-    if stack.repair_cost != 0 {
-        added.push((
-            crate::inventory::COMPONENT_REPAIR_COST,
-            int_component_hash(stack.repair_cost),
-        ));
-    }
-    (added, Vec::new())
+    Ok((added, patch.removed.into_iter().collect()))
 }
 
 /// True when every component type in the client's patch is one this server can
@@ -604,7 +590,7 @@ pub fn hashed_stack_matches(actual: &Stack, hashed: &HashedStack) -> bool {
     if !hashed_stack_supported(hashed) {
         return false;
     }
-    let (mut expected_added, expected_removed) = expected_component_hashes(actual);
+    let Ok((mut expected_added, expected_removed)) = expected_component_hashes(actual) else { return false };
     if hashed.removed != expected_removed {
         return false;
     }
@@ -2558,6 +2544,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_legacy_component_values_cannot_match_hashless_predictions() {
+        for (damage, repair) in [(u32::MAX, 0), (0, -1)] {
+            let mut stack = Stack::of(1, 1);
+            stack.damage = damage; stack.repair_cost = repair;
+            let predicted = HashedStack::from_stack(&stack);
+            assert_eq!(expected_component_hashes(&stack), Err(component_core::Error::Invalid));
+            assert!(!hashed_stack_matches(&stack, &predicted));
+        }
+    }
+
+    #[test]
     fn r02_hashed_stack_component_verification() {
         let planks = Stack::of(4, 4);
         // An undamaged stack diffs to an empty patch.
@@ -2594,7 +2591,7 @@ mod tests {
         assert!(!hashed_stack_matches(&repaired, &repair_hash));
         let mut named = repaired;
         named.custom_name = crate::inventory::ItemName::from_anvil_request("Named 汉字😀").unwrap();
-        let (added, removed) = expected_component_hashes(&named);
+        let (added, removed) = expected_component_hashes(&named).unwrap();
         let mut named_hash = HashedStack { holder: named.item, count: named.count, added, removed };
         assert!(hashed_stack_supported(&named_hash));
         assert!(hashed_stack_matches(&named, &named_hash));
