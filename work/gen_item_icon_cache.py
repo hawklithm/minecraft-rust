@@ -19,6 +19,7 @@ import zipfile
 
 from PIL import Image
 from item_icon_errors import Unsupported
+from item_icon_nodes import resolve_gui_node
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 2
@@ -165,14 +166,14 @@ class Pack:
         return layers
 
     def static_layers(self, definition: dict):
-        node = definition.get("model", {})
+        node = resolve_gui_node(definition.get("model", {}))
         if node.get("type") != "minecraft:model":
             raise Unsupported("item node " + str(node.get("type")))
         if node.get("tints"):
             raise Unsupported("tinted model requires stack/context tint source")
         model = self.model(node["model"])
         if model.get("generated"):
-            return "GENERATED_STATIC", self.generated_layers(definition)
+            return "GENERATED_STATIC", self.generated_layers({"model": node})
         from cuboid_icon_raster import raster
         image = raster(self, model)
         return "CUBOID_STATIC", [("cuboid:" + canonical(node["model"]), image)]
@@ -227,7 +228,7 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                 entry["layers"] = []
             entries.append(entry)
     raw = bytes(pixels)
-    manifest = {"schema": SCHEMA, "side": SIDE, "pages": page + 1, "format": "RGBA8",
+    manifest = {"schema": SCHEMA, "display_context": "gui", "side": SIDE, "pages": page + 1, "format": "RGBA8",
                 "source_jar_sha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
                 "item_keys_crc32c": crc32c("\n".join(keys).encode()),
                 "pixel_bytes": len(raw), "pixels_crc32c": crc32c(raw),
