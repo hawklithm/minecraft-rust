@@ -1,5 +1,5 @@
-//! Bounded, versioned generated-item GUI sprites from the local resource cache.
-//! Dynamic/tinted/cuboid items remain explicit missing sprites until their
+//! Bounded, versioned static item GUI sprites from the local resource cache.
+//! Dynamic/tinted/translucent items remain explicit missing sprites until their
 //! actual model consumers exist. No item-id hue substitutes for a resource.
 use serde::Deserialize;
 use std::path::Path;
@@ -56,7 +56,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if manifest.schema != 1 || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -77,6 +77,7 @@ impl ItemIcons {
             }
             match entry.status.as_str() {
                 "GENERATED_STATIC" if !entry.layers.is_empty() && id != 0 => {},
+                "CUBOID_STATIC" if manifest.schema == 2 && entry.layers.len() == 1 && id != 0 => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -109,12 +110,12 @@ impl ItemIcons {
     pub fn icon(&self, item: u32) -> &[IconRect] {
         if item == 0 { return &[]; }
         match self.items.get(item as usize) {
-            Some(entry) if entry.status == "GENERATED_STATIC" => &entry.layers,
+            Some(entry) if matches!(entry.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC") => &entry.layers,
             _ => std::slice::from_ref(&self.missing),
         }
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| e.status == "GENERATED_STATIC").count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -130,7 +131,7 @@ pub fn global() -> &'static ItemIcons {
             else { vec![std::path::PathBuf::from("work/mc-assets"), "../work/mc-assets".into()] };
         for dir in dirs {
             match ItemIcons::load(&dir) {
-                Ok(icons) => { eprintln!("item icons: {} generated items, {}x{}x{} RGBA ({} bytes)", icons.supported_items(), icons.side, icons.side, icons.layers, icons.pixels.len()); return icons; },
+                Ok(icons) => { eprintln!("item icons: {} static items, {}x{}x{} RGBA ({} bytes)", icons.supported_items(), icons.side, icons.side, icons.layers, icons.pixels.len()); return icons; },
                 Err(error) => eprintln!("item icons unavailable: {error}"),
             }
         }
@@ -168,5 +169,19 @@ mod tests {
         }
         let mut bad=value.clone();bad["items"][1]["status"]="UNSUPPORTED".into();assert!(decode(&bad,pixels.clone()).is_err());
         bad["items"][1]["layers"]=serde_json::json!([]);bad["items"][1]["reason"]="unimplemented dynamic model".into();let icons=decode(&bad,pixels).unwrap();assert_eq!(icons.supported_items(),0);assert_eq!(icons.icon(1),icons.icon(999));
+    }
+    #[test]
+    fn cuboid_schema_requires_one_sprite_and_keeps_legacy_generated_caches(){
+        let (mut value,pixels)=fixture();
+        assert!(decode(&value,pixels.clone()).is_ok());
+        value["items"][1]["status"]="CUBOID_STATIC".into();
+        assert!(decode(&value,pixels.clone()).is_err());
+        value["schema"]=2.into();
+        value["items"][1]["layers"][0]["x"]=2.into();
+        let icons=decode(&value,pixels.clone()).unwrap();
+        assert_eq!(icons.supported_items(),1);assert_ne!(icons.icon(1),icons.icon(999));
+        let rect=value["items"][1]["layers"][0].clone();
+        value["items"][1]["layers"].as_array_mut().unwrap().push(rect);
+        assert!(decode(&value,pixels).is_err());
     }
 }

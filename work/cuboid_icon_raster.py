@@ -1,0 +1,83 @@
+"""Bounded static cutout GUI rasterizer; dynamic/translucent paths stay explicit.
+
+Geometry follows the independently checked 26.3 FaceBakery/GUI pose port.
+This CPU raster is not an original-game GPU pixel oracle.
+"""
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image
+
+from cuboid_icon_geometry import bake_geometry
+from item_icon_errors import Unsupported
+
+SIDE = 32
+# Actual Lighting private vectors transformed by its ITEMS_3D/ITEMS_FLAT poses.
+LIGHTS = {
+    "side": np.array(((-.9334392, -.26269472, -.24430016), (-.10357137, -.9766068, .18844642)), dtype=np.float32),
+    "front": np.array(((-.222519, -.17149863, .9597257), (-.21501213, -.97182524, .0965678)), dtype=np.float32),
+}
+
+
+def raster(pack, model):
+    _, quads = bake_geometry(model)
+    if not quads:
+        raise Unsupported("cuboid model has no renderable faces")
+    lights = LIGHTS.get(model.get("gui_light", "side"))
+    if lights is None:
+        raise Unsupported("unknown cuboid GUI lighting")
+    pixels = np.zeros((SIDE, SIDE, 4), dtype=np.uint8)
+    depth = np.full((SIDE, SIDE), -np.inf)
+    textures = {}
+    for quad in quads:
+        reference = quad["texture_reference"]
+        if reference not in textures:
+            # CuboidFace.texture is a slot name; Native TextureSlots accepts
+            # both bare slot names and names prefixed by '#'.
+            path, image = pack.texture("#" + reference.removeprefix("#"), model.get("textures", {}))
+            raw = np.asarray(image)
+            if np.any((raw[:, :, 3] != 0) & (raw[:, :, 3] != 255)):
+                raise Unsupported("translucent cuboid sprite requires native blend/sort path")
+            textures[reference] = (path, raw)
+        _, texture = textures[reference]
+        points = np.array([v["gui_position"] for v in quad["vertices"]], dtype=np.float64)
+        if np.any(points[:, :2] < -.50001) or np.any(points[:, :2] > .50001):
+            raise Unsupported("oversized cuboid GUI requires atlas allocation semantics")
+        points[:, :2] = (points[:, :2] + .5) * SIDE
+        uv = np.array([v["uv"] for v in quad["vertices"]], dtype=np.float64)
+        if np.any(uv < 0) or np.any(uv > 1):
+            raise Unsupported("cuboid UV outside single sprite bounds")
+        light = min(1., .4 + .6 * sum(max(0., float(np.dot(direction, quad["gui_normal"]))) for direction in lights))
+        for indices in ((0, 1, 2), (0, 2, 3)):
+            triangle = points[list(indices)]
+            a, b, c = triangle[:, :2]
+            edge0, edge1 = b - a, c - a
+            area = edge0[0] * edge1[1] - edge0[1] * edge1[0]
+            # GUI has downward-positive Y after the native pose's Y flip.
+            if area >= -1e-12:
+                continue
+            low = np.maximum(0, np.ceil(triangle[:, :2].min(axis=0) - .5).astype(int))
+            high = np.minimum(SIDE - 1, np.floor(triangle[:, :2].max(axis=0) - .5).astype(int))
+            for y in range(low[1], high[1] + 1):
+                for x in range(low[0], high[0] + 1):
+                    point = np.array((x + .5, y + .5)) - a
+                    v = (point[0] * edge1[1] - point[1] * edge1[0]) / area
+                    w = (edge0[0] * point[1] - edge0[1] * point[0]) / area
+                    weights = np.array((1 - v - w, v, w))
+                    if np.any(weights < -1e-10):
+                        continue
+                    z = float(weights @ triangle[:, 2])
+                    if z < depth[y, x]:
+                        continue
+                    texcoord = weights @ uv[list(indices)]
+                    tx = min(texture.shape[1] - 1, max(0, int(texcoord[0] * texture.shape[1])))
+                    ty = min(texture.shape[0] - 1, max(0, int(texcoord[1] * texture.shape[0])))
+                    color = texture[ty, tx]
+                    if color[3] == 0:
+                        continue
+                    pixels[y, x, :3] = np.rint(color[:3].astype(float) * light).clip(0, 255).astype(np.uint8)
+                    pixels[y, x, 3] = 255
+                    depth[y, x] = z
+    if not np.any(pixels[:, :, 3]):
+        raise Unsupported("cuboid GUI raster is empty")
+    return Image.fromarray(pixels, "RGBA")

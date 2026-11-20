@@ -1,7 +1,7 @@
 """Build a bounded GUI sprite cache from the user's local 26.3 client pack.
 
-Only ordinary generated models with identity GUI transforms and no dynamic
-tints/animation are admitted here. Every other registered item keeps an
+Generated layers and bounded static cutout cuboid models are admitted here.
+Dynamic tints, animation and translucent cuboids keep an
 explicit reason in the manifest; no block face or arbitrary hue substitutes
 for an unimplemented item model. Original resources stay in the ignored cache.
 """
@@ -18,16 +18,13 @@ import tempfile
 import zipfile
 
 from PIL import Image
+from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 1
+SCHEMA = 2
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
-
-
-class Unsupported(ValueError):
-    pass
 
 
 def crc32c(data: bytes) -> int:
@@ -110,15 +107,25 @@ class Pack:
         self.models[name] = merged
         return merged
 
-    def texture(self, value: str, textures: dict) -> tuple[str, Image.Image]:
+    def material(self, value, textures: dict) -> tuple[str, bool]:
         seen = set()
-        while value.startswith("#"):
+        while isinstance(value, str) and value.startswith("#"):
             if value in seen or len(seen) >= 64:
                 raise Unsupported("texture reference cycle/depth")
             seen.add(value)
             value = textures.get(value[1:])
-            if not isinstance(value, str):
+            if not isinstance(value, (str, dict)):
                 raise Unsupported("missing texture reference")
+        force_translucent = False
+        if isinstance(value, dict):
+            force_translucent = value.get("force_translucent", False)
+            value = value.get("sprite")
+        return canonical(value), force_translucent
+
+    def texture(self, value: str, textures: dict) -> tuple[str, Image.Image]:
+        value, force_translucent = self.material(value, textures)
+        if force_translucent:
+            raise Unsupported("forced translucent sprite requires native blend/sort path")
         path = resource(value, "textures", ".png")
         if path + ".mcmeta" in self.archive.namelist():
             metadata = self.json(path + ".mcmeta")
@@ -157,6 +164,19 @@ class Pack:
             raise Unsupported("generated model has no renderable layers")
         return layers
 
+    def static_layers(self, definition: dict):
+        node = definition.get("model", {})
+        if node.get("type") != "minecraft:model":
+            raise Unsupported("item node " + str(node.get("type")))
+        if node.get("tints"):
+            raise Unsupported("tinted model requires stack/context tint source")
+        model = self.model(node["model"])
+        if model.get("generated"):
+            return "GENERATED_STATIC", self.generated_layers(definition)
+        from cuboid_icon_raster import raster
+        image = raster(self, model)
+        return "CUBOID_STATIC", [("cuboid:" + canonical(node["model"]), image)]
+
 
 def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
     page_bytes = SIDE * SIDE * 4
@@ -180,7 +200,7 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                 if item_id == 0:
                     entry["status"] = "EMPTY"
                 else:
-                    layers = pack.generated_layers(definition)
+                    status, layers = pack.static_layers(definition)
                     for path, image in layers:
                         if path not in sprites:
                             width, height = image.size
@@ -201,7 +221,7 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                             x += width + 1
                             row_height = max(row_height, height)
                         entry["layers"].append({"source": path, **sprites[path]})
-                    entry["status"] = "GENERATED_STATIC"
+                    entry["status"] = status
             except (Unsupported, KeyError) as error:
                 entry["reason"] = str(error)
                 entry["layers"] = []
@@ -238,7 +258,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
