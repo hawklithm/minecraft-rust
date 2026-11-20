@@ -1612,14 +1612,40 @@ impl BlockWorld {
         // many players happen to have a menu open (vanilla
         // `ServerLevel#tickBlockEntities`). Collect first so the map is not
         // borrowed while we look up the subscribers.
+        let states_before = self
+            .furnaces
+            .keys()
+            .map(|key| (key.pos, self.state_at(key.pos)))
+            .collect::<std::collections::HashMap<_, _>>();
         let mut changes: Vec<(crate::furnace::FurnaceKey, [u16; 4], [u16; 4])> = Vec::new();
         let mut remainders: Vec<(crate::furnace::FurnaceKey, crate::inventory::Stack)> = Vec::new();
+        let mut lit_updates: Vec<(Pos, u32, u32)> = Vec::new();
         for (fkey, furnace) in &mut self.furnaces {
             let before_runtime = furnace.clone();
             let before = furnace.properties();
             let event = furnace.tick();
             if *furnace != before_runtime {
                 self.furnaces_dirty = true;
+            }
+            if furnace.kind != crate::furnace::CAMPFIRE {
+                if let Some(&state_before) = states_before.get(&fkey.pos) {
+                    let want_lit = if furnace.burn_time > 0 { "true" } else { "false" };
+                    if crate::state_props::state_value(state_before, "lit") != Some(want_lit) {
+                        if let (Some(block_id), Some((_, mut props))) = (
+                            crate::block_states::block_of_state(state_before),
+                            crate::state_props::state_values(state_before),
+                        ) {
+                            if let Some((_, value)) =
+                                props.iter_mut().find(|(name, _)| *name == "lit")
+                            {
+                                *value = want_lit;
+                                if let Some(state) = crate::state_props::state_id(block_id, &props) {
+                                    lit_updates.push((fkey.pos, block_id, state));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if let Some(stack) = event.remainder {
                 remainders.push((*fkey, stack));
@@ -1667,6 +1693,15 @@ impl BlockWorld {
                     }
                 }
             }
+        }
+        for (pos, block_id, state) in lit_updates {
+            if state == crate::block_states::state_of(block_id) {
+                self.states.remove(&pos);
+            } else {
+                self.states.insert(pos, state);
+            }
+            self.prop_broadcast.push((pos, state));
+            self.notify_block_change(pos);
         }
         // The queue must not grow without bound (property packets are UI
         // feedback only; dropping them does not change state).
@@ -8186,6 +8221,46 @@ mod tests {
         assert_eq!(drop.item, pm_item("bucket"));
         assert_eq!(drop.count, 1);
         assert_eq!(world.take_item_spawns().len(), 1, "the drop is broadcast");
+    }
+
+    #[test]
+    fn r042d_lit_furnace_state_tracks_burn_transitions() {
+        let mut world = BlockWorld::new(4331);
+        let pos: Pos = (30, 64, 30);
+        world.get_or_generate(pos.0 >> 4, pos.2 >> 4);
+        let furnace_block = crate::worldgen::block_id("furnace").expect("furnace block id");
+        assert!(world.set_block_with_props(
+            pos,
+            furnace_block,
+            &[("facing", "north"), ("lit", "false")],
+        ));
+        let unlit = crate::state_props::state_id(
+            furnace_block,
+            &[("facing", "north"), ("lit", "false")],
+        )
+        .expect("unlit furnace state");
+        let lit = crate::state_props::state_id(
+            furnace_block,
+            &[("facing", "north"), ("lit", "true")],
+        )
+        .expect("lit furnace state");
+        assert_eq!(world.state_at(pos), unlit);
+        world.take_prop_broadcast();
+
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.input = crate::inventory::Stack::of(pm_item("iron_ore"), 1);
+        runtime.fuel = crate::inventory::Stack::of(pm_item("coal"), 1);
+        world.furnaces.insert(fkey, runtime);
+        world.tick_all_furnaces();
+
+        assert_eq!(world.state_at(pos), lit, "starting a burn must set LIT=true");
+        assert!(world.take_prop_broadcast().contains(&(pos, lit)));
+
+        world.furnaces.get_mut(&fkey).expect("furnace runtime").burn_time = 1;
+        world.tick_all_furnaces();
+        assert_eq!(world.state_at(pos), unlit, "ending a burn must set LIT=false");
+        assert!(world.take_prop_broadcast().contains(&(pos, unlit)));
     }
 
     // ---- R04.4: armor slots ---------------------------------------------
