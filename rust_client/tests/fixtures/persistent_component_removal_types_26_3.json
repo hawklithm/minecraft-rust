@@ -1,0 +1,853 @@
+[
+  {
+    "name": "remove_0",
+    "input": "0a0a0016216d696e6563726166743a637573746f6d5f646174610000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a637573746f6d5f646174610000",
+    "patch_wire": "000100"
+  },
+  {
+    "name": "remove_1",
+    "input": "0a0a0019216d696e6563726166743a6d61785f737461636b5f73697a650000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a6d61785f737461636b5f73697a650000",
+    "patch_wire": "000101"
+  },
+  {
+    "name": "remove_2",
+    "input": "0a0a0015216d696e6563726166743a6d61785f64616d6167650000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a6d61785f64616d6167650000",
+    "patch_wire": "000102"
+  },
+  {
+    "name": "remove_3",
+    "input": "0a0a0011216d696e6563726166743a64616d6167650000",
+    "accepted": true,
+    "canonical": "0a0a0011216d696e6563726166743a64616d6167650000",
+    "patch_wire": "000103"
+  },
+  {
+    "name": "remove_4",
+    "input": "0a0a0016216d696e6563726166743a756e627265616b61626c650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a756e627265616b61626c650000",
+    "patch_wire": "000104"
+  },
+  {
+    "name": "remove_5",
+    "input": "0a0a0016216d696e6563726166743a7573655f656666656374730000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a7573655f656666656374730000",
+    "patch_wire": "000105"
+  },
+  {
+    "name": "remove_6",
+    "input": "0a0a0016216d696e6563726166743a637573746f6d5f6e616d650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a637573746f6d5f6e616d650000",
+    "patch_wire": "000106"
+  },
+  {
+    "name": "remove_7",
+    "input": "0a0a0020216d696e6563726166743a6d696e696d756d5f61747461636b5f6368617267650000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a6d696e696d756d5f61747461636b5f6368617267650000",
+    "patch_wire": "000107"
+  },
+  {
+    "name": "remove_8",
+    "input": "0a0a0016216d696e6563726166743a64616d6167655f747970650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a64616d6167655f747970650000",
+    "patch_wire": "000108"
+  },
+  {
+    "name": "remove_9",
+    "input": "0a0a0014216d696e6563726166743a6974656d5f6e616d650000",
+    "accepted": true,
+    "canonical": "0a0a0014216d696e6563726166743a6974656d5f6e616d650000",
+    "patch_wire": "000109"
+  },
+  {
+    "name": "remove_10",
+    "input": "0a0a0015216d696e6563726166743a6974656d5f6d6f64656c0000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a6974656d5f6d6f64656c0000",
+    "patch_wire": "00010a"
+  },
+  {
+    "name": "remove_11",
+    "input": "0a0a000f216d696e6563726166743a6c6f72650000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a6c6f72650000",
+    "patch_wire": "00010b"
+  },
+  {
+    "name": "remove_12",
+    "input": "0a0a0011216d696e6563726166743a7261726974790000",
+    "accepted": true,
+    "canonical": "0a0a0011216d696e6563726166743a7261726974790000",
+    "patch_wire": "00010c"
+  },
+  {
+    "name": "remove_13",
+    "input": "0a0a0017216d696e6563726166743a656e6368616e746d656e74730000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a656e6368616e746d656e74730000",
+    "patch_wire": "00010d"
+  },
+  {
+    "name": "remove_14",
+    "input": "0a0a0017216d696e6563726166743a63616e5f706c6163655f6f6e0000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a63616e5f706c6163655f6f6e0000",
+    "patch_wire": "00010e"
+  },
+  {
+    "name": "remove_15",
+    "input": "0a0a0014216d696e6563726166743a63616e5f627265616b0000",
+    "accepted": true,
+    "canonical": "0a0a0014216d696e6563726166743a63616e5f627265616b0000",
+    "patch_wire": "00010f"
+  },
+  {
+    "name": "remove_16",
+    "input": "0a0a001e216d696e6563726166743a6174747269627574655f6d6f646966696572730000",
+    "accepted": true,
+    "canonical": "0a0a001e216d696e6563726166743a6174747269627574655f6d6f646966696572730000",
+    "patch_wire": "000110"
+  },
+  {
+    "name": "remove_17",
+    "input": "0a0a001c216d696e6563726166743a637573746f6d5f6d6f64656c5f646174610000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a637573746f6d5f6d6f64656c5f646174610000",
+    "patch_wire": "000111"
+  },
+  {
+    "name": "remove_18",
+    "input": "0a0a001a216d696e6563726166743a746f6f6c7469705f646973706c61790000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a746f6f6c7469705f646973706c61790000",
+    "patch_wire": "000112"
+  },
+  {
+    "name": "remove_19",
+    "input": "0a0a0016216d696e6563726166743a7265706169725f636f73740000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a7265706169725f636f73740000",
+    "patch_wire": "000113"
+  },
+  {
+    "name": "remove_20",
+    "input": "0a0a001d216d696e6563726166743a63726561746976655f736c6f745f6c6f636b0000",
+    "accepted": false,
+    "error": "\u0027minecraft:creative_slot_lock\u0027 is not a persistent component; \u0027minecraft:creative_slot_lock\u0027 is not a persistent component missed input: {\"!minecraft:creative_slot_lock\":{}}"
+  },
+  {
+    "name": "remove_21",
+    "input": "0a0a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650000",
+    "accepted": true,
+    "canonical": "0a0a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650000",
+    "patch_wire": "000115"
+  },
+  {
+    "name": "remove_22",
+    "input": "0a0a0020216d696e6563726166743a696e74616e6769626c655f70726f6a656374696c650000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a696e74616e6769626c655f70726f6a656374696c650000",
+    "patch_wire": "000116"
+  },
+  {
+    "name": "remove_23",
+    "input": "0a0a000f216d696e6563726166743a666f6f640000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a666f6f640000",
+    "patch_wire": "000117"
+  },
+  {
+    "name": "remove_24",
+    "input": "0a0a0015216d696e6563726166743a636f6e73756d61626c650000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a636f6e73756d61626c650000",
+    "patch_wire": "000118"
+  },
+  {
+    "name": "remove_25",
+    "input": "0a0a0018216d696e6563726166743a7573655f72656d61696e6465720000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a7573655f72656d61696e6465720000",
+    "patch_wire": "000119"
+  },
+  {
+    "name": "remove_26",
+    "input": "0a0a0017216d696e6563726166743a7573655f636f6f6c646f776e0000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a7573655f636f6f6c646f776e0000",
+    "patch_wire": "00011a"
+  },
+  {
+    "name": "remove_27",
+    "input": "0a0a001b216d696e6563726166743a64616d6167655f726573697374616e740000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a64616d6167655f726573697374616e740000",
+    "patch_wire": "00011b"
+  },
+  {
+    "name": "remove_28",
+    "input": "0a0a000f216d696e6563726166743a746f6f6c0000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a746f6f6c0000",
+    "patch_wire": "00011c"
+  },
+  {
+    "name": "remove_29",
+    "input": "0a0a0011216d696e6563726166743a776561706f6e0000",
+    "accepted": true,
+    "canonical": "0a0a0011216d696e6563726166743a776561706f6e0000",
+    "patch_wire": "00011d"
+  },
+  {
+    "name": "remove_30",
+    "input": "0a0a0017216d696e6563726166743a61747461636b5f72616e67650000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a61747461636b5f72616e67650000",
+    "patch_wire": "00011e"
+  },
+  {
+    "name": "remove_31",
+    "input": "0a0a0016216d696e6563726166743a656e6368616e7461626c650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a656e6368616e7461626c650000",
+    "patch_wire": "00011f"
+  },
+  {
+    "name": "remove_32",
+    "input": "0a0a0015216d696e6563726166743a65717569707061626c650000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a65717569707061626c650000",
+    "patch_wire": "000120"
+  },
+  {
+    "name": "remove_33",
+    "input": "0a0a0015216d696e6563726166743a72657061697261626c650000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a72657061697261626c650000",
+    "patch_wire": "000121"
+  },
+  {
+    "name": "remove_34",
+    "input": "0a0a0011216d696e6563726166743a676c696465720000",
+    "accepted": true,
+    "canonical": "0a0a0011216d696e6563726166743a676c696465720000",
+    "patch_wire": "000122"
+  },
+  {
+    "name": "remove_35",
+    "input": "0a0a0018216d696e6563726166743a746f6f6c7469705f7374796c650000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a746f6f6c7469705f7374796c650000",
+    "patch_wire": "000123"
+  },
+  {
+    "name": "remove_36",
+    "input": "0a0a001b216d696e6563726166743a64656174685f70726f74656374696f6e0000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a64656174685f70726f74656374696f6e0000",
+    "patch_wire": "000124"
+  },
+  {
+    "name": "remove_37",
+    "input": "0a0a0019216d696e6563726166743a626c6f636b735f61747461636b730000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a626c6f636b735f61747461636b730000",
+    "patch_wire": "000125"
+  },
+  {
+    "name": "remove_38",
+    "input": "0a0a001a216d696e6563726166743a7069657263696e675f776561706f6e0000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a7069657263696e675f776561706f6e0000",
+    "patch_wire": "000126"
+  },
+  {
+    "name": "remove_39",
+    "input": "0a0a0019216d696e6563726166743a6b696e657469635f776561706f6e0000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a6b696e657469635f776561706f6e0000",
+    "patch_wire": "000127"
+  },
+  {
+    "name": "remove_40",
+    "input": "0a0a001b216d696e6563726166743a61747461636b5f616e696d6174696f6e0000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a61747461636b5f616e696d6174696f6e0000",
+    "patch_wire": "000128"
+  },
+  {
+    "name": "remove_41",
+    "input": "0a0a001d216d696e6563726166743a696e7465726163745f616e696d6174696f6e0000",
+    "accepted": true,
+    "canonical": "0a0a001d216d696e6563726166743a696e7465726163745f616e696d6174696f6e0000",
+    "patch_wire": "000129"
+  },
+  {
+    "name": "remove_42",
+    "input": "0a0a0020216d696e6563726166743a6164646974696f6e616c5f74726164655f636f73740000",
+    "accepted": false,
+    "error": "\u0027minecraft:additional_trade_cost\u0027 is not a persistent component; \u0027minecraft:additional_trade_cost\u0027 is not a persistent component missed input: {\"!minecraft:additional_trade_cost\":{}}"
+  },
+  {
+    "name": "remove_43",
+    "input": "0a0a001c216d696e6563726166743a626c6f636b5f7472616e73666f726d65720000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a626c6f636b5f7472616e73666f726d65720000",
+    "patch_wire": "00012b"
+  },
+  {
+    "name": "remove_44",
+    "input": "0a0a0018216d696e6563726166743a76696c6c616765725f666f6f640000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a76696c6c616765725f666f6f640000",
+    "patch_wire": "00012c"
+  },
+  {
+    "name": "remove_45",
+    "input": "0a0a001e216d696e6563726166743a73746f7265645f656e6368616e746d656e74730000",
+    "accepted": true,
+    "canonical": "0a0a001e216d696e6563726166743a73746f7265645f656e6368616e746d656e74730000",
+    "patch_wire": "00012d"
+  },
+  {
+    "name": "remove_46",
+    "input": "0a0a000e216d696e6563726166743a6479650000",
+    "accepted": true,
+    "canonical": "0a0a000e216d696e6563726166743a6479650000",
+    "patch_wire": "00012e"
+  },
+  {
+    "name": "remove_47",
+    "input": "0a0a0015216d696e6563726166743a647965645f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a647965645f636f6c6f720000",
+    "patch_wire": "00012f"
+  },
+  {
+    "name": "remove_48",
+    "input": "0a0a0011216d696e6563726166743a6d61705f69640000",
+    "accepted": true,
+    "canonical": "0a0a0011216d696e6563726166743a6d61705f69640000",
+    "patch_wire": "000130"
+  },
+  {
+    "name": "remove_49",
+    "input": "0a0a001a216d696e6563726166743a6d61705f6465636f726174696f6e730000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a6d61705f6465636f726174696f6e730000",
+    "patch_wire": "000131"
+  },
+  {
+    "name": "remove_50",
+    "input": "0a0a001e216d696e6563726166743a6d61705f706f73745f70726f63657373696e670000",
+    "accepted": false,
+    "error": "\u0027minecraft:map_post_processing\u0027 is not a persistent component; \u0027minecraft:map_post_processing\u0027 is not a persistent component missed input: {\"!minecraft:map_post_processing\":{}}"
+  },
+  {
+    "name": "remove_51",
+    "input": "0a0a001e216d696e6563726166743a636861726765645f70726f6a656374696c65730000",
+    "accepted": true,
+    "canonical": "0a0a001e216d696e6563726166743a636861726765645f70726f6a656374696c65730000",
+    "patch_wire": "000133"
+  },
+  {
+    "name": "remove_52",
+    "input": "0a0a001a216d696e6563726166743a62756e646c655f636f6e74656e74730000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a62756e646c655f636f6e74656e74730000",
+    "patch_wire": "000134"
+  },
+  {
+    "name": "remove_53",
+    "input": "0a0a001a216d696e6563726166743a706f74696f6e5f636f6e74656e74730000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a706f74696f6e5f636f6e74656e74730000",
+    "patch_wire": "000135"
+  },
+  {
+    "name": "remove_54",
+    "input": "0a0a0020216d696e6563726166743a706f74696f6e5f6475726174696f6e5f7363616c650000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a706f74696f6e5f6475726174696f6e5f7363616c650000",
+    "patch_wire": "000136"
+  },
+  {
+    "name": "remove_55",
+    "input": "0a0a0022216d696e6563726166743a737573706963696f75735f737465775f656666656374730000",
+    "accepted": true,
+    "canonical": "0a0a0022216d696e6563726166743a737573706963696f75735f737465775f656666656374730000",
+    "patch_wire": "000137"
+  },
+  {
+    "name": "remove_56",
+    "input": "0a0a0020216d696e6563726166743a7772697461626c655f626f6f6b5f636f6e74656e740000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a7772697461626c655f626f6f6b5f636f6e74656e740000",
+    "patch_wire": "000138"
+  },
+  {
+    "name": "remove_57",
+    "input": "0a0a001f216d696e6563726166743a7772697474656e5f626f6f6b5f636f6e74656e740000",
+    "accepted": true,
+    "canonical": "0a0a001f216d696e6563726166743a7772697474656e5f626f6f6b5f636f6e74656e740000",
+    "patch_wire": "000139"
+  },
+  {
+    "name": "remove_58",
+    "input": "0a0a000f216d696e6563726166743a7472696d0000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a7472696d0000",
+    "patch_wire": "00013a"
+  },
+  {
+    "name": "remove_59",
+    "input": "0a0a001c216d696e6563726166743a64656275675f737469636b5f73746174650000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a64656275675f737469636b5f73746174650000",
+    "patch_wire": "00013b"
+  },
+  {
+    "name": "remove_60",
+    "input": "0a0a0016216d696e6563726166743a656e746974795f646174610000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a656e746974795f646174610000",
+    "patch_wire": "00013c"
+  },
+  {
+    "name": "remove_61",
+    "input": "0a0a001d216d696e6563726166743a6275636b65745f656e746974795f646174610000",
+    "accepted": true,
+    "canonical": "0a0a001d216d696e6563726166743a6275636b65745f656e746974795f646174610000",
+    "patch_wire": "00013d"
+  },
+  {
+    "name": "remove_62",
+    "input": "0a0a001c216d696e6563726166743a626c6f636b5f656e746974795f646174610000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a626c6f636b5f656e746974795f646174610000",
+    "patch_wire": "00013e"
+  },
+  {
+    "name": "remove_63",
+    "input": "0a0a0015216d696e6563726166743a696e737472756d656e740000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a696e737472756d656e740000",
+    "patch_wire": "00013f"
+  },
+  {
+    "name": "remove_64",
+    "input": "0a0a0021216d696e6563726166743a70726f76696465735f7472696d5f6d6174657269616c0000",
+    "accepted": true,
+    "canonical": "0a0a0021216d696e6563726166743a70726f76696465735f7472696d5f6d6174657269616c0000",
+    "patch_wire": "000140"
+  },
+  {
+    "name": "remove_65",
+    "input": "0a0a0023216d696e6563726166743a6f6d696e6f75735f626f74746c655f616d706c69666965720000",
+    "accepted": true,
+    "canonical": "0a0a0023216d696e6563726166743a6f6d696e6f75735f626f74746c655f616d706c69666965720000",
+    "patch_wire": "000141"
+  },
+  {
+    "name": "remove_66",
+    "input": "0a0a001b216d696e6563726166743a6a756b65626f785f706c617961626c650000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a6a756b65626f785f706c617961626c650000",
+    "patch_wire": "000142"
+  },
+  {
+    "name": "remove_67",
+    "input": "0a0a0023216d696e6563726166743a70726f76696465735f62616e6e65725f7061747465726e730000",
+    "accepted": true,
+    "canonical": "0a0a0023216d696e6563726166743a70726f76696465735f62616e6e65725f7061747465726e730000",
+    "patch_wire": "000143"
+  },
+  {
+    "name": "remove_68",
+    "input": "0a0a0012216d696e6563726166743a726563697065730000",
+    "accepted": true,
+    "canonical": "0a0a0012216d696e6563726166743a726563697065730000",
+    "patch_wire": "000144"
+  },
+  {
+    "name": "remove_69",
+    "input": "0a0a001c216d696e6563726166743a6c6f646573746f6e655f747261636b65720000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a6c6f646573746f6e655f747261636b65720000",
+    "patch_wire": "000145"
+  },
+  {
+    "name": "remove_70",
+    "input": "0a0a001d216d696e6563726166743a66697265776f726b5f6578706c6f73696f6e0000",
+    "accepted": true,
+    "canonical": "0a0a001d216d696e6563726166743a66697265776f726b5f6578706c6f73696f6e0000",
+    "patch_wire": "000146"
+  },
+  {
+    "name": "remove_71",
+    "input": "0a0a0014216d696e6563726166743a66697265776f726b730000",
+    "accepted": true,
+    "canonical": "0a0a0014216d696e6563726166743a66697265776f726b730000",
+    "patch_wire": "000147"
+  },
+  {
+    "name": "remove_72",
+    "input": "0a0a0012216d696e6563726166743a70726f66696c650000",
+    "accepted": true,
+    "canonical": "0a0a0012216d696e6563726166743a70726f66696c650000",
+    "patch_wire": "000148"
+  },
+  {
+    "name": "remove_73",
+    "input": "0a0a001b216d696e6563726166743a6e6f74655f626c6f636b5f736f756e640000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a6e6f74655f626c6f636b5f736f756e640000",
+    "patch_wire": "000149"
+  },
+  {
+    "name": "remove_74",
+    "input": "0a0a001a216d696e6563726166743a62616e6e65725f7061747465726e730000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a62616e6e65725f7061747465726e730000",
+    "patch_wire": "00014a"
+  },
+  {
+    "name": "remove_75",
+    "input": "0a0a0015216d696e6563726166743a626173655f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a626173655f636f6c6f720000",
+    "patch_wire": "00014b"
+  },
+  {
+    "name": "remove_76",
+    "input": "0a0a001a216d696e6563726166743a706f745f6465636f726174696f6e730000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a706f745f6465636f726174696f6e730000",
+    "patch_wire": "00014c"
+  },
+  {
+    "name": "remove_77",
+    "input": "0a0a0014216d696e6563726166743a636f6e7461696e65720000",
+    "accepted": true,
+    "canonical": "0a0a0014216d696e6563726166743a636f6e7461696e65720000",
+    "patch_wire": "00014d"
+  },
+  {
+    "name": "remove_78",
+    "input": "0a0a0016216d696e6563726166743a626c6f636b5f73746174650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a626c6f636b5f73746174650000",
+    "patch_wire": "00014e"
+  },
+  {
+    "name": "remove_79",
+    "input": "0a0a000f216d696e6563726166743a626565730000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a626565730000",
+    "patch_wire": "00014f"
+  },
+  {
+    "name": "remove_80",
+    "input": "0a0a001e216d696e6563726166743a73756c6675725f637562655f636f6e74656e740000",
+    "accepted": true,
+    "canonical": "0a0a001e216d696e6563726166743a73756c6675725f637562655f636f6e74656e740000",
+    "patch_wire": "000150"
+  },
+  {
+    "name": "remove_81",
+    "input": "0a0a000f216d696e6563726166743a6c6f636b0000",
+    "accepted": true,
+    "canonical": "0a0a000f216d696e6563726166743a6c6f636b0000",
+    "patch_wire": "000151"
+  },
+  {
+    "name": "remove_82",
+    "input": "0a0a0019216d696e6563726166743a636f6e7461696e65725f6c6f6f740000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a636f6e7461696e65725f6c6f6f740000",
+    "patch_wire": "000152"
+  },
+  {
+    "name": "remove_83",
+    "input": "0a0a0016216d696e6563726166743a627265616b5f736f756e640000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a627265616b5f736f756e640000",
+    "patch_wire": "000153"
+  },
+  {
+    "name": "remove_84",
+    "input": "0a0a0016216d696e6563726166743a636f6d706f737461626c650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a636f6d706f737461626c650000",
+    "patch_wire": "000154"
+  },
+  {
+    "name": "remove_85",
+    "input": "0a0a0017216d696e6563726166743a636f6f6b696e675f6675656c0000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a636f6f6b696e675f6675656c0000",
+    "patch_wire": "000155"
+  },
+  {
+    "name": "remove_86",
+    "input": "0a0a0017216d696e6563726166743a62726577696e675f6675656c0000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a62726577696e675f6675656c0000",
+    "patch_wire": "000156"
+  },
+  {
+    "name": "remove_87",
+    "input": "0a0a0019216d696e6563726166743a6d6f625f7669736962696c6974790000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a6d6f625f7669736962696c6974790000",
+    "patch_wire": "000157"
+  },
+  {
+    "name": "remove_88",
+    "input": "0a0a001b216d696e6563726166743a76696c6c616765722f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a76696c6c616765722f76617269616e740000",
+    "patch_wire": "000158"
+  },
+  {
+    "name": "remove_89",
+    "input": "0a0a0017216d696e6563726166743a776f6c662f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a776f6c662f76617269616e740000",
+    "patch_wire": "000159"
+  },
+  {
+    "name": "remove_90",
+    "input": "0a0a001d216d696e6563726166743a776f6c662f736f756e645f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001d216d696e6563726166743a776f6c662f736f756e645f76617269616e740000",
+    "patch_wire": "00015a"
+  },
+  {
+    "name": "remove_91",
+    "input": "0a0a0016216d696e6563726166743a776f6c662f636f6c6c61720000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a776f6c662f636f6c6c61720000",
+    "patch_wire": "00015b"
+  },
+  {
+    "name": "remove_92",
+    "input": "0a0a0016216d696e6563726166743a666f782f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a666f782f76617269616e740000",
+    "patch_wire": "00015c"
+  },
+  {
+    "name": "remove_93",
+    "input": "0a0a0016216d696e6563726166743a73616c6d6f6e2f73697a650000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a73616c6d6f6e2f73697a650000",
+    "patch_wire": "00015d"
+  },
+  {
+    "name": "remove_94",
+    "input": "0a0a0019216d696e6563726166743a706172726f742f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a706172726f742f76617269616e740000",
+    "patch_wire": "00015e"
+  },
+  {
+    "name": "remove_95",
+    "input": "0a0a0020216d696e6563726166743a74726f706963616c5f666973682f7061747465726e0000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a74726f706963616c5f666973682f7061747465726e0000",
+    "patch_wire": "00015f"
+  },
+  {
+    "name": "remove_96",
+    "input": "0a0a0023216d696e6563726166743a74726f706963616c5f666973682f626173655f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0023216d696e6563726166743a74726f706963616c5f666973682f626173655f636f6c6f720000",
+    "patch_wire": "000160"
+  },
+  {
+    "name": "remove_97",
+    "input": "0a0a0026216d696e6563726166743a74726f706963616c5f666973682f7061747465726e5f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0026216d696e6563726166743a74726f706963616c5f666973682f7061747465726e5f636f6c6f720000",
+    "patch_wire": "000161"
+  },
+  {
+    "name": "remove_98",
+    "input": "0a0a001c216d696e6563726166743a6d6f6f7368726f6f6d2f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a6d6f6f7368726f6f6d2f76617269616e740000",
+    "patch_wire": "000162"
+  },
+  {
+    "name": "remove_99",
+    "input": "0a0a0019216d696e6563726166743a7261626269742f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a7261626269742f76617269616e740000",
+    "patch_wire": "000163"
+  },
+  {
+    "name": "remove_100",
+    "input": "0a0a0016216d696e6563726166743a7069672f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a7069672f76617269616e740000",
+    "patch_wire": "000164"
+  },
+  {
+    "name": "remove_101",
+    "input": "0a0a001c216d696e6563726166743a7069672f736f756e645f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a7069672f736f756e645f76617269616e740000",
+    "patch_wire": "000165"
+  },
+  {
+    "name": "remove_102",
+    "input": "0a0a0016216d696e6563726166743a636f772f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a636f772f76617269616e740000",
+    "patch_wire": "000166"
+  },
+  {
+    "name": "remove_103",
+    "input": "0a0a001c216d696e6563726166743a636f772f736f756e645f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a636f772f736f756e645f76617269616e740000",
+    "patch_wire": "000167"
+  },
+  {
+    "name": "remove_104",
+    "input": "0a0a001a216d696e6563726166743a636869636b656e2f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a636869636b656e2f76617269616e740000",
+    "patch_wire": "000168"
+  },
+  {
+    "name": "remove_105",
+    "input": "0a0a0020216d696e6563726166743a636869636b656e2f736f756e645f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0020216d696e6563726166743a636869636b656e2f736f756e645f76617269616e740000",
+    "patch_wire": "000169"
+  },
+  {
+    "name": "remove_106",
+    "input": "0a0a0022216d696e6563726166743a7a6f6d6269655f6e617574696c75732f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0022216d696e6563726166743a7a6f6d6269655f6e617574696c75732f76617269616e740000",
+    "patch_wire": "00016a"
+  },
+  {
+    "name": "remove_107",
+    "input": "0a0a0017216d696e6563726166743a66726f672f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0017216d696e6563726166743a66726f672f76617269616e740000",
+    "patch_wire": "00016b"
+  },
+  {
+    "name": "remove_108",
+    "input": "0a0a0018216d696e6563726166743a686f7273652f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a686f7273652f76617269616e740000",
+    "patch_wire": "00016c"
+  },
+  {
+    "name": "remove_109",
+    "input": "0a0a001b216d696e6563726166743a7061696e74696e672f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001b216d696e6563726166743a7061696e74696e672f76617269616e740000",
+    "patch_wire": "00016d"
+  },
+  {
+    "name": "remove_110",
+    "input": "0a0a0018216d696e6563726166743a6c6c616d612f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a6c6c616d612f76617269616e740000",
+    "patch_wire": "00016e"
+  },
+  {
+    "name": "remove_111",
+    "input": "0a0a001a216d696e6563726166743a61786f6c6f746c2f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a61786f6c6f746c2f76617269616e740000",
+    "patch_wire": "00016f"
+  },
+  {
+    "name": "remove_112",
+    "input": "0a0a0016216d696e6563726166743a6361742f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a6361742f76617269616e740000",
+    "patch_wire": "000170"
+  },
+  {
+    "name": "remove_113",
+    "input": "0a0a001c216d696e6563726166743a6361742f736f756e645f76617269616e740000",
+    "accepted": true,
+    "canonical": "0a0a001c216d696e6563726166743a6361742f736f756e645f76617269616e740000",
+    "patch_wire": "000171"
+  },
+  {
+    "name": "remove_114",
+    "input": "0a0a0015216d696e6563726166743a6361742f636f6c6c61720000",
+    "accepted": true,
+    "canonical": "0a0a0015216d696e6563726166743a6361742f636f6c6c61720000",
+    "patch_wire": "000172"
+  },
+  {
+    "name": "remove_115",
+    "input": "0a0a0016216d696e6563726166743a73686565702f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0016216d696e6563726166743a73686565702f636f6c6f720000",
+    "patch_wire": "000173"
+  },
+  {
+    "name": "remove_116",
+    "input": "0a0a0018216d696e6563726166743a7368756c6b65722f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a7368756c6b65722f636f6c6f720000",
+    "patch_wire": "000174"
+  },
+  {
+    "name": "remove_117",
+    "input": "0a0a0023216d696e6563726166743a70726f76696465735f706f74746572795f7061747465726e0000",
+    "accepted": true,
+    "canonical": "0a0a0023216d696e6563726166743a70726f76696465735f706f74746572795f7061747465726e0000",
+    "patch_wire": "000175"
+  },
+  {
+    "name": "remove_118",
+    "input": "0a0a001a216d696e6563726166743a7369676e5f746578745f66726f6e740000",
+    "accepted": true,
+    "canonical": "0a0a001a216d696e6563726166743a7369676e5f746578745f66726f6e740000",
+    "patch_wire": "000176"
+  },
+  {
+    "name": "remove_119",
+    "input": "0a0a0019216d696e6563726166743a7369676e5f746578745f6261636b0000",
+    "accepted": true,
+    "canonical": "0a0a0019216d696e6563726166743a7369676e5f746578745f6261636b0000",
+    "patch_wire": "000177"
+  },
+  {
+    "name": "remove_120",
+    "input": "0a0a0010216d696e6563726166743a77617865640000",
+    "accepted": true,
+    "canonical": "0a0a0010216d696e6563726166743a77617865640000",
+    "patch_wire": "000178"
+  },
+  {
+    "name": "remove_121",
+    "input": "0a0a0018216d696e6563726166743a63757368696f6e2f636f6c6f720000",
+    "accepted": true,
+    "canonical": "0a0a0018216d696e6563726166743a63757368696f6e2f636f6c6f720000",
+    "patch_wire": "000179"
+  }
+]

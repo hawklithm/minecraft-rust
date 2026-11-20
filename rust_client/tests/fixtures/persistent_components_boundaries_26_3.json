@@ -1,0 +1,176 @@
+[
+  {
+    "name": "damage_byte",
+    "input": "0a0100106d696e6563726166743a64616d6167650700",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000000700",
+    "patch_wire": "01000307"
+  },
+  {
+    "name": "damage_short",
+    "input": "0a0200106d696e6563726166743a64616d616765012c00",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000012c00",
+    "patch_wire": "010003ac02"
+  },
+  {
+    "name": "damage_long_wrap",
+    "input": "0a0400106d696e6563726166743a64616d616765000000010000000100",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000000100",
+    "patch_wire": "01000301"
+  },
+  {
+    "name": "damage_float",
+    "input": "0a0500106d696e6563726166743a64616d61676540f8000000",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000000700",
+    "patch_wire": "01000307"
+  },
+  {
+    "name": "damage_nan",
+    "input": "0a0600106d696e6563726166743a64616d6167657ff800000000000000",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000000000",
+    "patch_wire": "01000300"
+  },
+  {
+    "name": "damage_negative",
+    "input": "0a0300106d696e6563726166743a64616d616765ffffffff00",
+    "accepted": false,
+    "error": "Value must be non-negative: -1 missed input: {\"minecraft:damage\":-1}"
+  },
+  {
+    "name": "damage_string",
+    "input": "0a0800106d696e6563726166743a64616d61676500013700",
+    "accepted": false,
+    "error": "Not a number missed input: {\"minecraft:damage\":\"7\"}"
+  },
+  {
+    "name": "max_stack_zero",
+    "input": "0a0300186d696e6563726166743a6d61785f737461636b5f73697a650000000000",
+    "accepted": false,
+    "error": "Value must be within range [1;99]: 0 missed input: {\"minecraft:max_stack_size\":0}"
+  },
+  {
+    "name": "max_stack_100",
+    "input": "0a0300186d696e6563726166743a6d61785f737461636b5f73697a650000006400",
+    "accepted": false,
+    "error": "Value must be within range [1;99]: 100 missed input: {\"minecraft:max_stack_size\":100}"
+  },
+  {
+    "name": "max_damage_zero",
+    "input": "0a0300146d696e6563726166743a6d61785f64616d6167650000000000",
+    "accepted": false,
+    "error": "Value must be positive: 0 missed input: {\"minecraft:max_damage\":0}"
+  },
+  {
+    "name": "repair_negative",
+    "input": "0a0300156d696e6563726166743a7265706169725f636f7374ffffffff00",
+    "accepted": false,
+    "error": "Value must be non-negative: -1 missed input: {\"minecraft:repair_cost\":-1}"
+  },
+  {
+    "name": "unit_int",
+    "input": "0a0300156d696e6563726166743a756e627265616b61626c650000000100",
+    "accepted": false,
+    "error": "Not a map: 1 missed input: {\"minecraft:unbreakable\":1}"
+  },
+  {
+    "name": "unit_string",
+    "input": "0a0800156d696e6563726166743a756e627265616b61626c6500017800",
+    "accepted": false,
+    "error": "Not a map: \"x\" missed input: {\"minecraft:unbreakable\":\"x\"}"
+  },
+  {
+    "name": "unit_extra",
+    "input": "0a0a00156d696e6563726166743a756e627265616b61626c650000",
+    "accepted": true,
+    "canonical": "0a0a00156d696e6563726166743a756e627265616b61626c650000",
+    "patch_wire": "010004"
+  },
+  {
+    "name": "remove_int",
+    "input": "0a030011216d696e6563726166743a64616d6167650000000100",
+    "accepted": false,
+    "error": "Not a map: 1 missed input: {\"!minecraft:damage\":1}"
+  },
+  {
+    "name": "unqualified_damage",
+    "input": "0a03000664616d6167650000000700",
+    "accepted": true,
+    "canonical": "0a0300106d696e6563726166743a64616d6167650000000700",
+    "patch_wire": "01000307"
+  },
+  {
+    "name": "unknown_component",
+    "input": "0a0a001b6d696e6563726166743a756e6b6e6f776e5f636f6d706f6e656e740000",
+    "accepted": false,
+    "error": "No component with type: \u0027minecraft:unknown_component\u0027; No component with type: \u0027minecraft:unknown_component\u0027 missed input: {\"minecraft:unknown_component\":{}}"
+  },
+  {
+    "name": "enchantment_0",
+    "input": "0a0a00166d696e6563726166743a656e6368616e746d656e74730300136d696e6563726166743a73686172706e657373000000000000",
+    "accepted": false,
+    "error": "Value 0 outside of range [1:255] missed input: {\"minecraft:sharpness\":0} missed input: {\"minecraft:enchantments\":{\"minecraft:sharpness\":0}}"
+  },
+  {
+    "name": "enchantment_-1",
+    "input": "0a0a00166d696e6563726166743a656e6368616e746d656e74730300136d696e6563726166743a73686172706e657373ffffffff0000",
+    "accepted": false,
+    "error": "Value -1 outside of range [1:255] missed input: {\"minecraft:sharpness\":-1} missed input: {\"minecraft:enchantments\":{\"minecraft:sharpness\":-1}}"
+  },
+  {
+    "name": "enchantment_256",
+    "input": "0a0a00166d696e6563726166743a656e6368616e746d656e74730300136d696e6563726166743a73686172706e657373000001000000",
+    "accepted": false,
+    "error": "Value 256 outside of range [1:255] missed input: {\"minecraft:sharpness\":256} missed input: {\"minecraft:enchantments\":{\"minecraft:sharpness\":256}}"
+  },
+  {
+    "name": "potion_amp256",
+    "input": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a00000001030009616d706c6966696572000001000800026964000f6d696e6563726166743a7370656564000000",
+    "accepted": true,
+    "canonical": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e010800026964000f6d696e6563726166743a7370656564000000",
+    "patch_wire": "0100350000010000000001010000"
+  },
+  {
+    "name": "potion_amp_negative",
+    "input": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a00000001030009616d706c6966696572ffffffff0800026964000f6d696e6563726166743a7370656564000000",
+    "accepted": true,
+    "canonical": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e01010009616d706c6966696572ff0800026964000f6d696e6563726166743a7370656564000000",
+    "patch_wire": "01003500000100ff01000001010000"
+  },
+  {
+    "name": "potion_icon_default",
+    "input": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a000000010800026964000f6d696e6563726166743a737065656401000e73686f775f7061727469636c657300000000",
+    "accepted": true,
+    "canonical": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e000800026964000f6d696e6563726166743a737065656401000e73686f775f7061727469636c657300000000",
+    "patch_wire": "0100350000010000000000000000"
+  },
+  {
+    "name": "potion_icon_true",
+    "input": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e010800026964000f6d696e6563726166743a737065656401000e73686f775f7061727469636c657300000000",
+    "accepted": true,
+    "canonical": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e010800026964000f6d696e6563726166743a737065656401000e73686f775f7061727469636c657300000000",
+    "patch_wire": "0100350000010000000000010000"
+  },
+  {
+    "name": "rarity_badcase",
+    "input": "0a0800106d696e6563726166743a72617269747900044550494300",
+    "accepted": false,
+    "error": "Unknown element name:EPIC missed input: {\"minecraft:rarity\":\"EPIC\"}"
+  },
+  {
+    "name": "rarity_number",
+    "input": "0a0300106d696e6563726166743a7261726974790000000300",
+    "accepted": false,
+    "error": "Not a string missed input: {\"minecraft:rarity\":3}"
+  },
+  {
+    "name": "potion_unknown",
+    "input": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a000000010800026964000f6d696e6563726166743a737065656400080007756e6b6e6f776e000769676e6f7265640000",
+    "accepted": true,
+    "canonical": "0a0a00196d696e6563726166743a706f74696f6e5f636f6e74656e747309000e637573746f6d5f656666656374730a0000000101000973686f775f69636f6e010800026964000f6d696e6563726166743a7370656564000000",
+    "patch_wire": "0100350000010000000001010000"
+  }
+]

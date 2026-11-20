@@ -8,6 +8,7 @@ pub mod hash_ops;
 pub mod value_hash;
 pub mod checked_output;
 pub mod prototypes;
+pub mod persistent;
 pub use checked_output::{encoded_stack_len, write_nbt_checked, write_nbt_file_checked,
     write_named_nbt_file_checked, write_stack_checked, CheckedWireStack};
 use component_ids::*;

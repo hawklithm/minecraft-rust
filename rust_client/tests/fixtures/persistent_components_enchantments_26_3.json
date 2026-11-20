@@ -1,0 +1,174 @@
+[
+  {
+    "id": 0,
+    "key": "minecraft:aqua_affinity"
+  },
+  {
+    "id": 1,
+    "key": "minecraft:bane_of_arthropods"
+  },
+  {
+    "id": 2,
+    "key": "minecraft:binding_curse"
+  },
+  {
+    "id": 3,
+    "key": "minecraft:blast_protection"
+  },
+  {
+    "id": 4,
+    "key": "minecraft:breach"
+  },
+  {
+    "id": 5,
+    "key": "minecraft:channeling"
+  },
+  {
+    "id": 6,
+    "key": "minecraft:density"
+  },
+  {
+    "id": 7,
+    "key": "minecraft:depth_strider"
+  },
+  {
+    "id": 8,
+    "key": "minecraft:efficiency"
+  },
+  {
+    "id": 9,
+    "key": "minecraft:feather_falling"
+  },
+  {
+    "id": 10,
+    "key": "minecraft:fire_aspect"
+  },
+  {
+    "id": 11,
+    "key": "minecraft:fire_protection"
+  },
+  {
+    "id": 12,
+    "key": "minecraft:flame"
+  },
+  {
+    "id": 13,
+    "key": "minecraft:fortune"
+  },
+  {
+    "id": 14,
+    "key": "minecraft:frost_walker"
+  },
+  {
+    "id": 15,
+    "key": "minecraft:impaling"
+  },
+  {
+    "id": 16,
+    "key": "minecraft:infinity"
+  },
+  {
+    "id": 17,
+    "key": "minecraft:knockback"
+  },
+  {
+    "id": 18,
+    "key": "minecraft:looting"
+  },
+  {
+    "id": 19,
+    "key": "minecraft:loyalty"
+  },
+  {
+    "id": 20,
+    "key": "minecraft:luck_of_the_sea"
+  },
+  {
+    "id": 21,
+    "key": "minecraft:lunge"
+  },
+  {
+    "id": 22,
+    "key": "minecraft:lure"
+  },
+  {
+    "id": 23,
+    "key": "minecraft:mending"
+  },
+  {
+    "id": 24,
+    "key": "minecraft:multishot"
+  },
+  {
+    "id": 25,
+    "key": "minecraft:piercing"
+  },
+  {
+    "id": 26,
+    "key": "minecraft:power"
+  },
+  {
+    "id": 27,
+    "key": "minecraft:projectile_protection"
+  },
+  {
+    "id": 28,
+    "key": "minecraft:protection"
+  },
+  {
+    "id": 29,
+    "key": "minecraft:punch"
+  },
+  {
+    "id": 30,
+    "key": "minecraft:quick_charge"
+  },
+  {
+    "id": 31,
+    "key": "minecraft:respiration"
+  },
+  {
+    "id": 32,
+    "key": "minecraft:riptide"
+  },
+  {
+    "id": 33,
+    "key": "minecraft:sharpness"
+  },
+  {
+    "id": 34,
+    "key": "minecraft:silk_touch"
+  },
+  {
+    "id": 35,
+    "key": "minecraft:smite"
+  },
+  {
+    "id": 36,
+    "key": "minecraft:soul_speed"
+  },
+  {
+    "id": 37,
+    "key": "minecraft:sweeping_edge"
+  },
+  {
+    "id": 38,
+    "key": "minecraft:swift_sneak"
+  },
+  {
+    "id": 39,
+    "key": "minecraft:thorns"
+  },
+  {
+    "id": 40,
+    "key": "minecraft:unbreaking"
+  },
+  {
+    "id": 41,
+    "key": "minecraft:vanishing_curse"
+  },
+  {
+    "id": 42,
+    "key": "minecraft:wind_burst"
+  }
+]
