@@ -716,6 +716,7 @@ impl FeedOutcome {
 pub struct BlockWorld {
     pub seed: u64,
     pub component_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
+    pub component_storage_error:Option<String>,
     pub chunks: HashMap<(i32, i32), WorldChunk>,
     pub next_entity_id: u32,
     ///
@@ -999,6 +1000,7 @@ impl BlockWorld {
         BlockWorld {
             seed,
             component_context: std::sync::Arc::new(component_core::registry_context::RegistryContext::default()),
+            component_storage_error:None,
             chunks: HashMap::new(),
             next_entity_id: 1001,
             fluid_levels: HashMap::new(),
@@ -1287,15 +1289,28 @@ impl BlockWorld {
 /// maps.
     /// A player with no
 /// file (or no storage at all) gets the vanilla defaults.
-    fn join_player_state(&mut self, key: u64) {
-        if self.inventories.contains_key(&key) {
-            return;
+    pub fn prepare_player_storage(&mut self,key:u64,name:&str)->Result<(),String>{
+        if let Some(error)=&self.component_storage_error{return Err(error.clone());}
+        let previous=self.player_names.insert(key,name.into());
+        let result=self.try_join_player_state(key);
+        if result.is_err(){if let Some(previous)=previous{self.player_names.insert(key,previous);}else{self.player_names.remove(&key);}}
+        result
+    }
+    fn join_player_state(&mut self,key:u64){
+        if let Err(error)=self.try_join_player_state(key){
+            eprintln!("component storage: {error}");self.component_storage_error=Some(error);
+            // Compatibility API requires a reference. No connection is admitted
+            // through this path, and the error prevents all subsequent saves.
+            self.inventories.entry(key).or_default();self.vitals.entry(key).or_default();
         }
-        let stored = self
-            .player_names
-            .get(&key)
-            .cloned()
-            .and_then(|name| self.storage.as_mut().and_then(|s| s.load_player(&name)));
+    }
+    fn try_join_player_state(&mut self, key:u64)->Result<(),String>{
+        if self.inventories.contains_key(&key) {
+            return Ok(());
+        }
+        let stored=match(self.player_names.get(&key),self.storage.as_mut()){
+            (Some(name),Some(storage))=>storage.load_player_checked(name)?,_=>None,
+        };
         let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
             self.player_names
                 .get(&key)
@@ -1356,6 +1371,7 @@ impl BlockWorld {
         if let Some(death) = last_death {
             self.last_death_pos.insert(key, death);
         }
+        Ok(())
     }
 
     pub fn take_restored_pose(&mut self, key: u64) -> Option<((f64, f64, f64), (f32, f32))> {
@@ -1553,7 +1569,7 @@ impl BlockWorld {
         self.dirty_chunks.insert((cx, cz));
     }
 
-    fn embed_container_items(&self, chunk: &mut crate::worldgen::WorldChunk) {
+    fn embed_container_items(&self, chunk: &mut crate::worldgen::WorldChunk)->Result<(),String>{
         for be in chunk.block_entities.iter_mut() {
             let pos = (be.x, be.y, be.z);
             let Some(slots) = self.block_entities.slots_of(pos) else { continue };
@@ -1569,45 +1585,56 @@ impl BlockWorld {
                     .unwrap_or("air");
                 entry.put_string("id", &format!("minecraft:{name}"));
                 entry.put_int("count", stack.count as i32);
-                if let Some(components)=crate::inventory::modeled_components_to_nbt(stack){entry.put_compound("components",components);}
+                if let Some(components)=crate::inventory::components_to_nbt(stack,self.component_context.as_ref())?{entry.put_compound("components",components);}
                 items.push(crate::nbt::Tag::Compound(entry));
             }
             be.data.put_list("Items", items);
         }
+        Ok(())
     }
 
-    fn container_items_from_chunk(
-        chunk: &crate::worldgen::WorldChunk,
-    ) -> Vec<(Pos, Vec<crate::block_entities::ItemStack>)> {
-        let mut out = Vec::new();
+    #[cfg(test)]
+    fn container_items_from_chunk(chunk:&crate::worldgen::WorldChunk)->Vec<(Pos,Vec<crate::block_entities::ItemStack>)>{Self::container_items_from_chunk_with_context(chunk,&component_core::registry_context::RegistryContext::default()).expect("test container components")}
+    fn container_items_from_chunk_with_context(chunk:&crate::worldgen::WorldChunk,context:&impl component_core::persistent::RegistryIds)->Result<Vec<(Pos,Vec<crate::block_entities::ItemStack>)>,String>{
+        let mut out = Vec::new();let mut positions=std::collections::BTreeSet::new();
         for be in &chunk.block_entities {
-            let Some(list) = be.data.get_list("Items") else { continue };
+            let Some(tag)=be.data.get("Items")else{continue;};
+            let crate::nbt::Tag::List(list)=tag else{return Err("container Items must be a list".into());};
+            if !matches!(be.id.as_str(),"minecraft:chest"|"minecraft:trapped_chest"|"minecraft:barrel"|"minecraft:hopper"){return Err(format!("unsupported persisted item container {}",be.id));}
+            if !positions.insert((be.x,be.y,be.z)){return Err("duplicate persisted item container position".into());}
+            let mut seen=std::collections::BTreeSet::new();
             let mut slots = vec![
                 crate::block_entities::ItemStack::EMPTY;
                 if be.id.contains("hopper") { 5 } else { 27 }
             ];
             for tag in list {
-                let crate::nbt::Tag::Compound(entry) = tag else { continue };
+                let crate::nbt::Tag::Compound(entry) = tag else { return Err("container item must be compound".into()); };
                 let slot = match entry.get("Slot") {
                     Some(crate::nbt::Tag::Byte(v)) => *v as usize,
                     Some(crate::nbt::Tag::Int(v)) => *v as usize,
-                    _ => continue,
+                    _ => return Err("unsupported container slot".into()),
                 };
-                let Some(crate::nbt::Tag::String(id)) = entry.get("id") else { continue };
-                let Some(item) = crate::items::item_registry().id_of_persisted(id) else { continue };
+                if slot>=slots.len()||!seen.insert(slot){return Err(format!("unsupported/duplicate container slot {slot}"));}
+                let Some(crate::nbt::Tag::String(id)) = entry.get("id") else { return Err("container item id must be string".into()); };
+                let Some(item) = crate::items::item_registry().id_of_persisted(id) else { return Err(format!("unsupported container item {id}")); };
                 let count = match entry.get("count") {
-                    Some(crate::nbt::Tag::Int(v)) => (*v).max(0) as u32,
-                    _ => 1,
+                    Some(crate::nbt::Tag::Int(v))if (0..=99).contains(v)=>*v as u32,
+                    Some(crate::nbt::Tag::Byte(v))if *v>=0=>*v as u32,
+                    None=>1,_=>return Err("unsupported container item count".into()),
                 };
                 if slot < slots.len() {
                     let mut stack=crate::inventory::Stack::of(item as u32,count);
-                    if let Some(components)=entry.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
+                    if let Some(tag)=entry.get("components"){
+                        let crate::nbt::Tag::Compound(components)=tag else{return Err("container item components must be compound".into());};
+                        crate::inventory::apply_components_nbt(&mut stack,components,context)?;
+                    }
+                    crate::inventory::validate_persistent_stack(&stack)?;
                     slots[slot]=stack;
                 }
             }
             out.push(((be.x, be.y, be.z), slots));
         }
-        out
+        Ok(out)
     }
 
     fn tick_all_furnaces(&mut self) {
@@ -2771,6 +2798,7 @@ impl BlockWorld {
     }
 
     pub fn save_player_state(&mut self, key: u64) -> Result<(), String> {
+        if let Some(error)=&self.component_storage_error{return Err(error.clone());}
         let Some(name) = self.player_names.get(&key).cloned() else {
             return Ok(());
         };
@@ -3954,7 +3982,8 @@ impl BlockWorld {
     pub fn with_storage_context(seed:u64,dir:impl AsRef<std::path::Path>,context:std::sync::Arc<component_core::registry_context::RegistryContext>)->Self{
         let mut world = BlockWorld::new(seed);
         world.component_context=context;
-        let storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
+        let mut storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
+        storage.component_context=world.component_context.clone();
         world.seed = storage.level.seed as u64;
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
         world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
@@ -3980,8 +4009,9 @@ impl BlockWorld {
             .map(|(x, y, z, state)| ((x, y, z), state))
             .collect();
         // R04.2c: furnace block entities are world state at fixed coordinates.
-        for (fkey, runtime) in crate::storage::WorldStorage::load_furnaces(storage.root()) {
-            world.furnaces.insert(fkey, runtime);
+        match crate::storage::WorldStorage::load_furnaces_checked(storage.root(),world.component_context.as_ref()){
+            Ok(entries)=>for(fkey,runtime)in entries{world.furnaces.insert(fkey,runtime);},
+            Err(error)=>{eprintln!("component storage: {error}");world.component_storage_error=Some(error);}
         }
         // E135: bring back the villagers with their VillagerData / Xp / Offers.
         // Entity ids are reassigned here, exactly like vanilla assigns fresh
@@ -4073,7 +4103,9 @@ impl BlockWorld {
     fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk) {
         self.chunks.insert((cx, cz), chunk);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
-        let restored = Self::container_items_from_chunk(&self.chunks[&(cx, cz)]);
+        let restored=match Self::container_items_from_chunk_with_context(&self.chunks[&(cx,cz)],self.component_context.as_ref()){
+            Ok(restored)=>restored,Err(error)=>{eprintln!("component storage chunk ({cx},{cz}): {error}");self.component_storage_error=Some(error);return;}
+        };
         for (pos, slots) in restored {
             self.block_entities.ensure_container(
                 pos,
@@ -4135,6 +4167,7 @@ impl BlockWorld {
     /// E65: write every dirty chunk + `level.dat`, then flush region
 /// images.
     pub fn save_world(&mut self) -> Result<(), String> {
+        if let Some(error)=&self.component_storage_error{return Err(error.clone());}
         let keys: Vec<(i32, i32)> = self.dirty_chunks.iter().copied().collect();
         // Embed the runtime container contents before borrowing
         // &mut self.storage (otherwise the borrow checker rejects it).
@@ -4142,7 +4175,7 @@ impl BlockWorld {
         for &(cx, cz) in &keys {
             if let Some(chunk) = self.chunks.get(&(cx, cz)) {
                 let mut copy = chunk.clone();
-                self.embed_container_items(&mut copy);
+                self.embed_container_items(&mut copy)?;
                 snapshots.push(copy);
             }
         }
@@ -6658,6 +6691,24 @@ mod tests {
     use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
 
     #[test]
+    fn e249_native23_container_three_world_restarts(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_chest_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let context=std::sync::Arc::new(crate::inventory::native_component_context());let cases=crate::inventory::native_storage_items();let mut chunk=generate_chunk(0,0,42);let pos=(4,64,4);let mut data=crate::nbt::Compound::new();data.put_list("Items",cases.iter().enumerate().map(|(slot,(_,entry,_))|{let mut entry=entry.clone();entry.put_byte("Slot",slot as i8);crate::nbt::Tag::Compound(entry)}).collect());
+        chunk.block_entities.push(crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data});
+        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);
+        for _ in 0..3{
+            let mut world=BlockWorld::with_storage_context(42,&dir,context.clone());world.get_or_generate(0,0);assert!(world.component_storage_error.is_none());let slots=world.block_entities.slots_of(pos).unwrap();
+            for(slot,(name,_,wire))in cases.iter().enumerate(){let mut out=Vec::new();crate::inventory::write_stack(&mut out,&slots[slot]);let mut off=0;let expected=component_core::read_stack(wire,&mut off,1658).unwrap();assert_eq!(off,wire.len());let mut off=0;let actual=component_core::read_stack(&out,&mut off,1658).unwrap();assert_eq!(off,out.len());assert_eq!(actual,expected,"{name}");}
+            world.save_world().unwrap();
+        }
+    }
+    #[test]
+    fn e249_unknown_chunk_component_blocks_save_without_overwrite(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=generate_chunk(0,0,42);let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
+        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+
+    #[test]
     fn legacy_template_chest_items_survive_load_and_canonical_resave() {
         use crate::nbt::{Compound, Tag};
         let pos = (4, 64, 4);
@@ -6689,7 +6740,7 @@ mod tests {
         let mut world = BlockWorld::new(42);
         world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
         world.block_entities.set_slots(pos, &restored[0].1);
-        world.embed_container_items(&mut chunk);
+        world.embed_container_items(&mut chunk).unwrap();
         let saved = chunk.block_entities[0].data.get_list("Items").unwrap();
         assert_eq!(saved.len(), 18);
         for (entry, (_, canonical, _)) in saved.iter().zip(&templates) {
@@ -6731,7 +6782,7 @@ mod tests {
         }
         world.block_entities.set_slots(pos,&slots);
         let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}]};
-        world.embed_container_items(&mut chunk);
+        world.embed_container_items(&mut chunk).unwrap();
         let bytes=crate::nbt::to_bytes(&chunk.block_entities[0].data,"");
         let(_,restored)=crate::nbt::from_bytes(&bytes).unwrap();chunk.block_entities[0].data=restored;
         let after=BlockWorld::container_items_from_chunk(&chunk);assert_eq!(after[0].1,slots);

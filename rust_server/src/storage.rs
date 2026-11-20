@@ -217,12 +217,15 @@ pub struct StoredPlayer {
 /// components: {…}}` (`ItemStack.java:108-120`, `ItemStackWithSlot.java:14-22`).
 /// `count` and `Slot` go through `optionalAlwaysPresentFieldOf`, i.e. the
 /// encoder **always** writes them even at their defaults.
-pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
+#[cfg(test)]
+pub fn player_data_to_nbt(player:&StoredPlayer)->Compound{player_data_to_nbt_with_context(player,&component_core::registry_context::RegistryContext::default()).expect("test player components")}
+pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl component_core::value_hash::RegistryNames)->Result<Compound,String>{
     let inventory = &player.inventory;
     let vitals = &player.vitals;
     let mut root = Compound::new();
     let mut list = Vec::new();
     for (slot, stack) in inventory.entries() {
+        crate::inventory::validate_persistent_stack(&stack)?;
         let Some(item) = stack.item else { continue };
         let Some(name) = crate::items::item_registry().name_of(item as usize) else {
             continue;
@@ -231,7 +234,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         entry.put_byte("Slot", slot as i8);
         entry.put_string("id", &format!("minecraft:{name}"));
         entry.put_int("count", stack.count as i32);
-        if let Some(components)=crate::inventory::modeled_components_to_nbt(&stack){entry.put_compound("components",components);}
+        if let Some(components)=crate::inventory::components_to_nbt(&stack,context)?{entry.put_compound("components",components);}
         list.push(Tag::Compound(entry));
     }
     root.put_list("Inventory", list);
@@ -302,7 +305,7 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         global.put_int_array("pos", vec![x, y, z]);
         root.put_compound("LastDeathLocation", global);
     }
-    root
+    Ok(root)
 }
 
 fn float_or(root: &Compound, key: &str, default: f32) -> f32 {
@@ -345,7 +348,9 @@ fn recipe_book_bool(recipe_book: &Compound, key: &str) -> bool {
 
 /// Inverse of [`player_data_to_nbt`]. A missing/corrupt list yields an empty
 /// inventory rather than an error (vanilla logs and keeps the player).
-pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
+#[cfg(test)]
+pub fn player_data_from_nbt(root:&Compound)->StoredPlayer{player_data_from_nbt_with_context(root,&component_core::registry_context::RegistryContext::default()).expect("test player components")}
+pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_core::persistent::RegistryIds)->Result<StoredPlayer,String>{
     let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
     if let Some(Tag::List(list)) = root.get("Inventory") {
         for tag in list {
@@ -368,7 +373,10 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
                 continue;
             }
             let mut stack=crate::inventory::Stack::of(item as u32,count);
-            if let Some(components)=entry.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
+            if let Some(tag)=entry.get("components"){
+                let Tag::Compound(components)=tag else{return Err("player item components must be compound".into());};
+                crate::inventory::apply_components_nbt(&mut stack,components,context)?;
+            }
             entries.push((slot, stack));
         }
     }
@@ -468,7 +476,7 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
         } else {
             Default::default()
         };
-    StoredPlayer {
+    Ok(StoredPlayer {
         inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
         vitals,
         recipe_book_known,
@@ -477,7 +485,7 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
         pos,
         rotation,
         last_death,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +697,8 @@ pub fn villager_data_from_nbt(root: &Compound) -> Vec<StoredVillager> {
 /// Anvil-backed chunk store: one `RegionFile` image per 32×32 chunk region,
 /// kept in memory and written back on `flush`.
 pub struct WorldStorage {
+    pub component_context:std::sync::Arc<component_core::registry_context::RegistryContext>,
+    player_load_errors:BTreeMap<String,String>,
     root: PathBuf,
     regions: BTreeMap<(i32, i32), RegionFile>,
     /// Regions whose in-memory image differs from the file on disk.
@@ -735,6 +745,39 @@ fn parse_advancement_timestamp(timestamp: &str) -> Option<i64> {
         .checked_mul(1000)
 }
 
+/// Install only a fully encoded component-bearing snapshot. The current file
+/// remains in place until rename; a failed write/backup/rename retains it.
+fn install_component_file(path:&Path,bytes:&[u8],backup:Option<&Path>)->Result<(),String>{
+    use std::io::Write;
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    let n=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let file_name=path.file_name().ok_or("component file has no filename")?.to_string_lossy();
+    let temp=path.with_file_name(format!(".{file_name}.{}.{n}.tmp",std::process::id()));
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e|format!("create {}: {e}",temp.display()))?;
+    let result=(||{
+        file.write_all(bytes).map_err(|e|format!("write {}: {e}",temp.display()))?;
+        file.sync_all().map_err(|e|format!("sync {}: {e}",temp.display()))?;drop(file);
+        if path.exists(){if let Some(backup)=backup{std::fs::copy(path,backup).map_err(|e|format!("backup {}: {e}",path.display()))?;}}
+        std::fs::rename(&temp,path).map_err(|e|format!("install {}: {e}",path.display()))
+    })();
+    if result.is_err(){let _=std::fs::remove_file(&temp);} // only our create_new file
+    result
+}
+fn validate_player_inventory(root:&Compound)->Result<(),String>{
+    let Some(tag)=root.get("Inventory")else{return Ok(())};
+    let Tag::List(items)=tag else{return Err("Inventory must be a list".into());};
+    let mut slots=std::collections::BTreeSet::new();
+    for item in items{
+        let Tag::Compound(item)=item else{return Err("Inventory entry must be a compound".into());};
+        let slot=match item.get("Slot"){Some(Tag::Byte(n))=>*n as u8 as usize,Some(Tag::Int(n))if *n>=0=>*n as usize,_=>return Err("unsupported inventory slot".into())};
+        if slot>=crate::inventory::SLOT_COUNT||!slots.insert(slot){return Err(format!("unsupported/duplicate inventory slot {slot}"));}
+        let id=item.get_string("id").ok_or("inventory item id must be a string")?;
+        if crate::items::item_registry().id_of_persisted(id).is_none(){return Err(format!("unsupported inventory item {id}"));}
+        match item.get("count"){None=>{},Some(Tag::Int(n))if (0..=99).contains(n)=>{},Some(Tag::Byte(n))if *n>=0=>{},_=>return Err("unsupported inventory count".into())}
+    }
+    Ok(())
+}
+
 impl WorldStorage {
     /// Open (or create) a world directory. A missing `level.dat` yields the
     /// pinned seed, which the caller can then write back with `save_level`.
@@ -754,6 +797,7 @@ impl WorldStorage {
             ..LevelData::default()
         });
         let mut storage = WorldStorage {
+            component_context:Default::default(),player_load_errors:BTreeMap::new(),
             root,
             regions: BTreeMap::new(),
             dirty: BTreeMap::new(),
@@ -828,32 +872,40 @@ impl WorldStorage {
     /// `player.getStringUUID()`; this server runs offline-mode logins and has
     /// no UUID, so the sanitised login name stands in (documented deviation).
     pub fn save_player(&mut self, name: &str, player: &StoredPlayer) -> Result<(), String> {
+        if let Some(error)=self.player_load_errors.get(name){return Err(format!("refuse save after failed player load {name}: {error}"));}
         let dir = self.playerdata_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        let root = player_data_to_nbt(player);
-        let raw = crate::nbt::to_bytes(&root, "");
+        let root = player_data_to_nbt_with_context(player,self.component_context.as_ref())?;
+        let raw = crate::nbt::to_bytes_checked(&root, "").map_err(|e|format!("encode player NBT: {e:?}"))?;
         let mut encoder =
             flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
         let path = self.player_path(name);
-        if path.exists() {
-            let _ = std::fs::rename(&path, self.playerdata_dir().join(format!("{name}.dat_old")));
-        }
-        std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))?;
+        install_component_file(&path,&gz,Some(&self.playerdata_dir().join(format!("{name}.dat_old"))))?;
         self.players_saved += 1;
         Ok(())
     }
 
-    /// `PlayerDataStorage#load` — `None` when the player has never played here.
-    pub fn load_player(&mut self, name: &str) -> Option<StoredPlayer> {
-        let raw = std::fs::read(self.player_path(name)).ok()?;
-        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut buf).ok()?;
-        let (_name, root) = crate::nbt::from_bytes_utf16(&buf).ok()?;
-        self.players_loaded += 1;
-        Some(player_data_from_nbt(&root))
+    /// Test compatibility facade; production uses the checked Result boundary.
+    #[cfg(test)]
+    pub fn load_player(&mut self,name:&str)->Option<StoredPlayer>{self.load_player_checked(name).expect("test player file")}
+    pub fn load_player_checked(&mut self,name:&str)->Result<Option<StoredPlayer>,String>{
+        let result=(||{
+            let path=self.player_path(name);
+            let raw=match std::fs::read(&path){Ok(bytes)=>bytes,Err(error)if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(error)=>return Err(format!("read {}: {error}",path.display()))};
+            let decoder=flate2::read::GzDecoder::new(&raw[..]);let mut buf=Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(decoder,crate::nbt::DEFAULT_QUOTA+1),&mut buf).map_err(|e|format!("inflate {}: {e}",path.display()))?;
+            if buf.len()as u64>crate::nbt::DEFAULT_QUOTA{return Err(format!("player NBT exceeds component storage bound: {}",path.display()));}
+            let(_,root)=crate::nbt::from_bytes_utf16(&buf).map_err(|e|format!("parse {}: {e:?}",path.display()))?;
+            // A known file with unsupported state is never classified as a new player.
+            validate_player_inventory(&root)?;
+            let player=player_data_from_nbt_with_context(&root,self.component_context.as_ref())?;
+            for (_,stack)in player.inventory.entries(){crate::inventory::validate_persistent_stack(&stack)?;}
+            self.players_loaded+=1;Ok(Some(player))
+        })();
+        match &result{Err(error)=>{self.player_load_errors.insert(name.into(),error.clone());},Ok(_)=>{self.player_load_errors.remove(name);}}
+        result
     }
 
     fn advancements_path(&self, uuid: &[u8; 16]) -> PathBuf {
@@ -1100,23 +1152,20 @@ impl WorldStorage {
         &self,
         entries: &[(crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime)],
     ) -> Result<(), String> {
-        let root = crate::furnace::furnaces_to_nbt(entries);
-        let raw = nbt::to_bytes(&root, "");
+        let root = crate::furnace::furnaces_to_nbt_with_context(entries,self.component_context.as_ref())?;
+        let raw = nbt::to_bytes_checked(&root, "").map_err(|e|format!("encode furnace NBT: {e:?}"))?;
         let path = self.root().join("furnaces.nbt");
-        std::fs::write(&path, raw).map_err(|e| format!("write {}: {e}", path.display()))
+        install_component_file(&path,&raw,Some(&self.root().join("furnaces.nbt_old")))
     }
 
-    /// Inverse of [`WorldStorage::save_furnaces`]; a missing/corrupt sidecar
-    /// means a fresh world.
-    pub fn load_furnaces(root: &Path) -> Vec<(crate::furnace::FurnaceKey, crate::furnace::FurnaceRuntime)> {
-        let path = root.join("furnaces.nbt");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Vec::new();
-        };
-        let Ok((_, root)) = nbt::from_bytes_utf16(&bytes) else {
-            return Vec::new();
-        };
-        crate::furnace::furnaces_from_nbt(&root)
+    /// Checked sidecar loading: only a missing file means an empty furnace set.
+    #[cfg(test)]
+    pub fn load_furnaces(root:&Path)->Vec<(crate::furnace::FurnaceKey,crate::furnace::FurnaceRuntime)>{Self::load_furnaces_checked(root,&component_core::registry_context::RegistryContext::default()).expect("test furnace file")}
+    pub fn load_furnaces_checked(root:&Path,context:&impl component_core::persistent::RegistryIds)->Result<Vec<(crate::furnace::FurnaceKey,crate::furnace::FurnaceRuntime)>,String>{
+        let path=root.join("furnaces.nbt");
+        let bytes=match std::fs::read(&path){Ok(bytes)=>bytes,Err(error)if error.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(error)=>return Err(format!("read {}: {error}",path.display()))};
+        let(_,root)=nbt::from_bytes_utf16(&bytes).map_err(|e|format!("parse {}: {e:?}",path.display()))?;
+        crate::furnace::furnaces_from_nbt_with_context(&root,context)
     }
 
     /// Persist the live experience-orb slice using vanilla entity field names.
@@ -1369,6 +1418,64 @@ mod tests {
 
     fn item(name: &str) -> u32 {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    fn e249_player_root()->Compound{
+        let mut root=Compound::new();let entries=crate::inventory::native_storage_items().into_iter().enumerate().map(|(slot,(_,mut entry,_))|{entry.put_byte("Slot",slot as i8);Tag::Compound(entry)}).collect();root.put_list("Inventory",entries);root
+    }
+    fn e249_check_native_inventory(player:&StoredPlayer){
+        for (slot,(name,_,wire))in crate::inventory::native_storage_items().into_iter().enumerate(){let mut out=Vec::new();crate::inventory::write_stack(&mut out,&player.inventory.slot(slot));let mut off=0;let expected=component_core::read_stack(&wire,&mut off,1658).unwrap();assert_eq!(off,wire.len());let mut off=0;let actual=component_core::read_stack(&out,&mut off,1658).unwrap();assert_eq!(off,out.len());assert_eq!(actual,expected,"{name}");}
+    }
+    fn e249_write_player_file(storage:&WorldStorage,name:&str,root:&Compound){
+        use std::io::Write;
+        std::fs::create_dir_all(storage.playerdata_dir()).unwrap();let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());encoder.write_all(&crate::nbt::to_bytes_checked(root,"").unwrap()).unwrap();std::fs::write(storage.player_path(name),encoder.finish().unwrap()).unwrap();
+    }
+    #[test]
+    fn e249_native23_player_persistent_and_wire_agree(){
+        let context=crate::inventory::native_component_context();let root=e249_player_root();let player=player_data_from_nbt_with_context(&root,&context).unwrap();e249_check_native_inventory(&player);
+        let saved=player_data_to_nbt_with_context(&player,&context).unwrap();let back=player_data_from_nbt_with_context(&saved,&context).unwrap();e249_check_native_inventory(&back);
+        if let Ok(path)=std::env::var("MC_E249_NATIVE_OUTPUT"){
+            let rows=crate::inventory::native_storage_items().iter().enumerate().map(|(slot,(name,_,_))|{let mut wire=Vec::new();crate::inventory::write_stack(&mut wire,&back.inventory.slot(slot));let tag=saved.get_list("Inventory").unwrap()[slot].to_shared().unwrap();let mut persistent=Vec::new();component_core::write_nbt_file_checked(&mut persistent,&tag).unwrap();serde_json::json!({"name":name,"wire":hex::encode(wire),"persistent":hex::encode(persistent)})}).collect::<Vec<_>>();std::fs::write(path,serde_json::to_string_pretty(&rows).unwrap()).unwrap();
+        }
+    }
+    #[test]
+    fn e249_native23_player_disk_three_restarts(){
+        let dir=temp_dir("E249_player13");let context=std::sync::Arc::new(crate::inventory::native_component_context());let mut storage=WorldStorage::open(&dir);storage.component_context=context.clone();e249_write_player_file(&storage,"Native23",&e249_player_root());
+        for _ in 0..3{let player=storage.load_player_checked("Native23").unwrap().unwrap();e249_check_native_inventory(&player);storage.save_player("Native23",&player).unwrap();drop(storage);storage=WorldStorage::open(&dir);storage.component_context=context.clone();}
+        e249_check_native_inventory(&storage.load_player_checked("Native23").unwrap().unwrap());assert!(dir.join("playerdata/Native23.dat_old").exists());
+    }
+    #[test]
+    fn e249_bad_player_never_becomes_new_or_overwrites_file(){
+        let dir=temp_dir("E249_player_reject");let mut storage=WorldStorage::open(&dir);let mut root=e249_player_root();
+        let mut unknown=Compound::new();unknown.put_string("minecraft:food","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
+        e249_write_player_file(&storage,"Unsupported",&root);let path=storage.player_path("Unsupported");let original=std::fs::read(&path).unwrap();
+        assert!(storage.load_player_checked("Unsupported").unwrap_err().contains("Unsupported"));assert!(storage.save_player("Unsupported",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),original);assert!(!path.with_extension("dat_old").exists());
+        std::fs::write(storage.player_path("Broken"),b"broken gzip").unwrap();assert!(storage.load_player_checked("Broken").is_err());assert!(storage.save_player("Broken",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(storage.player_path("Broken")).unwrap(),b"broken gzip");assert!(storage.load_player_checked("New").unwrap().is_none());
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&dir);assert!(world.prepare_player_storage(249,"Unsupported").is_err());assert!(!world.inventories.contains_key(&249));assert_eq!(std::fs::read(&path).unwrap(),original);
+    }
+    #[test]
+    fn e249_encode_failure_keeps_current_and_backup(){
+        let dir=temp_dir("E249_encode_reject");let mut storage=WorldStorage::open(&dir);storage.save_player("Safe",&StoredPlayer::default()).unwrap();storage.save_player("Safe",&StoredPlayer::default()).unwrap();let path=storage.player_path("Safe");let backup=dir.join("playerdata/Safe.dat_old");let before=std::fs::read(&path).unwrap();let old=std::fs::read(&backup).unwrap();
+        let context=crate::inventory::native_component_context();let player=player_data_from_nbt_with_context(&e249_player_root(),&context).unwrap();assert!(storage.save_player("Safe",&player).unwrap_err().contains("UnknownReference"));assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(std::fs::read(&backup).unwrap(),old);
+    }
+    #[test]
+    fn e249_native23_furnace_sidecar_uses_same_context(){
+        let dir=temp_dir("E249_furnace13");let context=std::sync::Arc::new(crate::inventory::native_component_context());let player=player_data_from_nbt_with_context(&e249_player_root(),context.as_ref()).unwrap();let mut storage=WorldStorage::open(&dir);storage.component_context=context.clone();
+        let entries=player.inventory.entries().iter().enumerate().map(|(i,(_,stack))|{let mut furnace=crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);furnace.input=stack.clone();(crate::furnace::FurnaceKey::of(0,(i as i32,64,0)),furnace)}).collect::<Vec<_>>();
+        storage.save_furnaces(&entries).unwrap();for _ in 0..3{let back=WorldStorage::load_furnaces_checked(&dir,context.as_ref()).unwrap();assert_eq!(back,entries);storage.save_furnaces(&back).unwrap();}
+        let raw=std::fs::read(dir.join("furnaces.nbt")).unwrap();std::fs::write(dir.join("furnaces.nbt"),b"broken").unwrap();let mut world=crate::block_interaction::BlockWorld::with_storage_context(42,&dir,context);assert!(world.component_storage_error.is_some());assert!(world.save_world().is_err());assert_eq!(std::fs::read(dir.join("furnaces.nbt")).unwrap(),b"broken");assert!(!raw.is_empty());
+    }
+
+    #[test]
+    fn e249_native_lore_survives_player_storage() {
+        let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/persistent_components_26_3.json")).unwrap();
+        let row=rows.iter().find(|row|row["name"]=="lore").unwrap();
+        let bytes=hex::decode(row["persistent_patch_hex"].as_str().unwrap()).unwrap();let mut cursor=component_core::Cursor::new(&bytes,0);let shared=cursor.nbt().unwrap();let Tag::Compound(components)=Tag::from_shared(&shared).unwrap()else{panic!("components")};
+        let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",components);
+        let mut root=Compound::new();root.put_list("Inventory",vec![Tag::Compound(entry)]);
+        let player=player_data_from_nbt(&root);let saved=player_data_to_nbt(&player);
+        let Tag::Compound(item)=&saved.get_list("Inventory").unwrap()[0]else{panic!("item")};
+        assert_eq!(item.get_compound("components").map(|c|Tag::Compound(c.clone()).to_shared().unwrap()),Some(shared));
     }
 
     #[test]

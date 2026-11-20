@@ -738,6 +738,16 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     }
     // An unavailable configuration epoch must fail before registering a player.
     state.registry_snapshot.as_ref().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error.clone()))?;
+    {
+        let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+        let key=player_key(&name);
+        // Storage preparation also restores UUID-keyed recipe progress.
+        let previous=world.player_uuids.insert(key,profile_uuid);
+        if let Err(error)=world.prepare_player_storage(key,&name){
+            if let Some(previous)=previous{world.player_uuids.insert(key,previous);}else{world.player_uuids.remove(&key);}
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,error));
+        }
+    }
     // PlayerList.addPlayer: register the profile for the online count/sample.
     state.register_player(&crate::server::GameProfile {
         uuid: profile_uuid,
@@ -890,6 +900,7 @@ async fn configuration_stage(
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
+        if let Some(error)=state.world.lock().unwrap_or_else(|e|e.into_inner()).component_storage_error.clone(){return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,error));}
         if game_entered {
             // 20 TPS tick clock.
             if last_ka.elapsed().as_millis() >= 50 {

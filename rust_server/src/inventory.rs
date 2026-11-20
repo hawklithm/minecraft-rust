@@ -126,7 +126,8 @@ impl Default for ItemName {
 }
 
 /// Owned runtime stack. Component values are immutable and shared between snapshots.
-/// The bounded legacy network/persistence adapter still admits only damage/name/repair.
+/// Persistent admission covers thirteen modeled types; the legacy wire helper
+/// still admits damage/name/repair only. All values remain owned, never interned.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stack {
     pub item: Option<u32>,
@@ -200,6 +201,52 @@ impl Stack {
     pub fn set_repair_cost(&mut self,n:i32){self.set_legacy(COMPONENT_REPAIR_COST,(n!=0).then_some(component_core::Value::Int(n)));}
     pub fn set_custom_name(&mut self,name:ItemName){self.set_legacy(COMPONENT_CUSTOM_NAME,(!name.is_empty()).then(||component_core::Value::Component(component_core::Tag::literal(name.as_str()))));}
     pub(crate) fn same_item(&self,other:&Stack)->bool{!self.is_empty()&&self.item==other.item&&self.patch==other.patch}
+}
+
+#[cfg(test)]
+pub(crate) fn native_component_context()->component_core::registry_context::RegistryContext{
+    let registry:serde_json::Value=serde_json::from_str(include_str!("testdata/registry_context_26_3.json")).unwrap();let mut context=component_core::registry_context::RegistryContext::default();
+    for row in registry["frames"].as_array().unwrap(){context.observe_registry_data(&hex::decode(row["wire_hex"].as_str().unwrap()).unwrap()).unwrap();}context
+}
+#[cfg(test)]
+pub(crate) fn native_storage_items()->Vec<(String,crate::nbt::Compound,Vec<u8>)>{
+    let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_storage_26_3.json")).unwrap();rows.iter().map(|row|{
+        let bytes=hex::decode(row["canonical"].as_str().unwrap()).unwrap();let mut cursor=component_core::Cursor::new(&bytes,0);let tag=cursor.nbt().unwrap();assert_eq!(cursor.remaining(),0);
+        let crate::nbt::Tag::Compound(item)=crate::nbt::Tag::from_shared(&tag).unwrap()else{panic!("item")};
+        (row["name"].as_str().unwrap().into(),item,hex::decode(row["wire"].as_str().unwrap()).unwrap())
+    }).collect()
+}
+
+/// Runtime admission is limited to the thirteen fully modeled persistent codecs.
+/// Unknown removal defaults cannot yet be normalized from projected prototypes.
+pub(crate) fn modeled_component(id:u32)->bool{
+    use component_core::component_ids::*;
+    matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS)
+}
+pub fn components_to_nbt(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<Option<crate::nbt::Compound>,String>{
+    if stack.is_empty(){return Ok(None);}
+    let patch=component_patch(stack);
+    if patch.added.is_empty()&&patch.removed.is_empty(){return Ok(None);}
+    let shared=component_core::persistent::encode_patch(&patch,context).map_err(|e|format!("encode components: {e:?}"))?;
+    match crate::nbt::Tag::from_shared(&shared).map_err(|e|format!("component NBT bridge: {e:?}"))?{
+        crate::nbt::Tag::Compound(c)=>Ok(Some(c)),_=>Err("component patch must be a compound".into())
+    }
+}
+pub fn apply_components_nbt(stack:&mut Stack,components:&crate::nbt::Compound,context:&impl component_core::persistent::RegistryIds)->Result<(),String>{
+    let shared=crate::nbt::Tag::Compound(components.clone()).to_shared().map_err(|e|format!("component NBT bridge: {e:?}"))?;
+    let mut patch=component_core::persistent::decode_patch(&shared,context).map_err(|e|format!("decode components: {e:?}"))?;
+    for id in patch.added.keys().chain(patch.removed.iter()){
+        if !modeled_component(*id){return Err(format!("unsupported runtime component {id}"));}
+    }
+    if let Some(prototype)=stack.item.and_then(component_core::prototypes::item){patch.normalize(prototype);}
+    stack.patch=(!patch.added.is_empty()||!patch.removed.is_empty()).then(||std::sync::Arc::new(patch));
+    Ok(())
+}
+pub fn validate_persistent_stack(stack:&Stack)->Result<(),String>{
+    if stack.effective_value(component_core::component_ids::MAX_DAMAGE).is_some()&&stack.max_stack_size()>1{
+        return Err("ItemStack cannot have both MAX_DAMAGE and MAX_STACK_SIZE > 1".into());
+    }
+    Ok(())
 }
 
 /// Canonical persistent fields for the three components admitted by the

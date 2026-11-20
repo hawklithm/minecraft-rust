@@ -375,7 +375,9 @@ impl FurnaceRuntime {
 /// 26.3 `AbstractFurnaceBlockEntity#saveAdditional` field names. The BEs live
 /// in a project sidecar NBT (`furnaces.nbt`) until R22d wires them into the
 /// Anvil chunk `block_entities` list; the field names are the vanilla ones.
-pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::Compound {
+#[cfg(test)]
+pub fn furnaces_to_nbt(entries:&[(FurnaceKey,FurnaceRuntime)])->crate::nbt::Compound{furnaces_to_nbt_with_context(entries,&component_core::registry_context::RegistryContext::default()).expect("test furnace components")}
+pub fn furnaces_to_nbt_with_context(entries:&[(FurnaceKey,FurnaceRuntime)],context:&impl component_core::value_hash::RegistryNames)->Result<crate::nbt::Compound,String>{
     use crate::nbt::Tag;
     let mut root = crate::nbt::Compound::new();
     let list: Vec<Tag> = entries
@@ -407,12 +409,12 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 item.put_byte("Slot", slot as i8);
                 item.put_int("Id", stack.item.unwrap_or(0) as i32);
                 item.put_int("Count", stack.count as i32);
-                item.put_int("Damage", stack.damage() as i32);
+                item.put_int("Damage", stack.raw_damage() as i32);
                 item.put_int("RepairCost", stack.repair_cost());
-                if let Some(components)=crate::inventory::modeled_components_to_nbt(&stack){item.put_compound("components",components);}
-                Tag::Compound(item)
+                if let Some(components)=crate::inventory::components_to_nbt(&stack,context)?{item.put_compound("components",components);}
+                Ok(Tag::Compound(item))
             })
-            .collect();
+            .collect::<Result<Vec<_>,String>>()?;
             c.put_list("Items", items);
             c.put_int("lit_time_remaining", rt.burn_time as i32);
             c.put_int("lit_total_time", rt.burn_duration as i32);
@@ -429,27 +431,30 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 recipes.put_int(id, *count as i32);
             }
             c.put_compound("RecipesUsed", recipes);
-            Tag::Compound(c)
+            Ok(Tag::Compound(c))
         })
-        .collect();
+        .collect::<Result<Vec<_>,String>>()?;
     root.put_list("Furnaces", list);
-    root
+    Ok(root)
 }
 
-pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, FurnaceRuntime)> {
+#[cfg(test)]
+pub fn furnaces_from_nbt(root:&crate::nbt::Compound)->Vec<(FurnaceKey,FurnaceRuntime)>{furnaces_from_nbt_with_context(root,&component_core::registry_context::RegistryContext::default()).expect("test furnace components")}
+pub fn furnaces_from_nbt_with_context(root:&crate::nbt::Compound,context:&impl component_core::persistent::RegistryIds)->Result<Vec<(FurnaceKey,FurnaceRuntime)>,String>{
     use crate::nbt::Tag;
     let Some(list) = root.get_list("Furnaces") else {
-        return Vec::new();
+        if root.get("Furnaces").is_some(){return Err("Furnaces must be a list".into());}
+        return Ok(Vec::new());
     };
-    let mut out = Vec::new();
+    let mut out = Vec::new();let mut keys=std::collections::BTreeSet::new();
     for tag in list {
-        let Tag::Compound(c) = tag else { continue };
+        let Tag::Compound(c) = tag else {return Err("Furnaces entry must be compound".into());};
         let kind = match c.get_string("Id").unwrap_or("") {
             "minecraft:furnace" => SMELTING,
             "minecraft:blast_furnace" => BLASTING,
             "minecraft:smoker" => SMOKING,
             "minecraft:campfire" => CAMPFIRE,
-            _ => continue,
+            _ => return Err("unsupported persisted furnace kind".into()),
         };
         let key = FurnaceKey::of(
             c.get_byte("Dim").unwrap_or(0) as u8,
@@ -459,21 +464,28 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
                 c.get_int_or("Z", 0),
             ),
         );
-        let mut rt = FurnaceRuntime::new(kind);
+        if !keys.insert((key.dim,key.pos)){return Err("duplicate furnace position".into());}
+        let mut rt = FurnaceRuntime::new(kind);let mut slots=std::collections::BTreeSet::new();
         for item_tag in c.get_list("Items").cloned().unwrap_or_default() {
-            let Tag::Compound(item) = item_tag else { continue };
+            let Tag::Compound(item) = item_tag else {return Err("furnace item must be compound".into());};
             let item_id = item.get_int_or("Id", 0);
             let count = item.get_int_or("Count", 0);
             if item_id <= 0 || count <= 0 {
                 continue;
             }
+            if item_id as usize>=crate::items::item_registry().len()||count>99{return Err("unsupported furnace item id/count".into());}
             let slot = item.get_byte("Slot").unwrap_or(SLOT_INPUT as i8) as i16;
+            if !(SLOT_INPUT..=SLOT_OUTPUT).contains(&slot)||!slots.insert(slot){return Err("unsupported/duplicate furnace slot".into());}
             rt.set_slot(
                 slot,
                 {
                     let mut stack=Stack::damaged(item_id as u32,count as u32,item.get_int_or("Damage",0).max(0) as u32);
                     stack.set_repair_cost(item.get_int_or("RepairCost",0).max(0));
-                    if let Some(components)=item.get_compound("components"){crate::inventory::apply_modeled_components_nbt(&mut stack,components);}
+                    if let Some(tag)=item.get("components"){
+                        let Tag::Compound(components)=tag else{return Err("furnace item components must be compound".into());};
+                        crate::inventory::apply_components_nbt(&mut stack,components,context)?;
+                    }
+                    crate::inventory::validate_persistent_stack(&stack)?;
                     stack
                 },
             );
@@ -500,7 +512,7 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
         rt.legacy_experience = c.get_float("Experience").unwrap_or(0.0).max(0.0);
         out.push((key, rt));
     }
-    out
+    Ok(out)
 }
 
 /// CB 20 `container_set_data`.
