@@ -284,36 +284,72 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
 }
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC.decode` — the inverse, used by tests and by
-/// the Python probe's expectations. Returns `None` only for a truncated buffer
-/// (`p::read_varint` panics on out-of-bounds, so the length is checked first).
+/// the Python probe's expectations. Reject truncated, oversized or unsupported
+/// patches without panicking or advancing the caller's cursor on failure.
 pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
-    if *off >= buf.len() {
-        return None;
+    fn varint(buf: &[u8], off: &mut usize) -> Option<u32> {
+        let mut value = 0;
+        for shift in 0..5 {
+            let byte = *buf.get(*off)?;
+            *off += 1;
+            if shift == 4 && byte > 0x0f {
+                return None;
+            }
+            value |= ((byte & 0x7f) as u32) << (shift * 7);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
     }
-    let count = p::read_varint(buf, off);
+    let mut pos = *off;
+    let count = varint(buf, &mut pos)?;
     if count == 0 {
+        *off = pos;
         return Some(Stack::EMPTY);
     }
-    let holder = p::read_varint(buf, off);
-    let added = p::read_varint(buf, off) as usize;
+    if count > i32::MAX as u32 {
+        return None;
+    }
+    let holder = varint(buf, &mut pos)?;
+    if holder == 0 || crate::items::item_registry().by_id((holder - 1) as usize).is_none() {
+        return None;
+    }
+    let added = varint(buf, &mut pos)? as usize;
+    // Only three added codecs are modeled at present. Unknown values cannot be
+    // skipped: their payloads have no common length prefix.
+    if added > 3 || added > buf.len().saturating_sub(pos) / 2 {
+        return None;
+    }
+    let mut seen = 0u32;
     let mut damage = 0;
     let mut custom_name = ItemName::EMPTY;
     let mut repair_cost = 0;
     for _ in 0..added {
-        let kind = p::read_varint(buf, off);
+        let kind = varint(buf, &mut pos)?;
+        if kind >= 32 || seen & (1 << kind) != 0 {
+            return None;
+        }
+        seen |= 1 << kind;
         match kind {
-            COMPONENT_DAMAGE => damage = p::read_varint(buf, off),
-            COMPONENT_CUSTOM_NAME => custom_name = ItemName::read_nbt_string_tag(buf, off)?,
-            COMPONENT_REPAIR_COST => repair_cost = p::read_varint(buf, off) as i32,
+            COMPONENT_DAMAGE => damage = varint(buf, &mut pos)?,
+            COMPONENT_CUSTOM_NAME => custom_name = ItemName::read_nbt_string_tag(buf, &mut pos)?,
+            COMPONENT_REPAIR_COST => repair_cost = varint(buf, &mut pos)? as i32,
             _ => return None,
         }
     }
-    let removed = p::read_varint(buf, off) as usize;
-    for _ in 0..removed {
-        let _kind = p::read_varint(buf, off);
+    if damage > i32::MAX as u32 || repair_cost < 0 {
+        return None;
     }
+    let removed = varint(buf, &mut pos)?;
+    // Until Stack has a typed removed set, accepting it would silently erase
+    // the caller's intent and serialize a different patch on the next sync.
+    if removed != 0 {
+        return None;
+    }
+    *off = pos;
     Some(Stack {
-        item: Some(holder.wrapping_sub(1)),
+        item: Some(holder - 1),
         count,
         damage,
         custom_name,
@@ -734,6 +770,39 @@ mod tests {
         let mut out = Vec::new();
         write_stack(&mut out, &Stack::EMPTY);
         assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn r011_stack_decoder_rejects_every_truncated_prefix_without_panicking() {
+        let mut stack = Stack::damaged(7, 1, 300);
+        stack.custom_name = ItemName::from_anvil_request("Sword 🌍").unwrap();
+        stack.repair_cost = 300;
+        let mut wire = Vec::new();
+        write_stack(&mut wire, &stack);
+        for len in 0..wire.len() {
+            let decoded = std::panic::catch_unwind(|| read_stack(&wire[..len], &mut 0));
+            assert!(decoded.is_ok(), "decoder panicked at prefix {len}");
+            assert_eq!(decoded.unwrap(), None, "accepted prefix {len}");
+        }
+        let mut off = 0;
+        assert_eq!(read_stack(&wire, &mut off), Some(stack));
+        assert_eq!(off, wire.len());
+    }
+
+    #[test]
+    fn r011_stack_decoder_rejects_overflow_and_unrepresentable_removals() {
+        for wire in [
+            vec![0x80, 0x80, 0x80, 0x80, 0x10], // fifth-byte overflow
+            vec![1, 0, 0, 0], // invalid direct item holder
+            vec![1, 8, 1, 3, 1, 1, 3], // conflicting add/remove
+            vec![1, 8, 2, 3, 1, 3, 2, 0], // repeated addition
+            vec![1, 8, 0, 1, 3], // Stack cannot represent explicit removal yet
+            vec![1, 8, 0xff, 0xff, 0xff, 0xff, 7], // oversized patch
+        ] {
+            let result = std::panic::catch_unwind(|| read_stack(&wire, &mut 0));
+            assert!(result.is_ok(), "decoder panicked for {wire:?}");
+            assert_eq!(result.unwrap(), None, "accepted invalid/lossy patch {wire:?}");
+        }
     }
 
     #[test]
