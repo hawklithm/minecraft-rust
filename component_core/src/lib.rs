@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod component_ids;
+pub mod hash_ops;
 use component_ids::*;
 pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
 pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;

@@ -409,9 +409,8 @@ pub fn judge_menu_click(ctx: &MenuContext, click: &Click) -> ClickVerdict {
 /// menu). A mismatch therefore means "send a full `broadcastFullState`", not
 /// "adopt the client's values".
 ///
-/// Component hashes are verified for the one component this server models
-/// (`DAMAGE`, CRC-32C over `HashOps`' encoded int). A patch that carries any
-/// other component type is *unsupported* and yields a mismatch, which the
+/// Shared HashOps verifies the legacy stack's DAMAGE, literal CUSTOM_NAME and
+/// REPAIR_COST values. Other component types remain unsupported and yields a mismatch, which the
 /// caller turns into an authoritative resync — an unknown hash is never
 /// accepted as valid.
 pub fn prediction_matches(
@@ -467,7 +466,7 @@ pub const MAX_HASHED_COMPONENTS: u32 = 256;
 /// a click. Nothing here is trusted to mutate inventory directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashedStack {
-    /// `Holder<Item>` wire id (`ByteBufCodecs.holderRegistry`, 0 = empty/direct).
+    /// Optional raw item registry ID; presence is encoded separately.
     pub holder: Option<u32>,
     pub count: u32,
     /// `HashedPatchMap.added`: component-type registry id -> i32 hash.
@@ -484,7 +483,7 @@ impl HashedStack {
     }
 
     /// Project onto the reduced `Stack` used by the mutation logic. `holder`
-    /// is the registry id + 1 (holder-registry convention); 0 means absent.
+    /// is the raw registry ID; AIR0 and an absent holder are empty.
     pub fn as_stack(&self) -> Stack {
         match self.holder {
             Some(h) if h != 0 && self.count != 0 => Stack {
@@ -521,39 +520,24 @@ impl HashedStack {
 /// CRC-32C (Castagnoli), the checksum vanilla uses for component hashes
 /// (`HashOps.CRC32C_INSTANCE`, `Hashing.crc32c()`): reflected polynomial
 /// `0x82F63B78`, init `0xFFFF_FFFF`, xor-out `0xFFFF_FFFF`.
-pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
-}
+pub fn crc32c(bytes: &[u8]) -> u32 { component_core::hash_ops::crc32c(bytes) }
 
 /// Hash of one encoded component value, as vanilla computes it
 /// (`ServerPlayer`'s `ContainerSynchronizer` cache:
 /// `component.encodeValue(HashOps.CRC32C_INSTANCE)`).
 ///
-/// Only `DAMAGE` is modelled: `DataComponents.DAMAGE` has an `INT` codec, and
+/// `DataComponents.DAMAGE` has an `INT` codec, and
 /// `HashOps.m1362createInt` hashes `[TAG_INT = 8][i32 little-endian]`
 /// (Guava `Hasher.putInt` writes little-endian). Verified against the official
-/// 26.3 class — see `r02_component_hash_matches_vanilla_hashops`. Every other
-/// component type is *unsupported* by this server (see
-/// [`hashed_stack_supported`]), never silently accepted.
+/// 26.3 class — see `r02_component_hash_matches_vanilla_hashops`.
+/// The shared HashOps implementation also serves repair-cost and literal names.
 pub fn damage_component_hash(damage: u32) -> i32 {
     int_component_hash(damage as i32)
 }
 
 /// Hashes used by `HashOps` for DataComponents encoded as an NBT int. Both
 /// DAMAGE and REPAIR_COST use the same `TAG_INT` CRC32C representation.
-pub fn int_component_hash(value: i32) -> i32 {
-    let mut payload = [0u8; 5];
-    payload[0] = 8; // HashOps.TAG_INT
-    payload[1..].copy_from_slice(&value.to_le_bytes());
-    crc32c(&payload) as i32
-}
+pub fn int_component_hash(value: i32) -> i32 { component_core::hash_ops::int(value) as i32 }
 
 /// The component-hash patch the server would produce for `stack`
 /// (`DataComponentPatch` diffed against the item prototype). The modeled
@@ -562,12 +546,16 @@ pub fn expected_component_hashes(stack: &Stack) -> (Vec<(u32, i32)>, Vec<u32>) {
     if stack.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut added = Vec::with_capacity(2);
+    let mut added = Vec::with_capacity(3);
     if stack.damage > 0 {
         added.push((
             crate::inventory::COMPONENT_DAMAGE,
             damage_component_hash(stack.damage),
         ));
+    }
+    if !stack.custom_name.is_empty() {
+        let units: Vec<u16> = stack.custom_name.as_str().encode_utf16().collect();
+        added.push((crate::inventory::COMPONENT_CUSTOM_NAME, component_core::hash_ops::string(&units) as i32));
     }
     if stack.repair_cost != 0 {
         added.push((
@@ -579,7 +567,7 @@ pub fn expected_component_hashes(stack: &Stack) -> (Vec<(u32, i32)>, Vec<u32>) {
 }
 
 /// True when every component type in the client's patch is one this server can
-/// verify. Anything else (`enchantments`, `custom_name`, …) is an explicit,
+/// verify. Anything else (for example enchantments) is an explicit,
 /// testable "unsupported" case: the prediction cannot be confirmed, so the
 /// caller must fall back to an authoritative full resync — it must never be
 /// treated as a match.
@@ -589,10 +577,12 @@ pub fn hashed_stack_supported(hashed: &HashedStack) -> bool {
         .iter()
         .all(|(ty, _)| {
             *ty == crate::inventory::COMPONENT_DAMAGE
+                || *ty == crate::inventory::COMPONENT_CUSTOM_NAME
                 || *ty == crate::inventory::COMPONENT_REPAIR_COST
         })
         && hashed.removed.iter().all(|ty| {
             *ty == crate::inventory::COMPONENT_DAMAGE
+                || *ty == crate::inventory::COMPONENT_CUSTOM_NAME
                 || *ty == crate::inventory::COMPONENT_REPAIR_COST
         })
 }
@@ -2602,6 +2592,14 @@ mod tests {
         assert!(hashed_stack_matches(&repaired, &repair_hash));
         repair_hash.added[0].1 ^= 1;
         assert!(!hashed_stack_matches(&repaired, &repair_hash));
+        let mut named = repaired;
+        named.custom_name = crate::inventory::ItemName::from_anvil_request("Named 汉字😀").unwrap();
+        let (added, removed) = expected_component_hashes(&named);
+        let mut named_hash = HashedStack { holder: named.item, count: named.count, added, removed };
+        assert!(hashed_stack_supported(&named_hash));
+        assert!(hashed_stack_matches(&named, &named_hash));
+        named_hash.added.iter_mut().find(|(id, _)| *id == crate::inventory::COMPONENT_CUSTOM_NAME).unwrap().1 ^= 1;
+        assert!(!hashed_stack_matches(&named, &named_hash));
         // Count / item mismatches.
         let mut wrong = HashedStack::from_stack(&planks);
         wrong.count = 63;
@@ -2630,6 +2628,13 @@ mod official_hashed_stack_tests {
             assert_eq!(click.carried.item,Some(id),"official {} identity",row["name"]);
             assert_eq!(click.carried.count,row["count"].as_u64().unwrap() as u32);
             let name=row["name"].as_str().unwrap();
+            if name == "legacy_safe" {
+                let wire = hex::decode(row["wire"].as_str().unwrap()).unwrap();
+                let mut offset = 0;
+                let actual = crate::inventory::read_stack(&wire, &mut offset).unwrap();
+                assert_eq!(offset, wire.len());
+                assert!(hashed_stack_matches(&actual, &click.carried_hashed), "official literal-name patch mismatch");
+            }
             if ["plain","damage_only","repair_only"].contains(&name) {
                 let mut actual=Stack::of(id,1);
                 if name=="damage_only" {actual.damage=120;}
@@ -2637,5 +2642,79 @@ mod official_hashed_stack_tests {
                 assert!(hashed_stack_matches(&actual,&click.carried_hashed),"official {name} hash mismatch");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_hashops_tests {
+    use component_core::{hash_ops, Cursor, Error, Tag, Value};
+
+    #[test]
+    fn official_hashops_primitives_and_nbt_match() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(
+            include_str!("../tests/fixtures/hash_ops_26_3.json")
+        ).unwrap();
+        assert_eq!(rows.len(), 35);
+        for row in rows {
+            let actual = match row["kind"].as_str().unwrap() {
+                "empty" => hash_ops::empty(),
+                "true" => hash_ops::boolean(true),
+                "false" => hash_ops::boolean(false),
+                "nbt" => {
+                    let wire = hex::decode(row["wire"].as_str().unwrap()).unwrap();
+                    let mut cursor = Cursor::new(&wire, 0);
+                    let value = cursor.nbt().unwrap();
+                    assert_eq!(cursor.remaining(), 0);
+                    hash_ops::nbt(&value).unwrap()
+                }
+                other => panic!("unexpected oracle kind {other}"),
+            };
+            assert_eq!(actual as i32 as i64, row["hash"].as_i64().unwrap(), "{}", row["name"]);
+        }
+    }
+
+    #[test]
+    fn hashes_reject_unrepresentable_or_excessive_owned_nbt() {
+        assert_eq!(hash_ops::nbt(&Tag::String(vec![0; 32768])), Err(Error::Limit));
+        assert!(hash_ops::nbt(&Tag::String(vec![0; 32767])).is_ok());
+        assert_eq!(hash_ops::nbt(&Tag::Bytes(vec![0; 65537])), Err(Error::Limit));
+        assert_eq!(hash_ops::nbt(&Tag::List(1, vec![Tag::Int(1)])), Err(Error::Invalid));
+        assert_eq!(hash_ops::nbt(&Tag::List(1, vec![Tag::Byte(0); 65536])), Err(Error::Limit));
+        let mut deep = Tag::Int(0);
+        for _ in 0..65 { deep = Tag::List(deep.kind(), vec![deep]); }
+        assert_eq!(hash_ops::nbt(&deep), Err(Error::Limit));
+    }
+
+    #[test]
+    fn modeled_hashops_values_match_actual_component_codecs() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(
+            include_str!("../tests/fixtures/component_patch_26_3.json")
+        ).unwrap();
+        let mut verified = std::collections::BTreeSet::new();
+        for row in rows {
+            let wire = hex::decode(row["wire"].as_str().unwrap()).unwrap();
+            let mut off = 0;
+            let stack = component_core::read_stack(&wire, &mut off, 1658).unwrap();
+            for (id, value) in stack.patch.added {
+                let actual = match value {
+                    Value::Int(value) => Some(hash_ops::int(value)),
+                    Value::Unit => Some(hash_ops::map(&[])),
+                    Value::Rarity(value) => Some(hash_ops::string(
+                        &["common", "uncommon", "rare", "epic"][value as usize].encode_utf16().collect::<Vec<_>>()
+                    )),
+                    Value::CustomData(tag) => Some(hash_ops::nbt(&tag).unwrap()),
+                    Value::Component(Tag::String(units)) => Some(hash_ops::string(&units)),
+                    Value::Lore(lines) => lines.iter().map(|tag| {
+                        if let Tag::String(units) = tag { Some(hash_ops::string(units)) } else { None }
+                    }).collect::<Option<Vec<_>>>().map(|values| hash_ops::list(&values)),
+                    _ => None, // Structured components and registry codecs require their semantic schemas.
+                };
+                if let Some(actual) = actual {
+                    verified.insert(id);
+                    assert_eq!(actual as i32 as i64, row["hashes"][id.to_string()].as_i64().unwrap(), "{} component {id}", row["name"]);
+                }
+            }
+        }
+        assert!([0, 1, 2, 3, 4, 6, 12, 19].iter().all(|id| verified.contains(id)));
     }
 }

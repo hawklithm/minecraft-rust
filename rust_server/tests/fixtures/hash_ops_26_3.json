@@ -1,0 +1,209 @@
+[
+  {
+    "name": "empty",
+    "kind": "empty",
+    "hash": -1609117614
+  },
+  {
+    "name": "true",
+    "kind": "true",
+    "hash": -1019818302
+  },
+  {
+    "name": "false",
+    "kind": "false",
+    "hash": 828198337
+  },
+  {
+    "name": "byte_min",
+    "kind": "nbt",
+    "wire": "0180",
+    "hash": 441982360
+  },
+  {
+    "name": "byte_zero",
+    "kind": "nbt",
+    "wire": "0100",
+    "hash": -1733417248
+  },
+  {
+    "name": "byte_max",
+    "kind": "nbt",
+    "wire": "017f",
+    "hash": -1222291767
+  },
+  {
+    "name": "short_min",
+    "kind": "nbt",
+    "wire": "028000",
+    "hash": -1771897749
+  },
+  {
+    "name": "short_max",
+    "kind": "nbt",
+    "wire": "027fff",
+    "hash": -1728279623
+  },
+  {
+    "name": "int_min",
+    "kind": "nbt",
+    "wire": "0380000000",
+    "hash": 48449244
+  },
+  {
+    "name": "int_negative",
+    "kind": "nbt",
+    "wire": "03ffffffc7",
+    "hash": -7860276
+  },
+  {
+    "name": "int_zero",
+    "kind": "nbt",
+    "wire": "0300000000",
+    "hash": -2146075228
+  },
+  {
+    "name": "int_max",
+    "kind": "nbt",
+    "wire": "037fffffff",
+    "hash": -1250168092
+  },
+  {
+    "name": "long_min",
+    "kind": "nbt",
+    "wire": "048000000000000000",
+    "hash": 1969125124
+  },
+  {
+    "name": "long_max",
+    "kind": "nbt",
+    "wire": "047fffffffffffffff",
+    "hash": -1324249527
+  },
+  {
+    "name": "float_negative_zero",
+    "kind": "nbt",
+    "wire": "0500000000",
+    "hash": -264789252
+  },
+  {
+    "name": "float_fraction",
+    "kind": "nbt",
+    "wire": "053fa00000",
+    "hash": 445632146
+  },
+  {
+    "name": "float_nan",
+    "kind": "nbt",
+    "wire": "057fc00000",
+    "hash": -613878232
+  },
+  {
+    "name": "float_infinity",
+    "kind": "nbt",
+    "wire": "057f800000",
+    "hash": 612315180
+  },
+  {
+    "name": "double_negative_zero",
+    "kind": "nbt",
+    "wire": "060000000000000000",
+    "hash": 439981597
+  },
+  {
+    "name": "double_fraction",
+    "kind": "nbt",
+    "wire": "063ff4000000000000",
+    "hash": 2128194602
+  },
+  {
+    "name": "double_nan",
+    "kind": "nbt",
+    "wire": "067ff8000000000000",
+    "hash": -331607054
+  },
+  {
+    "name": "double_infinity",
+    "kind": "nbt",
+    "wire": "06fff0000000000000",
+    "hash": -203494606
+  },
+  {
+    "name": "bytes_empty",
+    "kind": "nbt",
+    "wire": "0700000000",
+    "hash": 1537857916
+  },
+  {
+    "name": "bytes",
+    "kind": "nbt",
+    "wire": "070000000380007f",
+    "hash": 1155610413
+  },
+  {
+    "name": "ints_empty",
+    "kind": "nbt",
+    "wire": "0b00000000",
+    "hash": 747749951
+  },
+  {
+    "name": "ints",
+    "kind": "nbt",
+    "wire": "0b0000000380000000000000007fffffff",
+    "hash": -47738145
+  },
+  {
+    "name": "longs_empty",
+    "kind": "nbt",
+    "wire": "0c00000000",
+    "hash": -353402330
+  },
+  {
+    "name": "longs",
+    "kind": "nbt",
+    "wire": "0c00000003800000000000000000000000000000007fffffffffffffff",
+    "hash": -240780999
+  },
+  {
+    "name": "string_utf16",
+    "kind": "nbt",
+    "wire": "08000f41c080e4b8adeda0bdedb880eda080",
+    "hash": -1481938351
+  },
+  {
+    "name": "list_empty",
+    "kind": "nbt",
+    "wire": "090000000000",
+    "hash": -1978007022
+  },
+  {
+    "name": "list_ordered",
+    "kind": "nbt",
+    "wire": "09030000000200000003fffffff9",
+    "hash": 1433019265
+  },
+  {
+    "name": "list_reversed",
+    "kind": "nbt",
+    "wire": "090300000002fffffff900000003",
+    "hash": -1950407860
+  },
+  {
+    "name": "map_empty",
+    "kind": "nbt",
+    "wire": "0a00",
+    "hash": -982207288
+  },
+  {
+    "name": "map_nested",
+    "kind": "nbt",
+    "wire": "0a0300047a657461ffffffc70a0005616c7068610b000561727261790000000200000003fffffff9080004776f72640006e6b189e5ad97000900046c697374030000000200000003fffffff900",
+    "hash": -1082381429
+  },
+  {
+    "name": "map_reordered",
+    "kind": "nbt",
+    "wire": "0a0300047a657461ffffffc70a0005616c7068610b000561727261790000000200000003fffffff9080004776f72640006e6b189e5ad97000900046c697374030000000200000003fffffff900",
+    "hash": -1082381429
+  }
+]
