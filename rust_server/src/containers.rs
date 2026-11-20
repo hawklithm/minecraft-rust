@@ -486,13 +486,7 @@ impl HashedStack {
     /// is the raw registry ID; AIR0 and an absent holder are empty.
     pub fn as_stack(&self) -> Stack {
         match self.holder {
-            Some(h) if h != 0 && self.count != 0 => Stack {
-                item: Some(h),
-                count: self.count,
-                damage: 0,
-                custom_name: crate::inventory::ItemName::EMPTY,
-                repair_cost: 0,
-            },
+            Some(h) if h != 0 && self.count != 0 => Stack::of(h,self.count),
             _ => Stack::EMPTY,
         }
     }
@@ -1107,14 +1101,12 @@ pub trait SlotAccess {
             return Vec::new();
         }
         if !carried.is_empty()
-            && (carried.item != current.item
-                || carried.damage != current.damage
-                || carried.custom_name != current.custom_name
+            && (!carried.same_item(&current)
                 || carried.count + current.count > max_stack_size(current.item.unwrap_or(0)))
         {
             return Vec::new();
         }
-        *carried = stack_with_count(current, carried.count + current.count);
+        *carried = stack_with_count(current.clone(), carried.count + current.count);
         self.set(menu_slot, Stack::EMPTY);
         vec![menu_slot]
     }
@@ -1154,10 +1146,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         }
         let t = view.get(*target);
         if t.is_empty()
-            || t.item != Some(item)
-            || t.damage != stack.damage
-            || t.custom_name != stack.custom_name
-            || t.repair_cost != stack.repair_cost
+            || !t.same_item(&stack)
         {
             continue;
         }
@@ -1166,7 +1155,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
             continue;
         }
         let moved = space.min(remaining);
-        view.set(*target, stack_with_count(t, t.count + moved));
+        view.set(*target, stack_with_count(t.clone(), t.count + moved));
         effect.touch(*target);
         remaining -= moved;
     }
@@ -1179,7 +1168,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
             continue;
         }
         let moved = max_stack_size(item).min(remaining);
-        view.set(*target, stack_with_count(stack, moved));
+        view.set(*target, stack_with_count(stack.clone(), moved));
         effect.touch(*target);
         remaining -= moved;
     }
@@ -1208,10 +1197,10 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 // Clicking outside the window drops the cursor stack.
                 if !carried.is_empty() {
                     if click.button == 0 {
-                        effect.dropped.push(*carried);
+                        effect.dropped.push(carried.clone());
                         *carried = Stack::EMPTY;
                     } else {
-                        let one = stack_with_count(*carried, 1);
+                        let one = stack_with_count(carried.clone(), 1);
                         effect.dropped.push(one);
                         carried.count -= 1;
                         if carried.count == 0 {
@@ -1238,9 +1227,9 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     let amount = if click.button == 0 { carried.count } else { 1 };
                     let moved = amount.min(max_stack_size(carried.item.unwrap_or(0)));
                     if moved > 0 {
-                        view.set(slot, stack_with_count(*carried, moved));
+                        view.set(slot, stack_with_count(carried.clone(), moved));
                         effect.touch(slot);
-                        *carried = stack_with_count(*carried, carried.count - moved);
+                        *carried = stack_with_count(carried.clone(), carried.count - moved);
                     }
                 }
             } else if carried.is_empty() {
@@ -1251,14 +1240,12 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     } else {
                         current.count.div_ceil(2)
                     };
-                    *carried = stack_with_count(current, amount);
+                    *carried = stack_with_count(current.clone(), amount);
                     let rest = current.count - amount;
                     view.set(slot, stack_with_count(current, rest));
                     effect.touch(slot);
                 }
-            } else if current.item == carried.item
-                && current.damage == carried.damage
-                && current.custom_name == carried.custom_name
+            } else if current.same_item(carried)
                 && view.may_place(slot, carried)
             {
                 // Same item + components: merge PRIMARY=all / SECONDARY=1.
@@ -1266,16 +1253,16 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 let space = max_stack_size(current.item.unwrap_or(0)).saturating_sub(current.count);
                 let moved = amount.min(space);
                 if moved > 0 {
-                    view.set(slot, stack_with_count(current, current.count + moved));
+                    view.set(slot, stack_with_count(current.clone(), current.count + moved));
                     effect.touch(slot);
-                    *carried = stack_with_count(*carried, carried.count - moved);
+                    *carried = stack_with_count(carried.clone(), carried.count - moved);
                 }
             } else if view.may_place(slot, carried)
                 && view.may_pickup(slot)
                 && carried.count <= max_stack_size(carried.item.unwrap_or(0))
             {
                 // Different item: swap cursor and slot.
-                view.set(slot, *carried);
+                view.set(slot, carried.clone());
                 effect.touch(slot);
                 *carried = current;
             }
@@ -1301,7 +1288,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                         break;
                     }
                     let targets = view.quick_move_targets(from);
-                    let leftover = merge_into(view, &targets, produced, &mut effect);
+                    let leftover = merge_into(view, &targets, produced.clone(), &mut effect);
                     if leftover > 0 {
                         // Vanilla drops the remainder (`player.drop(..., PREDICTED)`).
                         effect.dropped.push(stack_with_count(produced, leftover));
@@ -1315,7 +1302,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 return effect;
             }
             let targets = view.quick_move_targets(from);
-            let leftover = merge_into(view, &targets, stack, &mut effect);
+            let leftover = merge_into(view, &targets, stack.clone(), &mut effect);
             if leftover != stack.count {
                 view.set(
                     from,
@@ -1380,8 +1367,8 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 if view.may_place(from, &source) {
                     let limit = max_stack_size(source.item.unwrap_or(0));
                     if source.count > limit {
-                        view.set(from, stack_with_count(source, limit));
-                        view.set_hotbar_stack(inv_slot, stack_with_count(source, source.count - limit));
+                        view.set(from, stack_with_count(source.clone(), limit));
+                        view.set_hotbar_stack(inv_slot, stack_with_count(source.clone(), source.count - limit));
                     } else {
                         view.set(from, source);
                         view.set_hotbar_stack(inv_slot, Stack::EMPTY);
@@ -1430,13 +1417,13 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             let amount = if click.button == 0 { 1 } else { first.count };
             let amount = amount.min(first.count);
             let rest = first.count - amount;
-            effect.dropped.push(stack_with_count(first, amount));
+            effect.dropped.push(stack_with_count(first.clone(), amount));
             view.set(
                 slot,
                 if rest == 0 {
                     Stack::EMPTY
                 } else {
-                    stack_with_count(first, rest)
+                    stack_with_count(first.clone(), rest)
                 },
             );
             effect.touch(slot);
@@ -1445,9 +1432,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 for _ in 0..DEFAULT_MAX_STACK_SIZE {
                     let again = view.get(slot);
                     if again.is_empty()
-                        || again.item != first.item
-                        || again.damage != first.damage
-                        || again.custom_name != first.custom_name
+                        || !again.same_item(&first)
                     {
                         break;
                     }
@@ -1467,7 +1452,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 return effect;
             }
             // `AbstractContainerMenu`: `slot.getItem().copyWithCount(getMaxStackSize())`.
-            *carried = stack_with_count(current, max_stack_size(current.item.unwrap_or(0)));
+            *carried = stack_with_count(current.clone(), max_stack_size(current.item.unwrap_or(0)));
         }
         INPUT_PICKUP_ALL => {
             if !(0..=1).contains(&click.button) || click.slot < 0 || carried.is_empty() {
@@ -1490,9 +1475,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     }
                     let stack = view.get(*slot);
                     if stack.is_empty()
-                        || stack.item != carried.item
-                        || stack.damage != carried.damage
-                        || stack.custom_name != carried.custom_name
+                        || !stack.same_item(carried)
                     {
                         continue;
                     }
@@ -1584,8 +1567,8 @@ impl SlotAccess for AnvilMenuView<'_> {
 
     fn get(&self, menu_slot: i16) -> Stack {
         match menu_slot {
-            0 | 1 => self.inputs[menu_slot as usize],
-            ANVIL_RESULT_SLOT => self.result,
+            0 | 1 => self.inputs[menu_slot as usize].clone(),
+            ANVIL_RESULT_SLOT => self.result.clone(),
             _ => MenuKind::Anvil
                 .player_inventory_slot(menu_slot)
                 .map(|slot| self.inventory.slot(slot))
@@ -1691,7 +1674,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                 return effect;
             }
             let current = view.get(slot);
-            let same_item = current.item == carried.item && current.damage == carried.damage;
+            let same_item = current.same_item(carried);
             // `canItemQuickReplace(slot, carried, true)`.
             let replaceable = current.is_empty()
                 || (same_item
@@ -1715,7 +1698,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                     single.input = INPUT_PICKUP;
                     effect = apply_click_effect(view, carried, &single);
                 } else {
-                    let source = *carried;
+                    let source = carried.clone();
                     let Some(item) = source.item else {
                         drag.reset();
                         return effect;
@@ -1731,9 +1714,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                     for slot in slots {
                         let current = view.get(slot);
                         let same_item =
-                            current.item == source.item
-                                && current.damage == source.damage
-                                && current.custom_name == source.custom_name;
+                            current.same_item(&source);
                         if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
                             continue;
                         }
@@ -1749,10 +1730,10 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                             continue;
                         }
                         remaining = remaining.saturating_sub(new_count - current.count);
-                        view.set(slot, stack_with_count(source, new_count));
+                        view.set(slot, stack_with_count(source.clone(), new_count));
                         effect.touch(slot);
                     }
-                    *carried = stack_with_count(*carried, remaining);
+                    *carried = stack_with_count(carried.clone(), remaining);
                 }
             }
             drag.reset();
@@ -2374,20 +2355,32 @@ mod tests {
     }
 
     #[test]
+    fn owned_components_repair_cost_difference_swaps_instead_of_merging() {
+        let kind=MenuKind::Chest;let (mut container,mut inv)=chest_view(kind);
+        let item=crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let mut original=Stack::of(item,2);original.set_repair_cost(5);
+        let mut carried=Stack::of(item,3);carried.set_repair_cost(7);
+        let incoming=carried.clone();inv.set_slot(9,original.clone());
+        click(kind,&mut container,&mut inv,&mut carried,&pickup(27,0,INPUT_PICKUP));
+        assert_eq!(inv.slot(9),incoming,"different component maps cannot merge");
+        assert_eq!(carried,original,"swap preserves both component maps and counts");
+    }
+
+    #[test]
     fn custom_name_survives_cursor_place_split_and_merge() {
         let kind = MenuKind::Chest;
         let (mut container, mut inv) = chest_view(kind);
         let item = crate::items::item_registry().id_of("stone").unwrap() as u32;
         let name = crate::inventory::ItemName::from_anvil_request("Relic").unwrap();
         let mut carried = Stack::of(item, 4);
-        carried.custom_name = name;
+        carried.set_custom_name(name);
 
         // A right click places one named item and keeps the same name on cursor.
         click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 1, INPUT_PICKUP));
         assert_eq!(inv.slot(9).count, 1);
-        assert_eq!(inv.slot(9).custom_name, name);
+        assert_eq!(inv.slot(9).custom_name(), name);
         assert_eq!(carried.count, 3);
-        assert_eq!(carried.custom_name, name);
+        assert_eq!(carried.custom_name(), name);
 
         // Matching custom names merge; taking half preserves the name on both.
         click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 0, INPUT_PICKUP));
@@ -2395,15 +2388,15 @@ mod tests {
         assert!(carried.is_empty());
         click(kind, &mut container, &mut inv, &mut carried, &pickup(27, 1, INPUT_PICKUP));
         assert_eq!(inv.slot(9).count, 2);
-        assert_eq!(inv.slot(9).custom_name, name);
+        assert_eq!(inv.slot(9).custom_name(), name);
         assert_eq!(carried.count, 2);
-        assert_eq!(carried.custom_name, name);
+        assert_eq!(carried.custom_name(), name);
 
         // Same item with a different component set swaps instead of merging.
         inv.set_slot(10, Stack::of(item, 2));
         click(kind, &mut container, &mut inv, &mut carried, &pickup(28, 0, INPUT_PICKUP));
         assert_eq!(inv.slot(10).count, 2);
-        assert_eq!(inv.slot(10).custom_name, name);
+        assert_eq!(inv.slot(10).custom_name(), name);
         assert_eq!(carried, Stack::of(item, 2));
     }
 
@@ -2547,7 +2540,7 @@ mod tests {
     fn invalid_legacy_component_values_cannot_match_hashless_predictions() {
         for (damage, repair) in [(u32::MAX, 0), (0, -1)] {
             let mut stack = Stack::of(1, 1);
-            stack.damage = damage; stack.repair_cost = repair;
+            stack.set_damage(damage); stack.set_repair_cost(repair);
             let predicted = HashedStack::from_stack(&stack);
             assert_eq!(expected_component_hashes(&stack), Err(component_core::Error::Invalid));
             assert!(!hashed_stack_matches(&stack, &predicted));
@@ -2579,7 +2572,7 @@ mod tests {
         // REPAIR_COST is a persistent NON_NEGATIVE_INT whose network codec is
         // VAR_INT; HashOps therefore shares the TAG_INT CRC32C with DAMAGE.
         let mut repaired = Stack::of(4, 4);
-        repaired.repair_cost = 300;
+        repaired.set_repair_cost(300);
         let mut repair_hash = HashedStack::from_stack(&repaired);
         repair_hash.added.push((
             crate::inventory::COMPONENT_REPAIR_COST,
@@ -2590,7 +2583,7 @@ mod tests {
         repair_hash.added[0].1 ^= 1;
         assert!(!hashed_stack_matches(&repaired, &repair_hash));
         let mut named = repaired;
-        named.custom_name = crate::inventory::ItemName::from_anvil_request("Named 汉字😀").unwrap();
+        named.set_custom_name(crate::inventory::ItemName::from_anvil_request("Named 汉字😀").unwrap());
         let (added, removed) = expected_component_hashes(&named).unwrap();
         let mut named_hash = HashedStack { holder: named.item, count: named.count, added, removed };
         assert!(hashed_stack_supported(&named_hash));
@@ -2634,8 +2627,8 @@ mod official_hashed_stack_tests {
             }
             if ["plain","damage_only","repair_only"].contains(&name) {
                 let mut actual=Stack::of(id,1);
-                if name=="damage_only" {actual.damage=120;}
-                if name=="repair_only" {actual.repair_cost=300;}
+                if name=="damage_only" {actual.set_damage(120);}
+                if name=="repair_only" {actual.set_repair_cost(300);}
                 assert!(hashed_stack_matches(&actual,&click.carried_hashed),"official {name} hash mismatch");
             }
         }
@@ -2693,11 +2686,11 @@ mod shared_hashops_tests {
             let mut off = 0;
             let stack = component_core::read_stack(&wire, &mut off, 1658).unwrap();
             for (id, value) in stack.patch.added {
-                let actual = match value {
-                    Value::Int(value) => Some(hash_ops::int(value)),
+                let actual = match value.as_ref() {
+                    Value::Int(value) => Some(hash_ops::int(*value)),
                     Value::Unit => Some(hash_ops::map(&[])),
                     Value::Rarity(value) => Some(hash_ops::string(
-                        &["common", "uncommon", "rare", "epic"][value as usize].encode_utf16().collect::<Vec<_>>()
+                        &["common", "uncommon", "rare", "epic"][*value as usize].encode_utf16().collect::<Vec<_>>()
                     )),
                     Value::CustomData(tag) => Some(hash_ops::nbt(&tag).unwrap()),
                     Value::Component(Tag::String(units)) => Some(hash_ops::string(&units)),

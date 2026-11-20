@@ -231,18 +231,18 @@ pub fn player_data_to_nbt(player: &StoredPlayer) -> Compound {
         entry.put_byte("Slot", slot as i8);
         entry.put_string("id", &format!("minecraft:{name}"));
         entry.put_int("count", stack.count as i32);
-        if stack.damage > 0 || !stack.custom_name.is_empty() || stack.repair_cost != 0 {
+        if stack.damage() > 0 || !stack.custom_name().is_empty() || stack.repair_cost() != 0 {
             // `DataComponentPatch.CODEC` is a dispatched map keyed by the
             // component id (`"!"`-prefixed entries are removals).
             let mut components = Compound::new();
-            if stack.damage > 0 {
-                components.put_int("minecraft:damage", stack.damage as i32);
+            if stack.damage() > 0 {
+                components.put_int("minecraft:damage", stack.damage() as i32);
             }
-            if !stack.custom_name.is_empty() {
-                components.put_string("minecraft:custom_name", stack.custom_name.as_str());
+            if !stack.custom_name().is_empty() {
+                components.put_string("minecraft:custom_name", stack.custom_name().as_str());
             }
-            if stack.repair_cost != 0 {
-                components.put_int("minecraft:repair_cost", stack.repair_cost);
+            if stack.repair_cost() != 0 {
+                components.put_int("minecraft:repair_cost", stack.repair_cost());
             }
             entry.put_compound("components", components);
         }
@@ -402,8 +402,8 @@ pub fn player_data_from_nbt(root: &Compound) -> StoredPlayer {
                 _ => (0, crate::inventory::ItemName::EMPTY, 0),
             };
             let mut stack = crate::inventory::Stack::damaged(item as u32, count, damage);
-            stack.custom_name = custom_name;
-            stack.repair_cost = repair_cost;
+            stack.set_custom_name(custom_name);
+            stack.set_repair_cost(repair_cost);
             entries.push((slot, stack));
         }
     }
@@ -1543,16 +1543,15 @@ mod tests {
                 "armor slot {slot} survives the NBT roundtrip with damage"
             );
         }
-        assert_eq!(back.inventory.slot(38).damage, 250, "durability preserved");
+        assert_eq!(back.inventory.slot(38).damage(), 250, "durability preserved");
     }
 
     #[test]
     fn player_data_round_trips_anvil_name_and_repair_cost_components() {
         let mut inv = inventory_with(&[(0, item("iron_sword"), 1, 37)], 0);
         let mut named = inv.slot(0);
-        named.custom_name =
-            crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
-        named.repair_cost = 5;
+        named.set_custom_name(crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap());
+        named.set_repair_cost(5);
         inv.set_slot(0, named);
         let root = player_data_to_nbt(&stored(inv.clone()));
         let Some(Tag::List(entries)) = root.get("Inventory") else {
@@ -1571,9 +1570,9 @@ mod tests {
         assert!(matches!(components.get("minecraft:repair_cost"), Some(Tag::Int(5))));
         let back = player_data_from_nbt(&root);
         assert_eq!(back.inventory.entries(), inv.entries());
-        assert_eq!(back.inventory.slot(0).damage, 37);
-        assert_eq!(back.inventory.slot(0).custom_name.as_str(), "Excalibur");
-        assert_eq!(back.inventory.slot(0).repair_cost, 5);
+        assert_eq!(back.inventory.slot(0).damage(), 37);
+        assert_eq!(back.inventory.slot(0).custom_name().as_str(), "Excalibur");
+        assert_eq!(back.inventory.slot(0).repair_cost(), 5);
     }
 
     #[test]

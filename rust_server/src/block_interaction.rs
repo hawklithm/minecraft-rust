@@ -1408,7 +1408,7 @@ impl BlockWorld {
                 (36..=39).map(|i| inv.slot(i)).collect();
             let broken = crate::armor_data::hurt_armor(&mut equipped, amount);
             for (index, stack) in equipped.iter().enumerate() {
-                inv.set_slot(36 + index, *stack);
+                inv.set_slot(36 + index, stack.clone());
             }
             if !broken.is_empty() {
                 inv.dirty = true;
@@ -1771,8 +1771,8 @@ impl BlockWorld {
         let (state_id, updates, carried, dropped, applied, stale_state) = {
             let menu = self.crafting.entry(key).or_default();
             let inv = self.inventories.entry(key).or_default();
-            let mut carried = menu.carried;
-            let result_before = menu.result;
+            let mut carried = menu.carried.clone();
+            let result_before = menu.result.clone();
             let mut drag = std::mem::take(&mut menu.quick_craft);
             let effect = {
                 let mut view = CraftingMenuView {
@@ -1802,7 +1802,7 @@ impl BlockWorld {
                     updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
                 }
             }
-            menu.carried = carried;
+            menu.carried = carried.clone();
             let applied = !changed.is_empty() || !effect.dropped.is_empty();
             // `incrementStateId` only advances when something is broadcast; a
             // no-op click must not invalidate the client's state id.
@@ -1870,8 +1870,8 @@ impl BlockWorld {
         let (new_state, updates, carried, dropped, applied) = {
             let rt = self.workbenches.entry(key).or_default();
             let inv = self.inventories.entry(key).or_default();
-            let result_before = rt.result;
-            let mut carried = rt.carried;
+            let result_before = rt.result.clone();
+            let mut carried = rt.carried.clone();
             let mut drag = std::mem::take(&mut rt.quick_craft);
             let effect = {
                 let mut view = CraftingMenuView {
@@ -1901,7 +1901,7 @@ impl BlockWorld {
                     updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
                 }
             }
-            rt.carried = carried;
+            rt.carried = carried.clone();
             let applied = !changed.is_empty() || !effect.dropped.is_empty();
             let state = if applied {
                 inv.dirty = true;
@@ -1962,8 +1962,8 @@ impl BlockWorld {
         let (new_state, updates, carried, dropped, applied) = {
             let rt = self.stonecutters.entry(key).or_default();
             let inv = self.inventories.entry(key).or_default();
-            let result_before = rt.result;
-            let mut carried = rt.carried;
+            let result_before = rt.result.clone();
+            let mut carried = rt.carried.clone();
             let mut drag = std::mem::take(&mut rt.quick_craft);
             let effect = {
                 let mut view = StonecutterMenuView { rt, inv };
@@ -1983,7 +1983,7 @@ impl BlockWorld {
                     updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
                 }
             }
-            rt.carried = carried;
+            rt.carried = carried.clone();
             let applied = !changed.is_empty() || !effect.dropped.is_empty();
             if applied {
                 inv.dirty = true;
@@ -2030,7 +2030,7 @@ impl BlockWorld {
         if !rt.select(index) {
             return None;
         }
-        Some((rt.result, rt.input))
+        Some((rt.result.clone(), rt.input.clone()))
     }
 
     /// R04.2: apply one click to the open `FurnaceMenu`.
@@ -2047,7 +2047,7 @@ impl BlockWorld {
             (
                 menu.container_id,
                 menu.state_id,
-                menu.carried,
+                menu.carried.clone(),
                 menu.quick_craft.clone(),
                 crate::furnace::FurnaceKey::new(menu.pos),
                 menu.kind,
@@ -2066,7 +2066,7 @@ impl BlockWorld {
         let output_before = self
             .furnaces
             .get(&fkey)
-            .map(|f| f.output)
+            .map(|f| f.output.clone())
             .unwrap_or(crate::inventory::Stack::EMPTY);
         let (updates, dropped, applied) = {
             // R04.2c: the stove is a world block entity at `menu.pos`. Two
@@ -2097,7 +2097,7 @@ impl BlockWorld {
             self.furnaces_dirty = true;
         }
         if let Some(menu) = self.menus.get_mut(&key) {
-            menu.carried = carried;
+            menu.carried = carried.clone();
             menu.quick_craft = drag;
             if applied {
                 menu.state_id = (menu.state_id + 1) & 0x7fff;
@@ -2111,7 +2111,7 @@ impl BlockWorld {
         let output_after = self
             .furnaces
             .get(&fkey)
-            .map(|f| f.output)
+            .map(|f| f.output.clone())
             .unwrap_or(crate::inventory::Stack::EMPTY);
         let mut awarded_recipes = Vec::new();
         if output_after.count < output_before.count || output_after.item != output_before.item {
@@ -2206,7 +2206,7 @@ impl BlockWorld {
             vec![crate::inventory::Stack::EMPTY; crate::containers::PLAYER_MENU_SLOTS as usize];
         stacks[crate::containers::PLAYER_RESULT_SLOT as usize] = menu.result;
         for (i, stack) in menu.grid.iter().enumerate() {
-            stacks[crate::containers::PLAYER_CRAFT_SLOT_START as usize + i] = *stack;
+            stacks[crate::containers::PLAYER_CRAFT_SLOT_START as usize + i] = stack.clone();
         }
         for slot in 0..crate::containers::PLAYER_MENU_SLOTS {
             if let Some(inv_slot) = crate::containers::player_menu_inventory_slot(slot) {
@@ -2866,8 +2866,9 @@ impl BlockWorld {
         if max == 0 {
             return None; // not a damageable item
         }
-        let damage = stack.damage.saturating_add(amount).min(max);
-        inv.set_slot(selected, crate::inventory::Stack::damaged(item, stack.count, damage));
+        let damage = stack.damage().saturating_add(amount).min(max);
+        let mut damaged=stack.clone();damaged.set_damage(damage);
+        inv.set_slot(selected,damaged);
         inv.bump_state();
         if damage >= max {
             // the slot ends up
@@ -3165,16 +3166,14 @@ impl BlockWorld {
         if item == addition_item {
             // AnvilMenu#createResult: remaining durability of both items plus
             // the 12% repair bonus, then convert back to damage.
-            let remaining_input = max_damage.saturating_sub(inputs[0].damage);
-            let remaining_addition = max_damage.saturating_sub(inputs[1].damage);
+            let remaining_input = max_damage.saturating_sub(inputs[0].damage());
+            let remaining_addition = max_damage.saturating_sub(inputs[1].damage());
             let remaining = remaining_input + remaining_addition + (max_damage * 12 / 100);
             let result_damage = max_damage.saturating_sub(remaining);
-            if result_damage >= inputs[0].damage {
+            if result_damage >= inputs[0].damage() {
                 return (crate::inventory::Stack::EMPTY, 0, 0);
             }
-            let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
-            result.custom_name = inputs[0].custom_name;
-            result.repair_cost = inputs[0].repair_cost;
+            let mut result=inputs[0].clone();result.count=1;result.set_damage(result_damage);
             return (result, 2, 0);
         }
 
@@ -3194,7 +3193,7 @@ impl BlockWorld {
         // AnvilMenu#createResult repairs at most one quarter of max durability
         // per material and counts each consumed item as one cost level.
         let repair_per_item = max_damage / 4;
-        let mut result_damage = inputs[0].damage;
+        let mut result_damage = inputs[0].damage();
         let mut repair_amount = result_damage.min(repair_per_item);
         let mut material_count = 0;
         let mut cost = 0;
@@ -3207,9 +3206,7 @@ impl BlockWorld {
         if material_count == 0 {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
-        let mut result = crate::inventory::Stack::damaged(item, 1, result_damage);
-        result.custom_name = inputs[0].custom_name;
-        result.repair_cost = inputs[0].repair_cost;
+        let mut result=inputs[0].clone();result.count=1;result.set_damage(result_damage);
         (result, cost, material_count)
     }
 
@@ -3220,12 +3217,12 @@ impl BlockWorld {
         inputs: [crate::inventory::Stack; 2],
         requested_name: Option<crate::inventory::ItemName>,
     ) -> (crate::inventory::Stack, u16, u32) {
-        let (mut result, operation_cost, material_count) = Self::anvil_repair_preview(inputs);
+        let (mut result, operation_cost, material_count) = Self::anvil_repair_preview(inputs.clone());
         if result.is_empty() {
             if requested_name.is_none() || inputs[0].is_empty() || !inputs[1].is_empty() {
                 return (crate::inventory::Stack::EMPTY, 0, 0);
             }
-            result = inputs[0];
+            result = inputs[0].clone();
         }
         let mut naming_cost = 0u64;
         if let Some(name) = requested_name {
@@ -3234,8 +3231,8 @@ impl BlockWorld {
             } else {
                 name
             };
-            if next_name != inputs[0].custom_name {
-                result.custom_name = next_name;
+            if next_name != inputs[0].custom_name() {
+                result.set_custom_name(next_name);
                 naming_cost = 1;
             }
         }
@@ -3245,8 +3242,8 @@ impl BlockWorld {
         if price == 0 {
             return (crate::inventory::Stack::EMPTY, 0, 0);
         }
-        let tax = i64::from(inputs[0].repair_cost.max(0))
-            + i64::from(inputs[1].repair_cost.max(0));
+        let tax = i64::from(inputs[0].repair_cost().max(0))
+            + i64::from(inputs[1].repair_cost().max(0));
         let mut final_cost = tax.saturating_add(price as i64).min(i32::MAX as i64);
         let only_renaming = naming_cost > 0 && naming_cost == price;
         if only_renaming && final_cost >= 40 {
@@ -3260,11 +3257,11 @@ impl BlockWorld {
             return (crate::inventory::Stack::EMPTY, final_cost as u16, 0);
         }
 
-        let mut base_cost = inputs[0].repair_cost.max(inputs[1].repair_cost).max(0);
+        let mut base_cost = inputs[0].repair_cost().max(inputs[1].repair_cost()).max(0);
         if !only_renaming {
             base_cost = (i64::from(base_cost) * 2 + 1).min(i32::MAX as i64) as i32;
         }
-        result.repair_cost = base_cost;
+        result.set_repair_cost(base_cost);
         (result, final_cost as u16, material_count)
     }
 
@@ -3313,21 +3310,21 @@ impl BlockWorld {
         let inputs = self
             .anvil_sessions
             .get(&key)
-            .copied()
+            .cloned()
             .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
         let previous_name = self.anvil_item_names.get(&key).copied().flatten();
         let (previous_result, previous_cost, _) =
-            Self::anvil_result_preview(inputs, previous_name);
+            Self::anvil_result_preview(inputs.clone(), previous_name);
         self.anvil_item_names.insert(key, Some(name));
         let (result, cost, _) = Self::anvil_result_preview(inputs, Some(name));
-        if (result, cost) == (previous_result, previous_cost) {
+        if (result.clone(), cost) == (previous_result, previous_cost) {
             return None;
         }
         let menu = self.menus.get_mut(&key)?;
         let state_id = menu.increment_state_id();
         if let Some(slots) = menu.last_synced_slots.as_mut() {
             if let Some(slot) = slots.get_mut(crate::containers::ANVIL_RESULT_SLOT as usize) {
-                *slot = result;
+                *slot = result.clone();
             }
         }
         Some((menu.container_id, state_id, result, cost))
@@ -3342,7 +3339,7 @@ impl BlockWorld {
         let inputs = self
             .anvil_sessions
             .get(&key)
-            .copied()
+            .cloned()
             .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
         let requested_name = self.anvil_item_names.get(&key).copied().flatten();
         Some(Self::anvil_result_preview(inputs, requested_name).1)
@@ -3448,7 +3445,7 @@ impl BlockWorld {
     pub fn menu_content_payload(&mut self, key: u64) -> Option<Vec<u8>> {
         let (kind, pos, container_id, state_id, carried) = {
             let menu = self.menus.get(&key)?;
-            (menu.kind, menu.pos, menu.container_id, menu.state_id, menu.carried)
+            (menu.kind, menu.pos, menu.container_id, menu.state_id, menu.carried.clone())
         };
         // E136: the merchant window reads the villager's `MerchantContainer`
         // (there is no block entity behind it). R04.1: the crafting table reads
@@ -3463,7 +3460,7 @@ impl BlockWorld {
             let inputs = self
                 .anvil_sessions
                 .get(&key)
-                .copied()
+                .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             vec![
                 crate::block_entities::ItemStack {
@@ -3535,11 +3532,11 @@ impl BlockWorld {
             let inputs = self
                 .anvil_sessions
                 .get(&key)
-                .copied()
+                .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             let mut stacks = Vec::with_capacity(kind.total_slots());
-            stacks.extend(inputs);
+            stacks.extend(inputs.clone());
             stacks.push(Self::anvil_result_preview(inputs, requested_name).0); // derived RESULT
             for menu_slot in crate::containers::ANVIL_SLOTS as i16
                 ..crate::containers::ANVIL_SLOTS as i16 + 36
@@ -3609,10 +3606,10 @@ impl BlockWorld {
         let current = crate::containers::menu_content(kind, &container, &inv);
         let changed: Vec<(i16, crate::inventory::Stack)> = current
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .filter_map(|(slot, stack)| {
-                (previous.get(slot).copied() != Some(stack)).then_some((slot as i16, stack))
+                (previous.get(slot) != Some(&stack)).then_some((slot as i16, stack))
             })
             .collect();
         if changed.is_empty() {
@@ -3626,7 +3623,7 @@ impl BlockWorld {
                 updates.push((container_id, state_id, slot, stack));
             }
             menu.last_synced_slots = Some(current);
-            menu.last_synced_carried = Some(menu.carried);
+            menu.last_synced_carried = Some(menu.carried.clone());
         }
         updates
     }
@@ -3694,11 +3691,11 @@ impl BlockWorld {
             let inputs = self
                 .anvil_sessions
                 .get(&key)
-                .copied()
+                .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             let (result, cost, repair_material_count) =
-                Self::anvil_result_preview(inputs, requested_name);
+                Self::anvil_result_preview(inputs.clone(), requested_name);
             let creative = self.player_has_infinite_materials(key);
             let can_take = click.input == crate::containers::INPUT_PICKUP
                 && matches!(click.button, 0 | 1)
@@ -3739,11 +3736,11 @@ impl BlockWorld {
                 let remaining_inputs = self
                     .anvil_sessions
                     .get(&key)
-                    .copied()
+                    .cloned()
                     .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
                 vec![
-                    (crate::containers::ANVIL_INPUT_SLOT, remaining_inputs[0]),
-                    (crate::containers::ANVIL_ADDITIONAL_SLOT, remaining_inputs[1]),
+                    (crate::containers::ANVIL_INPUT_SLOT, remaining_inputs[0].clone()),
+                    (crate::containers::ANVIL_ADDITIONAL_SLOT, remaining_inputs[1].clone()),
                     (crate::containers::ANVIL_RESULT_SLOT, crate::inventory::Stack::EMPTY),
                 ]
             } else {
@@ -3778,7 +3775,7 @@ impl BlockWorld {
             let inputs = self
                 .anvil_sessions
                 .get(&key)
-                .copied()
+                .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             Self::anvil_result_preview(inputs, requested_name).0
@@ -3796,7 +3793,7 @@ impl BlockWorld {
                     .or_insert([crate::inventory::Stack::EMPTY; 2]);
                 let mut view = crate::containers::AnvilMenuView {
                     inputs,
-                    result: anvil_result_before,
+                    result: anvil_result_before.clone(),
                     inventory: &mut inv,
                 };
                 crate::containers::apply_click_with_drag(
@@ -3831,7 +3828,7 @@ impl BlockWorld {
             } else {
                 menu.increment_state_id()
             };
-            (effect.changed, menu.carried, state_id, effect.dropped)
+            (effect.changed, menu.carried.clone(), state_id, effect.dropped)
         };
         if merchant {
             self.merchant_slots.insert(villager, slots.clone());
@@ -3864,7 +3861,7 @@ impl BlockWorld {
             let inputs = self
                 .anvil_sessions
                 .get(&key)
-                .copied()
+                .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             let requested_name = self.anvil_item_names.get(&key).copied().flatten();
             let anvil_result_after = Self::anvil_result_preview(inputs, requested_name).0;
@@ -3884,10 +3881,10 @@ impl BlockWorld {
                     {
                         self.anvil_sessions
                             .get(&key)
-                            .map(|inputs| inputs[slot as usize])
+                            .map(|inputs| inputs[slot as usize].clone())
                             .unwrap_or(crate::inventory::Stack::EMPTY)
                     } else if slot == crate::containers::ANVIL_RESULT_SLOT {
-                        anvil_result_after
+                        anvil_result_after.clone()
                     } else {
                         crate::containers::read_menu_slot(kind, &slots, inv, slot)
                     };
@@ -3929,7 +3926,7 @@ impl BlockWorld {
         if !menu.carried.is_empty() {
             if let Some(item) = menu.carried.item {
                 if let (Some(inv), Some(_)) = (self.inventories.get_mut(&key), Some(menu.carried.count)) {
-                    let leftover = inv.add_stack(menu.carried);
+                    let leftover = inv.add_stack(menu.carried.clone());
                     if leftover > 0 {
                         let id = self.take_entity_id();
                         self.dropped_items.insert(
@@ -4029,7 +4026,7 @@ impl BlockWorld {
                 let leftover = self
                     .inventories
                     .get_mut(&key)
-                    .map(|inv| inv.add_stack(stack))
+                    .map(|inv| inv.add_stack(stack.clone()))
                     .unwrap_or(stack.count);
                 if leftover > 0 {
                     let id = self.take_entity_id();
@@ -6869,7 +6866,7 @@ mod tests {
         assert_eq!(total(&world), before, "no item may be created or destroyed");
         let (menu_state, menu_carried) = {
             let menu = world.open_menu(key).unwrap();
-            (menu.state_id, menu.carried)
+            (menu.state_id, menu.carried.clone())
         };
         assert_eq!(menu_carried, crate::inventory::Stack::EMPTY);
         assert_eq!(world.block_entities.slots_of(pos).unwrap()[0].count, 20);
@@ -8406,13 +8403,13 @@ mod tests {
         world.hurt_player(key, 8.0, &source).expect("damage applied");
         let stack = world.inventories[&key].slot(38);
         assert_eq!(stack.item, Some(chest), "chestplate survives one hit");
-        assert_eq!(stack.damage, 2, "max(1, floor(8/4)) = 2 durability");
+        assert_eq!(stack.damage(), 2, "max(1, floor(8/4)) = 2 durability");
 
         // A bypassing source leaves durability unchanged (use a higher damage
         // so the cooldown window accepts it).
         let generic = crate::damage::DamageSource::generic(None);
         world.hurt_player(key, 20.0, &generic).expect("damage applied");
-        assert_eq!(world.inventories[&key].slot(38).damage, 2, "generic bypasses armor");
+        assert_eq!(world.inventories[&key].slot(38).damage(), 2, "generic bypasses armor");
     }
 
     #[test]
@@ -8529,7 +8526,7 @@ mod tests {
         let first = pickup(&world, p1, 30); // hotbar slot 0, after 3 anvil slots
         world.click_menu(p1, &first).expect("inventory click");
         let forged_result_placement = pickup(&world, p1, crate::containers::ANVIL_RESULT_SLOT);
-        let before = world.open_menu(p1).unwrap().carried;
+        let before = world.open_menu(p1).unwrap().carried.clone();
         world.click_menu(p1, &forged_result_placement).expect("result click");
         assert_eq!(world.open_menu(p1).unwrap().carried, before,
             "the derived result slot cannot accept a client-held stack");
@@ -8574,7 +8571,7 @@ mod tests {
         let pos: Pos = (48, 64, 16);
         let pickaxe = pm_item("diamond_pickaxe");
         let damaged = crate::inventory::Stack::damaged(pickaxe, 1, 137);
-        world.join_inventory(key).set_slot(0, damaged);
+        world.join_inventory(key).set_slot(0, damaged.clone());
         world.open_container(key, pos, crate::containers::MenuKind::Anvil);
 
         let take_from_inventory = pickup(&world, key, 30);
@@ -8608,12 +8605,12 @@ mod tests {
     fn r043a2_anvil_blank_name_follows_vanilla_removal_rules() {
         let sword = pm_item("iron_sword");
         let mut named = crate::inventory::Stack::of(sword, 1);
-        named.custom_name = crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
+        named.set_custom_name(crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap());
         let blank = crate::inventory::ItemName::from_anvil_request("   ").unwrap();
 
         let (renamed, cost, materials) = BlockWorld::anvil_result_preview(
             [named, crate::inventory::Stack::EMPTY], Some(blank));
-        assert_eq!(renamed.custom_name, crate::inventory::ItemName::EMPTY);
+        assert_eq!(renamed.custom_name(), crate::inventory::ItemName::EMPTY);
         assert_eq!(cost, 1);
         assert_eq!(materials, 0);
 
@@ -8627,39 +8624,39 @@ mod tests {
     fn r043a2_anvil_repair_cost_tax_and_output_growth_match_vanilla() {
         let sword = pm_item("diamond_sword");
         let mut input = crate::inventory::Stack::damaged(sword, 1, 1200);
-        input.repair_cost = 2;
+        input.set_repair_cost(2);
         let mut addition = crate::inventory::Stack::of(sword, 1);
-        addition.repair_cost = 3;
+        addition.set_repair_cost(3);
 
         let (repaired, cost, _) =
-            BlockWorld::anvil_result_preview([input, addition], None);
+            BlockWorld::anvil_result_preview([input.clone(), addition.clone()], None);
         assert_eq!(cost, 7, "repair price 2 plus input/addition tax 2+3");
-        assert_eq!(repaired.repair_cost, 7, "max(2, 3) * 2 + 1");
+        assert_eq!(repaired.repair_cost(), 7, "max(2, 3) * 2 + 1");
 
         // A name-only operation adds the input tax to the XP price but does
         // not increase the item's repair cost.
-        input.repair_cost = 38;
+        input.set_repair_cost(38);
         let name = crate::inventory::ItemName::from_anvil_request("Excalibur").unwrap();
         let (renamed, rename_cost, _) =
-            BlockWorld::anvil_result_preview([input, crate::inventory::Stack::EMPTY], Some(name));
+            BlockWorld::anvil_result_preview([input.clone(), crate::inventory::Stack::EMPTY], Some(name));
         assert_eq!(rename_cost, 39);
-        assert_eq!(renamed.repair_cost, 38);
+        assert_eq!(renamed.repair_cost(), 38);
 
         // Java's rename-only exception clamps a displayed cost of 40 to 39;
         // ordinary repair work stays visible at 40 but has no takeable result.
-        input.repair_cost = 39;
+        input.set_repair_cost(39);
         let (renamed, rename_cost, _) =
-            BlockWorld::anvil_result_preview([input, crate::inventory::Stack::EMPTY], Some(name));
+            BlockWorld::anvil_result_preview([input.clone(), crate::inventory::Stack::EMPTY], Some(name));
         assert_eq!(rename_cost, 39);
-        assert_eq!(renamed.repair_cost, 39);
+        assert_eq!(renamed.repair_cost(), 39);
 
-        input.repair_cost = 35;
+        input.set_repair_cost(35);
         let (too_expensive, repair_cost, _) =
-            BlockWorld::anvil_result_preview([input, addition], None);
+            BlockWorld::anvil_result_preview([input.clone(), addition.clone()], None);
         assert!(too_expensive.is_empty());
         assert_eq!(repair_cost, 40, "non-name operations are rejected at 40");
 
-        input.repair_cost = 100_000;
+        input.set_repair_cost(100_000);
         let (_, wrapped_data_slot_cost, _) =
             BlockWorld::anvil_result_preview([input, addition], None);
         assert_eq!(wrapped_data_slot_cost, 100_005u32 as u16,
@@ -8689,7 +8686,7 @@ mod tests {
             stacks.push(crate::inventory::read_stack(&payload, &mut offset).expect("stack"));
         }
         let mut expected = crate::inventory::Stack::of(sword, 1);
-        expected.repair_cost = 1;
+        expected.set_repair_cost(1);
         assert_eq!(stacks[crate::containers::ANVIL_RESULT_SLOT as usize],
             expected,
             "AnvilMenu#createResult combines durability and sets REPAIR_COST");
@@ -8726,7 +8723,7 @@ mod tests {
             carried_hashed: crate::containers::HashedStack::EMPTY,
         };
 
-        let inputs = world.anvil_sessions[&key];
+        let inputs = world.anvil_sessions[&key].clone();
         world.click_menu(key, &click).expect("under-level result click");
         assert_eq!(world.anvil_sessions[&key], inputs, "insufficient levels preserve both inputs");
         assert!(world.open_menu(key).unwrap().carried.is_empty());
@@ -8737,7 +8734,7 @@ mod tests {
         let result = world.click_menu(key, &click).expect("affordable result click");
         assert!(matches!(result, crate::containers::MenuClickResult::Applied { .. }));
         let mut expected = crate::inventory::Stack::of(sword, 1);
-        expected.repair_cost = 1;
+        expected.set_repair_cost(1);
         assert_eq!(world.open_menu(key).unwrap().carried, expected);
         assert_eq!(world.anvil_sessions[&key], [
             crate::inventory::Stack::EMPTY,
@@ -8786,7 +8783,7 @@ mod tests {
         }
 
         let mut expected = crate::inventory::Stack::damaged(sword, 1, 0);
-        expected.repair_cost = 1;
+        expected.set_repair_cost(1);
         assert_eq!(
             stacks[crate::containers::ANVIL_RESULT_SLOT as usize],
             expected,
@@ -8813,7 +8810,7 @@ mod tests {
         };
         world.click_menu(key, &click).expect("take material repair result");
         let mut expected = crate::inventory::Stack::of(sword, 1);
-        expected.repair_cost = 1;
+        expected.set_repair_cost(1);
         assert_eq!(
             world.open_menu(key).unwrap().carried,
             expected
@@ -9761,7 +9758,7 @@ mod e71_tests {
             let stack = break_block(&mut it, &mut w, key, (5, 70, 5));
             assert_eq!(stack.item, Some(item_id("iron_pickaxe")));
             assert_eq!(stack.count, 1);
-            assert_eq!(stack.damage, expected, "one point per block");
+            assert_eq!(stack.damage(), expected, "one point per block");
         }
     }
 
@@ -9817,7 +9814,18 @@ mod e71_tests {
         }
         it.handle_player_action(&mut w, action(Action::StopDestroyBlock, 2));
         assert_eq!(w.block((5, 70, 5)), Some(crate::worldgen::AIR));
-        assert_eq!(w.inventories[&key].slot(0).damage, 2, "sword damagePerBlock = 2");
+        assert_eq!(w.inventories[&key].slot(0).damage(), 2, "sword damagePerBlock = 2");
+    }
+
+    #[test]
+    fn owned_components_tool_damage_preserves_name_and_repair_cost() {
+        let key=33;let mut tool=Stack::damaged(item_id("iron_pickaxe"),1,7);
+        let name=crate::inventory::ItemName::from_anvil_request("Kept name").unwrap();
+        tool.set_custom_name(name);tool.set_repair_cost(9);
+        let mut w=world_with(key,tool.clone());
+        assert_eq!(w.hurt_held_tool(key,2),None);
+        let after=w.inventories[&key].slot(0);
+        tool.set_damage(9);assert_eq!(after,tool,"durability mutation preserves all other components");
     }
 
     #[test]
@@ -9827,10 +9835,10 @@ mod e71_tests {
         let mut it = PlayerInteraction::new();
         it.player_key = Some(key);
         let stack = break_block(&mut it, &mut w, key, (5, 70, 5));
-        assert_eq!(stack.damage, 0);
+        assert_eq!(stack.damage(), 0);
         // `hurt_held_tool` on a MAX_DAMAGE-less item is a no-op.
 // assert_eq!(w.hurt_held_tool(key, 5), None);
-// assert_eq!(w.inventories[&key].slot(0).damage, 0);
+// assert_eq!(w.inventories[&key].slot(0).damage(), 0);
         }
 
     #[test]
@@ -9859,7 +9867,7 @@ mod e71_tests {
         assert!(fx.is_empty());
         let stack = w.inventories[&key].slot(0);
         assert_eq!(stack.count, 1);
-        assert_eq!(stack.damage, 0);
+        assert_eq!(stack.damage(), 0);
     }
 
     // ------------------------------------------------------------------
@@ -10894,9 +10902,9 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
         match menu_slot {
-            crate::furnace::SLOT_INPUT => self.rt.input,
-            crate::furnace::SLOT_FUEL => self.rt.fuel,
-            crate::furnace::SLOT_OUTPUT => self.rt.output,
+            crate::furnace::SLOT_INPUT => self.rt.input.clone(),
+            crate::furnace::SLOT_FUEL => self.rt.fuel.clone(),
+            crate::furnace::SLOT_OUTPUT => self.rt.output.clone(),
             _ => Self::inventory_slot(menu_slot)
                 .map(|i| self.inv.slot(i))
                 .unwrap_or(crate::inventory::Stack::EMPTY),
@@ -11008,8 +11016,8 @@ impl crate::containers::SlotAccess for StonecutterMenuView<'_> {
 
     fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
         match menu_slot {
-            crate::containers::STONECUTTER_INPUT_SLOT => self.rt.input,
-            crate::containers::STONECUTTER_RESULT_SLOT => self.rt.result,
+            crate::containers::STONECUTTER_INPUT_SLOT => self.rt.input.clone(),
+            crate::containers::STONECUTTER_RESULT_SLOT => self.rt.result.clone(),
             _ => Self::inventory_slot(menu_slot)
                 .map(|i| self.inv.slot(i))
                 .unwrap_or(crate::inventory::Stack::EMPTY),

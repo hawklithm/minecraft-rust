@@ -108,7 +108,7 @@ impl Stack {
     /// component (the wire only diffs `DAMAGE`).
     pub fn max_damage(&self) -> u32 {
         if self.patch.removed.contains(&2) { return 0; }
-        if let Some(component_core::Value::Int(value)) = self.patch.added.get(&2) { return *value as u32; }
+        if let Some(component_core::Value::Int(value)) = self.patch.added_value(2) { return *value as u32; }
         crate::item_damage_data::MAX_DAMAGE
             .iter()
             .find(|(id, _)| *id == self.item)
@@ -405,7 +405,7 @@ fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
 }
 fn read_stack_checked(buf: &[u8], off: &mut usize) -> Result<Stack,component_core::Error> {
     let stack = component_core::read_stack(buf,off,1658)?;
-    let damage = match stack.patch.added.get(&COMPONENT_DAMAGE) {
+    let damage = match stack.patch.added_value(COMPONENT_DAMAGE) {
         Some(component_core::Value::Int(value)) => *value as u32, _ => 0,
     };
     Ok(Stack { item: stack.item.unwrap_or(0), count: stack.count, damage, patch: std::sync::Arc::new(stack.patch) })
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(&bytes[..3], &[1, 0x97, 0x08]);
         let mut off = 0;
         let s = read_stack(&bytes, &mut off).expect("decodes");
-        assert_eq!(s, Stack { item: 1047, count: 1, damage: 120, patch: std::sync::Arc::new(component_core::Patch { added: [(3,component_core::Value::Int(120))].into(), removed: Default::default() }) });
+        assert_eq!(s, Stack { item: 1047, count: 1, damage: 120, patch: std::sync::Arc::new(component_core::Patch { added: [(3,std::sync::Arc::new(component_core::Value::Int(120)))].into(), removed: Default::default() }) });
         assert_eq!(off, bytes.len());
         // A plain stack still round-trips.
         let mut off = 0;
@@ -845,7 +845,7 @@ mod tests {
         let mut off = 0;
         let decoded=read_stack(&bytes,&mut off).unwrap();
         assert_eq!((decoded.item,decoded.count),(7,1));
-        assert_eq!(decoded.patch.added.get(&6),Some(&component_core::Value::Component(component_core::Tag::literal("Excalibur"))));
+        assert_eq!(decoded.patch.added_value(6),Some(&component_core::Value::Component(component_core::Tag::literal("Excalibur"))));
         assert_eq!(off, bytes.len());
     }
 
@@ -855,7 +855,7 @@ mod tests {
         let mut off = 0;
         let decoded=read_stack(&bytes,&mut off).unwrap();
         assert_eq!((decoded.item,decoded.count),(7,1));
-        assert_eq!(decoded.patch.added.get(&19),Some(&component_core::Value::Int(300)));
+        assert_eq!(decoded.patch.added_value(19),Some(&component_core::Value::Int(300)));
         assert_eq!(off, bytes.len());
     }
 

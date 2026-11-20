@@ -23,20 +23,20 @@ fn official_stacks_reach_the_active_inventory_decoder() {
         let (cid,sid,slots,carried)=inventory::decode_set_content_checked(&content).unwrap();
         state.apply_content(cid,sid,slots,carried);assert_eq!(state.player[0],Some(stack.clone()));
         match row["name"].as_str().unwrap() {
-            "legacy" => assert_eq!(stack.patch.added.get(&6),Some(&Value::Component(Tag::literal("Rope\0😀")))),
-            "lore" => assert!(matches!(stack.patch.added.get(&11),Some(Value::Lore(v)) if v.len()==2)),
-            "custom_data" => assert!(matches!(stack.patch.added.get(&0),Some(Value::CustomData(Tag::Compound(_))))),
-            "enchantment" => assert!(matches!(stack.patch.added.get(&13),Some(Value::Enchantments(v)) if v.len()==1 && v.values().copied().next()==Some(5))),
-            "potion" => assert!(matches!(stack.patch.added.get(&53),Some(Value::Potion(p)) if p.potion.is_some())),
+            "legacy" => assert_eq!(stack.patch.added_value(6),Some(&Value::Component(Tag::literal("Rope\0😀")))),
+            "lore" => assert!(matches!(stack.patch.added_value(11),Some(Value::Lore(v)) if v.len()==2)),
+            "custom_data" => assert!(matches!(stack.patch.added_value(0),Some(Value::CustomData(Tag::Compound(_))))),
+            "enchantment" => assert!(matches!(stack.patch.added_value(13),Some(Value::Enchantments(v)) if v.len()==1 && v.values().copied().next()==Some(5))),
+            "potion" => assert!(matches!(stack.patch.added_value(53),Some(Value::Potion(p)) if p.potion.is_some())),
             "potion_custom" => {
-                let Some(Value::Potion(p))=stack.patch.added.get(&53) else { panic!("missing custom potion"); };
+                let Some(Value::Potion(p))=stack.patch.added_value(53) else { panic!("missing custom potion"); };
                 assert_eq!(p.color,Some(16711935));assert_eq!(p.name.as_deref(),Some("E234药😀"));
                 assert_eq!(p.effects.len(),1);assert_eq!(p.effects[0].0,0);
                 assert_eq!(p.effects[0].1.amplifier,1);assert_eq!(p.effects[0].1.duration,200);
             },
             "max_damage" => {assert_eq!(stack.max_damage(),123);assert_eq!(stack.damage,7);},
-            "item_name" => {assert!(matches!(stack.patch.added.get(&component_core::component_ids::ITEM_NAME),Some(Value::Component(Tag::Compound(_)))));},
-            "stored_enchantment" => {assert!(matches!(stack.patch.added.get(&45),Some(Value::Enchantments(v)) if v.values().copied().next()==Some(4)));},
+            "item_name" => {assert!(matches!(stack.patch.added_value(component_core::component_ids::ITEM_NAME),Some(Value::Component(Tag::Compound(_)))));},
+            "stored_enchantment" => {assert!(matches!(stack.patch.added_value(45),Some(Value::Enchantments(v)) if v.values().copied().next()==Some(4)));},
             "removed" => assert_eq!(stack.patch.removed,[3,19].into()),
             _=>{},
         }
@@ -84,9 +84,9 @@ fn official_item_and_reference_ids_are_not_shifted() {
         let mut packet=vec![0,0,0,36];packet.extend_from_slice(&wire);
         let stack=inventory::decode_set_slot_checked(&packet).unwrap().3.unwrap();
         assert_eq!(stack.item,row["item_id"].as_u64().unwrap() as u32);
-        if let Some(Value::Enchantments(map))=stack.patch.added.get(&13).or_else(||stack.patch.added.get(&45)) {
+        if let Some(Value::Enchantments(map))=stack.patch.added_value(13).or_else(||stack.patch.added_value(45)) {
             assert_eq!(map.keys().copied().collect::<Vec<_>>(),vec![refs["sharpness"].as_u64().unwrap() as u32]);
         }
-        if let Some(Value::Potion(p))=stack.patch.added.get(&53) {assert_eq!(p.potion,Some(refs["healing"].as_u64().unwrap() as u32));}
+        if let Some(Value::Potion(p))=stack.patch.added_value(53) {assert_eq!(p.potion,Some(refs["healing"].as_u64().unwrap() as u32));}
     }
 }

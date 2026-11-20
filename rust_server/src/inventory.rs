@@ -125,69 +125,44 @@ impl Default for ItemName {
     }
 }
 
-/// `ItemStack` reduced to what the wire carries for the stacks this server
-/// models: item + count, plus the `DAMAGE`, `CUSTOM_NAME`, and `REPAIR_COST`
-/// components used by Anvil and inventory flows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Owned runtime stack. Component values are immutable and shared between snapshots.
+/// The bounded legacy network/persistence adapter still admits only damage/name/repair.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stack {
-    /// Item registry id (`None` = empty stack).
     pub item: Option<u32>,
     pub count: u32,
-    /// `ItemStack.getDamageValue()` — 0 for a fresh stack.
-    pub damage: u32,
-    /// Optional literal `DataComponents.CUSTOM_NAME`.
-    pub custom_name: ItemName,
-    /// `DataComponents.REPAIR_COST` (default 0; persistent non-negative int).
-    pub repair_cost: i32,
+    patch: Option<std::sync::Arc<component_core::Patch>>,
 }
-
 impl Stack {
-    pub const EMPTY: Stack = Stack {
-        item: None,
-        count: 0,
-        damage: 0,
-        custom_name: ItemName::EMPTY,
-        repair_cost: 0,
-    };
-
+    pub const EMPTY: Stack = Stack { item: None, count: 0, patch: None };
     pub fn of(item: u32, count: u32) -> Stack {
-        if count == 0 || item == 0 {
-            Stack::EMPTY
-        } else {
-            Stack {
-                item: Some(item),
-                count,
-                damage: 0,
-                custom_name: ItemName::EMPTY,
-                repair_cost: 0,
-            }
-        }
+        if count == 0 || item == 0 { Self::EMPTY } else { Self { item: Some(item), count, patch: None } }
     }
-
-    /// A stack that already carries durability damage.
     pub fn damaged(item: u32, count: u32, damage: u32) -> Stack {
-        let mut s = Stack::of(item, count);
-        if !s.is_empty() {
-            s.damage = damage;
+        let mut stack=Self::of(item,count);stack.set_damage(damage);stack
+    }
+    pub fn is_empty(&self) -> bool { self.item.is_none() || self.item==Some(0) || self.count==0 }
+    pub fn count(&self) -> u32 { if self.is_empty() {0} else {self.count} }
+    pub fn damage(&self) -> u32 { match self.value(COMPONENT_DAMAGE) {Some(component_core::Value::Int(n))=>*n as u32,_=>0} }
+    pub fn repair_cost(&self) -> i32 {match self.value(COMPONENT_REPAIR_COST) {Some(component_core::Value::Int(n))=>*n,_=>0}}
+    pub fn custom_name(&self) -> ItemName {
+        match self.value(COMPONENT_CUSTOM_NAME) {
+            Some(component_core::Value::Component(component_core::Tag::String(units))) => String::from_utf16(units).ok().and_then(|text| ItemName::from_anvil_request(&text)).unwrap_or_default(),
+            _ => ItemName::EMPTY,
         }
-        s
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.item.is_none() || self.item == Some(0) || self.count == 0
+    fn value(&self,id:u32)->Option<&component_core::Value>{self.patch.as_deref()?.added_value(id)}
+    fn set_legacy(&mut self,id:u32,value:Option<component_core::Value>){
+        if self.is_empty(){return;}
+        if value.is_none() && self.patch.is_none(){return;}
+        let patch=std::sync::Arc::make_mut(self.patch.get_or_insert_with(Default::default));
+        if let Some(value)=value {patch.set(id,value);} else {patch.added.remove(&id);patch.removed.remove(&id);}
+        if patch.added.is_empty()&&patch.removed.is_empty(){self.patch=None;}
     }
-
-    pub fn count(&self) -> u32 {
-        if self.is_empty() { 0 } else { self.count }
-    }
-
-    fn same_item(&self, other: &Stack) -> bool {
-        !self.is_empty()
-            && self.item == other.item
-            && self.damage == other.damage
-            && self.custom_name == other.custom_name
-            && self.repair_cost == other.repair_cost
-    }
+    pub fn set_damage(&mut self,n:u32){self.set_legacy(COMPONENT_DAMAGE,(n!=0).then_some(component_core::Value::Int(n as i32)));}
+    pub fn set_repair_cost(&mut self,n:i32){self.set_legacy(COMPONENT_REPAIR_COST,(n!=0).then_some(component_core::Value::Int(n)));}
+    pub fn set_custom_name(&mut self,name:ItemName){self.set_legacy(COMPONENT_CUSTOM_NAME,(!name.is_empty()).then(||component_core::Value::Component(component_core::Tag::literal(name.as_str()))));}
+    pub(crate) fn same_item(&self,other:&Stack)->bool{!self.is_empty()&&self.item==other.item&&self.patch==other.patch}
 }
 
 // ---------------------------------------------------------------------------
@@ -196,12 +171,7 @@ impl Stack {
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC.encode`.
 pub fn component_patch(stack: &Stack) -> component_core::Patch {
-    use component_core::{Patch,Value,Tag};
-    let mut patch=Patch::default();
-    if stack.damage>0 { patch.set(COMPONENT_DAMAGE,Value::Int(stack.damage as i32)); }
-    if !stack.custom_name.is_empty() { patch.set(COMPONENT_CUSTOM_NAME,Value::Component(Tag::literal(stack.custom_name.as_str()))); }
-    if stack.repair_cost!=0 { patch.set(COMPONENT_REPAIR_COST,Value::Int(stack.repair_cost)); }
-    patch
+    stack.patch.as_deref().cloned().unwrap_or_default()
 }
 pub fn write_stack(out: &mut Vec<u8>, stack: &Stack) {
     component_core::write_stack(out,&component_core::WireStack { item: stack.item,count: stack.count,patch: component_patch(stack) });
@@ -217,14 +187,14 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     if !wire.patch.removed.is_empty() { return None; }
     let mut stack=Stack::of(wire.item?,wire.count);
     for (id,value) in wire.patch.added {
-        match (id,value) {
-            (COMPONENT_DAMAGE,Value::Int(n)) if n>=0 => stack.damage=n as u32,
-            (COMPONENT_REPAIR_COST,Value::Int(n)) if n>=0 => stack.repair_cost=n,
+        match (id,value.as_ref()) {
+            (COMPONENT_DAMAGE,Value::Int(n)) if *n>=0 => stack.set_damage(*n as u32),
+            (COMPONENT_REPAIR_COST,Value::Int(n)) if *n>=0 => stack.set_repair_cost(*n),
             (COMPONENT_CUSTOM_NAME,Value::Component(Tag::String(units))) => {
                 let text=String::from_utf16(&units).ok()?;
                 let name=ItemName::from_anvil_request(&text)?;
                 if name.as_str()!=text { return None; } // no name filtering during packet decode
-                stack.custom_name=name;
+                stack.set_custom_name(name);
             },
             _=>return None,
         }
@@ -332,7 +302,7 @@ impl PlayerInventory {
     }
 
     pub fn slot(&self, inv_slot: usize) -> Stack {
-        self.slots.get(inv_slot).copied().unwrap_or(Stack::EMPTY)
+        self.slots.get(inv_slot).cloned().unwrap_or(Stack::EMPTY)
     }
 
     pub fn selected(&self) -> usize {
@@ -370,10 +340,7 @@ impl PlayerInventory {
                 break;
             }
             let s = &mut self.slots[i];
-            if s.item == Some(item)
-                && s.damage == 0
-                && s.custom_name.is_empty()
-                && s.repair_cost == 0
+            if s.same_item(&Stack::of(item,1))
                 && s.count < max_stack
             {
                 let space = max_stack - s.count;
@@ -412,10 +379,7 @@ impl PlayerInventory {
             if left == 0 {
                 break;
             }
-            if slot.item == Some(item)
-                && slot.damage == stack.damage
-                && slot.custom_name == stack.custom_name
-                && slot.repair_cost == stack.repair_cost
+            if slot.same_item(&stack)
                 && slot.count < max_stack
             {
                 let moved = (max_stack - slot.count).min(left);
@@ -430,7 +394,7 @@ impl PlayerInventory {
             }
             if slot.is_empty() {
                 let moved = max_stack.min(left);
-                let mut inserted = stack;
+                let mut inserted = stack.clone();
                 inserted.count = moved;
                 *slot = inserted;
                 left -= moved;
@@ -473,7 +437,7 @@ impl PlayerInventory {
                 continue;
             }
             if let Some(menu) = inventory_slot_to_menu(inv_slot) {
-                out[menu] = *stack;
+                out[menu] = stack.clone();
             }
         }
         out
@@ -495,7 +459,7 @@ impl PlayerInventory {
     pub fn entries(&self) -> Vec<(usize, Stack)> {
         self.slots
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .filter(|(_, s)| !s.is_empty())
             .collect()
@@ -507,7 +471,7 @@ impl PlayerInventory {
         let mut inv = PlayerInventory::new();
         for (slot, stack) in entries {
             if *slot < inv.slots.len() {
-                inv.slots[*slot] = *stack;
+                inv.slots[*slot] = stack.clone();
             }
         }
         inv.set_selected(selected.min(SELECTION_SIZE - 1));
@@ -582,7 +546,31 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owned_stack_payload_is_compact_for_inventory_snapshots() {
+        let bytes = std::mem::size_of::<super::Stack>();
+        assert!(bytes <= 32, "Stack currently occupies {bytes} bytes; inventory snapshots require a compact shared payload");
+    }
+
     use super::*;
+
+    #[test]
+    fn owned_stack_snapshots_share_payload_and_isolate_mutation() {
+        use std::sync::Arc;
+        let mut original=Stack::damaged(7,1,12);
+        original.set_custom_name(ItemName::from_anvil_request("kept").unwrap());original.set_repair_cost(5);
+        let weak=Arc::downgrade(original.patch.as_ref().unwrap());
+        let mut inv=PlayerInventory::new();inv.set_slot(0,original.clone());
+        let before=inv.slot(0);let view=inv.menu_stacks();let entries=inv.entries();
+        assert!(Arc::ptr_eq(original.patch.as_ref().unwrap(),view[36].patch.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(original.patch.as_ref().unwrap(),entries[0].1.patch.as_ref().unwrap()));
+        let mut changed=before.clone();changed.set_damage(15);inv.set_slot(0,changed);
+        assert_eq!(original.damage(),12);assert_eq!(before.damage(),12);assert_eq!(inv.slot(0).damage(),15);
+        assert_eq!(inv.slot(0).custom_name(),original.custom_name());assert_eq!(inv.slot(0).repair_cost(),5);
+        drop(original);drop(before);assert!(weak.upgrade().is_some());drop(view);drop(entries);assert!(weak.upgrade().is_none());
+        assert_eq!(inv.slot(0).damage(),15);
+        println!("owned_stack_bytes={}",std::mem::size_of::<Stack>());
+    }
 
     #[test]
     fn max_stack_size_comes_from_the_item_registry() {
@@ -623,21 +611,21 @@ mod tests {
         let mut inv = PlayerInventory::new();
         inv.set_slot(0, Stack::of(item, 32));
         let mut repaired = Stack::of(item, 10);
-        repaired.repair_cost = 5;
+        repaired.set_repair_cost(5);
         assert_eq!(inv.add_stack(repaired), 0);
         assert_eq!(inv.slot(0), Stack::of(item, 32));
         assert_eq!(inv.slot(1).count, 10);
-        assert_eq!(inv.slot(1).repair_cost, 5);
+        assert_eq!(inv.slot(1).repair_cost(), 5);
 
         let mut plain_add = PlayerInventory::new();
         let mut priced = Stack::of(item, 32);
-        priced.repair_cost = 5;
+        priced.set_repair_cost(5);
         plain_add.set_slot(0, priced);
         assert_eq!(plain_add.add(item, 10), 0);
         assert_eq!(plain_add.slot(0).count, 32);
-        assert_eq!(plain_add.slot(0).repair_cost, 5);
+        assert_eq!(plain_add.slot(0).repair_cost(), 5);
         assert_eq!(plain_add.slot(1).count, 10);
-        assert_eq!(plain_add.slot(1).repair_cost, 0);
+        assert_eq!(plain_add.slot(1).repair_cost(), 0);
     }
 
     #[test]
@@ -650,8 +638,8 @@ mod tests {
     #[test]
     fn r011_stack_decoder_rejects_every_truncated_prefix_without_panicking() {
         let mut stack = Stack::damaged(7, 1, 300);
-        stack.custom_name = ItemName::from_anvil_request("Sword 🌍").unwrap();
-        stack.repair_cost = 300;
+        stack.set_custom_name(ItemName::from_anvil_request("Sword 🌍").unwrap());
+        stack.set_repair_cost(300);
         let mut wire = Vec::new();
         write_stack(&mut wire, &stack);
         for len in 0..wire.len() {
@@ -683,9 +671,8 @@ mod tests {
     #[test]
     fn custom_name_component_round_trips_nbt_modified_utf8() {
         let mut stack = Stack::of(7, 1);
-        stack.custom_name =
-            ItemName::from_anvil_request("Excalibur 🌍").expect("valid anvil name");
-        stack.damage = 300;
+        stack.set_custom_name(ItemName::from_anvil_request("Excalibur 🌍").expect("valid anvil name"));
+        stack.set_damage(300);
         let mut wire = Vec::new();
         write_stack(&mut wire, &stack);
         let mut off = 0;
@@ -744,7 +731,7 @@ mod tests {
         let wire = [1, 7, 1, 0, 19, 0xac, 0x02];
         let mut off = 0;
         let stack = read_stack(&wire, &mut off).expect("REPAIR_COST stack rejected");
-        assert_eq!(stack.repair_cost, 300);
+        assert_eq!(stack.repair_cost(), 300);
         assert_eq!(off, wire.len());
     }
 
@@ -880,9 +867,9 @@ mod official_component_patch_tests {
             if !["damage_only","repair_only","legacy_safe"].contains(&name) { continue; }
             let wire = hex::decode(row["wire"].as_str().unwrap()).unwrap();
             let mut stack = Stack::of(row["item_id"].as_u64().unwrap() as u32,1);
-            if name != "repair_only" { stack.damage=120; }
-            if name == "repair_only" { stack.repair_cost=300; }
-            if name == "legacy_safe" { stack.repair_cost=5;stack.custom_name=ItemName::from_anvil_request("Rope😀").unwrap(); }
+            if name != "repair_only" { stack.set_damage(120); }
+            if name == "repair_only" { stack.set_repair_cost(300); }
+            if name == "legacy_safe" { stack.set_repair_cost(5);stack.set_custom_name(ItemName::from_anvil_request("Rope😀").unwrap()); }
             let mut encoded=Vec::new();write_stack(&mut encoded,&stack);
             assert_eq!(encoded,wire,"official {name} framing");
             let mut off=0;assert_eq!(read_stack(&wire,&mut off),Some(stack));assert_eq!(off,wire.len());

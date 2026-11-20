@@ -143,7 +143,7 @@ impl CraftingSession for CraftingRuntime {
         GRID_SLOTS
     }
     fn grid(&self, index: usize) -> Stack {
-        self.grid.get(index).copied().unwrap_or(Stack::EMPTY)
+        self.grid.get(index).cloned().unwrap_or(Stack::EMPTY)
     }
     fn set_grid(&mut self, index: usize, stack: Stack) {
         if index < GRID_SLOTS && self.grid[index] != stack {
@@ -153,7 +153,7 @@ impl CraftingSession for CraftingRuntime {
         }
     }
     fn result(&self) -> Stack {
-        self.result
+        self.result.clone()
     }
     fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
         CraftingRuntime::take_result(self, carried)
@@ -165,7 +165,7 @@ impl CraftingSession for CraftingRuntime {
         self.state_id = state_id;
     }
     fn carried(&self) -> Stack {
-        self.carried
+        self.carried.clone()
     }
     fn set_carried(&mut self, stack: Stack) {
         self.carried = stack;
@@ -180,7 +180,7 @@ impl CraftingSession for WorkbenchRuntime {
         9
     }
     fn grid(&self, index: usize) -> Stack {
-        self.grid.get(index).copied().unwrap_or(Stack::EMPTY)
+        self.grid.get(index).cloned().unwrap_or(Stack::EMPTY)
     }
     fn set_grid(&mut self, index: usize, stack: Stack) {
         if index < 9 && self.grid[index] != stack {
@@ -189,7 +189,7 @@ impl CraftingSession for WorkbenchRuntime {
         }
     }
     fn result(&self) -> Stack {
-        self.result
+        self.result.clone()
     }
     fn take_result(&mut self, carried: &Stack) -> Option<(Stack, Vec<(i16, Stack)>)> {
         WorkbenchRuntime::take_result(self, carried)
@@ -201,7 +201,7 @@ impl CraftingSession for WorkbenchRuntime {
         self.state_id = state_id;
     }
     fn carried(&self) -> Stack {
-        self.carried
+        self.carried.clone()
     }
     fn set_carried(&mut self, stack: Stack) {
         self.carried = stack;
@@ -273,7 +273,7 @@ impl CraftingRuntime {
         if self.result.is_empty() {
             return None;
         }
-        if !carried.is_empty() && (carried.item != self.result.item
+        if !carried.is_empty() && (!carried.same_item(&self.result)
             || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
         {
             return None;
@@ -291,21 +291,21 @@ impl CraftingRuntime {
             if stack.count == 0 {
                 *stack = Stack::EMPTY;
             }
-            updates.push((GRID_MENU_FIRST + i as i16, *stack));
+            updates.push((GRID_MENU_FIRST + i as i16, stack.clone()));
         }
         self.state_id = self.state_id.wrapping_add(1);
         self.refresh();
-        updates.push((RESULT_MENU_SLOT, self.result));
+        updates.push((RESULT_MENU_SLOT, self.result.clone()));
         Some((produced, updates))
     }
 
     /// 菜单槽读取（供 CB 21 全量同步）。
     pub fn menu_stack(&self, menu_slot: i16) -> Option<Stack> {
         if menu_slot == RESULT_MENU_SLOT {
-            return Some(self.result);
+            return Some(self.result.clone());
         }
         let idx = (menu_slot - GRID_MENU_FIRST) as usize;
-        (idx < GRID_SLOTS).then_some(self.grid[idx])
+        (idx < GRID_SLOTS).then_some(self.grid[idx].clone())
     }
 }
 
@@ -363,7 +363,7 @@ impl WorkbenchRuntime {
             return None;
         }
         if !carried.is_empty()
-            && (carried.item != self.result.item
+            && (!carried.same_item(&self.result)
                 || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
         {
             return None;
@@ -381,20 +381,20 @@ impl WorkbenchRuntime {
             if stack.count == 0 {
                 *stack = Stack::EMPTY;
             }
-            updates.push((1 + i as i16, *stack));
+            updates.push((1 + i as i16, stack.clone()));
         }
         self.state_id = self.state_id.wrapping_add(1);
         self.refresh();
-        updates.push((0, self.result));
+        updates.push((0, self.result.clone()));
         Some((produced, updates))
     }
 
     pub fn menu_stack(&self, menu_slot: i16) -> Option<Stack> {
         if menu_slot == 0 {
-            return Some(self.result);
+            return Some(self.result.clone());
         }
         let idx = (menu_slot - 1) as usize;
-        (idx < 9).then_some(self.grid[idx])
+        (idx < 9).then_some(self.grid[idx].clone())
     }
 }
 
@@ -475,7 +475,7 @@ impl StonecutterRuntime {
             return None;
         }
         if !carried.is_empty()
-            && (carried.item != self.result.item
+            && (!carried.same_item(&self.result)
                 || carried.count + self.result.count > crate::inventory::DEFAULT_MAX_STACK_SIZE)
         {
             return None;
@@ -484,12 +484,12 @@ impl StonecutterRuntime {
             self.result.item.expect("non-empty result has an item"),
             self.result.count + carried.count,
         );
-        let mut remaining = self.input;
+        let mut remaining = self.input.clone();
         remaining.count = remaining.count.saturating_sub(1);
         if remaining.count == 0 {
             remaining = Stack::EMPTY;
         }
-        self.input = remaining;
+        self.input = remaining.clone();
         self.refresh();
         self.state_id = self.state_id.wrapping_add(1);
         Some((produced, vec![(0, remaining)]))
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn four_planks_become_a_crafting_table() {
         // crafting_table.json: shaped ["##","##"] -> 1
-        let g = grid([s("oak_planks", 1); 4]);
+        let g = grid(std::array::from_fn(|_| s("oak_planks", 1)));
         assert_eq!(find_result(&g), Some((id("crafting_table"), 1)));
     }
 
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn a_full_grid_never_matches_a_smaller_recipe() {
         // 2×2 全填满时不能匹配 1×2 的木棍配方
-        let g = grid([s("oak_planks", 1); 4]);
+        let g = grid(std::array::from_fn(|_| s("oak_planks", 1)));
         assert_ne!(find_result(&g), Some((id("stick"), 4)));
     }
 

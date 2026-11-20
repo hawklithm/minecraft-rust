@@ -4994,9 +4994,9 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             };
                             lines.push(format!(
                                 "furnace kind {} input {}x{} fuel {}x{} output {}x{} burn {} progress {} xp {:.2}",
-                                f.kind, name(f.input), f.input.count,
-                                name(f.fuel), f.fuel.count,
-                                name(f.output), f.output.count,
+                                f.kind, name(f.input.clone()), f.input.count,
+                                name(f.fuel.clone()), f.fuel.count,
+                                name(f.output.clone()), f.output.count,
                                 f.burn_time, f.cook_progress, f.pending_experience()
                             ));
                         }
@@ -5050,10 +5050,10 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                                     .to_string()
                             };
                             let cells: Vec<String> = wb.grid.iter()
-                                .map(|&s| format!("{}x{}", name(s), s.count)).collect();
+                                .map(|s| format!("{}x{}", name(s.clone()), s.count)).collect();
                             lines.push(format!(
                                 "craft3 grid [{}] result {} x{}",
-                                cells.join(" "), name(wb.result), wb.result.count
+                                cells.join(" "), name(wb.result.clone()), wb.result.count
                             ));
                         }
                     }
@@ -5129,11 +5129,11 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                             };
                             lines.push(format!(
                                 "craft grid [{} x{}, {} x{}, {} x{}, {} x{}] result {} x{}",
-                                name(rt.grid[0]), rt.grid[0].count,
-                                name(rt.grid[1]), rt.grid[1].count,
-                                name(rt.grid[2]), rt.grid[2].count,
-                                name(rt.grid[3]), rt.grid[3].count,
-                                name(rt.result), rt.result.count
+                                name(rt.grid[0].clone()), rt.grid[0].count,
+                                name(rt.grid[1].clone()), rt.grid[1].count,
+                                name(rt.grid[2].clone()), rt.grid[2].count,
+                                name(rt.grid[3].clone()), rt.grid[3].count,
+                                name(rt.result.clone()), rt.result.count
                             ));
                         }
                     }

@@ -83,7 +83,8 @@ fn modified_utf8_boundaries_match_java_without_partial_output() {
 }
 
 fn stack_with(id: u32, value: Value) -> WireStack {
-    WireStack { item: Some(1), count: 1, patch: Patch { added: [(id, value)].into(), removed: Default::default() } }
+    let mut patch = Patch::default(); patch.set(id, value);
+    WireStack { item: Some(1), count: 1, patch }
 }
 
 #[test]

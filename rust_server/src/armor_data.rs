@@ -85,8 +85,8 @@ pub fn hurt_armor(equipped: &mut [crate::inventory::Stack], damage: f32) -> Vec<
         let Some(item) = stack.item else { continue };
         let Some(info) = armor_info(item) else { continue };
         if info.max_damage == 0 { continue };
-        stack.damage = stack.damage.saturating_add(durability_damage);
-        if stack.damage >= info.max_damage {
+        stack.set_damage(stack.damage().saturating_add(durability_damage));
+        if stack.damage() >= info.max_damage {
             *stack = crate::inventory::Stack::EMPTY;
             broken.push(index);
         }
@@ -125,8 +125,8 @@ mod tests {
         ];
         let broken = hurt_armor(&mut eq, 8.0); // max(1, 8/4) = 2
         assert!(broken.is_empty());
-        assert_eq!(eq[2].damage, 2);
-        assert_eq!(eq[3].damage, 2);
+        assert_eq!(eq[2].damage(), 2);
+        assert_eq!(eq[3].damage(), 2);
         let broken = hurt_armor(&mut eq, 4000.0); // 1000 > 528/363
         assert_eq!(broken, vec![2, 3]);
         assert!(eq[2].is_empty() && eq[3].is_empty());

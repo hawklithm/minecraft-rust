@@ -59,7 +59,7 @@ pub const SLOT_FUEL: i16 = 1;
 pub const SLOT_OUTPUT: i16 = 2;
 
 /// 本次 tick 之后要广播的变化。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FurnaceEvent {
     pub slots_changed: bool,
     /// 累计产出的经验（原版在取出产物时给玩家）。
@@ -186,9 +186,9 @@ impl FurnaceRuntime {
 
     pub fn menu_stack(&self, slot: i16) -> Option<Stack> {
         match slot {
-            SLOT_INPUT => Some(self.input),
-            SLOT_FUEL => Some(self.fuel),
-            SLOT_OUTPUT => Some(self.output),
+            SLOT_INPUT => Some(self.input.clone()),
+            SLOT_FUEL => Some(self.fuel.clone()),
+            SLOT_OUTPUT => Some(self.output.clone()),
             _ => None,
         }
     }
@@ -197,10 +197,7 @@ impl FurnaceRuntime {
         if self.output.is_empty() {
             return true;
         }
-        if self.output.item != Some(recipe.result)
-            || self.output.damage != 0
-            || !self.output.custom_name.is_empty()
-            || self.output.repair_cost != 0
+        if !self.output.same_item(&Stack::of(recipe.result,recipe.count))
         {
             return false;
         }
@@ -231,7 +228,7 @@ impl FurnaceRuntime {
     /// 一个 20 TPS tick。
     pub fn tick(&mut self) -> FurnaceEvent {
         let mut event = FurnaceEvent::default();
-        let before = (self.input, self.fuel, self.output);
+        let before = (self.input.clone(), self.fuel.clone(), self.output.clone());
 
         if self.burn_time > 0 {
             self.burn_time -= 1;
@@ -309,7 +306,7 @@ impl FurnaceRuntime {
                 .min(self.cook_total_time);
         }
 
-        if (self.input, self.fuel, self.output) != before {
+        if (self.input.clone(), self.fuel.clone(), self.output.clone()) != before {
             event.slots_changed = true;
         }
         event
@@ -399,9 +396,9 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 },
             );
             let items: Vec<Tag> = [
-                (SLOT_INPUT, rt.input),
-                (SLOT_FUEL, rt.fuel),
-                (SLOT_OUTPUT, rt.output),
+                (SLOT_INPUT, rt.input.clone()),
+                (SLOT_FUEL, rt.fuel.clone()),
+                (SLOT_OUTPUT, rt.output.clone()),
             ]
             .into_iter()
             .filter(|(_, stack)| !stack.is_empty())
@@ -410,8 +407,8 @@ pub fn furnaces_to_nbt(entries: &[(FurnaceKey, FurnaceRuntime)]) -> crate::nbt::
                 item.put_byte("Slot", slot as i8);
                 item.put_int("Id", stack.item.unwrap_or(0) as i32);
                 item.put_int("Count", stack.count as i32);
-                item.put_int("Damage", stack.damage as i32);
-                item.put_int("RepairCost", stack.repair_cost);
+                item.put_int("Damage", stack.damage() as i32);
+                item.put_int("RepairCost", stack.repair_cost());
                 Tag::Compound(item)
             })
             .collect();
@@ -472,12 +469,9 @@ pub fn furnaces_from_nbt(root: &crate::nbt::Compound) -> Vec<(FurnaceKey, Furnac
             let slot = item.get_byte("Slot").unwrap_or(SLOT_INPUT as i8) as i16;
             rt.set_slot(
                 slot,
-                Stack {
-                    item: Some(item_id as u32),
-                    count: count as u32,
-                    damage: item.get_int_or("Damage", 0).max(0) as u32,
-                    custom_name: crate::inventory::ItemName::EMPTY,
-                    repair_cost: item.get_int_or("RepairCost", 0).max(0),
+                {
+                    let mut stack=Stack::damaged(item_id as u32,count as u32,item.get_int_or("Damage",0).max(0) as u32);
+                    stack.set_repair_cost(item.get_int_or("RepairCost",0).max(0));stack
                 },
             );
         }
@@ -570,7 +564,7 @@ mod tests {
         );
 
         let mut repaired_output = s("iron_ingot", 1);
-        repaired_output.repair_cost = 1;
+        repaired_output.set_repair_cost(1);
         furnace.set_slot(SLOT_OUTPUT, repaired_output);
         assert!(
             furnace.can_cook().is_none(),
@@ -583,12 +577,12 @@ mod tests {
         let key = FurnaceKey::of(0, (1, 64, 1));
         let mut furnace = FurnaceRuntime::new(SMELTING);
         let mut stack = s("iron_ingot", 1);
-        stack.repair_cost = 300;
+        stack.set_repair_cost(300);
         furnace.set_slot(SLOT_OUTPUT, stack);
         let nbt = furnaces_to_nbt(&[(key, furnace)]);
         let back = furnaces_from_nbt(&nbt);
         assert_eq!(back.len(), 1);
-        assert_eq!(back[0].1.output.repair_cost, 300);
+        assert_eq!(back[0].1.output.repair_cost(), 300);
     }
 
     #[test]

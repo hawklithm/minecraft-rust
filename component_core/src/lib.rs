@@ -1,11 +1,13 @@
 //! Shared, owned component values. No process-global interning or leaked stacks.
 //! Unknown added codecs fail explicitly: component values are not length framed.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub mod component_ids;
 pub mod hash_ops;
 pub mod value_hash;
 pub mod checked_output;
+pub mod prototypes;
 pub use checked_output::{encoded_stack_len, write_nbt_checked, write_stack_checked, CheckedWireStack};
 use component_ids::*;
 pub const COMPONENT_COUNT: u32 = COMPONENT_PATHS.len() as u32;
@@ -50,17 +52,18 @@ pub struct PotionContents {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Patch {
-    pub added: BTreeMap<u32, Value>,
+    pub added: BTreeMap<u32, Arc<Value>>,
     pub removed: BTreeSet<u32>,
 }
 impl Patch {
     /// Prototype fallback is separate from patch identity. A removal suppresses
     /// even a prototype default; an explicit default-valued addition is retained.
     pub fn effective<'a>(&'a self, id: u32, prototype: &'a BTreeMap<u32, Value>) -> Option<&'a Value> {
-        if self.removed.contains(&id) { None } else { self.added.get(&id).or_else(|| prototype.get(&id)) }
+        if self.removed.contains(&id) { None } else { self.added_value(id).or_else(|| prototype.get(&id)) }
     }
+    pub fn added_value(&self, id: u32) -> Option<&Value> { self.added.get(&id).map(Arc::as_ref) }
     pub fn set(&mut self, id: u32, value: Value) {
-        self.removed.remove(&id); self.added.insert(id, value);
+        self.removed.remove(&id); self.added.insert(id, Arc::new(value));
     }
     pub fn remove(&mut self, id: u32) {
         self.added.remove(&id); self.removed.insert(id);
@@ -207,7 +210,7 @@ impl<'a> Cursor<'a> {
                 },
                 _ => return Err(Error::Unsupported(id)),
             };
-            patch.added.insert(id, value);
+            patch.added.insert(id, Arc::new(value));
             if self.pos - start > MAX_WIRE_BYTES { return Err(Error::Limit); }
         }
         for _ in 0..removed {
@@ -262,7 +265,7 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
     varint(out,patch.added.len() as u32); varint(out,patch.removed.len() as u32);
     for (id,value) in &patch.added {
         varint(out,*id);
-        match value {
+        match value.as_ref() {
             Value::Int(n) => varint(out,*n as u32), Value::Unit => {}, Value::Rarity(n) => varint(out,*n),
             Value::CustomData(tag) | Value::Component(tag) => write_nbt(out,tag),
             Value::Lore(lines) => { varint(out,lines.len() as u32); for line in lines { write_nbt(out,line); } },
