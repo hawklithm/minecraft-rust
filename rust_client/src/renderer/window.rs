@@ -106,6 +106,9 @@ struct GpuState {
     block_fluid: BlockPipeline,
     hud: HudPipeline,
     _font_image: super::font_gpu::FontImage,
+    _item_image: super::font_gpu::FontImage,
+    item_desc_set:vk::DescriptorSet,
+    hud_batches:Vec<super::hud::TextureBatch>,
     hud_desc_set: vk::DescriptorSet,
     framebuffers: Vec<vk::Framebuffer>,
     atlas_image: vk::Image,
@@ -371,6 +374,7 @@ impl GpuState {
         if !index_bytes.is_empty() {
             upload_host(&self.ctx.device, self.hud_ibo_mem, index_bytes)?;
         }
+        self.hud_batches=super::hud::texture_batches(&verts,&indices)?;
         self.hud_index_count = indices.len();
         self.hud_dirty = false;
         Ok(())
@@ -463,11 +467,13 @@ impl GpuState {
         }
         if self.hud_index_count > 0 {
             self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.hud.pipeline);
-            self.cmd.bind_descriptor_sets(vk::PipelineBindPoint::Graphics,
-                self.hud.pipeline_layout,0,&[self.hud_desc_set],&[]);
             self.cmd.bind_vertex_buffers(0, &[self.hud_vbo], &[0]);
             self.cmd.bind_index_buffer(self.hud_ibo, 0, vk::IndexType::Uint32);
-            self.cmd.draw_indexed(self.hud_index_count as u32, 1, 0, 0, 0);
+            for batch in &self.hud_batches{
+                let set=if batch.item{self.item_desc_set}else{self.hud_desc_set};
+                self.cmd.bind_descriptor_sets(vk::PipelineBindPoint::Graphics,self.hud.pipeline_layout,0,&[set],&[]);
+                self.cmd.draw_indexed(batch.count,1,batch.first,0,0);
+            }
         }
         self.cmd.end_render_pass();
         vk_res(self.cmd.end(), "cmd.end")?;
@@ -1885,6 +1891,8 @@ impl PlayApp {
         }
 
         let font_image = super::font_gpu::FontImage::new(&ctx)?;
+        let icons=super::item_icons::global();
+        let item_image=super::font_gpu::FontImage::rgba(&ctx,icons.side,icons.layers,&icons.pixels)?;
 
         // Separate world/font image sets, with the same E51 layout.
         let sampler = vk_res(
@@ -1911,14 +1919,14 @@ impl PlayApp {
             "create_sampler",
         )?;
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SampledImage, descriptor_count: 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::Sampler, descriptor_count: 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UniformBuffer, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SampledImage, descriptor_count: 3 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::Sampler, descriptor_count: 3 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UniformBuffer, descriptor_count: 3 },
         ];
         let desc_pool = vk_res(
             ctx.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
-                    max_sets: 2,
+                    max_sets: 3,
                     pool_size_count: pool_sizes.len() as u32,
                     pool_sizes: pool_sizes.as_ptr(),
                     ..Default::default()
@@ -1927,13 +1935,13 @@ impl PlayApp {
             ),
             "create_descriptor_pool",
         )?;
-        let set_layouts = [block.descriptor_set_layout;2];
-        let mut sets = [vk::DescriptorSet::null();2];
+        let set_layouts = [block.descriptor_set_layout;3];
+        let mut sets = [vk::DescriptorSet::null();3];
         vk_res(
             ctx.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo {
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 2,
+                    descriptor_set_count: 3,
                     set_layouts: set_layouts.as_ptr(),
                     ..Default::default()
                 },
@@ -1999,6 +2007,7 @@ impl PlayApp {
         };
         let font_info = vk::DescriptorImageInfo { image_view: font_image.view,
             image_layout: vk::ImageLayout::ShaderReadOnlyOptimal, ..Default::default() };
+        let item_info=vk::DescriptorImageInfo{image_view:item_image.view,image_layout:vk::ImageLayout::ShaderReadOnlyOptimal,..Default::default()};
         let buffer_info = vk::DescriptorBufferInfo {
             buffer: ubo,
             offset: 0,
@@ -2038,6 +2047,9 @@ impl PlayApp {
             vk::WriteDescriptorSet { dst_set: sets[1], dst_binding: 2, descriptor_count: 1,
                 descriptor_type: vk::DescriptorType::UniformBuffer, buffer_info: &buffer_info,
                 ..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[2], dst_binding: 0, descriptor_count: 1,descriptor_type:vk::DescriptorType::SampledImage,image_info:&item_info,..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[2], dst_binding: 1, descriptor_count: 1,descriptor_type:vk::DescriptorType::Sampler,image_info:&sampler_info,..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[2], dst_binding: 2, descriptor_count: 1,descriptor_type:vk::DescriptorType::UniformBuffer,buffer_info:&buffer_info,..Default::default() },
         ];
         ctx.device.update_descriptor_sets(&writes, &[]);
 
@@ -2061,6 +2073,9 @@ impl PlayApp {
             block_fluid,
             hud,
             _font_image: font_image,
+            _item_image:item_image,
+            item_desc_set:sets[2],
+            hud_batches:Vec::new(),
             hud_desc_set: sets[1],
             framebuffers: Vec::new(),
             atlas_image,

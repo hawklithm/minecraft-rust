@@ -67,10 +67,36 @@ struct VertexOut {
 fn fs(input: VertexOut) -> @location(0) vec4<f32> {
     // Resolve exact texel-edge ties consistently with top-left solid quads.
     let uv = input.uv + vec2<f32>(1.0 / 1024.0) / vec2<f32>(textureDimensions(font_mask));
-    let mask = textureSample(font_mask, font_sampler, uv, input.layer).r;
-    return vec4<f32>(input.color.rgb, input.color.a * mask);
+    let is_item = input.layer < 0;
+    let layer = select(input.layer, -input.layer - 1, is_item);
+    let sampled = textureSampleLevel(font_mask, font_sampler, uv, layer, 0.0);
+    let glyph = vec4<f32>(input.color.rgb, input.color.a * sampled.r);
+    return select(glyph, sampled * input.color, is_item);
 }
 "#;
+
+/// Consecutive indexed triangles keep painter order while selecting the
+/// font mask or RGBA item image through compatible descriptor sets.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct TextureBatch{pub item:bool,pub first:u32,pub count:u32}
+pub fn texture_batches(vertices:&[HudVertex],indices:&[u32])->Result<Vec<TextureBatch>,String>{
+    if indices.len()%3!=0||indices.len()>u32::MAX as usize{return Err("invalid HUD triangle index count".into());}
+    let mut batches:Vec<TextureBatch>=Vec::new();
+    for(first,triangle)in indices.chunks_exact(3).enumerate(){
+        let mut mode=None;
+        for index in triangle{
+            let vertex=vertices.get(*index as usize).ok_or("HUD vertex index out of bounds")?;
+            if !vertex.tex[2].is_finite(){return Err("nonfinite HUD texture layer".into());}
+            let item=vertex.tex[2]<0.0;
+            if mode.is_some_and(|previous|previous!=item){return Err("mixed HUD texture sources within triangle".into());}
+            mode=Some(item);
+        }
+        let item=mode.unwrap();
+        if let Some(batch)=batches.last_mut().filter(|batch|batch.item==item){batch.count+=3;}
+        else{batches.push(TextureBatch{item,first:(first*3)as u32,count:3});}
+    }
+    Ok(batches)
+}
 
 /// The HUD pipeline: sampled font alpha, no cull, no depth,
 /// alpha-blended color writes. Render-pass compatible with the block pass.
@@ -429,9 +455,8 @@ pub struct HudState {
     pub server_feedback: String,
     pub fov_degrees: f32,
     pub client_options: super::options::ClientOptions,
-    /// E68: the nine hotbar stacks (`(item id, count, damage)`), drawn as colour
-    /// swatches because the client has no item textures. `damage` feeds the E71
-    /// durability bar.
+    /// Hotbar projection; generated item icons use the native resource cache.
+    /// Full component/context model selection remains a separate consumer.
     pub hotbar: Vec<Option<(u32, u32, u32)>>,
     /// E68: an open container window (chest / hopper), `None` when closed.
     pub window: Option<WindowPanel>,
@@ -823,13 +848,16 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 
 // ── E68: inventory + container window drawing ──────────────────────────────
 
-/// Colour of an item swatch (see `inventory::Stack::color` — the client has no
-/// item textures, so the icon is a deterministic hue per item id).
-fn item_color(item: u32) -> [f32; 4] {
-    crate::inventory::Stack::of(item, 1).color()
+/// Draw actual generated layers in model order, or the explicit missing sprite.
+fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),item:u32,w:u32,h:u32){
+    let icons=super::item_icons::global();
+    for sprite in icons.icon(item){
+        let(uv0,uv1)=icons.uv(*sprite);
+        push_textured_quad(out,rect.0,rect.1,rect.2,rect.3,[1.0;4],w,h,uv0,uv1);
+    }
 }
 
-/// One slot: background, optional swatch, optional count, optional highlight.
+/// One slot: background, item layers, count, durability and highlight.
 fn draw_slot(
     out: &mut (Vec<HudVertex>, Vec<u32>),
     rect: (f32, f32, f32, f32),
@@ -844,7 +872,7 @@ fn draw_slot(
     if let Some((item, count, damage)) = stack {
         if count > 0 {
             let pad = 6.0;
-            push_quad(out, x0 + pad, y0 + pad, x1 - pad, y1 - pad, item_color(item), w, h);
+            draw_item(out,(x0+pad,y0+pad,x1-pad,y1-pad),item,w,h);
             if count > 1 {
                 let label = format!("{}", count);
                 let tw = text_width(&label, 1.5);
@@ -957,8 +985,7 @@ fn draw_window(
     if let Some((item, count, damage)) = panel.carried {
         let s = 32.0;
         let (cx, cy) = cursor;
-        push_quad(out, cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0,
-                  item_color(item), w, h);
+        draw_item(out,(cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0),item,w,h);
         if count > 1 {
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
                       1.5, [1.0, 1.0, 1.0, 0.98], w, h);
@@ -983,6 +1010,26 @@ mod tests {
     use super::*;
 
     /// Evidence pin: WGSL compiles to SPIR-V (CPU, no device needed).
+    #[test]
+    fn e250_texture_batches_keep_painter_order_and_coalesce_adjacent_sources(){
+        let font=HudVertex{pos:[0.0;2],color:[1.0;4],tex:[0.0;3]};let item=HudVertex{tex:[0.0,0.0,-1.0],..font};let vertices=[font,font,font,item,item,item];
+        let indices=[0,1,2,0,2,1,3,4,5,0,1,2];
+        assert_eq!(texture_batches(&vertices,&indices).unwrap(),vec![TextureBatch{item:false,first:0,count:6},TextureBatch{item:true,first:6,count:3},TextureBatch{item:false,first:9,count:3}]);
+        assert!(texture_batches(&vertices,&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn e250_texture_batches_reject_mixed_or_invalid_triangles(){
+        let font=HudVertex{pos:[0.0;2],color:[1.0;4],tex:[0.0;3]};let item=HudVertex{tex:[0.0,0.0,-1.0],..font};
+        assert!(texture_batches(&[font,item],&[0,0,1]).is_err());assert!(texture_batches(&[font],&[0,0,2]).is_err());assert!(texture_batches(&[font],&[0]).is_err());
+    }
+
+    #[test]
+    fn e250_item_slots_use_texture_coordinates_instead_of_solid_swatch(){
+        let mut state=HudState::default();state.hotbar=vec![Some((1050,1,0))];
+        let(vertices,_)=build_hud_ex(1024,768,&state);
+        assert!(vertices.iter().any(|vertex|vertex.tex[2]<0.0),"item slot contains no item texture draw");
+    }
+
     #[test]
     fn hud_wgsl_compiles_to_spirv() {
         let vert = crate::renderer::pipeline::compile_wgsl_to_spv(
