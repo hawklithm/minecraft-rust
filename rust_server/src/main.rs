@@ -46,6 +46,7 @@ mod items_data;
 mod lighting;
 mod light_engine;
 mod client_info;
+mod chat_input;
 mod block_light_data;
 mod light_dampening_data;
 mod loot_tables;

@@ -1,0 +1,58 @@
+{
+  "serverbound_chat": "1168656c6c6f20e4bda0e5a5bd20f09f8c8d000001a3185e32401122334455667788000000000000",
+  "player_chat": "030000000000000001000000000000000202001168656c6c6f20e4bda0e5a5bd20f09f8c8d000001a3185e3240112233445566778800000001080005416c69636500",
+  "say": "08001368656c6c6f20e4bda0e5a5bd20eda0bcedbc8d0508000653657276657200",
+  "body": "1168656c6c6f20e4bda0e5a5bd20f09f8c8d000001a3185e3240112233445566778800",
+  "protocol": 777,
+  "text": "hello \u4f60\u597d \ud83c\udf0d",
+  "producer": "ChatWireFixture.java: official packet StreamCodecs, strict decode-to-end",
+  "registry_sha256": "e4e1144c6ebc23550772b8015bf468da92f387bf1ce69eede611be30b97cc396",
+  "player_filtered": "040000000000000001000000000000000203000661f09f8cb162000001a3185e32401122334455667788000002010201080005416c69636500",
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "character_cases": [
+    {
+      "code": 0,
+      "allowed": false
+    },
+    {
+      "code": 10,
+      "allowed": false
+    },
+    {
+      "code": 31,
+      "allowed": false
+    },
+    {
+      "code": 32,
+      "allowed": true
+    },
+    {
+      "code": 65,
+      "allowed": true
+    },
+    {
+      "code": 127,
+      "allowed": false
+    },
+    {
+      "code": 133,
+      "allowed": true
+    },
+    {
+      "code": 160,
+      "allowed": true
+    },
+    {
+      "code": 167,
+      "allowed": false
+    },
+    {
+      "code": 8199,
+      "allowed": true
+    },
+    {
+      "code": 127757,
+      "allowed": true
+    }
+  ]
+}

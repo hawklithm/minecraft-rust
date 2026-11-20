@@ -118,6 +118,7 @@ impl ChatHistory {
                 let Some(overlay) = r.byte() else {
                     return false;
                 };
+                if overlay > 1 || r.offset != payload.len() { return false; }
                 let id = self.local_id();
                 self.insert(
                     ChatMessage {
@@ -135,6 +136,8 @@ impl ChatHistory {
                 let Some(text) = r.component() else {
                     return false;
                 };
+                let Some(text) = r.bound_text(text) else { return false; };
+                if r.offset != payload.len() { return false; }
                 let id = self.local_id();
                 self.insert(
                     ChatMessage {
@@ -227,6 +230,7 @@ impl ChatHistory {
             let Some(b) = r.take(n as usize) else {
                 return false;
             };
+            // 26.3 BIT_SET is a length-prefixed byte array, not a LongArray.
             b.to_vec()
         } else {
             Vec::new()
@@ -234,6 +238,8 @@ impl ChatHistory {
         if filter > 2 {
             return false;
         }
+        let Some(bound) = r.bound() else { return false; };
+        if r.offset != r.bytes.len() { return false; }
         self.push_signatures(last_seen, signature);
         if filter == 1 {
             return true;
@@ -242,6 +248,7 @@ impl ChatHistory {
         if filter == 2 {
             text = apply_filter_mask(&text, &bits);
         }
+        let Some(text) = decorate_bound(bound, text) else { return false; };
         self.insert(
             ChatMessage {
                 text,
@@ -414,7 +421,22 @@ impl<'a> ChatReader<'a> {
     }
     fn nbt_string(&mut self) -> Option<String> {
         let n = u16::from_be_bytes(self.take(2)?.try_into().ok()?) as usize;
-        Some(String::from_utf8_lossy(self.take(n)?).into_owned())
+        decode_mutf8(self.take(n)?)
+    }
+    fn bound(&mut self) -> Option<(u32, String, Option<String>)> {
+        let holder = self.varint()?;
+        // The default seven entries are pinned to the captured 26.3 registry.
+        // Direct/custom chat types need the registry/resource reload path.
+        if !(1..=7).contains(&holder) { return None; }
+        let name = self.component()?;
+        let target = match self.byte()? {
+            0 => None, 1 => Some(self.component()?), _ => return None,
+        };
+        if matches!(holder, 4 | 6 | 7) && target.is_none() { return None; }
+        Some((holder, name, target))
+    }
+    fn bound_text(&mut self, text: String) -> Option<String> {
+        decorate_bound(self.bound()?, text)
     }
     fn component(&mut self) -> Option<String> {
         let kind = self.byte()?;
@@ -535,15 +557,58 @@ impl<'a> ChatReader<'a> {
     }
 }
 
-/// Encode a submitted chat line. Plain messages use the unsigned 26.3 chat
-/// packet with an empty LastSeenMessages update; slash-prefixed input uses the
-/// unsigned chat-command packet (without the leading slash).
+/// Decode Java's NBT string form, including surrogate pairs and encoded NUL.
+fn decode_mutf8(bytes: &[u8]) -> Option<String> {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = bytes[i]; i += 1;
+        let unit = if a < 0x80 { a as u16 }
+        else if a & 0xe0 == 0xc0 {
+            let b = *bytes.get(i)?; i += 1;
+            if b & 0xc0 != 0x80 { return None; }
+            let u = (((a & 0x1f) as u16) << 6) | (b & 0x3f) as u16;
+            if u < 0x80 && u != 0 { return None; } u
+        } else if a & 0xf0 == 0xe0 {
+            let b = *bytes.get(i)?; let c = *bytes.get(i + 1)?; i += 2;
+            if b & 0xc0 != 0x80 || c & 0xc0 != 0x80 { return None; }
+            let u = (((a & 0xf) as u16) << 12) | (((b & 0x3f) as u16) << 6) | (c & 0x3f) as u16;
+            if u < 0x800 { return None; } u
+        } else { return None; };
+        units.push(unit);
+    }
+    String::from_utf16(&units).ok()
+}
+
+// Default en_us decorations, in the exact captured 26.3 registry order.
+// Styling, other languages and custom/direct registry entries remain resource scope.
+fn decorate_bound(bound: (u32, String, Option<String>), text: String) -> Option<String> {
+    let (holder, name, target) = bound;
+    Some(match holder {
+        1 => format!("<{name}> {text}"),
+        2 => format!("* {name} {text}"),
+        3 => format!("{name} whispers to you: {text}"),
+        4 => format!("You whisper to {}: {text}", target?),
+        5 => format!("[{name}] {text}"),
+        6 => format!("-> {} <{name}> {text}", target?),
+        7 => format!("{} <{name}> {text}", target?),
+        _ => return None,
+    })
+}
+
+fn allowed_chat_character(c: char) -> bool {
+    // StringUtil.isAllowedChatCharacter: C1 characters are permitted too.
+    c >= ' ' && c != '\u{7f}' && c != '\u{a7}'
+}
+
+/// Encode offline chat with an empty last-seen update, or a slash command.
 pub fn encode_submission(input: &str, timestamp_millis: i64, salt: i64) -> Option<(u32, Vec<u8>)> {
-    if input.trim().is_empty() || input.chars().count() > 256 {
+    if input.trim().is_empty() || input.encode_utf16().count() > 256
+        || input.chars().any(|c| !allowed_chat_character(c)) {
         return None;
     }
     if let Some(command) = input.strip_prefix('/') {
-        if command.is_empty() || command.chars().count() > 256 {
+        if command.is_empty() || command.encode_utf16().count() > 256 {
             return None;
         }
         let mut payload = Vec::with_capacity(command.len() + 5);
@@ -597,14 +662,24 @@ pub fn replace_utf16_range(text: &str, start: u32, length: u32, replacement: &st
         || (end > 0 && offsets[end as usize] == offsets[end as usize - 1])
         || start_byte > end_byte || (start_byte < text.len() && !text.is_char_boundary(start_byte))
         || (end_byte < text.len() && !text.is_char_boundary(end_byte)) { return None; }
-    Some(format!("{}{}{}", &text[..start_byte], replacement, &text[end_byte..]))
+    let available = 256u32.checked_sub(units.checked_sub(length)?)? as usize;
+    let mut inserted = String::new();
+    let mut inserted_units = 0;
+    for ch in replacement.chars().filter(|c| allowed_chat_character(*c)) {
+        if inserted_units + ch.len_utf16() > available { break; }
+        inserted.push(ch); inserted_units += ch.len_utf16();
+    }
+    Some(format!("{}{}{}", &text[..start_byte], inserted, &text[end_byte..]))
 }
 
 /// Append platform-provided text while keeping the vanilla input limit and
 /// dropping control characters.
 pub fn append_input_text(input: &mut String, text: &str) {
+    let mut units = input.encode_utf16().count();
     for ch in text.chars() {
-        if !ch.is_control() && input.chars().count() < 256 { input.push(ch); }
+        if !allowed_chat_character(ch) { continue; }
+        if units + ch.len_utf16() > 256 { break; }
+        input.push(ch); units += ch.len_utf16();
     }
 }
 
@@ -695,7 +770,14 @@ mod tests {
         crate::protocol::write_varint(&mut out, 0);
         out.push(0);
         crate::protocol::write_varint(&mut out, 0);
+        default_bound(&mut out);
         out
+    }
+
+    fn default_bound(out: &mut Vec<u8>) {
+        out.push(1);
+        nbt_string("Alice", out);
+        out.push(0);
     }
 
     #[test]
@@ -708,8 +790,11 @@ mod tests {
         assert!(history.entries()[0].overlay);
         let mut disguised = Vec::new();
         nbt_string("server message", &mut disguised);
+        disguised.push(5);
+        nbt_string("Server", &mut disguised);
+        disguised.push(0);
         assert!(history.receive(CB_DISGUISED_CHAT, &disguised));
-        assert_eq!(history.lines(), ["action bar", "server message"]);
+        assert_eq!(history.lines(), ["action bar", "[Server] server message"]);
 
         let mut suggestions = Vec::new();
         crate::protocol::write_varint(&mut suggestions, 19);
@@ -737,25 +822,26 @@ mod tests {
         let packet = player_packet([0xabu8; 16], 7, signature, "hello");
         assert!(history.receive(CB_PLAYER_CHAT, &packet));
         assert!(history.receive(CB_PLAYER_CHAT, &packet));
-        assert_eq!(history.lines(), ["hello"]);
+        assert_eq!(history.lines(), ["<Alice> hello"]);
         let mut delete = Vec::new();
         crate::protocol::write_varint(&mut delete, 1);
         assert!(history.receive(CB_DELETE_CHAT, &delete));
         assert!(history.entries().is_empty());
         assert!(history.receive(CB_PLAYER_CHAT, &packet));
-        assert_eq!(history.lines(), ["hello"]);
+        assert_eq!(history.lines(), ["<Alice> hello"]);
     }
 
     #[test]
     fn player_chat_filter_mask_respects_utf16_offsets_without_invalid_unicode() {
         let mut packet = player_packet([2; 16], 1, [1; 256], "a🌱b");
-        packet.pop();
+        packet.truncate(packet.len() - 11); // old filter + complete Bound
         crate::protocol::write_varint(&mut packet, 2);
         crate::protocol::write_varint(&mut packet, 1);
-        packet.push(0b0000_0010);
+        packet.push(2);
+        default_bound(&mut packet);
         let mut history = ChatHistory::default();
         assert!(history.receive(CB_PLAYER_CHAT, &packet));
-        assert_eq!(history.lines(), ["a#b"]);
+        assert_eq!(history.lines(), ["<Alice> a#b"]);
     }
 
     #[test]

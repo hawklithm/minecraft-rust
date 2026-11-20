@@ -231,7 +231,7 @@ pub fn encode_sound_entity(
 
 /// Literal `Component` in the official 26.3 stream codec: unnamed NBT TAG_String.
 /// Packet fields such as SystemChat's overlay flag belong to their callers.
-fn text_component(text: &str) -> Vec<u8> {
+pub(crate) fn text_component(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + 3);
     out.push(crate::nbt::TAG_STRING);
     crate::nbt::write_java_utf(&mut out, text);

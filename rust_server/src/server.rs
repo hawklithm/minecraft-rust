@@ -36,6 +36,7 @@ pub struct ServerState {
     /// console command queue drained by the 20 TPS loop (RCON/management inject here)
     pub console_commands: Mutex<VecDeque<String>>,
     pub stop_requested: std::sync::atomic::AtomicBool,
+    pub chat_message_index: std::sync::atomic::AtomicU32,
     pub status_heartbeat_interval: u64, // status-heartbeat-interval (seconds, 0=off)
     /// S1 (E55): the live server world — lazily generated chunks + block
     /// edits, shared by every game-phase connection. Fresh-world seed comes
@@ -71,6 +72,7 @@ impl ServerState {
             rsa_private: priv_key,
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
+            chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: heartbeat,
             // E65: the world is persisted under `world/` (Anvil region files +
             // level.dat). `MC_WORLD_DIR` overrides the directory, which the

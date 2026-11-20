@@ -914,6 +914,7 @@ async fn configuration_stage(
         std::collections::BTreeSet::new();
     let mut view_center: Option<(i32, i32)> = None;
     let mut chunk_generation: Option<ChunkGenerationTask> = None;
+    let mut chat_session = crate::chat_input::Session::new();
     // E73: the vitals this connection has already been told about (`None` until
     // the first sync, so a returning player's restored state is pushed).
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
@@ -2896,19 +2897,67 @@ async fn configuration_stage(
                     let _ = conn.write_packet_plain(CB_COMMAND_SUGGESTIONS, &answer).await;
                 }
             }
+            Ok(Ok(Some((SB_CHAT, payload)))) if game_entered => {
+                let message = match crate::chat_input::decode(&payload) {
+                    Ok(message) => message,
+                    Err(crate::chat_input::DecodeError::SignedSessionRequired) => {
+                        let reply = crate::client_info::encode_system_chat(
+                            "Signed chat requires an authenticated chat session", false);
+                        conn.write_packet_plain(CB_SYSTEM_CHAT, &reply).await?;
+                        continue;
+                    }
+                    Err(crate::chat_input::DecodeError::Invalid) => {
+                        conn.write_packet_plain(CB_DISCONNECT,
+                            &crate::game_packets_extra::encode_disconnect("Invalid chat packet")).await?;
+                        break;
+                    }
+                };
+                if let Err(reason) = chat_session.admit(&message) {
+                    conn.write_packet_plain(CB_DISCONNECT,
+                        &crate::game_packets_extra::encode_disconnect(reason)).await?;
+                    break;
+                }
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if world.client_information.get(&player_key).is_some_and(|info| info.chat_visibility == 2) {
+                    world.send_to(player_key, CB_SYSTEM_CHAT,
+                        crate::client_info::encode_system_chat("Chat disabled in client options.", false));
+                    continue;
+                }
+                let Some(sender) = world.player_uuids.get(&player_key).copied() else { continue };
+                let Ok(global) = state.chat_message_index.fetch_update(
+                    std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+                    |index| (index < i32::MAX as u32).then_some(index + 1)) else { continue };
+                let packet = crate::chat_input::encode_player(global, sender,
+                    chat_session.next_index, &message, player_name);
+                chat_session.next_index += 1;
+                queue_chat_packet(&mut world, CB_PLAYER_CHAT, packet, false);
+            }
             // E93 (G1.7): `chat_command` (SB 7) -> execute through the same
             // `run_command` surface RCON uses, then answer with CB 124
             // `system_chat`. The Component is a plain NBT String
             // (`ComponentSerialization.CODEC` accepts `Codec.STRING`).
             Ok(Ok(Some((SB_CHAT_COMMAND, payload)))) if game_entered => {
                 if let Some(command) = crate::client_info::decode_chat_command(&payload) {
-                    let reply = run_command(&state, &command);
+                    // Player /say keeps its actual source; RCON/console use Server.
+                    // The broadcast itself is the feedback, so do not echo it twice.
+                    let reply = if command.split_whitespace().next() == Some("say") {
+                        let message = command.trim_start().strip_prefix("say").unwrap().trim();
+                        if message.is_empty() { Some("Usage: say <message>".to_string()) }
+                        else {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            queue_chat_packet(&mut world, CB_DISGUISED_CHAT,
+                                crate::chat_input::encode_announcement(message, player_name), true);
+                            None
+                        }
+                    } else { Some(run_command(&state, &command)) };
                     {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         w.session_counters.chat_commands_executed += 1;
                     }
-                    let answer = crate::client_info::encode_system_chat(&reply, false);
-                    let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &answer).await;
+                    if let Some(reply) = reply {
+                        let answer = crate::client_info::encode_system_chat(&reply, false);
+                        let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &answer).await;
+                    }
                 }
             }
             Ok(Ok(Some((SB_DEBUG_SUBSCRIPTION_REQUEST, payload)))) if game_entered => {
@@ -4412,8 +4461,17 @@ fn encode_cooking_recipe_awards(recipe_ids: &[&'static str]) -> Vec<u8> {
     crate::game_packets_extra::encode_recipe_book_add(&refs, false)
 }
 
-/// Dispatch a console command (replicates the RCON/management/console command
-/// surface for the most observable commands).
+/// Route chat only to recipients whose negotiated visibility accepts it.
+fn queue_chat_packet(world: &mut crate::block_interaction::BlockWorld,
+                     packet_id: u32, payload: Vec<u8>, system: bool) {
+    let recipients: Vec<_> = world.player_names.keys().copied().filter(|key| {
+        let visibility = world.client_information.get(key).map_or(0, |info| info.chat_visibility);
+        visibility == 0 || (system && visibility == 1)
+    }).collect();
+    for key in recipients { world.send_to(key, packet_id, payload.clone()); }
+}
+
+/// Dispatch a console, RCON or management command.
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
     // R07.0: low-disturbance timing — only surfaces a command that itself took
     // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
@@ -4450,6 +4508,10 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         "say" => {
             let msg = parts[1..].join(" ");
+            if msg.is_empty() { return "Usage: say <message>".to_string(); }
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            queue_chat_packet(&mut world, CB_DISGUISED_CHAT,
+                crate::chat_input::encode_announcement(&msg, "Server"), true);
             format!("[Server] {}", msg)
         }
         "stop" => {
@@ -7325,6 +7387,7 @@ mod r07_chunk_generation_tests {
             max_players: 20, session_id: [0; 16], rsa_public, rsa_private,
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
+            chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0, world: Mutex::new(world),
         })
     }
