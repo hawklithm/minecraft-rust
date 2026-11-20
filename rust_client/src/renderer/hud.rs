@@ -2,13 +2,11 @@
 //! world pass — crosshair + 9-slot hotbar — using a second, tiny graphics
 //! pipeline on the same render pass (load-op Load keeps the world pixels).
 //!
-//! Bounded scope (documented, honest): no text glyphs, no item icons, no
-//! health/hunger bars, no chat/pause menus. The C3 procedural atlas holds
-//! block sprites only, so in-frame text would need a font texture; the F3
-//! debug overlay is therefore rendered into the **window title** instead
-//! (fps / position / chunk count). Full-screen menus are a later C4 item.
+//! Provider fonts use one alpha-sampled quad per glyph. Missing resource or
+//! atlas-budget failure retains the bounded row-geometry/legacy fallback.
 //!
-//! Vertex format (24 bytes): `pos` in NDC (x: -1 left → +1 right,
+//! Vertex format (36 bytes): position, RGBA and font UV/array layer.
+//! `pos` in NDC (x: -1 left → +1 right,
 //! y: +1 top → -1 bottom — E123 实测：这个渲染目标 NDC +Y 在屏幕顶部）
 //! writes through its flipped projection) + per-vertex RGBA color. Built in
 //! pixel space and converted, so hotbar slots stay square regardless of the
@@ -19,12 +17,13 @@
 
 use pyronyx::vk;
 
-/// One HUD quad vertex: NDC position + RGBA color (24 bytes, `repr(C)`).
+/// One HUD quad vertex: NDC position, RGBA, font UV and array layer.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct HudVertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
+    pub tex: [f32; 3],
 }
 
 pub const HUD_VERTEX_BYTES: usize = std::mem::size_of::<HudVertex>();
@@ -33,10 +32,13 @@ const HUD_VERTEX_SRC: &str = r#"
 struct VertexIn {
     @location(0) pos: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) tex: vec3<f32>,
 };
 
 struct VertexOut {
     @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) layer: i32,
     @builtin(position) clip: vec4<f32>,
 };
 
@@ -45,23 +47,32 @@ fn vs(input: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip = vec4<f32>(input.pos, 0.0, 1.0);
     out.color = input.color;
+    out.uv = input.tex.xy;
+    out.layer = i32(input.tex.z);
     return out;
 }
 "#;
 
 const HUD_FRAGMENT_SRC: &str = r#"
+@group(0) @binding(0) var font_mask: texture_2d_array<f32>;
+@group(0) @binding(1) var font_sampler: sampler;
 struct VertexOut {
     @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) layer: i32,
     @builtin(position) clip: vec4<f32>,
 };
 
 @fragment
 fn fs(input: VertexOut) -> @location(0) vec4<f32> {
-    return input.color;
+    // Resolve exact texel-edge ties consistently with top-left solid quads.
+    let uv = input.uv + vec2<f32>(1.0 / 1024.0) / vec2<f32>(textureDimensions(font_mask));
+    let mask = textureSample(font_mask, font_sampler, uv, input.layer).r;
+    return vec4<f32>(input.color.rgb, input.color.a * mask);
 }
 "#;
 
-/// The HUD pipeline: triangle list, no descriptors, no cull, no depth,
+/// The HUD pipeline: sampled font alpha, no cull, no depth,
 /// alpha-blended color writes. Render-pass compatible with the block pass.
 pub struct HudPipeline {
     pub vertex_module: vk::ShaderModule,
@@ -76,6 +87,7 @@ impl HudPipeline {
         render_pass: vk::RenderPass,
         width: u32,
         height: u32,
+        descriptor_set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, vk::Error> {
         let vert = crate::renderer::pipeline::compile_wgsl_to_spv(
             HUD_VERTEX_SRC,
@@ -123,6 +135,10 @@ impl HudPipeline {
                 format: vk::Format::R32G32B32A32Sfloat,
                 offset: 8,
                 ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2, binding: 0, format: vk::Format::R32G32B32Sfloat,
+                offset: 24, ..Default::default()
             },
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo {
@@ -199,11 +215,11 @@ impl HudPipeline {
             attachments: attachments.as_ptr(),
             ..Default::default()
         };
-        // No descriptor sets at all.
+        // Same image/sampler/unused-UBO layout as the world pipeline, separate set.
         let layout = device.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo {
-                set_layout_count: 0,
-                set_layouts: std::ptr::null(),
+                set_layout_count: 1,
+                set_layouts: &descriptor_set_layout,
                 push_constant_range_count: 0,
                 push_constant_ranges: std::ptr::null(),
                 ..Default::default()
@@ -280,11 +296,20 @@ fn push_quad(
     width: u32,
     height: u32,
 ) {
+    let white = super::font_atlas::global().map_or([0.5,0.5,0.0], |atlas| atlas.white_uv());
+    push_textured_quad(out,x0,y0,x1,y1,color,width,height,white,white);
+}
+
+fn push_textured_quad(out: &mut (Vec<HudVertex>, Vec<u32>),
+    x0: f32, y0: f32, x1: f32, y1: f32, color: [f32;4], width: u32, height: u32,
+    uv0: [f32;3], uv1: [f32;3]) {
     let base = out.0.len() as u32;
-    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+    for (x, y, u, v) in [(x0,y0,uv0[0],uv0[1]),(x1,y0,uv1[0],uv0[1]),
+                         (x1,y1,uv1[0],uv1[1]),(x0,y1,uv0[0],uv1[1])] {
         out.0.push(HudVertex {
             pos: px_to_ndc(x, y, width, height),
             color,
+            tex: [u,v,uv0[2]],
         });
     }
     out.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -551,12 +576,23 @@ fn push_text(
     height: u32,
 ) {
     let font = super::font::global();
+    let atlas = super::font_atlas::global();
     let (mut ox, mut oy) = (x, y);
     for c in text.chars() {
         if c == '\n' { ox = x; oy += 9.0 * scale; continue; }
         if c == '\r' { continue; }
         if let Some(glyph) = font.and_then(|font| font.glyph(c)) {
             let pixel = glyph.pixel_scale * scale;
+            if let Some(atlas) = atlas {
+                if let Some(rect) = atlas.glyph(c) {
+                    let (uv0,uv1) = atlas.uv(rect);
+                    let py = oy + glyph.top * scale;
+                    push_textured_quad(out,ox,py,ox+glyph.width as f32*pixel,
+                        py+glyph.rows.len() as f32*pixel,color,width,height,uv0,uv1);
+                }
+                ox += glyph.advance * scale;
+                continue;
+            }
             for (row, bits) in glyph.rows.iter().enumerate() {
                 let mut col = 0;
                 while col < glyph.width {
@@ -965,13 +1001,14 @@ mod tests {
         assert_eq!(frag[0], 0x07230203, "fragment SPIR-V magic");
     }
 
-    /// Vertex layout: 24 bytes, pos at 0, color at 8.
+    /// Vertex layout includes UV/layer at24, shared by Rust and Vulkan attributes.
     #[test]
-    fn hud_vertex_layout_is_24_bytes() {
+    fn hud_vertex_layout_is_36_bytes() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(size_of::<HudVertex>(), 24);
+        assert_eq!(size_of::<HudVertex>(), 36);
         assert_eq!(offset_of!(HudVertex, pos), 0);
         assert_eq!(offset_of!(HudVertex, color), 8);
+        assert_eq!(offset_of!(HudVertex, tex), 24);
     }
 
     /// Geometry: crosshair = 2 quads, hotbar = 1 backdrop + 9 slots = 12
@@ -1046,8 +1083,19 @@ mod tests {
         };
         push_text(&mut out, 0.0, 0.0, "I", 2.0, [1.0; 4], 800, 600);
         let actual: f32 = out.0.chunks_exact(4).map(|quad| {
-            ((quad[2].pos[0] - quad[0].pos[0]) * 400.0
-                * (quad[2].pos[1] - quad[0].pos[1]) * 300.0).abs()
+            let area = ((quad[2].pos[0] - quad[0].pos[0]) * 400.0
+                * (quad[2].pos[1] - quad[0].pos[1]) * 300.0).abs();
+            let Some(atlas) = super::super::font_atlas::global() else { return area; };
+            let w = ((quad[2].tex[0]-quad[0].tex[0])*atlas.side as f32).round() as u32;
+            let h = ((quad[2].tex[1]-quad[0].tex[1])*atlas.side as f32).round() as u32;
+            if w == 0 || h == 0 { return area; }
+            let mut ink = 0;
+            for y in 0..h { for x in 0..w {
+                let uv = [quad[0].tex[0]+(x as f32+0.5)/atlas.side as f32,
+                          quad[0].tex[1]+(y as f32+0.5)/atlas.side as f32,quad[0].tex[2]];
+                ink += (atlas.sample(uv) != 0) as u32;
+            }}
+            area * ink as f32 / (w*h) as f32
         }).sum();
         assert!((actual - area).abs() < 0.01, "glyph pixel area {actual} != {area}");
         assert_eq!(out.1.len(), out.0.len() / 4 * 6);

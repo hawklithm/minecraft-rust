@@ -105,6 +105,8 @@ struct GpuState {
     /// E124: 流体用的透明管线（alpha 混合、不写深度）。
     block_fluid: BlockPipeline,
     hud: HudPipeline,
+    _font_image: super::font_gpu::FontImage,
+    hud_desc_set: vk::DescriptorSet,
     framebuffers: Vec<vk::Framebuffer>,
     atlas_image: vk::Image,
     atlas_view: vk::ImageView,
@@ -230,6 +232,7 @@ impl GpuState {
             self.render_pass,
             self.swapchain.extent.width,
             self.swapchain.extent.height,
+            self.block.descriptor_set_layout,
         )
         .map_err(|e| format!("recreate hud pipeline: {e:?}"))?;
         self.create_framebuffers()?;
@@ -460,6 +463,8 @@ impl GpuState {
         }
         if self.hud_index_count > 0 {
             self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.hud.pipeline);
+            self.cmd.bind_descriptor_sets(vk::PipelineBindPoint::Graphics,
+                self.hud.pipeline_layout,0,&[self.hud_desc_set],&[]);
             self.cmd.bind_vertex_buffers(0, &[self.hud_vbo], &[0]);
             self.cmd.bind_index_buffer(self.hud_ibo, 0, vk::IndexType::Uint32);
             self.cmd.draw_indexed(self.hud_index_count as u32, 1, 0, 0, 0);
@@ -1737,7 +1742,8 @@ impl PlayApp {
             swapchain.extent.height,
         )
         .map_err(|e| format!("fluid pipeline: {e:?}"))?;
-        let hud = HudPipeline::new(&ctx.device, render_pass, swapchain.extent.width, swapchain.extent.height)
+        let hud = HudPipeline::new(&ctx.device, render_pass, swapchain.extent.width,
+            swapchain.extent.height,block.descriptor_set_layout)
             .map_err(|e| format!("hud pipeline: {e:?}"))?;
 
         // ── atlas upload (one-time command buffer) ──
@@ -1878,7 +1884,9 @@ impl PlayApp {
             ctx.device.free_command_buffers(ctx.command_pool, &[cmd.handle()]);
         }
 
-        // ── sampler + descriptor set (E51's three bindings) ──
+        let font_image = super::font_gpu::FontImage::new(&ctx)?;
+
+        // Separate world/font image sets, with the same E51 layout.
         let sampler = vk_res(
             ctx.device.create_sampler(
                 &vk::SamplerCreateInfo {
@@ -1903,14 +1911,14 @@ impl PlayApp {
             "create_sampler",
         )?;
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SampledImage, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::Sampler, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UniformBuffer, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SampledImage, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::Sampler, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UniformBuffer, descriptor_count: 2 },
         ];
         let desc_pool = vk_res(
             ctx.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
-                    max_sets: 1,
+                    max_sets: 2,
                     pool_size_count: pool_sizes.len() as u32,
                     pool_sizes: pool_sizes.as_ptr(),
                     ..Default::default()
@@ -1919,13 +1927,13 @@ impl PlayApp {
             ),
             "create_descriptor_pool",
         )?;
-        let set_layouts = [block.descriptor_set_layout];
-        let mut sets = [vk::DescriptorSet::null()];
+        let set_layouts = [block.descriptor_set_layout;2];
+        let mut sets = [vk::DescriptorSet::null();2];
         vk_res(
             ctx.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo {
                     descriptor_pool: desc_pool,
-                    descriptor_set_count: 1,
+                    descriptor_set_count: 2,
                     set_layouts: set_layouts.as_ptr(),
                     ..Default::default()
                 },
@@ -1989,6 +1997,8 @@ impl PlayApp {
             image_view: vk::ImageView::null(),
             image_layout: vk::ImageLayout::Undefined,
         };
+        let font_info = vk::DescriptorImageInfo { image_view: font_image.view,
+            image_layout: vk::ImageLayout::ShaderReadOnlyOptimal, ..Default::default() };
         let buffer_info = vk::DescriptorBufferInfo {
             buffer: ubo,
             offset: 0,
@@ -2019,6 +2029,15 @@ impl PlayApp {
                 buffer_info: &buffer_info,
                 ..Default::default()
             },
+            vk::WriteDescriptorSet { dst_set: sets[1], dst_binding: 0, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::SampledImage, image_info: &font_info,
+                ..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[1], dst_binding: 1, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::Sampler, image_info: &sampler_info,
+                ..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[1], dst_binding: 2, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::UniformBuffer, buffer_info: &buffer_info,
+                ..Default::default() },
         ];
         ctx.device.update_descriptor_sets(&writes, &[]);
 
@@ -2041,6 +2060,8 @@ impl PlayApp {
             block,
             block_fluid,
             hud,
+            _font_image: font_image,
+            hud_desc_set: sets[1],
             framebuffers: Vec::new(),
             atlas_image,
             atlas_view,

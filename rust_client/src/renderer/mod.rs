@@ -14,6 +14,8 @@ pub mod skip;
 pub mod frame;
 pub mod hud;
 pub mod font;
+pub mod font_atlas;
+mod font_gpu;
 pub mod screens;
 pub mod options;
 pub mod servers;

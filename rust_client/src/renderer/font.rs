@@ -63,6 +63,9 @@ impl Font {
     }
 
     pub fn glyph(&self, ch: char) -> Option<&Glyph> { self.glyphs.get(&ch) }
+    pub fn iter(&self) -> impl Iterator<Item=(char, &Glyph)> {
+        self.glyphs.iter().map(|(ch, glyph)| (*ch, glyph))
+    }
 
     /// Measure Unicode scalars using the SAME advances as the HUD renderer.
     pub fn width(&self, text: &str) -> f32 {

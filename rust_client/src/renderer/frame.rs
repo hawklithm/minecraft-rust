@@ -501,6 +501,14 @@ pub(crate) fn make_image(
     format: vk::Format,
     usage: vk::ImageUsageFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory), String> {
+    make_image_layers(device, physical, width, height, 1, format, usage)
+}
+
+pub(crate) fn make_image_layers(
+    device: &vk::Device, physical: &vk::PhysicalDevice, width: u32, height: u32,
+    layers: u32, format: vk::Format, usage: vk::ImageUsageFlags,
+) -> Result<(vk::Image, vk::DeviceMemory), String> {
+    if width == 0 || height == 0 || layers == 0 { return Err("empty image extent".into()); }
     let ci = vk::ImageCreateInfo {
         image_type: vk::ImageType::Type2D,
         format,
@@ -510,7 +518,7 @@ pub(crate) fn make_image(
             depth: 1,
         },
         mip_levels: 1,
-        array_layers: 1,
+        array_layers: layers,
         samples: vk::SampleCountFlags::Type1,
         tiling: vk::ImageTiling::Optimal,
         usage,
@@ -520,17 +528,23 @@ pub(crate) fn make_image(
     };
     let image = vk_res(device.create_image(&ci, None), "create_image")?;
     let req = device.get_image_memory_requirements(image);
+    let memory_type_index = match find_memory_type(physical, req.memory_type_bits, vk::MemoryPropertyFlags::DeviceLocal) {
+        Ok(index) => index,
+        Err(error) => { unsafe { device.destroy_image(image, None); } return Err(error); }
+    };
     let ai = vk::MemoryAllocateInfo {
         allocation_size: req.size,
-        memory_type_index: find_memory_type(
-            physical,
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::DeviceLocal,
-        )?,
+        memory_type_index,
         ..Default::default()
     };
-    let memory = vk_res(device.allocate_memory(&ai, None), "allocate_memory(image)")?;
-    vk_res(device.bind_image_memory(image, memory, 0), "bind_image_memory")?;
+    let memory = match vk_res(device.allocate_memory(&ai, None), "allocate_memory(image)") {
+        Ok(memory) => memory,
+        Err(error) => { unsafe { device.destroy_image(image, None); } return Err(error); }
+    };
+    if let Err(error) = vk_res(device.bind_image_memory(image, memory, 0), "bind_image_memory") {
+        unsafe { device.destroy_image(image, None); device.free_memory(memory, None); }
+        return Err(error);
+    }
     Ok((image, memory))
 }
 
@@ -540,9 +554,20 @@ pub(crate) fn make_image_view(
     format: vk::Format,
     aspect: vk::ImageAspectFlags,
 ) -> Result<vk::ImageView, String> {
+    make_image_view_typed(device, image, format, aspect, 1, vk::ImageViewType::Type2D)
+}
+
+pub(crate) fn make_image_view_array(device: &vk::Device, image: vk::Image,
+    format: vk::Format, aspect: vk::ImageAspectFlags, layers: u32) -> Result<vk::ImageView, String> {
+    make_image_view_typed(device, image, format, aspect, layers, vk::ImageViewType::Type2DArray)
+}
+
+fn make_image_view_typed(device: &vk::Device, image: vk::Image,
+    format: vk::Format, aspect: vk::ImageAspectFlags, layers: u32,
+    view_type: vk::ImageViewType) -> Result<vk::ImageView, String> {
     let ci = vk::ImageViewCreateInfo {
         image,
-        view_type: vk::ImageViewType::Type2D,
+        view_type,
         format,
         components: vk::ComponentMapping {
             r: vk::ComponentSwizzle::R,
@@ -555,7 +580,7 @@ pub(crate) fn make_image_view(
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
-            layer_count: 1,
+            layer_count: layers,
         },
         ..Default::default()
     };
