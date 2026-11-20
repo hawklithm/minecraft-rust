@@ -19,7 +19,6 @@ import zipfile
 
 from PIL import Image
 from item_icon_errors import Unsupported
-from item_icon_nodes import resolve_gui_node
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 2
@@ -153,6 +152,9 @@ class Pack:
         for field, expected in (("rotation", [0, 0, 0]), ("translation", [0, 0, 0]), ("scale", [1, 1, 1])):
             if gui.get(field, expected) != expected:
                 raise Unsupported("generated model has nonidentity GUI transform")
+        return self.generated_model_layers(model)
+
+    def generated_model_layers(self, model):
         layers = []
         textures = model.get("textures", {})
         # Native ItemModelGenerator.LAYERS, verified from the local client jar.
@@ -166,17 +168,26 @@ class Pack:
         return layers
 
     def static_layers(self, definition: dict):
-        node = resolve_gui_node(definition.get("model", {}))
-        if node.get("type") != "minecraft:model":
-            raise Unsupported("item node " + str(node.get("type")))
-        if node.get("tints"):
-            raise Unsupported("tinted model requires stack/context tint source")
-        model = self.model(node["model"])
-        if model.get("generated"):
-            return "GENERATED_STATIC", self.generated_layers({"model": node})
-        from cuboid_icon_raster import raster
-        image = raster(self, model)
-        return "CUBOID_STATIC", [("cuboid:" + canonical(node["model"]), image)]
+        if definition.get("oversized_in_gui", False):
+            raise Unsupported("oversized item requires direct GUI renderer")
+        from item_icon_poses import flatten_gui_models, is_identity_pose, translated_generated_layers
+        parts = [(node, translation, self.model(node["model"])) for node, translation in flatten_gui_models(definition.get("model", {}))]
+        if len(parts) == 1 and parts[0][2].get("generated"):
+            node, translation, model = parts[0]
+            gui = model.get("display", {}).get("gui", {})
+            identity = all(gui.get(field, default) == default for field, default in (("rotation", [0, 0, 0]), ("translation", [0, 0, 0]), ("scale", [1, 1, 1])))
+            if identity and is_identity_pose(translation):
+                return "GENERATED_STATIC", self.generated_model_layers(model)
+            return "GENERATED_STATIC", translated_generated_layers(self, node, model, translation)
+        if any(model.get("generated") for _, _, model in parts):
+            raise Unsupported("mixed generated/composite models require shared sprite mesh depth")
+        from cuboid_icon_raster import raster_parts
+        image = raster_parts(self, [(model, translation) for _, translation, model in parts])
+        if len(parts) == 1 and is_identity_pose(parts[0][1]):
+            source = "cuboid:" + canonical(parts[0][0]["model"])
+        else:
+            source = "posed_cuboid:" + hashlib.sha256(json.dumps(definition["model"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return "CUBOID_STATIC", [(source, image)]
 
 
 def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:

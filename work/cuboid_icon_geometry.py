@@ -155,11 +155,32 @@ def facing(positions):
     return DIRECTIONS[int(np.argmax(NORMALS @ cross))]
 
 
-def bake_geometry(model):
+def compose_gui_pose(matrix, normal, local):
+    if local is None or np.array_equal(local, np.eye(4, dtype=np.float32)):
+        return matrix, normal
+    local = np.asarray(local, dtype=np.float32)
+    if local.shape != (4, 4) or not np.isfinite(local).all():
+        raise Unsupported("invalid local GUI pose")
+    signs = np.diag(local)[:3]
+    expected = np.eye(4, dtype=np.float32)
+    expected[:3, :3] = np.diag(signs)
+    expected[:3, 3] = local[:3, 3]
+    if not np.array_equal(local, expected) or not np.all(np.abs(signs) == 1):
+        raise Unsupported("local GUI pose requires admitted cardinal rotation")
+    translation = local[:3, 3]
+    result = matrix.copy()
+    result[:3, :3] *= signs
+    for i in range(3):
+        result[i, 3] = fma(matrix[i, 0], translation[0], fma(matrix[i, 1], translation[1], fma(matrix[i, 2], translation[2], matrix[i, 3])))
+    return result, normal * signs
+
+
+def bake_geometry(model, local_transform=None):
     elements = model.get("elements")
     if not isinstance(elements, list) or len(elements) > 4096:
         raise Unsupported("missing or oversized cuboid element list")
     matrix, normal_matrix, trusted = gui_matrices(model)
+    matrix, normal_matrix = compose_gui_pose(matrix, normal_matrix, local_transform)
     result = []
     for index, element in enumerate(elements):
         a, b = vec3(element["from"], "from"), vec3(element["to"], "to")

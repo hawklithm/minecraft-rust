@@ -20,16 +20,30 @@ LIGHTS = {
 
 
 def raster(pack, model):
-    _, quads = bake_geometry(model)
-    if not quads:
-        raise Unsupported("cuboid model has no renderable faces")
-    lights = LIGHTS.get(model.get("gui_light", "side"))
+    return raster_parts(pack, [(model, None)])
+
+
+def raster_parts(pack, parts):
+    if not parts:
+        raise Unsupported("cuboid model has no renderable parts")
+    lighting = parts[0][0].get("gui_light", "side")
+    lights = LIGHTS.get(lighting)
     if lights is None:
         raise Unsupported("unknown cuboid GUI lighting")
+    records = []
+    for model, translation in parts:
+        if model.get("gui_light", "side") != lighting:
+            raise Unsupported("mixed composite GUI lighting requires native first-layer lighting")
+        _, quads = bake_geometry(model, translation)
+        textures = {}
+        records.extend((quad, model, textures) for quad in quads)
+        if len(records) > 4096:
+            raise Unsupported("composite quad count exceeds cache bound")
+    if not records:
+        raise Unsupported("cuboid model has no renderable faces")
     pixels = np.zeros((SIDE, SIDE, 4), dtype=np.uint8)
     depth = np.full((SIDE, SIDE), -np.inf)
-    textures = {}
-    for quad in quads:
+    for quad, model, textures in records:
         reference = quad["texture_reference"]
         if reference not in textures:
             # CuboidFace.texture is a slot name; Native TextureSlots accepts
@@ -41,8 +55,8 @@ def raster(pack, model):
             textures[reference] = (path, raw)
         _, texture = textures[reference]
         points = np.array([v["gui_position"] for v in quad["vertices"]], dtype=np.float64)
-        if np.any(points[:, :2] < -.50001) or np.any(points[:, :2] > .50001):
-            raise Unsupported("oversized cuboid GUI requires atlas allocation semantics")
+        # The native ordinary GuiItemAtlas uses a slot-sized scissor. Keep
+        # the original projection and clip raster coverage to that viewport.
         points[:, :2] = (points[:, :2] + .5) * SIDE
         uv = np.array([v["uv"] for v in quad["vertices"]], dtype=np.float64)
         if np.any(uv < 0) or np.any(uv > 1):
