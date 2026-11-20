@@ -594,11 +594,15 @@ pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8>
 /// `[varint entityId][u8 8][varint 7][varint count][varint raw item registry id]
 /// [0][0][0xFF]`.
 pub fn encode_item_entity_data(entity_id: u32, item_registry_id: u32, count: u32) -> Vec<u8> {
+    encode_item_entity_stack(entity_id,&crate::inventory::Stack::of(item_registry_id,count))
+}
+
+pub fn encode_item_entity_stack(entity_id:u32,stack:&crate::inventory::Stack)->Vec<u8>{
     let mut out = Vec::new();
     write_varint(&mut out, entity_id);
     out.push(ITEM_ENTITY_DATA_ITEM_INDEX);
     write_varint(&mut out, ITEM_STACK_SERIALIZER_ID);
-    crate::inventory::write_stack(&mut out,&crate::inventory::Stack::of(item_registry_id,count));
+    crate::inventory::write_stack(&mut out,stack);
     out.push(0xFF);
     out
 }
@@ -1664,7 +1668,7 @@ impl BlockWorld {
             let id = self.take_entity_id();
             self.dropped_items.insert(
                 id,
-                crate::inventory::DroppedItem::new(id, at, item, stack.count),
+                crate::inventory::DroppedItem::from_stack(id, at, stack),
             );
             self.pending_item_spawns.push(id);
         }
@@ -2297,7 +2301,7 @@ impl BlockWorld {
             let drop_pos = (pos.0 + offset, pos.1 + 0.25, pos.2 - offset);
             self.dropped_items.insert(
                 id,
-                crate::inventory::DroppedItem::new(id, drop_pos, item, stack.count),
+                crate::inventory::DroppedItem::from_stack(id, drop_pos, stack),
             );
             dropped.push((id, drop_pos.0, drop_pos.1, drop_pos.2));
         }
@@ -2827,13 +2831,12 @@ impl BlockWorld {
             return false;
         };
         let selected = inv.selected();
-        let stack = inv.slot(selected);
+        let mut stack = inv.slot(selected);
         if stack.count == 0 || stack.item.is_none() {
             return false;
         }
-        let item = stack.item.expect("checked above");
-        let left = stack.count - 1;
-        inv.set_slot(selected, crate::inventory::Stack::of(item, left));
+        stack.count -= 1;
+        inv.set_slot(selected, if stack.count==0{crate::inventory::Stack::EMPTY}else{stack});
         inv.bump_state();
         true
     }
@@ -2901,12 +2904,12 @@ impl BlockWorld {
             if removed.contains(&left_id) {
                 continue;
             }
-            let Some(mut left) = self.dropped_items.get(&left_id).copied() else { continue };
-            let max_stack = items.by_id(left.item as usize)
+            let Some(mut left) = self.dropped_items.get(&left_id).cloned() else { continue };
+            let max_stack = items.by_id(left.stack.item.unwrap_or(0) as usize)
                 .map(|item| item.max_stack_size as u32)
                 .unwrap_or(64);
-            if left.count == 0
-                || left.count >= max_stack
+            if left.stack.count == 0
+                || left.stack.count >= max_stack
                 || left.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
                 || left.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
             {
@@ -2916,38 +2919,38 @@ impl BlockWorld {
                 if removed.contains(&right_id) {
                     continue;
                 }
-                let Some(mut right) = self.dropped_items.get(&right_id).copied() else { continue };
-                if right.item != left.item
-                    || right.count == 0
-                    || right.count >= max_stack
+                let Some(mut right) = self.dropped_items.get(&right_id).cloned() else { continue };
+                if !right.stack.same_item(&left.stack)
+                    || right.stack.count == 0
+                    || right.stack.count >= max_stack
                     || right.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
                     || right.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
-                    || left.count.saturating_add(right.count) > max_stack
+                    || left.stack.count.saturating_add(right.stack.count) > max_stack
                 {
                     continue;
                 }
                 // ItemEntity.mergeWithNeighbours inflates a 0.25-block box by
-                // 0.5 horizontally; stack components/target UUID are not yet modeled.
+                // 0.5 horizontally; target UUID is not yet modeled.
                 let dx = (left.pos.0 - right.pos.0).abs();
                 let dy = (left.pos.1 - right.pos.1).abs();
                 let dz = (left.pos.2 - right.pos.2).abs();
                 if dx > 0.75 || dy > 0.25 || dz > 0.75 {
                     continue;
                 }
-                let (target_id, mut target, source_id) = if left.count >= right.count {
-                    (left_id, left, right_id)
+                let (target_id, mut target, source_id) = if left.stack.count >= right.stack.count {
+                    (left_id, left.clone(), right_id)
                 } else {
-                    (right_id, right, left_id)
+                    (right_id, right.clone(), left_id)
                 };
-                let source = if source_id == left_id { left } else { right };
-                target.count += source.count;
+                let source = if source_id == left_id { &left } else { &right };
+                target.stack.count += source.stack.count;
                 target.age = target.age.min(source.age);
                 target.pickup_delay = target.pickup_delay.max(source.pickup_delay);
-                self.dropped_items.insert(target_id, target);
+                self.dropped_items.insert(target_id, target.clone());
                 self.dropped_items.remove(&source_id);
                 removed.insert(source_id);
                 outcome.removed.push(source_id);
-                outcome.updated.push(target);
+                outcome.updated.push(target.clone());
                 if source_id == left_id {
                     break;
                 }
@@ -2991,7 +2994,7 @@ impl BlockWorld {
             .collect();
         let keys: Vec<u32> = self.dropped_items.keys().copied().collect();
         for id in keys {
-            let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
+            let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
             item.age = item.age.saturating_add(1);
             if item.pickup_delay > 0
                 && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
@@ -3035,9 +3038,10 @@ impl BlockWorld {
             };
             let before: Vec<crate::inventory::Stack> =
                 (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i)).collect();
-            let leftover = inv.add(item.item, item.count);
-            let taken = item.count - leftover;
+            let leftover = inv.add_stack(item.stack.clone());
+            let taken = item.stack.count - leftover;
             if taken > 0 {
+                outcome.taken.push((id,key,taken));
                 inv.pickups += 1;
                 inv.bump_state();
                 for slot in 0..crate::inventory::SLOT_COUNT {
@@ -3051,9 +3055,9 @@ impl BlockWorld {
                 self.dropped_items.remove(&id);
                 outcome.removed.push(id);
             } else {
-                item.count = leftover;
-                self.dropped_items.insert(id, item);
-                outcome.updated.push(item);
+                item.stack.count = leftover;
+                self.dropped_items.insert(id, item.clone());
+                if taken>0{outcome.updated.push(item);}
             }
         }
         outcome
@@ -3082,7 +3086,7 @@ impl BlockWorld {
         // E149：`EntityType.ITEM.update_interval = 20`。
         let interval = crate::entity_types::update_interval_of("item");
         for id in ids {
-            let Some(mut item) = self.dropped_items.get(&id).copied() else { continue };
+            let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
             if item.on_ground {
                 continue;
             }
@@ -3609,13 +3613,13 @@ impl BlockWorld {
             let id = self.take_entity_id();
             self.dropped_items.insert(
                 id,
-                crate::inventory::DroppedItem::new(
+                crate::inventory::DroppedItem::from_stack(
                     id,
                     (pos.0 + spread, pos.1, pos.2 - spread),
-                    item,
-                    stack.count,
+                    stack.clone(),
                 ),
             );
+            self.pending_item_spawns.push(id);
         }
     }
 
@@ -3888,54 +3892,25 @@ impl BlockWorld {
     ///
 /// inventory (dropping the remainder on the floor like vanilla's
     /// `drop(container)` path is left to the caller).
+    fn return_menu_stack(&mut self,key:u64,stack:&crate::inventory::Stack,at:(f64,f64,f64)){
+        if stack.is_empty(){return;}
+        let leftover=self.inventories.get_mut(&key).map(|inv|inv.add_stack(stack.clone())).unwrap_or(stack.count);
+        if leftover>0{
+            let id=self.take_entity_id();
+            self.dropped_items.insert(id,crate::inventory::DroppedItem::from_stack(id,at,stack.with_count(leftover)));
+            self.pending_item_spawns.push(id);
+        }
+    }
+
     pub fn close_container(&mut self, key: u64) -> Option<crate::containers::OpenMenu> {
         let menu = self.menus.remove(&key)?;
-        if !menu.carried.is_empty() {
-            if let Some(item) = menu.carried.item {
-                if let (Some(inv), Some(_)) = (self.inventories.get_mut(&key), Some(menu.carried.count)) {
-                    let leftover = inv.add_stack(menu.carried.clone());
-                    if leftover > 0 {
-                        let id = self.take_entity_id();
-                        self.dropped_items.insert(
-                            id,
-                            crate::inventory::DroppedItem::new(
-                                id,
-                                (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
-                                item,
-                                leftover,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        // R04.1: `CraftingMenu#removed` — the 3×3 grid and the cursor go back
-        // to the player (`clearContainer(player, craftSlots)` + drop overflow).
+        let at=(menu.pos.0 as f64+0.5,menu.pos.1 as f64+1.0,menu.pos.2 as f64+0.5);
+        self.return_menu_stack(key,&menu.carried,at);
+        // Return stored inputs/cursor, never the derived result slot.
         if menu.kind == crate::containers::MenuKind::Crafting {
             let rt = self.workbenches.entry(key).or_default().clone();
-            let mut stacks: Vec<crate::inventory::Stack> = rt.grid.to_vec();
-            if !rt.carried.is_empty() {
-                stacks.push(rt.carried);
-            }
-            for stack in stacks {
-                let Some(item) = stack.item else { continue };
-                let leftover = self
-                    .inventories
-                    .get_mut(&key)
-                    .map(|inv| inv.add(item, stack.count))
-                    .unwrap_or(stack.count);
-                if leftover > 0 {
-                    let id = self.take_entity_id();
-                    self.dropped_items.insert(
-                        id,
-                        crate::inventory::DroppedItem::new(
-                            id,
-                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
-                            item,
-                            leftover,
-                        ),
-                    );
-                }
+            for stack in rt.grid.iter().chain(std::iter::once(&rt.carried)){
+                self.return_menu_stack(key,stack,at);
             }
             let rt = self.workbenches.entry(key).or_default();
             rt.grid = [crate::inventory::Stack::EMPTY; 9];
@@ -3943,33 +3918,9 @@ impl BlockWorld {
             rt.carried = crate::inventory::Stack::EMPTY;
             rt.quick_craft.reset();
         }
-        // R04.3a: `StonecutterMenu#removed` — the ingredient goes back to the
-        // player; the derived result slot is empty and must not be returned.
         if menu.kind == crate::containers::MenuKind::Stonecutter {
             let rt = self.stonecutters.entry(key).or_default().clone();
-            for stack in [rt.input, rt.carried] {
-                let Some(item) = stack.item else { continue };
-                if stack.count == 0 {
-                    continue;
-                }
-                let leftover = self
-                    .inventories
-                    .get_mut(&key)
-                    .map(|inv| inv.add(item, stack.count))
-                    .unwrap_or(stack.count);
-                if leftover > 0 {
-                    let id = self.take_entity_id();
-                    self.dropped_items.insert(
-                        id,
-                        crate::inventory::DroppedItem::new(
-                            id,
-                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
-                            item,
-                            leftover,
-                        ),
-                    );
-                }
-            }
+            for stack in [rt.input,rt.carried]{self.return_menu_stack(key,&stack,at);}
             let rt = self.stonecutters.entry(key).or_default();
             rt.input = crate::inventory::Stack::EMPTY;
             rt.result = crate::inventory::Stack::EMPTY;
@@ -3977,68 +3928,16 @@ impl BlockWorld {
             rt.selected = -1;
             rt.quick_craft.reset();
         }
-        // R04.3a2: `AnvilMenu#removed` returns its two input slots to the player;
-        // RESULT is derived and is never returned as a stored item.
         if menu.kind == crate::containers::MenuKind::Anvil {
             self.anvil_item_names.remove(&key);
-            let inputs = self
-                .anvil_sessions
-                .remove(&key)
-                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-            for stack in inputs {
-                let Some(item) = stack.item else { continue };
-                if stack.count == 0 {
-                    continue;
-                }
-                let leftover = self
-                    .inventories
-                    .get_mut(&key)
-                    .map(|inv| inv.add_stack(stack.clone()))
-                    .unwrap_or(stack.count);
-                if leftover > 0 {
-                    let id = self.take_entity_id();
-                    self.dropped_items.insert(
-                        id,
-                        crate::inventory::DroppedItem::new(
-                            id,
-                            (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64 + 1.0, menu.pos.2 as f64 + 0.5),
-                            item,
-                            leftover,
-                        ),
-                    );
-                }
-            }
+            let inputs=self.anvil_sessions.remove(&key).unwrap_or([crate::inventory::Stack::EMPTY;2]);
+            for stack in inputs{self.return_menu_stack(key,&stack,at);}
         }
-        // E136: `MerchantMenu#removed` — the payment slots go back to the
-        // player (vanilla drops them for a dead player; we always place them
-        // back in the inventory and drop the overflow).
         if menu.kind == crate::containers::MenuKind::Merchant {
-            let villager = menu.pos.0 as u32;
-            if let Some(slots) = self.merchant_slots.remove(&villager) {
-                for slot in slots
-                    .iter()
-                    .take(crate::containers::MERCHANT_RESULT_SLOT as usize)
-                {
-                    if slot.count == 0 {
-                        continue;
-                    }
-                    let leftover = self
-                        .inventories
-                        .get_mut(&key)
-                        .map(|inv| inv.add_stack(slot.clone()))
-                        .unwrap_or(slot.count);
-                    if leftover > 0 {
-                        let id = self.take_entity_id();
-                        self.dropped_items.insert(
-                            id,
-                            crate::inventory::DroppedItem::new(
-                                id,
-                                (menu.pos.0 as f64 + 0.5, menu.pos.1 as f64, menu.pos.2 as f64 + 0.5),
-                                slot.item.unwrap_or(0),
-                                leftover,
-                            ),
-                        );
-                    }
+            let villager=menu.pos.0 as u32;
+            if let Some(slots)=self.merchant_slots.remove(&villager){
+                for stack in slots.iter().take(crate::containers::MERCHANT_RESULT_SLOT as usize){
+                    self.return_menu_stack(key,stack,(at.0,menu.pos.1 as f64,at.2));
                 }
             }
             self.trading_with.remove(&key);
@@ -5056,8 +4955,7 @@ impl BlockWorld {
                                     pos: stack_pos,
                                     age: 0,
                                     pickup_delay: crate::inventory::DEFAULT_PICKUP_DELAY_TICKS,
-                                    item: item_id as u32,
-                                    count,
+                                    stack: crate::inventory::Stack::of(item_id as u32,count),
                                     vy: 0.0,
                                     on_ground: false,
                                     last_sent_y: stack_pos.1,
@@ -6105,7 +6003,7 @@ impl BlockWorld {
             let id = self.take_entity_id();
             self.dropped_items.insert(
                 id,
-                crate::inventory::DroppedItem::new(id, at, item, stack.count),
+                crate::inventory::DroppedItem::from_stack(id, at, stack),
             );
             self.pending_item_spawns.push(id);
         }
@@ -6952,7 +6850,7 @@ mod tests {
         let world_drops: u32 = world
             .dropped_items
             .values()
-            .map(|d| d.count)
+            .map(|d| d.stack.count)
             .sum();
         inv + cursor + grid + world_drops
     }
@@ -7938,7 +7836,7 @@ mod tests {
         let mut counts: Vec<(u32, u32)> = world
             .dropped_items
             .values()
-            .map(|d| (d.item, d.count))
+            .map(|d| (d.stack.item.unwrap_or(0), d.stack.count))
             .collect();
         counts.sort();
         assert_eq!(
@@ -8336,8 +8234,8 @@ mod tests {
         let dropped: u32 = world
             .dropped_items
             .values()
-            .filter(|d| d.item == ingot)
-            .map(|d| d.count)
+            .filter(|d| d.stack.item.unwrap_or(0) == ingot)
+            .map(|d| d.stack.count)
             .sum();
         assert_eq!(o1.carried.count + o2.carried.count + dropped, 1, "conservation");
     }
@@ -8358,8 +8256,8 @@ mod tests {
         );
         assert_eq!(world.dropped_items.len(), 1, "the extra bucket is dropped");
         let drop = world.dropped_items.values().next().expect("bucket drop");
-        assert_eq!(drop.item, pm_item("bucket"));
-        assert_eq!(drop.count, 1);
+        assert_eq!(drop.stack.item.unwrap_or(0), pm_item("bucket"));
+        assert_eq!(drop.stack.count, 1);
         assert_eq!(world.take_item_spawns().len(), 1, "the drop is broadcast");
     }
 
@@ -9379,6 +9277,93 @@ mod e66_tests {
     }
 
     #[test]
+    fn shared_drop_death_pickup_retains_all_modeled_components() {
+        let(mut world,key)=world_with_player((8.0,62.0,8.0));
+        let id=crate::items::item_registry().id_of("diamond_sword").unwrap()as u32;
+        let mut expected=crate::inventory::Stack::damaged(id,1,37);
+        expected.set_repair_cost(5);expected.set_custom_name(crate::inventory::ItemName::from_anvil_request("Drop汉😀").unwrap());
+        world.inventories.get_mut(&key).unwrap().set_slot(0,expected.clone());
+        assert_eq!(world.record_death(key).len(),1);
+        for _ in 0..crate::inventory::DEFAULT_PICKUP_DELAY_TICKS{world.tick_pickup();}
+        assert!(world.dropped_items.is_empty());
+        assert_eq!(world.inventories[&key].slot(0),expected,"real death/drop/pickup must retain component payload");
+    }
+
+    #[test]
+    fn shared_drop_different_named_stacks_do_not_merge_after_death(){
+        let(mut world,key)=world_with_player((8.0,62.0,8.0));
+        let id=crate::items::item_registry().id_of("paper").unwrap()as u32;
+        for(index,name)in ["First","Second"].into_iter().enumerate(){
+            let mut stack=crate::inventory::Stack::of(id,20);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request(name).unwrap());
+            world.inventories.get_mut(&key).unwrap().set_slot(index,stack);
+        }
+        assert_eq!(world.record_death(key).len(),2);world.set_player_pos(key,(100.0,62.0,100.0));world.tick_pickup();
+        assert_eq!(world.dropped_items.len(),2,"different component patches must not merge");
+    }
+
+    #[test]
+    fn shared_drop_selected_shrink_keeps_surviving_payload(){
+        let(mut world,key)=world_with_player((8.0,62.0,8.0));
+        let id=crate::items::item_registry().id_of("paper").unwrap()as u32;
+        let mut expected=crate::inventory::Stack::of(id,2);expected.set_repair_cost(5);expected.set_custom_name(crate::inventory::ItemName::from_anvil_request("Keep").unwrap());
+        world.inventories.get_mut(&key).unwrap().set_slot(0,expected.clone());
+        assert!(world.consume_selected_item(key));expected.count=1;
+        assert_eq!(world.inventories[&key].slot(0),expected,"shrink must retain surviving payload");
+    }
+
+    #[test]
+    fn shared_drop_native_merge_oracle_and_payload_equality(){
+        let rows:serde_json::Value=serde_json::from_str(include_str!("testdata/drop_merge_26_3.json")).unwrap();
+        for row in rows.as_array().unwrap(){
+            let mut world=BlockWorld::new(42);
+            let make=|side:&str|{
+                let mut stack=crate::inventory::Stack::damaged(crate::items::item_registry().id_of("paper").unwrap()as u32,row[format!("{side}_count")].as_u64().unwrap()as u32,row[format!("{side}_damage")].as_u64().unwrap()as u32);
+                stack.set_repair_cost(row[format!("{side}_cost")].as_i64().unwrap()as i32);
+                if let Some(name)=row[format!("{side}_name")].as_str(){stack.set_custom_name(crate::inventory::ItemName::from_anvil_request(name).unwrap());}stack
+            };
+            let left=make("left");let right=make("right");
+            world.dropped_items.insert(1,DroppedItem::from_stack(1,(8.0,62.0,8.0),left.clone()));
+            world.dropped_items.insert(2,DroppedItem::from_stack(2,(8.0,62.0,8.0),right.clone()));
+            world.tick_pickup();let merges=row["mergable"].as_bool().unwrap();
+            assert_eq!(world.dropped_items.len(),if merges{1}else{2},"native case {}",row["case"]);
+            if merges{assert_eq!(world.dropped_items.values().next().unwrap().stack,left.with_count(left.count+right.count));}
+        }
+    }
+
+    #[test]
+    fn shared_drop_partial_pickup_and_metadata_keep_payload(){
+        let(mut world,key)=world_with_player((8.0,62.0,8.0));
+        let mut stack=crate::inventory::Stack::of(crate::items::item_registry().id_of("paper").unwrap()as u32,10);
+        stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("Partial汉😀").unwrap());stack.set_repair_cost(3);
+        let inv=world.inventories.get_mut(&key).unwrap();
+        for slot in 0..SLOT_COUNT{inv.set_slot(slot,crate::inventory::Stack::of(1,64));}
+        inv.set_slot(0,stack.with_count(61));
+        let mut dropped=DroppedItem::from_stack(700,(8.0,62.0,8.0),stack.clone());dropped.pickup_delay=0;world.dropped_items.insert(700,dropped);
+        let outcome=world.tick_pickup();assert_eq!(outcome.taken,vec![(700,key,3)]);
+        assert_eq!(world.inventories[&key].slot(0),stack.with_count(64));
+        assert_eq!(world.dropped_items[&700].stack,stack.with_count(7));assert_eq!(outcome.updated[0].stack,stack.with_count(7));
+        let wire=encode_item_entity_stack(700,&world.dropped_items[&700].stack);
+        let mut off=0;assert_eq!(crate::protocol::read_varint(&wire,&mut off),700);assert_eq!(wire[off],ITEM_ENTITY_DATA_ITEM_INDEX);off+=1;
+        assert_eq!(crate::protocol::read_varint(&wire,&mut off),ITEM_STACK_SERIALIZER_ID);
+        assert_eq!(crate::inventory::read_stack(&wire,&mut off).unwrap(),stack.with_count(7));assert_eq!(&wire[off..],&[255]);
+        let unchanged=world.tick_pickup();assert!(unchanged.updated.is_empty(),"full inventory must not trigger unchanged metadata every tick");assert!(unchanged.taken.is_empty());
+        assert_eq!(world.dropped_items[&700].stack,stack.with_count(7));
+    }
+
+    #[test]
+    fn shared_drop_menu_overflow_and_furnace_break_keep_payload(){
+        let(mut world,key)=world_with_player((8.0,62.0,8.0));
+        let mut stack=crate::inventory::Stack::damaged(crate::items::item_registry().id_of("diamond_sword").unwrap()as u32,1,37);
+        stack.set_repair_cost(5);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("Overflow").unwrap());
+        for slot in 0..SLOT_COUNT{world.inventories.get_mut(&key).unwrap().set_slot(slot,crate::inventory::Stack::of(1,64));}
+        let pos=(8,62,8);world.open_container(key,pos,crate::containers::MenuKind::Chest);world.menus.get_mut(&key).unwrap().carried=stack.clone();
+        world.close_container(key);assert_eq!(world.dropped_items.values().next().unwrap().stack,stack);assert_eq!(world.take_item_spawns().len(),1);
+        world.dropped_items.clear();
+        let mut runtime=crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);runtime.input=stack.clone();world.furnaces.insert(crate::furnace::FurnaceKey::new(pos),runtime);
+        assert!(world.drop_furnace_contents(pos));assert_eq!(world.dropped_items.values().next().unwrap().stack,stack);assert_eq!(world.take_item_spawns().len(),1);
+    }
+
+    #[test]
     fn pickup_waits_for_the_item_entity_delay() {
         let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
         drop_at(&mut world, 500, (8.5, 62.5, 8.5), 3, 2);
@@ -9428,11 +9413,11 @@ mod e66_tests {
         let out = world.tick_pickup();
         assert_eq!(out.removed, vec![600]);
         assert_eq!(world.dropped_items.len(), 1);
-        let merged = world.dropped_items[&601];
-        assert_eq!(merged.count, 32);
+        let merged = &world.dropped_items[&601];
+        assert_eq!(merged.stack.count, 32);
         assert_eq!(merged.age, 11, "older source age is preserved, then advances once");
         assert_eq!(merged.pickup_delay, 6, "merged delay is max before this tick's decrement");
-        assert!(out.updated.iter().any(|item| item.entity_id == 601 && item.count == 32));
+        assert!(out.updated.iter().any(|item| item.entity_id == 601 && item.stack.count == 32));
     }
 
     #[test]
@@ -9448,10 +9433,10 @@ mod e66_tests {
         let out = world.tick_pickup();
         assert!(out.removed.is_empty());
         assert_eq!(world.dropped_items.len(), 4);
-        assert_eq!(world.dropped_items[&610].count, 50);
-        assert_eq!(world.dropped_items[&611].count, 20);
-        assert_eq!(world.dropped_items[&612].count, 1);
-        assert_eq!(world.dropped_items[&613].count, 1);
+        assert_eq!(world.dropped_items[&610].stack.count, 50);
+        assert_eq!(world.dropped_items[&611].stack.count, 20);
+        assert_eq!(world.dropped_items[&612].stack.count, 1);
+        assert_eq!(world.dropped_items[&613].stack.count, 1);
     }
 
     #[test]
@@ -9502,7 +9487,7 @@ mod e66_tests {
         for _ in 0..(PICKUP_DELAY_TICKS + 1) {
             world.tick_pickup();
         }
-        assert_eq!(world.dropped_items.get(&601).map(|d| d.count), Some(5));
+        assert_eq!(world.dropped_items.get(&601).map(|d| d.stack.count), Some(5));
     }
 
     #[test]
@@ -9531,8 +9516,8 @@ mod e66_tests {
         assert_eq!(w.block(pos), Some(crate::worldgen::AIR), "block broke");
         assert_eq!(w.dropped_items.len(), 1, "one dirt stack on the ground");
         let (id, dropped) = w.dropped_items.iter().next().unwrap();
-        assert_eq!(dropped.item, crate::block_interaction::item_id_of("dirt").unwrap() as u32);
-        assert_eq!(dropped.count, 1);
+        assert_eq!(dropped.stack.item.unwrap_or(0), crate::block_interaction::item_id_of("dirt").unwrap() as u32);
+        assert_eq!(dropped.stack.count, 1);
         assert_eq!(dropped.entity_id, *id);
     }
 
@@ -9698,7 +9683,7 @@ mod e70_tests {
         // Stone drops cobblestone once the tool is
 // correct.
         let dropped = w.dropped_items.values().next().expect("one drop");
-        assert_eq!(dropped.item, item_id("cobblestone"));
+        assert_eq!(dropped.stack.item.unwrap_or(0), item_id("cobblestone"));
     }
 
     #[test]
@@ -9916,7 +9901,7 @@ mod e71_tests {
         assert_eq!(drops.len(), 2, "one entity per non-empty slot");
         assert!(w.inventories[&key].entries().is_empty(), "inventory cleared");
         assert_eq!(w.dropped_items.len(), 2);
-        let items: Vec<u32> = w.dropped_items.values().map(|d| d.item).collect();
+        let items: Vec<u32> = w.dropped_items.values().map(|d| d.stack.item.unwrap_or(0)).collect();
         assert!(items.contains(&item_id("dirt")) && items.contains(&item_id("stone")));
         let xs: Vec<f64> = w.dropped_items.values().map(|d| d.pos.0).collect();
         assert!(xs[0] != xs[1], "drops must be spread out: {xs:?}");

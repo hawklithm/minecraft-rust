@@ -1,0 +1,95 @@
+[
+  {
+    "case": 0,
+    "left_count": 20,
+    "right_count": 30,
+    "left_name": "Keep",
+    "right_name": "Keep",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": true
+  },
+  {
+    "case": 1,
+    "left_count": 20,
+    "right_count": 30,
+    "left_name": "Keep",
+    "right_name": "Other",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": false
+  },
+  {
+    "case": 2,
+    "left_count": 20,
+    "right_count": 30,
+    "left_name": "Keep",
+    "right_name": "Keep",
+    "left_cost": 5,
+    "right_cost": 6,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": false
+  },
+  {
+    "case": 3,
+    "left_count": 20,
+    "right_count": 30,
+    "left_name": "Keep",
+    "right_name": "Keep",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 4,
+    "mergable": false
+  },
+  {
+    "case": 4,
+    "left_count": 20,
+    "right_count": 30,
+    "left_cost": 0,
+    "right_cost": 0,
+    "left_damage": 0,
+    "right_damage": 0,
+    "mergable": true
+  },
+  {
+    "case": 5,
+    "left_count": 20,
+    "right_count": 30,
+    "left_name": "汉😀",
+    "right_name": "汉😀",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": true
+  },
+  {
+    "case": 6,
+    "left_count": 20,
+    "right_count": 30,
+    "right_name": "Keep",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": false
+  },
+  {
+    "case": 7,
+    "left_count": 40,
+    "right_count": 40,
+    "left_name": "Keep",
+    "right_name": "Keep",
+    "left_cost": 5,
+    "right_cost": 5,
+    "left_damage": 3,
+    "right_damage": 3,
+    "mergable": false
+  }
+]

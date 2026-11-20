@@ -138,6 +138,9 @@ impl Stack {
     pub fn of(item: u32, count: u32) -> Stack {
         if count == 0 || item == 0 { Self::EMPTY } else { Self { item: Some(item), count, patch: None } }
     }
+    pub fn with_count(&self,count:u32)->Self{
+        if count==0||self.is_empty(){Self::EMPTY}else{let mut stack=self.clone();stack.count=count;stack}
+    }
     pub fn damaged(item: u32, count: u32, damage: u32) -> Stack {
         let mut stack=Self::of(item,count);stack.set_damage(damage);stack
     }
@@ -506,7 +509,7 @@ impl PlayerInventory {
 // ---------------------------------------------------------------------------
 
 /// One `ItemEntity` the server tracks so a player can pick it up.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DroppedItem {
     pub entity_id: u32,
     pub pos: (f64, f64, f64),
@@ -514,8 +517,7 @@ pub struct DroppedItem {
     pub age: u32,
     /// `ItemEntity.pickupDelay`, independent from lifetime age.
     pub pickup_delay: u32,
-    pub item: u32,
-    pub count: u32,
+    pub stack: Stack,
     /// E84: 竖直速度（`ItemEntity.tick` 的重力积分）。落地后归零。
     pub vy: f64,
     /// E84: 已经落地（落地后不再积分重力，也不再发 CB 50）。
@@ -528,6 +530,10 @@ pub struct DroppedItem {
 
 impl DroppedItem {
     pub fn new(entity_id: u32, pos: (f64, f64, f64), item: u32, count: u32) -> Self {
+        Self::from_stack(entity_id,pos,Stack::of(item,count))
+    }
+
+    pub fn from_stack(entity_id: u32, pos: (f64, f64, f64), stack: Stack) -> Self {
         // `Block.popResource` 给物品一个向上的初速度 0.2。
         DroppedItem {
             entity_id,
@@ -536,8 +542,7 @@ impl DroppedItem {
             // Programmatic gameplay drops use Entity#spawnAtLocation / Block.popResource,
             // both of which call ItemEntity#setDefaultPickUpDelay.
             pickup_delay: DEFAULT_PICKUP_DELAY_TICKS,
-            item,
-            count,
+            stack,
             vy: 0.2,
             on_ground: false,
             last_sent_y: pos.1,

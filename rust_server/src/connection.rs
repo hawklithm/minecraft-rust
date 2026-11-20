@@ -1206,6 +1206,18 @@ async fn configuration_stage(
                         world.broadcast(CB_REMOVE_ENTITIES, buf);
                     }
                 }
+                // Merges and partial pickups update the real stack metadata for
+                // all tracking clients, using the final state after catch-up ticks.
+                if !pickup.updated.is_empty(){
+                    let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+                    let ids:std::collections::BTreeSet<_>=pickup.updated.iter().map(|item|item.entity_id).collect();
+                    for id in ids{
+                        if let Some(item)=world.dropped_items.get(&id).cloned(){
+                            let payload=crate::block_interaction::encode_item_entity_stack(id,&item.stack);
+                            world.broadcast_entity(CB_SET_ENTITY_DATA,payload,item.pos,entity_range(crate::block_interaction::item_entity_type_id()));
+                        }
+                    }
+                }
                 // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次；E145 广播）。
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -1380,8 +1392,8 @@ async fn configuration_stage(
                                     crate::block_interaction::encode_item_entity_add(
                                         id, it.pos.0, it.pos.1, it.pos.2,
                                     ),
-                                    crate::block_interaction::encode_item_entity_data(
-                                        id, it.item, it.count,
+                                    crate::block_interaction::encode_item_entity_stack(
+                                        id, &it.stack,
                                     ),
                                 )
                             })
@@ -3398,10 +3410,9 @@ fn queue_entity_tracking(
             item.pos.1,
             item.pos.2,
         );
-        let data = crate::block_interaction::encode_item_entity_data(
+        let data = crate::block_interaction::encode_item_entity_stack(
             item.entity_id,
-            item.item,
-            item.count,
+            &item.stack,
         );
         tracked.push(TrackedAdd {
             id: item.entity_id,
@@ -7166,11 +7177,11 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 .values()
                 .map(|it| {
                     let name = crate::items::item_registry()
-                        .name_of(it.item as usize)
+                        .name_of(it.stack.item.unwrap_or(0) as usize)
                         .unwrap_or("?");
                     format!(
                         "#{} {} x{} at {:.1} {:.1} {:.1}",
-                        it.entity_id, name, it.count, it.pos.0, it.pos.1, it.pos.2
+                        it.entity_id, name, it.stack.count, it.pos.0, it.pos.1, it.pos.2
                     )
                 })
                 .collect();
