@@ -2860,6 +2860,114 @@ mod tests {
         }
     }
 
+    /// R03.1: double-click candidate collection (`INPUT_PICKUP_ALL`).  Vanilla
+    /// gathers every matching stack into the cursor in two passes — partial stacks
+    /// first, then full ones — capped by the cursor's effective limit, and it is a
+    /// no-op when the target slot is not empty or the cursor is.
+    #[test]
+    fn e291_double_click_collection_gathers_partial_then_full_stacks() {
+        const ITEM: u32 = 55; // dirt, registry limit 64
+        let kind = MenuKind::Chest;
+        let run = |kind: MenuKind,
+                   container: &mut Vec<ItemStack>,
+                   inv: &mut PlayerInventory,
+                   carried: &mut Stack,
+                   c: &Click| {
+            let mut view = MenuView { kind, container, inventory: inv, no_place_slots: &[] };
+            apply_click_effect(&mut view, carried, c)
+        };
+        let total = |container: &[ItemStack], inv: &PlayerInventory, carried: &Stack| -> u32 {
+            container.iter().map(|s| s.count).sum::<u32>()
+                + (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i).count).sum::<u32>()
+                + carried.count
+        };
+
+        // --- partial stacks are collected before full ones
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 1);
+            // Slot 0 is full (64), slots 1..3 are partial, and the target is empty.
+            container[0] = Stack::of(ITEM, 64);
+            container[1] = Stack::of(ITEM, 5);
+            container[2] = Stack::of(ITEM, 3);
+            container[3] = Stack::of(ITEM, 2);
+            // A different item must never be collected.
+            container[4] = Stack::of(4, 10); // planks-ish
+            let before = total(&container, &inv, &carried);
+            let c = pickup(10, 0, INPUT_PICKUP_ALL); // slot 10 is empty
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            // ONE click runs both passes: partials first (1+5+3+2 = 11), then the
+            // full stack tops the cursor up to its limit of 64.  So the cursor ends
+            // at 64 and the full stack has given up exactly the shortfall.
+            assert_eq!(
+                carried.count, 64,
+                "one double-click collects partials AND tops up from the full stack"
+            );
+            assert_eq!(
+                container[0].count, 11,
+                "the full stack gives up exactly the 53-item shortfall"
+            );
+            assert!(container[1].is_empty() && container[2].is_empty() && container[3].is_empty());
+            assert_eq!(container[4], Stack::of(4, 10), "a different item is never collected");
+            assert_eq!(total(&container, &inv, &carried), before, "double-click conserves");
+        }
+
+        // --- the second pass tops the cursor up from full stacks
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 30);
+            container[0] = Stack::of(ITEM, 64);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(10, 0, INPUT_PICKUP_ALL);
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(carried.count, 64, "the cursor fills to its limit from the full stack");
+            assert_eq!(container[0].count, 30, "only the shortfall leaves the full stack");
+            assert_eq!(total(&container, &inv, &carried), before, "top-up conserves");
+        }
+
+        // --- a non-empty target slot is a no-op (vanilla requires an empty slot)
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 1);
+            container[0] = Stack::of(ITEM, 9);
+            container[5] = Stack::of(ITEM, 4); // the clicked slot holds something
+            let before = total(&container, &inv, &carried);
+            let c = pickup(5, 0, INPUT_PICKUP_ALL);
+            let effect = run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert!(effect.changed.is_empty(), "nothing is collected");
+            assert_eq!(container[0].count, 9, "the source stack is untouched");
+            assert_eq!(carried.count, 1, "the cursor is untouched");
+            assert_eq!(total(&container, &inv, &carried), before);
+        }
+
+        // --- an empty cursor is a no-op
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::of(ITEM, 9);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(10, 0, INPUT_PICKUP_ALL);
+            let effect = run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert!(effect.changed.is_empty(), "an empty cursor collects nothing");
+            assert_eq!(container[0].count, 9);
+            assert_eq!(total(&container, &inv, &carried), before);
+        }
+
+        // --- the reverse candidate order (button 1) is still conserving
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 1);
+            container[0] = Stack::of(ITEM, 5);
+            container[1] = Stack::of(ITEM, 7);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(10, 1, INPUT_PICKUP_ALL); // button 1 = reversed order
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            let gathered = container[0].count + container[1].count + carried.count;
+            assert_eq!(gathered, 13, "both stacks accounted for");
+            assert_eq!(total(&container, &inv, &carried), before, "reverse order conserves");
+        }
+    }
+
     #[test]
     fn r02_prediction_match_and_mismatch_detection() {
         let auth_changed = vec![(0, Stack::of(3, 16)), (5, Stack::of(4, 2))];
