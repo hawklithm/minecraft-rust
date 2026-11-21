@@ -3943,7 +3943,39 @@ impl BlockWorld {
         }
     }
 
+    /// R03.1: return the *player menu* cursor (`InventoryMenu`, container 0) to the
+    /// inventory.
+    ///
+    /// The player menu is not in `self.menus` — it lives in `self.crafting` — so
+    /// `close_container` never sees it.  Without this, disconnecting with a stack on
+    /// the cursor destroyed it: `save_player_state` persists only the inventory, and
+    /// the cursor stack went nowhere.  Vanilla returns the carried stack when the menu
+    /// closes (`AbstractContainerMenu.removed`), so mirror that.
+    pub fn return_player_menu_cursor(&mut self, key: u64) -> u32 {
+        let Some(rt) = self.crafting.get(&key) else {
+            return 0;
+        };
+        let carried = rt.carried.clone();
+        if carried.is_empty() {
+            return 0;
+        }
+        let returned = carried.count;
+        let at = self
+            .stored_pose(key)
+            .0
+            .unwrap_or((0.5, 64.0, 0.5));
+        self.return_menu_stack(key, &carried, at);
+        if let Some(rt) = self.crafting.get_mut(&key) {
+            rt.carried = crate::inventory::Stack::EMPTY;
+            rt.quick_craft.reset();
+        }
+        returned
+    }
+
     pub fn close_container(&mut self, key: u64) -> Option<crate::containers::OpenMenu> {
+        // R03.1: the player menu's cursor is not covered by `self.menus`, so drain it
+        // here as well — every disconnect path calls `close_container`.
+        self.return_player_menu_cursor(key);
         let menu = self.menus.remove(&key)?;
         let at=(menu.pos.0 as f64+0.5,menu.pos.1 as f64+1.0,menu.pos.2 as f64+0.5);
         self.return_menu_stack(key,&menu.carried,at);
@@ -6964,6 +6996,58 @@ mod tests {
         assert!(
             world.craft_state(key).carried.is_empty(),
             "the authoritative cursor is untouched"
+        );
+    }
+
+    /// R03.1: a player-menu cursor stack must not vanish when the player leaves.
+    ///
+    /// The player menu is container 0 and lives in `self.crafting`, **not** in
+    /// `self.menus`, so `close_container` (the disconnect path) never sees it.  If
+    /// nothing returns that cursor, a disconnect with items on the cursor destroys
+    /// them — a real conservation hole, not a cosmetic one.
+    #[test]
+    fn e297_player_menu_cursor_survives_disconnect() {
+        use crate::containers::INPUT_PICKUP;
+        let stone = pm_item("stone");
+        let key = 111u64;
+        let mut world = BlockWorld::new(9401);
+        world.join_inventory(key);
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 12));
+
+        // Pick the hotbar stack up onto the player-menu cursor.
+        let pick = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+        let outcome = world.click_player_menu(key, &pick).expect("pickup applies");
+        assert_eq!(outcome.carried, crate::inventory::Stack::of(stone, 12));
+        assert!(
+            !world.craft_state(key).carried.is_empty(),
+            "precondition: the player-menu cursor holds the stack"
+        );
+
+        let before = world.inventories.get(&key).unwrap().total_items()
+            + world.craft_state(key).carried.count;
+
+        // Disconnect sequence: close any container window, then save + drop state.
+        world.close_container(key);
+
+        let cursor_after = world.craft_state(key).carried.count;
+        let inv_after = world.inventories.get(&key).unwrap().total_items();
+        assert_eq!(
+            cursor_after + inv_after,
+            before,
+            "a disconnect must not destroy the player-menu cursor stack \
+             (cursor {cursor_after}, inventory {inv_after}, expected total {before})"
+        );
+        // Conservation alone is not enough: vanilla returns the carried stack to the
+        // inventory when the menu closes, so the cursor must be EMPTY afterwards and
+        // the items must be back in the inventory.  A stranded cursor would pass the
+        // sum check above while leaving the player's items on a cursor nobody drains.
+        assert!(
+            cursor_after == 0,
+            "the player-menu cursor must be emptied on disconnect, still held {cursor_after}"
+        );
+        assert_eq!(
+            inv_after, before,
+            "the cursor stack must be returned to the inventory, not stranded"
         );
     }
 
