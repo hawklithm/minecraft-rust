@@ -71,6 +71,32 @@ _EXPECTED_CONDUIT_TRANSFORM = {
     "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
     "scale": [1.0, 1.0, 1.0], "translation": [0.5, 0.5, 0.5],
 }
+# ``CopperGolemModel.createBodyLayer`` (standing statue pose) captured from
+# vanilla 26.3's ``ModelLayers.COPPER_GOLEM``.  Origins include every parent
+# PartPose offset, while the bounds retain each CubeListBuilder's nominal box
+# dimensions.  The last field is the native CubeDeformation used only for the
+# emitted bounds; ModelPart keeps the nominal dimensions for UV unwrapping.
+_COPPER_GOLEM_CUBES = (
+    ((0, -5, 0), (0, 0, -2), (4, 5, 2), 16, 27, 0.0),
+    ((0, -5, 0), (-4, 0, -2), (0, 5, 2), 0, 27, 0.0),
+    ((0, -5, 0), (-4, -6, -3), (4, 0, 3), 0, 15, 0.0),
+    ((0, -11, 0), (-4, -5, -5), (4, 0, 5), 0, 0, .015),
+    ((0, -11, 0), (-1, -2, -6), (1, 1, -4), 55, 0, 0.0),
+    ((0, -11, 0), (-1, -9, -1), (1, -5, 1), 37, 8, -.015),
+    ((0, -11, 0), (-2, -13, -2), (2, -9, 2), 37, 0, -.015),
+    ((-4, -11, 0), (-3, -1, -2), (0, 9, 2), 29, 16, 0.0),
+    ((4, -11, 0), (0, -1, -2), (3, 9, 2), 43, 16, 0.0),
+)
+_EXPECTED_COPPER_GOLEM_STATUE_TRANSFORM = {
+    "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [1.0, -1.0, -1.0], "translation": [0.5, 1.5, 0.5],
+}
+_COPPER_GOLEM_TEXTURES = {
+    "minecraft:textures/entity/copper_golem/copper_golem.png": "minecraft:entity/copper_golem/copper_golem",
+    "minecraft:textures/entity/copper_golem/copper_golem_exposed.png": "minecraft:entity/copper_golem/copper_golem_exposed",
+    "minecraft:textures/entity/copper_golem/copper_golem_weathered.png": "minecraft:entity/copper_golem/copper_golem_weathered",
+    "minecraft:textures/entity/copper_golem/copper_golem_oxidized.png": "minecraft:entity/copper_golem/copper_golem_oxidized",
+}
 # ``DragonHeadModel.createHeadLayer`` has a scaled head part and a jaw whose
 # zero-animation pose is already open by .2 radians.  Each row is one native
 # CubeListBuilder box: (min, max, tex_u, tex_v, mirror, is_jaw).
@@ -296,6 +322,51 @@ def conduit_special_layers(pack, definition):
     return [("special_conduit:inactive_shell", raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
+def copper_golem_statue_special_layers(pack, definition):
+    """Bake exactly the no-BLOCK_STATE standing copper-golem statue pose.
+
+    ``ItemBlockState`` returns null when component 78 is absent, selecting the
+    item's explicit fallback.  Other poses require decoded block-state data and
+    are rejected by the caller before this static adapter is reached.
+    """
+    node = definition.get("model")
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) != {"type", "base", "model"} or node.get("type") != "minecraft:special"
+            or node.get("base") != "minecraft:item/template_copper_golem_statue"):
+        raise Unsupported("copper golem statue special requires exact native fallback")
+    special = node["model"]
+    if (not isinstance(special, dict) or set(special) != {"type", "pose", "texture"}
+            or special.get("type") != "minecraft:copper_golem_statue" or special.get("pose") != "standing"
+            or special.get("texture") not in _COPPER_GOLEM_TEXTURES):
+        raise Unsupported("unsupported copper golem statue pose or texture")
+    transform = definition.get("selector_transformation")
+    if (not isinstance(transform, dict) or set(transform) != set(_EXPECTED_COPPER_GOLEM_STATUE_TRANSFORM)
+            or not all(_same_vector(transform[field], expected)
+                       for field, expected in _EXPECTED_COPPER_GOLEM_STATUE_TRANSFORM.items())):
+        raise Unsupported("copper golem statue transformation differs from native standing model")
+    model = pack.model(node["base"])
+    texture = special["texture"]
+    _, image = pack.texture(_COPPER_GOLEM_TEXTURES[texture], {})
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    quads = []
+    for origin, low, high, tex_u, tex_v, deformation in _COPPER_GOLEM_CUBES:
+        cube_quads = (_deformed_modelpart_cube_quads(low, high, tex_u, tex_v, (64, 64), np.float32(deformation))
+                      if deformation else _modelpart_cube_quads(low, high, tex_u, tex_v, (64, 64)))
+        for raw, uv, normal in cube_quads:
+            # CopperGolemStatueModel.setupAnim resets root.y then applies
+            # root.zRot=PI.  The item's select-root transformation follows:
+            # T(.5,1.5,.5) * S(1,-1,-1), yielding (-x, y, -z) here.
+            position = (raw + np.asarray(origin, dtype=np.float32)) / np.float32(16)
+            position[:, 0] *= -np.float32(1)
+            position[:, 2] *= -np.float32(1)
+            position += np.asarray((.5, 1.5, .5), dtype=np.float32)
+            local_normal = normal * np.asarray((-1, 1, -1), dtype=np.float32)
+            quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                          "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
+    return [("special_copper_golem_statue:standing:" + texture,
+             raster_explicit(image, quads, model.get("gui_light", "side")))]
+
+
 def _deformed_modelpart_cube_quads(low, high, tex_u, tex_v, texture_size, deformation):
     """Preserve ModelPart's nominal UV unwrap while expanding its box bounds."""
     low = np.asarray(low, dtype=np.float32)
@@ -376,6 +447,8 @@ def static_special_layers(pack, definition):
         return skull_special_layers(pack, definition)
     if renderer == "minecraft:conduit":
         return conduit_special_layers(pack, definition)
+    if renderer == "minecraft:copper_golem_statue":
+        return copper_golem_statue_special_layers(pack, definition)
     if renderer == "minecraft:decorated_pot":
         return decorated_pot_special_layers(pack, definition)
     raise Unsupported("unsupported special renderer")

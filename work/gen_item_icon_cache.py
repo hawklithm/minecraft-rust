@@ -375,7 +375,7 @@ def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
     """
     node = definition.get("model", {})
     if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
-            or set(node) - {"type", "property", "block_state_property", "cases", "fallback"}
+            or set(node) - {"type", "property", "block_state_property", "cases", "fallback", "transformation"}
             or node.get("type") != "minecraft:select" or node.get("property") != "minecraft:block_state"
             or not isinstance(node.get("block_state_property"), str) or not isinstance(node.get("fallback"), dict)
             or not isinstance(node.get("cases"), list) or not (1 <= len(node["cases"]) <= 64)):
@@ -383,7 +383,17 @@ def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
     for case in node["cases"]:
         if not isinstance(case, dict) or set(case) != {"when", "model"} or not isinstance(case["when"], str) or not isinstance(case["model"], dict):
             raise Unsupported("block-state selector case is malformed")
-    status, layers = pack.static_layers({"model": node["fallback"]})
+    fallback_definition = {"model": node["fallback"]}
+    if "transformation" in node:
+        # Only the native copper-golem-statue select supplies a select-root
+        # special transform.  Preserve it for the strict adapter instead of
+        # silently dropping an otherwise semantic field.
+        fallback = node["fallback"]
+        special = fallback.get("model") if isinstance(fallback, dict) else None
+        if not isinstance(special, dict) or special.get("type") != "minecraft:copper_golem_statue":
+            raise Unsupported("block-state fallback transformation is unsupported")
+        fallback_definition["selector_transformation"] = node["transformation"]
+    status, layers = pack.static_layers(fallback_definition)
     if status not in ("CUBOID_STATIC", "GENERATED_STATIC") or len(layers) != 1:
         raise Unsupported("block-state selector fallback is not one static cache sprite")
     return layers
