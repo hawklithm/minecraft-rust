@@ -715,6 +715,9 @@ impl FeedOutcome {
 
 pub struct BlockWorld {
     pub seed: u64,
+    /// Deterministic RNG state for item-level randomness (currently the Unbreaking
+    /// durability roll).  Kept on the world so a given seed reproduces the same wear.
+    pub item_rng: u64,
     /// `server.properties` `gamemode`, applied to a player that has no stored
     /// `playerGameType` yet (R03.1).  Vanilla's `PlayerList` seeds a new
     /// `ServerPlayer` from `LevelSettings.gameType`, which is derived from this
@@ -1004,6 +1007,7 @@ impl BlockWorld {
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
+            item_rng: 0x9E37_79B9_7F4A_7C15 ^ seed,
             default_game_mode: crate::vitals::GameMode::Survival,
             component_context: std::sync::Arc::new(component_core::registry_context::RegistryContext::default()),
             component_storage_error:None,
@@ -2942,6 +2946,34 @@ impl BlockWorld {
         let max = stack.max_damage();
         if !stack.is_damageable() {
             return None; // not a damageable item
+        }
+        // `EnchantmentHelper#processDurabilityChange`: apply the Unbreaking
+        // `remove_binomial` reduction from `unbreaking.json` before adding damage.
+        // Armour and everything else use different chance curves, so pick by the item's
+        // equipment slot.  The roll is the world's item RNG, advanced per durability point.
+        let level = crate::enchantments::unbreaking_level(&stack);
+        let amount = if level > 0 {
+            let armour = crate::armor_data::armor_slot(item as u32)
+                .map(|slot| slot != crate::inventory::SLOT_OFFHAND)
+                .unwrap_or(false);
+            let mut rng = self.item_rng;
+            let reduced = crate::enchantments::unbreaking_durability_change(
+                amount,
+                level,
+                armour,
+                || {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((rng >> 33) as f32) / ((1u64 << 31) as f32)
+                },
+            );
+            self.item_rng = rng;
+            reduced
+        } else {
+            amount
+        };
+        if amount == 0 {
+            // Unbreaking absorbed every point; nothing changes.
+            return None;
         }
         let damage = stack.damage().saturating_add(amount).min(max);
         let mut damaged=stack.clone();damaged.set_damage_value(damage);
@@ -6897,6 +6929,65 @@ mod tests {
     }
 
     #[test]
+    /// R04.4.1: Unbreaking must actually reduce wear through the real `hurt_held_tool`.
+    ///
+    /// The pure curve is tested in `enchantments`; this proves the wiring: an Unbreaking III
+    /// tool takes strictly less total damage than a plain one over many hits, and a tool with
+    /// no enchantment is unaffected.
+    #[test]
+    fn e329_unbreaking_reduces_wear_through_hurt_held_tool() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS;
+        use crate::vitals::GameMode;
+        let pickaxe = pm_item("diamond_pickaxe");
+
+        let wear = |level: u32, seed: u64, hits: u32| -> u32 {
+            let key = 161u64;
+            let mut world = BlockWorld::new(seed);
+            let stack = if level == 0 {
+                crate::inventory::Stack::of(pickaxe, 1)
+            } else {
+                let mut levels = std::collections::BTreeMap::new();
+                levels.insert(crate::enchantments::UNBREAKING_ID as u32, level);
+                let mut patch = Patch::default();
+                patch.set(ENCHANTMENTS, Value::Enchantments(levels));
+                crate::inventory::Stack::with_patch(pickaxe, 1, patch)
+            };
+            world.join_inventory(key).set_slot(0, stack);
+            world.set_player_game_mode(key, GameMode::Survival);
+            for _ in 0..hits {
+                world.hurt_held_tool(key, 1);
+            }
+            world.inventories.get(&key).unwrap().slot(0).damage()
+        };
+
+        // Enough hits that the max damage is not reached, so the totals are comparable.
+        const HITS: u32 = 400;
+        let plain = wear(0, 0x1234, HITS);
+        let lvl3 = wear(3, 0x1234, HITS);
+        assert_eq!(plain, HITS, "an unenchanted tool loses exactly 1 per hit");
+        assert!(
+            lvl3 < plain,
+            "Unbreaking III must reduce wear: plain {plain}, unbreaking {lvl3}"
+        );
+        assert!(
+            lvl3 > 0,
+            "but it must not make the tool indestructible (got {lvl3} from {HITS} hits)"
+        );
+        // With p = 0.75 at level 3 the expected remaining wear is ~25%, so allow a band.
+        assert!(
+            lvl3 < plain * 3 / 4,
+            "expected roughly a quarter of the wear, got {lvl3} vs {plain}"
+        );
+
+        // Level 1 (p = 0.5) should sit between level 3 and plain.
+        let lvl1 = wear(1, 0x1234, HITS);
+        assert!(
+            lvl3 <= lvl1 && lvl1 <= plain,
+            "monotonic in level: plain {plain}, L1 {lvl1}, L3 {lvl3}"
+        );
+    }
+
     /// R04.4.1: a creative player must never wear out a tool.
     ///
     /// `ItemStack#processDurabilityChange` returns 0 when

@@ -64,6 +64,65 @@ pub struct EnchantmentRegistry {
     registry: Registry<Enchantment>,
 }
 
+/// `Enchantments.UNBREAKING` id in the data-registry order.
+pub const UNBREAKING_ID: usize = 1;
+
+/// `unbreaking.json` -> `remove_binomial` chance, as a fraction `num/den`.
+///
+/// Armour and everything else use different linear curves:
+///   armour: num = 2 + 2*(L-1), den = 10 + 5*(L-1)
+///   other : num = 1 + 1*(L-1), den =  2 + 1*(L-1)
+/// The Unbreaking level on a stack (0 when absent).
+///
+/// Reads the `ENCHANTMENTS` component: a map of enchantment id -> level.
+pub fn unbreaking_level(stack: &crate::inventory::Stack) -> u32 {
+    match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => {
+            levels.get(&(UNBREAKING_ID as u32)).copied().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+pub fn unbreaking_chance(level: u32, armour: bool) -> f32 {
+if level == 0 {
+    return 0.0;
+}
+let above = (level - 1) as f32;
+if armour {
+    (2.0 + 2.0 * above) / (10.0 + 5.0 * above)
+} else {
+    (1.0 + 1.0 * above) / (2.0 + 1.0 * above)
+}
+}
+
+/// `EnchantmentHelper#processDurabilityChange` for Unbreaking only.
+///
+/// `RemoveBinomial.process` performs `amount` Bernoulli trials at chance `p` and subtracts
+/// the number of successes from the damage, so the durability actually lost is
+/// `amount - successes`.  Returns the (possibly reduced) amount.
+pub fn unbreaking_durability_change(
+amount: u32,
+level: u32,
+armour: bool,
+mut roll: impl FnMut() -> f32,
+) -> u32 {
+if amount == 0 || level == 0 {
+    return amount;
+}
+let p = unbreaking_chance(level, armour);
+if p <= 0.0 {
+    return amount;
+}
+let mut removed = 0u32;
+for _ in 0..amount {
+    if roll() < p {
+        removed += 1;
+    }
+}
+amount.saturating_sub(removed)
+}
+
 impl EnchantmentRegistry {
     pub fn builtin() -> Self {
         let mut registry = Registry::new(Identifier::literal("minecraft", "enchantment"));
@@ -97,7 +156,7 @@ impl EnchantmentRegistry {
         self.registry.len()
     }
 
-    pub fn by_id(&self, id: usize) -> Option<&Enchantment> {
+pub fn by_id(&self, id: usize) -> Option<&Enchantment> {
         self.registry.by_id(id)
     }
 
@@ -120,8 +179,58 @@ impl EnchantmentRegistry {
 pub static ENCHANTMENTS: LazyLock<EnchantmentRegistry> = LazyLock::new(EnchantmentRegistry::builtin);
 
 #[cfg(test)]
+
 mod tests {
     use super::*;
+
+    /// R04.4.1: the Unbreaking chance curves must match `unbreaking.json`.
+    ///
+    /// armour: num = 2 + 2*(L-1), den = 10 + 5*(L-1)  -> L1 0.2, L2 4/15, L3 0.3
+    /// other : num = 1 + 1*(L-1), den =  2 + 1*(L-1)  -> L1 0.5, L2 2/3, L3 0.75
+    #[test]
+    fn e329_unbreaking_chance_matches_the_data_file() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(unbreaking_chance(0, false), 0.0), "level 0 has no effect");
+        assert!(close(unbreaking_chance(1, false), 0.5), "L1 other = 1/2");
+        assert!(close(unbreaking_chance(2, false), 2.0 / 3.0), "L2 other = 2/3");
+        assert!(close(unbreaking_chance(3, false), 3.0 / 4.0), "L3 other = 3/4");
+        assert!(close(unbreaking_chance(1, true), 2.0 / 10.0), "L1 armour = 2/10");
+        assert!(close(unbreaking_chance(2, true), 4.0 / 15.0), "L2 armour = 4/15");
+        assert!(close(unbreaking_chance(3, true), 6.0 / 20.0), "L3 armour = 6/20");
+        for lvl in 1..=3 {
+            assert!(
+                unbreaking_chance(lvl, true) < unbreaking_chance(lvl, false),
+                "armour has a LOWER removal chance than other items at level {lvl}"
+            );
+        }
+    }
+
+    /// The reduction is a per-point Bernoulli trial: the extremes are exact.
+    #[test]
+    fn e329_unbreaking_reduction_is_per_point_and_respects_the_extremes() {
+        assert_eq!(unbreaking_durability_change(1, 0, false, || 0.0), 1, "no level");
+        assert_eq!(unbreaking_durability_change(5, 3, false, || 0.0), 0, "all removed");
+        assert_eq!(unbreaking_durability_change(5, 3, false, || 1.0), 5, "none removed");
+        assert_eq!(unbreaking_durability_change(0, 3, false, || 0.0), 0, "amount 0");
+
+        let mut i = 0u32;
+        let reduced = unbreaking_durability_change(10, 1, false, || {
+            i += 1;
+            if i % 2 == 0 { 0.1 } else { 0.9 }
+        });
+        assert_eq!(reduced, 5, "p = 0.5 over 10 points leaves about half");
+
+        let rolls: Vec<f32> = (0..20).map(|k| (k as f32) / 20.0).collect();
+        let at = |lvl: u32| {
+            let mut n = 0usize;
+            unbreaking_durability_change(20, lvl, false, || {
+                let v = rolls[n % rolls.len()];
+                n += 1;
+                v
+            })
+        };
+        assert!(at(3) < at(1), "a higher level must leave less damage");
+    }
 
     fn reg() -> EnchantmentRegistry {
         EnchantmentRegistry::builtin()
