@@ -207,9 +207,14 @@ class Pack:
         if animation is not None:
             if tick is None:
                 raise Unsupported("animated sprite requires tick-aware frame selection")
-            if animation["interpolate"]:
-                raise Unsupported("animated sprite interpolation requires native blend path")
-            rgba, _ = self.animation_image(path, rgba, tick)
+            rgba, interpolation = self.animation_image(path, rgba, tick)
+            if interpolation is not None and animation["interpolate"] and interpolation["blend"]:
+                # `animate_sprite_interpolate.fsh`: mix(CurrentSprite,
+                # NextSprite, subFrame / frameTime), sampled nearest at the
+                # original texel coordinates. Pillow's channel blend performs
+                # the same bounded normalized channel interpolation before the
+                # rasterizer's cutout/translucency contract is applied.
+                rgba = Image.blend(rgba, interpolation["next"], interpolation["blend"])
         if not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512:
             raise Unsupported("sprite dimensions exceed bound")
         if not allow_nonsquare and rgba.width != rgba.height:
@@ -320,7 +325,7 @@ class Pack:
         return "CUBOID_STATIC", [(source, image)]
 
     def animated_cuboid_layers(self, definition: dict):
-        """Bake a bounded, non-interpolated native cuboid animation sequence."""
+        """Bake bounded native cuboid sprite timelines, including interpolation."""
         if definition.get("oversized_in_gui", False) or definition.get("model", {}).get("type") == "minecraft:special":
             raise Unsupported("animated special or oversized item requires direct GUI renderer")
         from cuboid_icon_geometry import bake_geometry
@@ -337,25 +342,28 @@ class Pack:
                 path, image, animation = self.animated_texture(
                     "#" + quad["texture_reference"].removeprefix("#"), model.get("textures", {}))
                 if animation is not None:
-                    if animation["interpolate"]:
-                        raise Unsupported("animated sprite interpolation requires native blend path")
                     animations[path] = animation
         if not animations:
             raise Unsupported("cuboid model has no animated sprites")
-        schedules = {tuple(animation["frames"]) for animation in animations.values()}
+        schedules = {(tuple(animation["frames"]), animation["interpolate"]) for animation in animations.values()}
         if len(schedules) != 1:
             raise Unsupported("multiple animated cuboid sprite schedules require a shared tick compositor")
-        frames = next(iter(animations.values()))["frames"]
-        if len(frames) > 256 or sum(duration for _, duration in frames) > 12000:
+        animation = next(iter(animations.values()))
+        frames = animation["frames"]
+        cycle = sum(duration for _, duration in frames)
+        output_frames = cycle if animation["interpolate"] else len(frames)
+        if output_frames > 256 or cycle > 12000:
             raise Unsupported("animated cuboid cycle exceeds cache bound")
         from cuboid_icon_raster import raster_parts
         layers = []
         elapsed = 0
-        for frame_index, (_, duration) in enumerate(frames):
-            image = raster_parts(self, parts, tick=elapsed)
+        ticks = range(cycle) if animation["interpolate"] else range(len(frames))
+        for frame_index in ticks:
+            image = raster_parts(self, parts, tick=frame_index if animation["interpolate"] else elapsed)
             layers.append((f"animated_cuboid:{frame_index}:{hashlib.sha256(json.dumps(definition['model'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()}", image))
-            elapsed += duration
-        return "CUBOID_ANIMATED", layers, [duration for _, duration in frames]
+            if not animation["interpolate"]:
+                elapsed += frames[frame_index][1]
+        return "CUBOID_ANIMATED", layers, ([1] * cycle if animation["interpolate"] else [duration for _, duration in frames])
 
 
 def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
@@ -513,7 +521,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
