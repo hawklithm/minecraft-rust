@@ -33,6 +33,8 @@ struct Entry {
 struct Variant {
     #[serde(default)]
     has_component: Option<u32>,
+    #[serde(default)]
+    broken: Option<bool>,
     layers: Vec<IconRect>,
     #[serde(default)]
     tints: Vec<Option<Tint>>,
@@ -101,7 +103,7 @@ impl ItemIcons {
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
                 || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
                 || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty())
-                || (entry.status != "GENERATED_DYED_CONDITIONAL" && !entry.variants.is_empty()) {
+                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL") && !entry.variants.is_empty()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
             match entry.status.as_str() {
@@ -110,10 +112,15 @@ impl ItemIcons {
                 "GENERATED_TINTED" if manifest.schema >= 3 && id != 0 && valid_recipe(&entry.layers, &entry.tints) => {},
                 "GENERATED_DYED_CONDITIONAL" if manifest.schema == 4 && id != 0 && entry.layers.is_empty()
                     && entry.variants.len() == 2 && entry.variants[0].has_component == Some(47)
-                    && entry.variants[1].has_component.is_none()
+                    && entry.variants[0].broken.is_none() && entry.variants[1].has_component.is_none() && entry.variants[1].broken.is_none()
                     && valid_recipe(&entry.variants[0].layers, &entry.variants[0].tints)
                     && !entry.variants[1].layers.is_empty() && entry.variants[1].layers.len() <= 5
                     && entry.variants[1].layers.iter().all(&valid_rect) && entry.variants[1].tints.is_empty() => {},
+                "GENERATED_BROKEN_CONDITIONAL" if manifest.schema == 4 && id != 0 && entry.layers.is_empty()
+                    && entry.variants.len() == 2 && entry.variants[0].broken == Some(true)
+                    && entry.variants[0].has_component.is_none() && entry.variants[1].broken.is_none()
+                    && entry.variants[1].has_component.is_none() && entry.variants.iter().all(|v|
+                        !v.layers.is_empty() && v.layers.len() <= 5 && v.layers.iter().all(&valid_rect) && v.tints.is_empty()) => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -181,10 +188,14 @@ impl ItemIcons {
             }
             return (&variant.layers, colors);
         }
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_BROKEN_CONDITIONAL") {
+            let variant = if stack.next_damage_will_break() { &entry.variants[0] } else { &entry.variants[1] };
+            return (&variant.layers, colors);
+        }
         (self.icon(stack.item), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -293,5 +304,21 @@ mod tests {
         assert_eq!(icons.stack_icon(&stack).0[0].x,2);assert_eq!(icons.stack_icon(&stack).1[0],0xff123456);
         std::sync::Arc::make_mut(&mut stack.patch).remove(47);assert_eq!(icons.stack_icon(&stack).0[0].x,0);
         let mut bad=value.clone();bad["items"][1]["variants"][0]["has_component"]=53.into();assert!(decode(&bad,pixels).is_err());
+    }
+    #[test]
+    fn broken_condition_uses_next_damage_will_break_not_an_item_id_guess() {
+        let(mut value,pixels)=fixture();value["schema"]=4.into();let broken=serde_json::json!({"x":2,"y":2,"width":2,"height":2,"layer":0});
+        value["items"][1]["status"]="GENERATED_BROKEN_CONDITIONAL".into();value["items"][1]["layers"]=serde_json::json!([]);
+        value["items"][1]["variants"]=serde_json::json!([
+            {"broken":true,"layers":[broken],"tints":[]},
+            {"layers":[serde_json::json!({"x":0,"y":0,"width":2,"height":2,"layer":0})],"tints":[]}
+        ]);
+        let icons=decode(&value,pixels.clone()).unwrap();let mut stack=crate::inventory::Stack::of(1,1);
+        assert_eq!(icons.stack_icon(&stack).0[0].x,0);
+        std::sync::Arc::make_mut(&mut stack.patch).set(2,component_core::Value::Int(5));std::sync::Arc::make_mut(&mut stack.patch).set(3,component_core::Value::Int(3));
+        assert!(!stack.next_damage_will_break());assert_eq!(icons.stack_icon(&stack).0[0].x,0);
+        std::sync::Arc::make_mut(&mut stack.patch).set(3,component_core::Value::Int(4));assert!(stack.next_damage_will_break());assert_eq!(icons.stack_icon(&stack).0[0].x,2);
+        std::sync::Arc::make_mut(&mut stack.patch).set(4,component_core::Value::Unit);assert!(!stack.next_damage_will_break());assert_eq!(icons.stack_icon(&stack).0[0].x,0);
+        let mut bad=value.clone();bad["items"][1]["variants"][0]["tints"]=serde_json::json!([null]);assert!(decode(&bad,pixels).is_err());
     }
 }

@@ -53,3 +53,21 @@ def dyed_conditional_generated_layers(pack, definition):
         raise Unsupported("runtime dye condition false branch is not generated")
     dyed_layers, dyed_tints = generated_runtime_layers(pack, {"model": true_node})
     return [(47, dyed_layers, dyed_tints), (None, base_layers, [])]
+
+
+def broken_conditional_generated_layers(pack, definition):
+    """Admit the direct generated `broken` split used by the 26.3 elytra."""
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) - {"type", "property", "on_true", "on_false"}
+            or node.get("type") != "minecraft:condition"
+            or node.get("property") != "minecraft:broken"):
+        raise Unsupported("runtime broken condition requires the exact elytra split")
+    true_node, false_node = node.get("on_true"), node.get("on_false")
+    if not isinstance(true_node, dict) or not isinstance(false_node, dict):
+        raise Unsupported("runtime broken condition branches must be objects")
+    true_status, true_layers = pack.static_layers({"model": true_node})
+    false_status, false_layers = pack.static_layers({"model": false_node})
+    if true_status != "GENERATED_STATIC" or false_status != "GENERATED_STATIC":
+        raise Unsupported("runtime broken condition branches are not generated")
+    return [(True, true_layers), (None, false_layers)]

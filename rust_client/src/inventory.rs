@@ -152,6 +152,10 @@ impl Stack {
             && (self.effective_component(3).is_some() || self.damage != 0)
             && self.effective_component(4).is_none()
     }
+    /// Native `ItemStack.nextDamageWillBreak`: a damageable stack at max-1.
+    pub fn next_damage_will_break(&self) -> bool {
+        self.is_damageable() && self.damage_value() >= self.max_damage().saturating_sub(1)
+    }
 
     /// Remaining durability in `0.0..=1.0`, or `None` when the stack is not
     /// damageable / not damaged (`ItemStack.isDamaged`).

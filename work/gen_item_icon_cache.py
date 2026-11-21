@@ -226,17 +226,26 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                             layers, entry["tints"] = generated_runtime_layers(pack, definition)
                             status = "GENERATED_TINTED"
                         else:
-                            from item_icon_runtime_tints import dyed_conditional_generated_layers
-                            variants = dyed_conditional_generated_layers(pack, definition)
+                            from item_icon_runtime_tints import broken_conditional_generated_layers,dyed_conditional_generated_layers
+                            if node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color":
+                                variants = dyed_conditional_generated_layers(pack, definition)
+                                conditional_kind = "dyed"
+                            elif node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:broken":
+                                variants = broken_conditional_generated_layers(pack, definition)
+                                conditional_kind = "broken"
+                            else:
+                                raise
                             entry["variants"] = []
                             batches = []
-                            for component, variant_layers, tints in variants:
-                                variant = {"layers": [], "tints": tints}
-                                if component is not None:
-                                    variant["has_component"] = component
+                            for predicate, variant_layers, *tints in variants:
+                                variant = {"layers": [], "tints": tints[0] if tints else []}
+                                if conditional_kind == "dyed" and predicate is not None:
+                                    variant["has_component"] = predicate
+                                if conditional_kind == "broken" and predicate is not None:
+                                    variant["broken"] = predicate
                                 entry["variants"].append(variant)
                                 batches.append((variant, variant_layers))
-                            status = "GENERATED_DYED_CONDITIONAL"
+                            status = "GENERATED_DYED_CONDITIONAL" if conditional_kind == "dyed" else "GENERATED_BROKEN_CONDITIONAL"
                     if batches is None:
                         batches = [(entry, layers)]
                     for target, target_layers in batches:
@@ -297,7 +306,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
