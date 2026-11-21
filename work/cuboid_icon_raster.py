@@ -88,7 +88,7 @@ def raster_explicit(texture, quads, lighting="side"):
     return Image.fromarray(pixels, "RGBA")
 
 
-def raster_parts(pack, parts):
+def raster_parts(pack, parts, tick=None):
     if not parts:
         raise Unsupported("cuboid model has no renderable parts")
     lighting = parts[0][0].get("gui_light", "side")
@@ -115,7 +115,7 @@ def raster_parts(pack, parts):
         if reference not in textures:
             # CuboidFace.texture is a slot name; Native TextureSlots accepts
             # both bare slot names and names prefixed by '#'.
-            path, image = pack.texture("#" + reference.removeprefix("#"), model.get("textures", {}))
+            path, image = pack.texture("#" + reference.removeprefix("#"), model.get("textures", {}), tick=tick)
             raw = np.asarray(image)
             if np.any((raw[:, :, 3] != 0) & (raw[:, :, 3] != 255)):
                 raise Unsupported("translucent cuboid sprite requires native blend/sort path")

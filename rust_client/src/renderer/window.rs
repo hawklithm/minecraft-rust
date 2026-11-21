@@ -2752,6 +2752,7 @@ impl ApplicationHandler for PlayApp {
         // C4-2 HUD: refresh the in-frame debug text every frame and upload
         // geometry only when the state actually changed (or on resize).
         self.hud.selected_slot = self.session.selected_slot;
+        self.hud.animation_tick = self.session.ticks;
         // F3 text is refreshed at 20-frame intervals, not every frame: the
         // HUD geometry upload destroys/recreates its VBO+IBO, so rebuilding
         // on every frame would free a buffer the GPU may still be reading

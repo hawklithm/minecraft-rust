@@ -467,6 +467,8 @@ pub struct HudState {
     pub target_block: Option<(i32, i32, i32)>,
     /// E69: break progress 0..1 as broadcast by CB 6.
     pub mining_fraction: f32,
+    /// Authoritative client game tick used by non-interpolated item sprite animations.
+    pub animation_tick: u64,
 }
 
 /// E68: HUD-side snapshot of an open container window.
@@ -528,6 +530,7 @@ impl Default for HudState {
             cursor: (0.0, 0.0),
             target_block: None,
             mining_fraction: 0.0,
+            animation_tick: 0,
         }
     }
 }
@@ -736,7 +739,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     // E68: hotbar items (colour swatch + stack count) and the open window.
     draw_hotbar_items(&mut out, width, height, state);
     if let Some(panel) = state.window.as_ref() {
-        draw_window(&mut out, width, height, panel, state.cursor, &state.registry_context);
+        draw_window(&mut out, width, height, panel, state.cursor, &state.registry_context, state.animation_tick);
     }
 
     // F3 debug overlay (in-frame, replacing the old window-title version).
@@ -863,9 +866,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 // ── E68: inventory + container window drawing ──────────────────────────────
 
 /// Draw actual generated layers in model order, or the explicit missing sprite.
-fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),stack:&crate::inventory::Stack,registry:&component_core::registry_context::RegistryContext,w:u32,h:u32){
+fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),stack:&crate::inventory::Stack,registry:&component_core::registry_context::RegistryContext,tick:u64,w:u32,h:u32){
     let icons=super::item_icons::global();
-    let (sprites,colors)=icons.stack_icon_in_context(stack,Some(registry));
+    let (sprites,colors)=icons.stack_icon_in_context_at_tick(stack,Some(registry),tick);
     for (sprite,argb) in sprites.iter().zip(colors){
         let(uv0,uv1)=icons.uv(*sprite);
         let color=[((argb>>16)&255)as f32/255.0,((argb>>8)&255)as f32/255.0,(argb&255)as f32/255.0,(argb>>24)as f32/255.0];
@@ -896,6 +899,7 @@ fn draw_slot(
     registry: &component_core::registry_context::RegistryContext,
     w: u32,
     h: u32,
+    tick: u64,
 ) {
     let (x0, y0, x1, y1) = rect;
     push_quad(out, x0, y0, x1, y1, bg, w, h);
@@ -904,7 +908,7 @@ fn draw_slot(
         if count > 0 {
             let pad = 6.0;
             let icon = (x0+pad,y0+pad,x1-pad,y1-pad);
-            draw_item(out,icon,stack,registry,w,h);
+            draw_item(out,icon,stack,registry,tick,w,h);
             draw_durability_bar(out, icon, stack, w, h);
             if count > 1 {
                 let label = format!("{}", count);
@@ -956,7 +960,7 @@ fn draw_hotbar_items(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32, state
         }
         let x = bar_x + i as f32 * slot_pitch;
         draw_slot(out, (x, bar_y, x + SLOT_PX, bar_y + SLOT_PX), stack,
-                  [0.0, 0.0, 0.0, 0.0], false, &state.registry_context, w, h);
+                  [0.0, 0.0, 0.0, 0.0], false, &state.registry_context, w, h, state.animation_tick);
     }
 }
 
@@ -967,6 +971,7 @@ fn draw_window(
     panel: &WindowPanel,
     cursor: (f32, f32),
     registry: &component_core::registry_context::RegistryContext,
+    tick: u64,
 ) {
     let layout = crate::inventory::WindowLayout::for_menu(panel.menu_type, panel.container_slots, (w, h));
     let p = layout.panel;
@@ -996,7 +1001,7 @@ fn draw_window(
     for (slot, r) in &layout.slots {
         let stack = panel.slots.get(*slot as usize).and_then(Option::as_ref);
         draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
-                  [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), registry, w, h);
+                  [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), registry, w, h, tick);
         // Separator row between the container grid and the player inventory.
         if *slot as usize == panel.container_slots - 1 {
             push_quad(out, p.x + 10.0, r.y + r.h + 5.0, p.x + p.w - 10.0, r.y + r.h + 7.0,
@@ -1008,7 +1013,7 @@ fn draw_window(
         let s = 32.0;
         let (cx, cy) = cursor;
         let icon = (cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0);
-        draw_item(out,icon,stack,registry,w,h);
+        draw_item(out,icon,stack,registry,tick,w,h);
         draw_durability_bar(out, icon, stack, w, h);
         if count > 1 {
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
@@ -1248,10 +1253,10 @@ mod e255_rich_stack_tests {
     #[test]
     fn e255_slot_draw_does_not_recreate_an_unbreakable_stack_without_its_patch() {
         let stack=native_stack("custom_unbreakable");let mut out=(Vec::new(),Vec::new());
-        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,&Default::default(),800,600);
+        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,&Default::default(),800,600,0);
         assert!(!out.0.iter().any(|vertex|vertex.color==[0.0,0.0,0.0,1.0]));
         let stack=native_stack("extra_stone_max100_damage75");let mut out=(Vec::new(),Vec::new());
-        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,&Default::default(),800,600);
+        draw_slot(&mut out,(0.0,0.0,40.0,40.0),Some(&stack),[0.0;4],false,&Default::default(),800,600,0);
         assert_eq!(out.0.iter().filter(|vertex|vertex.color==[0.0,0.0,0.0,1.0]).count(),4);
     }
 }

@@ -27,6 +27,19 @@ struct Entry {
     tints: Vec<Option<Tint>>,
     #[serde(default)]
     variants: Vec<Variant>,
+    #[serde(default)]
+    animation: Option<Animation>,
+}
+
+#[derive(Deserialize)]
+struct Animation {
+    frames: Vec<AnimationFrame>,
+}
+
+#[derive(Deserialize)]
+struct AnimationFrame {
+    duration: u32,
+    layers: Vec<IconRect>,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +96,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5 | 6) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -105,25 +118,26 @@ impl ItemIcons {
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
                 || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
                 || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty())
-                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT") && !entry.variants.is_empty()) {
+                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT") && !entry.variants.is_empty())
+                || (entry.status != "CUBOID_ANIMATED" && entry.animation.is_some()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
             match entry.status.as_str() {
                 "GENERATED_STATIC" if !entry.layers.is_empty() && id != 0 => {},
                 "CUBOID_STATIC" if manifest.schema >= 2 && entry.layers.len() == 1 && id != 0 => {},
                 "GENERATED_TINTED" if manifest.schema >= 3 && id != 0 && valid_recipe(&entry.layers, &entry.tints) => {},
-                "GENERATED_DYED_CONDITIONAL" if manifest.schema == 4 && id != 0 && entry.layers.is_empty()
+                "GENERATED_DYED_CONDITIONAL" if manifest.schema >= 4 && id != 0 && entry.layers.is_empty()
                     && entry.variants.len() == 2 && entry.variants[0].has_component == Some(47)
                     && entry.variants[0].broken.is_none() && entry.variants[1].has_component.is_none() && entry.variants[1].broken.is_none()
                     && valid_recipe(&entry.variants[0].layers, &entry.variants[0].tints)
                     && !entry.variants[1].layers.is_empty() && entry.variants[1].layers.len() <= 5
                     && entry.variants[1].layers.iter().all(&valid_rect) && entry.variants[1].tints.is_empty() => {},
-                "GENERATED_BROKEN_CONDITIONAL" if manifest.schema == 4 && id != 0 && entry.layers.is_empty()
+                "GENERATED_BROKEN_CONDITIONAL" if manifest.schema >= 4 && id != 0 && entry.layers.is_empty()
                     && entry.variants.len() == 2 && entry.variants[0].broken == Some(true)
                     && entry.variants[0].has_component.is_none() && entry.variants[1].broken.is_none()
                     && entry.variants[1].has_component.is_none() && entry.variants.iter().all(|v|
                         !v.layers.is_empty() && v.layers.len() <= 5 && v.layers.iter().all(&valid_rect) && v.tints.is_empty()) => {},
-                "GENERATED_TRIM_SELECT" if manifest.schema == 5 && id != 0 && entry.layers.is_empty()
+                "GENERATED_TRIM_SELECT" if manifest.schema >= 5 && id != 0 && entry.layers.is_empty()
                     && (2..=33).contains(&entry.variants.len())
                     && entry.variants.iter().all(|v| v.has_component.is_none() && v.broken.is_none()
                         && !v.layers.is_empty() && v.layers.len() <= 5 && v.layers.iter().all(&valid_rect)
@@ -131,6 +145,13 @@ impl ItemIcons {
                     && entry.variants.last().is_some_and(|v| v.trim_material.is_none())
                     && entry.variants[..entry.variants.len() - 1].iter().all(|v| v.trim_material.as_deref().is_some_and(|m| m.starts_with("minecraft:")))
                     && { let mut materials = std::collections::BTreeSet::new(); entry.variants[..entry.variants.len() - 1].iter().all(|v| materials.insert(v.trim_material.as_deref().unwrap())) } => {},
+                "CUBOID_ANIMATED" if manifest.schema >= 6 && id != 0 && entry.layers.is_empty()
+                    && entry.animation.as_ref().is_some_and(|animation| {
+                        (2..=256).contains(&animation.frames.len())
+                            && animation.frames.iter().all(|frame| frame.duration > 0 && frame.duration <= 12000
+                                && frame.layers.len() == 1 && frame.layers.iter().all(&valid_rect))
+                            && animation.frames.iter().map(|frame| frame.duration as u64).sum::<u64>() <= 12000
+                    }) => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -161,21 +182,39 @@ impl ItemIcons {
     }
 
     pub fn icon(&self, item: u32) -> &[IconRect] {
+        self.icon_at_tick(item, 0)
+    }
+
+    pub fn icon_at_tick(&self, item: u32, tick: u64) -> &[IconRect] {
         if item == 0 { return &[]; }
         match self.items.get(item as usize) {
             Some(entry) if matches!(entry.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC") => &entry.layers,
+            Some(entry) if entry.status == "CUBOID_ANIMATED" => {
+                let animation = entry.animation.as_ref().expect("validated animated recipe");
+                let cycle: u64 = animation.frames.iter().map(|frame| frame.duration as u64).sum();
+                let mut remaining = tick % cycle;
+                for frame in &animation.frames {
+                    if remaining < frame.duration as u64 { return &frame.layers; }
+                    remaining -= frame.duration as u64;
+                }
+                unreachable!("validated animated recipe cycle selection")
+            }
             _ => std::slice::from_ref(&self.missing),
         }
     }
 
     /// Resolve current components once per layer, without per-frame allocation.
     pub fn stack_icon(&self, stack: &crate::inventory::Stack) -> (&[IconRect], [u32; 5]) {
-        self.stack_icon_in_context(stack, None)
+        self.stack_icon_in_context_at_tick(stack, None, 0)
     }
 
     /// Dynamic trim holder ids have no process-global meaning; resolve them
     /// through the registry snapshot that decoded the current inventory.
     pub fn stack_icon_in_context(&self, stack: &crate::inventory::Stack, registry: Option<&component_core::registry_context::RegistryContext>) -> (&[IconRect], [u32; 5]) {
+        self.stack_icon_in_context_at_tick(stack, registry, 0)
+    }
+
+    pub fn stack_icon_in_context_at_tick(&self, stack: &crate::inventory::Stack, registry: Option<&component_core::registry_context::RegistryContext>, tick: u64) -> (&[IconRect], [u32; 5]) {
         let mut colors = [0xffff_ffff; 5];
         let apply_tints = |tints: &[Option<Tint>], colors: &mut [u32; 5]| {
             for (index, source) in tints.iter().enumerate() {
@@ -225,10 +264,10 @@ impl ItemIcons {
             }
             return (&variant.layers, colors);
         }
-        (self.icon(stack.item), colors)
+        (self.icon_at_tick(stack.item, tick), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "CUBOID_ANIMATED" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -296,6 +335,25 @@ mod tests {
         let rect=value["items"][1]["layers"][0].clone();
         value["items"][1]["layers"].as_array_mut().unwrap().push(rect);
         assert!(decode(&value,pixels).is_err());
+    }
+
+    #[test]
+    fn animated_cuboid_frames_follow_the_native_tick_cycle(){
+        let (mut value,pixels)=fixture();
+        value["schema"]=6.into();
+        value["items"][1]["status"]="CUBOID_ANIMATED".into();
+        value["items"][1]["layers"]=serde_json::json!([]);
+        value["items"][1]["animation"]=serde_json::json!({"frames":[
+            {"duration":2,"layers":[{"x":0,"y":0,"width":2,"height":2,"layer":0}]},
+            {"duration":3,"layers":[{"x":2,"y":0,"width":2,"height":2,"layer":0}]}
+        ]});
+        let icons=decode(&value,pixels).unwrap();
+        assert_eq!(icons.supported_items(),1);
+        assert_eq!(icons.icon_at_tick(1,0)[0].x,0);
+        assert_eq!(icons.icon_at_tick(1,1)[0].x,0);
+        assert_eq!(icons.icon_at_tick(1,2)[0].x,2);
+        assert_eq!(icons.icon_at_tick(1,4)[0].x,2);
+        assert_eq!(icons.icon_at_tick(1,5)[0].x,0);
     }
 
     #[test]

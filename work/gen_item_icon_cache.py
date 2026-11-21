@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 5
+SCHEMA = 6
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -163,7 +163,36 @@ class Pack:
             raise Unsupported("invalid animated sprite interpolation")
         return {"width": width, "height": height, "frames": frames, "interpolate": interpolate}
 
-    def texture(self, value: str, textures: dict, allow_nonsquare: bool = False) -> tuple[str, Image.Image]:
+    @staticmethod
+    def animation_frame(animation, tick: int):
+        """Return native-frame indices and the optional next-frame blend weight."""
+        if not isinstance(tick, int) or tick < 0:
+            raise Unsupported("animated sprite tick outside bounds")
+        frames = animation["frames"]
+        cycle = sum(duration for _, duration in frames)
+        if not cycle:
+            raise Unsupported("animated sprite has empty duration cycle")
+        remaining = tick % cycle
+        for offset, (index, duration) in enumerate(frames):
+            if remaining < duration:
+                next_index = frames[(offset + 1) % len(frames)][0]
+                blend = remaining / duration if animation["interpolate"] else 0.0
+                return index, next_index, blend
+            remaining -= duration
+        raise AssertionError("animation cycle selection escaped bounds")
+
+    def animation_image(self, path: str, image: Image.Image, tick: int):
+        """Return the exact current source frame; interpolation remains explicit to callers."""
+        animation = self.animation(path, image)
+        if animation is None:
+            return image, None
+        index, next_index, blend = self.animation_frame(animation, tick)
+        height = animation["height"]
+        frame = image.crop((0, index * height, animation["width"], (index + 1) * height))
+        next_frame = image.crop((0, next_index * height, animation["width"], (next_index + 1) * height))
+        return frame, {"next": next_frame, "blend": blend, "animation": animation}
+
+    def texture(self, value: str, textures: dict, allow_nonsquare: bool = False, tick: int | None = None) -> tuple[str, Image.Image]:
         value, force_translucent = self.material(value, textures)
         if force_translucent:
             raise Unsupported("forced translucent sprite requires native blend/sort path")
@@ -174,13 +203,35 @@ class Pack:
                 rgba = image.convert("RGBA")
         except Unsupported:
             rgba = self.paletted_trim_sprite(value, path)
-        if self.animation(path, rgba) is not None:
-            raise Unsupported("animated sprite requires tick-aware frame selection")
+        animation = self.animation(path, rgba)
+        if animation is not None:
+            if tick is None:
+                raise Unsupported("animated sprite requires tick-aware frame selection")
+            if animation["interpolate"]:
+                raise Unsupported("animated sprite interpolation requires native blend path")
+            rgba, _ = self.animation_image(path, rgba, tick)
         if not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512:
             raise Unsupported("sprite dimensions exceed bound")
         if not allow_nonsquare and rgba.width != rgba.height:
             raise Unsupported("non-square generated sprite requires explicit frame geometry")
         return path, rgba
+
+    def animated_texture(self, value: str, textures: dict) -> tuple[str, Image.Image, dict | None]:
+        """Load a source sprite with its native animation metadata, if present."""
+        value, force_translucent = self.material(value, textures)
+        if force_translucent:
+            raise Unsupported("forced translucent sprite requires native blend/sort path")
+        path = resource(value, "textures", ".png")
+        try:
+            raw = self.read(path)
+            with Image.open(io.BytesIO(raw)) as image:
+                rgba = image.convert("RGBA")
+        except Unsupported:
+            rgba = self.paletted_trim_sprite(value, path)
+        animation = self.animation(path, rgba)
+        if animation is None and (not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512):
+            raise Unsupported("sprite dimensions exceed bound")
+        return path, rgba, animation
 
     def paletted_trim_sprite(self, value: str, path: str) -> Image.Image:
         """Mirror items.json's bounded `paletted_permutations` trim sprites."""
@@ -267,6 +318,44 @@ class Pack:
             source = "posed_cuboid:" + hashlib.sha256(json.dumps(definition["model"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return "CUBOID_STATIC", [(source, image)]
 
+    def animated_cuboid_layers(self, definition: dict):
+        """Bake a bounded, non-interpolated native cuboid animation sequence."""
+        if definition.get("oversized_in_gui", False) or definition.get("model", {}).get("type") == "minecraft:special":
+            raise Unsupported("animated special or oversized item requires direct GUI renderer")
+        from cuboid_icon_geometry import bake_geometry
+        from item_icon_poses import flatten_gui_models
+        from item_icon_tints import static_tints
+        parts = [(self.model(node["model"]), translation, static_tints(self, node.get("tints", [])))
+                 for node, translation in flatten_gui_models(definition.get("model", {}))]
+        if not parts or any(model.get("generated") for model, _, _ in parts):
+            raise Unsupported("animated generated or mixed model requires shared sprite mesh depth")
+        animations = {}
+        for model, translation, _ in parts:
+            _, quads = bake_geometry(model, translation)
+            for quad in quads:
+                path, image, animation = self.animated_texture(
+                    "#" + quad["texture_reference"].removeprefix("#"), model.get("textures", {}))
+                if animation is not None:
+                    if animation["interpolate"]:
+                        raise Unsupported("animated sprite interpolation requires native blend path")
+                    animations[path] = animation
+        if not animations:
+            raise Unsupported("cuboid model has no animated sprites")
+        schedules = {tuple(animation["frames"]) for animation in animations.values()}
+        if len(schedules) != 1:
+            raise Unsupported("multiple animated cuboid sprite schedules require a shared tick compositor")
+        frames = next(iter(animations.values()))["frames"]
+        if len(frames) > 256 or sum(duration for _, duration in frames) > 12000:
+            raise Unsupported("animated cuboid cycle exceeds cache bound")
+        from cuboid_icon_raster import raster_parts
+        layers = []
+        elapsed = 0
+        for frame_index, (_, duration) in enumerate(frames):
+            image = raster_parts(self, parts, tick=elapsed)
+            layers.append((f"animated_cuboid:{frame_index}:{hashlib.sha256(json.dumps(definition['model'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()}", image))
+            elapsed += duration
+        return "CUBOID_ANIMATED", layers, [duration for _, duration in frames]
+
 
 def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
     page_bytes = SIDE * SIDE * 4
@@ -294,39 +383,47 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                     try:
                         status, layers = pack.static_layers(definition)
                     except Unsupported:
-                        node = definition.get("model", {})
-                        if node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
-                            from item_icon_runtime_tints import generated_runtime_layers
-                            layers, entry["tints"] = generated_runtime_layers(pack, definition)
-                            status = "GENERATED_TINTED"
-                        else:
-                            from item_icon_runtime_tints import broken_conditional_generated_layers,dyed_conditional_generated_layers,trim_select_generated_layers
-                            if node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color":
-                                variants = dyed_conditional_generated_layers(pack, definition)
-                                conditional_kind = "dyed"
-                            elif node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:broken":
-                                variants = broken_conditional_generated_layers(pack, definition)
-                                conditional_kind = "broken"
-                            elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:trim_material":
-                                variants = trim_select_generated_layers(pack, definition)
-                                conditional_kind = "trim"
+                        try:
+                            status, layers, durations = pack.animated_cuboid_layers(definition)
+                            entry["animation"] = {"frames": [{"duration": duration} for duration in durations]}
+                        except Unsupported:
+                            node = definition.get("model", {})
+                            if node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
+                                from item_icon_runtime_tints import generated_runtime_layers
+                                layers, entry["tints"] = generated_runtime_layers(pack, definition)
+                                status = "GENERATED_TINTED"
                             else:
-                                raise
-                            entry["variants"] = []
-                            batches = []
-                            for predicate, variant_layers, *tints in variants:
-                                variant = {"layers": [], "tints": tints[0] if tints else []}
-                                if conditional_kind == "dyed" and predicate is not None:
-                                    variant["has_component"] = predicate
-                                if conditional_kind == "broken" and predicate is not None:
-                                    variant["broken"] = predicate
-                                if conditional_kind == "trim" and predicate is not None:
-                                    variant["trim_material"] = predicate
-                                entry["variants"].append(variant)
-                                batches.append((variant, variant_layers))
-                            status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
+                                from item_icon_runtime_tints import broken_conditional_generated_layers,dyed_conditional_generated_layers,trim_select_generated_layers
+                                if node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color":
+                                    variants = dyed_conditional_generated_layers(pack, definition)
+                                    conditional_kind = "dyed"
+                                elif node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:broken":
+                                    variants = broken_conditional_generated_layers(pack, definition)
+                                    conditional_kind = "broken"
+                                elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:trim_material":
+                                    variants = trim_select_generated_layers(pack, definition)
+                                    conditional_kind = "trim"
+                                else:
+                                    raise
+                                entry["variants"] = []
+                                batches = []
+                                for predicate, variant_layers, *tints in variants:
+                                    variant = {"layers": [], "tints": tints[0] if tints else []}
+                                    if conditional_kind == "dyed" and predicate is not None:
+                                        variant["has_component"] = predicate
+                                    if conditional_kind == "broken" and predicate is not None:
+                                        variant["broken"] = predicate
+                                    if conditional_kind == "trim" and predicate is not None:
+                                        variant["trim_material"] = predicate
+                                    entry["variants"].append(variant)
+                                    batches.append((variant, variant_layers))
+                                status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
                     if batches is None:
-                        batches = [(entry, layers)]
+                        if status == "CUBOID_ANIMATED":
+                            entry["animation"]["frames"] = [{"duration": duration, "layers": []} for duration in durations]
+                            batches = [(frame, [layers[index]]) for index, frame in enumerate(entry["animation"]["frames"])]
+                        else:
+                            batches = [(entry, layers)]
                     for target, target_layers in batches:
                         for path, image in target_layers:
                             if path not in sprites:
@@ -385,7 +482,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
