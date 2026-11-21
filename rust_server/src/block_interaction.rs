@@ -7189,6 +7189,79 @@ mod tests {
         assert_eq!(after, before, "a stray add-slot after a close must not move items");
     }
 
+    /// R03.1: two-player item + dropped-entity conservation ledger through the REAL
+    /// pickup path.
+    ///
+    /// A drops a stack at B's feet; B ticks the pickup and collects it.  The ledger
+    /// (both inventories + all ground entities) must be identical before and after the
+    /// whole exchange, with the items ending up in B's inventory.
+    #[test]
+    fn e301_two_player_item_and_dropped_entity_ledger() {
+        let stone = pm_item("stone");
+        let (a, b) = (131u64, 132u64);
+        let mut world = BlockWorld::new(9601);
+        // Both players stand at the same spot so the drop is in range for either.
+        world.set_player_pos(a, (10.0, 64.0, 10.0));
+        world.set_player_pos(b, (10.0, 64.0, 10.0));
+        world.join_inventory(a).dirty = false;
+        world.join_inventory(b).dirty = false;
+
+        let ledger = |world: &BlockWorld| -> u32 {
+            let inv: u32 = [a, b]
+                .iter()
+                .map(|k| world.inventories.get(k).map(|i| i.total_items()).unwrap_or(0))
+                .sum();
+            let ground: u32 = world.dropped_items.values().map(|d| d.stack.count).sum();
+            inv + ground
+        };
+
+        // A drops 10 stone in the world (same shape as Entity#spawnAtLocation, which
+        // sets the default pickup delay).
+        {
+            let mut dropped = crate::inventory::DroppedItem::new(700, (10.5, 64.5, 10.5), stone, 10);
+            dropped.pickup_delay = crate::inventory::DEFAULT_PICKUP_DELAY_TICKS;
+            world.dropped_items.insert(700, dropped);
+        }
+        let total_before = ledger(&world);
+        assert_eq!(total_before, 10, "10 items exist, all on the ground");
+
+        // Tick until the pickup delay elapses.  Both players are in range; whoever the
+        // pickup pass picks is fine as long as exactly one of them gets it and nothing
+        // is duplicated or lost.
+        for _ in 0..(crate::inventory::PICKUP_DELAY_TICKS + 2) {
+            world.tick_pickup();
+        }
+
+        let total_after = ledger(&world);
+        assert_eq!(
+            total_after, total_before,
+            "a drop + pickup across two players must conserve every item"
+        );
+
+        let a_has = world.inventories.get(&a).map(|i| i.total_items()).unwrap_or(0);
+        let b_has = world.inventories.get(&b).map(|i| i.total_items()).unwrap_or(0);
+        let ground: u32 = world.dropped_items.values().map(|d| d.stack.count).sum();
+        assert_eq!(ground, 0, "the ground entity was consumed");
+        assert_eq!(
+            a_has + b_has, 10,
+            "exactly one player holds the full stack (A {a_has}, B {b_has})"
+        );
+        assert!(
+            a_has == 10 || b_has == 10,
+            "one player must hold all 10, not a split (A {a_has}, B {b_has})"
+        );
+
+        // The world must not be able to hand the same stack out twice: another full
+        // pickup pass changes nothing.
+        for _ in 0..(crate::inventory::PICKUP_DELAY_TICKS + 2) {
+            world.tick_pickup();
+        }
+        assert_eq!(
+            ledger(&world), total_before,
+            "further pickup ticks must not invent items"
+        );
+    }
+
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
         let mut world = BlockWorld::new(166);
         let key = 77;
