@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 7
+SCHEMA = 8
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -358,6 +358,29 @@ class Pack:
         return "CUBOID_ANIMATED", layers, [duration for _, duration in frames]
 
 
+def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
+    """Admit an ItemBlockState selector only for its native null fallback.
+
+    Local 26.3 `ItemBlockState.get` returns null when BLOCK_STATE is absent;
+    `SelectItemModel` then selects its explicit fallback.  A present component
+    needs decoded property routing and must remain visibly unsupported.
+    """
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) - {"type", "property", "block_state_property", "cases", "fallback"}
+            or node.get("type") != "minecraft:select" or node.get("property") != "minecraft:block_state"
+            or not isinstance(node.get("block_state_property"), str) or not isinstance(node.get("fallback"), dict)
+            or not isinstance(node.get("cases"), list) or not (1 <= len(node["cases"]) <= 64)):
+        raise Unsupported("block-state fallback requires exact bounded select root")
+    for case in node["cases"]:
+        if not isinstance(case, dict) or set(case) != {"when", "model"} or not isinstance(case["when"], str) or not isinstance(case["model"], dict):
+            raise Unsupported("block-state selector case is malformed")
+    status, layers = pack.static_layers({"model": node["fallback"]})
+    if status not in ("CUBOID_STATIC", "GENERATED_STATIC") or len(layers) != 1:
+        raise Unsupported("block-state selector fallback is not one static cache sprite")
+    return layers
+
+
 def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
     page_bytes = SIDE * SIDE * 4
     pixels = bytearray(page_bytes)
@@ -404,21 +427,28 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                 elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:trim_material":
                                     variants = trim_select_generated_layers(pack, definition)
                                     conditional_kind = "trim"
+                                elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:block_state":
+                                    layers = block_state_absent_cuboid_layers(pack, definition)
+                                    status = "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL"
+                                    conditional_kind = None
                                 else:
                                     raise
-                                entry["variants"] = []
-                                batches = []
-                                for predicate, variant_layers, *tints in variants:
-                                    variant = {"layers": [], "tints": tints[0] if tints else []}
-                                    if conditional_kind == "dyed" and predicate is not None:
-                                        variant["has_component"] = predicate
-                                    if conditional_kind == "broken" and predicate is not None:
-                                        variant["broken"] = predicate
-                                    if conditional_kind == "trim" and predicate is not None:
-                                        variant["trim_material"] = predicate
-                                    entry["variants"].append(variant)
-                                    batches.append((variant, variant_layers))
-                                status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
+                                if conditional_kind is None:
+                                    pass
+                                else:
+                                    entry["variants"] = []
+                                    batches = []
+                                    for predicate, variant_layers, *tints in variants:
+                                        variant = {"layers": [], "tints": tints[0] if tints else []}
+                                        if conditional_kind == "dyed" and predicate is not None:
+                                            variant["has_component"] = predicate
+                                        if conditional_kind == "broken" and predicate is not None:
+                                            variant["broken"] = predicate
+                                        if conditional_kind == "trim" and predicate is not None:
+                                            variant["trim_material"] = predicate
+                                        entry["variants"].append(variant)
+                                        batches.append((variant, variant_layers))
+                                    status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
                     if batches is None:
                         if status == "CUBOID_ANIMATED":
                             entry["animation"]["frames"] = [{"duration": duration, "layers": []} for duration in durations]
