@@ -2603,6 +2603,144 @@ mod tests {
         );
     }
 
+    /// R03.1: drag (QUICK_CRAFT) lifecycle and cancellation.  `apply_quick_craft`
+    /// had no test coverage at all, so these pin the three-header sequence, the
+    /// even/greedy distribution counts, and every abort path that must leave the
+    /// authoritative state untouched.
+    #[test]
+    fn e282_drag_lifecycle_distributes_and_aborts_without_losing_items() {
+        let kind = MenuKind::Chest;
+        // `button` encodes BOTH: header = button & 3, kind = (button >> 2) & 3.
+        let drag_click = |slot: i16, header: i8, drag_kind: i8| {
+            let button = (header & 3) | ((drag_kind & 3) << 2);
+            let mut c = pickup(slot, button, INPUT_QUICK_CRAFT);
+            c.container_id = 1;
+            c.state_id = 0;
+            c
+        };
+        fn run(
+            kind: MenuKind,
+            container: &mut Vec<ItemStack>,
+            inv: &mut PlayerInventory,
+            carried: &mut Stack,
+            drag: &mut QuickCraft,
+            c: &Click,
+        ) -> Vec<i16> {
+            let mut view = MenuView { kind, container, inventory: inv, no_place_slots: &[] };
+            apply_click_with_drag(&mut view, carried, drag, c).changed
+        }
+
+        // --- even distribution of 4 items over 2 empty slots => 2 each
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(7, 4);
+            let mut drag = QuickCraft::default();
+            assert_eq!(drag.status, 0);
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 0));
+            assert_eq!(drag.status, 1, "header 0 starts the drag");
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 1, 0));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(1, 1, 0));
+            assert_eq!(drag.slots, vec![0, 1], "two slots collected");
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(-999, 2, 0));
+            assert_eq!(container[0].count, 2, "even split");
+            assert_eq!(container[1].count, 2, "even split");
+            assert!(carried.is_empty(), "everything distributed");
+            assert_eq!(drag.status, 0, "drag reset after distribution");
+            assert_eq!(
+                container[0].count + container[1].count + carried.count,
+                4,
+                "distribution conserves"
+            );
+        }
+
+        // --- greedy (kind 1) places exactly one per slot
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(7, 5);
+            let mut drag = QuickCraft::default();
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 1));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 1, 1));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(1, 1, 1));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(-999, 2, 1));
+            assert_eq!(container[0].count, 1, "greedy places one");
+            assert_eq!(container[1].count, 1, "greedy places one");
+            assert_eq!(carried.count, 3, "the rest stays on the cursor");
+        }
+
+        // --- abort: a mis-sequenced header resets without touching state
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            container[0] = Stack::of(7, 9);
+            let mut carried = Stack::of(7, 4);
+            let mut drag = QuickCraft::default();
+            // Header 2 with no active drag is not a legal transition.
+            let changed =
+                run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 2, 0));
+            assert!(changed.is_empty(), "illegal header changes nothing");
+            assert_eq!(container[0], Stack::of(7, 9), "authoritative slot untouched");
+            assert_eq!(carried, Stack::of(7, 4), "cursor untouched");
+            assert_eq!(drag.status, 0, "drag reset");
+        }
+
+        // --- abort: an empty cursor cannot start a drag
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            let mut drag = QuickCraft::default();
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 0));
+            assert_eq!(drag.status, 0, "an empty cursor aborts the drag");
+        }
+
+        // --- abort: clone kind needs the creative ability, else it resets
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(7, 4);
+            let mut drag = QuickCraft::default();
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 2));
+            assert_eq!(drag.status, 0, "clone drag refused without infinite materials");
+            assert_eq!(carried, Stack::of(7, 4), "cursor untouched by the refused drag");
+        }
+
+        // --- abort: a collection that outruns the cursor aborts at header 2
+        //     (vanilla :393 `carried.count >= quickcraftSlots.size()`), rather
+        //     than duplicating items across the slots
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            // Collect 2 slots with 2 items legal, then drop the cursor to 1 so the
+            // collected set outnumbers the items before header 2 arrives.
+            let mut carried = Stack::of(7, 2);
+            let mut drag = QuickCraft::default();
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 0));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 1, 0));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(1, 1, 0));
+            assert_eq!(drag.slots, vec![0, 1], "both slots collected while 2 items remain");
+            carried = Stack::of(7, 1); // shrink below slot_count
+            let changed =
+                run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(-999, 2, 0));
+            assert!(
+                container[0].is_empty() && container[1].is_empty(),
+                "no placement happened"
+            );
+            assert_eq!(carried, Stack::of(7, 1), "cursor unchanged: nothing invented");
+            assert!(changed.is_empty());
+            assert_eq!(drag.status, 0, "drag reset after the abort");
+        }
+
+        // --- single collected slot degrades to a normal pick-up
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(7, 4);
+            let mut drag = QuickCraft::default();
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 0, 0));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(0, 1, 0));
+            run(kind, &mut container, &mut inv, &mut carried, &mut drag, &drag_click(-999, 2, 0));
+            // Even kind with 1 slot => the single-slot path places ceil? No: it
+            // degrades to PICKUP with button = kind (0 = primary => whole stack).
+            assert_eq!(container[0].count, 4, "single-slot drag places the stack");
+            assert!(carried.is_empty());
+        }
+    }
+
     #[test]
     fn r02_prediction_match_and_mismatch_detection() {
         let auth_changed = vec![(0, Stack::of(3, 16)), (5, Stack::of(4, 2))];
