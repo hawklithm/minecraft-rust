@@ -7262,6 +7262,160 @@ mod tests {
         );
     }
 
+    /// R03.1: **focus loss** — the client drops its drag state without sending an end
+    /// packet, so the next `QUICK_CRAFT` it sends starts from a fresh header.
+    ///
+    /// Vanilla's server keeps `quickcraftStatus` until a packet resets it, but a header
+    /// that is not a legal successor must reset the drag rather than resume it.  Here a
+    /// drag is left open and then a *new start* (header 0) arrives, which must begin a
+    /// fresh drag over the new slot set — never merge into the abandoned one.
+    #[test]
+    fn e303_drag_after_focus_loss_starts_fresh_and_conserves() {
+        use crate::containers::{INPUT_PICKUP, INPUT_QUICK_CRAFT};
+        let stone = pm_item("stone");
+        let key = 141u64;
+        let pos = (15, 64, 15);
+        let mut world = BlockWorld::new(9701);
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        let mut initial = vec![crate::block_entities::ItemStack::EMPTY; 27];
+        initial[0] = crate::block_entities::ItemStack::of(stone, 20);
+        world.block_entities.set_slots(pos, &initial);
+        let cid = world.open_container(key, pos, crate::containers::MenuKind::Chest);
+
+        let mk = |world: &BlockWorld, slot: i16, button: i8, input: u32| crate::containers::Click {
+            container_id: cid,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot,
+            button,
+            input,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        let total = |world: &BlockWorld| -> u32 {
+            let chest: u32 = world.block_entities.slots_of(pos).unwrap().iter().map(|s| s.count).sum();
+            let inv: u32 = world.inventories.get(&key).map(|i| i.total_items()).unwrap_or(0);
+            let carried = world.open_menu(key).map(|m| m.carried.count).unwrap_or(0);
+            chest + inv + carried
+        };
+
+        // Pick up the stack, begin a drag, add slot 1 — then "lose focus": send nothing.
+        world.click_menu(key, &mk(&world, 0, 0, INPUT_PICKUP)).expect("pickup");
+        world.click_menu(key, &mk(&world, 0, 0, INPUT_QUICK_CRAFT)).expect("start");
+        world.click_menu(key, &mk(&world, 1, 1, INPUT_QUICK_CRAFT)).expect("add slot 1");
+        assert_eq!(world.open_menu(key).unwrap().quick_craft.status, 1);
+        assert_eq!(world.open_menu(key).unwrap().quick_craft.slots.len(), 1);
+        let before = total(&world);
+
+        // After the focus loss the client (which no longer knows about the drag) sends a
+        // start (header 0).  Vanilla's guard is
+        //   (expected != 1 || new != 2) && expected != new
+        // so 1 -> 0 is NOT a legal successor: it resets the drag and RETURNS, without
+        // starting a new one.  The abandoned slot list must be gone.
+        world.click_menu(key, &mk(&world, 2, 0, INPUT_QUICK_CRAFT)).expect("stale start");
+        assert_eq!(
+            world.open_menu(key).unwrap().quick_craft.status, 0,
+            "a header that is not a legal successor aborts the drag instead of resuming it"
+        );
+        assert!(
+            world.open_menu(key).unwrap().quick_craft.slots.is_empty(),
+            "the abandoned slot list must be cleared"
+        );
+        assert_eq!(total(&world), before, "aborting the drag conserves every item");
+
+        // The client's next start now succeeds and begins a genuinely fresh drag.
+        world.click_menu(key, &mk(&world, 2, 0, INPUT_QUICK_CRAFT)).expect("fresh start");
+        assert_eq!(
+            world.open_menu(key).unwrap().quick_craft.status, 1,
+            "once idle again, a start begins a fresh drag"
+        );
+        assert!(
+            world.open_menu(key).unwrap().quick_craft.slots.is_empty(),
+            "the fresh drag must not inherit the abandoned slot list"
+        );
+
+        // Complete the fresh drag: add slot 2 and end.
+        world.click_menu(key, &mk(&world, 2, 1, INPUT_QUICK_CRAFT)).expect("add slot 2");
+        world.click_menu(key, &mk(&world, 2, 2, INPUT_QUICK_CRAFT)).expect("end drag");
+        assert_eq!(
+            world.open_menu(key).unwrap().quick_craft.status, 0,
+            "the drag finished"
+        );
+        let after = total(&world);
+        assert_eq!(
+            after, before,
+            "a drag resumed after a focus loss must still conserve every item \
+             (before {before}, after {after})"
+        );
+    }
+
+    /// R03.1: **server switch** — a disconnect followed by a fresh join on the same key.
+    ///
+    /// A stack left on either cursor must survive the switch: the player-menu cursor is
+    /// returned by the teardown (E297/E299), and the block-menu cursor by
+    /// `close_container`.  The inventory total after the switch must equal the total
+    /// held before it, with nothing left on a cursor.
+    #[test]
+    fn e303_server_switch_conserves_items_across_disconnect_and_rejoin() {
+        use crate::containers::INPUT_PICKUP;
+        let stone = pm_item("stone");
+        let key = 142u64;
+        let pos = (16, 64, 16);
+        let mut world = BlockWorld::new(9702);
+
+        // --- phase 1: a chest window holds a cursor stack; player menu also has one.
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        let mut initial = vec![crate::block_entities::ItemStack::EMPTY; 27];
+        initial[0] = crate::block_entities::ItemStack::of(stone, 12);
+        world.block_entities.set_slots(pos, &initial);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 7));
+
+        let cid = world.open_container(key, pos, crate::containers::MenuKind::Chest);
+        let pick = crate::containers::Click {
+            container_id: cid,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot: 0,
+            button: 0,
+            input: INPUT_PICKUP,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        world.click_menu(key, &pick).expect("chest pickup");
+        assert_eq!(world.open_menu(key).unwrap().carried.count, 12);
+
+        // Put the player-menu cursor to work too.
+        let pm = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+        world.click_player_menu(key, &pm).expect("player-menu pickup");
+        assert_eq!(world.craft_state(key).carried.count, 7);
+
+        let before = world.inventories.get(&key).unwrap().total_items()
+            + world.open_menu(key).map(|m| m.carried.count).unwrap_or(0)
+            + world.craft_state(key).carried.count;
+
+        // --- the switch: disconnect teardown, then the same player rejoins.
+        world.close_container(key);
+        // `close_container` drains the player-menu cursor as well (E297).
+        assert_eq!(world.craft_state(key).carried.count, 0, "player cursor drained");
+        assert_eq!(
+            world.inventories.get(&key).unwrap().total_items(),
+            before,
+            "both cursors were returned to the inventory before the switch"
+        );
+        assert!(world.open_menu(key).is_none(), "no block window survives the switch");
+
+        // Rejoin: the inventory is intact and no cursor is stranded.
+        world.join_inventory(key);
+        assert_eq!(
+            world.inventories.get(&key).unwrap().total_items(),
+            before,
+            "the rejoin sees exactly the items that existed before the switch"
+        );
+        assert!(world.craft_state(key).carried.is_empty(), "no stranded player cursor");
+    }
+
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
         let mut world = BlockWorld::new(166);
         let key = 77;
