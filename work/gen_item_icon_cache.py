@@ -489,12 +489,15 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                         try:
                             status, layers, durations = pack.animated_cuboid_layers(definition)
                             entry["animation"] = {"frames": [{"duration": duration} for duration in durations]}
-                        except Unsupported:
+                        except Unsupported as animated_cuboid_error:
                             try:
                                 status, layers, durations = pack.animated_generated_layers(definition)
                                 entry["animation"] = {"frames": [{"duration": duration} for duration in durations]}
                             except Unsupported:
                                 node = definition.get("model", {})
+                                known_dynamic = (node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", []))) or (node.get("type") == "minecraft:condition" and node.get("property") in ("minecraft:has_component", "minecraft:broken")) or (node.get("type") == "minecraft:select" and node.get("property") in ("minecraft:trim_material", "minecraft:block_state", "minecraft:display_context"))
+                                if not known_dynamic:
+                                    raise animated_cuboid_error
                                 if node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
                                     from item_icon_runtime_tints import generated_runtime_layers
                                     layers, entry["tints"] = generated_runtime_layers(pack, definition)
