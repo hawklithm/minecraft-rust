@@ -152,15 +152,17 @@ pub fn eat_properties(vitals: &mut Vitals, nutrition: i32, saturation: f32) {
 /// 吃一个注册表里的食物（26.3 `Foods.java` / `Items.java` 的真实数值）。
 /// 返回 `false` = 不是食物 / 饥饿已满（原版 `Player#canEat`）。
 pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
-    if !needs_food(vitals) {
-        return false;
-    }
     let Some(&(_, nutrition, modifier)) = crate::food_data::FOODS
         .iter()
         .find(|(id, _, _)| *id == item)
     else {
         return false;
     };
+    // Registry food has `canAlwaysEat = false`, but `Player#canEat` also lets an
+    // invulnerable player eat while full, so gate on `can_eat`, not on fullness alone.
+    if !can_eat(vitals, false) {
+        return false;
+    }
     eat(vitals, nutrition, modifier);
     true
 }
@@ -188,17 +190,23 @@ pub fn eat_stack(vitals: &mut Vitals, stack: &crate::inventory::Stack) -> bool {
     if let Some(component_core::Value::Food(food)) =
         stack.effective_value(component_core::component_ids::FOOD)
     {
-        // `canAlwaysEat` = true means the player may eat even when full.
-        if !food.can_always_eat && !needs_food(vitals) {
-            return false;
-        }
-        if vitals.food <= 0 && food.nutrition <= 0 {
+        if !can_eat(vitals, food.can_always_eat) {
             return false;
         }
         eat_properties(vitals, food.nutrition, food.saturation());
         return true;
     }
     eat_item(vitals, item)
+}
+
+/// `Player#canEat(boolean canAlwaysEat)`:
+/// `abilities.invulnerable || canAlwaysEat || foodData.needsFood()`.
+///
+/// Note there is deliberately **no** nutrition-based condition here: vanilla lets a player
+/// begin eating a zero-nutrition item, and `canAlwaysEat` (creative/invulnerable) overrides
+/// fullness.
+pub fn can_eat(vitals: &Vitals, can_always_eat: bool) -> bool {
+    vitals.abilities().invulnerable || can_always_eat || needs_food(vitals)
 }
 
 /// `FoodData#needsFood`。
@@ -289,6 +297,84 @@ pub fn swim_exhaustion(horizontal_distance: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: `canEat` must match vanilla exactly —
+    /// `abilities.invulnerable || canAlwaysEat || foodData.needsFood()`.
+    ///
+    /// The previous implementation omitted the invulnerable (creative/spectator) branch and
+    /// invented a `food <= 0 && nutrition <= 0` refusal that vanilla does not have.
+    #[test]
+    fn e315_can_eat_matches_vanilla_invulnerable_and_nutrition_rules() {
+        use component_core::{FoodProperties, Patch, Value};
+        use component_core::component_ids::FOOD;
+        use crate::vitals::GameMode;
+
+        let apple = crate::items::item_registry().id_of("apple").expect("apple") as u32;
+
+        // --- a FULL survival player cannot eat a plain (canAlwaysEat = false) food
+        let mut full = Vitals::default();
+        full.food = MAX_FOOD;
+        full.saturation = 20.0;
+        let plain = crate::inventory::Stack::of(apple, 1);
+        assert!(
+            !can_eat(&full, false),
+            "a full survival player cannot eat ordinary food"
+        );
+
+        // --- the SAME full player in creative (invulnerable) CAN eat: this is the branch
+        //     the old code was missing.
+        let mut creative_full = Vitals::default();
+        creative_full.food = MAX_FOOD;
+        creative_full.saturation = 20.0;
+        creative_full.set_game_mode(GameMode::Creative);
+        assert!(
+            creative_full.abilities().invulnerable,
+            "sanity: creative is invulnerable"
+        );
+        assert!(
+            can_eat(&creative_full, false),
+            "vanilla canEat allows an invulnerable player to eat regardless of fullness"
+        );
+        // and eating through the stack path must therefore succeed
+        let mut creative_full2 = Vitals::default();
+        creative_full2.food = MAX_FOOD;
+        creative_full2.saturation = 20.0;
+        creative_full2.set_game_mode(GameMode::Creative);
+        assert!(
+            eat_stack(&mut creative_full2, &plain),
+            "a creative player can eat a plain apple"
+        );
+
+        // --- canAlwaysEat wins for a full survival player
+        assert!(can_eat(&full, true), "canAlwaysEat overrides fullness");
+
+        // --- a hungry player can eat
+        let mut hungry = Vitals::default();
+        hungry.food = 3;
+        assert!(can_eat(&hungry, false), "a hungry player can eat");
+
+        // --- vanilla has NO nutrition-based refusal: a zero-nutrition food is edible for a
+        //     hungry player.  The old code wrongly refused this.
+        let zero = crate::inventory::Stack::with_patch(
+            apple,
+            1,
+            {
+                let mut p = Patch::default();
+                p.set(FOOD, Value::Food(FoodProperties::new(0, 0.0, false)));
+                p
+            },
+        );
+        let mut hungry2 = Vitals::default();
+        hungry2.food = 3;
+        assert!(
+            can_eat(&hungry2, false),
+            "canEat must not depend on nutrition"
+        );
+        assert!(
+            eat_stack(&mut hungry2, &zero),
+            "a zero-nutrition food is still edible when hungry (vanilla has no such refusal)"
+        );
+    }
+
     /// R04.4.1: a per-stack `CONSUMABLE` patch changes the reported consume duration.
     ///
     /// This closes the loop on E311's recorded gap ("eating is instantaneous because
