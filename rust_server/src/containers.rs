@@ -2464,6 +2464,145 @@ mod tests {
         assert!(carried.is_empty());
     }
 
+    /// R02.1: the client's `changed`/`carried` predictions are *never* an
+    /// authoritative write source.  The server computes the legal action from its
+    /// own state first; the prediction is only compared afterwards to decide
+    /// whether a full resync is needed.
+    ///
+    /// This asserts the property directly rather than trusting the call order:
+    /// a click whose predictions disagree with the outcome still produces the
+    /// same authoritative slots, and a prediction cannot inject an item.
+    #[test]
+    fn e282_client_prediction_is_never_an_authoritative_write_source() {
+        let kind = MenuKind::Chest;
+        let (mut container, mut inv) = chest_view(kind);
+        let mut carried = Stack::EMPTY;
+        container[0] = Stack::of(7, 16); // stone-ish, 16 items
+
+        // The client claims the outcome is 64 items in the slot and a full stack
+        // on the cursor.  Neither is what the server's own rules produce.
+        let mut lying = pickup(0, 0, INPUT_PICKUP);
+        lying.changed_slots = vec![(0, Stack::of(7, 64))];
+        lying.carried = Stack::of(7, 64);
+        lying.sync_hashed_from_stacks();
+
+        // Apply the SAME click through the authoritative engine.
+        let mut auth_carried = carried.clone();
+        let mut auth_container = container.clone();
+        let mut auth_inv = inv.clone();
+        let changed = click(kind, &mut auth_container, &mut auth_inv, &mut auth_carried, &lying);
+
+        // The authoritative result is whatever the rules say, never the claim.
+        assert_ne!(
+            auth_container[0],
+            Stack::of(7, 64),
+            "predicted slot content must not be written back"
+        );
+        assert_ne!(
+            auth_carried,
+            Stack::of(7, 64),
+            "predicted cursor content must not be written back"
+        );
+        // PICKUP primary on a 16 stack moves all 16 to the cursor.
+        assert_eq!(auth_carried, Stack::of(7, 16));
+        assert_eq!(auth_container[0], Stack::EMPTY);
+        assert!(changed.contains(&0));
+
+        // Total is still conserved: the lie neither duplicated nor deleted items.
+        let total_after: u32 = auth_container.iter().map(|s| s.count).sum::<u32>()
+            + (0..crate::inventory::SLOT_COUNT)
+                .map(|i| auth_inv.slot(i).count)
+                .sum::<u32>()
+            + auth_carried.count;
+        assert_eq!(total_after, 16, "a lying prediction cannot create items");
+
+        // And the lie IS detected, so the caller knows to resync.
+        let authoritative_changed = vec![(0i16, auth_container[0].clone())];
+        assert!(
+            !prediction_matches_with_context(
+                &lying.changed_hashed,
+                &lying.carried_hashed,
+                &authoritative_changed,
+                &auth_carried,
+                &(),
+            ),
+            "a prediction that disagrees with the authoritative result must not match"
+        );
+        let _ = &mut carried;
+        let _ = &mut container;
+        let _ = &mut inv;
+    }
+
+    /// R02.1: an honest prediction across the container/inventory slot boundary
+    /// must confirm.  `MenuView` addresses one 46-slot range, so moving an item
+    /// from the container section into the player section exercises the boundary
+    /// that a single-section view would miss.
+    #[test]
+    fn e282_quick_move_prediction_confirms_across_the_slot_boundary() {
+        let kind = MenuKind::Chest; // 27 container slots + 36 player slots
+        let (mut container, mut inv) = chest_view(kind);
+        container[0] = Stack::of(7, 16);
+        let mut carried = Stack::EMPTY;
+
+        // Menu slot 0 is a chest slot.  QUICK_MOVE walks the opposite section in
+        // menu-slot order (27..=62 for a chest), so the first free target is menu
+        // slot 27, which `player_inventory_slot` maps to inventory slot 18
+        // (main inventory first, then hotbar).
+        let changed = {
+            let c = pickup(0, 0, INPUT_QUICK_MOVE);
+            click(kind, &mut container, &mut inv, &mut carried, &c)
+        };
+        assert!(changed.contains(&0), "chest slot reported changed");
+        let receiving: i16 = 27;
+        assert!(
+            changed.contains(&receiving),
+            "the receiving player slot must be reported changed, got {changed:?}"
+        );
+        let receiving_inv = kind
+            .player_inventory_slot(receiving)
+            .expect("menu slot 27 is in the player section");
+        assert_eq!(container[0], Stack::EMPTY);
+        assert_eq!(
+            inv.slot(receiving_inv),
+            Stack::of(7, 16),
+            "landed in the player section at inventory slot {receiving_inv}"
+        );
+
+        // An honest prediction of exactly that outcome confirms.
+        let mut honest = pickup(0, 0, INPUT_QUICK_MOVE);
+        honest.changed_slots = vec![(0, Stack::EMPTY)];
+        honest.carried = Stack::EMPTY;
+        honest.sync_hashed_from_stacks();
+        let authoritative_changed: Vec<(i16, Stack)> = changed
+            .iter()
+            .map(|s| (*s, if *s == 0 { Stack::EMPTY } else { inv.slot(receiving_inv) }))
+            .collect();
+        assert!(
+            prediction_matches_with_context(
+                &honest.changed_hashed,
+                &honest.carried_hashed,
+                &authoritative_changed,
+                &carried,
+                &(),
+            ),
+            "an honest cross-boundary prediction must confirm"
+        );
+
+        // The same prediction with a wrong carried value is rejected.
+        let mut wrong = honest.clone();
+        wrong.carried = Stack::of(7, 1);
+        wrong.sync_hashed_from_stacks();
+        assert!(
+            !prediction_matches_with_context(
+                &wrong.changed_hashed,
+                &wrong.carried_hashed,
+                &authoritative_changed,
+                &carried,
+                &(),
+            )
+        );
+    }
+
     #[test]
     fn r02_prediction_match_and_mismatch_detection() {
         let auth_changed = vec![(0, Stack::of(3, 16)), (5, Stack::of(4, 2))];
