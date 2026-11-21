@@ -13,7 +13,7 @@ async fn main(){
     let worker=mc_client::game::spawn_net_thread(live,session.net_state(),session.world.clone(),session.world_dirty.clone(),session.entities.clone(),session.entities_dirty.clone(),session.inventory.clone(),session.mining.clone(),session.chat.clone(),stop.clone(),Arc::new(AtomicU64::new(0)),Arc::new(AtomicU64::new(0)));
     let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
     let projected=loop{
-        let snapshot={let inv=session.inventory.lock().unwrap();assert!(Arc::ptr_eq(&context,&inv.registry_context));let(hotbar,_,_)=HudState::inventory_projection(&inv);if hotbar.len()==9&&hotbar.iter().all(Option::is_some){Some((hotbar,(0..9).map(|i|inv.hotbar(i).unwrap().patch).collect::<Vec<_>>()))}else{None}};
+        let snapshot={let inv=session.inventory.lock().unwrap();assert!(Arc::ptr_eq(&context,&inv.registry_context));let(hotbar,_,_,_)=HudState::inventory_projection(&inv);if hotbar.len()==9&&hotbar.iter().all(Option::is_some){Some((hotbar,(0..9).map(|i|inv.hotbar(i).unwrap().patch).collect::<Vec<_>>()))}else{None}};
         if let Some(snapshot)=snapshot{break Some(snapshot);}
         if std::time::Instant::now()>=deadline{break None;}
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

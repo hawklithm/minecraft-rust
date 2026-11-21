@@ -1,0 +1,84 @@
+"""Narrow, native-derived support for static special item renderers."""
+from __future__ import annotations
+
+import numpy as np
+
+from cuboid_icon_geometry import CORNERS, DIRECTIONS, gui_matrices, transform_normal, transform_position
+from cuboid_icon_raster import raster_explicit
+from item_icon_errors import Unsupported
+
+
+# Captured from vanilla 26.3's ``ModelLayers.SHULKER_BOX`` via
+# NativeShulkerGeometryOracle.  Coordinates are ModelPart pixels before the
+# renderer's special-item transformation; UVs are fractions of its 64x64
+# entity texture in the native polygon order.
+_CUBES = (
+    ((0, 24, 0), (-8, -16, -8), (8, -4, 8), (
+        ((.5, 0), (.25, 0), (.25, .25), (.5, .25)),
+        ((.75, .25), (.5, .25), (.5, 0), (.75, 0)),
+        ((.25, .25), (0, .25), (0, .4375), (.25, .4375)),
+        ((.5, .25), (.25, .25), (.25, .4375), (.5, .4375)),
+        ((.75, .25), (.5, .25), (.5, .4375), (.75, .4375)),
+        ((1, .25), (.75, .25), (.75, .4375), (1, .4375)),
+    )),
+    ((0, 24, 0), (-8, -8, -8), (8, 0, 8), (
+        ((.5, .4375), (.25, .4375), (.25, .6875), (.5, .6875)),
+        ((.75, .6875), (.5, .6875), (.5, .4375), (.75, .4375)),
+        ((.25, .6875), (0, .6875), (0, .8125), (.25, .8125)),
+        ((.5, .6875), (.25, .6875), (.25, .8125), (.5, .8125)),
+        ((.75, .6875), (.5, .6875), (.5, .8125), (.75, .8125)),
+        ((1, .6875), (.75, .6875), (.75, .8125), (1, .8125)),
+    )),
+)
+_NORMALS = np.asarray(((0, -1, 0), (0, 1, 0), (-1, 0, 0), (0, 0, -1), (1, 0, 0), (0, 0, 1)), dtype=np.float32)
+_EXPECTED_TRANSFORM = {
+    "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [0.9995, 0.9995, 0.9995], "translation": [0.5, 1.4995, 0.5],
+}
+
+
+def _same_vector(actual, expected):
+    return isinstance(actual, list) and len(actual) == len(expected) and all(abs(float(a) - b) <= 1e-7 for a, b in zip(actual, expected))
+
+
+def shulker_special_layers(pack, definition):
+    """Return one static GUI layer for the unanimated vanilla shulker special."""
+    if definition.get("oversized_in_gui", False):
+        raise Unsupported("oversized item requires direct GUI renderer")
+    node = definition.get("model")
+    if not isinstance(node, dict) or set(node) != {"type", "base", "model", "transformation"} or node.get("type") != "minecraft:special":
+        raise Unsupported("shulker special requires exact root wrapper")
+    special = node["model"]
+    if not isinstance(special, dict) or set(special) - {"type", "texture", "openness"} or special.get("type") != "minecraft:shulker_box":
+        raise Unsupported("unsupported special renderer")
+    if special.get("openness", 0) != 0:
+        raise Unsupported("animated shulker special requires tick-aware model pose")
+    texture = special.get("texture")
+    suffix = texture.removeprefix("minecraft:shulker") if isinstance(texture, str) else None
+    if not isinstance(texture, str) or not texture.startswith("minecraft:shulker") or (suffix and (not suffix.startswith("_") or not suffix[1:].replace("_", "").isalpha())):
+        raise Unsupported("invalid shulker special texture")
+    transform = node["transformation"]
+    if not isinstance(transform, dict) or set(transform) != set(_EXPECTED_TRANSFORM) or not all(_same_vector(transform[field], expected) for field, expected in _EXPECTED_TRANSFORM.items()):
+        raise Unsupported("shulker special transformation differs from native static model")
+    base = node["base"]
+    if not isinstance(base, str) or not base.startswith("minecraft:item/") or not base.endswith("shulker_box"):
+        raise Unsupported("invalid shulker special base model")
+    model = pack.model(base)
+    texture_name = suffix or ""
+    source, image = pack.texture("minecraft:entity/shulker/shulker" + texture_name, {})
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    quads = []
+    for origin, low, high, face_uvs in _CUBES:
+        low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
+        for direction, normal, uv in zip(DIRECTIONS, _NORMALS, face_uvs):
+            # The special transformation is exactly T(.5,1.4995,.5) *
+            # S(.9995) * Rx(180deg), applied to entity pixels / 16.
+            raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
+            position = raw / np.float32(16)
+            position[:, 1:] *= -np.float32(.9995)
+            position[:, 0] *= np.float32(.9995)
+            position += np.asarray((.5, 1.4995, .5), dtype=np.float32)
+            local_normal = normal * np.asarray((1, -1, -1), dtype=np.float32)
+            quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                          "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
+    return [("special_shulker:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
