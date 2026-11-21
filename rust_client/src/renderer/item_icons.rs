@@ -96,7 +96,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -154,6 +154,7 @@ impl ItemIcons {
                     }) => {},
                 "CUBOID_POT_CONDITIONAL" if manifest.schema >= 7 && id != 0 && entry.layers.len() == 1 => {},
                 "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" if manifest.schema >= 8 && id != 0 && entry.layers.len() == 1 => {},
+                "GENERATED_BUNDLE_EMPTY_CONDITIONAL" if manifest.schema >= 9 && id != 0 && entry.layers.len() == 1 => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -244,6 +245,16 @@ impl ItemIcons {
         if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL") {
             return if stack.effective_component(78).is_none() { (&entry.layers, colors) } else { (std::slice::from_ref(&self.missing), colors) };
         }
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_BUNDLE_EMPTY_CONDITIONAL") {
+            // BundleContents.EMPTY is supplied by the immutable item prototype.
+            // Any wire-patch change can carry a selected item that requires the
+            // native open-bundle composite renderer, so it fails closed.
+            return if stack.patch.added_value(52).is_none() && !stack.patch.removed.contains(&52) {
+                (&entry.layers, colors)
+            } else {
+                (std::slice::from_ref(&self.missing), colors)
+            };
+        }
         if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_DYED_CONDITIONAL") {
             let variant = if stack.effective_component(47).is_some() { &entry.variants[0] } else { &entry.variants[1] };
             if !apply_tints(&variant.tints, &mut colors) {
@@ -275,7 +286,7 @@ impl ItemIcons {
         (self.icon_at_tick(stack.item, tick), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "CUBOID_POT_CONDITIONAL" | "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" | "CUBOID_ANIMATED" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "CUBOID_POT_CONDITIONAL" | "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" | "GENERATED_BUNDLE_EMPTY_CONDITIONAL" | "CUBOID_ANIMATED" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -388,6 +399,21 @@ mod tests {
         std::sync::Arc::make_mut(&mut stack.patch).set(78,component_core::Value::Unit);
         assert_eq!(icons.stack_icon(&stack).0[0],icons.icon(999)[0]);
         let mut bad=value; bad["schema"]=7.into(); assert!(decode(&bad,pixels).is_err());
+    }
+
+    #[test]
+    fn bundle_default_recipe_only_accepts_the_unmodified_empty_prototype() {
+        let (mut value,pixels)=fixture(); value["schema"]=9.into();
+        value["items"][1]["status"]="GENERATED_BUNDLE_EMPTY_CONDITIONAL".into();
+        value["items"][1]["layers"]=serde_json::json!([{"x":2,"y":2,"width":2,"height":2,"layer":0}]);
+        let icons=decode(&value,pixels.clone()).unwrap(); let mut stack=crate::inventory::Stack::of(1,1);
+        assert_eq!(icons.icon(1)[0].x,0, "id-only lookup must not assume the closed bundle branch");
+        assert_eq!(icons.stack_icon(&stack).0[0].x,2);
+        std::sync::Arc::make_mut(&mut stack.patch).set(52,component_core::Value::Unit);
+        assert_eq!(icons.stack_icon(&stack).0[0],icons.icon(999)[0]);
+        std::sync::Arc::make_mut(&mut stack.patch).remove(52);
+        assert_eq!(icons.stack_icon(&stack).0[0],icons.icon(999)[0]);
+        let mut bad=value; bad["schema"]=8.into(); assert!(decode(&bad,pixels).is_err());
     }
 
     #[test]

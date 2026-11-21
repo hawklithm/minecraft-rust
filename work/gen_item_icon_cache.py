@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 8
+SCHEMA = 9
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -389,6 +389,40 @@ def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
     return layers
 
 
+def bundle_empty_gui_layers(pack: Pack, definition: dict):
+    """Admit only the closed GUI branch of a local bundle item model.
+
+    `BundleHasSelectedItem` asks `BundleItem.getSelectedItem`; an untouched
+    built-in BundleContents.EMPTY has no selected item.  The open composite has
+    a direct selected-item special renderer, so it is deliberately not cached.
+    """
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) != {"type", "property", "cases", "fallback"}
+            or node.get("type") != "minecraft:select" or node.get("property") != "minecraft:display_context"
+            or not isinstance(node.get("fallback"), dict) or not isinstance(node.get("cases"), list)
+            or len(node["cases"]) != 1):
+        raise Unsupported("bundle default requires exact GUI select root")
+    case = node["cases"][0]
+    if not isinstance(case, dict) or set(case) != {"when", "model"} or case.get("when") != "gui" or not isinstance(case.get("model"), dict):
+        raise Unsupported("bundle default requires one GUI case")
+    gui = case["model"]
+    if (set(gui) != {"type", "property", "on_false", "on_true"}
+            or gui.get("type") != "minecraft:condition" or gui.get("property") != "minecraft:bundle/has_selected_item"
+            or not isinstance(gui.get("on_false"), dict) or gui["on_false"] != node["fallback"]
+            or not isinstance(gui.get("on_true"), dict)):
+        raise Unsupported("bundle default requires selected-item false branch")
+    opened = gui["on_true"]
+    if (set(opened) != {"type", "models"} or opened.get("type") != "minecraft:composite"
+            or not isinstance(opened.get("models"), list) or len(opened["models"]) != 3
+            or not isinstance(opened["models"][1], dict) or opened["models"][1] != {"type": "minecraft:bundle/selected_item"}):
+        raise Unsupported("bundle default requires native selected-item composite")
+    status, layers = pack.static_layers({"model": gui["on_false"]})
+    if status != "GENERATED_STATIC" or len(layers) != 1:
+        raise Unsupported("bundle default is not one static generated sprite")
+    return layers
+
+
 def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
     page_bytes = SIDE * SIDE * 4
     pixels = bytearray(page_bytes)
@@ -438,6 +472,10 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                 elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:block_state":
                                     layers = block_state_absent_cuboid_layers(pack, definition)
                                     status = "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL"
+                                    conditional_kind = None
+                                elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:display_context":
+                                    layers = bundle_empty_gui_layers(pack, definition)
+                                    status = "GENERATED_BUNDLE_EMPTY_CONDITIONAL"
                                     conditional_kind = None
                                 else:
                                     raise
@@ -521,7 +559,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL", "GENERATED_BUNDLE_EMPTY_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
