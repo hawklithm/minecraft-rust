@@ -31,6 +31,10 @@ _CUBES = (
     )),
 )
 _NORMALS = np.asarray(((0, -1, 0), (0, 1, 0), (-1, 0, 0), (0, 0, -1), (1, 0, 0), (0, 0, 1)), dtype=np.float32)
+# ModelPart.Cube stores polygons in this native order, unlike the generic
+# baked-model direction order imported above.  Keep its vertices, UVs and
+# normals paired while converting the recorded entity geometry.
+_ENTITY_DIRECTIONS = ("down", "up", "west", "north", "east", "south")
 _CHEST_CUBES = (
     ((0, 0, 0), (1, 0, 1), (15, 10, 15), (
         ((.4375,.296875),(.21875,.296875),(.21875,.515625),(.4375,.515625)),((.65625,.515625),(.4375,.515625),(.4375,.296875),(.65625,.296875)),((.21875,.515625),(0,.515625),(0,.671875),(.21875,.671875)),((.4375,.515625),(.21875,.515625),(.21875,.671875),(.4375,.671875)),((.65625,.515625),(.4375,.515625),(.4375,.671875),(.65625,.671875)),((.875,.515625),(.65625,.515625),(.65625,.671875),(.875,.671875)),
@@ -81,7 +85,7 @@ def shulker_special_layers(pack, definition):
     quads = []
     for origin, low, high, face_uvs in _CUBES:
         low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
-        for direction, normal, uv in zip(DIRECTIONS, _NORMALS, face_uvs):
+        for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
             # The special transformation is exactly T(.5,1.4995,.5) *
             # S(.9995) * Rx(180deg), applied to entity pixels / 16.
             raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
@@ -114,7 +118,7 @@ def copper_chest_special_layers(pack, definition):
     quads = []
     for origin, low, high, face_uvs in _CHEST_CUBES:
         low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
-        for direction, normal, uv in zip(DIRECTIONS, _NORMALS, face_uvs):
+        for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
             raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
             position = raw / np.float32(16)
             quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
