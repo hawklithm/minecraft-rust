@@ -100,17 +100,23 @@ def shulker_special_layers(pack, definition):
 
 
 def copper_chest_special_layers(pack, definition):
-    """Return static closed single-chest layers for the eight copper roots."""
+    """Return static closed single-chest layers for the admitted native roots."""
     node = definition.get("model")
     if definition.get("oversized_in_gui", False) or not isinstance(node, dict) or set(node) != {"type", "base", "model"} or node.get("type") != "minecraft:special":
-        raise Unsupported("copper chest special requires exact root wrapper")
+        raise Unsupported("static chest special requires exact root wrapper")
     special = node["model"]
-    permitted = {"minecraft:copper", "minecraft:copper_exposed", "minecraft:copper_weathered", "minecraft:copper_oxidized"}
-    if not isinstance(special, dict) or set(special) != {"type", "texture"} or special.get("type") != "minecraft:chest" or special.get("texture") not in permitted:
+    permitted = {
+        "minecraft:item/copper_chest": "minecraft:copper",
+        "minecraft:item/exposed_copper_chest": "minecraft:copper_exposed",
+        "minecraft:item/weathered_copper_chest": "minecraft:copper_weathered",
+        "minecraft:item/oxidized_copper_chest": "minecraft:copper_oxidized",
+        "minecraft:item/ender_chest": "minecraft:ender",
+    }
+    if not isinstance(special, dict) or set(special) != {"type", "texture"} or special.get("type") != "minecraft:chest":
         raise Unsupported("unsupported chest special renderer")
     base = node["base"]
-    if not isinstance(base, str) or not base.startswith("minecraft:item/") or not base.endswith("copper_chest"):
-        raise Unsupported("invalid copper chest special base model")
+    if not isinstance(base, str) or permitted.get(base) != special.get("texture"):
+        raise Unsupported("invalid static chest special base or texture")
     model = pack.model(base)
     texture = special["texture"]
     _, image = pack.texture("minecraft:entity/chest/" + texture.removeprefix("minecraft:"), {})
@@ -123,7 +129,7 @@ def copper_chest_special_layers(pack, definition):
             position = raw / np.float32(16)
             quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
                           "gui_normal": transform_normal(normal_matrix, normal, trusted)})
-    return [("special_copper_chest:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
+    return [("special_chest:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
 def static_special_layers(pack, definition):
