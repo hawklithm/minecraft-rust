@@ -564,24 +564,51 @@ pub fn expected_component_hashes_with_context(stack:&Stack,context:&impl compone
 }
 
 /// True when every component type in the client's patch is one this server can
-/// verify. Anything else (for example enchantments) is an explicit,
-/// testable "unsupported" case: the prediction cannot be confirmed, so the
-/// caller must fall back to an authoritative full resync — it must never be
-/// treated as a match.
+/// verify. Anything else is an explicit, testable "unsupported" case: the
+/// prediction cannot be confirmed, so the caller must fall back to an
+/// authoritative full resync — it must never be treated as a match.
+///
+/// The admissible set is defined by `component_core::value_hash::hash`, not by a
+/// second hard-coded list here.  A local three-id allowlist meant that a stack
+/// carrying any of the other modeled types (for example a custom name, lore or
+/// enchantments) could never confirm its prediction and forced a full resync on
+/// every click — the "legal prediction treated as unsupported" failure R02.1
+/// calls out.
 pub fn hashed_stack_supported(hashed: &HashedStack) -> bool {
     hashed
         .added
         .iter()
-        .all(|(ty, _)| {
-            *ty == crate::inventory::COMPONENT_DAMAGE
-                || *ty == crate::inventory::COMPONENT_CUSTOM_NAME
-                || *ty == crate::inventory::COMPONENT_REPAIR_COST
-        })
-        && hashed.removed.iter().all(|ty| {
-            *ty == crate::inventory::COMPONENT_DAMAGE
-                || *ty == crate::inventory::COMPONENT_CUSTOM_NAME
-                || *ty == crate::inventory::COMPONENT_REPAIR_COST
-        })
+        .all(|(ty, _)| component_type_hashable(*ty))
+        && hashed.removed.iter().all(|ty| component_type_hashable(*ty))
+}
+
+/// Whether `value_hash::hash` knows how to hash this component id at all.
+///
+/// A type that is modeled but has no hash arm returns `Unsupported`, which is
+/// exactly the case that must still force a resync.  Removal-only entries have no
+/// value, so they are checked against the same id set via a representative value
+/// later; here we only need to know the id is in the hashable set.
+fn component_type_hashable(ty: u32) -> bool {
+    use component_core::component_ids;
+    matches!(
+        ty,
+        component_ids::MAX_STACK_SIZE
+            | component_ids::MAX_DAMAGE
+            | component_ids::DAMAGE
+            | component_ids::UNBREAKABLE
+            | component_ids::RARITY
+            | component_ids::CUSTOM_DATA
+            | component_ids::CUSTOM_NAME
+            | component_ids::ITEM_NAME
+            | component_ids::LORE
+            | component_ids::ENCHANTMENTS
+            | component_ids::REPAIR_COST
+            | component_ids::STORED_ENCHANTMENTS
+            | component_ids::POTION_CONTENTS
+            | component_ids::DYED_COLOR
+            | component_ids::TRIM
+            | component_ids::FIREWORK_EXPLOSION
+    )
 }
 
 /// Compare one client `HashedStack` against the authoritative `Stack`
@@ -2754,11 +2781,76 @@ mod tests {
         // Tampered hash.
         hashed.added[0].1 = 0x1234;
         assert!(!hashed_stack_matches(&damaged, &hashed));
-        // An unsupported component type is never accepted as a match.
+        // A component id the hash layer genuinely cannot hash must still force a
+        // resync.  id 13 (ENCHANTMENTS) IS hashable, so use an id outside the
+        // value_hash set instead.
+        let unhashable = 200u32;
         let mut unsupported = HashedStack::from_stack(&planks);
-        unsupported.added.push((13, 0x1234));
+        unsupported.added.push((unhashable, 0x1234));
         assert!(!hashed_stack_matches(&planks, &unsupported));
         assert!(!hashed_stack_supported(&unsupported));
+
+        // E281/R02.1: a hashable non-legacy type must now CONFIRM rather than
+        // forcing a full resync — but only when the registry context the hash
+        // needs is actually available.  Enchantments hash a registry reference,
+        // so they are the canonical case.
+        {
+            use component_core::registry_context::RegistryContext;
+            let registry: serde_json::Value =
+                serde_json::from_str(include_str!("testdata/registry_context_26_3.json")).unwrap();
+            let hex = |s: &str| {
+                s.as_bytes()
+                    .chunks_exact(2)
+                    .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let mut context = RegistryContext::default();
+            for row in registry["frames"].as_array().unwrap() {
+                context
+                    .observe_registry_data(&hex(row["wire_hex"].as_str().unwrap()))
+                    .unwrap();
+            }
+
+            // Without a registry, an enchantment hash cannot be computed, so the
+            // context-free path must still fail closed rather than guess.
+            let mut levels = std::collections::BTreeMap::new();
+            levels.insert(0u32, 3u32);
+            let mut patch = component_core::Patch::default();
+            patch.set(
+                component_core::component_ids::ENCHANTMENTS,
+                component_core::Value::Enchantments(levels),
+            );
+            let enchanted = Stack::with_patch(4, 4, patch);
+            assert!(
+                expected_component_hashes(&enchanted).is_err(),
+                "enchantment hashing needs a registry reference"
+            );
+
+            // With the real context it hashes, is reported supported, and an
+            // exact prediction confirms.
+            let (added, removed) = expected_component_hashes_with_context(&enchanted, &context)
+                .expect("enchantment must hash with the sent registry context");
+            assert_eq!(added.len(), 1);
+            assert_eq!(added[0].0, component_core::component_ids::ENCHANTMENTS);
+            let hashed_enchanted = HashedStack {
+                holder: enchanted.item,
+                count: enchanted.count,
+                added: added.clone(),
+                removed,
+            };
+            assert!(
+                hashed_stack_supported(&hashed_enchanted),
+                "a hashable component type must not be reported unsupported"
+            );
+            assert!(
+                hashed_stack_matches_with_context(&enchanted, &hashed_enchanted, &context),
+                "an exact enchantment prediction must confirm"
+            );
+            // A tampered level must still fail closed.
+            let mut tampered = hashed_enchanted;
+            tampered.added[0].1 ^= 1;
+            assert!(!hashed_stack_matches_with_context(&enchanted, &tampered, &context));
+        }
 
         // REPAIR_COST is a persistent NON_NEGATIVE_INT whose network codec is
         // VAR_INT; HashOps therefore shares the TAG_INT CRC32C with DAMAGE.
