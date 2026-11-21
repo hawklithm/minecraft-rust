@@ -81,6 +81,7 @@ impl Size {
         match (id, value) {
             (MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => self.varint(*value as u32),
             (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(()),
+    (FOOD, Value::Food(_)) => Ok(()),
             (RARITY, Value::Rarity(value)) if *value <= 3 => self.varint(*value),
             (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => self.nbt(tag),
             (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => self.nbt(tag),
@@ -118,7 +119,7 @@ impl Size {
                 for colors in [&value.colors, &value.fade_colors] { self.varint(colors.len() as u32)?; self.add(colors.len().checked_mul(4).ok_or(Error::Limit)?)?; }
                 self.add(2)
             }
-            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
             _ => Err(Error::Unsupported(id)),
         }
     }

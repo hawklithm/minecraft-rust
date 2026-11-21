@@ -1,7 +1,7 @@
 //! Bounded persistent codecs for the modeled thirteen component types.
 //! Registry names belong to the negotiated connection/world, never a global table.
 use crate::value_hash::{self, ReferenceRegistry, RegistryNames};
-use crate::{component_ids::*, EffectDetails, Error, Patch, PotionContents, Tag, Value};
+use crate::{component_ids::*, EffectDetails, Error, FoodProperties, Patch, PotionContents, Tag, Value};
 use std::collections::{BTreeMap, BTreeSet};
 mod types {
     include!("persistent_types.rs");
@@ -65,6 +65,7 @@ fn modeled(id: u32) -> bool {
             | DAMAGE
             | UNBREAKABLE
         | INTANGIBLE_PROJECTILE
+        | FOOD
             | CUSTOM_NAME
             | ITEM_NAME
             | LORE
@@ -290,6 +291,13 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
     Ok(match value {
         Value::Int(n) => Tag::Int(*n),
         Value::Unit => Tag::Compound(object()),
+        Value::Food(food) => {
+            let mut map = object();
+            map.insert(key("nutrition"), Tag::Int(food.nutrition));
+            map.insert(key("saturation"), Tag::Float(food.saturation_bits));
+            map.insert(key("can_always_eat"), Tag::Byte(food.can_always_eat as i8));
+            Tag::Compound(map)
+        }
         Value::Rarity(n) => Tag::literal(["common", "uncommon", "rare", "epic"][*n as usize]),
         Value::CustomData(tag) | Value::Component(tag) => tag.clone(),
         Value::Lore(lines) => Tag::list(lines.clone()),
@@ -359,6 +367,24 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
         UNBREAKABLE | INTANGIBLE_PROJECTILE => {
             fields(tag)?;
             Value::Unit
+        }
+        FOOD => {
+            // Native FoodProperties.DIRECT_CODEC is a record codec, so the persistent
+            // shape is a compound with exactly these three named fields.
+            let f = fields(tag)?;
+            let nutrition = match f.get(&key("nutrition")) {
+                Some(Tag::Int(v)) => *v,
+                _ => return Err(Error::Invalid),
+            };
+            let saturation_bits = match f.get(&key("saturation")) {
+                Some(Tag::Float(bits)) => *bits,
+                _ => return Err(Error::Invalid),
+            };
+            let can_always_eat = match f.get(&key("can_always_eat")) {
+                Some(Tag::Byte(v)) => *v != 0,
+                _ => return Err(Error::Invalid),
+            };
+            Value::Food(FoodProperties { nutrition, saturation_bits, can_always_eat })
         }
         CUSTOM_DATA => {
             fields(tag)?;

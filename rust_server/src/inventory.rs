@@ -246,7 +246,7 @@ pub(crate) fn modeled_component(id:u32)->bool{
     // "unsupported runtime component N", so those stacks could never be read back.
     // INTANGIBLE_PROJECTILE was added with its codec (R04.4.1 E307).
     // `server_admission_covers_every_owned_codec` pins the two lists together.
-    matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS|DYED_COLOR|TRIM|FIREWORK_EXPLOSION|INTANGIBLE_PROJECTILE)
+    matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS|DYED_COLOR|TRIM|FIREWORK_EXPLOSION|INTANGIBLE_PROJECTILE|FOOD)
 }
 
 /// Ids the shared persistent codec can encode, i.e. the contract
@@ -258,6 +258,7 @@ pub(crate) fn owned_codec_ids() -> Vec<u32> {
         CUSTOM_DATA, MAX_STACK_SIZE, MAX_DAMAGE, DAMAGE, UNBREAKABLE, CUSTOM_NAME,
         ITEM_NAME, LORE, RARITY, ENCHANTMENTS, REPAIR_COST, STORED_ENCHANTMENTS,
         POTION_CONTENTS, DYED_COLOR, TRIM, FIREWORK_EXPLOSION, INTANGIBLE_PROJECTILE,
+        FOOD,
     ]
 }
 pub fn components_to_nbt(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<Option<crate::nbt::Compound>,String>{

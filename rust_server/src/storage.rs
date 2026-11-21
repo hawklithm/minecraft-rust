@@ -1801,7 +1801,11 @@ mod tests {
     #[test]
     fn e249_bad_player_never_becomes_new_or_overwrites_file(){
         let dir=temp_dir("E249_player_reject");let mut storage=WorldStorage::open(&dir);let mut root=e249_player_root();
-        let mut unknown=Compound::new();unknown.put_string("minecraft:food","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
+        // NOTE: this must name a component with NO owned codec.  `minecraft:food` was
+        // used until FOOD (id 23) gained a codec in R04.4.1 E311.  `minecraft:bees`
+        // (id 79) is in the official registry but has no owned codec, so it still
+        // fails closed with Unsupported.
+        let mut unknown=Compound::new();unknown.put_string("minecraft:bees","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
         e249_write_player_file(&storage,"Unsupported",&root);let path=storage.player_path("Unsupported");let original=std::fs::read(&path).unwrap();
         assert!(storage.load_player_checked("Unsupported").unwrap_err().contains("Unsupported"));assert!(storage.save_player("Unsupported",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),original);assert!(!path.with_extension("dat_old").exists());
         std::fs::write(storage.player_path("Broken"),b"broken gzip").unwrap();assert!(storage.load_player_checked("Broken").is_err());assert!(storage.save_player("Broken",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(storage.player_path("Broken")).unwrap(),b"broken gzip");assert!(storage.load_player_checked("New").unwrap().is_none());

@@ -104,6 +104,13 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
         (MAX_DAMAGE, Value::Int(value)) if *value > 0 => Ok(ops::int(*value)),
         (DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => Ok(ops::int(*value)),
         (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(ops::map(&[])),
+        // FoodProperties: nutrition int, saturation float (hashed by its bits so the
+        // hash is stable across platforms), canAlwaysEat bool.
+        (FOOD, Value::Food(food)) => Ok(ops::list(&[
+            ops::int(food.nutrition),
+            ops::int(food.saturation_bits as i32),
+            ops::int(food.can_always_eat as i32),
+        ])),
         (RARITY, Value::Rarity(value)) if *value <= 3 => Ok(text(["common", "uncommon", "rare", "epic"][*value as usize])),
         (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => ops::nbt(tag),
         (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => {
@@ -161,7 +168,7 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

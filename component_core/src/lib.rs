@@ -55,6 +55,26 @@ pub enum Value {
     Lore(Vec<Tag>), Enchantments(BTreeMap<u32, u32>),
     Potion(PotionContents),
     Color(u32), Firework(FireworkExplosion), ArmorTrim(ArmorTrim),
+    /// `FoodProperties`: nutrition, saturation (as f32 bits, so `Eq` holds), canAlwaysEat.
+    Food(FoodProperties),
+}
+
+/// Native `FoodProperties` (26.3): `(nutrition, saturation, canAlwaysEat)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoodProperties {
+    pub nutrition: i32,
+    /// IEEE-754 bits of the `saturation` float.
+    pub saturation_bits: u32,
+    pub can_always_eat: bool,
+}
+
+impl FoodProperties {
+    pub fn new(nutrition: i32, saturation: f32, can_always_eat: bool) -> Self {
+        Self { nutrition, saturation_bits: saturation.to_bits(), can_always_eat }
+    }
+    pub fn saturation(&self) -> f32 {
+        f32::from_bits(self.saturation_bits)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +162,8 @@ impl<'a> Cursor<'a> {
     pub fn i16(&mut self) -> Result<i16, Error> { Ok(i16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
     fn u16(&mut self) -> Result<u16, Error> { Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
     fn i32(&mut self) -> Result<i32, Error> { Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    fn f32(&mut self) -> Result<f32, Error> { Ok(f32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    fn u8(&mut self) -> Result<u8, Error> { Ok(self.take(1)?[0]) }
     fn i64(&mut self) -> Result<i64, Error> { Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap())) }
     fn length(&mut self, width: usize) -> Result<usize, Error> {
         let n = self.i32()?;
@@ -224,6 +246,12 @@ impl<'a> Cursor<'a> {
                 MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
                     if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
                 UNBREAKABLE | INTANGIBLE_PROJECTILE => Value::Unit,
+                FOOD => {
+                    let nutrition = self.varint()? as i32;
+                    let saturation = self.f32()?;
+                    let can_always_eat = self.u8()? != 0;
+                    Value::Food(FoodProperties::new(nutrition, saturation, can_always_eat))
+                }
                 CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -383,6 +411,11 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
             },
             Value::Color(color) => out.extend(color.to_be_bytes()),
             Value::ArmorTrim(trim) => { varint(out, trim.material); varint(out, trim.pattern); },
+            Value::Food(food) => {
+                varint(out, food.nutrition as u32);
+                out.extend(food.saturation_bits.to_be_bytes());
+                out.push(food.can_always_eat as u8);
+            },
             Value::Firework(firework) => {
                 varint(out, firework.shape);
                 for colors in [&firework.colors, &firework.fade_colors] {
@@ -562,5 +595,57 @@ mod tests {
         let rm_tag = encode_patch(&rm, &ctx).expect("removal must encode");
         let rm_back = decode_patch(&rm_tag, &ctx).expect("removal must decode");
         assert!(rm_back.removed.contains(&ID));
+    }
+
+    /// R04.4.1: `FOOD` (id 23) modelled end to end.
+    ///
+    /// Native contract (javap, local 26.3 jar): `FoodProperties` is
+    /// `(int nutrition, float saturation, boolean canAlwaysEat)` and its
+    /// `DIRECT_STREAM_CODEC` is `ByteBufCodecs.VAR_INT, FLOAT, BOOL` in that order.
+    #[test]
+    fn food_component_round_trips_wire_persistent_and_hash() {
+        use crate::persistent::{decode_patch, encode_patch};
+        use crate::component_ids::FOOD;
+
+        let ctx = crate::registry_context::RegistryContext::default();
+        let food = FoodProperties::new(6, 0.6, true);
+        let mut patch = Patch::default();
+        patch.set(FOOD, Value::Food(food));
+
+        // --- wire: added=1, removed=0, id 23, then VAR_INT, FLOAT, BOOL.
+        let mut wire = Vec::new();
+        write_patch(&mut wire, &patch);
+        // added=1, removed=0, id 23, then VAR_INT(6), FLOAT(0.6) BE, BOOL(true).
+        let mut expected = vec![1u8, 0, 23, 6];
+        expected.extend(0.6f32.to_bits().to_be_bytes());
+        expected.push(1);
+        assert_eq!(wire, expected, "FOOD wire form is VAR_INT, FLOAT, BOOL");
+        let back = Cursor::new(&wire, 0).patch().expect("wire round trip");
+        match back.added_value(FOOD) {
+            Some(Value::Food(f)) => {
+                assert_eq!(f.nutrition, 6);
+                assert_eq!(f.saturation(), 0.6);
+                assert!(f.can_always_eat);
+            }
+            other => panic!("expected Food, got {other:?}"),
+        }
+
+        // --- persistent: a compound with the three named record fields.
+        let tag = encode_patch(&patch, &ctx).expect("must persist");
+        let decoded = decode_patch(&tag, &ctx).expect("must decode");
+        assert_eq!(
+            decoded.added_value(FOOD),
+            Some(&Value::Food(food)),
+            "FOOD must round-trip through the persistent codec"
+        );
+
+        // --- hash must be stable and must distinguish differs.
+        use crate::value_hash;
+        let h1 = value_hash::hash(FOOD, &Value::Food(food), &ctx).expect("hashable");
+        let h2 = value_hash::hash(FOOD, &Value::Food(food), &ctx).expect("hashable");
+        assert_eq!(h1, h2, "hashing must be deterministic");
+        let other = FoodProperties::new(6, 0.6, false);
+        let h3 = value_hash::hash(FOOD, &Value::Food(other), &ctx).expect("hashable");
+        assert_ne!(h1, h3, "canAlwaysEat must affect the hash");
     }
 }

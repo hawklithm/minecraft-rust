@@ -165,6 +165,30 @@ pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
     true
 }
 
+/// R04.4.1: `eat` honouring a per-stack `FOOD` component (id 23).
+///
+/// `FoodProperties` is a data component, so a stack that carries one overrides the
+/// item prototype.  `FOODS` remains the registry default for stacks without a patch.
+/// Returns `false` when the player cannot eat or the stack carries no food.
+pub fn eat_stack(vitals: &mut Vitals, stack: &crate::inventory::Stack) -> bool {
+    let Some(item) = stack.item else { return false; };
+    // A component patch on the stack wins over the registry default.
+    if let Some(component_core::Value::Food(food)) =
+        stack.effective_value(component_core::component_ids::FOOD)
+    {
+        // `canAlwaysEat` = true means the player may eat even when full.
+        if !food.can_always_eat && !needs_food(vitals) {
+            return false;
+        }
+        if vitals.food <= 0 && food.nutrition <= 0 {
+            return false;
+        }
+        eat_properties(vitals, food.nutrition, food.saturation());
+        return true;
+    }
+    eat_item(vitals, item)
+}
+
 /// `FoodData#needsFood`。
 pub fn needs_food(vitals: &Vitals) -> bool {
     vitals.food < MAX_FOOD
@@ -253,6 +277,70 @@ pub fn swim_exhaustion(horizontal_distance: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: a per-stack `FOOD` component must actually affect eating.
+    ///
+    /// This is the "real consumer" half of modelling the component: the codec test in
+    /// component_core proves it persists, and this proves the game observes it.  A stack
+    /// with a patched FOOD must use the patched nutrition/saturation, and `canAlwaysEat`
+    /// must let a full player keep eating.
+    #[test]
+    fn e311_food_component_overrides_the_static_food_table() {
+        use component_core::{FoodProperties, Patch, Value};
+        use component_core::component_ids::FOOD;
+
+        // A hungry player on an item that IS in the static table (apple).
+        let apple = crate::items::item_registry().id_of("apple").expect("apple") as u32;
+        let plain = crate::inventory::Stack::of(apple, 1);
+        let mut v = Vitals::default();
+        v.food = 4;
+        v.saturation = 0.0;
+        let before_food = v.food;
+        assert!(eat_stack(&mut v, &plain), "a plain apple is edible");
+        let plain_gain = v.food - before_food;
+        assert!(plain_gain > 0, "the static table path still works");
+
+        // Same item, but carrying a FOOD patch with a much larger nutrition.
+        let mut patch = Patch::default();
+        patch.set(FOOD, Value::Food(FoodProperties::new(20, 1.0, true)));
+        let mut v2 = Vitals::default();
+        v2.food = 4;
+        v2.saturation = 0.0;
+        let boosted = crate::inventory::Stack::with_patch(apple, 1, patch.clone());
+        assert!(eat_stack(&mut v2, &boosted), "the patched stack is edible");
+        assert!(
+            v2.food - 4 > plain_gain,
+            "the FOOD component must override the static nutrition \
+             (patched {} vs plain {})",
+            v2.food - 4,
+            plain_gain
+        );
+
+        // canAlwaysEat = true lets a FULL player eat; the plain apple cannot.
+        let mut full = Vitals::default();
+        full.food = MAX_FOOD;
+        full.saturation = 20.0;
+        assert!(!eat_stack(&mut full, &plain), "a full player cannot eat a plain apple");
+        let mut full2 = Vitals::default();
+        full2.food = MAX_FOOD;
+        full2.saturation = 20.0;
+        assert!(
+            eat_stack(&mut full2, &boosted),
+            "canAlwaysEat must allow eating while full"
+        );
+
+        // canAlwaysEat = false on a full player must refuse.
+        let mut patch3 = Patch::default();
+        patch3.set(FOOD, Value::Food(FoodProperties::new(5, 0.5, false)));
+        let not_always = crate::inventory::Stack::with_patch(apple, 1, patch3);
+        let mut full3 = Vitals::default();
+        full3.food = MAX_FOOD;
+        full3.saturation = 20.0;
+        assert!(
+            !eat_stack(&mut full3, &not_always),
+            "canAlwaysEat = false must not allow eating while full"
+        );
+    }
+
     use super::*;
     use crate::vitals::Vitals;
 
