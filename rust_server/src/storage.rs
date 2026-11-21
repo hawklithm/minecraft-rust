@@ -1420,6 +1420,128 @@ mod tests {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
     }
 
+    /// R04.4.2: a component-override stack must survive a real save → reopen →
+    /// load cycle with its patch and effective limit intact, and a completely full
+    /// inventory must conserve its total across that cycle.
+    ///
+    /// This is the cross-restart leg of the card's conservation requirement, and it
+    /// also exercises the E287 probe reader's territory from the persistence side.
+    #[test]
+    fn e289_override_component_and_full_inventory_survive_a_restart() {
+        let dir = temp_dir("e289_override_restart");
+        let name = "OverridePlayer";
+        let stone = item("stone");
+
+        // An override stack: 20 items at a patched limit of 16 is illegal, so use
+        // 16 (the limit) plus a separate ordinary stack.
+        let mut over = crate::inventory::Stack::of(stone, 16);
+        let mut patch = component_core::Patch::default();
+        patch.set(
+            component_core::component_ids::MAX_STACK_SIZE,
+            component_core::Value::Int(16),
+        );
+        over = crate::inventory::Stack::with_patch(stone, 16, patch);
+        assert_eq!(over.max_stack_size(), 16, "sanity: patched limit");
+        assert!(over.has_components());
+
+        let mut inv = crate::inventory::PlayerInventory::new();
+        inv.set_slot(0, over.clone());
+        // Fill every remaining slot to the registry limit so the inventory is full.
+        for slot in 1..crate::inventory::SLOT_COUNT {
+            inv.set_slot(slot, crate::inventory::Stack::of(stone, crate::inventory::DEFAULT_MAX_STACK_SIZE));
+        }
+        let before_total = inv.total_items();
+        let expected = 16 + (crate::inventory::SLOT_COUNT as u32 - 1) * crate::inventory::DEFAULT_MAX_STACK_SIZE;
+        assert_eq!(before_total, expected, "sanity: expected full-inventory total");
+        // The inventory refuses more: everything it can hold is already there.
+        let mut probe = inv.clone();
+        assert!(probe.add(stone, 1) > 0, "a full inventory must return the overflow");
+
+        {
+            let mut storage = WorldStorage::open(&dir);
+            storage
+                .save_player(name, &stored(inv.clone()))
+                .expect("save must succeed");
+        }
+
+        let mut reopened = WorldStorage::open(&dir);
+        let loaded = reopened
+            .load_player_checked(name)
+            .expect("load must succeed")
+            .expect("a saved player must exist");
+
+        assert_eq!(
+            loaded.inventory.total_items(),
+            before_total,
+            "a full inventory must conserve its total across a restart"
+        );
+        let slot0 = loaded.inventory.slot(0);
+        assert_eq!(slot0.count, 16, "the override stack keeps its count");
+        assert!(
+            slot0.has_components(),
+            "the MAX_STACK_SIZE patch must survive persistence"
+        );
+        assert_eq!(
+            slot0.max_stack_size(),
+            16,
+            "the effective limit must still be the persisted override"
+        );
+        assert_eq!(
+            slot0, over,
+            "the whole override stack must round-trip exactly"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R04.4.2: a component patch that the persistent codec does not model must be
+    /// refused rather than silently dropped, and the refusal must not corrupt the
+    /// previously saved player.
+    #[test]
+    fn e289_unmodeled_component_is_refused_and_keeps_the_previous_save() {
+        let dir = temp_dir("e289_unmodeled_component");
+        let name = "KeepGoodSave";
+        let stone = item("stone");
+
+        // First, a good save.
+        let mut inv = crate::inventory::PlayerInventory::new();
+        inv.set_slot(0, crate::inventory::Stack::of(stone, 7));
+        {
+            let mut storage = WorldStorage::open(&dir);
+            storage.save_player(name, &stored(inv.clone())).expect("good save");
+        }
+
+        // Now attempt to save a stack carrying a component id the persistent codec
+        // does not model.  It must be an error, not a silent drop.
+        let mut bad = inv.clone();
+        let mut patch = component_core::Patch::default();
+        // 200 is outside the modeled set (modeled ids are the low registered ones).
+        patch.set(200u32, component_core::Value::Int(1));
+        bad.set_slot(1, crate::inventory::Stack::with_patch(stone, 1, patch));
+        let bad_result = {
+            let mut storage = WorldStorage::open(&dir);
+            storage.save_player(name, &stored(bad))
+        };
+        assert!(
+            bad_result.is_err(),
+            "an unmodeled component must be refused, not silently dropped"
+        );
+
+        // The previous good save is still readable and unchanged.
+        let mut reopened = WorldStorage::open(&dir);
+        let loaded = reopened
+            .load_player_checked(name)
+            .expect("previous save still loads")
+            .expect("previous save still exists");
+        assert_eq!(
+            loaded.inventory.slot(0),
+            crate::inventory::Stack::of(stone, 7),
+            "a refused save must not corrupt the previous good save"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn e249_player_root()->Compound{
         let mut root=Compound::new();let entries=crate::inventory::native_storage_items().into_iter().enumerate().map(|(slot,(_,mut entry,_))|{entry.put_byte("Slot",slot as i8);Tag::Compound(entry)}).collect();root.put_list("Inventory",entries);root
     }
