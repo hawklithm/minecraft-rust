@@ -50,6 +50,7 @@ _SKULL_TEXTURES = {
     "wither_skeleton": "minecraft:entity/skeleton/wither_skeleton",
     "creeper": "minecraft:entity/creeper/creeper",
     "zombie": "minecraft:entity/zombie/zombie",
+    "dragon": "minecraft:entity/enderdragon/dragon",
 }
 _EXPECTED_SKULL_TRANSFORM = {
     "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
@@ -70,6 +71,18 @@ _EXPECTED_CONDUIT_TRANSFORM = {
     "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
     "scale": [1.0, 1.0, 1.0], "translation": [0.5, 0.5, 0.5],
 }
+# ``DragonHeadModel.createHeadLayer`` has a scaled head part and a jaw whose
+# zero-animation pose is already open by .2 radians.  Each row is one native
+# CubeListBuilder box: (min, max, tex_u, tex_v, mirror, is_jaw).
+_DRAGON_CUBES = (
+    ((-6, -1, -24), (6, 4, -8), 176, 44, False, False),
+    ((-8, -8, -10), (8, 8, 6), 112, 30, False, False),
+    ((-5, -12, -4), (-3, -8, 2), 0, 0, True, False),
+    ((-5, -3, -22), (-3, -1, -18), 112, 0, True, False),
+    ((3, -12, -4), (5, -8, 2), 0, 0, False, False),
+    ((3, -3, -22), (5, -1, -18), 112, 0, False, False),
+    ((-6, 0, -16), (6, 4, 0), 176, 65, False, True),
+)
 _CHEST_CUBES = (
     ((0, 0, 0), (1, 0, 1), (15, 10, 15), (
         ((.4375,.296875),(.21875,.296875),(.21875,.515625),(.4375,.515625)),((.65625,.515625),(.4375,.515625),(.4375,.296875),(.65625,.296875)),((.21875,.515625),(0,.515625),(0,.671875),(.21875,.671875)),((.4375,.515625),(.21875,.515625),(.21875,.671875),(.4375,.671875)),((.65625,.515625),(.4375,.515625),(.4375,.671875),(.65625,.671875)),((.875,.515625),(.65625,.515625),(.65625,.671875),(.875,.671875)),
@@ -89,6 +102,57 @@ _EXPECTED_TRANSFORM = {
 
 def _same_vector(actual, expected):
     return isinstance(actual, list) and len(actual) == len(expected) and all(abs(float(a) - b) <= 1e-7 for a, b in zip(actual, expected))
+
+
+def _modelpart_cube_quads(low, high, tex_u, tex_v, texture_size, mirror=False):
+    """Yield ModelPart.Cube's native polygon positions, UVs and normals."""
+    low, high = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32)
+    dx, dy, dz = high - low
+    u = np.asarray((tex_u, tex_u + dz, tex_u + dz + dx, tex_u + dz + dx + dz,
+                    tex_u + dz + dx + dz + dy), dtype=np.float32)
+    v = np.asarray((tex_v, tex_v + dz, tex_v + dz + dy), dtype=np.float32)
+    face_uvs = (
+        ((u[1], v[0]), (u[2], v[0]), (u[2], v[1]), (u[1], v[1])),
+        ((u[2], v[1]), (u[3], v[1]), (u[3], v[0]), (u[2], v[0])),
+        ((u[0], v[1]), (u[1], v[1]), (u[1], v[2]), (u[0], v[2])),
+        ((u[1], v[1]), (u[2], v[1]), (u[2], v[2]), (u[1], v[2])),
+        ((u[2], v[1]), (u[3], v[1]), (u[3], v[2]), (u[2], v[2])),
+        ((u[3], v[1]), (u[4], v[1]), (u[4], v[2]), (u[3], v[2])),
+    )
+    width, height = texture_size
+    for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
+        raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32)
+        uv = np.asarray(uv, dtype=np.float32) / np.asarray((width, height), dtype=np.float32)
+        if mirror:
+            raw[:, 0] = low[0] + high[0] - raw[:, 0]
+            raw, uv = raw[::-1], uv[::-1]
+            normal = normal * np.asarray((-1, 1, 1), dtype=np.float32)
+        yield raw, uv, normal
+
+
+def _rotate_x(values, radians):
+    result = np.asarray(values, dtype=np.float32).copy()
+    sine, cosine = np.float32(np.sin(radians)), np.float32(np.cos(radians))
+    result[..., 1], result[..., 2] = cosine * values[..., 1] - sine * values[..., 2], sine * values[..., 1] + cosine * values[..., 2]
+    return result
+
+
+def _dragon_head_quads():
+    """Rebuild the static ``animation=0`` DragonHeadModel polygon stream."""
+    quads = []
+    for low, high, tex_u, tex_v, mirror, is_jaw in _DRAGON_CUBES:
+        for raw, uv, normal in _modelpart_cube_quads(low, high, tex_u, tex_v, (256, 256), mirror):
+            raw /= np.float32(16)
+            if is_jaw:
+                raw = _rotate_x(raw, np.float32(.2)) + np.asarray((0, .25, -.5), dtype=np.float32)
+                normal = _rotate_x(normal, np.float32(.2))
+            # DragonHeadModel head: PartPose.offset(0, -7.986666, 0).scaled(.75).
+            raw = raw * np.float32(.75) + np.asarray((0, -7.986666 / 16, 0), dtype=np.float32)
+            raw[:, 1:] *= -np.float32(1)
+            raw += np.asarray((.5, 0, .5), dtype=np.float32)
+            normal = normal * np.asarray((1, -1, -1), dtype=np.float32)
+            quads.append((raw, uv, normal))
+    return quads
 
 
 def shulker_special_layers(pack, definition):
@@ -175,16 +239,22 @@ def skull_special_layers(pack, definition):
     special = node["model"]
     if not isinstance(special, dict) or set(special) != {"type", "kind"} or special.get("type") != "minecraft:head" or special.get("kind") not in _SKULL_TEXTURES:
         raise Unsupported("unsupported skull special renderer")
-    if node.get("base") != "minecraft:item/template_skull":
+    kind = special["kind"]
+    expected_base = "minecraft:item/dragon_head" if kind == "dragon" else "minecraft:item/template_skull"
+    if node.get("base") != expected_base:
         raise Unsupported("invalid skull special base model")
     transform = node["transformation"]
     if not isinstance(transform, dict) or set(transform) != set(_EXPECTED_SKULL_TRANSFORM) or not all(_same_vector(transform[field], expected) for field, expected in _EXPECTED_SKULL_TRANSFORM.items()):
         raise Unsupported("skull special transformation differs from native static model")
     model = pack.model(node["base"])
-    kind = special["kind"]
     _, image = pack.texture(_SKULL_TEXTURES[kind], {}, allow_nonsquare=True)
     matrix, normal_matrix, trusted = gui_matrices(model)
     quads = []
+    if kind == "dragon":
+        for position, uv, normal in _dragon_head_quads():
+            quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                          "gui_normal": transform_normal(normal_matrix, normal, trusted)})
+        return [("special_skull:dragon", raster_explicit(image, quads, model.get("gui_light", "side")))]
     cubes = (_SKULL_CUBE, _ZOMBIE_HAT_CUBE) if kind == "zombie" else (_SKULL_CUBE,)
     for origin, low, high, face_uvs in cubes:
         low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
