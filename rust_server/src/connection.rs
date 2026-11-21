@@ -5750,10 +5750,16 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     else {
                         return "Usage: defaultgamemode <survival|creative|adventure|spectator>".into();
                     };
-                    w.default_game_mode = mode;
+                    // Persist to `level.dat` (`LevelSettings.gameType`) as well as
+                    // in memory, so a restart keeps the new default.
+                    let persisted = w.persist_default_game_mode(mode);
                     for k in &keys {
                         w.set_player_game_mode(*k, mode);
-                        lines.push(format!("defaultgamemode {}", mode.name()));
+                        lines.push(format!(
+                            "defaultgamemode {}{}",
+                            mode.name(),
+                            if persisted { "" } else { " (not persisted)" }
+                        ));
                     }
                 }
                 _ => {

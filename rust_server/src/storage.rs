@@ -58,6 +58,10 @@ pub struct LevelData {
     pub thunder_time: i32,
     /// E79: `Difficulty`（原版 `level.dat` 的 TAG_Byte）。
     pub difficulty: u8,
+    /// R03.1: `GameType` — vanilla `PrimaryLevelData.save` writes
+    /// `GameType.getId()` as a **TAG_Int** under the key `GameType`.
+    /// `server.properties` seeds it on a fresh level; `/defaultgamemode` updates it.
+    pub game_type: u8,
     /// E79: `GameRules.naturalRegeneration`。
     pub natural_regen: bool,
 }
@@ -77,6 +81,7 @@ impl Default for LevelData {
             rain_time: crate::worldclock::RAIN_MIN_TICKS,
             thunder_time: crate::worldclock::RAIN_MIN_TICKS,
             difficulty: 2, // normal
+            game_type: 0,  // survival
             natural_regen: true,
         }
     }
@@ -122,6 +127,8 @@ pub fn level_data_to_nbt(level: &LevelData) -> Compound {
     data.put_int("ThunderTime", level.thunder_time);
     // E79: 世界规则（原版 26.3 的 `Difficulty` 是 byte、`GameRules` 是复合标签）。
     data.put_byte("Difficulty", level.difficulty as i8);
+    // R03.1: vanilla `PrimaryLevelData.save` writes `GameType.getId()` as a TAG_Int.
+    data.put_int("GameType", level.game_type as i32);
     let mut rules = Compound::new();
     rules.put_string("naturalRegeneration", if level.natural_regen { "true" } else { "false" });
     data.put_compound("GameRules", rules);
@@ -154,6 +161,9 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
         .get_int_or("ThunderTime", crate::worldclock::RAIN_MIN_TICKS)
         .max(0);
     level.difficulty = data.get_byte("Difficulty").unwrap_or(2).clamp(0, 3) as u8;
+    // R03.1: `GameType` is a TAG_Int in vanilla; clamp to the four valid ids and
+    // fall back to survival when absent or corrupt.
+    level.game_type = data.get_int_or("GameType", 0).clamp(0, 3) as u8;
     level.natural_regen = match data.get("GameRules") {
         Some(Tag::Compound(rules)) => match rules.get("naturalRegeneration") {
             Some(Tag::String(v)) => v == "true",
@@ -1418,6 +1428,91 @@ mod tests {
 
     fn item(name: &str) -> u32 {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    /// R03.1: `GameType` must round-trip through `level.dat` as a TAG_Int (vanilla
+    /// `PrimaryLevelData.save` writes `GameType.getId()`), default to survival when
+    /// absent, and clamp a corrupt value rather than trusting it.
+    #[test]
+    fn e293_level_dat_game_type_round_trips_as_int() {
+        // Written as TAG_Int, not byte: the vanilla key/type pair.
+        let level = LevelData { game_type: 1, ..LevelData::default() };
+        let nbt = level_data_to_nbt(&level);
+        let Some(Tag::Compound(data)) = nbt.get("Data") else { panic!("no Data") };
+        assert_eq!(
+            data.get_int("GameType"),
+            Some(1),
+            "GameType must be a TAG_Int carrying GameType.getId()"
+        );
+        assert_eq!(level_data_from_nbt(&nbt).game_type, 1);
+
+        // Every valid id round-trips.
+        for id in 0u8..=3 {
+            let l = LevelData { game_type: id, ..LevelData::default() };
+            assert_eq!(level_data_from_nbt(&level_data_to_nbt(&l)).game_type, id);
+        }
+
+        // Absent -> survival (0); a corrupt out-of-range value is clamped.
+        let mut bare = Compound::new();
+        let mut data = Compound::new();
+        data.put_int("version", LEVEL_VERSION);
+        data.put_int("SpawnX", 0);
+        data.put_int("SpawnY", 64);
+        data.put_int("SpawnZ", 0);
+        bare.put_compound("Data", data);
+        assert_eq!(level_data_from_nbt(&bare).game_type, 0, "absent defaults to survival");
+
+        let mut corrupt = Compound::new();
+        let mut data2 = Compound::new();
+        data2.put_int("version", LEVEL_VERSION);
+        data2.put_int("SpawnX", 0);
+        data2.put_int("SpawnY", 64);
+        data2.put_int("SpawnZ", 0);
+        data2.put_int("GameType", 99);
+        corrupt.put_compound("Data", data2);
+        assert_eq!(
+            level_data_from_nbt(&corrupt).game_type,
+            3,
+            "a corrupt GameType clamps to the last valid id rather than being trusted"
+        );
+    }
+
+    /// R03.1: `/defaultgamemode` must survive a restart — the persisted `level.dat`
+    /// `GameType` is what a reopened world resumes from.
+    #[test]
+    fn e293_default_game_mode_survives_a_restart() {
+        let dir = temp_dir("e293_default_gamemode_restart");
+        {
+            let mut world = crate::block_interaction::BlockWorld::with_storage(4242, &dir);
+            assert_eq!(
+                world.default_game_mode,
+                crate::vitals::GameMode::Survival,
+                "sanity: a fresh world starts on survival"
+            );
+            assert!(
+                world.persist_default_game_mode(crate::vitals::GameMode::Creative),
+                "the world has storage, so the change must be persisted"
+            );
+        }
+
+        // Reopen: the persisted GameType becomes the world default again.
+        let reopened = crate::block_interaction::BlockWorld::with_storage(4242, &dir);
+        assert_eq!(
+            reopened.default_game_mode,
+            crate::vitals::GameMode::Creative,
+            "a restart must resume the persisted default game mode"
+        );
+        // ... and a player joining after the restart inherits it.
+        let mut world = reopened;
+        let key = 5u64;
+        world.join_inventory(key);
+        assert_eq!(
+            world.player_vitals(key).map(|v| v.game_mode),
+            Some(crate::vitals::GameMode::Creative),
+            "a post-restart joiner inherits the persisted default"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R04.4.2: a component-override stack must survive a real save → reopen →

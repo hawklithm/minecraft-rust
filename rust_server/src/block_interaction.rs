@@ -3999,6 +3999,9 @@ impl BlockWorld {
         let mut storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
         storage.component_context=world.component_context.clone();
         world.seed = storage.level.seed as u64;
+        // R03.1: a stored `GameType` is the world's default for new players.
+        world.default_game_mode =
+            crate::vitals::GameMode::from_id(storage.level.game_type).unwrap_or_default();
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
         world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
         world.redstone = crate::redstone_runtime::RedstoneRuntime::new(world.seed);
@@ -4106,6 +4109,25 @@ impl BlockWorld {
         }
         self.difficulty = difficulty;
         storage.level.difficulty = difficulty.id();
+        let _ = storage.save_level();
+        true
+    }
+
+    /// R03.1: persist the world default game mode to `level.dat`.
+    ///
+    /// Vanilla `DefaultGameModeCommands` updates `LevelSettings.gameType`, which
+    /// `PrimaryLevelData.save` writes as the `GameType` TAG_Int.  The in-memory
+    /// `default_game_mode` is updated by the caller because it must change even when
+    /// no storage is attached (probe worlds).
+    pub fn persist_default_game_mode(&mut self, mode: crate::vitals::GameMode) -> bool {
+        self.default_game_mode = mode;
+        let Some(storage) = self.storage.as_mut() else {
+            return false;
+        };
+        if !storage.level_created {
+            return false;
+        }
+        storage.level.game_type = mode.id();
         let _ = storage.save_level();
         true
     }
