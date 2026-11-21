@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from cuboid_icon_geometry import CORNERS, DIRECTIONS, gui_matrices, transform_normal, transform_position
-from cuboid_icon_raster import raster_explicit
+from cuboid_icon_raster import raster_explicit, raster_explicit_textured
 from item_icon_errors import Unsupported
 
 
@@ -296,6 +296,73 @@ def conduit_special_layers(pack, definition):
     return [("special_conduit:inactive_shell", raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
+def _deformed_modelpart_cube_quads(low, high, tex_u, tex_v, texture_size, deformation):
+    """Preserve ModelPart's nominal UV unwrap while expanding its box bounds."""
+    low = np.asarray(low, dtype=np.float32)
+    high = np.asarray(high, dtype=np.float32)
+    for raw, uv, normal in _modelpart_cube_quads(low, high, tex_u, tex_v, texture_size):
+        raw = np.where(raw == low, low - deformation, high + deformation)
+        yield raw, uv, normal
+
+
+def decorated_pot_special_layers(pack, definition):
+    """Bake only the native no-component decorated-pot renderer pose.
+
+    ``DecoratedPotSpecialRenderer`` supplies ``PotDecorations.EMPTY`` when the
+    stack has no POT_DECORATIONS component.  The caller marks this image as a
+    component conditional so a decorated stack never silently uses it.
+    """
+    node = definition.get("model")
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) != {"type", "base", "model"} or node.get("type") != "minecraft:special"
+            or node.get("base") != "minecraft:item/decorated_pot"
+            or node.get("model") != {"type": "minecraft:decorated_pot"}):
+        raise Unsupported("decorated pot special requires exact native root")
+    model = pack.model(node["base"])
+    _, base = pack.texture("minecraft:entity/decorated_pot/decorated_pot_base", {}, allow_nonsquare=True)
+    _, side = pack.texture("minecraft:entity/decorated_pot/decorated_pot_side", {}, allow_nonsquare=True)
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    textured = []
+
+    def add(texture, positions, uv, normal):
+        textured.append((texture, {"gui_position": [transform_position(matrix, point) for point in positions],
+                                   "uv": uv, "gui_normal": transform_normal(normal_matrix, normal, trusted)}))
+
+    # DecoratedPotRenderer.createBaseLayer: two neck boxes on a ModelPart at
+    # offset(0, 37, 16), xRot=PI.  UVs use the nominal dimensions even where
+    # CubeDeformation changes the emitted bounds.
+    for low, high, tex_u, tex_v, deformation in (
+            ((4, 17, 4), (12, 20, 12), 0, 0, np.float32(-.1)),
+            ((5, 20, 5), (11, 21, 11), 0, 5, np.float32(.2))):
+        for raw, uv, normal in _deformed_modelpart_cube_quads(low, high, tex_u, tex_v, (32, 32), deformation):
+            position = raw / np.float32(16)
+            position[:, 1] = np.float32(37 / 16) - position[:, 1]
+            position[:, 2] = np.float32(1) - position[:, 2]
+            add(base, position, uv, normal * np.asarray((1, -1, -1), dtype=np.float32))
+
+    # The base layer's zero-height top/bottom planes retain only their visible
+    # native-facing polygons, avoiding a duplicate coplanar raster tie.
+    for origin, expected_normal in (((1, 16, 1), np.asarray((0, 1, 0), dtype=np.float32)),
+                                    ((1, 0, 1), np.asarray((0, -1, 0), dtype=np.float32))):
+        for raw, uv, normal in _modelpart_cube_quads((0, 0, 0), (14, 0, 14), -14, 13, (32, 32)):
+            if np.array_equal(normal, expected_normal):
+                add(base, (raw + np.asarray(origin, dtype=np.float32)) / np.float32(16), uv, normal)
+
+    # DecoratedPotRenderer.createSidesLayer emits one north-facing 14x16 plane
+    # per cardinal side.  Every empty decoration resolves to the same blank
+    # side sprite; retain each transformed polygon in the shared depth stream.
+    plane = next((entry for entry in _modelpart_cube_quads((0, 0, 0), (14, 16, 0), 1, 0, (16, 16))
+                  if np.array_equal(entry[2], np.asarray((0, 0, -1), dtype=np.float32))))
+    raw, uv, _ = plane
+    for position, normal in (
+            (np.column_stack((raw[:, 0] + 1, 16 - raw[:, 1], np.full(4, 15))), (0, 0, 1)),
+            (np.column_stack((15 - raw[:, 0], 16 - raw[:, 1], np.full(4, 1))), (0, 0, -1)),
+            (np.column_stack((np.full(4, 1), 16 - raw[:, 1], raw[:, 0] + 1)), (-1, 0, 0)),
+            (np.column_stack((np.full(4, 15), 16 - raw[:, 1], 15 - raw[:, 0])), (1, 0, 0))):
+        add(side, position.astype(np.float32) / np.float32(16), uv, np.asarray(normal, dtype=np.float32))
+    return [("special_decorated_pot:empty", raster_explicit_textured(textured, model.get("gui_light", "side")))]
+
+
 def static_special_layers(pack, definition):
     """Dispatch native special renderers with fully static GUI poses only."""
     node = definition.get("model")
@@ -309,4 +376,6 @@ def static_special_layers(pack, definition):
         return skull_special_layers(pack, definition)
     if renderer == "minecraft:conduit":
         return conduit_special_layers(pack, definition)
+    if renderer == "minecraft:decorated_pot":
+        return decorated_pot_special_layers(pack, definition)
     raise Unsupported("unsupported special renderer")

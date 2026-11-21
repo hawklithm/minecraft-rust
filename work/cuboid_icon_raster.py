@@ -32,19 +32,29 @@ def raster_explicit(texture, quads, lighting="side"):
     pretending that it is an ordinary block model while reusing the exact same
     depth, lighting, scissor, and alpha rules as ``raster_parts``.
     """
+    return raster_explicit_textured([(texture, quad) for quad in quads], lighting)
+
+
+def raster_explicit_textured(textured_quads, lighting="side"):
+    """Raster explicit GUI quads with a per-quad opaque/cutout source texture.
+
+    Entity-style special renderers such as decorated pots submit several model
+    parts through distinct native sprites.  They still share one depth stream,
+    so composing already-rasterized layers would give the wrong occlusion.
+    """
     lights = LIGHTS.get(lighting)
     if lights is None:
         raise Unsupported("unknown cuboid GUI lighting")
-    raw = np.asarray(texture)
-    if raw.ndim != 3 or raw.shape[2] != 4 or not raw.shape[0] or not raw.shape[1]:
-        raise Unsupported("invalid explicit quad texture")
-    if np.any((raw[:, :, 3] != 0) & (raw[:, :, 3] != 255)):
-        raise Unsupported("translucent explicit quad texture requires native blend/sort path")
-    if not quads or len(quads) > 4096:
+    if not textured_quads or len(textured_quads) > 4096:
         raise Unsupported("missing or oversized explicit GUI quad stream")
     pixels = np.zeros((SIDE, SIDE, 4), dtype=np.uint8)
     depth = np.full((SIDE, SIDE), -np.inf)
-    for quad in quads:
+    for texture, quad in textured_quads:
+        raw = np.asarray(texture)
+        if raw.ndim != 3 or raw.shape[2] != 4 or not raw.shape[0] or not raw.shape[1]:
+            raise Unsupported("invalid explicit quad texture")
+        if np.any((raw[:, :, 3] != 0) & (raw[:, :, 3] != 255)):
+            raise Unsupported("translucent explicit quad texture requires native blend/sort path")
         points = np.asarray(quad["gui_position"], dtype=np.float64)
         uv = np.asarray(quad["uv"], dtype=np.float64)
         normal = np.asarray(quad["gui_normal"], dtype=np.float64)

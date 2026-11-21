@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 6
+SCHEMA = 7
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -295,7 +295,8 @@ class Pack:
             raise Unsupported("oversized item requires direct GUI renderer")
         if definition.get("model", {}).get("type") == "minecraft:special":
             from item_icon_specials import static_special_layers
-            return "CUBOID_STATIC", static_special_layers(self, definition)
+            status = "CUBOID_POT_CONDITIONAL" if definition.get("model", {}).get("model", {}).get("type") == "minecraft:decorated_pot" else "CUBOID_STATIC"
+            return status, static_special_layers(self, definition)
         from item_icon_poses import flatten_gui_models, is_identity_pose, translated_generated_layers
         from item_icon_tints import static_tints, tinted_generated_layers
         parts = [(node, translation, self.model(node["model"]), static_tints(self, node.get("tints", []))) for node, translation in flatten_gui_models(definition.get("model", {}))]
@@ -482,7 +483,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
