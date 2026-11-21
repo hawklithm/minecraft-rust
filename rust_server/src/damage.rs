@@ -303,21 +303,39 @@ fn knockback_velocity(ctx: &DamageContext, xd: f64, zd: f64) -> (f64, f64, f64) 
 /// 只在玩家攻击里用；未列出的物品按空手 1.0 处理。
 pub fn attack_damage(item_path: Option<&str>) -> f32 {
     let Some(path) = item_path else { return 1.0 };
+    // NOTE: these are TOTALS: the player's own ATTACK_DAMAGE attribute (1.0) plus the
+    // item's `attackDamageBaseline` plus the ToolMaterial `attackDamageBonus`
+    // (`ToolMaterial.createSwordAttributes` / `createToolAttributes` add
+    // `attackDamageBaseline + attackDamageBonus`).  Values were checked against
+    // `work/jadx-out/.../Items.java` and the ToolMaterial initialiser rather than from
+    // memory; the previous table wrongly held every pickaxe at 2.0 and every shovel at
+    // 2.5 regardless of material.
     match path {
-        "wooden_sword" | "golden_sword" => 4.0,
-        "stone_sword" => 5.0,
-        "iron_sword" => 6.0,
-        "diamond_sword" => 7.0,
-        "netherite_sword" => 8.0,
-        "wooden_axe" | "golden_axe" => 7.0,
-        "stone_axe" => 9.0,
-        "iron_axe" => 9.0,
-        "diamond_axe" | "netherite_axe" => 10.0,
-        "trident" => 8.0,
-        "wooden_pickaxe" | "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe"
-        | "netherite_pickaxe" | "golden_pickaxe" => 2.0,
-        "wooden_shovel" | "stone_shovel" | "iron_shovel" | "diamond_shovel"
-        | "netherite_shovel" | "golden_shovel" => 2.5,
+        // swords: baseline 3.0 (+3.0 speed)
+        "wooden_sword" | "golden_sword" => 4.0, // +0 material bonus
+        "stone_sword" | "copper_sword" => 5.0,  // +1
+        "iron_sword" => 6.0,                    // +2
+        "diamond_sword" => 7.0,                 // +3
+        "netherite_sword" => 8.0,               // +4
+        // axes: baseline 6.0 (wood/gold), 7.0 (stone/copper), 6.0 (iron), 5.0 (diamond/netherite)
+        "wooden_axe" | "golden_axe" => 7.0,  // 1 + 6 + 0
+        "iron_axe" => 9.0,                   // 1 + 6 + 2  (baseline is 6.0, not 7.0)
+        "stone_axe" | "copper_axe" => 9.0,   // 1 + 7 + 1
+        "diamond_axe" => 9.0,                // 1 + 5 + 3
+        "netherite_axe" => 10.0,             // 1 + 5 + 4
+        // pickaxes: baseline 1.0 -> 2 + material bonus
+        "wooden_pickaxe" | "golden_pickaxe" => 2.0,
+        "stone_pickaxe" | "copper_pickaxe" => 3.0,
+        "iron_pickaxe" => 4.0,
+        "diamond_pickaxe" => 5.0,
+        "netherite_pickaxe" => 6.0,
+        // shovels: baseline 1.5 -> 2.5 + material bonus
+        "wooden_shovel" | "golden_shovel" => 2.5,
+        "stone_shovel" | "copper_shovel" => 3.5,
+        "iron_shovel" => 4.5,
+        "diamond_shovel" => 5.5,
+        "netherite_shovel" => 6.5,
+        "trident" => 9.0, // 1.0 + 8.0 baseline, no ToolMaterial bonus
         _ => 1.0,
     }
 }
@@ -395,6 +413,74 @@ pub fn encode_set_entity_motion(entity_id: i32, velocity: (f64, f64, f64)) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: `attack_damage` must equal vanilla's total melee damage.
+    ///
+    /// Vanilla computes the main-hand ATTACK_DAMAGE modifier as
+    /// `attackDamageBaseline + ToolMaterial.attackDamageBonus`
+    /// (`ToolMaterial.createSwordAttributes` / `createToolAttributes`), on top of the
+    /// player's own 1.0 base.  The values here were derived from
+    /// `work/jadx-out/.../Items.java` and the ToolMaterial initialiser; the previous table
+    /// hard-coded every pickaxe at 2.0 and every shovel at 2.5 regardless of material.
+    #[test]
+    fn e317_attack_damage_matches_vanilla_baseline_plus_material_bonus() {
+        // (item, expected total) — derived from source, not from the old table.
+        let cases: &[(&str, f32)] = &[
+            // swords: 1.0 + 3.0 + material bonus (WOOD 0, STONE 1, IRON 2, DIAMOND 3, NETHERITE 4)
+            ("wooden_sword", 4.0),
+            ("golden_sword", 4.0),
+            ("stone_sword", 5.0),
+            ("copper_sword", 5.0),
+            ("iron_sword", 6.0),
+            ("diamond_sword", 7.0),
+            ("netherite_sword", 8.0),
+            // axes
+            ("wooden_axe", 7.0),
+            ("golden_axe", 7.0),
+            ("iron_axe", 9.0),
+            ("stone_axe", 9.0),
+            ("copper_axe", 9.0),
+            ("diamond_axe", 9.0),
+            ("netherite_axe", 10.0),
+            // pickaxes: 1.0 + 1.0 + bonus — these were all wrong before
+            ("wooden_pickaxe", 2.0),
+            ("golden_pickaxe", 2.0),
+            ("stone_pickaxe", 3.0),
+            ("copper_pickaxe", 3.0),
+            ("iron_pickaxe", 4.0),
+            ("diamond_pickaxe", 5.0),
+            ("netherite_pickaxe", 6.0),
+            // shovels: 1.0 + 1.5 + bonus — also all wrong before
+            ("wooden_shovel", 2.5),
+            ("golden_shovel", 2.5),
+            ("stone_shovel", 3.5),
+            ("copper_shovel", 3.5),
+            ("iron_shovel", 4.5),
+            ("diamond_shovel", 5.5),
+            ("netherite_shovel", 6.5),
+            // trident: 8.0 modifier + 1.0 base
+            ("trident", 9.0),
+        ];
+
+        for (item, want) in cases {
+            assert_eq!(
+                attack_damage(Some(item)),
+                *want,
+                "{item} must deal {want} total melee damage"
+            );
+        }
+
+        // Bare hands and unknown items fall back to the 1.0 player attribute.
+        assert_eq!(attack_damage(None), 1.0);
+        assert_eq!(attack_damage(Some("dirt")), 1.0);
+        assert_eq!(attack_damage(Some("nonexistent_item")), 1.0);
+
+        // Materials must actually differ: a stone pickaxe out-damages a wooden one, and a
+        // netherite pickaxe out-damages a diamond one.  This is what the old table failed.
+        assert!(attack_damage(Some("stone_pickaxe")) > attack_damage(Some("wooden_pickaxe")));
+        assert!(attack_damage(Some("netherite_pickaxe")) > attack_damage(Some("diamond_pickaxe")));
+        assert!(attack_damage(Some("netherite_shovel")) > attack_damage(Some("wooden_shovel")));
+    }
+
     use super::*;
     use crate::vitals::{GameMode, MAX_HEALTH};
 
