@@ -715,6 +715,11 @@ impl FeedOutcome {
 
 pub struct BlockWorld {
     pub seed: u64,
+    /// `server.properties` `gamemode`, applied to a player that has no stored
+    /// `playerGameType` yet (R03.1).  Vanilla's `PlayerList` seeds a new
+    /// `ServerPlayer` from `LevelSettings.gameType`, which is derived from this
+    /// property; a returning player keeps the persisted value instead.
+    pub default_game_mode: crate::vitals::GameMode,
     pub component_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
     pub component_storage_error:Option<String>,
     pub chunks: HashMap<(i32, i32), WorldChunk>,
@@ -999,6 +1004,7 @@ impl BlockWorld {
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
+            default_game_mode: crate::vitals::GameMode::Survival,
             component_context: std::sync::Arc::new(component_core::registry_context::RegistryContext::default()),
             component_storage_error:None,
             chunks: HashMap::new(),
@@ -1345,7 +1351,14 @@ impl BlockWorld {
             ),
             None => (
                 crate::inventory::PlayerInventory::default(),
-                crate::vitals::Vitals::default(),
+                // A brand-new player starts in the configured default game mode
+                // (`server.properties` `gamemode`, vanilla
+                // `LevelSettings.gameType`).  A returning player keeps whatever
+                // `playerGameType` was persisted.
+                crate::vitals::Vitals {
+                    game_mode: self.default_game_mode,
+                    ..crate::vitals::Vitals::default()
+                },
                 None,
                 None,
                 None,
@@ -7263,6 +7276,48 @@ mod tests {
     }
 
     #[test]
+    /// R03.1: `server.properties` `gamemode` must seed a brand-new player, while a
+    /// returning player keeps the `playerGameType` persisted with their data.
+    #[test]
+    fn r03_default_gamemode_seeds_new_players_only() {
+        use crate::vitals::GameMode;
+
+        // A fresh world with creative as the configured default.
+        let mut world = BlockWorld::new(9101);
+        world.default_game_mode = GameMode::Creative;
+        let key = 71;
+        // First join: no stored state, so the configured default applies.
+        world.join_inventory(key);
+        assert_eq!(
+            world.player_vitals(key).map(|v| v.game_mode),
+            Some(GameMode::Creative),
+            "a new player must start in the configured default game mode"
+        );
+        assert!(
+            world.player_has_infinite_materials(key),
+            "creative default must grant instabuild through the real accessor"
+        );
+
+        // The mode is authoritative server state, so a later change wins over the
+        // default and is what a reconnect would restore.
+        world.set_player_game_mode(key, GameMode::Adventure);
+        assert_eq!(
+            world.player_vitals(key).map(|v| v.game_mode),
+            Some(GameMode::Adventure)
+        );
+        assert!(!world.player_has_infinite_materials(key));
+
+        // A world whose default stays survival gives a new player survival.
+        let mut survival_world = BlockWorld::new(9102);
+        let other = 72;
+        survival_world.join_inventory(other);
+        assert_eq!(
+            survival_world.player_vitals(other).map(|v| v.game_mode),
+            Some(GameMode::Survival)
+        );
+        assert!(!survival_world.player_has_infinite_materials(other));
+    }
+
     fn r03_quick_craft_clone_is_gated_by_server_creative() {
         let dirt = pm_item("dirt");
         // Survival: a clone drag is rejected and nothing is placed.

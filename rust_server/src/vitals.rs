@@ -86,6 +86,23 @@ impl GameMode {
         }
     }
 
+    /// `server.properties` `gamemode` accepts the lower-case name or the numeric
+    /// id (`GameType.byName` / `byId`).  Unknown values return `None` so the
+    /// caller can fall back rather than silently choosing a mode.
+    pub fn from_property(value: &str) -> Option<Self> {
+        let text = value.trim();
+        if let Ok(id) = text.parse::<u8>() {
+            return Self::from_id(id);
+        }
+        match text.to_ascii_lowercase().as_str() {
+            "survival" => Some(GameMode::Survival),
+            "creative" => Some(GameMode::Creative),
+            "adventure" => Some(GameMode::Adventure),
+            "spectator" => Some(GameMode::Spectator),
+            _ => None,
+        }
+    }
+
     /// `GameType#updatePlayerAbilities`：只有创造给 `instabuild`，创造/旁观给
     /// `invulnerable + mayfly`，旁观再压掉 `mayBuild`（不能放方块）。
     /// 来源：`GameType.java` 的 `updatePlayerAbilities(Abilities)`。
@@ -528,5 +545,25 @@ mod tests {
             assert_eq!(GameMode::from_id(mode.id()), Some(mode));
         }
         assert_eq!(GameMode::from_id(4), None);
+    }
+
+    /// R03.1: `server.properties` `gamemode` accepts the lower-case name or the
+    /// numeric id, and anything else must be `None` so the caller can fall back
+    /// instead of silently choosing a mode.
+    #[test]
+    fn game_mode_property_accepts_names_and_ids_and_rejects_junk() {
+        for mode in [GameMode::Survival, GameMode::Creative, GameMode::Adventure, GameMode::Spectator] {
+            assert_eq!(GameMode::from_property(mode.name()), Some(mode));
+            // The numeric form is also valid in server.properties.
+            assert_eq!(GameMode::from_property(&mode.id().to_string()), Some(mode));
+            // Mixed case and surrounding whitespace are tolerated.
+            assert_eq!(
+                GameMode::from_property(&format!("  {}  ", mode.name().to_uppercase())),
+                Some(mode)
+            );
+        }
+        for junk in ["", "  ", "creativee", "4", "-1", "hardcore", "null"] {
+            assert_eq!(GameMode::from_property(junk), None, "must reject {junk:?}");
+        }
     }
 }

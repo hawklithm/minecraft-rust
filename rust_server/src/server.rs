@@ -63,6 +63,13 @@ impl ServerState {
             .get("difficulty")
             .cloned()
             .unwrap_or_else(|| "easy".to_string());
+        // R03.1: `gamemode` seeds a brand-new player's `playerGameType`; a
+        // returning player keeps the persisted value.  Vanilla's default is
+        // survival when the property is absent or unparseable.
+        let default_game_mode = properties
+            .get("gamemode")
+            .and_then(|value| crate::vitals::GameMode::from_property(value))
+            .unwrap_or(crate::vitals::GameMode::Survival);
         let fresh_seed = parse_level_seed(properties.get("level-seed").map(String::as_str));
         let registry_snapshot=crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new);
         let component_context=registry_snapshot.as_ref().map(|s|s.context.clone()).unwrap_or_else(|_|Arc::new(component_core::registry_context::RegistryContext::default()));
@@ -88,6 +95,7 @@ impl ServerState {
                     component_context,
                 );
                 world.seed_fresh_level_difficulty(&difficulty_name);
+                world.default_game_mode = default_game_mode;
                 world
             }),
         })
