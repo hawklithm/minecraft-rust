@@ -195,7 +195,11 @@ pub fn is_correct_for_drops(item: Option<&str>, block: &str) -> bool {
     let Some(tool) = tool_of(item) else { return false };
     let kind = tool.kind;
     if kind == ToolKind::Sword {
-        return false;
+        // `applySwordProperties` installs exactly one `correctForDrops` rule:
+        // `Tool.Rule.minesAndDrops(#cobweb, 15.0f)`.  Every other sword rule is
+        // `overrideSpeed` (speed only, no drops flag), so `Tool#isCorrectForDrops`
+        // is true for cobweb and false for everything else.
+        return block == "cobweb";
     }
     // Rule 0: `deniesDrops(#incorrect_for_<material>_tool)`.
     if needs_level(block) >= tool.tier {
@@ -213,6 +217,55 @@ pub fn has_correct_tool_for_drops(item: Option<&str>, block: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: a sword CAN harvest cobweb (and nothing else).
+    ///
+    /// `ToolMaterial.applySwordProperties` installs
+    /// `Tool.Rule.minesAndDrops(#cobweb, 15.0f)` — the only `correctForDrops` rule a
+    /// sword has — so `Tool#isCorrectForDrops(cobweb)` is true.  Since cobweb is in
+    /// `REQUIRES_CORRECT_TOOL`, this decides whether it drops string at all; the old code
+    /// returned false for every sword, so cobweb never dropped.
+    #[test]
+    fn e319_a_sword_harvests_cobweb_and_nothing_else() {
+        assert!(
+            requires_correct_tool("cobweb"),
+            "precondition: cobweb needs a correct tool, so the sword rule matters"
+        );
+        // Every sword shares the same TOOL rules, so any one is representative; check all.
+        for sword in [
+            "wooden_sword", "stone_sword", "copper_sword", "iron_sword",
+            "golden_sword", "diamond_sword", "netherite_sword",
+        ] {
+            assert!(
+                has_correct_tool_for_drops(Some(sword), "cobweb"),
+                "{sword} must harvest cobweb (minesAndDrops rule)"
+            );
+            // Stone DOES require a correct tool, and a sword is not one.
+            assert!(
+                !has_correct_tool_for_drops(Some(sword), "stone"),
+                "{sword} must not be a correct tool for stone"
+            );
+            // Dirt does NOT require a correct tool at all, so `hasCorrectToolForDrops` is
+            // true for bare hands too — anything can harvest it.  Asserting `false` here
+            // was my mistake, not a code bug.
+            assert!(
+                has_correct_tool_for_drops(Some(sword), "dirt"),
+                "dirt needs no correct tool, so any item harvests it"
+            );
+            assert!(
+                has_correct_tool_for_drops(None, "dirt"),
+                "even bare hands harvest dirt"
+            );
+        }
+
+        // A pickaxe still harvests stone (so the fix did not disturb the non-sword path),
+        // and a wooden pickaxe cannot harvest obsidian (tier gate).
+        assert!(has_correct_tool_for_drops(Some("diamond_pickaxe"), "stone"));
+        assert!(!has_correct_tool_for_drops(Some("wooden_pickaxe"), "obsidian"));
+
+        // Bare hands never satisfy a requires-correct-tool block.
+        assert!(!has_correct_tool_for_drops(None, "cobweb"));
+    }
+
     use super::*;
 
     #[test]
