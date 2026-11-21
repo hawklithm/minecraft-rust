@@ -139,6 +139,25 @@ impl Stack {
     pub fn of(item: u32, count: u32) -> Stack {
         if count == 0 || item == 0 { Self::EMPTY } else { Self { item: Some(item), count, patch: None } }
     }
+    /// Build a stack from an explicit component patch.  Public so other modules
+    /// (menu click tests, probes) can construct a stack whose effective values
+    /// differ from the prototype defaults without exposing the private field.
+    pub fn with_patch(item: u32, count: u32, patch: component_core::Patch) -> Stack {
+        if count == 0 || item == 0 {
+            return Stack::EMPTY;
+        }
+        Stack {
+            item: Some(item),
+            count,
+            patch: if patch.added.is_empty() && patch.removed.is_empty() {
+                None
+            } else {
+                Some(std::sync::Arc::new(patch))
+            },
+        }
+    }
+    /// Whether this stack carries any non-default component value.
+    pub fn has_components(&self) -> bool { self.patch.is_some() }
     pub fn with_count(&self,count:u32)->Self{
         if count==0||self.is_empty(){Self::EMPTY}else{let mut stack=self.clone();stack.count=count;stack}
     }

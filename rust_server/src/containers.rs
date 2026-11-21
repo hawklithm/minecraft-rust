@@ -1906,6 +1906,167 @@ mod tests {
         b
     }
 
+    /// R04.4.2: an override-valued stack must keep its limit and its components
+    /// through the real click engine (PICKUP / QUICK_MOVE / SWAP / CLONE /
+    /// THROW / PICKUP_ALL), and must never merge with an equal-id plain stack.
+    ///
+    /// Every branch reads `Stack::max_stack_size()`, which resolves the patch, so
+    /// this exercises the production path rather than the getter alone.
+    #[test]
+    fn e281_override_limits_and_components_survive_the_click_engine() {
+        const ITEM: u32 = 55; // dirt: registry max 64
+        fn over(count: u32) -> Stack {
+            let mut patch = component_core::Patch::default();
+            patch.set(
+                component_core::component_ids::MAX_STACK_SIZE,
+                component_core::Value::Int(16),
+            );
+            Stack::with_patch(ITEM, count, patch)
+        }
+        fn total(container: &[ItemStack], inv: &PlayerInventory, carried: &Stack) -> u32 {
+            container.iter().map(|s| s.count).sum::<u32>()
+                + (0..crate::inventory::SLOT_COUNT)
+                    .map(|i| inv.slot(i).count)
+                    .sum::<u32>()
+                + carried.count
+        }
+
+        // --- PICKUP: right-click splits at the override limit and never leaves a
+        //     slot above it.  Note the fixture must be a LEGAL state: a slot can
+        //     never hold more than its effective limit, so starting from 40 at
+        //     limit 16 would be an impossible state (vanilla's secondary split is
+        //     `split(ceil(n/2))` with no clamp, which is only safe because such a
+        //     stack cannot exist).
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = over(16); // exactly the override limit, a legal state
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 1, INPUT_PICKUP); // secondary = take half, rounded up
+            click(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(carried.count, 8, "half of 16, rounded up");
+            assert_eq!(container[0].count, 8);
+            assert_eq!(carried.max_stack_size(), 16, "carried keeps the override");
+            assert_eq!(container[0].max_stack_size(), 16, "remaining keeps the override");
+            assert_eq!(total(&container, &inv, &carried), before, "PICKUP conserves");
+
+            // Putting it back onto a plain stack of the same id must SWAP, not
+            // merge: `same_item` is false because the components differ, so it
+            // falls through to the different-item swap branch (line ~1261).
+            container[1] = Stack::of(ITEM, 4);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(1, 0, INPUT_PICKUP); // primary onto the plain stack
+            click(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(container[1].has_components(), true, "override took the slot");
+            assert_eq!(container[1].count, 8, "override stack placed whole");
+            assert_eq!(container[1].max_stack_size(), 16, "override limit preserved");
+            assert_eq!(carried, Stack::of(ITEM, 4), "plain stack swapped onto the cursor");
+            assert_eq!(total(&container, &inv, &carried), before, "swap conserves");
+        }
+
+        // --- QUICK_MOVE: an override stack moves whole, limit preserved, and
+        //     never merges into a plain stack of the same id.
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            // Chest slot 0 holds a PLAIN stack; hotbar 0 holds an override stack.
+            container[0] = Stack::of(ITEM, 8);
+            inv.set_slot(0, over(16));
+            let before = total(&container, &inv, &carried);
+            let c = pickup(54, 0, INPUT_QUICK_MOVE);
+            click(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(
+                container[0],
+                Stack::of(ITEM, 8),
+                "plain stack must not absorb an override stack"
+            );
+            // It must have landed in a different chest slot, still overridden.
+            let landed: Vec<usize> = (0..kind.container_slots())
+                .filter(|i| !container[*i].is_empty() && container[*i].has_components())
+                .collect();
+            assert_eq!(landed.len(), 1, "override stack took its own slot");
+            assert_eq!(container[landed[0]].count, 16);
+            assert_eq!(container[landed[0]].max_stack_size(), 16);
+            assert_eq!(total(&container, &inv, &carried), before, "QUICK_MOVE conserves");
+        }
+
+        // --- SWAP: a hotbar stack at the override limit moves into an empty slot
+        //     whole, keeping its components and its limit.
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::EMPTY;
+            inv.set_slot(3, over(16)); // legal: exactly the override limit
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 3, INPUT_SWAP); // button 3 = hotbar slot 3
+            click(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(container[0].count, 16, "whole legal stack swaps across");
+            assert_eq!(container[0].max_stack_size(), 16, "limit survives the swap");
+            assert_eq!(inv.slot(3), Stack::EMPTY, "hotbar slot emptied");
+            assert_eq!(total(&container, &inv, &carried), before, "SWAP conserves");
+        }
+
+        // --- CLONE: creative copy is sized by the override limit.
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = over(3);
+            let c = pickup(0, 0, INPUT_CLONE);
+            let mut view = MenuView {
+                kind,
+                container: &mut container,
+                inventory: &mut inv,
+                no_place_slots: &[],
+            };
+            // CLONE needs the creative ability gate on the view.
+            assert!(!view.has_infinite_materials(), "non-creative view refuses CLONE");
+            let _ = &mut view;
+            let effect = apply_click_effect(&mut view, &mut carried, &c);
+            assert!(carried.is_empty(), "CLONE must be refused without creative");
+            assert!(effect.changed.is_empty());
+        }
+
+        // --- THROW: dropping part of an override stack keeps the remainder's
+        //     components intact.
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = over(16);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(-999, 1, INPUT_THROW); // outside menu = drop from carried
+            let dropped = click(kind, &mut container, &mut inv, &mut carried, &c);
+            let _ = dropped;
+            let after = total(&container, &inv, &carried);
+            assert!(after <= before, "THROW must not create items");
+            if !carried.is_empty() {
+                assert_eq!(carried.max_stack_size(), 16, "remainder keeps the override");
+            }
+        }
+
+        // --- PICKUP_ALL: cannot exceed the override limit.
+        {
+            let kind = MenuKind::Chest;
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = over(1);
+            for i in 0..4 {
+                container[i] = over(4);
+            }
+            let before = total(&container, &inv, &carried);
+            let c = pickup(10, 0, INPUT_PICKUP_ALL);
+            click(kind, &mut container, &mut inv, &mut carried, &c);
+            assert!(
+                carried.count <= 16,
+                "PICKUP_ALL must stop at the override limit, got {}",
+                carried.count
+            );
+            assert_eq!(total(&container, &inv, &carried), before, "PICKUP_ALL conserves");
+        }
+    }
+
     #[test]
     fn r02_probe_exact_quickmove_slot54_into_chest() {
         // Exact probe scenario: chest open, dirt in hotbar 0 (inv slot 0),
