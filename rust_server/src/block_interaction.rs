@@ -1815,7 +1815,8 @@ impl BlockWorld {
             crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
         };
         // R03.3: creative is a server-side ability and is never read from the
-        // client. Until game modes are wired it is always false.
+        // client.  It comes from `vitals.game_mode`, which a new player seeds from
+        // `server.properties` `gamemode` and which `/gamemode` can change.
         let infinite = self.player_has_infinite_materials(key);
         let (state_id, updates, carried, dropped, applied, stale_state) = {
             let menu = self.crafting.entry(key).or_default();
@@ -7316,6 +7317,161 @@ mod tests {
             Some(GameMode::Survival)
         );
         assert!(!survival_world.player_has_infinite_materials(other));
+    }
+
+    /// R02.1: the end-to-end matrix through the real `click_player_menu` path —
+    /// armour and offhand slots, a stale state id, a replayed click, and a
+    /// prediction that agrees or disagrees.  Unlike the unit-level
+    /// `prediction_matches` tests, this exercises validation, application and
+    /// comparison together.
+    #[test]
+    fn e285_player_menu_matrix_covers_armor_offhand_stale_and_replay() {
+        use crate::containers::{HashedStack, INPUT_PICKUP};
+        let stone = pm_item("stone");
+        let key = 91;
+
+        // --- armour and offhand slots are addressable and mapped both ways
+        {
+            let mut world = BlockWorld::new(9201);
+            world.join_inventory(key);
+            // Menu slots 5..=8 are armour; 45 is offhand.
+            for menu_slot in 5i16..=8 {
+                let inv = crate::containers::player_menu_inventory_slot(menu_slot)
+                    .expect("armour menu slot maps to an inventory slot");
+                assert_eq!(
+                    crate::containers::player_menu_slot_of_inventory(inv),
+                    Some(menu_slot),
+                    "armour mapping must round-trip for menu slot {menu_slot}"
+                );
+            }
+            let offhand_inv = crate::containers::player_menu_inventory_slot(
+                crate::containers::PLAYER_OFFHAND_SLOT,
+            )
+            .expect("offhand maps");
+            assert_eq!(offhand_inv, crate::inventory::SLOT_OFFHAND);
+            assert_eq!(
+                crate::containers::player_menu_slot_of_inventory(offhand_inv),
+                Some(crate::containers::PLAYER_OFFHAND_SLOT)
+            );
+
+            // The SERVER cursor is authoritative: a client-supplied `carried` is
+            // never used as an input.  Prime the cursor with a real pickup from the
+            // hotbar (menu slot 36 -> inventory slot 0), then place into offhand.
+            world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 5));
+            let pick = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+            let picked = world.click_player_menu(key, &pick).expect("pickup applies");
+            assert_eq!(
+                picked.carried,
+                crate::inventory::Stack::of(stone, 5),
+                "the server cursor now holds the stack"
+            );
+
+            let place = pm_click(&world, key, crate::containers::PLAYER_OFFHAND_SLOT, 0, INPUT_PICKUP);
+            let outcome = world.click_player_menu(key, &place).expect("valid click");
+            assert!(outcome.applied, "placing into offhand must apply");
+            assert_eq!(
+                world.inventories.get(&key).unwrap().slot(crate::inventory::SLOT_OFFHAND),
+                crate::inventory::Stack::of(stone, 5),
+                "the offhand inventory slot received the stack"
+            );
+            assert!(outcome.carried.is_empty(), "the cursor was emptied by the place");
+        }
+
+        // --- a stale state id still applies, but is flagged for a full resync
+        {
+            let mut world = BlockWorld::new(9202);
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 4));
+            let live = world.craft_state(key).state_id as u32;
+            let mut stale = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+            stale.state_id = live.wrapping_sub(3); // definitely stale
+            let outcome = world.click_player_menu(key, &stale).expect("stale is not a reject");
+            assert!(
+                outcome.applied,
+                "vanilla applies a stale-state click and resyncs afterwards"
+            );
+            assert!(outcome.stale_state, "a stale state id must be flagged");
+            assert!(
+                outcome.needs_full_resync(),
+                "a stale state id must request a full resync"
+            );
+            assert_eq!(
+                world.inventories.get(&key).unwrap().slot(0),
+                crate::inventory::Stack::EMPTY,
+                "the authoritative move still happened"
+            );
+        }
+
+        // --- replaying an already-applied click does not duplicate items
+        {
+            let mut world = BlockWorld::new(9203);
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 8));
+            let replay = pm_click(&world, key, 36, 0, INPUT_PICKUP); // hotbar 0 -> cursor
+            let first = world.click_player_menu(key, &replay).expect("first click applies");
+            assert!(first.applied);
+            assert_eq!(first.carried, crate::inventory::Stack::of(stone, 8));
+            let total_after_first: u32 = (0..crate::inventory::SLOT_COUNT)
+                .map(|i| world.inventories.get(&key).unwrap().slot(i).count)
+                .sum::<u32>()
+                + first.carried.count; // the cursor holds them after a pickup
+
+            // Same bytes again: the state id has advanced, so this is stale and
+            // the slot is empty.  Nothing may be duplicated.
+            let second = world.click_player_menu(key, &replay).expect("replay is not a reject");
+            let total_after_second: u32 = (0..crate::inventory::SLOT_COUNT)
+                .map(|i| world.inventories.get(&key).unwrap().slot(i).count)
+                .sum::<u32>()
+                + second.carried.count;
+            assert_eq!(
+                total_after_second, total_after_first,
+                "a replayed click must not create items"
+            );
+            assert!(
+                second.stale_state,
+                "a replay carries a stale state id and must be flagged"
+            );
+            assert!(second.needs_full_resync());
+        }
+
+        // --- prediction agreement and disagreement through the full path
+        {
+            let mut world = BlockWorld::new(9204);
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 6));
+
+            // An honest prediction: hotbar 0 empties, the cursor takes all 6.
+            let mut honest = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+            honest.changed_slots = vec![(36, crate::inventory::Stack::EMPTY)];
+            honest.carried = crate::inventory::Stack::of(stone, 6);
+            honest.sync_hashed_from_stacks();
+            let outcome = world.click_player_menu(key, &honest).expect("applies");
+            assert!(
+                outcome.prediction_ok,
+                "an honest prediction must be confirmed through the real path"
+            );
+
+            // The cursor now holds the 6 items from the honest pickup, so the next
+            // click PLACES them into an empty hotbar slot.  A lying prediction on
+            // that place must not be confirmed, and must not change what the
+            // server writes.
+            let mut lying = pm_click(&world, key, 37, 0, INPUT_PICKUP);
+            lying.changed_slots = vec![(37, crate::inventory::Stack::of(stone, 99))];
+            lying.carried = crate::inventory::Stack::of(stone, 99);
+            lying.sync_hashed_from_stacks();
+            let outcome = world.click_player_menu(key, &lying).expect("applies");
+            assert!(
+                !outcome.prediction_ok,
+                "a lying prediction must be rejected so the client resyncs"
+            );
+            assert_eq!(
+                world.inventories.get(&key).unwrap().slot(1),
+                crate::inventory::Stack::of(stone, 6),
+                "the authoritative slot is rule-derived (all 6 placed), not the claim"
+            );
+            assert!(
+                outcome.carried.is_empty(),
+                "the authoritative cursor is emptied by the place, not the claim"
+            );
+            let _ = HashedStack::EMPTY;
+        }
     }
 
     fn r03_quick_craft_clone_is_gated_by_server_creative() {
