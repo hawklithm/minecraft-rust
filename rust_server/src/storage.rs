@@ -1430,6 +1430,84 @@ mod tests {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
     }
 
+    /// R04.4.2: a two-player inventory ledger across a restart.  Each player's
+    /// inventory must be stored under its own name, keep its own components and
+    /// limit overrides, and conserve its total — with no cross-contamination
+    /// between the two files.
+    #[test]
+    fn e295_two_player_inventories_conserve_independently_across_a_restart() {
+        let dir = temp_dir("e295_two_player_ledger");
+        let stone = item("stone");
+        let (alice, bob) = ("Alice", "Bob");
+
+        // Alice: an override stack at limit 16 plus ordinary stacks.
+        let mut over_patch = component_core::Patch::default();
+        over_patch.set(
+            component_core::component_ids::MAX_STACK_SIZE,
+            component_core::Value::Int(16),
+        );
+        let mut alice_inv = crate::inventory::PlayerInventory::new();
+        alice_inv.set_slot(
+            0,
+            crate::inventory::Stack::with_patch(stone, 16, over_patch),
+        );
+        alice_inv.set_slot(1, crate::inventory::Stack::of(stone, 10));
+        alice_inv.set_slot(2, crate::inventory::Stack::damaged(stone, 1, 3));
+        alice_inv.set_selected(2);
+        let alice_total = alice_inv.total_items();
+
+        // Bob: a different item and a different total, to catch cross-writes.
+        let dirt = item("dirt");
+        let mut bob_inv = crate::inventory::PlayerInventory::new();
+        bob_inv.set_slot(5, crate::inventory::Stack::of(dirt, 33));
+        bob_inv.set_slot(6, crate::inventory::Stack::of(dirt, 1));
+        bob_inv.set_selected(5);
+        let bob_total = bob_inv.total_items();
+        assert_ne!(alice_total, bob_total, "the two totals must differ to be a real test");
+
+        {
+            let mut storage = WorldStorage::open(&dir);
+            storage.save_player(alice, &stored(alice_inv.clone())).expect("save Alice");
+            storage.save_player(bob, &stored(bob_inv.clone())).expect("save Bob");
+        }
+
+        let mut reopened = WorldStorage::open(&dir);
+        let loaded_alice = reopened
+            .load_player_checked(alice)
+            .expect("load Alice")
+            .expect("Alice exists");
+        let loaded_bob = reopened
+            .load_player_checked(bob)
+            .expect("load Bob")
+            .expect("Bob exists");
+
+        // Each total is conserved and matches its own player, not the other's.
+        assert_eq!(loaded_alice.inventory.total_items(), alice_total, "Alice's total conserves");
+        assert_eq!(loaded_bob.inventory.total_items(), bob_total, "Bob's total conserves");
+        assert_eq!(loaded_bob.inventory.slot(5), crate::inventory::Stack::of(dirt, 33));
+        assert_eq!(loaded_alice.inventory.slot(1), crate::inventory::Stack::of(stone, 10));
+
+        // Alice's override stack keeps its patch and effective limit.
+        let a0 = loaded_alice.inventory.slot(0);
+        assert_eq!(a0.count, 16);
+        assert!(a0.has_components(), "Alice's override survived");
+        assert_eq!(a0.max_stack_size(), 16, "Alice's limit survived");
+        // Alice's damage component survived too.
+        assert_eq!(loaded_alice.inventory.slot(2).raw_damage(), 3);
+        // Selected slot is per player.
+        assert_eq!(loaded_alice.inventory.selected(), 2);
+        assert_eq!(loaded_bob.inventory.selected(), 5);
+
+        // Bob must NOT have inherited Alice's components.
+        assert!(
+            !loaded_bob.inventory.slot(0).has_components(),
+            "Bob's empty slot 0 must not pick up Alice's override"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
     /// R03.1: `GameType` must round-trip through `level.dat` as a TAG_Int (vanilla
     /// `PrimaryLevelData.save` writes `GameType.getId()`), default to survival when
     /// absent, and clamp a corrupt value rather than trusting it.
