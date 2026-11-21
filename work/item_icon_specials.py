@@ -40,10 +40,16 @@ _SKULL_CUBE = ((0, 0, 0), (-4, -8, -4), (4, 0, 4), (
     ((0, .25), (.125, .25), (.125, .5), (0, .5)), ((.125, .25), (.25, .25), (.25, .5), (.125, .5)),
     ((.25, .25), (.375, .25), (.375, .5), (.25, .5)), ((.375, .25), (.5, .25), (.5, .5), (.375, .5)),
 ))
+_ZOMBIE_HAT_CUBE = ((0, 0, 0), (-4.25, -8.25, -4.25), (4.25, .25, 4.25), (
+    ((.625, 0), (.75, 0), (.75, .125), (.625, .125)), ((.75, .125), (.875, .125), (.875, 0), (.75, 0)),
+    ((.5, .125), (.625, .125), (.625, .25), (.5, .25)), ((.625, .125), (.75, .125), (.75, .25), (.625, .25)),
+    ((.75, .125), (.875, .125), (.875, .25), (.75, .25)), ((.875, .125), (1, .125), (1, .25), (.875, .25)),
+))
 _SKULL_TEXTURES = {
     "skeleton": "minecraft:entity/skeleton/skeleton",
     "wither_skeleton": "minecraft:entity/skeleton/wither_skeleton",
     "creeper": "minecraft:entity/creeper/creeper",
+    "zombie": "minecraft:entity/zombie/zombie",
 }
 _EXPECTED_SKULL_TRANSFORM = {
     "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
@@ -163,17 +169,18 @@ def skull_special_layers(pack, definition):
     kind = special["kind"]
     _, image = pack.texture(_SKULL_TEXTURES[kind], {}, allow_nonsquare=True)
     matrix, normal_matrix, trusted = gui_matrices(model)
-    origin, low, high, face_uvs = _SKULL_CUBE
-    low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
     quads = []
-    for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
-        raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
-        position = raw / np.float32(16)
-        position[:, 1:] *= -np.float32(1)
-        position += np.asarray((.5, 0, .5), dtype=np.float32)
-        local_normal = normal * np.asarray((1, -1, -1), dtype=np.float32)
-        quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
-                      "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
+    cubes = (_SKULL_CUBE, _ZOMBIE_HAT_CUBE) if kind == "zombie" else (_SKULL_CUBE,)
+    for origin, low, high, face_uvs in cubes:
+        low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
+        for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
+            raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
+            position = raw / np.float32(16)
+            position[:, 1:] *= -np.float32(1)
+            position += np.asarray((.5, 0, .5), dtype=np.float32)
+            local_normal = normal * np.asarray((1, -1, -1), dtype=np.float32)
+            quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                          "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
     return [("special_skull:" + kind, raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
