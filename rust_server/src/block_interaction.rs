@@ -3972,6 +3972,16 @@ impl BlockWorld {
         returned
     }
 
+    /// R03.1: serverbound `container_close` for the **player inventory window**
+    /// (`container_id == 0`).
+    ///
+    /// The player menu is not in `self.menus`, so the block-window close path can never
+    /// reach it.  This is the single place the connection handler calls for id 0, so the
+    /// behaviour is testable rather than duplicated inline.
+    pub fn close_player_window(&mut self, key: u64) -> u32 {
+        self.return_player_menu_cursor(key)
+    }
+
     pub fn close_container(&mut self, key: u64) -> Option<crate::containers::OpenMenu> {
         // R03.1: the player menu's cursor is not covered by `self.menus`, so drain it
         // here as well — every disconnect path calls `close_container`.
@@ -7049,6 +7059,134 @@ mod tests {
             inv_after, before,
             "the cursor stack must be returned to the inventory, not stranded"
         );
+    }
+
+    /// R03.1: closing the **player inventory window** (`container_close` with container
+    /// id 0) must return the cursor exactly like a block window does.
+    ///
+    /// The client sends SB 18 `container_close` when the player presses E / Esc.  The
+    /// handler only closes a menu when
+    /// `open_menu(key).map(|m| m.container_id) == Some(container_id)`, and `open_menu`
+    /// reads `self.menus` — which never contains the player menu.  So a window close
+    /// during a drag would leave the cursor stranded where only a disconnect would
+    /// drain it.
+    #[test]
+    fn e299_closing_the_player_window_returns_the_cursor() {
+        use crate::containers::INPUT_PICKUP;
+        let stone = pm_item("stone");
+        let key = 121u64;
+        let mut world = BlockWorld::new(9501);
+        world.join_inventory(key);
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 9));
+
+        // Put a stack on the player-menu cursor.
+        let pick = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+        world.click_player_menu(key, &pick).expect("pickup applies");
+        assert_eq!(
+            world.craft_state(key).carried.count, 9,
+            "precondition: 9 items on the player-menu cursor"
+        );
+        let before = world.inventories.get(&key).unwrap().total_items()
+            + world.craft_state(key).carried.count;
+
+        // The client closes the player inventory window: SB 18 with container id 0.
+        assert_eq!(
+            world.open_menu(key).map(|m| m.container_id),
+            None,
+            "precondition: the player menu is NOT in the block-menu map"
+        );
+        // Drive the real handler logic, not just the helper: this is the exact branch
+        // `connection.rs` takes for a `container_close` whose id is 0.
+        world.close_player_window(key);
+
+        assert_eq!(
+            world.craft_state(key).carried.count, 0,
+            "closing the player window must empty the cursor"
+        );
+        assert_eq!(
+            world.inventories.get(&key).unwrap().total_items(),
+            before,
+            "the cursor stack must be back in the inventory"
+        );
+    }
+
+    /// R03.1: a drag in progress must not survive a window close.  Opening the same
+    /// menu again starts with no drag state, so a later `add`-slot packet cannot feed
+    /// a stale slot list.
+    #[test]
+    fn e299_drag_state_does_not_survive_a_window_close() {
+        use crate::containers::{INPUT_PICKUP, INPUT_QUICK_CRAFT};
+        let stone = pm_item("stone");
+        let key = 122u64;
+        let pos = (13, 64, 13);
+        let mut world = BlockWorld::new(9502);
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        let mut initial = vec![crate::block_entities::ItemStack::EMPTY; 27];
+        initial[0] = crate::block_entities::ItemStack::of(stone, 20);
+        world.block_entities.set_slots(pos, &initial);
+        let cid = world.open_container(key, pos, crate::containers::MenuKind::Chest);
+
+        // Begin a drag: header 0 (start) with kind 0 (even).
+        let start = crate::containers::Click {
+            container_id: cid,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot: 0,
+            button: 0,
+            input: INPUT_QUICK_CRAFT,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        // Pick the stack up first so the drag has a cursor to work with.
+        let pick = crate::containers::Click {
+            container_id: cid,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot: 0,
+            button: 0,
+            input: INPUT_PICKUP,
+            ..start.clone()
+        };
+        world.click_menu(key, &pick).expect("pickup applies");
+        world.click_menu(key, &start).expect("drag start is accepted");
+        assert_eq!(
+            world.open_menu(key).unwrap().quick_craft.status, 1,
+            "precondition: a drag is in progress"
+        );
+
+        // Close the window mid-drag.
+        world.close_container(key);
+        let before = {
+            let chest: u32 = world.block_entities.slots_of(pos).unwrap().iter().map(|s| s.count).sum();
+            let inv: u32 = world.inventories.get(&key).map(|i| i.total_items()).unwrap_or(0);
+            chest + inv
+        };
+
+        // Reopen: the drag must be gone, and a stray add/distribute must not invent
+        // or duplicate anything.
+        let cid2 = world.open_container(key, pos, crate::containers::MenuKind::Chest);
+        assert_eq!(
+            world.open_menu(key).unwrap().quick_craft.status, 0,
+            "a reopened menu must start with no drag in progress"
+        );
+        let stray = crate::containers::Click {
+            container_id: cid2,
+            state_id: world.open_menu(key).unwrap().state_id as u32,
+            slot: 1,
+            button: 1, // "add slot" header with no preceding start
+            input: INPUT_QUICK_CRAFT,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+        world.click_menu(key, &stray);
+        let after = {
+            let chest: u32 = world.block_entities.slots_of(pos).unwrap().iter().map(|s| s.count).sum();
+            let inv: u32 = world.inventories.get(&key).map(|i| i.total_items()).unwrap_or(0);
+            chest + inv
+        };
+        assert_eq!(after, before, "a stray add-slot after a close must not move items");
     }
 
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {

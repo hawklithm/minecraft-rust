@@ -2843,7 +2843,14 @@ async fn configuration_stage(
                 let container_id = payload.first().copied().unwrap_or(0) as u32;
                 let closed = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    if world.open_menu(player_key).map(|m| m.container_id) == Some(container_id) {
+                    // R03.1: container id 0 is the **player inventory** (`InventoryMenu`),
+                    // which is not in `world.menus` — `open_menu` would return `None` and
+                    // the cursor would be stranded until disconnect.  Closing it must
+                    // return the cursor like any other window.
+                    if container_id == crate::inventory::PLAYER_CONTAINER_ID {
+                        world.close_player_window(player_key);
+                        None
+                    } else if world.open_menu(player_key).map(|m| m.container_id) == Some(container_id) {
                         world.close_container(player_key)
                     } else {
                         None
