@@ -1,7 +1,7 @@
 //! Bounded persistent codecs for the modeled thirteen component types.
 //! Registry names belong to the negotiated connection/world, never a global table.
 use crate::value_hash::{self, ReferenceRegistry, RegistryNames};
-use crate::{component_ids::*, EffectDetails, Error, FoodProperties, Patch, PotionContents, Tag, Value};
+use crate::{component_ids::*, Consumable, EffectDetails, Error, FoodProperties, Patch, PotionContents, Tag, Value};
 use std::collections::{BTreeMap, BTreeSet};
 mod types {
     include!("persistent_types.rs");
@@ -66,6 +66,7 @@ fn modeled(id: u32) -> bool {
             | UNBREAKABLE
         | INTANGIBLE_PROJECTILE
         | FOOD
+        | CONSUMABLE
             | CUSTOM_NAME
             | ITEM_NAME
             | LORE
@@ -291,6 +292,13 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
     Ok(match value {
         Value::Int(n) => Tag::Int(*n),
         Value::Unit => Tag::Compound(object()),
+        Value::Consumable(c) => {
+            let mut map = object();
+            map.insert(key("consume_seconds"), Tag::Float(c.consume_seconds_bits));
+            map.insert(key("animation"), Tag::Int(c.animation as i32));
+            map.insert(key("has_consume_particles"), Tag::Byte(c.has_consume_particles as i8));
+            Tag::Compound(map)
+        }
         Value::Food(food) => {
             let mut map = object();
             map.insert(key("nutrition"), Tag::Int(food.nutrition));
@@ -367,6 +375,36 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
         UNBREAKABLE | INTANGIBLE_PROJECTILE => {
             fields(tag)?;
             Value::Unit
+        }
+        CONSUMABLE => {
+            // The native record also has `sound` (registry holder) and
+            // `on_consume_effects` (dispatch list).  They are NOT modelled, so a record
+            // that carries them must be refused rather than silently truncated.
+            let f = fields(tag)?;
+            for required in ["consume_seconds", "animation", "has_consume_particles"] {
+                if !f.contains_key(&key(required)) {
+                    return Err(Error::Invalid);
+                }
+            }
+            if f.contains_key(&key("sound")) || f.contains_key(&key("on_consume_effects")) {
+                return Err(Error::Unsupported(CONSUMABLE));
+            }
+            if f.len() != 3 {
+                return Err(Error::Invalid);
+            }
+            let consume_seconds_bits = match f.get(&key("consume_seconds")) {
+                Some(Tag::Float(bits)) => *bits,
+                _ => return Err(Error::Invalid),
+            };
+            let animation = match f.get(&key("animation")) {
+                Some(Tag::Int(v)) if *v >= 0 => *v as u32,
+                _ => return Err(Error::Invalid),
+            };
+            let has_consume_particles = match f.get(&key("has_consume_particles")) {
+                Some(Tag::Byte(v)) => *v != 0,
+                _ => return Err(Error::Invalid),
+            };
+            Value::Consumable(Consumable { consume_seconds_bits, animation, has_consume_particles })
         }
         FOOD => {
             // Native FoodProperties.DIRECT_CODEC is a record codec, so the persistent

@@ -57,6 +57,37 @@ pub enum Value {
     Color(u32), Firework(FireworkExplosion), ArmorTrim(ArmorTrim),
     /// `FoodProperties`: nutrition, saturation (as f32 bits, so `Eq` holds), canAlwaysEat.
     Food(FoodProperties),
+    /// `Consumable`, restricted to the registry-free fields (see the type docs).
+    Consumable(Consumable),
+}
+
+/// Native `Consumable`, limited to the fields that need no registry.
+///
+/// The native record also carries `Holder<SoundEvent> sound` and
+/// `List<ConsumeEffect> onConsumeEffects`; those need a live registry/dispatch table and
+/// are **not** modelled yet (documented boundary, not a silent drop — the persistent codec
+/// refuses a record that carries them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Consumable {
+    /// `consumeSeconds` as IEEE-754 bits (Value derives Eq).
+    pub consume_seconds_bits: u32,
+    /// `ItemUseAnimation` ordinal (0 none, 1 eat, 2 drink, ...).
+    pub animation: u32,
+    pub has_consume_particles: bool,
+}
+
+impl Consumable {
+    /// `Consumable.DEFAULT_CONSUME_SECONDS` = 1.6f, animation EAT (1), particles on.
+    pub fn food_default() -> Self {
+        Self { consume_seconds_bits: 1.6f32.to_bits(), animation: 1, has_consume_particles: true }
+    }
+    pub fn consume_seconds(&self) -> f32 {
+        f32::from_bits(self.consume_seconds_bits)
+    }
+    /// `Mth.ceil(seconds * 20)` — the item-use duration in ticks.
+    pub fn use_ticks(&self) -> i32 {
+        (self.consume_seconds() * 20.0).ceil() as i32
+    }
 }
 
 /// Native `FoodProperties` (26.3): `(nutrition, saturation, canAlwaysEat)`.
@@ -252,6 +283,19 @@ impl<'a> Cursor<'a> {
                     let can_always_eat = self.u8()? != 0;
                     Value::Food(FoodProperties::new(nutrition, saturation, can_always_eat))
                 }
+                // Only the registry-free prefix of the native record is read here; a
+                // component carrying a sound holder or consume effects is rejected by the
+                // persistent codec, so it never reaches this arm through storage.
+                CONSUMABLE => {
+                    let seconds = self.f32()?;
+                    let animation = self.varint()?;
+                    let particles = self.u8()? != 0;
+                    Value::Consumable(Consumable {
+                        consume_seconds_bits: seconds.to_bits(),
+                        animation,
+                        has_consume_particles: particles,
+                    })
+                }
                 CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -415,6 +459,11 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 varint(out, food.nutrition as u32);
                 out.extend(food.saturation_bits.to_be_bytes());
                 out.push(food.can_always_eat as u8);
+            },
+            Value::Consumable(c) => {
+                out.extend(c.consume_seconds_bits.to_be_bytes());
+                varint(out, c.animation);
+                out.push(c.has_consume_particles as u8);
             },
             Value::Firework(firework) => {
                 varint(out, firework.shape);
@@ -647,5 +696,61 @@ mod tests {
         let other = FoodProperties::new(6, 0.6, false);
         let h3 = value_hash::hash(FOOD, &Value::Food(other), &ctx).expect("hashable");
         assert_ne!(h1, h3, "canAlwaysEat must affect the hash");
+    }
+
+    /// R04.4.1: `CONSUMABLE` (id 24) modelled for its registry-free fields.
+    ///
+    /// Native (javap, local 26.3 jar): the record is
+    /// `(float consumeSeconds, ItemUseAnimation, Holder<SoundEvent>, boolean
+    /// hasConsumeParticles, List<ConsumeEffect>)` and `DEFAULT_CONSUME_SECONDS = 1.6f`.
+    /// The sound holder and effect list need a live registry, so they are an explicit
+    /// boundary: this models the consume duration and the particle flag, and the
+    /// persistent codec REFUSES a record that carries the unmodelled fields.
+    #[test]
+    fn consumable_component_round_trips_and_refuses_unmodelled_fields() {
+        use crate::persistent::{decode_patch, encode_patch};
+        use crate::component_ids::CONSUMABLE;
+
+        let ctx = crate::registry_context::RegistryContext::default();
+        let c = Consumable::food_default();
+        assert_eq!(c.consume_seconds(), 1.6, "native default is 1.6 seconds");
+        assert_eq!(c.use_ticks(), 32, "ceil(1.6 * 20) = 32 ticks");
+
+        let mut patch = Patch::default();
+        patch.set(CONSUMABLE, Value::Consumable(c));
+
+        // --- wire: added=1, removed=0, id 24, FLOAT, VAR_INT animation, BOOL particles.
+        let mut wire = Vec::new();
+        write_patch(&mut wire, &patch);
+        let mut expected = vec![1u8, 0, 24];
+        expected.extend(1.6f32.to_bits().to_be_bytes());
+        expected.push(1); // animation EAT
+        expected.push(1); // has_consume_particles
+        assert_eq!(wire, expected, "CONSUMABLE wire prefix is FLOAT, VAR_INT, BOOL");
+        let back = Cursor::new(&wire, 0).patch().expect("wire round trip");
+        assert_eq!(back.added_value(CONSUMABLE), Some(&Value::Consumable(c)));
+
+        // --- persistent round trip.
+        let tag = encode_patch(&patch, &ctx).expect("must persist");
+        let decoded = decode_patch(&tag, &ctx).expect("must decode");
+        assert_eq!(decoded.added_value(CONSUMABLE), Some(&Value::Consumable(c)));
+
+        // --- a record carrying an unmodelled field must be REFUSED, not truncated.
+        let mut with_sound = match &tag {
+            Tag::Compound(map) => map.clone(),
+            _ => unreachable!(),
+        };
+        let key: Vec<u16> = "minecraft:consumable".encode_utf16().collect();
+        let mut inner = match with_sound.get(&key) {
+            Some(Tag::Compound(m)) => m.clone(),
+            _ => unreachable!(),
+        };
+        inner.insert("sound".encode_utf16().collect(), Tag::Int(1));
+        with_sound.insert(key, Tag::Compound(inner));
+        let refused = decode_patch(&Tag::Compound(with_sound), &ctx);
+        assert!(
+            refused.is_err(),
+            "a Consumable carrying the unmodelled sound holder must be refused"
+        );
     }
 }

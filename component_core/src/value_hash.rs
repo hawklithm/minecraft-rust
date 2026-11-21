@@ -106,6 +106,11 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
         (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(ops::map(&[])),
         // FoodProperties: nutrition int, saturation float (hashed by its bits so the
         // hash is stable across platforms), canAlwaysEat bool.
+        (CONSUMABLE, Value::Consumable(c)) => Ok(ops::list(&[
+            ops::int(c.consume_seconds_bits as i32),
+            ops::int(c.animation as i32),
+            ops::int(c.has_consume_particles as i32),
+        ])),
         (FOOD, Value::Food(food)) => Ok(ops::list(&[
             ops::int(food.nutrition),
             ops::int(food.saturation_bits as i32),
@@ -168,7 +173,7 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

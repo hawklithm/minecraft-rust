@@ -165,6 +165,18 @@ pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
     true
 }
 
+/// R04.4.1: the item-use duration in ticks for a stack that is being consumed.
+///
+/// Native: `Consumable.ticks()` = `Mth.ceil(consumeSeconds * 20)`, defaulting to
+/// `DEFAULT_CONSUME_SECONDS = 1.6f` (32 ticks).  A stack with a CONSUMABLE patch reports
+/// its own value.  Falls back to the food default when the component is absent.
+pub fn consume_ticks(stack: &crate::inventory::Stack) -> i32 {
+    match stack.effective_value(component_core::component_ids::CONSUMABLE) {
+        Some(component_core::Value::Consumable(c)) => c.use_ticks().max(1),
+        _ => component_core::Consumable::food_default().use_ticks(),
+    }
+}
+
 /// R04.4.1: `eat` honouring a per-stack `FOOD` component (id 23).
 ///
 /// `FoodProperties` is a data component, so a stack that carries one overrides the
@@ -277,6 +289,56 @@ pub fn swim_exhaustion(horizontal_distance: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: a per-stack `CONSUMABLE` patch changes the reported consume duration.
+    ///
+    /// This closes the loop on E311's recorded gap ("eating is instantaneous because
+    /// CONSUMABLE is not modelled"): the duration is now observable per stack.  It is
+    /// still NOT enforced by a multi-tick use state, which this server has no runtime for.
+    #[test]
+    fn e313_consumable_component_changes_the_reported_consume_duration() {
+        use component_core::{Consumable, Patch, Value};
+        use component_core::component_ids::CONSUMABLE;
+
+        let apple = crate::items::item_registry().id_of("apple").expect("apple") as u32;
+
+        // No component: the native default (1.6s -> 32 ticks).
+        let plain = crate::inventory::Stack::of(apple, 1);
+        assert_eq!(consume_ticks(&plain), 32, "native default is 32 ticks");
+
+        // A patch with a shorter duration must be reported.
+        let quick = Consumable {
+            consume_seconds_bits: 0.5f32.to_bits(),
+            animation: 1,
+            has_consume_particles: true,
+        };
+        assert_eq!(quick.use_ticks(), 10, "ceil(0.5 * 20) = 10");
+        let mut patch = Patch::default();
+        patch.set(CONSUMABLE, Value::Consumable(quick));
+        let fast = crate::inventory::Stack::with_patch(apple, 1, patch);
+        assert_eq!(
+            consume_ticks(&fast),
+            10,
+            "the CONSUMABLE component must override the default duration"
+        );
+
+        // A longer one too, so the test cannot pass on a constant.
+        let slow = Consumable {
+            consume_seconds_bits: 3.2f32.to_bits(),
+            animation: 2,
+            has_consume_particles: false,
+        };
+        assert_eq!(slow.use_ticks(), 64, "ceil(3.2 * 20) = 64");
+        let mut patch2 = Patch::default();
+        patch2.set(CONSUMABLE, Value::Consumable(slow));
+        let slow_stack = crate::inventory::Stack::with_patch(apple, 1, patch2);
+        assert_eq!(consume_ticks(&slow_stack), 64, "a longer duration is also honoured");
+        assert_ne!(
+            consume_ticks(&fast),
+            consume_ticks(&slow_stack),
+            "the duration must actually vary with the component"
+        );
+    }
+
     /// R04.4.1: a per-stack `FOOD` component must actually affect eating.
     ///
     /// This is the "real consumer" half of modelling the component: the codec test in
