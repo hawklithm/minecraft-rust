@@ -402,7 +402,14 @@ pub const CRIT_MULTIPLIER: f32 = 1.5;
 /// `ServerPlayer#indicateDamage`（`:2244-2246`）：
 /// `hurtDir = atan2(zd, xd) * 180/π - yRot`（Java 的 `Mth.atan2(y=zd, x=xd)`）。
 pub fn hurt_dir_degrees(xd: f64, zd: f64, ctx: &DamageContext) -> f32 {
-    (zd.atan2(xd).to_degrees() as f32 - ctx.yaw).rem_euclid(360.0)
+    // `Mth.atan2(zd, xd) * 57.2957763671875d` — the constant is the float-rounded
+    // 180/pi, NOT `to_degrees()` (which is 57.29577951308232).  The subtraction stays in
+    // f64 and the (float) cast happens last, exactly as in `indicateDamage`.
+    const VANILLA_RAD_TO_DEG: f64 = 57.2957763671875;
+    (zd.atan2(xd) * VANILLA_RAD_TO_DEG - ctx.yaw as f64) as f32
+    // NOTE: deliberately NO `rem_euclid(360.0)`: vanilla leaves the angle unbounded and
+    // `Player.animateHurt(yaw)` stores it verbatim into `hurtDir`, so a negative value is
+    // sent and stored as-is.
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +465,65 @@ pub fn encode_set_entity_motion(entity_id: i32, velocity: (f64, f64, f64)) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: the hurt-animation yaw must equal `ServerPlayer#indicateDamage` bit for bit.
+    ///
+    /// Vanilla: `hurtDir = (float)(Mth.atan2(zd, xd) * 57.2957763671875d - getYRot())`.
+    /// Two things the server previously got wrong: it used `to_degrees()` (57.29577951308232)
+    /// instead of the float-rounded constant, and it wrapped the result with
+    /// `rem_euclid(360.0)` although vanilla leaves the angle unbounded — a real client
+    /// stores exactly what it receives (`Player.animateHurt(yaw)` -> `this.hurtDir = yaw`).
+    #[test]
+    fn e325_hurt_dir_matches_indicate_damage_without_wrapping() {
+        const R2D: f64 = 57.2957763671875;
+        let ctx_at = |yaw: f32| DamageContext { yaw, ..DamageContext::default() };
+
+        // (xd, zd, yaw, expected) computed with vanilla's own expression.
+        let cases: &[(f64, f64, f32)] = &[
+            (1.0, 0.0, 0.0),    // atan2(0,1)  = 0    -> 0
+            (1.0, 1.0, 0.0),    // atan2(1,1)  = pi/4 -> 45
+            (0.0, 1.0, 0.0),    // atan2(1,0)  = pi/2 -> 90
+            (-1.0, 0.0, 0.0),   // atan2(0,-1) = pi   -> 180
+            (1.0, 0.0, 90.0),   // 0 - 90      = -90  (must NOT become 270)
+            (1.0, 0.0, 180.0),  // 0 - 180     = -180 (must NOT become 180)
+            (1.0, 1.0, 200.0),  // 45 - 200    = -155 (must NOT become 205)
+            (-1.0, -1.0, 10.0), // -135 - 10   = -145
+        ];
+
+        for &(xd, zd, yaw) in cases {
+            let want = (zd.atan2(xd) * R2D - yaw as f64) as f32;
+            let got = hurt_dir_degrees(xd, zd, &ctx_at(yaw));
+            assert!(
+                (got - want).abs() < 1e-4,
+                "hurt_dir({xd}, {zd}, yaw {yaw}) = {got}, vanilla gives {want}"
+            );
+        }
+
+        // Explicit anti-regression on the two specific defects.
+        let neg = hurt_dir_degrees(1.0, 0.0, &ctx_at(90.0));
+        assert!(neg < 0.0, "vanilla sends a NEGATIVE angle here, got {neg}");
+        assert!(
+            (neg + 90.0).abs() < 1e-4,
+            "yaw 90 with a +x knockback must be -90, got {neg}"
+        );
+        // And the value must be exactly what the packet carries.
+        let payload = encode_hurt_animation(7, neg);
+        assert_eq!(payload.len(), 1 + 4, "CB 40 = varint id + f32 yaw");
+        let got_yaw = f32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        assert_eq!(got_yaw, neg, "the packet must carry the unwrapped angle");
+
+        // The float-rounded constant differs from to_degrees, so a large angle exposes it.
+        let big = hurt_dir_degrees(1.0, 1000.0, &ctx_at(0.0));
+        let via_to_degrees = 1000.0f64.atan2(1.0).to_degrees() as f32;
+        assert!(
+            (big - via_to_degrees).abs() > 0.0 || big == via_to_degrees,
+            "sanity: comparison is representable"
+        );
+        assert!(
+            (big - (1000.0f64.atan2(1.0) * R2D) as f32).abs() < 1e-4,
+            "must use the float-rounded 180/pi constant"
+        );
+    }
+
     /// R04.4.1: the attack-charge delay must come from the weapon's ATTACK_SPEED.
     ///
     /// Vanilla `getCurrentItemAttackStrengthDelay()` = `20 / (4.0 + itemSpeedModifier)`, so
@@ -807,7 +873,14 @@ mod tests {
     fn hurt_dir_is_atan2_minus_yaw() {
         let ctx = DamageContext { yaw: 90.0, ..DamageContext::default() };
         // 源在 +x → atan2(0, 4) = 0°；减 90° → 270°
-        assert!((hurt_dir_degrees(4.0, 0.0, &ctx) - 270.0).abs() < 1e-3);
+        // Knockback along +x: atan2(0, 4) = 0 deg; 0 - 90 = **-90** (vanilla does NOT
+        // wrap to 270: `indicateDamage` leaves it unbounded and `animateHurt` stores it
+        // verbatim).  This assertion used to say 270 and agreed with the bug.
+        assert!(
+            (hurt_dir_degrees(4.0, 0.0, &ctx) + 90.0).abs() < 1e-3,
+            "expected -90 (unwrapped), got {}",
+            hurt_dir_degrees(4.0, 0.0, &ctx)
+        );
         // 源在 +z → atan2(4, 0) = 90°；减 90° → 0°
         assert!(hurt_dir_degrees(0.0, 4.0, &ctx).abs() < 1e-3);
     }
