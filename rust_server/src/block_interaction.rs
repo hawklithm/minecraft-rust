@@ -6808,6 +6808,143 @@ mod tests {
     }
 
     #[test]
+    /// R02.1: two players on the SAME chest.  Conservation must hold across both
+    /// players' inventories and cursors plus the shared container, and one
+    /// player's click must never silently overwrite the other's committed change.
+    #[test]
+    fn e286_two_players_sharing_a_chest_conserve_items_and_do_not_clobber() {
+        let mut world = BlockWorld::new(9411);
+        let pos = (9, 64, 9);
+        let (a, b) = (101u64, 102u64);
+        world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
+        let mut initial = vec![crate::block_entities::ItemStack::EMPTY; 27];
+        initial[0] = crate::block_entities::ItemStack::of(5, 20); // chest slot 0
+        initial[1] = crate::block_entities::ItemStack::of(6, 8); // chest slot 1
+        world.block_entities.set_slots(pos, &initial);
+
+        // Both players open the same chest: distinct window ids, one BE.
+        let cid_a = world.open_container(a, pos, crate::containers::MenuKind::Chest);
+        let cid_b = world.open_container(b, pos, crate::containers::MenuKind::Chest);
+        assert_ne!(cid_a, cid_b, "each window has its own container id");
+
+        let total = |world: &BlockWorld| -> u32 {
+            let chest: u32 = world
+                .block_entities
+                .slots_of(pos)
+                .unwrap()
+                .iter()
+                .map(|s| s.count)
+                .sum();
+            let carried: u32 = [a, b]
+                .iter()
+                .filter_map(|k| world.open_menu(*k))
+                .map(|m| m.carried.count)
+                .sum();
+            let inv: u32 = [a, b]
+                .iter()
+                .map(|k| world.inventories.get(k).map(|i| i.total_items()).unwrap_or(0))
+                .sum();
+            chest + carried + inv
+        };
+        let before = total(&world);
+        assert_eq!(before, 28, "20 + 8 in the chest, nothing elsewhere");
+
+        let click = |cid: u32, state: u32, slot: i16| crate::containers::Click {
+            container_id: cid,
+            state_id: state,
+            slot,
+            button: 0,
+            input: crate::containers::INPUT_PICKUP,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        };
+
+        // --- A picks up chest slot 0 (20 items) into A's cursor.
+        let state_a0 = world.open_menu(a).unwrap().state_id as u32;
+        let res = world.click_menu(a, &click(cid_a, state_a0, 0)).expect("A applies");
+        assert!(matches!(res, crate::containers::MenuClickResult::Applied { .. }));
+        assert_eq!(world.open_menu(a).unwrap().carried, crate::inventory::Stack::of(5, 20));
+        assert_eq!(world.block_entities.slots_of(pos).unwrap()[0], crate::block_entities::ItemStack::EMPTY);
+        assert_eq!(total(&world), before, "A's pickup conserves");
+
+        // --- B, who has not clicked yet, now picks up chest slot 1.
+        //     B's own state id is still the one it was given at open time, which is
+        //     unchanged because A's click never touched B's menu.
+        let state_b0 = world.open_menu(b).unwrap().state_id as u32;
+        let res = world.click_menu(b, &click(cid_b, state_b0, 1)).expect("B applies");
+        assert!(
+            matches!(res, crate::containers::MenuClickResult::Applied { full_resync: false, .. }),
+            "B's own state id is current, so no resync is needed"
+        );
+        assert_eq!(world.open_menu(b).unwrap().carried, crate::inventory::Stack::of(6, 8));
+        assert_eq!(total(&world), before, "B's pickup conserves too");
+
+        // --- Neither player's cursor leaked into the other's menu.
+        assert_eq!(world.open_menu(a).unwrap().carried, crate::inventory::Stack::of(5, 20));
+        assert_eq!(world.open_menu(b).unwrap().carried, crate::inventory::Stack::of(6, 8));
+
+        // --- A now puts its 20 back into the now-empty slot 0.  B's committed
+        //     change (slot 1 emptied) must survive: the shared BE is the single
+        //     source of truth, not a per-player snapshot.
+        let state_a1 = world.open_menu(a).unwrap().state_id as u32;
+        let res = world.click_menu(a, &click(cid_a, state_a1, 0)).expect("A places back");
+        assert!(matches!(res, crate::containers::MenuClickResult::Applied { .. }));
+        let chest = world.block_entities.slots_of(pos).unwrap();
+        assert_eq!(chest[0], crate::block_entities::ItemStack::of(5, 20), "A put 20 back");
+        assert_eq!(
+            chest[1],
+            crate::block_entities::ItemStack::EMPTY,
+            "B's committed empty slot 1 must not be clobbered by A's later click"
+        );
+        assert!(world.open_menu(a).unwrap().carried.is_empty());
+        assert_eq!(total(&world), before, "the full exchange conserves");
+
+        // --- A stale state id from A (its own id moved on) still applies and asks
+        //     for a resync, and still conserves.
+        let res = world.click_menu(a, &click(cid_a, state_a0, 1)).expect("applies");
+        assert!(
+            matches!(res, crate::containers::MenuClickResult::Applied { full_resync: true, .. }),
+            "a stale id must request a full resync"
+        );
+        assert_eq!(total(&world), before, "a stale click still conserves");
+
+        // --- A wrong container id is a resync, not a write.
+        let res = world.click_menu(a, &click(cid_b, 0, 0)).expect("resync");
+        assert!(matches!(res, crate::containers::MenuClickResult::ResyncRequired));
+        assert_eq!(total(&world), before, "a wrong-window click cannot move items");
+    }
+
+    /// R02.1: a wrong `container_id` through the player-menu path is rejected
+    /// before any mutation (the unit-level `judge_menu_click` case already exists;
+    /// this proves the end-to-end entry point behaves the same).
+    #[test]
+    fn e286_wrong_container_click_cannot_touch_the_player_menu() {
+        use crate::containers::INPUT_PICKUP;
+        let stone = pm_item("stone");
+        let mut world = BlockWorld::new(9412);
+        let key = 103;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 4));
+
+        // Wrong window id: `click_player_menu` returns None and nothing moves.
+        let mut c = pm_click(&world, key, 36, 0, INPUT_PICKUP);
+        c.container_id = crate::inventory::PLAYER_CONTAINER_ID + 7;
+        assert!(
+            world.click_player_menu(key, &c).is_none(),
+            "a click for another window must be dropped"
+        );
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0),
+            crate::inventory::Stack::of(stone, 4),
+            "the authoritative hotbar slot is untouched"
+        );
+        assert!(
+            world.craft_state(key).carried.is_empty(),
+            "the authoritative cursor is untouched"
+        );
+    }
+
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
         let mut world = BlockWorld::new(166);
         let key = 77;
