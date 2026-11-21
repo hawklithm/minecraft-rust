@@ -35,6 +35,19 @@ def raster_explicit(texture, quads, lighting="side"):
     return raster_explicit_textured([(texture, quad) for quad in quads], lighting)
 
 
+def _require_cutout(alpha):
+    """Reject a sampled texel the native cutout path would blend rather than cut.
+
+    `assets/minecraft/shaders/core/position_tex.fsh` (local 26.3) discards only
+    `color.a == 0.0` and otherwise writes the texel unchanged, so the entity
+    cutout render type used by the skull specials is a pure 0/255 test.  A
+    partially transparent sampled texel would need the native blend/sort path,
+    which this CPU cache cannot claim.
+    """
+    if alpha not in (0, 255):
+        raise Unsupported("translucent explicit quad texture requires native blend/sort path")
+
+
 def raster_explicit_textured(textured_quads, lighting="side"):
     """Raster explicit GUI quads with a per-quad opaque/cutout source texture.
 
@@ -53,8 +66,6 @@ def raster_explicit_textured(textured_quads, lighting="side"):
         raw = np.asarray(texture)
         if raw.ndim != 3 or raw.shape[2] != 4 or not raw.shape[0] or not raw.shape[1]:
             raise Unsupported("invalid explicit quad texture")
-        if np.any((raw[:, :, 3] != 0) & (raw[:, :, 3] != 255)):
-            raise Unsupported("translucent explicit quad texture requires native blend/sort path")
         points = np.asarray(quad["gui_position"], dtype=np.float64)
         uv = np.asarray(quad["uv"], dtype=np.float64)
         normal = np.asarray(quad["gui_normal"], dtype=np.float64)
@@ -90,6 +101,7 @@ def raster_explicit_textured(textured_quads, lighting="side"):
                     color = raw[ty, tx]
                     if color[3] == 0:
                         continue
+                    _require_cutout(int(color[3]))
                     pixels[y, x, :3] = np.rint(color[:3].astype(float) * light).clip(0, 255).astype(np.uint8)
                     pixels[y, x, 3] = 255
                     depth[y, x] = z
