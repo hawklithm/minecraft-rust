@@ -340,11 +340,56 @@ pub fn attack_damage(item_path: Option<&str>) -> f32 {
     }
 }
 
+/// `Player#getCurrentItemAttackStrengthDelay()` in **ticks**:
+/// `(1.0 / ATTACK_SPEED) * 20.0`, where `ATTACK_SPEED = 4.0 + item speedBaseline`
+/// (`Attributes.DEFAULT_ATTACK_SPEED = 4.0`, and the item modifier is `ADD_VALUE`).
+///
+/// The baselines come from `Items.java` (e.g. swords `-2.4`, diamond axe `-3.0`,
+/// wooden/stone/copper axe `-3.2`..`-3.2`, pickaxes `-2.8`, shovels `-3.0`, hoes
+/// `-3.0`/`-2.0`/`-1.0`/`-4.0`).  A bare hand has no modifier, so 20.0 ticks.
+pub fn attack_delay_ticks(item_path: Option<&str>) -> f32 {
+    let speed_baseline = match item_path {
+        // swords: -2.4 -> 1.6 attacks/s -> 12.5 ticks
+        Some("wooden_sword" | "stone_sword" | "copper_sword" | "iron_sword"
+             | "golden_sword" | "diamond_sword" | "netherite_sword") => -2.4,
+        // axes: wood/stone/copper -3.2, iron -3.1, gold/diamond/netherite -3.0
+        Some("wooden_axe" | "stone_axe" | "copper_axe") => -3.2,
+        Some("iron_axe") => -3.1,
+        Some("golden_axe" | "diamond_axe" | "netherite_axe") => -3.0,
+        // pickaxes: -2.8 -> 1.2 attacks/s -> 16.67 ticks
+        Some("wooden_pickaxe" | "stone_pickaxe" | "copper_pickaxe" | "iron_pickaxe"
+             | "golden_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe") => -2.8,
+        // shovels: -3.0 -> 1.0 attacks/s -> 20 ticks
+        Some("wooden_shovel" | "stone_shovel" | "copper_shovel" | "iron_shovel"
+             | "golden_shovel" | "diamond_shovel" | "netherite_shovel") => -3.0,
+        // hoes (Items.java): wooden/golden -3.0, stone/copper -2.0, iron -1.0,
+        // diamond/netherite 0.0
+        Some("wooden_hoe" | "golden_hoe") => -3.0,
+        Some("stone_hoe" | "copper_hoe") => -2.0,
+        Some("iron_hoe") => -1.0,
+        Some("diamond_hoe" | "netherite_hoe") => 0.0,
+        _ => 0.0,
+    };
+    let attack_speed = 4.0 + speed_baseline;
+    if attack_speed <= 0.0 {
+        return 20.0;
+    }
+    20.0 / attack_speed
+}
+
 /// `Player#getAttackStrengthScale`：`clamp((ticks + 0.5) / delay, 0, 1)`；
 /// 伤害系数 `0.2 + s² × 0.8`（`Player.java:1125-1126`）。
 pub fn attack_strength_scale(ticks: u32, delay: u32) -> f32 {
-    let delay = delay.max(1) as f32;
-    (((ticks as f32) + 0.5) / delay).clamp(0.0, 1.0)
+    attack_strength_scale_f32(ticks as f32, delay.max(1) as f32)
+}
+
+/// As [`attack_strength_scale`], but with a fractional delay.
+///
+/// `getCurrentItemAttackStrengthDelay()` is `20 / attackSpeed`, which is 12.5 ticks for a
+/// sword - not an integer - so the divisor must stay fractional to match vanilla.
+pub fn attack_strength_scale_f32(ticks: f32, delay: f32) -> f32 {
+    let delay = if delay > 0.0 { delay } else { 1.0 };
+    ((ticks + 0.5) / delay).clamp(0.0, 1.0)
 }
 
 pub fn attack_damage_scale(scale: f32) -> f32 {
@@ -413,6 +458,71 @@ pub fn encode_set_entity_motion(entity_id: i32, velocity: (f64, f64, f64)) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: the attack-charge delay must come from the weapon's ATTACK_SPEED.
+    ///
+    /// Vanilla `getCurrentItemAttackStrengthDelay()` = `20 / (4.0 + itemSpeedModifier)`, so
+    /// a sword charges in 12.5 ticks and an axe in 20-25.  The old code used a single
+    /// 20-tick delay for every weapon, making swords charge 60% too slowly.
+    #[test]
+    fn e321_attack_delay_follows_the_weapon_attack_speed() {
+        // swords: -2.4 -> 1.6 aps -> 12.5 ticks
+        for sword in ["wooden_sword", "stone_sword", "copper_sword", "iron_sword",
+                      "golden_sword", "diamond_sword", "netherite_sword"] {
+            assert!(
+                (attack_delay_ticks(Some(sword)) - 12.5).abs() < 1e-4,
+                "{sword} must charge in 12.5 ticks, got {}",
+                attack_delay_ticks(Some(sword))
+            );
+        }
+        // pickaxes: -2.8 -> 1.2 aps -> 16.667 ticks
+        assert!((attack_delay_ticks(Some("diamond_pickaxe")) - 20.0 / 1.2).abs() < 1e-4);
+        // shovels: -3.0 -> 1.0 aps -> 20 ticks
+        assert!((attack_delay_ticks(Some("iron_shovel")) - 20.0).abs() < 1e-4);
+        // axes vary by material: wood/stone/copper -3.2 (25), iron -3.1 (22.22),
+        // gold/diamond/netherite -3.0 (20)
+        assert!((attack_delay_ticks(Some("wooden_axe")) - 25.0).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("iron_axe")) - 20.0 / 0.9).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("diamond_axe")) - 20.0).abs() < 1e-4);
+        // hoes: wooden/golden -3.0 (20), stone/copper -2.0 (10), iron -1.0 (6.667),
+        // diamond/netherite 0.0 (5)
+        assert!((attack_delay_ticks(Some("wooden_hoe")) - 20.0).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("stone_hoe")) - 10.0).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("iron_hoe")) - 20.0 / 3.0).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("diamond_hoe")) - 5.0).abs() < 1e-4);
+        // Bare hand / unknown: no ATTACK_SPEED modifier, so the attribute keeps its
+        // default 4.0 and the delay is 20/4.0 = 5 ticks.  (My first version asserted 20 -
+        // that was wrong: a bare hand charges FASTEST, which is why unarmed attacks feel
+        // quick.)  The old hard-coded 20 made bare hands five times too slow.
+        assert!((attack_delay_ticks(None) - 5.0).abs() < 1e-4);
+        assert!((attack_delay_ticks(Some("dirt")) - 5.0).abs() < 1e-4);
+        assert!(
+            attack_delay_ticks(None) < attack_delay_ticks(Some("diamond_sword")),
+            "a bare hand charges faster than any weapon"
+        );
+
+        // The delays must actually differ across weapon families - that is what the old
+        // single-constant code could not express.
+        assert!(attack_delay_ticks(Some("diamond_sword"))
+                < attack_delay_ticks(Some("diamond_axe")));
+        assert!(attack_delay_ticks(Some("diamond_axe"))
+                < attack_delay_ticks(Some("wooden_axe")));
+    }
+
+    /// The fractional-delay scale must saturate at exactly one full delay.
+    #[test]
+    fn e321_scale_saturates_at_one_full_delay() {
+        // A sword: 12.5 ticks of charge.
+        assert_eq!(attack_strength_scale_f32(0.0, 12.5), 0.04); // (0 + 0.5) / 12.5
+        assert!((attack_strength_scale_f32(12.5, 12.5) - 1.0).abs() < 1e-6);
+        assert_eq!(attack_strength_scale_f32(999.0, 12.5), 1.0, "clamped at 1");
+        // Just below full charge stays below 1.
+        assert!(attack_strength_scale_f32(11.5, 12.5) < 1.0);
+        // The damage curve is 0.2 + s^2 * 0.8 (Player#baseDamageScaleFactor).
+        assert!((attack_damage_scale(0.0) - 0.2).abs() < 1e-6);
+        assert!((attack_damage_scale(1.0) - 1.0).abs() < 1e-6);
+        assert!((attack_damage_scale(0.5) - 0.4).abs() < 1e-6);
+    }
+
     /// R04.4.1: `attack_damage` must equal vanilla's total melee damage.
     ///
     /// Vanilla computes the main-hand ATTACK_DAMAGE modifier as

@@ -2720,12 +2720,30 @@ impl BlockWorld {
         Some(MobHit { outcome, died: true, pos, path, drops })
     }
 
-    /// E86 (M3-2): player attack strength scale (0.2 ..= 1.0).
+    /// E86 (M3-2) / R04.4.1: player attack strength scale (0.2 ..= 1.0).
+    ///
+    /// The charge time is `Player#getCurrentItemAttackStrengthDelay()` =
+    /// `20 / (4.0 + itemAttackSpeedModifier)`, so it depends on the held weapon: a sword
+    /// needs 12.5 ticks, an axe 20-25, a pickaxe ~16.7.  The previous code used a single
+    /// 20-tick delay for everything, which made swords charge 60% too slowly.
     pub fn attack_scale(&self, key: u64) -> f32 {
-        // No entry means the player has not swung this session yet
-        // (vanilla is full strength 20 ticks after join).
-        let ticks = self.attack_ticks.get(&key).copied().unwrap_or(ATTACK_DELAY);
-        crate::damage::attack_damage_scale(crate::damage::attack_strength_scale(ticks, ATTACK_DELAY))
+        let held = self.held_item_name(key);
+        let delay = crate::damage::attack_delay_ticks(held);
+        // No entry means the player has not swung since joining; vanilla is then at full
+        // strength once a full delay has elapsed.
+        let ticks = self.attack_ticks.get(&key).copied().unwrap_or(delay.ceil() as u32);
+        crate::damage::attack_damage_scale(crate::damage::attack_strength_scale_f32(
+            ticks as f32,
+            delay,
+        ))
+    }
+
+    /// The selected hotbar item's registry name, if any.
+    fn held_item_name(&self, key: u64) -> Option<&'static str> {
+        let inv = self.inventories.get(&key)?;
+        let stack = inv.slot(inv.selected());
+        let id = stack.item? as usize;
+        crate::items::item_registry().name_of(id)
     }
 
     pub fn reset_attack_ticks(&mut self, key: u64) {
