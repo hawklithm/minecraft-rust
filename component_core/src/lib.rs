@@ -54,6 +54,7 @@ pub enum Value {
     Int(i32), Unit, Rarity(u32), CustomData(Tag), Component(Tag),
     Lore(Vec<Tag>), Enchantments(BTreeMap<u32, u32>),
     Potion(PotionContents),
+    Color(u32), Firework(FireworkExplosion),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +67,15 @@ pub struct EffectDetails {
 pub struct PotionContents {
     pub potion: Option<u32>, pub color: Option<u32>,
     pub effects: Vec<(u32, EffectDetails)>, pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FireworkExplosion {
+    pub shape: u32,
+    pub colors: Vec<u32>,
+    pub fade_colors: Vec<u32>,
+    pub trail: bool,
+    pub twinkle: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -248,6 +258,18 @@ impl<'a> Cursor<'a> {
                     } else { None };
                     Value::Potion(PotionContents { potion, color, effects, name })
                 },
+                DYED_COLOR => Value::Color(self.i32()? as u32),
+                FIREWORK_EXPLOSION => {
+                    let shape = self.varint()?;
+                    let read_colors = |cursor: &mut Self| -> Result<Vec<u32>, Error> {
+                        let count = cursor.varint()?;
+                        if count > 256 || count as usize > cursor.remaining() / 4 { return Err(Error::Limit); }
+                        (0..count).map(|_| cursor.i32().map(|value| value as u32)).collect()
+                    };
+                    let colors = read_colors(self)?;
+                    let fade_colors = read_colors(self)?;
+                    Value::Firework(FireworkExplosion { shape, colors, fade_colors, trail: self.boolean()?, twinkle: self.boolean()? })
+                },
                 _ => return Err(Error::Unsupported(id)),
             };
             patch.added.insert(id, Arc::new(value));
@@ -354,6 +376,15 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 for (id,details) in &p.effects { varint(out,*id); write_details(out,details); }
                 out.push(p.name.is_some() as u8);
                 if let Some(name) = &p.name { varint(out,name.len() as u32); out.extend(name.as_bytes()); }
+            },
+            Value::Color(color) => out.extend(color.to_be_bytes()),
+            Value::Firework(firework) => {
+                varint(out, firework.shape);
+                for colors in [&firework.colors, &firework.fade_colors] {
+                    varint(out, colors.len() as u32);
+                    for color in colors { out.extend(color.to_be_bytes()); }
+                }
+                out.extend([firework.trail as u8, firework.twinkle as u8]);
             },
         }
     }

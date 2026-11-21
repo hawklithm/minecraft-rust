@@ -32,6 +32,10 @@ struct Entry {
 enum Tint {
     #[serde(rename = "potion")]
     Potion { default: u32 },
+    #[serde(rename = "dye")]
+    Dye { default: u32 },
+    #[serde(rename = "firework")]
+    Firework { default: u32 },
 }
 
 #[derive(Deserialize)]
@@ -131,8 +135,13 @@ impl ItemIcons {
         let mut colors = [0xffff_ffff; 5];
         if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_TINTED") {
             for (index, source) in entry.tints.iter().enumerate() {
-                if let Some(Tint::Potion { default }) = source {
-                    let Some(color) = super::item_tints::potion_color(stack, *default) else {
+                if let Some(source) = source {
+                    let color = match source {
+                        Tint::Potion { default } => super::item_tints::potion_color(stack, *default),
+                        Tint::Dye { default } => Some(super::item_tints::dye_color(stack, *default)),
+                        Tint::Firework { default } => Some(super::item_tints::firework_color(stack, *default)),
+                    };
+                    let Some(color) = color else {
                         return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
                     };
                     colors[index] = color;
@@ -226,8 +235,14 @@ mod tests {
         std::sync::Arc::make_mut(&mut stack.patch).set(53,component_core::Value::Potion(component_core::PotionContents{potion:None,color:Some(0x0100ff00),effects:Vec::new(),name:None}));
         assert_eq!(&icons.stack_icon(&stack).1[..2],&[0xff00ff00,0xffffffff]);
         std::sync::Arc::make_mut(&mut stack.patch).remove(53);assert_eq!(icons.stack_icon(&stack).1[0],0xff123456);
+        value["items"][1]["tints"]=serde_json::json!([{"type":"dye","default":0xff112233_u32},{"type":"firework","default":0xff445566_u32}]);
+        let icons=decode(&value,pixels.clone()).unwrap();let mut stack=crate::inventory::Stack::of(1,1);
+        assert_eq!(&icons.stack_icon(&stack).1[..2],&[0xff112233,0xff445566]);
+        std::sync::Arc::make_mut(&mut stack.patch).set(47,component_core::Value::Color(0x00123456));
+        std::sync::Arc::make_mut(&mut stack.patch).set(70,component_core::Value::Firework(component_core::FireworkExplosion{shape:0,colors:vec![0xff0000,0x0000ff],fade_colors:Vec::new(),trail:false,twinkle:false}));
+        assert_eq!(&icons.stack_icon(&stack).1[..2],&[0xff123456,0xff7f007f]);
         assert_eq!(icons.icon(1),icons.icon(999),"id-only access must not draw an uncolored runtime recipe");
-        for recipes in [serde_json::json!([]),serde_json::json!([null,null]),serde_json::json!([{"type":"potion","default":0}]),serde_json::json!([{"type":"dye","default":0},null]),serde_json::json!([{"type":"potion","default":0,"guessed":true},null])] {
+        for recipes in [serde_json::json!([]),serde_json::json!([null,null]),serde_json::json!([{"type":"potion","default":0}]),serde_json::json!([{"type":"firework","default":0}]),serde_json::json!([{"type":"potion","default":0,"guessed":true},null])] {
             let mut bad=value.clone();bad["items"][1]["tints"]=recipes;assert!(decode(&bad,pixels.clone()).is_err());
         }
         value["schema"]=2.into();assert!(decode(&value,pixels).is_err());

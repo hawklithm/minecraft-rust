@@ -72,6 +72,8 @@ fn modeled(id: u32) -> bool {
             | REPAIR_COST
             | STORED_ENCHANTMENTS
             | POTION_CONTENTS
+            | DYED_COLOR
+            | FIREWORK_EXPLOSION
     )
 }
 fn reference(
@@ -328,6 +330,17 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
             }
             Tag::Compound(map)
         }
+        Value::Color(color) => Tag::Int(*color as i32),
+        Value::Firework(value) => {
+            let mut map = object();
+            let shape = ["small_ball", "large_ball", "star", "creeper", "burst"].get(value.shape as usize).ok_or(Error::Invalid)?;
+            put(&mut map, "shape", Tag::literal(*shape));
+            if !value.colors.is_empty() { put(&mut map, "colors", Tag::list(value.colors.iter().map(|color| Tag::Int(*color as i32)).collect())); }
+            if !value.fade_colors.is_empty() { put(&mut map, "fade_colors", Tag::list(value.fade_colors.iter().map(|color| Tag::Int(*color as i32)).collect())); }
+            if value.trail { put(&mut map, "has_trail", Tag::Byte(1)); }
+            if value.twinkle { put(&mut map, "has_twinkle", Tag::Byte(1)); }
+            Tag::Compound(map)
+        }
     })
 }
 fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value, Error> {
@@ -423,6 +436,18 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
                 effects,
                 name,
             })
+        }
+        DYED_COLOR => Value::Color(number(tag)? as u32),
+        FIREWORK_EXPLOSION => {
+            let map = fields(tag)?;
+            let shape_name = text(get(map, "shape").ok_or(Error::Invalid)?)?;
+            let shape = ["small_ball", "large_ball", "star", "creeper", "burst"].iter().position(|name| *name == shape_name).ok_or(Error::Invalid)? as u32;
+            let colors = |name| -> Result<Vec<u32>, Error> {
+                let Some(Tag::List(_, values)) = get(map, name) else { return Ok(Vec::new()) };
+                if values.len() > 256 { return Err(Error::Limit); }
+                values.iter().map(|value| number(value).map(|value| value as u32)).collect()
+            };
+            Value::Firework(crate::FireworkExplosion { shape, colors: colors("colors")?, fade_colors: colors("fade_colors")?, trail: boolean(map, "has_trail", false)?, twinkle: boolean(map, "has_twinkle", false)? })
         }
         _ => return Err(Error::Unsupported(id)),
     };

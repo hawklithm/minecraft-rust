@@ -1,4 +1,4 @@
-"""Admit generated potion tint recipes; retain runtime colors as stack inputs."""
+"""Admit direct generated runtime tint recipes; retain stack colors as inputs."""
 from item_icon_errors import Unsupported
 from item_icon_tints import static_tints,tinted_generated_layers
 
@@ -12,13 +12,15 @@ def generated_runtime_layers(pack,definition):
     colors=[];recipes=[]
     for source in sources:
         if not isinstance(source,dict):raise Unsupported('runtime tint source must be an object')
-        if source.get('type')=='minecraft:potion':
+        kind=source.get('type')
+        if kind in ('minecraft:potion','minecraft:dye','minecraft:firework'):
             fallback=source.get('default')
             if type(fallback)is not int or not -(1<<31)<=fallback<(1<<31):
-                raise Unsupported('potion tint default must be a native signed integer')
-            colors.append(0xffffffff);recipes.append({'type':'potion','default':fallback&0xffffffff})
-        else:
+                raise Unsupported('runtime tint default must be a native signed integer')
+            colors.append(0xffffffff);recipes.append({'type':kind.split(':',1)[1],'default':fallback&0xffffffff})
+        elif kind=='minecraft:constant':
             colors.extend(static_tints(pack,[source]));recipes.append(None)
+        else:raise Unsupported('unsupported runtime tint source '+str(kind))
     if not any(recipes):raise Unsupported('no supported runtime tint source')
     # Reuse all static generated geometry/transform/texture validation without
     # baking the dynamic default into the sprite. Retain per-layer tint index.

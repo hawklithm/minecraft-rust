@@ -42,6 +42,20 @@ fn cases() -> Vec<serde_json::Value> {
     serde_json::from_str(include_str!("fixtures/persistent_components_26_3.json")).unwrap()
 }
 #[test]
+fn native_dye_and_firework_patches_round_trip_through_persistent_values() {
+    let rows:serde_json::Value=serde_json::from_str(include_str!("data/native_dye_firework_tints_26_3.json")).unwrap();
+    let context=context();
+    for row in rows["items"].as_array().unwrap() {
+        let wire=hex::decode(row["patch"].as_str().unwrap()).unwrap();
+        let mut cursor=Cursor::new(&wire,0);let patch=cursor.patch().unwrap();assert_eq!(cursor.remaining(),0);
+        let tag=persistent::encode_patch(&patch,&context).unwrap_or_else(|e|panic!("{} encode: {e:?}",row["name"]));
+        let decoded=persistent::decode_patch(&tag,&context).unwrap_or_else(|e|panic!("{} decode: {e:?}",row["name"]));
+        assert_eq!(decoded,patch,"{}",row["name"]);
+        let mut rewritten=Vec::new();component_core::write_patch(&mut rewritten,&decoded);
+        assert_eq!(rewritten,wire,"{}",row["name"]);
+    }
+}
+#[test]
 fn official24_persistent_decode_equals_native_wire_patch() {
     let context = context();
     for row in cases() {

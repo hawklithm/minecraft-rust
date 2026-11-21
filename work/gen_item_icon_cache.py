@@ -220,7 +220,7 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                         status, layers = pack.static_layers(definition)
                     except Unsupported:
                         node = definition.get("model", {})
-                        if node.get("type") != "minecraft:model" or not any(isinstance(source, dict) and source.get("type") == "minecraft:potion" for source in node.get("tints", [])):
+                        if node.get("type") != "minecraft:model" or not any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
                             raise
                         from item_icon_runtime_tints import generated_runtime_layers
                         layers, entry["tints"] = generated_runtime_layers(pack, definition)

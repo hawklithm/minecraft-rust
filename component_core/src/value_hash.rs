@@ -145,7 +145,18 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS, _) => Err(Error::Invalid),
+        (DYED_COLOR, Value::Color(value)) => Ok(ops::int(*value as i32)),
+        (FIREWORK_EXPLOSION, Value::Firework(value)) => {
+            if value.colors.len() > 256 || value.fade_colors.len() > 256 { return Err(Error::Limit); }
+            let shape = ["small_ball", "large_ball", "star", "creeper", "burst"].get(value.shape as usize).ok_or(Error::Invalid)?;
+            let mut fields = vec![field("shape", text(shape))];
+            if !value.colors.is_empty() { fields.push(field("colors", ops::list(&value.colors.iter().map(|color| ops::int(*color as i32)).collect::<Vec<_>>()))); }
+            if !value.fade_colors.is_empty() { fields.push(field("fade_colors", ops::list(&value.fade_colors.iter().map(|color| ops::int(*color as i32)).collect::<Vec<_>>()))); }
+            if value.trail { fields.push(field("has_trail", ops::boolean(true))); }
+            if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
+            Ok(ops::map(&fields))
+        }
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

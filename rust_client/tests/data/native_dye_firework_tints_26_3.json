@@ -1,0 +1,88 @@
+{
+  "items": [
+    {
+      "name": "leather_horse_armor_default",
+      "item": 1411,
+      "default": 4288701760,
+      "argb": 4288701760,
+      "patch": "0000"
+    },
+    {
+      "name": "leather_horse_armor_color0",
+      "item": 1411,
+      "default": 4288701760,
+      "argb": 4278190080,
+      "patch": "01002f00000000"
+    },
+    {
+      "name": "leather_horse_armor_color1193046",
+      "item": 1411,
+      "default": 4288701760,
+      "argb": 4279383126,
+      "patch": "01002f00123456"
+    },
+    {
+      "name": "leather_horse_armor_color4278190080",
+      "item": 1411,
+      "default": 4288701760,
+      "argb": 4278190080,
+      "patch": "01002fff000000"
+    },
+    {
+      "name": "leather_horse_armor_color4294967295",
+      "item": 1411,
+      "default": 4288701760,
+      "argb": 4294967295,
+      "patch": "01002fffffffff"
+    },
+    {
+      "name": "firework_star_default",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4287269514,
+      "patch": "0000"
+    },
+    {
+      "name": "firework_star_color0",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4278190080,
+      "patch": "010046000100000000000000"
+    },
+    {
+      "name": "firework_star_color1193046",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4279383126,
+      "patch": "010046000100123456000000"
+    },
+    {
+      "name": "firework_star_color4278190080",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4278190080,
+      "patch": "0100460001ff000000000000"
+    },
+    {
+      "name": "firework_star_color4294967295",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4294967295,
+      "patch": "0100460001ffffffff000000"
+    },
+    {
+      "name": "firework_star_average_rgb",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4283782485,
+      "patch": "010046020300ff00000000ff00000000ff01000000010101"
+    },
+    {
+      "name": "firework_star_empty_component",
+      "item": 1394,
+      "default": 4287269514,
+      "argb": 4287269514,
+      "patch": "0100460000000000"
+    }
+  ]
+}
