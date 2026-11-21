@@ -31,6 +31,17 @@ _CUBES = (
     )),
 )
 _NORMALS = np.asarray(((0, -1, 0), (0, 1, 0), (-1, 0, 0), (0, 0, -1), (1, 0, 0), (0, 0, 1)), dtype=np.float32)
+_CHEST_CUBES = (
+    ((0, 0, 0), (1, 0, 1), (15, 10, 15), (
+        ((.4375,.296875),(.21875,.296875),(.21875,.515625),(.4375,.515625)),((.65625,.515625),(.4375,.515625),(.4375,.296875),(.65625,.296875)),((.21875,.515625),(0,.515625),(0,.671875),(.21875,.671875)),((.4375,.515625),(.21875,.515625),(.21875,.671875),(.4375,.671875)),((.65625,.515625),(.4375,.515625),(.4375,.671875),(.65625,.671875)),((.875,.515625),(.65625,.515625),(.65625,.671875),(.875,.671875)),
+    )),
+    ((0, 9, 1), (1, 0, 0), (15, 5, 14), (
+        ((.4375,0),(.21875,0),(.21875,.21875),(.4375,.21875)),((.65625,.21875),(.4375,.21875),(.4375,0),(.65625,0)),((.21875,.21875),(0,.21875),(0,.296875),(.21875,.296875)),((.4375,.21875),(.21875,.21875),(.21875,.296875),(.4375,.296875)),((.65625,.21875),(.4375,.21875),(.4375,.296875),(.65625,.296875)),((.875,.21875),(.65625,.21875),(.65625,.296875),(.875,.296875)),
+    )),
+    ((0, 9, 1), (7, -2, 14), (9, 2, 15), (
+        ((.046875,0),(.015625,0),(.015625,.015625),(.046875,.015625)),((.078125,.015625),(.046875,.015625),(.046875,0),(.078125,0)),((.015625,.015625),(0,.015625),(0,.078125),(.015625,.078125)),((.046875,.015625),(.015625,.015625),(.015625,.078125),(.046875,.078125)),((.0625,.015625),(.046875,.015625),(.046875,.078125),(.0625,.078125)),((.09375,.015625),(.0625,.015625),(.0625,.078125),(.09375,.078125)),
+    )),
+)
 _EXPECTED_TRANSFORM = {
     "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
     "scale": [0.9995, 0.9995, 0.9995], "translation": [0.5, 1.4995, 0.5],
@@ -82,3 +93,42 @@ def shulker_special_layers(pack, definition):
             quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
                           "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
     return [("special_shulker:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
+
+
+def copper_chest_special_layers(pack, definition):
+    """Return static closed single-chest layers for the eight copper roots."""
+    node = definition.get("model")
+    if definition.get("oversized_in_gui", False) or not isinstance(node, dict) or set(node) != {"type", "base", "model"} or node.get("type") != "minecraft:special":
+        raise Unsupported("copper chest special requires exact root wrapper")
+    special = node["model"]
+    permitted = {"minecraft:copper", "minecraft:copper_exposed", "minecraft:copper_weathered", "minecraft:copper_oxidized"}
+    if not isinstance(special, dict) or set(special) != {"type", "texture"} or special.get("type") != "minecraft:chest" or special.get("texture") not in permitted:
+        raise Unsupported("unsupported chest special renderer")
+    base = node["base"]
+    if not isinstance(base, str) or not base.startswith("minecraft:item/") or not base.endswith("copper_chest"):
+        raise Unsupported("invalid copper chest special base model")
+    model = pack.model(base)
+    texture = special["texture"]
+    _, image = pack.texture("minecraft:entity/chest/" + texture.removeprefix("minecraft:"), {})
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    quads = []
+    for origin, low, high, face_uvs in _CHEST_CUBES:
+        low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
+        for direction, normal, uv in zip(DIRECTIONS, _NORMALS, face_uvs):
+            raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
+            position = raw / np.float32(16)
+            quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                          "gui_normal": transform_normal(normal_matrix, normal, trusted)})
+    return [("special_copper_chest:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
+
+
+def static_special_layers(pack, definition):
+    """Dispatch only the two native special renderers with static GUI poses."""
+    node = definition.get("model")
+    special = node.get("model") if isinstance(node, dict) else None
+    renderer = special.get("type") if isinstance(special, dict) else None
+    if renderer == "minecraft:shulker_box":
+        return shulker_special_layers(pack, definition)
+    if renderer == "minecraft:chest":
+        return copper_chest_special_layers(pack, definition)
+    raise Unsupported("unsupported special renderer")

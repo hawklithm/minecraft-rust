@@ -205,8 +205,8 @@ class Pack:
         if definition.get("oversized_in_gui", False):
             raise Unsupported("oversized item requires direct GUI renderer")
         if definition.get("model", {}).get("type") == "minecraft:special":
-            from item_icon_specials import shulker_special_layers
-            return "CUBOID_STATIC", shulker_special_layers(self, definition)
+            from item_icon_specials import static_special_layers
+            return "CUBOID_STATIC", static_special_layers(self, definition)
         from item_icon_poses import flatten_gui_models, is_identity_pose, translated_generated_layers
         from item_icon_tints import static_tints, tinted_generated_layers
         parts = [(node, translation, self.model(node["model"]), static_tints(self, node.get("tints", []))) for node, translation in flatten_gui_models(definition.get("model", {}))]
