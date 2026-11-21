@@ -64,6 +64,7 @@ fn modeled(id: u32) -> bool {
             | MAX_DAMAGE
             | DAMAGE
             | UNBREAKABLE
+        | INTANGIBLE_PROJECTILE
             | CUSTOM_NAME
             | ITEM_NAME
             | LORE
@@ -355,7 +356,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
 fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value, Error> {
     let value = match id {
         MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => Value::Int(number(tag)?),
-        UNBREAKABLE => {
+        UNBREAKABLE | INTANGIBLE_PROJECTILE => {
             fields(tag)?;
             Value::Unit
         }

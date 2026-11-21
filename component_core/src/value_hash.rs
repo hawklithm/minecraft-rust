@@ -103,7 +103,7 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
         (MAX_STACK_SIZE, Value::Int(value)) if (1..=99).contains(value) => Ok(ops::int(*value)),
         (MAX_DAMAGE, Value::Int(value)) if *value > 0 => Ok(ops::int(*value)),
         (DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => Ok(ops::int(*value)),
-        (UNBREAKABLE, Value::Unit) => Ok(ops::map(&[])),
+        (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(ops::map(&[])),
         (RARITY, Value::Rarity(value)) if *value <= 3 => Ok(text(["common", "uncommon", "rare", "epic"][*value as usize])),
         (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => ops::nbt(tag),
         (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => {
@@ -161,7 +161,7 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

@@ -223,7 +223,7 @@ impl<'a> Cursor<'a> {
                 CUSTOM_DATA => { let tag = self.nbt()?; if tag.kind() != 10 { return Err(Error::Invalid); } Value::CustomData(tag) },
                 MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
                     if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
-                UNBREAKABLE => Value::Unit,
+                UNBREAKABLE | INTANGIBLE_PROJECTILE => Value::Unit,
                 CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -493,5 +493,74 @@ mod tests {
             encode_patch(&bogus_removal, &ctx).is_err(),
             "an unregistered removal must not encode"
         );
+    }
+
+    /// R04.4.1: `INTANGIBLE_PROJECTILE` (id 22) modelled end to end.
+    ///
+    /// Native contract: `DataComponents.INTANGIBLE_PROJECTILE` is a
+    /// `DataComponentType<Unit>` (confirmed by `javap` against the local 26.3 server
+    /// jar), exactly like `UNBREAKABLE` — so its wire payload is **empty**, its
+    /// persistent form is an empty compound, and its hash contribution is the empty map.
+    /// This test pins all four representations and the removal path.
+    #[test]
+    fn intangible_projectile_is_modelled_across_wire_persistent_hash_and_checked_output() {
+        use crate::persistent::{decode_patch, encode_patch};
+        use crate::value_hash;
+        use crate::component_ids::INTANGIBLE_PROJECTILE as ID;
+
+        let ctx = crate::registry_context::RegistryContext::default();
+        let mut patch = Patch::default();
+        patch.set(ID, Value::Unit);
+
+        // --- wire: added=1, removed=0, component=22, and NO payload bytes.
+        let mut wire = Vec::new();
+        write_patch(&mut wire, &patch);
+        assert_eq!(
+            wire,
+            vec![1, 0, 22],
+            "a Unit component contributes an id and nothing else on the wire"
+        );
+        let back = Cursor::new(&wire, 0).patch().expect("wire round trip");
+        assert_eq!(back.added_value(ID), Some(&Value::Unit));
+        assert_eq!(Cursor::new(&wire, 0).patch().unwrap().removed.len(), 0);
+
+        // --- persistent: an empty compound under minecraft:intangible_projectile.
+        let tag = encode_patch(&patch, &ctx).expect("must persist");
+        let Some(Tag::Compound(map)) = Some(&tag) else { panic!() };
+        let key: Vec<u16> = "minecraft:intangible_projectile".encode_utf16().collect();
+        let Some(Tag::Compound(inner)) = map.get(&key) else {
+            panic!("persistent form must be an empty compound, got {tag:?}")
+        };
+        assert!(inner.is_empty(), "a Unit component persists as an empty compound");
+        let decoded = decode_patch(&tag, &ctx).expect("must decode");
+        assert_eq!(decoded.added_value(ID), Some(&Value::Unit));
+
+        // --- hash: Unit contributes the empty map, and must be hashable.
+        assert_eq!(
+            value_hash::hash(ID, &Value::Unit, &ctx),
+            Ok(value_hash::hash(crate::component_ids::UNBREAKABLE, &Value::Unit, &ctx).unwrap()),
+            "INTANGIBLE_PROJECTILE and UNBREAKABLE are both Unit and hash identically"
+        );
+
+        // --- checked output accepts it, and rejects a wrong-valued form.
+        let stack = WireStack { item: Some(1), count: 1, patch: patch.clone() };
+        let mut out = Vec::new();
+        write_stack_checked(&mut out, &stack, 2).expect("checked output accepts the Unit patch");
+
+        let mut wrong = Patch::default();
+        wrong.set(ID, Value::Int(1));
+        let mut out2 = Vec::new();
+        assert!(
+            write_stack_checked(&mut out2, &WireStack { item: Some(1), count: 1, patch: wrong }, 2)
+                .is_err(),
+            "a non-Unit value for a Unit component must be refused"
+        );
+
+        // --- removal round-trips through the persistent codec.
+        let mut rm = Patch::default();
+        rm.remove(ID);
+        let rm_tag = encode_patch(&rm, &ctx).expect("removal must encode");
+        let rm_back = decode_patch(&rm_tag, &ctx).expect("removal must decode");
+        assert!(rm_back.removed.contains(&ID));
     }
 }
