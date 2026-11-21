@@ -123,21 +123,59 @@ class Pack:
             value = value.get("sprite")
         return canonical(value), force_translucent
 
+    def animation(self, path: str, image: Image.Image):
+        """Parse the bounded vanilla sprite-animation contract without guessing frames."""
+        metadata_path = path + ".mcmeta"
+        if metadata_path not in self.archive.namelist():
+            return None
+        metadata = self.json(metadata_path)
+        animation = metadata.get("animation")
+        if animation is None:
+            return None
+        if not isinstance(animation, dict):
+            raise Unsupported("invalid sprite animation metadata")
+        width = animation.get("width", image.width)
+        height = animation.get("height", image.width)
+        if not isinstance(width, int) or not isinstance(height, int) or not 1 <= width <= 512 or not 1 <= height <= 512 or image.width != width or image.height % height:
+            raise Unsupported("invalid animated sprite frame dimensions")
+        available = image.height // height
+        if not 1 <= available <= 256:
+            raise Unsupported("animated sprite frame count exceeds bound")
+        default_time = animation.get("frametime", 1)
+        if not isinstance(default_time, int) or not 1 <= default_time <= 12000:
+            raise Unsupported("invalid animated sprite frame time")
+        raw_frames = animation.get("frames", list(range(available)))
+        if not isinstance(raw_frames, list) or not raw_frames or len(raw_frames) > 512:
+            raise Unsupported("invalid animated sprite frame list")
+        frames = []
+        for frame in raw_frames:
+            if isinstance(frame, int):
+                index, duration = frame, default_time
+            elif isinstance(frame, dict) and set(frame) <= {"index", "time"}:
+                index, duration = frame.get("index"), frame.get("time", default_time)
+            else:
+                raise Unsupported("invalid animated sprite frame")
+            if not isinstance(index, int) or not isinstance(duration, int) or not 0 <= index < available or not 1 <= duration <= 12000:
+                raise Unsupported("animated sprite frame outside bounds")
+            frames.append((index, duration))
+        interpolate = animation.get("interpolate", False)
+        if not isinstance(interpolate, bool):
+            raise Unsupported("invalid animated sprite interpolation")
+        return {"width": width, "height": height, "frames": frames, "interpolate": interpolate}
+
     def texture(self, value: str, textures: dict, allow_nonsquare: bool = False) -> tuple[str, Image.Image]:
         value, force_translucent = self.material(value, textures)
         if force_translucent:
             raise Unsupported("forced translucent sprite requires native blend/sort path")
         path = resource(value, "textures", ".png")
-        if path + ".mcmeta" in self.archive.namelist():
-            metadata = self.json(path + ".mcmeta")
-            if "animation" in metadata:
-                raise Unsupported("animated sprite requires tick-aware frame selection")
         try:
             raw = self.read(path)
             with Image.open(io.BytesIO(raw)) as image:
                 rgba = image.convert("RGBA")
         except Unsupported:
             rgba = self.paletted_trim_sprite(value, path)
+        if self.animation(path, rgba) is not None:
+            raise Unsupported("animated sprite requires tick-aware frame selection")
         if not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512:
             raise Unsupported("sprite dimensions exceed bound")
         if not allow_nonsquare and rgba.width != rgba.height:
