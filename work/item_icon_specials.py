@@ -81,11 +81,11 @@ _COPPER_GOLEM_CUBES = (
     ((0, -5, 0), (-4, 0, -2), (0, 5, 2), 0, 27, 0.0),
     ((0, -5, 0), (-4, -6, -3), (4, 0, 3), 0, 15, 0.0),
     ((0, -11, 0), (-4, -5, -5), (4, 0, 5), 0, 0, .015),
-    ((0, -11, 0), (-1, -2, -6), (1, 1, -4), 55, 0, 0.0),
+    ((0, -11, 0), (-1, -2, -6), (1, 1, -4), 56, 0, 0.0),
     ((0, -11, 0), (-1, -9, -1), (1, -5, 1), 37, 8, -.015),
     ((0, -11, 0), (-2, -13, -2), (2, -9, 2), 37, 0, -.015),
-    ((-4, -11, 0), (-3, -1, -2), (0, 9, 2), 29, 16, 0.0),
-    ((4, -11, 0), (0, -1, -2), (3, 9, 2), 43, 16, 0.0),
+    ((-4, -11, 0), (-3, -1, -2), (0, 9, 2), 36, 16, 0.0),
+    ((4, -11, 0), (0, -1, -2), (3, 9, 2), 50, 16, 0.0),
 )
 _EXPECTED_COPPER_GOLEM_STATUE_TRANSFORM = {
     "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
@@ -124,6 +124,29 @@ _EXPECTED_TRANSFORM = {
     "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
     "scale": [0.9995, 0.9995, 0.9995], "translation": [0.5, 1.4995, 0.5],
 }
+# The banner item JSON sets no `attachment`, and BannerSpecialRenderer's codec
+# defaults it to AttachmentType.GROUND, so only the standing models are used.
+_EXPECTED_BANNER_TRANSFORM = {
+    "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [0.6666667, -0.6666667, -0.6666667], "translation": [0.5, 0.0, 0.5],
+}
+# Baked from NativeBannerGeometryOracle: (part, part offset, min, max, tex_u, tex_v).
+# `ground_banner` emits pole+bar, `ground_flag` emits the flag; all at 64x64.
+_BANNER_CUBES = (
+    ("bar", (0, 0, 0), (-10, -44, -1), (10, -42, 1), 0, 42),
+    ("pole", (0, 0, 0), (-1, -42, -1), (1, 0, 1), 44, 0),
+    ("flag", (0, -44, 0), (-10, 0, -2), (10, 40, -1), 0, 0),
+)
+# DyeColor.getTextureDiffuseColor, recorded by NativeDyeColorOracle.  This is the
+# exact ARGB multiplier submitPatternLayer passes for the flag pattern base.
+BANNER_DYE_COLORS = {
+    "white": 0xFFF9FFFE, "orange": 0xFFF9801D, "magenta": 0xFFC74EBD,
+    "light_blue": 0xFF3AB3DA, "yellow": 0xFFFED83D, "lime": 0xFF80C71F,
+    "pink": 0xFFF38BAA, "gray": 0xFF474F52, "light_gray": 0xFF9D9D97,
+    "cyan": 0xFF169C9C, "purple": 0xFF8932B8, "blue": 0xFF3C44AA,
+    "brown": 0xFF835432, "green": 0xFF5E7C16, "red": 0xFFB02E26,
+    "black": 0xFF1D1D21,
+}
 
 
 def _same_vector(actual, expected):
@@ -131,19 +154,42 @@ def _same_vector(actual, expected):
 
 
 def _modelpart_cube_quads(low, high, tex_u, tex_v, texture_size, mirror=False):
-    """Yield ModelPart.Cube's native polygon positions, UVs and normals."""
+    """Yield ModelPart.Cube's native polygon positions, UVs and normals.
+
+    The unwrap is taken from the shipped `ModelPart$Cube` constructor bytecode.
+    It builds these u stops (slots 27..32) and v stops (33..35):
+
+        u0=u  u1=u+dz  u2=u+dz+dx  u3=u+dz+2dx  u4=u+dz+dx+dz  u5=u4+dx
+        v0=v  v1=v+dz  v2=v+dz+dy
+
+    and passes these (uLow, vLow) pairs to `ModelPart$Polygon`, in the Polygon
+    order down, up, west, north, east, south:
+
+        down  u1..u2, v0..v1      up    u2..u3, v0..v1
+        west  u0..u1, v1..v2      north u1..u2, v1..v2
+        east  u2..u4, v1..v2      south u4..u5, v1..v2
+
+    `u3` and `u5` advance by `dx`, not `dy`.  The difference is invisible only
+    when `dx == dy`, which is why the banner and copper-golem cubes exposed a
+    wrong older formula here.
+    """
     low, high = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32)
     dx, dy, dz = high - low
-    u = np.asarray((tex_u, tex_u + dz, tex_u + dz + dx, tex_u + dz + dx + dz,
-                    tex_u + dz + dx + dz + dy), dtype=np.float32)
+    u0 = tex_u
+    u1 = u0 + dz
+    u2 = u1 + dx
+    u3 = u2 + dx
+    u4 = u2 + dz
+    u5 = u4 + dx
+    u = np.asarray((u0, u1, u2, u3, u4, u5), dtype=np.float32)
     v = np.asarray((tex_v, tex_v + dz, tex_v + dz + dy), dtype=np.float32)
     face_uvs = (
         ((u[1], v[0]), (u[2], v[0]), (u[2], v[1]), (u[1], v[1])),
         ((u[2], v[1]), (u[3], v[1]), (u[3], v[0]), (u[2], v[0])),
         ((u[0], v[1]), (u[1], v[1]), (u[1], v[2]), (u[0], v[2])),
         ((u[1], v[1]), (u[2], v[1]), (u[2], v[2]), (u[1], v[2])),
-        ((u[2], v[1]), (u[3], v[1]), (u[3], v[2]), (u[2], v[2])),
-        ((u[3], v[1]), (u[4], v[1]), (u[4], v[2]), (u[3], v[2])),
+        ((u[2], v[1]), (u[4], v[1]), (u[4], v[2]), (u[2], v[2])),
+        ((u[4], v[1]), (u[5], v[1]), (u[5], v[2]), (u[4], v[2])),
     )
     width, height = texture_size
     for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
@@ -379,6 +425,86 @@ def copper_golem_statue_special_layers(pack, definition):
              raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
+def banner_special_layers(pack, definition):
+    """Bake the exact no-BANNER_PATTERNS GUI banner the native special submits.
+
+    Native contract, all read from the local 26.3 client jar:
+
+    * ``BannerSpecialRenderer$Unbaked``'s codec takes ``color`` (required) and
+      ``attachment`` defaulting to ``AttachmentType.GROUND``; the item JSON never
+      sets ``attachment``, so GROUND (the standing model) is the only branch here.
+    * ``BannerSpecialRenderer.extractArgument`` reads component 74
+      (``BANNER_PATTERNS``); ``submit`` substitutes ``BannerPatternLayers.EMPTY``
+      when that is null, so a plain banner draws zero pattern layers.
+    * ``BannerRenderer.submitBanner`` submits ``BannerModel`` (``pole`` + ``bar``)
+      with ``Sheets.BANNER_BASE``, then ``BannerFlagModel`` (``flag``) with the
+      same sheet, then ``submitPatterns`` -> ``submitPatternLayer`` with
+      ``Sheets.BANNER_PATTERN_BASE`` tinted by
+      ``DyeColor.getTextureDiffuseColor``.
+
+    ``entity/banner/banner_base.png`` carries the pole and bar pixels but its flag
+    region is fully opaque light grey, while ``entity/banner/base.png`` carries
+    the flag pixels and leaves the pole/bar region fully transparent.  Even with
+    an empty pattern list ``submitPatterns`` calls ``submitPatternLayer`` once for
+    ``BANNER_PATTERN_BASE`` tinted by the dye colour, and that layer covers the
+    opaque grey ``BANNER_BASE`` flag.  So the visible GUI result is exactly
+    pole/bar + dye-tinted flag, which this adapter bakes into one sprite.
+
+    The colour is fixed by the *item model JSON*, not by a data component, so each
+    root's tint is known at generation time.  Pre-multiplying the flag sprite by
+    the recorded dye colour is equivalent to the native `submitModel` colour
+    argument because the flag is an opaque cutout drawn over the grey base.
+    """
+    node = definition.get("model")
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) != {"type", "base", "model", "transformation"}
+            or node.get("type") != "minecraft:special"
+            or node.get("base") != "minecraft:item/template_banner"):
+        raise Unsupported("banner special requires exact native root wrapper")
+    special = node["model"]
+    if (not isinstance(special, dict) or set(special) != {"type", "color"}
+            or special.get("type") != "minecraft:banner"
+            or special.get("color") not in BANNER_DYE_COLORS):
+        raise Unsupported("unsupported banner special color")
+    transform = node["transformation"]
+    if (not isinstance(transform, dict) or set(transform) != set(_EXPECTED_BANNER_TRANSFORM)
+            or not all(_same_vector(transform[field], expected)
+                       for field, expected in _EXPECTED_BANNER_TRANSFORM.items())):
+        raise Unsupported("banner special transformation differs from native model")
+    model = pack.model(node["base"])
+    _, pole_bar_image = pack.texture("minecraft:entity/banner/banner_base", {})
+    _, flag_image = pack.texture("minecraft:entity/banner/base", {})
+    color = special["color"]
+    argb = BANNER_DYE_COLORS[color]
+    tint = np.asarray(((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF), dtype=np.float64) / 255.0
+    pole_bar_pixels = np.asarray(pole_bar_image, dtype=np.uint8)
+    flag_pixels = np.asarray(flag_image, dtype=np.float64).copy()
+    flag_pixels[:, :, :3] = np.rint(flag_pixels[:, :, :3] * tint).clip(0, 255)
+    flag_pixels = flag_pixels.astype(np.uint8)
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    textured = []
+    for name, offset, low, high, tex_u, tex_v in _BANNER_CUBES:
+        # ground_banner emits pole+bar at the root; ground_flag's flag part sits at
+        # offset (0,-44,0).  Both bake at 64x64 and then take the select-root
+        # special transform T(.5,0,.5) * S(.6666667,-.6666667,-.6666667).
+        source = flag_pixels if name == "flag" else pole_bar_pixels
+        part_offset = np.asarray(offset, dtype=np.float32)
+        for raw, uv, normal in _modelpart_cube_quads(low, high, tex_u, tex_v, (64, 64)):
+            position = (raw + part_offset) / np.float32(16)
+            position[:, 0] *= np.float32(.6666667)
+            position[:, 1] *= np.float32(-.6666667)
+            position[:, 2] *= np.float32(-.6666667)
+            position += np.asarray((.5, 0, .5), dtype=np.float32)
+            local_normal = normal * np.asarray((.6666667, -.6666667, -.6666667), dtype=np.float32)
+            textured.append((source, {
+                "gui_position": [transform_position(matrix, point) for point in position],
+                "uv": uv,
+                "gui_normal": transform_normal(normal_matrix, local_normal, trusted)}))
+    if not textured:
+        raise Unsupported("banner special geometry is incomplete")
+    return [("special_banner:" + color, raster_explicit_textured(textured, model.get("gui_light", "side")))]
+
+
 def _deformed_modelpart_cube_quads(low, high, tex_u, tex_v, texture_size, deformation):
     """Preserve ModelPart's nominal UV unwrap while expanding its box bounds."""
     low = np.asarray(low, dtype=np.float32)
@@ -463,4 +589,6 @@ def static_special_layers(pack, definition):
         return copper_golem_statue_special_layers(pack, definition)
     if renderer == "minecraft:decorated_pot":
         return decorated_pot_special_layers(pack, definition)
+    if renderer == "minecraft:banner":
+        return banner_special_layers(pack, definition)
     raise Unsupported("unsupported special renderer")
