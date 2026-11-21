@@ -123,7 +123,7 @@ class Pack:
             value = value.get("sprite")
         return canonical(value), force_translucent
 
-    def texture(self, value: str, textures: dict) -> tuple[str, Image.Image]:
+    def texture(self, value: str, textures: dict, allow_nonsquare: bool = False) -> tuple[str, Image.Image]:
         value, force_translucent = self.material(value, textures)
         if force_translucent:
             raise Unsupported("forced translucent sprite requires native blend/sort path")
@@ -140,7 +140,7 @@ class Pack:
             rgba = self.paletted_trim_sprite(value, path)
         if not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512:
             raise Unsupported("sprite dimensions exceed bound")
-        if rgba.width != rgba.height:
+        if not allow_nonsquare and rgba.width != rgba.height:
             raise Unsupported("non-square generated sprite requires explicit frame geometry")
         return path, rgba
 

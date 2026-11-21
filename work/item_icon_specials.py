@@ -35,6 +35,20 @@ _NORMALS = np.asarray(((0, -1, 0), (0, 1, 0), (-1, 0, 0), (0, 0, -1), (1, 0, 0),
 # baked-model direction order imported above.  Keep its vertices, UVs and
 # normals paired while converting the recorded entity geometry.
 _ENTITY_DIRECTIONS = ("down", "up", "west", "north", "east", "south")
+_SKULL_CUBE = ((0, 0, 0), (-4, -8, -4), (4, 0, 4), (
+    ((.125, 0), (.25, 0), (.25, .25), (.125, .25)), ((.25, .25), (.375, .25), (.375, 0), (.25, 0)),
+    ((0, .25), (.125, .25), (.125, .5), (0, .5)), ((.125, .25), (.25, .25), (.25, .5), (.125, .5)),
+    ((.25, .25), (.375, .25), (.375, .5), (.25, .5)), ((.375, .25), (.5, .25), (.5, .5), (.375, .5)),
+))
+_SKULL_TEXTURES = {
+    "skeleton": "minecraft:entity/skeleton/skeleton",
+    "wither_skeleton": "minecraft:entity/skeleton/wither_skeleton",
+    "creeper": "minecraft:entity/creeper/creeper",
+}
+_EXPECTED_SKULL_TRANSFORM = {
+    "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [1.0, 1.0, 1.0], "translation": [0.5, 0.0, 0.5],
+}
 _CHEST_CUBES = (
     ((0, 0, 0), (1, 0, 1), (15, 10, 15), (
         ((.4375,.296875),(.21875,.296875),(.21875,.515625),(.4375,.515625)),((.65625,.515625),(.4375,.515625),(.4375,.296875),(.65625,.296875)),((.21875,.515625),(0,.515625),(0,.671875),(.21875,.671875)),((.4375,.515625),(.21875,.515625),(.21875,.671875),(.4375,.671875)),((.65625,.515625),(.4375,.515625),(.4375,.671875),(.65625,.671875)),((.875,.515625),(.65625,.515625),(.65625,.671875),(.875,.671875)),
@@ -132,6 +146,37 @@ def copper_chest_special_layers(pack, definition):
     return [("special_chest:" + texture, raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
+def skull_special_layers(pack, definition):
+    """Return the fixed-skin, zero-animation SkullModel item specials only."""
+    node = definition.get("model")
+    if definition.get("oversized_in_gui", False) or not isinstance(node, dict) or set(node) != {"type", "base", "model", "transformation"} or node.get("type") != "minecraft:special":
+        raise Unsupported("skull special requires exact root wrapper")
+    special = node["model"]
+    if not isinstance(special, dict) or set(special) != {"type", "kind"} or special.get("type") != "minecraft:head" or special.get("kind") not in _SKULL_TEXTURES:
+        raise Unsupported("unsupported skull special renderer")
+    if node.get("base") != "minecraft:item/template_skull":
+        raise Unsupported("invalid skull special base model")
+    transform = node["transformation"]
+    if not isinstance(transform, dict) or set(transform) != set(_EXPECTED_SKULL_TRANSFORM) or not all(_same_vector(transform[field], expected) for field, expected in _EXPECTED_SKULL_TRANSFORM.items()):
+        raise Unsupported("skull special transformation differs from native static model")
+    model = pack.model(node["base"])
+    kind = special["kind"]
+    _, image = pack.texture(_SKULL_TEXTURES[kind], {}, allow_nonsquare=True)
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    origin, low, high, face_uvs = _SKULL_CUBE
+    low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
+    quads = []
+    for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
+        raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
+        position = raw / np.float32(16)
+        position[:, 1:] *= -np.float32(1)
+        position += np.asarray((.5, 0, .5), dtype=np.float32)
+        local_normal = normal * np.asarray((1, -1, -1), dtype=np.float32)
+        quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                      "gui_normal": transform_normal(normal_matrix, local_normal, trusted)})
+    return [("special_skull:" + kind, raster_explicit(image, quads, model.get("gui_light", "side")))]
+
+
 def static_special_layers(pack, definition):
     """Dispatch only the two native special renderers with static GUI poses."""
     node = definition.get("model")
@@ -141,4 +186,6 @@ def static_special_layers(pack, definition):
         return shulker_special_layers(pack, definition)
     if renderer == "minecraft:chest":
         return copper_chest_special_layers(pack, definition)
+    if renderer == "minecraft:head":
+        return skull_special_layers(pack, definition)
     raise Unsupported("unsupported special renderer")
