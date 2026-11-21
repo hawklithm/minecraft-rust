@@ -2921,6 +2921,13 @@ impl BlockWorld {
         if amount == 0 {
             return None;
         }
+        // `ItemStack#processDurabilityChange`: `if (player.hasInfiniteMaterials())
+        // return 0;` — a creative/spectator player never wears out a tool, so mining in
+        // creative must not damage or break it.  This guard used to be missing, so creative
+        // players burned through tools.
+        if self.player_has_infinite_materials(key) {
+            return None;
+        }
         let Some(inv) = self.inventories.get_mut(&key) else {
             return None;
         };
@@ -6890,6 +6897,67 @@ mod tests {
     }
 
     #[test]
+    /// R04.4.1: a creative player must never wear out a tool.
+    ///
+    /// `ItemStack#processDurabilityChange` returns 0 when
+    /// `player.hasInfiniteMaterials()`, so mining in creative neither damages nor breaks the
+    /// held item.  The guard was missing, so creative players burned through tools.
+    #[test]
+    fn e327_creative_players_do_not_wear_out_tools() {
+        use crate::vitals::GameMode;
+        let pickaxe = pm_item("diamond_pickaxe");
+        let key = 151u64;
+
+        // --- survival: mining damages the tool, and enough damage breaks it.
+        let mut world = BlockWorld::new(9801);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(pickaxe, 1));
+        world.set_player_game_mode(key, GameMode::Survival);
+        assert!(!world.player_has_infinite_materials(key), "sanity: survival");
+        assert_eq!(world.hurt_held_tool(key, 1), None, "one hit does not break it");
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0).damage(),
+            1,
+            "survival mining costs 1 durability"
+        );
+
+        // --- creative: the same call must change nothing.
+        let mut world = BlockWorld::new(9802);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(pickaxe, 1));
+        world.set_player_game_mode(key, GameMode::Creative);
+        assert!(world.player_has_infinite_materials(key), "sanity: creative");
+        assert_eq!(world.hurt_held_tool(key, 1), None, "creative never breaks a tool");
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0).damage(),
+            0,
+            "creative mining must not add damage"
+        );
+        // ... and a huge amount still does nothing.
+        assert_eq!(world.hurt_held_tool(key, 10_000), None);
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0).damage(),
+            0,
+            "even an absurd amount must not damage a creative tool"
+        );
+        assert_eq!(
+            world.inventories.get(&key).unwrap().slot(0).count,
+            1,
+            "the creative tool must not be consumed"
+        );
+
+        // --- spectator does NOT have infinite materials: `GameType.updatePlayerAbilities`
+        // sets `instabuild = false` for SPECTATOR (only CREATIVE sets it true), and
+        // `hasInfiniteMaterials()` is exactly `abilities.instabuild`.  So a spectator's tool
+        // WOULD be damageable by this path — my first version of this test wrongly asserted
+        // the opposite.  Spectators cannot mine anyway, so this only pins the predicate.
+        let mut world = BlockWorld::new(9803);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(pickaxe, 1));
+        world.set_player_game_mode(key, GameMode::Spectator);
+        assert!(
+            !world.player_has_infinite_materials(key),
+            "spectator has instabuild = false, so NOT infinite materials"
+        );
+    }
+
     /// R02.1: two players on the SAME chest.  Conservation must hold across both
     /// players' inventories and cursors plus the shared container, and one
     /// player's click must never silently overwrite the other's committed change.
