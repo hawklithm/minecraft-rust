@@ -55,6 +55,21 @@ _EXPECTED_SKULL_TRANSFORM = {
     "left_rotation": [1.0, 0.0, 0.0, 0.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
     "scale": [1.0, 1.0, 1.0], "translation": [0.5, 0.0, 0.5],
 }
+# ``ConduitRenderer.createShellLayer`` uses a single 6px cube at (-3,-3,-3)
+# with a 32x16 texture.  The polygon UVs are the native ModelPart.Cube layout
+# (texOffs(0, 0)), in ``_ENTITY_DIRECTIONS`` order.
+_CONDUIT_CUBE = ((0, 0, 0), (-3, -3, -3), (3, 3, 3), (
+    ((.1875, 0), (.375, 0), (.375, .375), (.1875, .375)),
+    ((.375, .375), (.5625, .375), (.5625, 0), (.375, 0)),
+    ((0, .375), (.1875, .375), (.1875, .75), (0, .75)),
+    ((.1875, .375), (.375, .375), (.375, .75), (.1875, .75)),
+    ((.375, .375), (.5625, .375), (.5625, .75), (.375, .75)),
+    ((.5625, .375), (.75, .375), (.75, .75), (.5625, .75)),
+))
+_EXPECTED_CONDUIT_TRANSFORM = {
+    "left_rotation": [0.0, 0.0, 0.0, 1.0], "right_rotation": [0.0, 0.0, 0.0, 1.0],
+    "scale": [1.0, 1.0, 1.0], "translation": [0.5, 0.5, 0.5],
+}
 _CHEST_CUBES = (
     ((0, 0, 0), (1, 0, 1), (15, 10, 15), (
         ((.4375,.296875),(.21875,.296875),(.21875,.515625),(.4375,.515625)),((.65625,.515625),(.4375,.515625),(.4375,.296875),(.65625,.296875)),((.21875,.515625),(0,.515625),(0,.671875),(.21875,.671875)),((.4375,.515625),(.21875,.515625),(.21875,.671875),(.4375,.671875)),((.65625,.515625),(.4375,.515625),(.4375,.671875),(.65625,.671875)),((.875,.515625),(.65625,.515625),(.65625,.671875),(.875,.671875)),
@@ -184,8 +199,35 @@ def skull_special_layers(pack, definition):
     return [("special_skull:" + kind, raster_explicit(image, quads, model.get("gui_light", "side")))]
 
 
+def conduit_special_layers(pack, definition):
+    """Return the no-data, inactive conduit shell used by the item renderer."""
+    node = definition.get("model")
+    if definition.get("oversized_in_gui", False) or not isinstance(node, dict) or set(node) != {"type", "base", "model", "transformation"} or node.get("type") != "minecraft:special":
+        raise Unsupported("conduit special requires exact root wrapper")
+    if node.get("base") != "minecraft:item/conduit":
+        raise Unsupported("invalid conduit special base model")
+    special = node["model"]
+    if not isinstance(special, dict) or special != {"type": "minecraft:conduit"}:
+        raise Unsupported("unsupported conduit special renderer")
+    transform = node["transformation"]
+    if not isinstance(transform, dict) or set(transform) != set(_EXPECTED_CONDUIT_TRANSFORM) or not all(_same_vector(transform[field], expected) for field, expected in _EXPECTED_CONDUIT_TRANSFORM.items()):
+        raise Unsupported("conduit special transformation differs from native static model")
+    model = pack.model(node["base"])
+    _, image = pack.texture("minecraft:entity/conduit/base", {}, allow_nonsquare=True)
+    matrix, normal_matrix, trusted = gui_matrices(model)
+    origin, low, high, face_uvs = _CONDUIT_CUBE
+    low, high, origin = np.asarray(low, dtype=np.float32), np.asarray(high, dtype=np.float32), np.asarray(origin, dtype=np.float32)
+    quads = []
+    for direction, normal, uv in zip(_ENTITY_DIRECTIONS, _NORMALS, face_uvs):
+        raw = np.asarray([[high[i] if corner[i] else low[i] for i in range(3)] for corner in CORNERS[direction]], dtype=np.float32) + origin
+        position = raw / np.float32(16) + np.asarray((.5, .5, .5), dtype=np.float32)
+        quads.append({"gui_position": [transform_position(matrix, point) for point in position], "uv": uv,
+                      "gui_normal": transform_normal(normal_matrix, normal, trusted)})
+    return [("special_conduit:inactive_shell", raster_explicit(image, quads, model.get("gui_light", "side")))]
+
+
 def static_special_layers(pack, definition):
-    """Dispatch only the two native special renderers with static GUI poses."""
+    """Dispatch native special renderers with fully static GUI poses only."""
     node = definition.get("model")
     special = node.get("model") if isinstance(node, dict) else None
     renderer = special.get("type") if isinstance(special, dict) else None
@@ -195,4 +237,6 @@ def static_special_layers(pack, definition):
         return copper_chest_special_layers(pack, definition)
     if renderer == "minecraft:head":
         return skull_special_layers(pack, definition)
+    if renderer == "minecraft:conduit":
+        return conduit_special_layers(pack, definition)
     raise Unsupported("unsupported special renderer")
