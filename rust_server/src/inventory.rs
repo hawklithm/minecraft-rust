@@ -658,6 +658,71 @@ mod tests {
         let patch=component_core::Cursor::new(&bytes,0).patch().unwrap();
         Stack{item:Some(row["item"].as_u64().unwrap()as u32),count:1,patch:Some(std::sync::Arc::new(patch))}
     }
+    /// R04.4.2 checkbox 4: an override-valued stack must survive the whole
+    /// merge/split/re-merge chain without duplication or loss, and must not
+    /// merge with an equal id that carries different components.
+    ///
+    /// The effective limit is read through the patch, so the conservation total
+    /// has to be checked against `stack.max_stack_size()`, not a hard-coded 64.
+    #[test]
+    fn e280_override_stack_limit_is_honoured_and_conserved_through_merges() {
+        const ITEM: u32 = 1; // minecraft:stone, registry max 64
+        let override_max = |count: u32| {
+            let mut stack = Stack::of(ITEM, count);
+            stack.set_legacy(
+                component_core::component_ids::MAX_STACK_SIZE,
+                Some(component_core::Value::Int(16)),
+            );
+            stack
+        };
+
+        // The registry default and the patched effective limit are distinct.
+        assert_eq!(max_stack_size(ITEM), 64);
+        assert_eq!(override_max(1).max_stack_size(), 16);
+
+        // Unequal components must not merge: same id, different patch.
+        let plain = Stack::of(ITEM, 1);
+        assert!(!override_max(1).same_item(&plain));
+
+        // add_stack splits an oversized payload across slots at the OVERRIDE
+        // limit, not the registry limit, and conserves the total.
+        let mut inv = PlayerInventory::new();
+        let total = 40u32;
+        let leftover = inv.add_stack(override_max(total));
+        assert_eq!(leftover, 0, "40 items fit in 41 slots at limit 16");
+        let held: u32 = (0..inv.slots.len()).map(|i| inv.slot(i).count).sum();
+        assert_eq!(held, total, "no duplication or loss while splitting");
+        for i in 0..inv.slots.len() {
+            let slot = inv.slot(i);
+            if slot.is_empty() {
+                continue;
+            }
+            assert!(
+                slot.count <= 16,
+                "slot {i} holds {} which exceeds the patched limit 16",
+                slot.count
+            );
+            assert_eq!(slot.max_stack_size(), 16, "override must be preserved in the slot");
+        }
+
+        // Every non-empty slot must still carry the override after the split, so
+        // a later re-merge cannot silently absorb them into a plain stack.
+        let filled = (0..inv.slots.len()).filter(|i| !inv.slot(*i).is_empty()).count();
+        assert_eq!(filled, 3, "40 at limit 16 spans three slots");
+
+        // A plain stack with the same id must not merge into the overridden ones.
+        let before: u32 = (0..inv.slots.len()).map(|i| inv.slot(i).count).sum();
+        let plain_left = inv.add_stack(Stack::of(ITEM, 5));
+        let after: u32 = (0..inv.slots.len()).map(|i| inv.slot(i).count).sum();
+        assert_eq!(plain_left, 0);
+        assert_eq!(after - before, 5, "the plain stack landed in its own slots");
+        // It must occupy fresh slots rather than joining an overridden stack.
+        let plain_slots = (0..inv.slots.len())
+            .filter(|i| !inv.slot(*i).is_empty() && inv.slot(*i).patch.is_none())
+            .count();
+        assert_eq!(plain_slots, 1, "plain stack got exactly one slot of its own");
+    }
+
     #[test]
     fn e248_all_native_effective_getters() {
         let rows:Vec<serde_json::Value>=serde_json::from_str(include_str!("testdata/stack_getters_26_3.json")).unwrap();
