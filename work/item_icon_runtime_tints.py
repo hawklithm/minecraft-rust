@@ -28,3 +28,28 @@ def generated_runtime_layers(pack,definition):
     layers=pack.generated_layers(clean)
     layers=tinted_generated_layers(layers,colors)
     return layers,[recipes[index]if index<len(recipes)else None for index in range(len(layers))]
+
+
+def dyed_conditional_generated_layers(pack, definition):
+    """Admit the native wolf-armor ``has_component(dyed_color)`` split only.
+
+    The two branches remain distinct recipes: rendering the dyable branch for a
+    stack that has no effective dyed-color component is not a visual fallback.
+    Keep this deliberately narrow until other conditional properties have their
+    own stack/context contracts.
+    """
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) - {"type", "property", "component", "on_true", "on_false"}
+            or node.get("type") != "minecraft:condition"
+            or node.get("property") != "minecraft:has_component"
+            or node.get("component") != "minecraft:dyed_color"):
+        raise Unsupported("runtime dye condition requires the exact wolf-armor component split")
+    true_node, false_node = node.get("on_true"), node.get("on_false")
+    if not isinstance(true_node, dict) or not isinstance(false_node, dict):
+        raise Unsupported("runtime dye condition branches must be objects")
+    base_status, base_layers = pack.static_layers({"model": false_node})
+    if base_status != "GENERATED_STATIC":
+        raise Unsupported("runtime dye condition false branch is not generated")
+    dyed_layers, dyed_tints = generated_runtime_layers(pack, {"model": true_node})
+    return [(47, dyed_layers, dyed_tints), (None, base_layers, [])]

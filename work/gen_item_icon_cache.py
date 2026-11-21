@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 3
+SCHEMA = 4
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -216,35 +216,50 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                 if item_id == 0:
                     entry["status"] = "EMPTY"
                 else:
+                    batches = None
                     try:
                         status, layers = pack.static_layers(definition)
                     except Unsupported:
                         node = definition.get("model", {})
-                        if node.get("type") != "minecraft:model" or not any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
-                            raise
-                        from item_icon_runtime_tints import generated_runtime_layers
-                        layers, entry["tints"] = generated_runtime_layers(pack, definition)
-                        status = "GENERATED_TINTED"
-                    for path, image in layers:
-                        if path not in sprites:
-                            width, height = image.size
-                            if x + width + 1 > SIDE:
-                                x, y, row_height = 1, y + row_height + 1, 0
-                            if y + height + 1 > SIDE:
-                                page += 1
-                                if page >= MAX_PAGES:
-                                    raise ValueError("item atlas page budget exhausted")
-                                pixels.extend(bytes(page_bytes))
-                                x, y, row_height = 1, 1, 0
-                            rect = {"x": x, "y": y, "width": width, "height": height, "layer": page}
-                            raw = image.tobytes()
-                            for row in range(height):
-                                offset = page * page_bytes + ((y + row) * SIDE + x) * 4
-                                pixels[offset:offset + width * 4] = raw[row * width * 4:(row + 1) * width * 4]
-                            sprites[path] = rect
-                            x += width + 1
-                            row_height = max(row_height, height)
-                        entry["layers"].append({"source": path, **sprites[path]})
+                        if node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
+                            from item_icon_runtime_tints import generated_runtime_layers
+                            layers, entry["tints"] = generated_runtime_layers(pack, definition)
+                            status = "GENERATED_TINTED"
+                        else:
+                            from item_icon_runtime_tints import dyed_conditional_generated_layers
+                            variants = dyed_conditional_generated_layers(pack, definition)
+                            entry["variants"] = []
+                            batches = []
+                            for component, variant_layers, tints in variants:
+                                variant = {"layers": [], "tints": tints}
+                                if component is not None:
+                                    variant["has_component"] = component
+                                entry["variants"].append(variant)
+                                batches.append((variant, variant_layers))
+                            status = "GENERATED_DYED_CONDITIONAL"
+                    if batches is None:
+                        batches = [(entry, layers)]
+                    for target, target_layers in batches:
+                        for path, image in target_layers:
+                            if path not in sprites:
+                                width, height = image.size
+                                if x + width + 1 > SIDE:
+                                    x, y, row_height = 1, y + row_height + 1, 0
+                                if y + height + 1 > SIDE:
+                                    page += 1
+                                    if page >= MAX_PAGES:
+                                        raise ValueError("item atlas page budget exhausted")
+                                    pixels.extend(bytes(page_bytes))
+                                    x, y, row_height = 1, 1, 0
+                                rect = {"x": x, "y": y, "width": width, "height": height, "layer": page}
+                                raw = image.tobytes()
+                                for row in range(height):
+                                    offset = page * page_bytes + ((y + row) * SIDE + x) * 4
+                                    pixels[offset:offset + width * 4] = raw[row * width * 4:(row + 1) * width * 4]
+                                sprites[path] = rect
+                                x += width + 1
+                                row_height = max(row_height, height)
+                            target["layers"].append({"source": path, **sprites[path]})
                     entry["status"] = status
             except (Unsupported, KeyError) as error:
                 entry["reason"] = str(error)
@@ -282,7 +297,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 

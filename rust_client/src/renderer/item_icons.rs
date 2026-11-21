@@ -25,6 +25,17 @@ struct Entry {
     reason: Option<String>,
     #[serde(default)]
     tints: Vec<Option<Tint>>,
+    #[serde(default)]
+    variants: Vec<Variant>,
+}
+
+#[derive(Deserialize)]
+struct Variant {
+    #[serde(default)]
+    has_component: Option<u32>,
+    layers: Vec<IconRect>,
+    #[serde(default)]
+    tints: Vec<Option<Tint>>,
 }
 
 #[derive(Deserialize)]
@@ -68,7 +79,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2 | 3) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3 | 4) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -83,16 +94,26 @@ impl ItemIcons {
             && r.y.checked_add(r.height).is_some_and(|y| y <= manifest.side) && r.layer < manifest.pages;
         if !valid_rect(&manifest.missing) { return Err("invalid missing item sprite".into()); }
         for (id, (entry, key)) in manifest.items.iter().zip(keys).enumerate() {
+            let valid_recipe = |layers: &[IconRect], tints: &[Option<Tint>]| {
+                !layers.is_empty() && layers.len() <= 5 && layers.iter().all(&valid_rect)
+                    && tints.len() == layers.len() && tints.iter().any(Option::is_some)
+            };
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
                 || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
-                || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty()) {
+                || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty())
+                || (entry.status != "GENERATED_DYED_CONDITIONAL" && !entry.variants.is_empty()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
             match entry.status.as_str() {
                 "GENERATED_STATIC" if !entry.layers.is_empty() && id != 0 => {},
                 "CUBOID_STATIC" if manifest.schema >= 2 && entry.layers.len() == 1 && id != 0 => {},
-                "GENERATED_TINTED" if manifest.schema == 3 && id != 0 && !entry.layers.is_empty()
-                    && entry.tints.len() == entry.layers.len() && entry.tints.iter().any(Option::is_some) => {},
+                "GENERATED_TINTED" if manifest.schema >= 3 && id != 0 && valid_recipe(&entry.layers, &entry.tints) => {},
+                "GENERATED_DYED_CONDITIONAL" if manifest.schema == 4 && id != 0 && entry.layers.is_empty()
+                    && entry.variants.len() == 2 && entry.variants[0].has_component == Some(47)
+                    && entry.variants[1].has_component.is_none()
+                    && valid_recipe(&entry.variants[0].layers, &entry.variants[0].tints)
+                    && !entry.variants[1].layers.is_empty() && entry.variants[1].layers.len() <= 5
+                    && entry.variants[1].layers.iter().all(&valid_rect) && entry.variants[1].tints.is_empty() => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -133,26 +154,37 @@ impl ItemIcons {
     /// Resolve current components once per layer, without per-frame allocation.
     pub fn stack_icon(&self, stack: &crate::inventory::Stack) -> (&[IconRect], [u32; 5]) {
         let mut colors = [0xffff_ffff; 5];
-        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_TINTED") {
-            for (index, source) in entry.tints.iter().enumerate() {
+        let apply_tints = |tints: &[Option<Tint>], colors: &mut [u32; 5]| {
+            for (index, source) in tints.iter().enumerate() {
                 if let Some(source) = source {
                     let color = match source {
                         Tint::Potion { default } => super::item_tints::potion_color(stack, *default),
                         Tint::Dye { default } => Some(super::item_tints::dye_color(stack, *default)),
                         Tint::Firework { default } => Some(super::item_tints::firework_color(stack, *default)),
                     };
-                    let Some(color) = color else {
-                        return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
-                    };
+                    let Some(color) = color else { return false; };
                     colors[index] = color;
                 }
             }
+            true
+        };
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_TINTED") {
+            if !apply_tints(&entry.tints, &mut colors) {
+                return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
+            }
             return (&entry.layers, colors);
+        }
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_DYED_CONDITIONAL") {
+            let variant = if stack.effective_component(47).is_some() { &entry.variants[0] } else { &entry.variants[1] };
+            if !apply_tints(&variant.tints, &mut colors) {
+                return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
+            }
+            return (&variant.layers, colors);
         }
         (self.icon(stack.item), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -246,5 +278,20 @@ mod tests {
             let mut bad=value.clone();bad["items"][1]["tints"]=recipes;assert!(decode(&bad,pixels.clone()).is_err());
         }
         value["schema"]=2.into();assert!(decode(&value,pixels).is_err());
+    }
+    #[test]
+    fn dyed_component_condition_uses_the_native_effective_component_branch() {
+        let(mut value,pixels)=fixture();value["schema"]=4.into();let rect=serde_json::json!({"x":2,"y":2,"width":2,"height":2,"layer":0});
+        value["items"][1]["status"]="GENERATED_DYED_CONDITIONAL".into();value["items"][1]["layers"]=serde_json::json!([]);
+        value["items"][1]["variants"]=serde_json::json!([
+            {"has_component":47,"layers":[rect],"tints":[{"type":"dye","default":0xff112233_u32}]},
+            {"layers":[serde_json::json!({"x":0,"y":0,"width":2,"height":2,"layer":0})],"tints":[]}
+        ]);
+        let icons=decode(&value,pixels.clone()).unwrap();let mut stack=crate::inventory::Stack::of(1,1);
+        assert_eq!(icons.stack_icon(&stack).0[0].x,0);assert_eq!(icons.stack_icon(&stack).1[0],0xffffffff);
+        std::sync::Arc::make_mut(&mut stack.patch).set(47,component_core::Value::Color(0x00123456));
+        assert_eq!(icons.stack_icon(&stack).0[0].x,2);assert_eq!(icons.stack_icon(&stack).1[0],0xff123456);
+        std::sync::Arc::make_mut(&mut stack.patch).remove(47);assert_eq!(icons.stack_icon(&stack).0[0].x,0);
+        let mut bad=value.clone();bad["items"][1]["variants"][0]["has_component"]=53.into();assert!(decode(&bad,pixels).is_err());
     }
 }
