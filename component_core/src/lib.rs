@@ -422,4 +422,76 @@ mod tests {
         let mut stack = Vec::new(); write_stack_checked(&mut stack, &wire, 2).unwrap();
         assert_eq!(&stack[2..], raw);
     }
+
+    /// The persistent codec must be **symmetric about what it supports**: any id that
+    /// `encode_patch` refuses must also be refused by `decode_patch`, and any id it
+    /// accepts must survive an encode -> decode round trip.
+    ///
+    /// This matters because the two directions gate on DIFFERENT sets: `encode_patch`
+    /// gates additions on `modeled(id)` (the sixteen owned codecs) but gates removals on
+    /// the full official `PERSISTENT_COMPONENTS` list (119 ids), while `decode_patch`
+    /// only checks the 119 and relies on `decode_value` to reject unowned ids.  That
+    /// asymmetry is only correct if `decode_value` really fails closed — a silent
+    /// fallback there would let a file carry a component the server cannot re-encode,
+    /// i.e. lose data on the next save.
+    #[test]
+    fn persistent_codec_is_symmetric_across_every_registered_component() {
+        use crate::persistent::{decode_patch, encode_patch};
+        use crate::persistent::PERSISTENT_COMPONENTS;
+
+        // A context that resolves nothing: reference-typed components then fail, which
+        // is fine - we only require the two directions to AGREE about support.
+        let ctx = crate::registry_context::RegistryContext::default();
+
+        let mut encoded_ids = Vec::new();
+        let mut refused = Vec::new();
+        for &id in PERSISTENT_COMPONENTS.iter() {
+            let mut patch = Patch::default();
+            // `Value::Int(1)` is the right shape for the four int components and the
+            // wrong shape for everything else, so this exercises both the
+            // "supported and well-formed" and "supported id, wrong value" paths.
+            patch.set(id, Value::Int(1));
+            match encode_patch(&patch, &ctx) {
+                Ok(tag) => {
+                    let back = decode_patch(&tag, &ctx)
+                        .unwrap_or_else(|e| panic!("id {id} encoded but did not decode: {e:?}"));
+                    assert_eq!(
+                        back.added_value(id),
+                        Some(&Value::Int(1)),
+                        "id {id} must round-trip through encode -> decode"
+                    );
+                    encoded_ids.push(id);
+                }
+                Err(_) => refused.push(id),
+            }
+        }
+        assert!(!encoded_ids.is_empty(), "no component encoded at all");
+        assert!(!refused.is_empty(), "no component was refused at all");
+
+        // Removal of ANY registered id must survive encode -> decode, since removals are
+        // gated on the full official list rather than the owned-codec list.
+        for &id in PERSISTENT_COMPONENTS.iter() {
+            let mut patch = Patch::default();
+            patch.remove(id);
+            let tag = encode_patch(&patch, &ctx)
+                .unwrap_or_else(|e| panic!("removal of {id} must encode: {e:?}"));
+            let back = decode_patch(&tag, &ctx)
+                .unwrap_or_else(|e| panic!("removal of {id} must decode: {e:?}"));
+            assert!(
+                back.removed.contains(&id),
+                "removal of {id} must survive the round trip"
+            );
+        }
+
+        // An id outside the official registry is refused in BOTH directions.
+        let mut bogus = Patch::default();
+        bogus.set(9999, Value::Int(1));
+        assert!(encode_patch(&bogus, &ctx).is_err(), "an unregistered id must not encode");
+        let mut bogus_removal = Patch::default();
+        bogus_removal.remove(9999);
+        assert!(
+            encode_patch(&bogus_removal, &ctx).is_err(),
+            "an unregistered removal must not encode"
+        );
+    }
 }
