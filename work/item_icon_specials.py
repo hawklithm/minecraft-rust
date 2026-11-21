@@ -225,22 +225,34 @@ def shulker_special_layers(pack, definition):
 
 
 def copper_chest_special_layers(pack, definition):
-    """Return static closed single-chest layers for the admitted native roots."""
+    """Return static closed single-chest layers for the admitted native roots.
+
+    `chest` and `trapped_chest` are listed twice: their ordinary item model and
+    their `minecraft:local_time` christmas branch select the same static chest
+    special with a different texture.  Both entries are the exact (base,
+    texture) pairs present in the local 26.3 pack, so a base that the native pack
+    never pairs with that texture is rejected instead of being rendered with a
+    guessed texture.
+    """
     node = definition.get("model")
     if definition.get("oversized_in_gui", False) or not isinstance(node, dict) or set(node) != {"type", "base", "model"} or node.get("type") != "minecraft:special":
         raise Unsupported("static chest special requires exact root wrapper")
     special = node["model"]
     permitted = {
-        "minecraft:item/copper_chest": "minecraft:copper",
-        "minecraft:item/exposed_copper_chest": "minecraft:copper_exposed",
-        "minecraft:item/weathered_copper_chest": "minecraft:copper_weathered",
-        "minecraft:item/oxidized_copper_chest": "minecraft:copper_oxidized",
-        "minecraft:item/ender_chest": "minecraft:ender",
+        ("minecraft:item/copper_chest", "minecraft:copper"),
+        ("minecraft:item/exposed_copper_chest", "minecraft:copper_exposed"),
+        ("minecraft:item/weathered_copper_chest", "minecraft:copper_weathered"),
+        ("minecraft:item/oxidized_copper_chest", "minecraft:copper_oxidized"),
+        ("minecraft:item/ender_chest", "minecraft:ender"),
+        ("minecraft:item/chest", "minecraft:normal"),
+        ("minecraft:item/trapped_chest", "minecraft:trapped"),
+        ("minecraft:item/chest", "minecraft:christmas"),
+        ("minecraft:item/trapped_chest", "minecraft:christmas"),
     }
     if not isinstance(special, dict) or set(special) != {"type", "texture"} or special.get("type") != "minecraft:chest":
         raise Unsupported("unsupported chest special renderer")
     base = node["base"]
-    if not isinstance(base, str) or permitted.get(base) != special.get("texture"):
+    if not isinstance(base, str) or (base, special.get("texture")) not in permitted:
         raise Unsupported("invalid static chest special base or texture")
     model = pack.model(base)
     texture = special["texture"]

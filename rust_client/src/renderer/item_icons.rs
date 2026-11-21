@@ -42,6 +42,44 @@ struct AnimationFrame {
     layers: Vec<IconRect>,
 }
 
+/// Native `minecraft:local_time` case values, e.g. `["12-24","12-25","12-26"]`.
+///
+/// Kept as a three-state value so an explicit `null` is a malformed manifest
+/// rather than an accidental fallback branch: the generator emits the key only
+/// for a case variant and omits it only for the fallback.
+#[derive(Default)]
+enum LocalDateIn {
+    #[default]
+    Absent,
+    Dates(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for LocalDateIn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LocalDateIn;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an omitted local-time case list or an array of MM-dd strings")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<LocalDateIn, A::Error> {
+                let mut dates = Vec::new();
+                while let Some(date) = sequence.next_element::<String>()? {
+                    dates.push(date);
+                }
+                Ok(LocalDateIn::Dates(dates))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<LocalDateIn, E> {
+                Err(E::custom("local-time case list must not be null"))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<LocalDateIn, E> {
+                Err(E::custom("local-time case list must not be null"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct Variant {
     #[serde(default)]
@@ -50,9 +88,20 @@ struct Variant {
     broken: Option<bool>,
     #[serde(default)]
     trim_material: Option<String>,
+    #[serde(default)]
+    local_date_in: LocalDateIn,
     layers: Vec<IconRect>,
     #[serde(default)]
     tints: Vec<Option<Tint>>,
+}
+
+impl Variant {
+    fn local_dates(&self) -> Option<&[String]> {
+        match &self.local_date_in {
+            LocalDateIn::Dates(dates) => Some(dates),
+            LocalDateIn::Absent => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,6 +136,81 @@ pub struct ItemIcons {
     items: Vec<Entry>,
 }
 
+/// A strict `MM-dd` value as produced by the native `minecraft:local_time`
+/// selector.  Only two-digit, zero-padded Gregorian month and day are accepted
+/// because the native cache contract is the exact `MM-dd` pattern; anything else
+/// is a malformed manifest rather than a date the selector could have produced.
+pub fn valid_local_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b'-' {
+        return false;
+    }
+    let digits = |part: &[u8]| part.iter().all(u8::is_ascii_digit);
+    if !digits(&bytes[..2]) || !digits(&bytes[3..]) {
+        return false;
+    }
+    let month = (bytes[0] - b'0') as u32 * 10 + (bytes[1] - b'0') as u32;
+    let day = (bytes[3] - b'0') as u32 * 10 + (bytes[4] - b'0') as u32;
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Non-empty, duplicate-free, all-valid `MM-dd` case list with no mix of
+/// case and fallback sentinels.  Bounded so a corrupt manifest cannot force a
+/// large allocation-scanned predicate list.
+pub fn valid_local_dates(dates: &[String]) -> bool {
+    if dates.is_empty() || dates.len() > 16 {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    dates.iter().all(|date| valid_local_date(date) && seen.insert(date.as_str()))
+}
+
+/// Does a native `when` case list select this local `MM-dd` value?
+///
+/// The native selector formats `new Date()` and compares the resulting string
+/// with `List.contains` / `String.equals`; there is no ordering, range or
+/// locale-aware comparison, so this is exact string membership.
+pub fn local_date_matches(dates: &[String], today: &str) -> bool {
+    dates.iter().any(|date| date == today)
+}
+
+/// The system-local `MM-dd` string, i.e. exactly what the native selector
+/// formats.  `chrono::Local` reads the OS local calendar (Windows
+/// `GetLocalTime`, Unix `localtime_r`), which is the cross-platform equivalent
+/// of ICU's default-zone `Calendar`; UTC is deliberately not used because the
+/// native selector is a *local calendar* day, not a UTC instant.
+pub fn system_local_mmdd() -> Option<String> {
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let (month, day) = (now.month(), now.day());
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{month:02}-{day:02}"))
+}
+
+/// Native `LocalTime.get` refreshes at most once per `UPDATE_INTERVAL_MS`
+/// (1000 ms, read from the static initialiser).  Mirroring that interval keeps
+/// the per-frame cost to a refcounted read while staying inside the one-second
+/// staleness the native renderer already accepts.
+const LOCAL_DATE_REFRESH_MS: u64 = 1000;
+
+/// `Arc<str>` so the per-frame lookup is a refcount bump rather than a new
+/// allocation for every drawn slot.
+fn cached_local_mmdd() -> Option<std::sync::Arc<str>> {
+    static CACHE: OnceLock<std::sync::Mutex<(u64, Option<std::sync::Arc<str>>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((0, None)));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.1.is_none() || now.saturating_sub(guard.0) >= LOCAL_DATE_REFRESH_MS {
+        *guard = (now, system_local_mmdd().map(std::sync::Arc::from));
+    }
+    guard.1.clone()
+}
+
 impl ItemIcons {
     fn decode_for_keys(metadata: &[u8], pixels: Vec<u8>, keys: &[&str]) -> Result<Self, String> {
         if metadata.len() as u64 > MAX_MANIFEST_BYTES {
@@ -96,7 +220,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -118,7 +242,7 @@ impl ItemIcons {
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
                 || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
                 || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty())
-                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT") && !entry.variants.is_empty())
+                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT" | "GENERATED_LOCAL_DATE_SELECT") && !entry.variants.is_empty())
                 || (entry.status != "CUBOID_ANIMATED" && entry.animation.is_some()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
@@ -155,6 +279,14 @@ impl ItemIcons {
                 "CUBOID_POT_CONDITIONAL" if manifest.schema >= 7 && id != 0 && entry.layers.len() == 1 => {},
                 "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" if manifest.schema >= 8 && id != 0 && entry.layers.len() == 1 => {},
                 "GENERATED_BUNDLE_EMPTY_CONDITIONAL" if manifest.schema >= 9 && id != 0 && entry.layers.len() == 1 => {},
+                "GENERATED_LOCAL_DATE_SELECT" if manifest.schema >= 10 && id != 0 && entry.layers.is_empty()
+                    && entry.variants.len() == 2
+                    // Variant 0 is the native `when` case list, variant 1 the fallback.
+                    && entry.variants[0].local_dates().is_some_and(valid_local_dates)
+                    && entry.variants[1].local_dates().is_none()
+                    && entry.variants.iter().all(|v| v.has_component.is_none() && v.broken.is_none()
+                        && v.trim_material.is_none() && v.layers.len() == 1 && v.layers.iter().all(&valid_rect)
+                        && v.tints.is_empty()) => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -262,6 +394,17 @@ impl ItemIcons {
             }
             return (&variant.layers, colors);
         }
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_LOCAL_DATE_SELECT") {
+            // Native `LocalTime` selects on the system local month-day.  A fail
+            // closed path is required when the OS calendar is unavailable: the
+            // two cached branches would otherwise be chosen arbitrarily.
+            let Some(today) = cached_local_mmdd() else {
+                return (std::slice::from_ref(&self.missing), colors);
+            };
+            let case = entry.variants[0].local_dates().expect("validated local-date case");
+            let variant = if local_date_matches(case, &today) { &entry.variants[0] } else { &entry.variants[1] };
+            return (&variant.layers, colors);
+        }
         if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_BROKEN_CONDITIONAL") {
             let variant = if stack.next_damage_will_break() { &entry.variants[0] } else { &entry.variants[1] };
             return (&variant.layers, colors);
@@ -286,7 +429,7 @@ impl ItemIcons {
         (self.icon_at_tick(stack.item, tick), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "CUBOID_POT_CONDITIONAL" | "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" | "GENERATED_BUNDLE_EMPTY_CONDITIONAL" | "CUBOID_ANIMATED" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "CUBOID_POT_CONDITIONAL" | "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL" | "GENERATED_BUNDLE_EMPTY_CONDITIONAL" | "CUBOID_ANIMATED" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT" | "GENERATED_LOCAL_DATE_SELECT")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -414,6 +557,99 @@ mod tests {
         std::sync::Arc::make_mut(&mut stack.patch).remove(52);
         assert_eq!(icons.stack_icon(&stack).0[0],icons.icon(999)[0]);
         let mut bad=value; bad["schema"]=8.into(); assert!(decode(&bad,pixels).is_err());
+    }
+
+    #[test]
+    fn local_date_predicate_is_exact_string_membership_of_mm_dd() {
+        // The native selector compares the formatted `MM-dd` string with the
+        // declared case values; there is no range or ordering semantics.
+        let christmas: Vec<String> = ["12-24", "12-25", "12-26"].iter().map(|d| d.to_string()).collect();
+        assert!(local_date_matches(&christmas, "12-24"));
+        assert!(local_date_matches(&christmas, "12-25"));
+        assert!(local_date_matches(&christmas, "12-26"));
+        assert!(!local_date_matches(&christmas, "12-23"));
+        assert!(!local_date_matches(&christmas, "12-27"));
+        assert!(!local_date_matches(&christmas, "12-4"), "unpadded day must not match");
+        assert!(!local_date_matches(&christmas, "24-12"), "month and day are not interchangeable");
+        assert!(!local_date_matches(&christmas, ""), "empty value must not match");
+        assert!(!local_date_matches(&[], "12-24"));
+        // A one-day window is legal native input and must not widen.
+        let single: Vec<String> = vec!["01-01".to_string()];
+        assert!(local_date_matches(&single, "01-01"));
+        assert!(!local_date_matches(&single, "01-02"));
+    }
+
+    #[test]
+    fn local_date_values_reject_malformed_or_impossible_calendar_text() {
+        assert!(valid_local_date("12-24"));
+        assert!(valid_local_date("01-01"));
+        assert!(valid_local_date("12-31"));
+        for bad in ["", "1-1", "12-4", "012-24", "12-244", "12/24", "13-01", "00-10", "12-00", "12-32",
+                    "ab-cd", "12-2a", " 12-24", "12-24 ", "-12-24", "12--24"] {
+            assert!(!valid_local_date(bad), "must reject {bad:?}");
+        }
+        let ok: Vec<String> = ["12-24", "12-25", "12-26"].iter().map(|d| d.to_string()).collect();
+        assert!(valid_local_dates(&ok));
+        assert!(!valid_local_dates(&[]), "an empty case list selects nothing");
+        assert!(!valid_local_dates(&["12-24".to_string(), "12-24".to_string()]), "duplicates are malformed");
+        assert!(!valid_local_dates(&["12-24".to_string(), "13-01".to_string()]));
+        let too_many: Vec<String> = (1..=17).map(|n| format!("01-{n:02}")).collect();
+        assert!(!valid_local_dates(&too_many), "case lists stay bounded");
+    }
+
+    #[test]
+    fn local_date_select_recipe_requires_case_and_fallback_and_fails_closed() {
+        let (mut value, pixels) = fixture();
+        value["schema"] = 10.into();
+        let christmas = serde_json::json!({"x":2,"y":2,"width":2,"height":2,"layer":0});
+        let normal = serde_json::json!({"x":0,"y":2,"width":2,"height":2,"layer":0});
+        value["items"][1]["status"] = "GENERATED_LOCAL_DATE_SELECT".into();
+        value["items"][1]["layers"] = serde_json::json!([]);
+        value["items"][1]["variants"] = serde_json::json!([
+            {"local_date_in":["12-24","12-25","12-26"],"layers":[christmas],"tints":[]},
+            {"layers":[normal],"tints":[]}
+        ]);
+        let icons = decode(&value, pixels.clone()).unwrap();
+        assert_eq!(icons.supported_items(), 1);
+        // An id-only lookup cannot know today's local date, so it stays missing.
+        assert_eq!(icons.icon(1)[0].x, 0, "id-only lookup must not guess the local date");
+        // Runtime selection only ever yields one of the two cached branches.
+        let stack = crate::inventory::Stack::of(1, 1);
+        let chosen = icons.stack_icon(&stack).0[0].x;
+        let today = system_local_mmdd().expect("local calendar available");
+        let expected = if ["12-24", "12-25", "12-26"].contains(&today.as_str()) { 2 } else { 0 };
+        assert_eq!(chosen, expected, "selection must follow the system local MM-dd ({today})");
+
+        // Schema 9 cannot express this recipe.
+        let mut old = value.clone(); old["schema"] = 9.into();
+        assert!(decode(&old, pixels.clone()).is_err());
+        // Malformed local-date variants must be rejected, never silently fall back.
+        for broken in [
+            serde_json::json!([{"local_date_in":[],"layers":[christmas],"tints":[]},{"layers":[normal],"tints":[]}]),
+            serde_json::json!([{"local_date_in":["12-24"],"layers":[christmas],"tints":[]},{"local_date_in":null,"layers":[normal],"tints":[]}]),
+            serde_json::json!([{"local_date_in":["12-24","12-24"],"layers":[christmas],"tints":[]},{"layers":[normal],"tints":[]}]),
+            serde_json::json!([{"local_date_in":["12-24"],"layers":[christmas],"tints":[]}]),
+            serde_json::json!([{"layers":[christmas],"tints":[]},{"layers":[normal],"tints":[]}]),
+            serde_json::json!([
+                {"local_date_in":["12-24"],"has_component":47,"layers":[christmas],"tints":[]},
+                {"layers":[normal],"tints":[]}]),
+            serde_json::json!([
+                {"local_date_in":["12-24"],"trim_material":"minecraft:iron","layers":[christmas],"tints":[]},
+                {"layers":[normal],"tints":[]}]),
+            serde_json::json!([
+                {"local_date_in":["12-24"],"layers":[christmas],"tints":[]},
+                {"broken":true,"layers":[normal],"tints":[]}]),
+            serde_json::json!([
+                {"local_date_in":["12-24"],"layers":[],"tints":[]},
+                {"layers":[normal],"tints":[]}]),
+        ] {
+            let mut bad = value.clone();
+            bad["items"][1]["variants"] = broken.clone();
+            assert!(decode(&bad, pixels.clone()).is_err(), "must reject {broken}");
+        }
+        // A non-local-date status may not smuggle this variant shape.
+        let mut wrong = value; wrong["items"][1]["status"] = "GENERATED_TRIM_SELECT".into();
+        assert!(decode(&wrong, pixels).is_err());
     }
 
     #[test]

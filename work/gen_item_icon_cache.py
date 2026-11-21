@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 9
+SCHEMA = 10
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -426,6 +426,40 @@ def block_state_absent_cuboid_layers(pack: Pack, definition: dict):
     return layers
 
 
+LOCAL_TIME_PATTERN = "MM-dd"
+LOCAL_TIME_CHRISTMAS = ["12-24", "12-25", "12-26"]
+
+
+def local_time_chest_layers(pack: Pack, definition: dict):
+    """Admit the exact normal/christmas local-date selectors for two chests.
+
+    Native `LocalTime` (verified from the local 26.3 client jar) formats
+    `new Date()` with an ICU `SimpleDateFormat("MM-dd")` on the ICU default
+    calendar, so the selector value is the *system local* month-day and case
+    matching is plain string equality.  Both branches must therefore be cached
+    with an explicit date predicate instead of one of them becoming permanent.
+    """
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) != {"type", "cases", "fallback", "pattern", "property"}
+            or node.get("type") != "minecraft:select" or node.get("property") != "minecraft:local_time"
+            or node.get("pattern") != LOCAL_TIME_PATTERN or not isinstance(node.get("cases"), list)
+            or len(node["cases"]) != 1 or not isinstance(node.get("fallback"), dict)):
+        raise Unsupported("local-time chest requires exact native selector")
+    case = node["cases"][0]
+    if not isinstance(case, dict) or set(case) != {"when", "model"} or case.get("when") != LOCAL_TIME_CHRISTMAS:
+        raise Unsupported("local-time chest requires exact christmas dates")
+    variants = []
+    for when, model in ((list(LOCAL_TIME_CHRISTMAS), case.get("model")), (None, node["fallback"])):
+        if not isinstance(model, dict):
+            raise Unsupported("local-time chest branch is malformed")
+        status, layers = pack.static_layers({"model": model})
+        if status != "CUBOID_STATIC" or len(layers) != 1:
+            raise Unsupported("local-time chest branch is not static")
+        variants.append((when, layers))
+    return variants
+
+
 def bundle_empty_gui_layers(pack: Pack, definition: dict):
     """Admit only the closed GUI branch of a local bundle item model.
 
@@ -495,7 +529,7 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                 entry["animation"] = {"frames": [{"duration": duration} for duration in durations]}
                             except Unsupported:
                                 node = definition.get("model", {})
-                                known_dynamic = (node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", []))) or (node.get("type") == "minecraft:condition" and ((node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color") or node.get("property") == "minecraft:broken")) or (node.get("type") == "minecraft:select" and node.get("property") in ("minecraft:trim_material", "minecraft:block_state", "minecraft:display_context"))
+                                known_dynamic = (node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", []))) or (node.get("type") == "minecraft:condition" and ((node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color") or node.get("property") == "minecraft:broken")) or (node.get("type") == "minecraft:select" and node.get("property") in ("minecraft:trim_material", "minecraft:block_state", "minecraft:display_context", "minecraft:local_time"))
                                 if not known_dynamic:
                                     raise animated_cuboid_error
                                 if node.get("type") == "minecraft:model" and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework") for source in node.get("tints", [])):
@@ -521,6 +555,9 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                         layers = bundle_empty_gui_layers(pack, definition)
                                         status = "GENERATED_BUNDLE_EMPTY_CONDITIONAL"
                                         conditional_kind = None
+                                    elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:local_time":
+                                        variants = local_time_chest_layers(pack, definition)
+                                        conditional_kind = "local_time"
                                     else:
                                         raise
                                     if conditional_kind is None:
@@ -536,9 +573,14 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                                 variant["broken"] = predicate
                                             if conditional_kind == "trim" and predicate is not None:
                                                 variant["trim_material"] = predicate
+                                            if conditional_kind == "local_time" and predicate is not None:
+                                                # Only the native `when` case carries a
+                                                # date list; the fallback must omit the key
+                                                # rather than serialize an explicit null.
+                                                variant["local_date_in"] = predicate
                                             entry["variants"].append(variant)
                                             batches.append((variant, variant_layers))
-                                        status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
+                                        status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT", "local_time": "GENERATED_LOCAL_DATE_SELECT"}[conditional_kind]
                     if batches is None:
                         if status == "CUBOID_ANIMATED":
                             entry["animation"]["frames"] = [{"duration": duration, "layers": []} for duration in durations]
@@ -603,7 +645,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL", "GENERATED_BUNDLE_EMPTY_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "CUBOID_POT_CONDITIONAL", "CUBOID_BLOCK_STATE_ABSENT_CONDITIONAL", "GENERATED_BUNDLE_EMPTY_CONDITIONAL", "CUBOID_ANIMATED", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "GENERATED_LOCAL_DATE_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
