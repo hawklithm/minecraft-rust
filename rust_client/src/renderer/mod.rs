@@ -16,6 +16,7 @@ pub mod hud;
 pub mod font;
 pub mod font_atlas;
 pub mod item_icons;
+pub mod item_tints;
 mod font_gpu;
 pub mod screens;
 pub mod options;

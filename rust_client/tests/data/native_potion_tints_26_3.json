@@ -1,0 +1,5111 @@
+{
+  "reference": "Actual26.3 ItemTintSources.CODEC/Potion.calculate/PotionContents and actual component wire; all46 potions/all40 effects across four owning models",
+  "definitions": {
+    "effects": [
+      {
+        "id": 0,
+        "key": "minecraft:speed",
+        "color": 3402751
+      },
+      {
+        "id": 1,
+        "key": "minecraft:slowness",
+        "color": 9154528
+      },
+      {
+        "id": 2,
+        "key": "minecraft:haste",
+        "color": 14270531
+      },
+      {
+        "id": 3,
+        "key": "minecraft:mining_fatigue",
+        "color": 4866583
+      },
+      {
+        "id": 4,
+        "key": "minecraft:strength",
+        "color": 16762624
+      },
+      {
+        "id": 5,
+        "key": "minecraft:instant_health",
+        "color": 16262179
+      },
+      {
+        "id": 6,
+        "key": "minecraft:instant_damage",
+        "color": 11101546
+      },
+      {
+        "id": 7,
+        "key": "minecraft:jump_boost",
+        "color": 16646020
+      },
+      {
+        "id": 8,
+        "key": "minecraft:nausea",
+        "color": 5578058
+      },
+      {
+        "id": 9,
+        "key": "minecraft:regeneration",
+        "color": 13458603
+      },
+      {
+        "id": 10,
+        "key": "minecraft:resistance",
+        "color": 9520880
+      },
+      {
+        "id": 11,
+        "key": "minecraft:fire_resistance",
+        "color": 16750848
+      },
+      {
+        "id": 12,
+        "key": "minecraft:water_breathing",
+        "color": 10017472
+      },
+      {
+        "id": 13,
+        "key": "minecraft:invisibility",
+        "color": 16185078
+      },
+      {
+        "id": 14,
+        "key": "minecraft:blindness",
+        "color": 2039587
+      },
+      {
+        "id": 15,
+        "key": "minecraft:night_vision",
+        "color": 12779366
+      },
+      {
+        "id": 16,
+        "key": "minecraft:hunger",
+        "color": 5797459
+      },
+      {
+        "id": 17,
+        "key": "minecraft:weakness",
+        "color": 4738376
+      },
+      {
+        "id": 18,
+        "key": "minecraft:poison",
+        "color": 8889187
+      },
+      {
+        "id": 19,
+        "key": "minecraft:wither",
+        "color": 7561558
+      },
+      {
+        "id": 20,
+        "key": "minecraft:health_boost",
+        "color": 16284963
+      },
+      {
+        "id": 21,
+        "key": "minecraft:absorption",
+        "color": 2445989
+      },
+      {
+        "id": 22,
+        "key": "minecraft:saturation",
+        "color": 16262179
+      },
+      {
+        "id": 23,
+        "key": "minecraft:glowing",
+        "color": 9740385
+      },
+      {
+        "id": 24,
+        "key": "minecraft:levitation",
+        "color": 13565951
+      },
+      {
+        "id": 25,
+        "key": "minecraft:luck",
+        "color": 5882118
+      },
+      {
+        "id": 26,
+        "key": "minecraft:unluck",
+        "color": 12624973
+      },
+      {
+        "id": 27,
+        "key": "minecraft:slow_falling",
+        "color": 15978425
+      },
+      {
+        "id": 28,
+        "key": "minecraft:conduit_power",
+        "color": 1950417
+      },
+      {
+        "id": 29,
+        "key": "minecraft:dolphins_grace",
+        "color": 8954814
+      },
+      {
+        "id": 30,
+        "key": "minecraft:bad_omen",
+        "color": 745784
+      },
+      {
+        "id": 31,
+        "key": "minecraft:hero_of_the_village",
+        "color": 4521796
+      },
+      {
+        "id": 32,
+        "key": "minecraft:darkness",
+        "color": 2696993
+      },
+      {
+        "id": 33,
+        "key": "minecraft:trial_omen",
+        "color": 1484454
+      },
+      {
+        "id": 34,
+        "key": "minecraft:raid_omen",
+        "color": 14565464
+      },
+      {
+        "id": 35,
+        "key": "minecraft:wind_charged",
+        "color": 12438015
+      },
+      {
+        "id": 36,
+        "key": "minecraft:weaving",
+        "color": 7891290
+      },
+      {
+        "id": 37,
+        "key": "minecraft:oozing",
+        "color": 10092451
+      },
+      {
+        "id": 38,
+        "key": "minecraft:infested",
+        "color": 9214860
+      },
+      {
+        "id": 39,
+        "key": "minecraft:breath_of_the_nautilus",
+        "color": 65518
+      }
+    ],
+    "potions": [
+      {
+        "id": 0,
+        "key": "minecraft:water",
+        "effects": []
+      },
+      {
+        "id": 1,
+        "key": "minecraft:mundane",
+        "effects": []
+      },
+      {
+        "id": 2,
+        "key": "minecraft:thick",
+        "effects": []
+      },
+      {
+        "id": 3,
+        "key": "minecraft:awkward",
+        "effects": []
+      },
+      {
+        "id": 4,
+        "key": "minecraft:night_vision",
+        "effects": [
+          [
+            15,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 5,
+        "key": "minecraft:long_night_vision",
+        "effects": [
+          [
+            15,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 6,
+        "key": "minecraft:invisibility",
+        "effects": [
+          [
+            13,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 7,
+        "key": "minecraft:long_invisibility",
+        "effects": [
+          [
+            13,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 8,
+        "key": "minecraft:leaping",
+        "effects": [
+          [
+            7,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 9,
+        "key": "minecraft:long_leaping",
+        "effects": [
+          [
+            7,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 10,
+        "key": "minecraft:strong_leaping",
+        "effects": [
+          [
+            7,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 11,
+        "key": "minecraft:fire_resistance",
+        "effects": [
+          [
+            11,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 12,
+        "key": "minecraft:long_fire_resistance",
+        "effects": [
+          [
+            11,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 13,
+        "key": "minecraft:swiftness",
+        "effects": [
+          [
+            0,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 14,
+        "key": "minecraft:long_swiftness",
+        "effects": [
+          [
+            0,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 15,
+        "key": "minecraft:strong_swiftness",
+        "effects": [
+          [
+            0,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 16,
+        "key": "minecraft:slowness",
+        "effects": [
+          [
+            1,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 17,
+        "key": "minecraft:long_slowness",
+        "effects": [
+          [
+            1,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 18,
+        "key": "minecraft:strong_slowness",
+        "effects": [
+          [
+            1,
+            3
+          ]
+        ]
+      },
+      {
+        "id": 19,
+        "key": "minecraft:turtle_master",
+        "effects": [
+          [
+            1,
+            3
+          ],
+          [
+            10,
+            2
+          ]
+        ]
+      },
+      {
+        "id": 20,
+        "key": "minecraft:long_turtle_master",
+        "effects": [
+          [
+            1,
+            3
+          ],
+          [
+            10,
+            2
+          ]
+        ]
+      },
+      {
+        "id": 21,
+        "key": "minecraft:strong_turtle_master",
+        "effects": [
+          [
+            1,
+            5
+          ],
+          [
+            10,
+            3
+          ]
+        ]
+      },
+      {
+        "id": 22,
+        "key": "minecraft:water_breathing",
+        "effects": [
+          [
+            12,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 23,
+        "key": "minecraft:long_water_breathing",
+        "effects": [
+          [
+            12,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 24,
+        "key": "minecraft:healing",
+        "effects": [
+          [
+            5,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 25,
+        "key": "minecraft:strong_healing",
+        "effects": [
+          [
+            5,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 26,
+        "key": "minecraft:harming",
+        "effects": [
+          [
+            6,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 27,
+        "key": "minecraft:strong_harming",
+        "effects": [
+          [
+            6,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 28,
+        "key": "minecraft:poison",
+        "effects": [
+          [
+            18,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 29,
+        "key": "minecraft:long_poison",
+        "effects": [
+          [
+            18,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 30,
+        "key": "minecraft:strong_poison",
+        "effects": [
+          [
+            18,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 31,
+        "key": "minecraft:regeneration",
+        "effects": [
+          [
+            9,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 32,
+        "key": "minecraft:long_regeneration",
+        "effects": [
+          [
+            9,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 33,
+        "key": "minecraft:strong_regeneration",
+        "effects": [
+          [
+            9,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 34,
+        "key": "minecraft:strength",
+        "effects": [
+          [
+            4,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 35,
+        "key": "minecraft:long_strength",
+        "effects": [
+          [
+            4,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 36,
+        "key": "minecraft:strong_strength",
+        "effects": [
+          [
+            4,
+            1
+          ]
+        ]
+      },
+      {
+        "id": 37,
+        "key": "minecraft:weakness",
+        "effects": [
+          [
+            17,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 38,
+        "key": "minecraft:long_weakness",
+        "effects": [
+          [
+            17,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 39,
+        "key": "minecraft:luck",
+        "effects": [
+          [
+            25,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 40,
+        "key": "minecraft:slow_falling",
+        "effects": [
+          [
+            27,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 41,
+        "key": "minecraft:long_slow_falling",
+        "effects": [
+          [
+            27,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 42,
+        "key": "minecraft:wind_charged",
+        "effects": [
+          [
+            35,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 43,
+        "key": "minecraft:weaving",
+        "effects": [
+          [
+            36,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 44,
+        "key": "minecraft:oozing",
+        "effects": [
+          [
+            37,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 45,
+        "key": "minecraft:infested",
+        "effects": [
+          [
+            38,
+            0
+          ]
+        ]
+      }
+    ]
+  },
+  "items": [
+    {
+      "name": "potion_prototype",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0000"
+    },
+    {
+      "name": "potion_removed",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "000135"
+    },
+    {
+      "name": "potion_water",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350100000000"
+    },
+    {
+      "name": "potion_mundane",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350101000000"
+    },
+    {
+      "name": "potion_thick",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350102000000"
+    },
+    {
+      "name": "potion_awkward",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350103000000"
+    },
+    {
+      "name": "potion_night_vision",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350104000000"
+    },
+    {
+      "name": "potion_long_night_vision",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350105000000"
+    },
+    {
+      "name": "potion_invisibility",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350106000000"
+    },
+    {
+      "name": "potion_long_invisibility",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350107000000"
+    },
+    {
+      "name": "potion_leaping",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350108000000"
+    },
+    {
+      "name": "potion_long_leaping",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350109000000"
+    },
+    {
+      "name": "potion_strong_leaping",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "010035010a000000"
+    },
+    {
+      "name": "potion_fire_resistance",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010b000000"
+    },
+    {
+      "name": "potion_long_fire_resistance",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010c000000"
+    },
+    {
+      "name": "potion_swiftness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010d000000"
+    },
+    {
+      "name": "potion_long_swiftness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010e000000"
+    },
+    {
+      "name": "potion_strong_swiftness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010f000000"
+    },
+    {
+      "name": "potion_slowness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350110000000"
+    },
+    {
+      "name": "potion_long_slowness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350111000000"
+    },
+    {
+      "name": "potion_strong_slowness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350112000000"
+    },
+    {
+      "name": "potion_turtle_master",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350113000000"
+    },
+    {
+      "name": "potion_long_turtle_master",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350114000000"
+    },
+    {
+      "name": "potion_strong_turtle_master",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464934,
+      "patch": "0100350115000000"
+    },
+    {
+      "name": "potion_water_breathing",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350116000000"
+    },
+    {
+      "name": "potion_long_water_breathing",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350117000000"
+    },
+    {
+      "name": "potion_healing",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350118000000"
+    },
+    {
+      "name": "potion_strong_healing",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350119000000"
+    },
+    {
+      "name": "potion_harming",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011a000000"
+    },
+    {
+      "name": "potion_strong_harming",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011b000000"
+    },
+    {
+      "name": "potion_poison",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011c000000"
+    },
+    {
+      "name": "potion_long_poison",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011d000000"
+    },
+    {
+      "name": "potion_strong_poison",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011e000000"
+    },
+    {
+      "name": "potion_regeneration",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "010035011f000000"
+    },
+    {
+      "name": "potion_long_regeneration",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350120000000"
+    },
+    {
+      "name": "potion_strong_regeneration",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350121000000"
+    },
+    {
+      "name": "potion_strength",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350122000000"
+    },
+    {
+      "name": "potion_long_strength",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350123000000"
+    },
+    {
+      "name": "potion_strong_strength",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350124000000"
+    },
+    {
+      "name": "potion_weakness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350125000000"
+    },
+    {
+      "name": "potion_long_weakness",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350126000000"
+    },
+    {
+      "name": "potion_luck",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350127000000"
+    },
+    {
+      "name": "potion_slow_falling",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350128000000"
+    },
+    {
+      "name": "potion_long_slow_falling",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350129000000"
+    },
+    {
+      "name": "potion_wind_charged",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "010035012a000000"
+    },
+    {
+      "name": "potion_weaving",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "010035012b000000"
+    },
+    {
+      "name": "potion_oozing",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "010035012c000000"
+    },
+    {
+      "name": "potion_infested",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "010035012d000000"
+    },
+    {
+      "name": "potion_effect0_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010000c8010000000000"
+    },
+    {
+      "name": "potion_effect0_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "0100350000010000c8010001000000"
+    },
+    {
+      "name": "potion_effect1_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010101c8010000000000"
+    },
+    {
+      "name": "potion_effect1_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350000010101c8010001000000"
+    },
+    {
+      "name": "potion_effect2_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010202c8010000000000"
+    },
+    {
+      "name": "potion_effect2_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292460611,
+      "patch": "0100350000010202c8010001000000"
+    },
+    {
+      "name": "potion_effect3_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010303c8010000000000"
+    },
+    {
+      "name": "potion_effect3_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283056663,
+      "patch": "0100350000010303c8010001000000"
+    },
+    {
+      "name": "potion_effect4_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010400c8010000000000"
+    },
+    {
+      "name": "potion_effect4_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350000010400c8010001000000"
+    },
+    {
+      "name": "potion_effect5_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010501c8010000000000"
+    },
+    {
+      "name": "potion_effect5_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000010501c8010001000000"
+    },
+    {
+      "name": "potion_effect6_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010602c8010000000000"
+    },
+    {
+      "name": "potion_effect6_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "0100350000010602c8010001000000"
+    },
+    {
+      "name": "potion_effect7_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010703c8010000000000"
+    },
+    {
+      "name": "potion_effect7_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350000010703c8010001000000"
+    },
+    {
+      "name": "potion_effect8_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010800c8010000000000"
+    },
+    {
+      "name": "potion_effect8_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283768138,
+      "patch": "0100350000010800c8010001000000"
+    },
+    {
+      "name": "potion_effect9_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010901c8010000000000"
+    },
+    {
+      "name": "potion_effect9_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350000010901c8010001000000"
+    },
+    {
+      "name": "potion_effect10_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010a02c8010000000000"
+    },
+    {
+      "name": "potion_effect10_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287710960,
+      "patch": "0100350000010a02c8010001000000"
+    },
+    {
+      "name": "potion_effect11_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010b03c8010000000000"
+    },
+    {
+      "name": "potion_effect11_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "0100350000010b03c8010001000000"
+    },
+    {
+      "name": "potion_effect12_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010c00c8010000000000"
+    },
+    {
+      "name": "potion_effect12_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350000010c00c8010001000000"
+    },
+    {
+      "name": "potion_effect13_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010d01c8010000000000"
+    },
+    {
+      "name": "potion_effect13_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350000010d01c8010001000000"
+    },
+    {
+      "name": "potion_effect14_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010e02c8010000000000"
+    },
+    {
+      "name": "potion_effect14_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280229667,
+      "patch": "0100350000010e02c8010001000000"
+    },
+    {
+      "name": "potion_effect15_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010f03c8010000000000"
+    },
+    {
+      "name": "potion_effect15_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350000010f03c8010001000000"
+    },
+    {
+      "name": "potion_effect16_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011000c8010000000000"
+    },
+    {
+      "name": "potion_effect16_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283987539,
+      "patch": "0100350000011000c8010001000000"
+    },
+    {
+      "name": "potion_effect17_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011101c8010000000000"
+    },
+    {
+      "name": "potion_effect17_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350000011101c8010001000000"
+    },
+    {
+      "name": "potion_effect18_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011202c8010000000000"
+    },
+    {
+      "name": "potion_effect18_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "0100350000011202c8010001000000"
+    },
+    {
+      "name": "potion_effect19_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011303c8010000000000"
+    },
+    {
+      "name": "potion_effect19_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4285751638,
+      "patch": "0100350000011303c8010001000000"
+    },
+    {
+      "name": "potion_effect20_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011400c8010000000000"
+    },
+    {
+      "name": "potion_effect20_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294475043,
+      "patch": "0100350000011400c8010001000000"
+    },
+    {
+      "name": "potion_effect21_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011501c8010000000000"
+    },
+    {
+      "name": "potion_effect21_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280636069,
+      "patch": "0100350000011501c8010001000000"
+    },
+    {
+      "name": "potion_effect22_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011602c8010000000000"
+    },
+    {
+      "name": "potion_effect22_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000011602c8010001000000"
+    },
+    {
+      "name": "potion_effect23_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011703c8010000000000"
+    },
+    {
+      "name": "potion_effect23_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287930465,
+      "patch": "0100350000011703c8010001000000"
+    },
+    {
+      "name": "potion_effect24_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011800c8010000000000"
+    },
+    {
+      "name": "potion_effect24_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291756031,
+      "patch": "0100350000011800c8010001000000"
+    },
+    {
+      "name": "potion_effect25_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011901c8010000000000"
+    },
+    {
+      "name": "potion_effect25_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350000011901c8010001000000"
+    },
+    {
+      "name": "potion_effect26_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011a02c8010000000000"
+    },
+    {
+      "name": "potion_effect26_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290815053,
+      "patch": "0100350000011a02c8010001000000"
+    },
+    {
+      "name": "potion_effect27_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011b03c8010000000000"
+    },
+    {
+      "name": "potion_effect27_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350000011b03c8010001000000"
+    },
+    {
+      "name": "potion_effect28_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011c00c8010000000000"
+    },
+    {
+      "name": "potion_effect28_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280140497,
+      "patch": "0100350000011c00c8010001000000"
+    },
+    {
+      "name": "potion_effect29_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011d01c8010000000000"
+    },
+    {
+      "name": "potion_effect29_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287144894,
+      "patch": "0100350000011d01c8010001000000"
+    },
+    {
+      "name": "potion_effect30_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011e02c8010000000000"
+    },
+    {
+      "name": "potion_effect30_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278935864,
+      "patch": "0100350000011e02c8010001000000"
+    },
+    {
+      "name": "potion_effect31_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011f03c8010000000000"
+    },
+    {
+      "name": "potion_effect31_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282711876,
+      "patch": "0100350000011f03c8010001000000"
+    },
+    {
+      "name": "potion_effect32_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012000c8010000000000"
+    },
+    {
+      "name": "potion_effect32_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280887073,
+      "patch": "0100350000012000c8010001000000"
+    },
+    {
+      "name": "potion_effect33_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012101c8010000000000"
+    },
+    {
+      "name": "potion_effect33_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279674534,
+      "patch": "0100350000012101c8010001000000"
+    },
+    {
+      "name": "potion_effect34_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012202c8010000000000"
+    },
+    {
+      "name": "potion_effect34_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292755544,
+      "patch": "0100350000012202c8010001000000"
+    },
+    {
+      "name": "potion_effect35_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012303c8010000000000"
+    },
+    {
+      "name": "potion_effect35_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "0100350000012303c8010001000000"
+    },
+    {
+      "name": "potion_effect36_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012400c8010000000000"
+    },
+    {
+      "name": "potion_effect36_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "0100350000012400c8010001000000"
+    },
+    {
+      "name": "potion_effect37_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012501c8010000000000"
+    },
+    {
+      "name": "potion_effect37_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "0100350000012501c8010001000000"
+    },
+    {
+      "name": "potion_effect38_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012602c8010000000000"
+    },
+    {
+      "name": "potion_effect38_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "0100350000012602c8010001000000"
+    },
+    {
+      "name": "potion_effect39_false",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012703c8010000000000"
+    },
+    {
+      "name": "potion_effect39_true",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278255598,
+      "patch": "0100350000012703c8010001000000"
+    },
+    {
+      "name": "potion_custom0",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "01003501150100000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "potion_custom1193046",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279383126,
+      "patch": "01003501150100123456011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "potion_custom4278190080",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "010035011501ff000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "potion_custom2147483647",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "0100350115017fffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "potion_custom4294967295",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "010035011501ffffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "potion_mix-1",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "potion_mix0",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "potion_mix1",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286422210,
+      "patch": "010035011300030001c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "potion_mix255",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "potion_mix256",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "potion_mix2147483647",
+      "item": 1271,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_prototype",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0000"
+    },
+    {
+      "name": "splash_potion_removed",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "000135"
+    },
+    {
+      "name": "splash_potion_water",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350100000000"
+    },
+    {
+      "name": "splash_potion_mundane",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350101000000"
+    },
+    {
+      "name": "splash_potion_thick",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350102000000"
+    },
+    {
+      "name": "splash_potion_awkward",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350103000000"
+    },
+    {
+      "name": "splash_potion_night_vision",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350104000000"
+    },
+    {
+      "name": "splash_potion_long_night_vision",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350105000000"
+    },
+    {
+      "name": "splash_potion_invisibility",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350106000000"
+    },
+    {
+      "name": "splash_potion_long_invisibility",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350107000000"
+    },
+    {
+      "name": "splash_potion_leaping",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350108000000"
+    },
+    {
+      "name": "splash_potion_long_leaping",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350109000000"
+    },
+    {
+      "name": "splash_potion_strong_leaping",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "010035010a000000"
+    },
+    {
+      "name": "splash_potion_fire_resistance",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010b000000"
+    },
+    {
+      "name": "splash_potion_long_fire_resistance",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010c000000"
+    },
+    {
+      "name": "splash_potion_swiftness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010d000000"
+    },
+    {
+      "name": "splash_potion_long_swiftness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010e000000"
+    },
+    {
+      "name": "splash_potion_strong_swiftness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010f000000"
+    },
+    {
+      "name": "splash_potion_slowness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350110000000"
+    },
+    {
+      "name": "splash_potion_long_slowness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350111000000"
+    },
+    {
+      "name": "splash_potion_strong_slowness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350112000000"
+    },
+    {
+      "name": "splash_potion_turtle_master",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350113000000"
+    },
+    {
+      "name": "splash_potion_long_turtle_master",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350114000000"
+    },
+    {
+      "name": "splash_potion_strong_turtle_master",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464934,
+      "patch": "0100350115000000"
+    },
+    {
+      "name": "splash_potion_water_breathing",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350116000000"
+    },
+    {
+      "name": "splash_potion_long_water_breathing",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350117000000"
+    },
+    {
+      "name": "splash_potion_healing",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350118000000"
+    },
+    {
+      "name": "splash_potion_strong_healing",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350119000000"
+    },
+    {
+      "name": "splash_potion_harming",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011a000000"
+    },
+    {
+      "name": "splash_potion_strong_harming",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011b000000"
+    },
+    {
+      "name": "splash_potion_poison",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011c000000"
+    },
+    {
+      "name": "splash_potion_long_poison",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011d000000"
+    },
+    {
+      "name": "splash_potion_strong_poison",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011e000000"
+    },
+    {
+      "name": "splash_potion_regeneration",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "010035011f000000"
+    },
+    {
+      "name": "splash_potion_long_regeneration",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350120000000"
+    },
+    {
+      "name": "splash_potion_strong_regeneration",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350121000000"
+    },
+    {
+      "name": "splash_potion_strength",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350122000000"
+    },
+    {
+      "name": "splash_potion_long_strength",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350123000000"
+    },
+    {
+      "name": "splash_potion_strong_strength",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350124000000"
+    },
+    {
+      "name": "splash_potion_weakness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350125000000"
+    },
+    {
+      "name": "splash_potion_long_weakness",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350126000000"
+    },
+    {
+      "name": "splash_potion_luck",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350127000000"
+    },
+    {
+      "name": "splash_potion_slow_falling",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350128000000"
+    },
+    {
+      "name": "splash_potion_long_slow_falling",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350129000000"
+    },
+    {
+      "name": "splash_potion_wind_charged",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "010035012a000000"
+    },
+    {
+      "name": "splash_potion_weaving",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "010035012b000000"
+    },
+    {
+      "name": "splash_potion_oozing",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "010035012c000000"
+    },
+    {
+      "name": "splash_potion_infested",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "010035012d000000"
+    },
+    {
+      "name": "splash_potion_effect0_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010000c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect0_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "0100350000010000c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect1_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010101c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect1_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350000010101c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect2_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010202c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect2_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292460611,
+      "patch": "0100350000010202c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect3_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010303c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect3_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283056663,
+      "patch": "0100350000010303c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect4_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010400c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect4_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350000010400c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect5_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010501c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect5_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000010501c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect6_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010602c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect6_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "0100350000010602c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect7_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010703c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect7_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350000010703c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect8_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010800c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect8_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283768138,
+      "patch": "0100350000010800c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect9_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010901c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect9_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350000010901c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect10_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010a02c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect10_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287710960,
+      "patch": "0100350000010a02c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect11_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010b03c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect11_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "0100350000010b03c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect12_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010c00c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect12_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350000010c00c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect13_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010d01c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect13_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350000010d01c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect14_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010e02c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect14_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280229667,
+      "patch": "0100350000010e02c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect15_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010f03c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect15_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350000010f03c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect16_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011000c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect16_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283987539,
+      "patch": "0100350000011000c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect17_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011101c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect17_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350000011101c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect18_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011202c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect18_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "0100350000011202c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect19_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011303c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect19_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4285751638,
+      "patch": "0100350000011303c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect20_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011400c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect20_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294475043,
+      "patch": "0100350000011400c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect21_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011501c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect21_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280636069,
+      "patch": "0100350000011501c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect22_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011602c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect22_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000011602c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect23_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011703c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect23_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287930465,
+      "patch": "0100350000011703c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect24_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011800c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect24_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291756031,
+      "patch": "0100350000011800c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect25_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011901c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect25_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350000011901c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect26_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011a02c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect26_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290815053,
+      "patch": "0100350000011a02c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect27_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011b03c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect27_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350000011b03c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect28_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011c00c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect28_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280140497,
+      "patch": "0100350000011c00c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect29_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011d01c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect29_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287144894,
+      "patch": "0100350000011d01c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect30_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011e02c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect30_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278935864,
+      "patch": "0100350000011e02c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect31_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011f03c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect31_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282711876,
+      "patch": "0100350000011f03c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect32_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012000c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect32_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280887073,
+      "patch": "0100350000012000c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect33_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012101c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect33_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279674534,
+      "patch": "0100350000012101c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect34_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012202c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect34_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292755544,
+      "patch": "0100350000012202c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect35_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012303c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect35_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "0100350000012303c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect36_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012400c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect36_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "0100350000012400c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect37_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012501c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect37_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "0100350000012501c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect38_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012602c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect38_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "0100350000012602c8010001000000"
+    },
+    {
+      "name": "splash_potion_effect39_false",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012703c8010000000000"
+    },
+    {
+      "name": "splash_potion_effect39_true",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278255598,
+      "patch": "0100350000012703c8010001000000"
+    },
+    {
+      "name": "splash_potion_custom0",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "01003501150100000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "splash_potion_custom1193046",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279383126,
+      "patch": "01003501150100123456011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "splash_potion_custom4278190080",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "010035011501ff000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "splash_potion_custom2147483647",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "0100350115017fffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "splash_potion_custom4294967295",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "010035011501ffffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "splash_potion_mix-1",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_mix0",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_mix1",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286422210,
+      "patch": "010035011300030001c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_mix255",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_mix256",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "splash_potion_mix2147483647",
+      "item": 1442,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_prototype",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0000"
+    },
+    {
+      "name": "lingering_potion_removed",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "000135"
+    },
+    {
+      "name": "lingering_potion_water",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350100000000"
+    },
+    {
+      "name": "lingering_potion_mundane",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350101000000"
+    },
+    {
+      "name": "lingering_potion_thick",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350102000000"
+    },
+    {
+      "name": "lingering_potion_awkward",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350103000000"
+    },
+    {
+      "name": "lingering_potion_night_vision",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350104000000"
+    },
+    {
+      "name": "lingering_potion_long_night_vision",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350105000000"
+    },
+    {
+      "name": "lingering_potion_invisibility",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350106000000"
+    },
+    {
+      "name": "lingering_potion_long_invisibility",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350107000000"
+    },
+    {
+      "name": "lingering_potion_leaping",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350108000000"
+    },
+    {
+      "name": "lingering_potion_long_leaping",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350109000000"
+    },
+    {
+      "name": "lingering_potion_strong_leaping",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "010035010a000000"
+    },
+    {
+      "name": "lingering_potion_fire_resistance",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010b000000"
+    },
+    {
+      "name": "lingering_potion_long_fire_resistance",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010c000000"
+    },
+    {
+      "name": "lingering_potion_swiftness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010d000000"
+    },
+    {
+      "name": "lingering_potion_long_swiftness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010e000000"
+    },
+    {
+      "name": "lingering_potion_strong_swiftness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010f000000"
+    },
+    {
+      "name": "lingering_potion_slowness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350110000000"
+    },
+    {
+      "name": "lingering_potion_long_slowness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350111000000"
+    },
+    {
+      "name": "lingering_potion_strong_slowness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350112000000"
+    },
+    {
+      "name": "lingering_potion_turtle_master",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350113000000"
+    },
+    {
+      "name": "lingering_potion_long_turtle_master",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350114000000"
+    },
+    {
+      "name": "lingering_potion_strong_turtle_master",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464934,
+      "patch": "0100350115000000"
+    },
+    {
+      "name": "lingering_potion_water_breathing",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350116000000"
+    },
+    {
+      "name": "lingering_potion_long_water_breathing",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350117000000"
+    },
+    {
+      "name": "lingering_potion_healing",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350118000000"
+    },
+    {
+      "name": "lingering_potion_strong_healing",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350119000000"
+    },
+    {
+      "name": "lingering_potion_harming",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011a000000"
+    },
+    {
+      "name": "lingering_potion_strong_harming",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011b000000"
+    },
+    {
+      "name": "lingering_potion_poison",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011c000000"
+    },
+    {
+      "name": "lingering_potion_long_poison",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011d000000"
+    },
+    {
+      "name": "lingering_potion_strong_poison",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011e000000"
+    },
+    {
+      "name": "lingering_potion_regeneration",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "010035011f000000"
+    },
+    {
+      "name": "lingering_potion_long_regeneration",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350120000000"
+    },
+    {
+      "name": "lingering_potion_strong_regeneration",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350121000000"
+    },
+    {
+      "name": "lingering_potion_strength",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350122000000"
+    },
+    {
+      "name": "lingering_potion_long_strength",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350123000000"
+    },
+    {
+      "name": "lingering_potion_strong_strength",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350124000000"
+    },
+    {
+      "name": "lingering_potion_weakness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350125000000"
+    },
+    {
+      "name": "lingering_potion_long_weakness",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350126000000"
+    },
+    {
+      "name": "lingering_potion_luck",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350127000000"
+    },
+    {
+      "name": "lingering_potion_slow_falling",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350128000000"
+    },
+    {
+      "name": "lingering_potion_long_slow_falling",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350129000000"
+    },
+    {
+      "name": "lingering_potion_wind_charged",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "010035012a000000"
+    },
+    {
+      "name": "lingering_potion_weaving",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "010035012b000000"
+    },
+    {
+      "name": "lingering_potion_oozing",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "010035012c000000"
+    },
+    {
+      "name": "lingering_potion_infested",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "010035012d000000"
+    },
+    {
+      "name": "lingering_potion_effect0_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010000c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect0_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "0100350000010000c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect1_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010101c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect1_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350000010101c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect2_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010202c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect2_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292460611,
+      "patch": "0100350000010202c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect3_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010303c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect3_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283056663,
+      "patch": "0100350000010303c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect4_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010400c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect4_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350000010400c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect5_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010501c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect5_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000010501c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect6_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010602c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect6_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "0100350000010602c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect7_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010703c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect7_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350000010703c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect8_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010800c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect8_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283768138,
+      "patch": "0100350000010800c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect9_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010901c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect9_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350000010901c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect10_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010a02c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect10_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287710960,
+      "patch": "0100350000010a02c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect11_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010b03c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect11_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "0100350000010b03c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect12_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010c00c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect12_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350000010c00c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect13_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010d01c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect13_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350000010d01c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect14_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010e02c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect14_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280229667,
+      "patch": "0100350000010e02c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect15_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010f03c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect15_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350000010f03c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect16_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011000c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect16_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283987539,
+      "patch": "0100350000011000c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect17_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011101c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect17_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350000011101c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect18_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011202c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect18_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "0100350000011202c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect19_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011303c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect19_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4285751638,
+      "patch": "0100350000011303c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect20_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011400c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect20_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294475043,
+      "patch": "0100350000011400c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect21_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011501c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect21_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280636069,
+      "patch": "0100350000011501c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect22_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011602c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect22_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000011602c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect23_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011703c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect23_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287930465,
+      "patch": "0100350000011703c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect24_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011800c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect24_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291756031,
+      "patch": "0100350000011800c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect25_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011901c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect25_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350000011901c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect26_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011a02c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect26_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290815053,
+      "patch": "0100350000011a02c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect27_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011b03c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect27_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350000011b03c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect28_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011c00c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect28_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280140497,
+      "patch": "0100350000011c00c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect29_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011d01c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect29_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287144894,
+      "patch": "0100350000011d01c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect30_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011e02c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect30_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278935864,
+      "patch": "0100350000011e02c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect31_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011f03c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect31_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282711876,
+      "patch": "0100350000011f03c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect32_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012000c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect32_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280887073,
+      "patch": "0100350000012000c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect33_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012101c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect33_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279674534,
+      "patch": "0100350000012101c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect34_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012202c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect34_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292755544,
+      "patch": "0100350000012202c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect35_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012303c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect35_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "0100350000012303c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect36_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012400c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect36_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "0100350000012400c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect37_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012501c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect37_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "0100350000012501c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect38_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012602c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect38_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "0100350000012602c8010001000000"
+    },
+    {
+      "name": "lingering_potion_effect39_false",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012703c8010000000000"
+    },
+    {
+      "name": "lingering_potion_effect39_true",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278255598,
+      "patch": "0100350000012703c8010001000000"
+    },
+    {
+      "name": "lingering_potion_custom0",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "01003501150100000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "lingering_potion_custom1193046",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279383126,
+      "patch": "01003501150100123456011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "lingering_potion_custom4278190080",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "010035011501ff000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "lingering_potion_custom2147483647",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "0100350115017fffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "lingering_potion_custom4294967295",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "010035011501ffffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "lingering_potion_mix-1",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_mix0",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_mix1",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286422210,
+      "patch": "010035011300030001c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_mix255",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_mix256",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "lingering_potion_mix2147483647",
+      "item": 1445,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_prototype",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0000"
+    },
+    {
+      "name": "tipped_arrow_removed",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "000135"
+    },
+    {
+      "name": "tipped_arrow_water",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350100000000"
+    },
+    {
+      "name": "tipped_arrow_mundane",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350101000000"
+    },
+    {
+      "name": "tipped_arrow_thick",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350102000000"
+    },
+    {
+      "name": "tipped_arrow_awkward",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350103000000"
+    },
+    {
+      "name": "tipped_arrow_night_vision",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350104000000"
+    },
+    {
+      "name": "tipped_arrow_long_night_vision",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350105000000"
+    },
+    {
+      "name": "tipped_arrow_invisibility",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350106000000"
+    },
+    {
+      "name": "tipped_arrow_long_invisibility",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350107000000"
+    },
+    {
+      "name": "tipped_arrow_leaping",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350108000000"
+    },
+    {
+      "name": "tipped_arrow_long_leaping",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350109000000"
+    },
+    {
+      "name": "tipped_arrow_strong_leaping",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "010035010a000000"
+    },
+    {
+      "name": "tipped_arrow_fire_resistance",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010b000000"
+    },
+    {
+      "name": "tipped_arrow_long_fire_resistance",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "010035010c000000"
+    },
+    {
+      "name": "tipped_arrow_swiftness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010d000000"
+    },
+    {
+      "name": "tipped_arrow_long_swiftness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010e000000"
+    },
+    {
+      "name": "tipped_arrow_strong_swiftness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "010035010f000000"
+    },
+    {
+      "name": "tipped_arrow_slowness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350110000000"
+    },
+    {
+      "name": "tipped_arrow_long_slowness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350111000000"
+    },
+    {
+      "name": "tipped_arrow_strong_slowness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350112000000"
+    },
+    {
+      "name": "tipped_arrow_turtle_master",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350113000000"
+    },
+    {
+      "name": "tipped_arrow_long_turtle_master",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464166,
+      "patch": "0100350114000000"
+    },
+    {
+      "name": "tipped_arrow_strong_turtle_master",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287464934,
+      "patch": "0100350115000000"
+    },
+    {
+      "name": "tipped_arrow_water_breathing",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350116000000"
+    },
+    {
+      "name": "tipped_arrow_long_water_breathing",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350117000000"
+    },
+    {
+      "name": "tipped_arrow_healing",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350118000000"
+    },
+    {
+      "name": "tipped_arrow_strong_healing",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350119000000"
+    },
+    {
+      "name": "tipped_arrow_harming",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011a000000"
+    },
+    {
+      "name": "tipped_arrow_strong_harming",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "010035011b000000"
+    },
+    {
+      "name": "tipped_arrow_poison",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011c000000"
+    },
+    {
+      "name": "tipped_arrow_long_poison",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011d000000"
+    },
+    {
+      "name": "tipped_arrow_strong_poison",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "010035011e000000"
+    },
+    {
+      "name": "tipped_arrow_regeneration",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "010035011f000000"
+    },
+    {
+      "name": "tipped_arrow_long_regeneration",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350120000000"
+    },
+    {
+      "name": "tipped_arrow_strong_regeneration",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350121000000"
+    },
+    {
+      "name": "tipped_arrow_strength",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350122000000"
+    },
+    {
+      "name": "tipped_arrow_long_strength",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350123000000"
+    },
+    {
+      "name": "tipped_arrow_strong_strength",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350124000000"
+    },
+    {
+      "name": "tipped_arrow_weakness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350125000000"
+    },
+    {
+      "name": "tipped_arrow_long_weakness",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350126000000"
+    },
+    {
+      "name": "tipped_arrow_luck",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350127000000"
+    },
+    {
+      "name": "tipped_arrow_slow_falling",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350128000000"
+    },
+    {
+      "name": "tipped_arrow_long_slow_falling",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350129000000"
+    },
+    {
+      "name": "tipped_arrow_wind_charged",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "010035012a000000"
+    },
+    {
+      "name": "tipped_arrow_weaving",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "010035012b000000"
+    },
+    {
+      "name": "tipped_arrow_oozing",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "010035012c000000"
+    },
+    {
+      "name": "tipped_arrow_infested",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "010035012d000000"
+    },
+    {
+      "name": "tipped_arrow_effect0_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010000c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect0_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281592831,
+      "patch": "0100350000010000c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect1_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010101c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect1_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287344608,
+      "patch": "0100350000010101c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect2_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010202c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect2_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292460611,
+      "patch": "0100350000010202c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect3_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010303c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect3_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283056663,
+      "patch": "0100350000010303c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect4_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010400c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect4_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294952704,
+      "patch": "0100350000010400c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect5_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010501c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect5_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000010501c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect6_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010602c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect6_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4289291626,
+      "patch": "0100350000010602c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect7_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010703c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect7_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294836100,
+      "patch": "0100350000010703c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect8_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010800c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect8_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283768138,
+      "patch": "0100350000010800c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect9_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010901c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect9_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291648683,
+      "patch": "0100350000010901c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect10_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010a02c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect10_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287710960,
+      "patch": "0100350000010a02c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect11_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010b03c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect11_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294940928,
+      "patch": "0100350000010b03c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect12_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010c00c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect12_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288207552,
+      "patch": "0100350000010c00c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect13_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010d01c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect13_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294375158,
+      "patch": "0100350000010d01c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect14_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010e02c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect14_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280229667,
+      "patch": "0100350000010e02c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect15_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000010f03c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect15_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290969446,
+      "patch": "0100350000010f03c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect16_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011000c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect16_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4283987539,
+      "patch": "0100350000011000c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect17_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011101c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect17_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282928456,
+      "patch": "0100350000011101c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect18_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011202c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect18_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287079267,
+      "patch": "0100350000011202c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect19_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011303c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect19_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4285751638,
+      "patch": "0100350000011303c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect20_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011400c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect20_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294475043,
+      "patch": "0100350000011400c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect21_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011501c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect21_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280636069,
+      "patch": "0100350000011501c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect22_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011602c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect22_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294452259,
+      "patch": "0100350000011602c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect23_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011703c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect23_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287930465,
+      "patch": "0100350000011703c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect24_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011800c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect24_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4291756031,
+      "patch": "0100350000011800c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect25_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011901c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect25_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4284072198,
+      "patch": "0100350000011901c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect26_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011a02c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect26_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290815053,
+      "patch": "0100350000011a02c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect27_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011b03c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect27_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294168505,
+      "patch": "0100350000011b03c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect28_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011c00c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect28_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280140497,
+      "patch": "0100350000011c00c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect29_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011d01c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect29_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287144894,
+      "patch": "0100350000011d01c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect30_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011e02c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect30_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278935864,
+      "patch": "0100350000011e02c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect31_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000011f03c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect31_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4282711876,
+      "patch": "0100350000011f03c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect32_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012000c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect32_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4280887073,
+      "patch": "0100350000012000c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect33_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012101c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect33_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279674534,
+      "patch": "0100350000012101c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect34_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012202c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect34_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4292755544,
+      "patch": "0100350000012202c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect35_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012303c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect35_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4290628095,
+      "patch": "0100350000012303c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect36_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012400c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect36_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286081370,
+      "patch": "0100350000012400c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect37_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012501c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect37_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4288282531,
+      "patch": "0100350000012501c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect38_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012602c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect38_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4287404940,
+      "patch": "0100350000012602c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_effect39_false",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281884102,
+      "patch": "0100350000012703c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_effect39_true",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278255598,
+      "patch": "0100350000012703c8010001000000"
+    },
+    {
+      "name": "tipped_arrow_custom0",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "01003501150100000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "tipped_arrow_custom1193046",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4279383126,
+      "patch": "01003501150100123456011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "tipped_arrow_custom4278190080",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4278190080,
+      "patch": "010035011501ff000000011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "tipped_arrow_custom2147483647",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "0100350115017fffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "tipped_arrow_custom4294967295",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4294967295,
+      "patch": "010035011501ffffffff011202c80100010000010e646f65735f6e6f745f636f6c6f72"
+    },
+    {
+      "name": "tipped_arrow_mix-1",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_mix0",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286813628,
+      "patch": "010035011300030000c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_mix1",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4286422210,
+      "patch": "010035011300030001c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_mix255",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_mix256",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    },
+    {
+      "name": "tipped_arrow_mix2147483647",
+      "item": 1444,
+      "count": 1,
+      "default": 4281884102,
+      "argb": 4281788412,
+      "patch": "0100350113000300ff01c801000100001203c801000100000164c8010000000000"
+    }
+  ]
+}

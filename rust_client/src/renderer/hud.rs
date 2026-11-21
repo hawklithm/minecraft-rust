@@ -860,11 +860,13 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 // ── E68: inventory + container window drawing ──────────────────────────────
 
 /// Draw actual generated layers in model order, or the explicit missing sprite.
-fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),item:u32,w:u32,h:u32){
+fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),stack:&crate::inventory::Stack,w:u32,h:u32){
     let icons=super::item_icons::global();
-    for sprite in icons.icon(item){
+    let (sprites,colors)=icons.stack_icon(stack);
+    for (sprite,argb) in sprites.iter().zip(colors){
         let(uv0,uv1)=icons.uv(*sprite);
-        push_textured_quad(out,rect.0,rect.1,rect.2,rect.3,[1.0;4],w,h,uv0,uv1);
+        let color=[((argb>>16)&255)as f32/255.0,((argb>>8)&255)as f32/255.0,(argb&255)as f32/255.0,(argb>>24)as f32/255.0];
+        push_textured_quad(out,rect.0,rect.1,rect.2,rect.3,color,w,h,uv0,uv1);
     }
 }
 
@@ -894,11 +896,11 @@ fn draw_slot(
     let (x0, y0, x1, y1) = rect;
     push_quad(out, x0, y0, x1, y1, bg, w, h);
     if let Some(stack) = stack {
-        let (item, count) = (stack.item, stack.count);
+        let count = stack.count;
         if count > 0 {
             let pad = 6.0;
             let icon = (x0+pad,y0+pad,x1-pad,y1-pad);
-            draw_item(out,icon,item,w,h);
+            draw_item(out,icon,stack,w,h);
             draw_durability_bar(out, icon, stack, w, h);
             if count > 1 {
                 let label = format!("{}", count);
@@ -997,11 +999,11 @@ fn draw_window(
         }
     }
     if let Some(stack) = panel.carried.as_ref() {
-        let (item, count) = (stack.item, stack.count);
+        let count = stack.count;
         let s = 32.0;
         let (cx, cy) = cursor;
         let icon = (cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0);
-        draw_item(out,icon,item,w,h);
+        draw_item(out,icon,stack,w,h);
         draw_durability_bar(out, icon, stack, w, h);
         if count > 1 {
             push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),

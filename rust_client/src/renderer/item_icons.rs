@@ -1,6 +1,5 @@
-//! Bounded, versioned static item GUI sprites from the local resource cache.
-//! Dynamic/tinted/translucent items remain explicit missing sprites until their
-//! actual model consumers exist. No item-id hue substitutes for a resource.
+//! Bounded GUI sprites and verified per-layer runtime tint recipes.
+//! Unsupported model consumers remain explicit missing sprites.
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -24,6 +23,15 @@ struct Entry {
     status: String,
     layers: Vec<IconRect>,
     reason: Option<String>,
+    #[serde(default)]
+    tints: Vec<Option<Tint>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum Tint {
+    #[serde(rename = "potion")]
+    Potion { default: u32 },
 }
 
 #[derive(Deserialize)]
@@ -56,7 +64,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -72,12 +80,15 @@ impl ItemIcons {
         if !valid_rect(&manifest.missing) { return Err("invalid missing item sprite".into()); }
         for (id, (entry, key)) in manifest.items.iter().zip(keys).enumerate() {
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
-                || entry.layers.iter().any(|r| !valid_rect(r)) {
+                || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
+                || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
             match entry.status.as_str() {
                 "GENERATED_STATIC" if !entry.layers.is_empty() && id != 0 => {},
-                "CUBOID_STATIC" if manifest.schema == 2 && entry.layers.len() == 1 && id != 0 => {},
+                "CUBOID_STATIC" if manifest.schema >= 2 && entry.layers.len() == 1 && id != 0 => {},
+                "GENERATED_TINTED" if manifest.schema == 3 && id != 0 && !entry.layers.is_empty()
+                    && entry.tints.len() == entry.layers.len() && entry.tints.iter().any(Option::is_some) => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -115,7 +126,24 @@ impl ItemIcons {
         }
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC")).count() }
+    /// Resolve current components once per layer, without per-frame allocation.
+    pub fn stack_icon(&self, stack: &crate::inventory::Stack) -> (&[IconRect], [u32; 5]) {
+        let mut colors = [0xffff_ffff; 5];
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_TINTED") {
+            for (index, source) in entry.tints.iter().enumerate() {
+                if let Some(Tint::Potion { default }) = source {
+                    let Some(color) = super::item_tints::potion_color(stack, *default) else {
+                        return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
+                    };
+                    colors[index] = color;
+                }
+            }
+            return (&entry.layers, colors);
+        }
+        (self.icon(stack.item), colors)
+    }
+
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -131,7 +159,7 @@ pub fn global() -> &'static ItemIcons {
             else { vec![std::path::PathBuf::from("work/mc-assets"), "../work/mc-assets".into()] };
         for dir in dirs {
             match ItemIcons::load(&dir) {
-                Ok(icons) => { eprintln!("item icons: {} static items, {}x{}x{} RGBA ({} bytes)", icons.supported_items(), icons.side, icons.side, icons.layers, icons.pixels.len()); return icons; },
+                Ok(icons) => { eprintln!("item icons: {} supported items, {}x{}x{} RGBA ({} bytes)", icons.supported_items(), icons.side, icons.side, icons.layers, icons.pixels.len()); return icons; },
                 Err(error) => eprintln!("item icons unavailable: {error}"),
             }
         }
@@ -183,5 +211,25 @@ mod tests {
         let rect=value["items"][1]["layers"][0].clone();
         value["items"][1]["layers"].as_array_mut().unwrap().push(rect);
         assert!(decode(&value,pixels).is_err());
+    }
+
+    #[test]
+    fn runtime_tint_schema_preserves_layers_and_rejects_incomplete_recipes() {
+        let(mut value,pixels)=fixture();value["schema"]=3.into();
+        let rect=serde_json::json!({"x":2,"y":2,"width":2,"height":2,"layer":0});
+        value["items"][1]["layers"]=serde_json::json!([rect,rect]);
+        value["items"][1]["status"]="GENERATED_TINTED".into();
+        value["items"][1]["tints"]=serde_json::json!([{"type":"potion","default":0xff123456_u32},null]);
+        let icons=decode(&value,pixels.clone()).unwrap();
+        let mut stack=crate::inventory::Stack::of(1,1);let(sprites,colors)=icons.stack_icon(&stack);
+        assert_eq!(sprites.len(),2);assert_eq!(&colors[..2],&[0xff123456,0xffffffff]);
+        std::sync::Arc::make_mut(&mut stack.patch).set(53,component_core::Value::Potion(component_core::PotionContents{potion:None,color:Some(0x0100ff00),effects:Vec::new(),name:None}));
+        assert_eq!(&icons.stack_icon(&stack).1[..2],&[0xff00ff00,0xffffffff]);
+        std::sync::Arc::make_mut(&mut stack.patch).remove(53);assert_eq!(icons.stack_icon(&stack).1[0],0xff123456);
+        assert_eq!(icons.icon(1),icons.icon(999),"id-only access must not draw an uncolored runtime recipe");
+        for recipes in [serde_json::json!([]),serde_json::json!([null,null]),serde_json::json!([{"type":"potion","default":0}]),serde_json::json!([{"type":"dye","default":0},null]),serde_json::json!([{"type":"potion","default":0,"guessed":true},null])] {
+            let mut bad=value.clone();bad["items"][1]["tints"]=recipes;assert!(decode(&bad,pixels.clone()).is_err());
+        }
+        value["schema"]=2.into();assert!(decode(&value,pixels).is_err());
     }
 }

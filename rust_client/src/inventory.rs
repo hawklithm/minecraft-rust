@@ -127,7 +127,7 @@ impl Stack {
         Stack { item, count: if item==0 {0} else {count}, damage: 0, patch: Default::default() }
     }
 
-    fn effective_component(&self, id: u32) -> Option<&component_core::Value> {
+    pub(crate) fn effective_component(&self, id: u32) -> Option<&component_core::Value> {
         if self.item == 0 || self.count == 0 || self.patch.removed.contains(&id) { return None; }
         self.patch.added_value(id).or_else(|| component_core::prototypes::item(self.item)?.added_value(id))
     }

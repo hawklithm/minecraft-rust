@@ -1,7 +1,8 @@
 """Build a bounded GUI sprite cache from the user's local 26.3 client pack.
 
-Generated layers and bounded static cutout cuboid models are admitted here.
-Dynamic tints, animation and translucent cuboids keep an
+Generated layers, bounded static cutout cuboid models, and verified potion
+runtime-tint recipes are admitted here. Other dynamic tints, animation and
+translucent cuboids keep an
 explicit reason in the manifest; no block face or arbitrary hue substitutes
 for an unimplemented item model. Original resources stay in the ignored cache.
 """
@@ -21,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 2
+SCHEMA = 3
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -215,7 +216,15 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                 if item_id == 0:
                     entry["status"] = "EMPTY"
                 else:
-                    status, layers = pack.static_layers(definition)
+                    try:
+                        status, layers = pack.static_layers(definition)
+                    except Unsupported:
+                        node = definition.get("model", {})
+                        if node.get("type") != "minecraft:model" or not any(isinstance(source, dict) and source.get("type") == "minecraft:potion" for source in node.get("tints", [])):
+                            raise
+                        from item_icon_runtime_tints import generated_runtime_layers
+                        layers, entry["tints"] = generated_runtime_layers(pack, definition)
+                        status = "GENERATED_TINTED"
                     for path, image in layers:
                         if path not in sprites:
                             width, height = image.size
@@ -273,7 +282,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 
