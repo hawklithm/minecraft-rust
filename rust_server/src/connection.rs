@@ -4674,7 +4674,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                 _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),
             }
         }
-        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "vitals" | "respawn" | "kill"
+        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "defaultgamemode" | "vitals" | "respawn" | "kill"
         | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
         | "shoot" | "arrows"
         | "debug"
@@ -5728,13 +5728,32 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
                     }
                 }
                 "gamemode" => {
-                    let id: u8 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let Some(mode) = crate::vitals::GameMode::from_id(id) else {
-                        return "Usage: gamemode <0 survival|1 creative|2 adventure|3 spectator>".into();
+                    // `GameModeCommand`: accepts a numeric id or a name.
+                    let Some(mode) = parts
+                        .get(1)
+                        .and_then(|s| crate::vitals::GameMode::from_property(s))
+                    else {
+                        return "Usage: gamemode <survival|creative|adventure|spectator>".into();
                     };
                     for k in &keys {
                         w.set_player_game_mode(*k, mode);
                         lines.push(format!("gamemode {}", mode.name()));
+                    }
+                }
+                "defaultgamemode" => {
+                    // `DefaultGameModeCommands`: sets `LevelSettings.gameType` and
+                    // applies it to every online player.  New players then inherit
+                    // it through `BlockWorld.default_game_mode`.
+                    let Some(mode) = parts
+                        .get(1)
+                        .and_then(|s| crate::vitals::GameMode::from_property(s))
+                    else {
+                        return "Usage: defaultgamemode <survival|creative|adventure|spectator>".into();
+                    };
+                    w.default_game_mode = mode;
+                    for k in &keys {
+                        w.set_player_game_mode(*k, mode);
+                        lines.push(format!("defaultgamemode {}", mode.name()));
                     }
                 }
                 _ => {
@@ -7373,6 +7392,125 @@ mod r07_chunk_generation_tests {
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0, world: Mutex::new(world),
         })
+    }
+
+    /// R03.1: `/defaultgamemode` must set the world default AND apply to online
+    /// players; `/gamemode` must accept a name as well as a numeric id.
+    ///
+    /// `defaultgamemode` was registered in `commands_data.rs` but had no handler, so
+    /// the command silently fell through to the vitals dump.  Both commands now go
+    /// through `run_command`, i.e. the real RCON/console path.
+    #[test]
+    fn e291_defaultgamemode_sets_the_world_default_and_applies_to_players() {
+        let state = isolated_state();
+        let key = 1u64;
+        {
+            let mut w = state.world.lock().unwrap();
+            w.join_inventory(key); // create the inventory so the command has a target
+            assert_eq!(
+                w.default_game_mode,
+                crate::vitals::GameMode::Survival,
+                "sanity: the test world starts on the survival default"
+            );
+        }
+
+        // `/defaultgamemode creative` sets the default and the online player.
+        let reply = run_command(&state, "defaultgamemode creative");
+        assert!(reply.contains("defaultgamemode creative"), "reply was {reply:?}");
+        {
+            let w = state.world.lock().unwrap();
+            assert_eq!(
+                w.default_game_mode,
+                crate::vitals::GameMode::Creative,
+                "the world default must change"
+            );
+            assert_eq!(
+                w.player_vitals(key).map(|v| v.game_mode),
+                Some(crate::vitals::GameMode::Creative),
+                "online players are moved to the new default"
+            );
+        }
+
+        // A player who joins afterwards inherits it.
+        {
+            let mut w = state.world.lock().unwrap();
+            let fresh = 2u64;
+            w.join_inventory(fresh);
+            assert_eq!(
+                w.player_vitals(fresh).map(|v| v.game_mode),
+                Some(crate::vitals::GameMode::Creative),
+                "a newly joining player must inherit the world default"
+            );
+            assert!(w.player_has_infinite_materials(fresh));
+        }
+
+        // `/defaultgamemode` also accepts the numeric form.
+        let reply = run_command(&state, "defaultgamemode 0");
+        assert!(reply.contains("defaultgamemode survival"), "reply was {reply:?}");
+        assert_eq!(
+            state.world.lock().unwrap().default_game_mode,
+            crate::vitals::GameMode::Survival
+        );
+
+        // Junk is refused with usage text and changes nothing.
+        let reply = run_command(&state, "defaultgamemode notamode");
+        assert!(reply.starts_with("Usage: defaultgamemode"), "reply was {reply:?}");
+        assert_eq!(
+            state.world.lock().unwrap().default_game_mode,
+            crate::vitals::GameMode::Survival,
+            "a refused command must not change the default"
+        );
+    }
+
+    /// R03.1: `/gamemode` accepts a name (vanilla `GameType.byName`) as well as an id,
+    /// and refuses junk.
+    #[test]
+    fn e291_gamemode_accepts_names_and_rejects_junk() {
+        let state = isolated_state();
+        let key = 1u64;
+        state.world.lock().unwrap().join_inventory(key);
+
+        for (arg, expected) in [
+            ("creative", crate::vitals::GameMode::Creative),
+            ("adventure", crate::vitals::GameMode::Adventure),
+            ("3", crate::vitals::GameMode::Spectator),
+            ("survival", crate::vitals::GameMode::Survival),
+        ] {
+            let reply = run_command(&state, &format!("gamemode {arg}"));
+            assert!(
+                reply.contains(expected.name()),
+                "gamemode {arg}: reply was {reply:?}"
+            );
+            assert_eq!(
+                state
+                    .world
+                    .lock()
+                    .unwrap()
+                    .player_vitals(key)
+                    .map(|v| v.game_mode),
+                Some(expected),
+                "gamemode {arg} must apply"
+            );
+        }
+
+        // Junk is refused and the player's mode is unchanged.
+        state
+            .world
+            .lock()
+            .unwrap()
+            .set_player_game_mode(key, crate::vitals::GameMode::Adventure);
+        let reply = run_command(&state, "gamemode nonsense");
+        assert!(reply.starts_with("Usage: gamemode"), "reply was {reply:?}");
+        assert_eq!(
+            state
+                .world
+                .lock()
+                .unwrap()
+                .player_vitals(key)
+                .map(|v| v.game_mode),
+            Some(crate::vitals::GameMode::Adventure),
+            "a refused gamemode must not change the player"
+        );
     }
 
     async fn socket_pair() -> (TcpStream, GameConnection) {
