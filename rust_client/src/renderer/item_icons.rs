@@ -35,6 +35,8 @@ struct Variant {
     has_component: Option<u32>,
     #[serde(default)]
     broken: Option<bool>,
+    #[serde(default)]
+    trim_material: Option<String>,
     layers: Vec<IconRect>,
     #[serde(default)]
     tints: Vec<Option<Tint>>,
@@ -81,7 +83,7 @@ impl ItemIcons {
         let size = (manifest.side as usize).checked_mul(manifest.side as usize)
             .and_then(|n| n.checked_mul(manifest.pages as usize)).and_then(|n| n.checked_mul(4))
             .ok_or("item icon atlas size overflow")?;
-        if !matches!(manifest.schema, 1 | 2 | 3 | 4) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
+        if !matches!(manifest.schema, 1 | 2 | 3 | 4 | 5) || manifest.format != "RGBA8" || !manifest.side.is_power_of_two()
             || manifest.side > 2048 || !(1..=8).contains(&manifest.pages)
             || size > MAX_PIXEL_BYTES || size != pixels.len() || size != manifest.pixel_bytes {
             return Err("item icon cache version/dimensions/length mismatch".into());
@@ -103,7 +105,7 @@ impl ItemIcons {
             if entry.id as usize != id || entry.key != *key || entry.layers.len() > 5
                 || entry.layers.iter().any(|r| !valid_rect(r)) || entry.tints.len() > 5
                 || (entry.status != "GENERATED_TINTED" && !entry.tints.is_empty())
-                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL") && !entry.variants.is_empty()) {
+                || (!matches!(entry.status.as_str(), "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT") && !entry.variants.is_empty()) {
                 return Err(format!("item icon mapping invalid at {id}"));
             }
             match entry.status.as_str() {
@@ -121,6 +123,14 @@ impl ItemIcons {
                     && entry.variants[0].has_component.is_none() && entry.variants[1].broken.is_none()
                     && entry.variants[1].has_component.is_none() && entry.variants.iter().all(|v|
                         !v.layers.is_empty() && v.layers.len() <= 5 && v.layers.iter().all(&valid_rect) && v.tints.is_empty()) => {},
+                "GENERATED_TRIM_SELECT" if manifest.schema == 5 && id != 0 && entry.layers.is_empty()
+                    && (2..=33).contains(&entry.variants.len())
+                    && entry.variants.iter().all(|v| v.has_component.is_none() && v.broken.is_none()
+                        && !v.layers.is_empty() && v.layers.len() <= 5 && v.layers.iter().all(&valid_rect)
+                        && (v.tints.is_empty() || valid_recipe(&v.layers, &v.tints)))
+                    && entry.variants.last().is_some_and(|v| v.trim_material.is_none())
+                    && entry.variants[..entry.variants.len() - 1].iter().all(|v| v.trim_material.as_deref().is_some_and(|m| m.starts_with("minecraft:")))
+                    && { let mut materials = std::collections::BTreeSet::new(); entry.variants[..entry.variants.len() - 1].iter().all(|v| materials.insert(v.trim_material.as_deref().unwrap())) } => {},
                 "EMPTY" if id == 0 && entry.layers.is_empty() => {},
                 "UNSUPPORTED" if entry.layers.is_empty() && entry.reason.as_ref().is_some_and(|r| !r.is_empty()) => {},
                 _ => return Err(format!("item icon status invalid at {id}")),
@@ -160,6 +170,12 @@ impl ItemIcons {
 
     /// Resolve current components once per layer, without per-frame allocation.
     pub fn stack_icon(&self, stack: &crate::inventory::Stack) -> (&[IconRect], [u32; 5]) {
+        self.stack_icon_in_context(stack, None)
+    }
+
+    /// Dynamic trim holder ids have no process-global meaning; resolve them
+    /// through the registry snapshot that decoded the current inventory.
+    pub fn stack_icon_in_context(&self, stack: &crate::inventory::Stack, registry: Option<&component_core::registry_context::RegistryContext>) -> (&[IconRect], [u32; 5]) {
         let mut colors = [0xffff_ffff; 5];
         let apply_tints = |tints: &[Option<Tint>], colors: &mut [u32; 5]| {
             for (index, source) in tints.iter().enumerate() {
@@ -192,10 +208,27 @@ impl ItemIcons {
             let variant = if stack.next_damage_will_break() { &entry.variants[0] } else { &entry.variants[1] };
             return (&variant.layers, colors);
         }
+        if let Some(entry) = self.items.get(stack.item as usize).filter(|entry| entry.status == "GENERATED_TRIM_SELECT") {
+            let material = match stack.effective_component(58) {
+                None => None,
+                Some(component_core::Value::ArmorTrim(trim)) => registry
+                    .and_then(|registry| registry.name_by_registry("minecraft:trim_material", trim.material)),
+                Some(_) => return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]),
+            };
+            if stack.effective_component(58).is_some() && material.is_none() {
+                return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
+            }
+            let variant = entry.variants.iter().find(|variant| variant.trim_material.as_deref() == material)
+                .or_else(|| entry.variants.last()).expect("validated trim variants");
+            if !apply_tints(&variant.tints, &mut colors) {
+                return (std::slice::from_ref(&self.missing), [0xffff_ffff; 5]);
+            }
+            return (&variant.layers, colors);
+        }
         (self.icon(stack.item), colors)
     }
 
-    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL")).count() }
+    pub fn supported_items(&self) -> usize { self.items.iter().filter(|e| matches!(e.status.as_str(), "GENERATED_STATIC" | "CUBOID_STATIC" | "GENERATED_TINTED" | "GENERATED_DYED_CONDITIONAL" | "GENERATED_BROKEN_CONDITIONAL" | "GENERATED_TRIM_SELECT")).count() }
     /// Negative layers tag item draws; the vertex shader restores the array index.
     pub fn uv(&self, r: IconRect) -> ([f32; 3], [f32; 3]) {
         let side = self.side as f32; let layer = -(r.layer as f32) - 1.0;
@@ -320,5 +353,26 @@ mod tests {
         std::sync::Arc::make_mut(&mut stack.patch).set(3,component_core::Value::Int(4));assert!(stack.next_damage_will_break());assert_eq!(icons.stack_icon(&stack).0[0].x,2);
         std::sync::Arc::make_mut(&mut stack.patch).set(4,component_core::Value::Unit);assert!(!stack.next_damage_will_break());assert_eq!(icons.stack_icon(&stack).0[0].x,0);
         let mut bad=value.clone();bad["items"][1]["variants"][0]["tints"]=serde_json::json!([null]);assert!(decode(&bad,pixels).is_err());
+    }
+    #[test]
+    fn trim_selector_resolves_holder_ids_only_through_its_registry_context() {
+        let(mut value,pixels)=fixture();value["schema"]=5.into();let trimmed=serde_json::json!({"x":2,"y":2,"width":2,"height":2,"layer":0});
+        value["items"][1]["status"]="GENERATED_TRIM_SELECT".into();value["items"][1]["layers"]=serde_json::json!([]);
+        value["items"][1]["variants"]=serde_json::json!([
+            {"trim_material":"minecraft:copper","layers":[trimmed],"tints":[]},
+            {"layers":[serde_json::json!({"x":2,"y":0,"width":2,"height":2,"layer":0})],"tints":[]}
+        ]);
+        let icons=decode(&value,pixels.clone()).unwrap();let mut stack=crate::inventory::Stack::of(1,1);
+        assert_eq!(icons.stack_icon(&stack).0[0].x,2);
+        std::sync::Arc::make_mut(&mut stack.patch).set(58,component_core::Value::ArmorTrim(component_core::ArmorTrim{material:0,pattern:0}));
+        assert_eq!(icons.stack_icon(&stack).0[0].x,0,"trim without its dynamic registry must not pretend to be fallback");
+        fn varint(out:&mut Vec<u8>,mut n:u32){while n>=128{out.push((n as u8)|128);n>>=7;}out.push(n as u8)}
+        fn identifier(out:&mut Vec<u8>,value:&str){varint(out,value.len()as u32);out.extend(value.as_bytes())}
+        let mut packet=Vec::new();identifier(&mut packet,"minecraft:trim_material");varint(&mut packet,2);identifier(&mut packet,"minecraft:copper");packet.push(0);identifier(&mut packet,"minecraft:iron");packet.push(0);
+        let mut registry=component_core::registry_context::RegistryContext::default();registry.observe_registry_data(&packet).unwrap();
+        assert_eq!(icons.stack_icon_in_context(&stack,Some(&registry)).0[0].y,2);
+        std::sync::Arc::make_mut(&mut stack.patch).set(58,component_core::Value::ArmorTrim(component_core::ArmorTrim{material:1,pattern:0}));
+        assert_eq!(icons.stack_icon_in_context(&stack,Some(&registry)).0[0].y,0,"unmatched registered material uses the model fallback");
+        let mut bad=value.clone();bad["items"][1]["variants"][0]["trim_material"]="copper".into();assert!(decode(&bad,pixels).is_err());
     }
 }

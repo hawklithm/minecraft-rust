@@ -54,7 +54,7 @@ pub enum Value {
     Int(i32), Unit, Rarity(u32), CustomData(Tag), Component(Tag),
     Lore(Vec<Tag>), Enchantments(BTreeMap<u32, u32>),
     Potion(PotionContents),
-    Color(u32), Firework(FireworkExplosion),
+    Color(u32), Firework(FireworkExplosion), ArmorTrim(ArmorTrim),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +77,9 @@ pub struct FireworkExplosion {
     pub trail: bool,
     pub twinkle: bool,
 }
+/// Raw dynamic-registry holder ids carried by ArmorTrim.STREAM_CODEC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArmorTrim { pub material: u32, pub pattern: u32 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Patch {
@@ -259,6 +262,7 @@ impl<'a> Cursor<'a> {
                     Value::Potion(PotionContents { potion, color, effects, name })
                 },
                 DYED_COLOR => Value::Color(self.i32()? as u32),
+                TRIM => Value::ArmorTrim(ArmorTrim { material: self.holder(id)?, pattern: self.holder(id)? }),
                 FIREWORK_EXPLOSION => {
                     let shape = self.varint()?;
                     let read_colors = |cursor: &mut Self| -> Result<Vec<u32>, Error> {
@@ -378,6 +382,7 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 if let Some(name) = &p.name { varint(out,name.len() as u32); out.extend(name.as_bytes()); }
             },
             Value::Color(color) => out.extend(color.to_be_bytes()),
+            Value::ArmorTrim(trim) => { varint(out, trim.material); varint(out, trim.pattern); },
             Value::Firework(firework) => {
                 varint(out, firework.shape);
                 for colors in [&firework.colors, &firework.fade_colors] {
@@ -398,4 +403,23 @@ fn write_details(out: &mut Vec<u8>, d: &EffectDetails) {
 pub fn write_stack(out: &mut Vec<u8>, stack: &WireStack) {
     if stack.item.is_none() || stack.item == Some(0) || stack.count == 0 { varint(out,0); return; }
     varint(out,stack.count); varint(out,stack.item.unwrap()); write_patch(out,&stack.patch);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trim_component_uses_the_two_raw_dynamic_holder_varints() {
+        // DataComponentPatch: added=1, removed=0, component=58, material=10,
+        // pattern=17. ArmorTrim.STREAM_CODEC is holder(trim_material) followed
+        // by holder(trim_pattern), with no discriminator or NBT framing.
+        let raw = [1, 0, 58, 10, 17];
+        let patch = Cursor::new(&raw, 0).patch().unwrap();
+        assert_eq!(patch.added_value(58), Some(&Value::ArmorTrim(ArmorTrim { material: 10, pattern: 17 })));
+        let mut written = Vec::new(); write_patch(&mut written, &patch);
+        assert_eq!(written, raw);
+        let wire = WireStack { item: Some(1), count: 1, patch };
+        let mut stack = Vec::new(); write_stack_checked(&mut stack, &wire, 2).unwrap();
+        assert_eq!(&stack[2..], raw);
+    }
 }

@@ -71,3 +71,43 @@ def broken_conditional_generated_layers(pack, definition):
     if true_status != "GENERATED_STATIC" or false_status != "GENERATED_STATIC":
         raise Unsupported("runtime broken condition branches are not generated")
     return [(True, true_layers), (None, false_layers)]
+
+
+def trim_select_generated_layers(pack, definition):
+    """Admit the direct armor `trim_material` selector and preserve each key."""
+    node = definition.get("model", {})
+    if (definition.get("oversized_in_gui", False) or not isinstance(node, dict)
+            or set(node) - {"type", "property", "cases", "fallback"}
+            or node.get("type") != "minecraft:select"
+            or node.get("property") != "minecraft:trim_material"):
+        raise Unsupported("runtime trim selector requires the exact armor material split")
+    cases, fallback = node.get("cases"), node.get("fallback")
+    if not isinstance(cases, list) or not (1 <= len(cases) <= 32) or not isinstance(fallback, dict):
+        raise Unsupported("runtime trim selector cases/fallback out of bound")
+
+    def branch(model):
+        if not isinstance(model, dict):
+            raise Unsupported("runtime trim selector branch must be an object")
+        try:
+            _, layers = pack.static_layers({"model": model})
+            return layers, []
+        except Unsupported:
+            if (model.get("type") == "minecraft:model"
+                    and any(isinstance(source, dict) and source.get("type") in ("minecraft:potion", "minecraft:dye", "minecraft:firework")
+                            for source in model.get("tints", []))):
+                return generated_runtime_layers(pack, {"model": model})
+            raise
+
+    seen, variants = set(), []
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {"when", "model"} or not isinstance(case["when"], str):
+            raise Unsupported("runtime trim selector case is malformed")
+        material = case["when"]
+        if material in seen or not material.startswith("minecraft:"):
+            raise Unsupported("runtime trim selector material key is invalid")
+        seen.add(material)
+        layers, tints = branch(case["model"])
+        variants.append((material, layers, tints))
+    layers, tints = branch(fallback)
+    variants.append((None, layers, tints))
+    return variants

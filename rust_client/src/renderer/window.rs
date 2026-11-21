@@ -1667,7 +1667,7 @@ impl PlayApp {
     /// E68: copy the shared inventory state into the HUD snapshot.
     /// Called before `self.state.as_mut()` so the borrows stay disjoint.
     fn sync_inventory_hud(&mut self) {
-        let (hotbar, selected, panel) = {
+        let (hotbar, selected, panel, registry_context) = {
             let inv = match self.session.inventory.lock() {
                 Ok(inv) => inv,
                 Err(_) => return,
@@ -1675,6 +1675,7 @@ impl PlayApp {
             HudState::inventory_projection(&inv)
         };
         self.hud.hotbar = hotbar;
+        self.hud.registry_context = registry_context;
         self.hud.selected_slot = selected;
         self.session.selected_slot = selected;
         let (chat_lines, suggestions) = self.session.chat.lock()

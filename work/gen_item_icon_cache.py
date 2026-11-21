@@ -22,7 +22,7 @@ from PIL import Image
 from item_icon_errors import Unsupported
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 4
+SCHEMA = 5
 SIDE = 1024
 MAX_PAGES = 8
 MAX_RESOURCE = 2 * 1024 * 1024
@@ -132,13 +132,46 @@ class Pack:
             metadata = self.json(path + ".mcmeta")
             if "animation" in metadata:
                 raise Unsupported("animated sprite requires tick-aware frame selection")
-        with Image.open(io.BytesIO(self.read(path))) as image:
-            if not 1 <= image.width <= 512 or not 1 <= image.height <= 512:
-                raise Unsupported("sprite dimensions exceed bound")
-            rgba = image.convert("RGBA")
+        try:
+            raw = self.read(path)
+            with Image.open(io.BytesIO(raw)) as image:
+                rgba = image.convert("RGBA")
+        except Unsupported:
+            rgba = self.paletted_trim_sprite(value, path)
+        if not 1 <= rgba.width <= 512 or not 1 <= rgba.height <= 512:
+            raise Unsupported("sprite dimensions exceed bound")
         if rgba.width != rgba.height:
             raise Unsupported("non-square generated sprite requires explicit frame geometry")
         return path, rgba
+
+    def paletted_trim_sprite(self, value: str, path: str) -> Image.Image:
+        """Mirror items.json's bounded `paletted_permutations` trim sprites."""
+        prefix = "minecraft:trims/items/"
+        name = value.removeprefix(prefix) if value.startswith(prefix) else ""
+        if not name.endswith("_trim") and "_trim_" not in name:
+            raise Unsupported("missing resource " + path)
+        kind, marker, material = name.partition("_trim_")
+        if not marker or kind not in {"helmet", "chestplate", "leggings", "boots"}:
+            raise Unsupported("missing resource " + path)
+        permitted = {"amethyst", "copper", "copper_darker", "diamond", "diamond_darker", "emerald", "gold", "gold_darker", "iron", "iron_darker", "lapis", "netherite", "netherite_darker", "quartz", "redstone", "resin"}
+        if material not in permitted:
+            raise Unsupported("missing resource " + path)
+        base_path = resource(f"minecraft:trims/items/{kind}_trim", "textures", ".png")
+        palette_path = resource("minecraft:palettes/trim_base", "textures", ".png")
+        target_path = resource(f"minecraft:palettes/trim/{material}", "textures", ".png")
+        with Image.open(io.BytesIO(self.read(base_path))) as image:
+            base = image.convert("RGBA")
+        with Image.open(io.BytesIO(self.read(palette_path))) as image:
+            palette = image.convert("RGBA")
+        with Image.open(io.BytesIO(self.read(target_path))) as image:
+            target = image.convert("RGBA")
+        if palette.size != target.size or palette.width * palette.height > 256:
+            raise Unsupported("trim palette dimensions are invalid")
+        mapping = dict(zip(palette.getdata(), target.getdata()))
+        output = Image.new("RGBA", base.size)
+        output.putdata([mapping.get(pixel, pixel) for pixel in base.getdata()])
+        self.sources[path] = hashlib.sha256((self.sources[base_path] + self.sources[palette_path] + self.sources[target_path]).encode()).hexdigest()
+        return output
 
     def generated_layers(self, definition: dict) -> list[tuple[str, Image.Image]]:
         node = definition.get("model", {})
@@ -226,13 +259,16 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                             layers, entry["tints"] = generated_runtime_layers(pack, definition)
                             status = "GENERATED_TINTED"
                         else:
-                            from item_icon_runtime_tints import broken_conditional_generated_layers,dyed_conditional_generated_layers
+                            from item_icon_runtime_tints import broken_conditional_generated_layers,dyed_conditional_generated_layers,trim_select_generated_layers
                             if node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:has_component" and node.get("component") == "minecraft:dyed_color":
                                 variants = dyed_conditional_generated_layers(pack, definition)
                                 conditional_kind = "dyed"
                             elif node.get("type") == "minecraft:condition" and node.get("property") == "minecraft:broken":
                                 variants = broken_conditional_generated_layers(pack, definition)
                                 conditional_kind = "broken"
+                            elif node.get("type") == "minecraft:select" and node.get("property") == "minecraft:trim_material":
+                                variants = trim_select_generated_layers(pack, definition)
+                                conditional_kind = "trim"
                             else:
                                 raise
                             entry["variants"] = []
@@ -243,9 +279,11 @@ def build(jar: Path, keys: list[str]) -> tuple[dict, bytes]:
                                     variant["has_component"] = predicate
                                 if conditional_kind == "broken" and predicate is not None:
                                     variant["broken"] = predicate
+                                if conditional_kind == "trim" and predicate is not None:
+                                    variant["trim_material"] = predicate
                                 entry["variants"].append(variant)
                                 batches.append((variant, variant_layers))
-                            status = "GENERATED_DYED_CONDITIONAL" if conditional_kind == "dyed" else "GENERATED_BROKEN_CONDITIONAL"
+                            status = {"dyed": "GENERATED_DYED_CONDITIONAL", "broken": "GENERATED_BROKEN_CONDITIONAL", "trim": "GENERATED_TRIM_SELECT"}[conditional_kind]
                     if batches is None:
                         batches = [(entry, layers)]
                     for target, target_layers in batches:
@@ -306,7 +344,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     atomic(args.output / "item_icons.rgba", raw)
     atomic(args.output / "item_icons.json", (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "EMPTY", "UNSUPPORTED")}
+    counts = {status: sum(item["status"] == status for item in manifest["items"]) for status in ("GENERATED_STATIC", "CUBOID_STATIC", "GENERATED_TINTED", "GENERATED_DYED_CONDITIONAL", "GENERATED_BROKEN_CONDITIONAL", "GENERATED_TRIM_SELECT", "EMPTY", "UNSUPPORTED")}
     print(json.dumps({"items": len(manifest["items"]), "counts": counts, "sprites": len({layer["source"] for item in manifest["items"] for layer in item["layers"]}), "pages": manifest["pages"], "bytes": len(raw), "crc32c": manifest["pixels_crc32c"]}))
 
 

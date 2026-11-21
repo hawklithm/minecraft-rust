@@ -4,10 +4,11 @@
 use crate::{component_ids::*, hash_ops as ops, EffectDetails, Error, Tag, Value, MAX_NBT_DEPTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReferenceRegistry { Enchantment, Potion, MobEffect }
+pub enum ReferenceRegistry { Enchantment, Potion, MobEffect, TrimMaterial, TrimPattern }
 impl ReferenceRegistry {
     fn key(self) -> &'static str { match self {
         Self::Enchantment => "minecraft:enchantment", Self::Potion => "minecraft:potion", Self::MobEffect => "minecraft:mob_effect",
+        Self::TrimMaterial => "minecraft:trim_material", Self::TrimPattern => "minecraft:trim_pattern",
     } }
 }
 pub trait RegistryNames {
@@ -146,6 +147,10 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             Ok(ops::map(&fields))
         }
         (DYED_COLOR, Value::Color(value)) => Ok(ops::int(*value as i32)),
+        (TRIM, Value::ArmorTrim(value)) => Ok(ops::map(&[
+            field("material", reference(context, ReferenceRegistry::TrimMaterial, value.material)?),
+            field("pattern", reference(context, ReferenceRegistry::TrimPattern, value.pattern)?),
+        ])),
         (FIREWORK_EXPLOSION, Value::Firework(value)) => {
             if value.colors.len() > 256 || value.fade_colors.len() > 256 { return Err(Error::Limit); }
             let shape = ["small_ball", "large_ball", "star", "creeper", "burst"].get(value.shape as usize).ok_or(Error::Invalid)?;
@@ -156,7 +161,7 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

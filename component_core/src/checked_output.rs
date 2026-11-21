@@ -111,13 +111,14 @@ impl Size {
                 Ok(())
             }
             (DYED_COLOR, Value::Color(_)) => self.add(4),
+            (TRIM, Value::ArmorTrim(value)) => { self.varint(value.material)?; self.varint(value.pattern) },
             (FIREWORK_EXPLOSION, Value::Firework(value)) => {
                 if value.colors.len() > 256 || value.fade_colors.len() > 256 { return Err(Error::Limit); }
                 self.varint(value.shape)?;
                 for colors in [&value.colors, &value.fade_colors] { self.varint(colors.len() as u32)?; self.add(colors.len().checked_mul(4).ok_or(Error::Limit)?)?; }
                 self.add(2)
             }
-            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
             _ => Err(Error::Unsupported(id)),
         }
     }

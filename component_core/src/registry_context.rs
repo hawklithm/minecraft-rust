@@ -151,6 +151,8 @@ fn registry_key(registry: ReferenceRegistry) -> &'static str {
         ReferenceRegistry::Enchantment => "minecraft:enchantment",
         ReferenceRegistry::Potion => "minecraft:potion",
         ReferenceRegistry::MobEffect => "minecraft:mob_effect",
+        ReferenceRegistry::TrimMaterial => "minecraft:trim_material",
+        ReferenceRegistry::TrimPattern => "minecraft:trim_pattern",
     }
 }
 impl RegistryNames for RegistryContext {

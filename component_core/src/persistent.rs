@@ -73,6 +73,7 @@ fn modeled(id: u32) -> bool {
             | STORED_ENCHANTMENTS
             | POTION_CONTENTS
             | DYED_COLOR
+            | TRIM
             | FIREWORK_EXPLOSION
     )
 }
@@ -86,6 +87,8 @@ fn reference(
             ReferenceRegistry::Enchantment => "minecraft:enchantment",
             ReferenceRegistry::Potion => "minecraft:potion",
             ReferenceRegistry::MobEffect => "minecraft:mob_effect",
+            ReferenceRegistry::TrimMaterial => "minecraft:trim_material",
+            ReferenceRegistry::TrimPattern => "minecraft:trim_pattern",
         },
         id,
     ))?;
@@ -331,6 +334,12 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
             Tag::Compound(map)
         }
         Value::Color(color) => Tag::Int(*color as i32),
+        Value::ArmorTrim(value) => {
+            let mut map = object();
+            put(&mut map, "material", reference(context, ReferenceRegistry::TrimMaterial, value.material)?);
+            put(&mut map, "pattern", reference(context, ReferenceRegistry::TrimPattern, value.pattern)?);
+            Tag::Compound(map)
+        }
         Value::Firework(value) => {
             let mut map = object();
             let shape = ["small_ball", "large_ball", "star", "creeper", "burst"].get(value.shape as usize).ok_or(Error::Invalid)?;
@@ -438,6 +447,13 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
             })
         }
         DYED_COLOR => Value::Color(number(tag)? as u32),
+        TRIM => {
+            let map = fields(tag)?;
+            Value::ArmorTrim(crate::ArmorTrim {
+                material: resolve(context, ReferenceRegistry::TrimMaterial, get(map, "material").ok_or(Error::Invalid)?)?,
+                pattern: resolve(context, ReferenceRegistry::TrimPattern, get(map, "pattern").ok_or(Error::Invalid)?)?,
+            })
+        }
         FIREWORK_EXPLOSION => {
             let map = fields(tag)?;
             let shape_name = text(get(map, "shape").ok_or(Error::Invalid)?)?;
