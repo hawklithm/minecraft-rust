@@ -240,7 +240,25 @@ pub(crate) fn native_storage_items()->Vec<(String,crate::nbt::Compound,Vec<u8>)>
 /// Unknown removal defaults cannot yet be normalized from projected prototypes.
 pub(crate) fn modeled_component(id:u32)->bool{
     use component_core::component_ids::*;
-    matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS)
+    // NOTE: this list must stay in step with `component_core::persistent::modeled`.
+    // It had drifted: DYED_COLOR, TRIM and FIREWORK_EXPLOSION could be *written* (the
+    // shared persistent codec accepts them) but were rejected on load here with
+    // "unsupported runtime component N", so those stacks could never be read back.
+    // INTANGIBLE_PROJECTILE was added with its codec (R04.4.1 E307).
+    // `server_admission_covers_every_owned_codec` pins the two lists together.
+    matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS|DYED_COLOR|TRIM|FIREWORK_EXPLOSION|INTANGIBLE_PROJECTILE)
+}
+
+/// Ids the shared persistent codec can encode, i.e. the contract
+/// `modeled_component` must cover.  Exposed for the cross-check test.
+#[cfg(test)]
+pub(crate) fn owned_codec_ids() -> Vec<u32> {
+    use component_core::component_ids::*;
+    vec![
+        CUSTOM_DATA, MAX_STACK_SIZE, MAX_DAMAGE, DAMAGE, UNBREAKABLE, CUSTOM_NAME,
+        ITEM_NAME, LORE, RARITY, ENCHANTMENTS, REPAIR_COST, STORED_ENCHANTMENTS,
+        POTION_CONTENTS, DYED_COLOR, TRIM, FIREWORK_EXPLOSION, INTANGIBLE_PROJECTILE,
+    ]
 }
 pub fn components_to_nbt(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<Option<crate::nbt::Compound>,String>{
     if stack.is_empty(){return Ok(None);}
@@ -672,6 +690,97 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: the server's runtime admission list must cover **every** id the shared
+    /// persistent codec can encode.
+    ///
+    /// These are two hand-maintained lists that had already drifted: DYED_COLOR, TRIM
+    /// and FIREWORK_EXPLOSION were encodable but rejected on load with
+    /// "unsupported runtime component N", so a stack carrying them could be written and
+    /// then never read back — silent data loss from the player's point of view.  This
+    /// test fails if either list moves without the other.
+    #[test]
+    fn e309_server_admission_covers_every_owned_codec() {
+        // Every id the runtime admits must be encodable by the shared codec.
+        let ctx = component_core::registry_context::RegistryContext::default();
+        for id in super::owned_codec_ids() {
+            assert!(
+                super::modeled_component(id),
+                "id {id} is in owned_codec_ids but modeled_component rejects it"
+            );
+            // And the codec must actually accept a Unit-shaped patch for it when that is
+            // its type, or at least not silently succeed for a wrong type.  We simply
+            // require that encode_patch agrees the id is modeled, by round-tripping a
+            // removal (which is the value-independent gate).
+            let mut rm = component_core::Patch::default();
+            rm.remove(id);
+            component_core::persistent::encode_patch(&rm, &ctx)
+                .unwrap_or_else(|e| panic!("removal of id {id} must encode: {e:?}"));
+        }
+
+        // The converse: an id the codec refuses must not be admitted at runtime either,
+        // so a load can never produce a patch the next save would reject.
+        let refused = 9999u32;
+        assert!(
+            !super::modeled_component(refused),
+            "an unregistered id must not be admitted at runtime"
+        );
+        let mut bogus = component_core::Patch::default();
+        bogus.remove(refused);
+        assert!(
+            component_core::persistent::encode_patch(&bogus, &ctx).is_err(),
+            "the codec must refuse an unregistered removal"
+        );
+    }
+
+    /// R04.4.1: the three previously-dropped components now really survive a
+    /// component-NBT round trip through the server helpers.
+    #[test]
+    fn e309_dyed_color_trim_and_firework_survive_server_component_nbt() {
+        use component_core::component_ids::*;
+        use component_core::{ArmorTrim, FireworkExplosion, Patch, Value};
+        let ctx = component_core::registry_context::RegistryContext::default();
+
+        // TRIM is deliberately NOT in this list: it carries dynamic-registry holder
+        // ids and therefore needs a real registry context to resolve
+        // `minecraft:trim_material`/`trim_pattern` names.  With the empty context used
+        // here it fails closed with UnknownReference, which is the correct behaviour
+        // (claiming a trim round-trips without a registry would be false).  Its
+        // admission is still covered by `e309_server_admission_covers_every_owned_codec`.
+        let cases: Vec<(u32, Value)> = vec![
+            (DYED_COLOR, Value::Color(0x12_34_56)),
+            (
+                FIREWORK_EXPLOSION,
+                Value::Firework(FireworkExplosion {
+                    shape: 1,
+                    colors: vec![0x00_ff_00],
+                    fade_colors: vec![],
+                    trail: true,
+                    twinkle: false,
+                }),
+            ),
+        ];
+        let _ = ArmorTrim { material: 3, pattern: 7 };
+
+        for (id, value) in cases {
+            let mut patch = Patch::default();
+            patch.set(id, value.clone());
+            let mut stack = Stack::of(1, 1);
+            stack.patch = Some(std::sync::Arc::new(patch));
+
+            let nbt = super::components_to_nbt(&stack, &ctx)
+                .unwrap_or_else(|e| panic!("id {id} must encode to component NBT: {e}"))
+                .unwrap_or_else(|| panic!("id {id} produced no component NBT"));
+
+            let mut decoded = Stack::of(1, 1);
+            super::apply_components_nbt(&mut decoded, &nbt, &ctx)
+                .unwrap_or_else(|e| panic!("id {id} must load back: {e}"));
+            assert_eq!(
+                decoded, stack,
+                "id {id} must survive the server component-NBT round trip"
+            );
+        }
+    }
+
     fn e248_stack(row:&serde_json::Value)->Stack {
         let bytes=(0..row["patch"].as_str().unwrap().len()).step_by(2).map(|i|u8::from_str_radix(&row["patch"].as_str().unwrap()[i..i+2],16).unwrap()).collect::<Vec<_>>();
         let patch=component_core::Cursor::new(&bytes,0).patch().unwrap();

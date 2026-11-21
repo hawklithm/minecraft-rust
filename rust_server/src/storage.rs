@@ -1508,6 +1508,65 @@ mod tests {
     }
 
 
+    /// R04.4.1: a component newly added to the owned codec set must survive the
+    /// **real player-data path**, not just the component_core unit test.
+    ///
+    /// `INTANGIBLE_PROJECTILE` (id 22) was modelled in E307.  This drives it through
+    /// `Stack::with_patch` → `save_player` → reopen → `load_player_checked` and asserts
+    /// the component is still present and still `Unit` afterwards.  Without this, the
+    /// only evidence would be the codec in isolation, which would not catch a projection
+    /// loss in the storage layer.
+    #[test]
+    fn e309_newly_modelled_unit_component_survives_player_storage() {
+        let dir = temp_dir("e309_intangible_storage");
+        let name = "IntangiblePlayer";
+        let stone = item("stone");
+
+        let mut patch = component_core::Patch::default();
+        patch.set(
+            component_core::component_ids::INTANGIBLE_PROJECTILE,
+            component_core::Value::Unit,
+        );
+        let tagged = crate::inventory::Stack::with_patch(stone, 3, patch.clone());
+        assert!(tagged.has_components(), "sanity: the stack carries a patch");
+
+        let mut inv = crate::inventory::PlayerInventory::new();
+        inv.set_slot(0, tagged.clone());
+        inv.set_slot(1, crate::inventory::Stack::of(stone, 5));
+
+        {
+            let mut storage = WorldStorage::open(&dir);
+            storage
+                .save_player(name, &stored(inv.clone()))
+                .expect("a Unit component must be savable");
+        }
+
+        let mut reopened = WorldStorage::open(&dir);
+        let loaded = reopened
+            .load_player_checked(name)
+            .expect("load must succeed")
+            .expect("the player must exist");
+
+        let slot0 = loaded.inventory.slot(0);
+        assert_eq!(slot0.count, 3, "the count is preserved");
+        assert!(
+            slot0.has_components(),
+            "the newly modelled component must survive the player file"
+        );
+        assert_eq!(
+            slot0,
+            tagged,
+            "the whole stack, including INTANGIBLE_PROJECTILE, must round-trip exactly"
+        );
+        // The plain stack must not acquire the component.
+        assert!(
+            !loaded.inventory.slot(1).has_components(),
+            "a component must not leak onto a neighbouring plain stack"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// R03.1: `GameType` must round-trip through `level.dat` as a TAG_Int (vanilla
     /// `PrimaryLevelData.save` writes `GameType.getId()`), default to survival when
     /// absent, and clamp a corrupt value rather than trusting it.
