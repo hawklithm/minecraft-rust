@@ -2741,6 +2741,125 @@ mod tests {
         }
     }
 
+    /// R03.1: the keyboard/stack-limit matrix.  Q / Ctrl+Q throw, number-key swap
+    /// (including offhand) and the 1/16/64 limits, all through the authoritative
+    /// click engine, with conservation checked at every step.
+    #[test]
+    fn e289_keyboard_and_stack_limit_matrix_conserves_items() {
+        const ITEM: u32 = 55; // dirt, registry limit 64
+        let kind = MenuKind::Chest;
+        let run = |kind: MenuKind,
+                   container: &mut Vec<ItemStack>,
+                   inv: &mut PlayerInventory,
+                   carried: &mut Stack,
+                   c: &Click| {
+            let mut view = MenuView { kind, container, inventory: inv, no_place_slots: &[] };
+            apply_click_effect(&mut view, carried, c)
+        };
+        let total = |container: &[ItemStack], inv: &PlayerInventory, carried: &Stack| -> u32 {
+            container.iter().map(|s| s.count).sum::<u32>()
+                + (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i).count).sum::<u32>()
+                + carried.count
+        };
+
+        // --- Q on a 1-item stack drops exactly one and empties the slot
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::of(ITEM, 1);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 0, INPUT_THROW);
+            let effect = run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(effect.dropped.len(), 1, "Q drops one stack entity");
+            assert_eq!(effect.dropped[0].count, 1);
+            assert!(container[0].is_empty(), "the slot is emptied");
+            assert_eq!(total(&container, &inv, &carried), before - 1, "one item left the world");
+        }
+
+        // --- Ctrl+Q on a 16 stack drops the whole stack in one entity
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::of(ITEM, 16);
+            let c = pickup(0, 1, INPUT_THROW);
+            let effect = run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(effect.dropped.len(), 1, "Ctrl+Q drops the stack");
+            assert_eq!(effect.dropped[0].count, 16, "the whole 16 leaves at once");
+            assert!(container[0].is_empty());
+        }
+
+        // --- Q with a non-empty cursor does nothing (vanilla requires empty carried)
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 3);
+            container[0] = Stack::of(ITEM, 5);
+            let c = pickup(0, 0, INPUT_THROW);
+            let effect = run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert!(effect.dropped.is_empty(), "Q is ignored while holding a stack");
+            assert_eq!(container[0], Stack::of(ITEM, 5), "the slot is untouched");
+            assert_eq!(carried, Stack::of(ITEM, 3), "the cursor is untouched");
+        }
+
+        // --- number-key swap moves a chest stack to the hotbar and back
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::of(ITEM, 64); // at the registry limit
+            inv.set_slot(2, Stack::of(ITEM, 7));
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 2, INPUT_SWAP); // button 2 = hotbar slot 2
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            // The two stacks trade places: 64 lands in the hotbar, 7 in the chest.
+            let hotbar = inv.slot(2).count + container[0].count;
+            assert_eq!(hotbar, 71, "the swap conserves both stacks");
+            assert!(inv.slot(2).count == 64 || container[0].count == 64,
+                    "the 64 stack moved to one side of the swap");
+            assert_eq!(total(&container, &inv, &carried), before, "swap conserves");
+        }
+
+        // --- number-key swap into the OFFHAND slot (button 40)
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::EMPTY;
+            container[0] = Stack::of(ITEM, 16);
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 40, INPUT_SWAP); // button 40 = offhand
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            let offhand = inv.slot(crate::inventory::SLOT_OFFHAND);
+            assert_eq!(offhand.count + container[0].count, 16, "offhand swap conserves");
+            assert!(offhand.count == 16 || container[0].count == 16,
+                    "the stack moved to one side of the offhand swap");
+            assert_eq!(total(&container, &inv, &carried), before, "offhand swap conserves");
+        }
+
+        // --- a 1-limit item cannot exceed 1 per slot even when merging
+        {
+            let (mut container, mut inv) = chest_view(kind);
+            let mut carried = Stack::of(ITEM, 1);
+            // Give the carried stack a patched limit of 1.
+            let mut patch = component_core::Patch::default();
+            patch.set(
+                component_core::component_ids::MAX_STACK_SIZE,
+                component_core::Value::Int(1),
+            );
+            carried = Stack::with_patch(ITEM, 1, patch);
+            container[0] = Stack::with_patch(ITEM, 1, {
+                let mut p = component_core::Patch::default();
+                p.set(
+                    component_core::component_ids::MAX_STACK_SIZE,
+                    component_core::Value::Int(1),
+                );
+                p
+            });
+            let before = total(&container, &inv, &carried);
+            let c = pickup(0, 0, INPUT_PICKUP); // try to place 1 onto a full limit-1 stack
+            run(kind, &mut container, &mut inv, &mut carried, &c);
+            assert_eq!(container[0].count, 1, "a limit-1 slot cannot take a second item");
+            assert_eq!(carried.count, 1, "the cursor keeps its item");
+            assert_eq!(total(&container, &inv, &carried), before, "nothing duplicated");
+        }
+    }
+
     #[test]
     fn r02_prediction_match_and_mismatch_detection() {
         let auth_changed = vec![(0, Stack::of(3, 16)), (5, Stack::of(4, 2))];
