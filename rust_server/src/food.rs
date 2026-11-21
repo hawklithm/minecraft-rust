@@ -209,6 +209,56 @@ pub fn can_eat(vitals: &Vitals, can_always_eat: bool) -> bool {
     vitals.abilities().invulnerable || can_always_eat || needs_food(vitals)
 }
 
+/// How the player was moving during a reported position step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovementKind {
+    Swimming,
+    UnderWater,
+    InWater,
+    Climbing,
+    Airborne,
+    Sprinting,
+    Crouching,
+    Walking,
+}
+
+/// `ServerPlayer#checkMovementStatistics` exhaustion for one movement step.
+///
+/// `dx`/`dy`/`dz` are the world-space deltas in blocks.  Vanilla computes the distance in
+/// **centimetres rounded to an int** and then applies a per-kind coefficient:
+///
+/// | kind | distance used | coefficient |
+/// | --- | --- | --- |
+/// | swimming / eye-in-water | 3D | 0.01 |
+/// | in water | horizontal | 0.01 |
+/// | sprinting | horizontal | 0.1 |
+/// | walking / crouching | horizontal | 0.0 |
+/// | climbing / airborne | — | none |
+pub fn movement_exhaustion(kind: MovementKind, dx: f64, dy: f64, dz: f64) -> f32 {
+    // `Math.round(((float) Math.sqrt(...)) * 100.0f)` — note the float cast, which the
+    // tests rely on for exactness at small deltas.
+    let cm3d = ((dx * dx + dy * dy + dz * dz).sqrt() as f32 * 100.0).round();
+    let cm_h = ((dx * dx + dz * dz).sqrt() as f32 * 100.0).round();
+    match kind {
+        MovementKind::Swimming | MovementKind::UnderWater => {
+            if cm3d <= 0.0 { return 0.0; }
+            0.01 * cm3d * 0.01
+        }
+        MovementKind::InWater => {
+            if cm_h <= 0.0 { return 0.0; }
+            0.01 * cm_h * 0.01
+        }
+        MovementKind::Sprinting => {
+            if cm_h <= 0.0 { return 0.0; }
+            0.1 * cm_h * 0.01
+        }
+        // Crouching and walking both use a 0.0 coefficient: vanilla still calls
+        // causeFoodExhaustion, but it adds nothing.  Climbing and airborne add nothing.
+        MovementKind::Crouching | MovementKind::Walking
+        | MovementKind::Climbing | MovementKind::Airborne => 0.0,
+    }
+}
+
 /// `FoodData#needsFood`。
 pub fn needs_food(vitals: &Vitals) -> bool {
     vitals.food < MAX_FOOD
@@ -297,6 +347,63 @@ pub fn swim_exhaustion(horizontal_distance: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// R04.4.1: movement exhaustion must cover every branch of
+    /// `ServerPlayer#checkMovementStatistics`, not just sprinting.
+    ///
+    /// Vanilla coefficients: swimming / eye-in-water 0.01 over the **3D** distance,
+    /// in-water 0.01 over the horizontal distance, sprinting 0.1, walking/crouching 0.0
+    /// times the horizontal distance.  The server previously charged only for sprinting,
+    /// so `swim_exhaustion` was dead code and swimming was free.
+    #[test]
+    fn e323_movement_exhaustion_matches_every_checkMovementStatistics_branch() {
+        // 1 block forward, no vertical component: 100 cm.
+        let f = movement_exhaustion(MovementKind::Sprinting, 1.0, 0.0, 0.0);
+        assert!((f - 0.1).abs() < 1e-6, "sprint 100cm -> 0.1, got {f}");
+
+        // In water uses the horizontal distance with the 0.01 coefficient.
+        let w = movement_exhaustion(MovementKind::InWater, 1.0, 0.0, 0.0);
+        assert!((w - 0.01).abs() < 1e-6, "walk-in-water 100cm -> 0.01, got {w}");
+
+        // Swimming and eye-in-water use the FULL 3D distance, so vertical motion counts.
+        let s_flat = movement_exhaustion(MovementKind::Swimming, 1.0, 0.0, 0.0);
+        assert!((s_flat - 0.01).abs() < 1e-6, "swim 100cm flat -> 0.01, got {s_flat}");
+        let s_vert = movement_exhaustion(MovementKind::Swimming, 0.0, 1.0, 0.0);
+        assert!(
+            (s_vert - 0.01).abs() < 1e-6,
+            "swimming STRAIGHT UP 100cm must cost too (3D distance), got {s_vert}"
+        );
+        let u = movement_exhaustion(MovementKind::UnderWater, 0.0, 0.0, 1.0);
+        assert!((u - 0.01).abs() < 1e-6, "eye-in-water 3D distance counts, got {u}");
+
+        // Walking and crouching multiply by 0.0 -> nothing, but they are distinct kinds.
+        assert_eq!(movement_exhaustion(MovementKind::Walking, 1.0, 0.0, 0.0), 0.0);
+        assert_eq!(movement_exhaustion(MovementKind::Crouching, 1.0, 0.0, 0.0), 0.0);
+        // Climbing and airborne add nothing.
+        assert_eq!(movement_exhaustion(MovementKind::Climbing, 0.0, 1.0, 0.0), 0.0);
+        assert_eq!(movement_exhaustion(MovementKind::Airborne, 1.0, 0.0, 0.0), 0.0);
+
+        // No movement -> no exhaustion, for every kind.
+        for kind in [
+            MovementKind::Swimming, MovementKind::UnderWater, MovementKind::InWater,
+            MovementKind::Climbing, MovementKind::Airborne, MovementKind::Sprinting,
+            MovementKind::Crouching, MovementKind::Walking,
+        ] {
+            assert_eq!(movement_exhaustion(kind, 0.0, 0.0, 0.0), 0.0, "{kind:?}");
+        }
+
+        // Swimming must cost strictly less than sprinting for the same horizontal move,
+        // and the in-water case must differ from the swimming case once dy != 0.
+        assert!(
+            movement_exhaustion(MovementKind::Swimming, 1.0, 0.0, 0.0)
+                < movement_exhaustion(MovementKind::Sprinting, 1.0, 0.0, 0.0)
+        );
+        assert_ne!(
+            movement_exhaustion(MovementKind::Swimming, 0.0, 1.0, 0.0),
+            movement_exhaustion(MovementKind::InWater, 0.0, 1.0, 0.0),
+            "3D vs horizontal distance must differ when moving vertically"
+        );
+    }
+
     /// R04.4.1: `canEat` must match vanilla exactly —
     /// `abilities.invulnerable || canAlwaysEat || foodData.needsFood()`.
     ///

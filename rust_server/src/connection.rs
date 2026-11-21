@@ -1724,13 +1724,47 @@ async fn configuration_stage(
                         // E77: `ServerPlayer#checkMovementStatistics` —— 冲刺
                         // 0.1/米、游泳 0.01/米，走路/潜行是 0。
                         let previous = player.reported.unwrap_or_else(|| p.clone());
-                        let (dx, dz) = (p.x - previous.x, p.z - previous.z);
-                        let horizontal = (dx * dx + dz * dz).sqrt();
-                        if horizontal > 0.0 && player.sprinting {
-                            world.cause_exhaustion(
-                                player_key,
-                                crate::food::sprint_exhaustion(horizontal),
-                            );
+                        let (dx, dy, dz) =
+                            (p.x - previous.x, p.y - previous.y, p.z - previous.z);
+                        // `ServerPlayer#checkMovementStatistics`: classify the move and
+                        // apply the matching coefficient.  Previously only the sprinting
+                        // branch existed, so swimming cost nothing at all.
+                        let feet = (
+                            p.x.floor() as i32,
+                            p.y.floor() as i32,
+                            p.z.floor() as i32,
+                        );
+                        let in_water = world
+                            .fluid_kind_at(feet)
+                            .map(|k| k == crate::fluids::FluidKind::Water)
+                            .unwrap_or(false);
+                        let eye = (
+                            feet.0,
+                            (p.y + 1.62).floor() as i32,
+                            feet.2,
+                        );
+                        let eye_in_water = world
+                            .fluid_kind_at(eye)
+                            .map(|k| k == crate::fluids::FluidKind::Water)
+                            .unwrap_or(false);
+                        let kind = if in_water && !on_ground {
+                            // `isSwimming()`: in water and moving without support.
+                            crate::food::MovementKind::Swimming
+                        } else if eye_in_water {
+                            crate::food::MovementKind::UnderWater
+                        } else if in_water {
+                            crate::food::MovementKind::InWater
+                        } else if !on_ground {
+                            crate::food::MovementKind::Airborne
+                        } else if player.sprinting {
+                            crate::food::MovementKind::Sprinting
+                        } else {
+                            crate::food::MovementKind::Walking
+                        };
+                        let exhaustion =
+                            crate::food::movement_exhaustion(kind, dx, dy, dz);
+                        if exhaustion > 0.0 {
+                            world.cause_exhaustion(player_key, exhaustion);
                         }
                         player.report(p.clone(), on_ground);
                         let previous_pos = world.players.get(&player_key).copied();
