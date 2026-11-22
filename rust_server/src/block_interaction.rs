@@ -657,6 +657,9 @@ pub struct MobHit {
     pub path: &'static str,
     /// `(item registry id, count)`
     pub drops: Vec<(u32, u32)>,
+    /// Drops that native spawns with `setExtendedLifetime()` (the wither's
+    /// nether star); they survive twice as long.
+    pub extended_drops: Vec<u32>,
 }
 
 /// E145/E146: 世界级广播日志的一条。
@@ -2799,11 +2802,14 @@ impl BlockWorld {
         let outcome = crate::damage::apply(vitals, source, &ctx, amount, &mut rng)?;
         let died = vitals.is_dead();
         if !died {
-            return Some(MobHit { outcome, died: false, pos, path, drops: Vec::new() });
+            return Some(MobHit { outcome, died: false, pos, path, drops: Vec::new(), extended_drops: Vec::new() });
         }
         // Mob#dropAllDeathLoot bounded subset: fixed drops, random
         // counts seeded from the entity id.
         let mut drops: Vec<(u32, u32)> = Vec::new();
+        // `WitherBoss#dropCustomDeathLoot` spawns the nether star with
+        // `setExtendedLifetime()`, so that drop outlives the normal 6000 ticks.
+        let mut extended_drops: Vec<u32> = Vec::new();
         let mut roll = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         for (item, min, max) in crate::mob_spawn::loot_for(path) {
             let Some(item_id) = crate::items::item_registry().id_of(item) else { continue };
@@ -2811,12 +2817,15 @@ impl BlockWorld {
             let span = max.saturating_sub(*min) as u64 + 1;
             let count = *min + ((roll >> 33) % span) as u32;
             if count > 0 {
+                if path == "wither" && *item == "nether_star" {
+                    extended_drops.push(item_id as u32);
+                }
                 drops.push((item_id as u32, count));
             }
         }
         self.mobs.remove(&id);
         self.mob_vitals.remove(&id);
-        Some(MobHit { outcome, died: true, pos, path, drops })
+        Some(MobHit { outcome, died: true, pos, path, drops, extended_drops })
     }
 
     /// E86 (M3-2) / R04.4.1: player attack strength scale (0.2 ..= 1.0).
@@ -10720,6 +10729,34 @@ mod tests {
         }
         assert_eq!(world.dropped_items.len(), 1, "merged at the 40th tick");
         assert_eq!(world.dropped_items.values().next().unwrap().stack.count, 3);
+    }
+
+    /// E381: `WitherBoss#dropCustomDeathLoot` spawns one nether star and marks it
+    /// with `setExtendedLifetime()`, so that drop survives twice as long.
+    #[test]
+    fn e381_wither_drops_one_extended_lifetime_nether_star() {
+        let mut world = BlockWorld::new(9991);
+        let entity_type = crate::entity_types::ENTITY_TYPES.id_of("wither").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES
+            .by_id(entity_type as usize)
+            .unwrap()
+            .category;
+        let id = world.take_entity_id();
+        world.mobs.insert(id, crate::mob_spawn::Mob {
+            id, entity_type, category, x: 0.5, y: 64.0, z: 0.5, age: 0,
+        });
+        let max = crate::mob_spawn::max_health("wither");
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = max;
+        world.mob_vitals.insert(id, vitals);
+
+        let hit = world
+            .hurt_mob(id, 10_000.0, &crate::damage::DamageSource::of_type("player_attack"))
+            .expect("wither hit");
+        assert!(hit.died, "the wither dies from the hit");
+        let star = crate::items::item_registry().id_of("nether_star").unwrap() as u32;
+        assert_eq!(hit.drops, vec![(star, 1)], "exactly one nether star");
+        assert_eq!(hit.extended_drops, vec![star], "the star is extended-lifetime");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

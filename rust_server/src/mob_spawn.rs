@@ -140,6 +140,9 @@ pub fn loot_for(path: &str) -> &'static [(&'static str, u32, u32)] {
         "chicken" => &[("chicken", 1, 1), ("feather", 0, 2)],
         "rabbit" => &[("rabbit", 0, 1), ("rabbit_hide", 0, 1)],
         "slime" | "magma_cube" => &[("slime_ball", 0, 2)],
+        // `WitherBoss#dropCustomDeathLoot` always spawns one nether star (with
+        // `setExtendedLifetime()`); the star itself is not part of a loot table.
+        "wither" => &[("nether_star", 1, 1)],
         _ => &[],
     }
 }

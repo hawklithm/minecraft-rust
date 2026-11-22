@@ -272,12 +272,13 @@ impl BlockWorld {
                                     mob_hit.pos.1 + 0.25,
                                     mob_hit.pos.2 - offset,
                                 );
-                                self.dropped_items.insert(
-                                    drop_id,
-                                    crate::inventory::DroppedItem::new(
-                                        drop_id, pos, *item, *count,
-                                    ),
+                                let mut dropped = crate::inventory::DroppedItem::new(
+                                    drop_id, pos, *item, *count,
                                 );
+                                if mob_hit.extended_drops.contains(item) {
+                                    dropped.extended_lifetime = true;
+                                }
+                                self.dropped_items.insert(drop_id, dropped);
                                 self.pending_item_spawns.push(drop_id);
                             }
                         }

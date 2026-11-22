@@ -2063,10 +2063,14 @@ async fn configuration_stage(
                                     let offset = 0.25 * (index as f64 % 4.0) - 0.375;
                                     let pos =
                                         (hit.pos.0 + offset, hit.pos.1 + 0.25, hit.pos.2 - offset);
-                                    w.dropped_items.insert(
-                                        id,
-                                        crate::inventory::DroppedItem::new(id, pos, *item, *count),
-                                    );
+                                    let mut dropped =
+                                        crate::inventory::DroppedItem::new(id, pos, *item, *count);
+                                    // `WitherBoss` marks its nether star with
+                                    // `setExtendedLifetime()`.
+                                    if hit.extended_drops.contains(item) {
+                                        dropped.extended_lifetime = true;
+                                    }
+                                    w.dropped_items.insert(id, dropped);
                                     packets.push((
                                         crate::block_interaction::encode_item_entity_add(
                                             id, pos.0, pos.1, pos.2,
