@@ -1426,19 +1426,16 @@ impl BlockWorld {
         source: &crate::damage::DamageSource,
     ) -> Option<crate::damage::DamageOutcome> {
         self.join_vitals(key);
-        // E345: `Player#hurtServer` L687-697 scales ALWAYS sources at the player
-        // boundary.  WHEN_CAUSED_BY_LIVING_NON_PLAYER is not applied here: Rust's
-        // DamageSource has no causing-entity identity, and most such sources are
-        // environmental.  Existing mob/projectile callers already derive their
-        // difficulty-scaled amount before reaching this function.  Treat the
-        // missing causing-entity gate as an explicitly documented limitation.
-        if crate::damage_tags_data::damage_scales_always(source.type_name) {
-            amount = crate::damage::damage_scaled_for_difficulty(
-                amount, self.difficulty, source, false,
-            );
-            if amount == 0.0 {
-                return None;
-            }
+        // E347: `Player#hurtServer` L687-697 gates on `source.scalesWithDifficulty()`.
+        // The gate is evaluated from the jar scaling table plus the DamageSource's
+        // causing-entity kind.  Callers that already pre-scale their
+        // difficulty-derived amount (current MobAi melee and arrows) mark the
+        // source as `PreScaledDifficulty` so this boundary cannot double-apply.
+        amount = crate::damage::damage_scaled_for_difficulty(
+            amount, self.difficulty, source,
+        );
+        if amount == 0.0 {
+            return None;
         }
         // E343: players are not in FREEZE_HURTS_EXTRA_TYPES, so the L1167-1168
         // freezing x5 multiplier deliberately does not apply here.
@@ -10151,16 +10148,20 @@ mod tests {
             }
         }
 
-        // A mob attack is WHEN_CAUSED_BY_LIVING_NON_PLAYER and its amount is
-        // already derived from the difficulty by MobAi; hurt_player must not
-        // scale it again.
+        // Conditional scaling uses the cause kind: a non-player living mob scales,
+        // an environmental/player-caused source does not, and a pre-scaled source
+        // must not be doubled.
         let mut world = BlockWorld::new(9832);
         world.difficulty = Difficulty::Hard;
         let key = 171u64;
         world.join_vitals(key);
-        let hit = world.hurt_player(key, 4.5, &crate::damage::DamageSource::of_type("mob_attack")).unwrap();
-        assert!((hit.health_lost - 4.5).abs() < 1e-3,
-            "already-scaled mob attack must not be scaled twice: {}", hit.health_lost);
+        let mob = crate::damage::DamageSource {
+            cause_kind: crate::damage::DamageEntityKind::NonPlayerLiving,
+            ..crate::damage::DamageSource::of_type("mob_attack")
+        };
+        let hit = world.hurt_player(key, 4.0, &mob).unwrap();
+        assert!((hit.health_lost - 6.0).abs() < 1e-3,
+            "non-player living mob attack scales to 6: {}", hit.health_lost);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

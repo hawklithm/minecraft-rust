@@ -734,8 +734,10 @@ impl MobAi {
                         && world.difficulty != crate::food::Difficulty::Peaceful
                     {
                         let damage = melee_damage_for(world.difficulty);
-                        let source =
-                            crate::damage::DamageSource::of_type(DAMAGE_MOB_ATTACK);
+                        let source = crate::damage::DamageSource {
+                            cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
+                            ..crate::damage::DamageSource::of_type(DAMAGE_MOB_ATTACK)
+                        };
                         if world.hurt_player(key, damage, &source).is_some() {
                             outcome.melee_hits.push((id, key, damage));
                         }

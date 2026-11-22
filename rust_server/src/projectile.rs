@@ -257,6 +257,7 @@ impl BlockWorld {
                 if let Some(h) = hit.entity {
                     let source = crate::damage::DamageSource {
                         position: Some(h.1),
+                        cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
                         ..crate::damage::DamageSource::of_type("arrow")
                     };
                     if let Some(mob_hit) = self.hurt_mob(h.0, h.2, &source) {

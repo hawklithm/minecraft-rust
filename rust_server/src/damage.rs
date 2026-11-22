@@ -63,16 +63,32 @@ pub fn damage_type_id(name: &str) -> Option<u32> {
 /// `Player#hurtServer` L687-697: apply the level difficulty only to sources whose
 /// `DamageType.scaling` selects it.  `WHEN_CAUSED_BY_LIVING_NON_PLAYER` additionally
 /// requires a non-player living causing entity.
+pub fn difficulty_damage_multiplier(
+    difficulty: crate::food::Difficulty,
+) -> f32 {
+    match difficulty {
+        crate::food::Difficulty::Peaceful => 0.0,
+        crate::food::Difficulty::Easy => 0.5,
+        crate::food::Difficulty::Normal => 1.0,
+        crate::food::Difficulty::Hard => 1.5,
+    }
+}
+
+pub fn damage_scales_with_difficulty(source: &DamageSource) -> bool {
+    if source.cause_kind == DamageEntityKind::PreScaledDifficulty {
+        return false;
+    }
+    crate::damage_tags_data::damage_scales_always(source.type_name)
+        || (crate::damage_tags_data::damage_scales_living_non_player(source.type_name)
+            && source.cause_kind == DamageEntityKind::NonPlayerLiving)
+}
+
 pub fn damage_scaled_for_difficulty(
     amount: f32,
     difficulty: crate::food::Difficulty,
     source: &DamageSource,
-    caused_by_non_player_living: bool,
 ) -> f32 {
-    let scales = crate::damage_tags_data::damage_scales_always(source.type_name)
-        || (crate::damage_tags_data::damage_scales_living_non_player(source.type_name)
-            && caused_by_non_player_living);
-    if !scales {
+    if !damage_scales_with_difficulty(source) {
         return amount;
     }
     match difficulty {
@@ -89,10 +105,27 @@ pub struct DamageSource {
     pub type_name: &'static str,
     pub cause_entity: Option<i32>,
     pub direct_entity: Option<i32>,
+    /// `DamageSource#getEntity()` classification used by
+    /// `scalesWithDifficulty()`.  The entity id is not enough by itself: a mob
+    /// and a player are different entity types in vanilla.
+    pub cause_kind: DamageEntityKind,
     /// 伤害源坐标（用于击退方向与 `damage_event` 的可选位置）。
     pub position: Option<(f64, f64, f64)>,
     pub bypasses_cooldown: bool,
     pub no_knockback: bool,
+}
+
+/// The minimum entity classification needed by the `DamageType.scaling` gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DamageEntityKind {
+    #[default]
+    None,
+    Player,
+    NonPlayerLiving,
+    NonLiving,
+    /// Caller already applied the vanilla difficulty curve to this amount; the
+    /// player boundary must not apply it again.
+    PreScaledDifficulty,
 }
 
 impl DamageSource {
@@ -102,6 +135,7 @@ impl DamageSource {
             type_name: "generic",
             cause_entity: None,
             direct_entity: None,
+            cause_kind: DamageEntityKind::None,
             position: amount_position,
             bypasses_cooldown: false,
             no_knockback: false,
@@ -980,6 +1014,36 @@ mod tests {
     }
 
     #[test]
+    fn e347_difficulty_gate_uses_damage_type_and_cause_kind() {
+        use crate::food::Difficulty;
+
+        let conditional = DamageSource {
+            cause_kind: DamageEntityKind::NonPlayerLiving,
+            ..DamageSource::of_type("mob_attack")
+        };
+        let environmental = DamageSource::of_type("starve");
+        let player = DamageSource {
+            cause_kind: DamageEntityKind::Player,
+            ..DamageSource::of_type("mob_attack")
+        };
+        let pre_scaled = DamageSource {
+            cause_kind: DamageEntityKind::PreScaledDifficulty,
+            ..DamageSource::of_type("mob_attack")
+        };
+        let always = DamageSource::of_type("sonic_boom");
+
+        assert!(damage_scales_with_difficulty(&conditional));
+        assert!(!damage_scales_with_difficulty(&environmental));
+        assert!(!damage_scales_with_difficulty(&player));
+        assert!(!damage_scales_with_difficulty(&pre_scaled));
+        assert!(damage_scales_with_difficulty(&always));
+
+        assert!((damage_scaled_for_difficulty(10.0, Difficulty::Hard, &conditional) - 15.0).abs() < 1e-3);
+        assert!((damage_scaled_for_difficulty(10.0, Difficulty::Easy, &always) - 6.0).abs() < 1e-3);
+        assert!((damage_scaled_for_difficulty(10.0, Difficulty::Hard, &pre_scaled) - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn hurt_dir_is_atan2_minus_yaw() {
         let ctx = DamageContext { yaw: 90.0, ..DamageContext::default() };
         // 源在 +x → atan2(0, 4) = 0°；减 90° → 270°
@@ -1009,6 +1073,7 @@ mod tests {
             type_name: "player_attack",
             cause_entity: Some(5),
             direct_entity: None,
+            cause_kind: DamageEntityKind::PreScaledDifficulty,
             position: None,
             bypasses_cooldown: false,
             no_knockback: false,

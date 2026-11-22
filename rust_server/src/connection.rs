@@ -1976,6 +1976,7 @@ async fn configuration_stage(
                         w.reset_attack_ticks(player_key);
                         let source = crate::damage::DamageSource {
                             position: Some(ppos),
+                            cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
                             ..crate::damage::DamageSource::of_type("player_attack")
                         };
                         let track_deltas = w.mobs
