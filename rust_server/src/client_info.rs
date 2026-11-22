@@ -115,13 +115,18 @@ pub fn decode_client_information(buf: &[u8]) -> Option<ClientInformation> {
     let mut off = 0usize;
     let language = read_string_checked_max(buf, &mut off, 16)?; // readUtf(16)
     let view_distance = byte(buf, &mut off)? as i8;
-    let chat_visibility = varint(buf, &mut off)? as u8;
+    // ChatVisiblity.STREAM_CODEC uses ByIdMap.continuous(..., WRAP).
+    let chat_visibility = (varint(buf, &mut off)? as i32).rem_euclid(3) as u8;
     let chat_colors = byte(buf, &mut off)? != 0;
     let model_customisation = byte(buf, &mut off)?;
-    let main_hand = varint(buf, &mut off)? as u8;
+    // HumanoidArm.STREAM_CODEC uses ByIdMap.continuous(..., ZERO): any id
+    // outside 0..1 is LEFT (0), not a truncated invalid value.
+    let arm_id = varint(buf, &mut off)?;
+    let main_hand = if arm_id == 1 { 1 } else { 0 };
     let text_filtering_enabled = byte(buf, &mut off)? != 0;
     let allows_listing = byte(buf, &mut off)? != 0;
-    let particle_status = varint(buf, &mut off)? as u8;
+    // ParticleStatus.STREAM_CODEC uses ByIdMap.continuous(..., WRAP).
+    let particle_status = (varint(buf, &mut off)? as i32).rem_euclid(3) as u8;
     Some(ClientInformation {
         language, view_distance, chat_visibility, chat_colors,
         model_customisation, main_hand, text_filtering_enabled,
@@ -337,6 +342,39 @@ mod tests {
         // but a wrong encoded-length prefix still cannot read past the slice.
         assert!(decode_chat_command(&[1, 0xff]).is_some());
         assert_eq!(decode_chat_command(&[2, 0xff]), None);
+    }
+
+    #[test]
+    fn e355_client_information_enum_ids_match_native_id_map_strategy() {
+        let mut buf = Vec::new();
+        p::write_string(&mut buf, "en_us");
+        buf.push(8); // view distance
+        p::write_varint(&mut buf, 5); // ChatVisiblity WRAP: 5 % 3 = 2
+        buf.push(1); // chat colors
+        buf.push(0); // model customisation
+        p::write_varint(&mut buf, 259); // HumanoidArm ZERO: LEFT (0)
+        buf.push(0);
+        buf.push(0);
+        p::write_varint(&mut buf, 4); // ParticleStatus WRAP: 4 % 3 = 1
+        let info = decode_client_information(&buf).unwrap();
+        assert_eq!(info.chat_visibility, 2);
+        assert_eq!(info.main_hand, 0);
+        assert_eq!(info.particle_status, 1);
+
+        // VarInt is signed in Java; -1 wraps to 2 for a 3-entry continuous WRAP.
+        let mut signed = Vec::new();
+        p::write_string(&mut signed, "en_us");
+        signed.push(8);
+        p::write_varint(&mut signed, (-1i32) as u32);
+        signed.push(1);
+        signed.push(0);
+        p::write_varint(&mut signed, 1);
+        signed.push(0);
+        signed.push(0);
+        p::write_varint(&mut signed, (-1i32) as u32);
+        let signed_info = decode_client_information(&signed).unwrap();
+        assert_eq!(signed_info.chat_visibility, 2);
+        assert_eq!(signed_info.particle_status, 2);
     }
 
     #[test]
