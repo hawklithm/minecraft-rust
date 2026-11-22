@@ -3258,7 +3258,7 @@ impl BlockWorld {
 /// let the nearest player inside
     /// `PICKUP_RADIUS_SQR` collect it after its per-entity pickup delay.
     /// Nearby compatible item entities merge before player pickup.
-    fn merge_dropped_items(&mut self) -> crate::inventory::PickupOutcome {
+        fn merge_dropped_items(&mut self) -> crate::inventory::PickupOutcome {
         use crate::inventory::PickupOutcome;
         let mut outcome = PickupOutcome::default();
         let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
@@ -3271,6 +3271,10 @@ impl BlockWorld {
                 continue;
             }
             let Some(mut left) = self.dropped_items.get(&left_id).cloned() else { continue };
+            // `ItemEntity#tick`: merge only on `tickCount % (moved ? 2 : 40) == 0`.
+            if left.tick_count % left.merge_rate() != 0 {
+                continue;
+            }
             let max_stack = left.stack.max_stack_size();
             if left.stack.count == 0
                 || left.stack.count >= max_stack
@@ -3285,6 +3289,9 @@ impl BlockWorld {
                     continue;
                 }
                 let Some(mut right) = self.dropped_items.get(&right_id).cloned() else { continue };
+                if right.tick_count % right.merge_rate() != 0 {
+                    continue;
+                }
                 if !right.stack.same_item(&left.stack)
                     || right.stack.count == 0
                     || right.stack.count >= max_stack
@@ -3327,8 +3334,7 @@ impl BlockWorld {
     }
 
     /// Advance ItemEntity age and pickup delay, then merge and collect stacks.
-    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {
-        let mut outcome = self.merge_dropped_items();
+    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {        let mut outcome = self.merge_dropped_items();
         if self.dropped_items.is_empty() {
             return outcome;
         }
@@ -3340,6 +3346,7 @@ impl BlockWorld {
                     if !item.unlimited_lifetime {
                         item.age = item.age.saturating_add(1);
                     }
+                    item.tick_count = item.tick_count.wrapping_add(1);
                     if item.pickup_delay > 0
                         && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
                     {
@@ -3368,6 +3375,7 @@ impl BlockWorld {
             if !item.unlimited_lifetime {
                 item.age = item.age.saturating_add(1);
             }
+            item.tick_count = item.tick_count.wrapping_add(1);
             if item.pickup_delay > 0
                 && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
             {
@@ -3467,6 +3475,9 @@ impl BlockWorld {
             let prev_y = item.pos.1;
             item.vy = (item.vy - 0.04) * 0.98;
             let next_y = prev_y + item.vy;
+            // `ItemEntity#tick` `moved` compares the floor of the previous and
+            // current position; only vertical motion is integrated here.
+            item.moved_this_tick = prev_y.floor() != next_y.floor();
             let (bx, bz) = (item.pos.0.floor() as i32, item.pos.2.floor() as i32);
             let foot = next_y.floor() as i32;
             let top = (foot + 1) as f64;
@@ -5406,6 +5417,8 @@ impl BlockWorld {
                                     sync_ticks: 0,
                                     unlimited_lifetime: false,
                                     extended_lifetime: false,
+                                    tick_count: 0,
+                                    moved_this_tick: false,
                                 },
                             );
                             self.pending_item_spawns.push(entity_id);
@@ -10675,6 +10688,38 @@ mod tests {
         world.dropped_items.get_mut(&710).unwrap().age = ITEM_ENTITY_LIFETIME_TICKS * 2 - 1;
         world.tick_pickup();
         assert!(!world.dropped_items.contains_key(&710), "expires at 12000 ticks");
+    }
+
+    /// E379: `ItemEntity#tick` merges only on `tickCount % (moved ? 2 : 40) == 0`,
+    /// so two stationary drops do not merge on the very next tick.
+    #[test]
+    fn e379_item_merges_only_on_the_native_rate_gate() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut world = BlockWorld::new(9981);
+        for (id, count) in [(720u32, 1u32), (721, 2)] {
+            let mut item = DroppedItem::new(id, (0.5, 64.0, 0.5), apple, count);
+            item.pickup_delay = 0;
+            item.on_ground = true;
+            // Native also merges at tickCount 0 (0 % 40 == 0); start just past it
+            // so the gate itself is what the assertions observe.
+            item.tick_count = 1;
+            world.dropped_items.insert(id, item);
+        }
+
+        world.tick_pickup();
+        assert!(world.dropped_items.contains_key(&720) && world.dropped_items.contains_key(&721),
+            "stationary drops merge only every 40 ticks");
+        assert_eq!(world.dropped_items[&720].merge_rate(), 40);
+
+        // Advance to the next multiple of 40; the merge scan runs before the
+        // tick counter increments, so 39 more ticks land on tickCount 40.
+        for _ in 0..39 {
+            world.tick_pickup();
+        }
+        assert_eq!(world.dropped_items.len(), 1, "merged at the 40th tick");
+        assert_eq!(world.dropped_items.values().next().unwrap().stack.count, 3);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

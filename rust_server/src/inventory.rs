@@ -651,6 +651,11 @@ pub struct DroppedItem {
     /// `ItemEntity#setExtendedLifetime`: native starts `age = -6000`, so the item
     /// survives `2 * ITEM_ENTITY_LIFETIME_TICKS` ticks from spawn.
     pub extended_lifetime: bool,
+    /// `ItemEntity#tickCount` — drives the merge rate gate
+    /// (`tickCount % (moved ? 2 : 40) == 0`).
+    pub tick_count: u32,
+    /// Whether the item moved during the last tick (`ItemEntity#tick`'s `moved`).
+    pub moved_this_tick: bool,
 }
 
 impl DroppedItem {
@@ -661,6 +666,15 @@ impl DroppedItem {
             ITEM_ENTITY_LIFETIME_TICKS.saturating_mul(2)
         } else {
             ITEM_ENTITY_LIFETIME_TICKS
+        }
+    }
+
+    /// `ItemEntity#tick` merge cadence: every 2 ticks while moving, else every 40.
+    pub fn merge_rate(&self) -> u32 {
+        if self.moved_this_tick {
+            2
+        } else {
+            40
         }
     }
 }
@@ -686,6 +700,8 @@ impl DroppedItem {
             sync_ticks: 0,
             unlimited_lifetime: false,
             extended_lifetime: false,
+            tick_count: 0,
+            moved_this_tick: false,
         }
     }
 }
