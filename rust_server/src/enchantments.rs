@@ -75,8 +75,12 @@ pub const UNBREAKING_ID: usize = 22;
 pub const SHARPNESS_ID: usize = 13;
 pub const SMITE_ID: usize = 14;
 pub const BANE_OF_ARTHROPODS_ID: usize = 15;
-/// `Enchantments.PROTECTION` (row 0) — used by the armour damage-reduction path.
+/// `Enchantments` ids (data-registry order in `enchantments_data.rs`) for the armour
+/// `minecraft:damage_protection` enchantments.
 pub const PROTECTION_ID: usize = 0;
+pub const FIRE_PROTECTION_ID: usize = 1;
+pub const BLAST_PROTECTION_ID: usize = 3;
+pub const PROJECTILE_PROTECTION_ID: usize = 4;
 
 /// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
 ///
@@ -140,6 +144,55 @@ pub fn damage_enchantment_levels(stack: &crate::inventory::Stack) -> (u32, u32, 
         ),
         _ => (0, 0, 0),
     }
+}
+
+/// Levels of the four armour `minecraft:damage_protection` enchantments on a stack,
+/// in registry-id order (protection, fire, blast, projectile).
+///
+/// The vanilla `linear(base, per_level_above_first)` values from the jar's data files are
+/// protection `base 1.0 / per 1.0`, and each of fire/blast/projectile `base 2.0 / per 2.0`.
+pub fn protection_levels(stack: &crate::inventory::Stack) -> (u32, u32, u32, u32) {
+    let get = |id: usize| match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => levels.get(&(id as u32)).copied().unwrap_or(0),
+        _ => 0,
+    };
+    (get(PROTECTION_ID), get(FIRE_PROTECTION_ID), get(BLAST_PROTECTION_ID), get(PROJECTILE_PROTECTION_ID))
+}
+
+/// `CombatRules#getDamageAfterMagicAbsorb` total enchantment armour for one damage source.
+///
+/// `EnchantmentHelper#getDamageProtection` sums `linear(base, per*(L-1))` over all four equipped
+/// armour pieces, but only the effects whose `damage_source_properties` predicate matches:
+/// protection always (except `bypasses_invulnerability`, handled by the caller), fire only when
+/// the source is fire, blast only when explosive, projectile only when a projectile.
+pub fn damage_protection(
+    levels: &[(u32, u32, u32, u32)],
+    source_is_fire: bool,
+    source_is_explosion: bool,
+    source_is_projectile: bool,
+) -> f32 {
+    let mut total = 0.0f32;
+    for &(protection, fire, blast, projectile) in levels {
+        if protection > 0 {
+            total += 1.0 + 1.0 * (protection - 1) as f32;
+        }
+        if fire > 0 && source_is_fire {
+            total += 2.0 + 2.0 * (fire - 1) as f32;
+        }
+        if blast > 0 && source_is_explosion {
+            total += 2.0 + 2.0 * (blast - 1) as f32;
+        }
+        if projectile > 0 && source_is_projectile {
+            total += 2.0 + 2.0 * (projectile - 1) as f32;
+        }
+    }
+    total
+}
+
+/// `CombatRules#getDamageAfterMagicAbsorb`: `damage * (1 - clamp(armor,0,20)/25)`.
+pub fn damage_after_enchantment_armor(damage: f32, enchantment_armor: f32) -> f32 {
+    let real = enchantment_armor.clamp(0.0, 20.0);
+    damage * (1.0 - real / 25.0)
 }
 
 /// `unbreaking.json` -> `remove_binomial` chance, as a fraction `num/den`.
@@ -315,6 +368,72 @@ mod tests {
         assert!(close(damage_bonus(2, 1, 0, true, false), 1.5 + 2.5));
         // No enchantment -> no bonus.
         assert!(close(damage_bonus(0, 0, 0, true, true), 0.0));
+    }
+
+    /// E333: armour protection linear curves, class predicates and the clamp formula all
+    /// come from the jar's data files / `CombatRules#getDamageAfterMagicAbsorb`.
+    #[test]
+    fn e333_protection_matches_the_data_files_and_combat_rules() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // Linear curves: protection L1..4 = 1,2,3,4; fire/blast/projectile L1..4 = 2,4,6,8.
+        assert!(close(damage_protection(&[(1, 0, 0, 0)], false, false, false), 1.0));
+        assert!(close(damage_protection(&[(4, 0, 0, 0)], false, false, false), 4.0));
+        assert!(close(damage_protection(&[(0, 2, 0, 0)], true, false, false), 4.0));
+        assert!(close(damage_protection(&[(0, 0, 3, 0)], false, true, false), 6.0));
+        assert!(close(damage_protection(&[(0, 0, 0, 4)], false, false, true), 8.0));
+
+        // Conditional effects contribute nothing for the wrong damage class.
+        assert!(close(damage_protection(&[(0, 4, 4, 4)], false, false, false), 0.0));
+        // Sums over four armour pieces, and multiple classes can match together.
+        let four = [(1, 0, 0, 0), (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0)];
+        assert!(close(damage_protection(&four, true, true, false), 1.0 + 1.0 + 2.0 + 2.0));
+        assert!(close(damage_protection(&[], true, true, true), 0.0));
+
+        // CombatRules: clamp to [0,20] then damage * (1 - a/25).
+        assert!(close(damage_after_enchantment_armor(20.0, 0.0), 20.0));
+        assert!(close(damage_after_enchantment_armor(20.0, 5.0), 16.0));
+        assert!(close(damage_after_enchantment_armor(20.0, 20.0), 4.0));
+        assert!(close(damage_after_enchantment_armor(20.0, 40.0), 4.0), "clamped at 20");
+        assert!(close(damage_after_enchantment_armor(20.0, -5.0), 20.0), "clamped at 0");
+    }
+
+    /// The four protection ids must resolve by name, like E331's weapon ids (E329 lesson).
+    #[test]
+    fn e333_protection_id_constants_match_the_registry_by_name() {
+        let r = reg();
+        let cases: &[(&str, usize)] = &[
+            ("protection", PROTECTION_ID),
+            ("fire_protection", FIRE_PROTECTION_ID),
+            ("blast_protection", BLAST_PROTECTION_ID),
+            ("projectile_protection", PROJECTILE_PROTECTION_ID),
+        ];
+        for (name, id) in cases {
+            assert_eq!(r.by_id(*id).map(|e| e.path), Some(*name), "id {id}");
+            assert_eq!(r.id_of(name), Some(*id), "id_of({name})");
+        }
+    }
+
+    /// `protection_levels` must read a real patched stack under the correct ids.
+    #[test]
+    fn e333_protection_levels_read_from_a_real_enchanted_stack() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let chest = crate::items::item_registry().id_of("diamond_chestplate").unwrap() as u32;
+
+        let plain = crate::inventory::Stack::of(chest, 1);
+        assert_eq!(protection_levels(&plain), (0, 0, 0, 0));
+
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(PROTECTION_ID as u32, 4);
+        levels.insert(FIRE_PROTECTION_ID as u32, 2);
+        levels.insert(BLAST_PROTECTION_ID as u32, 3);
+        levels.insert(PROJECTILE_PROTECTION_ID as u32, 1);
+        levels.insert(UNBREAKING_ID as u32, 3); // unrelated: must be ignored
+        let mut patch = Patch::default();
+        patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+        let enchanted = crate::inventory::Stack::with_patch(chest, 1, patch);
+        assert_eq!(protection_levels(&enchanted), (4, 2, 3, 1));
     }
 
     /// `damage_enchantment_levels` must read the three ids from a REAL patched stack.

@@ -33,9 +33,42 @@ pub static BYPASSES_RESISTANCE: &[&str] = &[
     "out_of_world",
 ];
 
+pub static BYPASSES_ENCHANTMENTS: &[&str] = &[
+    "sonic_boom",
+];
+
 pub static BYPASSES_INVULNERABILITY: &[&str] = &[
     "generic_kill",
     "out_of_world",
+];
+
+pub static IS_FIRE: &[&str] = &[
+    "campfire",
+    "fireball",
+    "hot_floor",
+    "in_fire",
+    "lava",
+    "on_fire",
+    "sulfur_cube_hot",
+    "unattributed_fireball",
+];
+
+pub static IS_EXPLOSION: &[&str] = &[
+    "bad_respawn_point",
+    "explosion",
+    "fireworks",
+    "player_explosion",
+];
+
+pub static IS_PROJECTILE: &[&str] = &[
+    "arrow",
+    "fireball",
+    "mob_projectile",
+    "thrown",
+    "trident",
+    "unattributed_fireball",
+    "wind_charge",
+    "wither_skull",
 ];
 
 fn in_tag(tag: &[&str], type_name: &str) -> bool {
@@ -45,6 +78,11 @@ fn in_tag(tag: &[&str], type_name: &str) -> bool {
 pub fn bypasses_armor(type_name: &str) -> bool { in_tag(BYPASSES_ARMOR, type_name) }
 pub fn bypasses_effects(type_name: &str) -> bool { in_tag(BYPASSES_EFFECTS, type_name) }
 pub fn bypasses_resistance(type_name: &str) -> bool { in_tag(BYPASSES_RESISTANCE, type_name) }
+pub fn bypasses_enchantments(type_name: &str) -> bool { in_tag(BYPASSES_ENCHANTMENTS, type_name) }
+pub fn bypasses_invulnerability(type_name: &str) -> bool { in_tag(BYPASSES_INVULNERABILITY, type_name) }
+pub fn is_fire(type_name: &str) -> bool { in_tag(IS_FIRE, type_name) }
+pub fn is_explosion(type_name: &str) -> bool { in_tag(IS_EXPLOSION, type_name) }
+pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name) }
 
 #[cfg(test)]
 mod tests {
@@ -55,5 +93,13 @@ mod tests {
         assert!(bypasses_armor("drown"));
         assert!(!bypasses_armor("mob_attack"));
         assert!(!bypasses_armor("player_attack"));
+        assert!(bypasses_enchantments("sonic_boom"), "sonic_boom bypasses enchantments in 26.3");
+        assert!(!bypasses_enchantments("player_attack"));
+        assert!(bypasses_invulnerability("generic_kill"));
+        assert!(!bypasses_invulnerability("player_attack"));
+        assert!(is_fire("lava") && is_fire("fireball"));
+        assert!(is_explosion("explosion") && is_explosion("player_explosion"));
+        assert!(is_projectile("arrow") && is_projectile("trident"));
+        assert!(!is_fire("player_attack"));
     }
 }

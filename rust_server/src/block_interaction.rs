@@ -1432,16 +1432,22 @@ impl BlockWorld {
         );
         // R04.4: defense comes from the four equipped armor slots (36..39),
         // not a hardcoded zero. Vanilla LivingEntity#getArmorValue sums them.
-        let (armor, armor_toughness, knockback_resistance) = {
+        let (armor_raw, armor_toughness, knockback_resistance) = {
             let inv = self.inventories.get(&key);
             let equipped: Vec<crate::inventory::Stack> =
                 (36..=39).map(|i| inv.map(|v| v.slot(i)).unwrap_or(crate::inventory::Stack::EMPTY)).collect();
             crate::armor_data::total_armor(&equipped)
         };
+        // `getDamageAfterArmorAbsorb` skips armour entirely for a BYPASSES_ARMOR source
+        // (generic/drown/fall/sonic_boom...).  Previously the durability gate below honoured
+        // the tag but the ctx still carried the full armour value, so those sources were
+        // silently reduced by armour — e.g. sonic_boom hit for 8.4 instead of 10.0.
+        let armor_bypasses = crate::damage_tags_data::bypasses_armor(source.type_name);
+        let armor = if armor_bypasses { 0.0 } else { armor_raw };
         // R04.4: vanilla LivingEntity#getDamageAfterArmorAbsorb calls
         // hurtArmor before absorption, except for BYPASSES_ARMOR sources
         // (generic/drown/fall/... per the vanilla damage_type tag).
-        if armor > 0.0 && !crate::damage_tags_data::bypasses_armor(source.type_name) {
+        if armor > 0.0 && !armor_bypasses {
             let inv = self.inventories.entry(key).or_default();
             let mut equipped: Vec<crate::inventory::Stack> =
                 (36..=39).map(|i| inv.slot(i)).collect();
@@ -1453,11 +1459,32 @@ impl BlockWorld {
                 inv.dirty = true;
             }
         }
+        // R04.4.1: sum the four armour pieces' `damage_protection` effects.  Every
+        // protection effect requires `!#bypasses_invulnerability`; fire/blast/projectile
+        // additionally require the matching damage-type tag.
+        let enchantment_armor = if crate::damage_tags_data::bypasses_invulnerability(source.type_name) {
+            0.0
+        } else {
+            let levels: Vec<(u32, u32, u32, u32)> = {
+                let inv = self.inventories.get(&key);
+                (36..=39)
+                    .map(|i| inv.map(|v| v.slot(i)).unwrap_or(crate::inventory::Stack::EMPTY))
+                    .map(|s| crate::enchantments::protection_levels(&s))
+                    .collect()
+            };
+            crate::enchantments::damage_protection(
+                &levels,
+                crate::damage_tags_data::is_fire(source.type_name),
+                crate::damage_tags_data::is_explosion(source.type_name),
+                crate::damage_tags_data::is_projectile(source.type_name),
+            )
+        };
         let ctx = crate::damage::DamageContext {
             pos,
             on_ground: true,
             armor,
             armor_toughness,
+            enchantment_armor,
             resistance: None,
             knockback_resistance: knockback_resistance as f64,
             velocity: (0.0, 0.0, 0.0),
@@ -2696,6 +2723,7 @@ impl BlockWorld {
             on_ground: true,
             armor: 0.0,
             armor_toughness: 0.0,
+            enchantment_armor: 0.0,
             resistance: None,
             knockback_resistance: 0.0,
             yaw: 0.0,
@@ -9414,6 +9442,60 @@ mod tests {
             armored < bare,
             "armor must reduce damage taken (bare {bare}, armored {armored})"
         );
+    }
+
+    /// E333: a real Protection IV chestplate must reduce damage through `hurt_player`,
+    /// and a `sonic_boom` source (BYPASSES_ENCHANTMENTS) must ignore it.
+    #[test]
+    fn e333_protection_reduces_damage_through_hurt_player() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let mut world = BlockWorld::new(4399);
+        let key = 97;
+        world.join_vitals(key);
+        world.join_inventory(key);
+        let chest = pm_item("diamond_chestplate");
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(crate::enchantments::PROTECTION_ID as u32, 4);
+        let mut patch = Patch::default();
+        patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+        let enchanted = crate::inventory::Stack::with_patch(chest, 1, patch);
+
+        let mob = crate::damage::DamageSource::of_type("mob_attack");
+        // Same armor stats, WITHOUT enchantment, as the control: armor absorption alone.
+        world.inventories.get_mut(&key).unwrap().set_slot(38, crate::inventory::Stack::of(chest, 1));
+        let plain = world.hurt_player(key, 10.0, &mob).map(|o| o.health_lost).unwrap_or(0.0);
+        world.vitals.get_mut(&key).unwrap().health = 20.0;
+        world.vitals.get_mut(&key).unwrap().damage_cooldown = 0.0;
+        // Now the Protection IV chestplate — same armor, extra 4 magic armour.
+        world.inventories.get_mut(&key).unwrap().set_slot(38, enchanted.clone());
+        let protected = world.hurt_player(key, 10.0, &mob).map(|o| o.health_lost).unwrap_or(0.0);
+        assert!(
+            protected < plain,
+            "Protection IV must reduce damage: plain {plain}, protected {protected}"
+        );
+        // CombatRules: total 4 -> multiply by (1 - 4/25) = 0.84 after armor absorption.
+        assert!(
+            (protected - plain * 0.84).abs() < 1e-3,
+            "Protection IV total 4 -> plain*0.84 ({}), got {protected}",
+            plain * 0.84
+        );
+
+        // sonic_boom bypasses enchantments entirely.  Reset the cooldown baseline so the
+        // hit is a fresh full application (the previous 10.0 is still `last_hurt`).
+        {
+            let v = world.vitals.get_mut(&key).unwrap();
+            v.health = 20.0;
+            v.damage_cooldown = 0.0;
+            v.last_hurt = 0.0;
+        }
+        let boom = crate::damage::DamageSource::of_type("sonic_boom");
+        assert!(
+            crate::damage_tags_data::bypasses_enchantments(boom.type_name),
+            "sonic_boom must be tagged BYPASSES_ENCHANTMENTS"
+        );
+        let bypass = world.hurt_player(key, 10.0, &boom).map(|o| o.health_lost).unwrap_or(0.0);
+        assert_eq!(bypass, 10.0, "BYPASSES_ENCHANTMENTS must skip protection");
     }
 
     // ---- R04.3a: stonecutter menu ---------------------------------------

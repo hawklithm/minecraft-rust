@@ -106,6 +106,9 @@ pub struct DamageContext {
     pub armor: f32,
     /// `Attributes.ARMOR_TOUGHNESS`。
     pub armor_toughness: f32,
+    /// `EnchantmentHelper#getDamageProtection`：四件装备的 `damage_protection` 总和。
+    /// 0 = 没有附魔护甲（vanilla 只在 `> 0` 时套 magic absorb）。
+    pub enchantment_armor: f32,
     /// `RESISTANCE` 效果等级（amplifier，0 = I 级）。`None` = 身上没有该效果，
     /// **不能**套 `getDamageAfterMagicAbsorb`（否则 amplifier 0 也会减伤 20%）。
     pub resistance: Option<u32>,
@@ -123,6 +126,7 @@ impl Default for DamageContext {
             on_ground: true,
             armor: 0.0,
             armor_toughness: 0.0,
+            enchantment_armor: 0.0,
             resistance: None,
             knockback_resistance: 0.0,
             yaw: 0.0,
@@ -251,10 +255,22 @@ fn actually_hurt(
             _ => after_armor,
         }
     };
+    // `LivingEntity#getDamageAfterMagicAbsorb` finally applies enchantment armour, and only
+    // when all of: effects not bypassed, damage > 0, !BYPASSES_ENCHANTMENTS, and the
+    // computed value > 0.  `CombatRules#getDamageAfterMagicAbsorb` = damage*(1-clamp(a,0,20)/25).
+    let after_enchantments = if crate::damage_tags_data::bypasses_effects(source.type_name)
+        || crate::damage_tags_data::bypasses_enchantments(source.type_name)
+        || after_mitigation <= 0.0
+        || ctx.enchantment_armor <= 0.0
+    {
+        after_mitigation
+    } else {
+        crate::enchantments::damage_after_enchantment_armor(after_mitigation, ctx.enchantment_armor)
+    };
     // `dmg3 = max(dmg2 - absorption, 0)`，吸收值扣掉被吃掉的那部分
-    let absorbed = after_mitigation.min(vitals.absorption).max(0.0);
+    let absorbed = after_enchantments.min(vitals.absorption).max(0.0);
     vitals.absorption = (vitals.absorption - absorbed).max(0.0);
-    let raw_loss = (after_mitigation - absorbed).max(0.0);
+    let raw_loss = (after_enchantments - absorbed).max(0.0);
     // `setHealth` 会把血量夹到 [0, maxHealth]，所以真正掉的血不会超过当前血量
     let health_lost = raw_loss.min(vitals.health);
     if health_lost > 0.0 {
@@ -744,6 +760,44 @@ mod tests {
         let mut rng = Rng::new(15);
         let ctx = DamageContext { resistance: None, ..DamageContext::default() };
         let out = apply(&mut v, &DamageSource::generic(None), &ctx, 10.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 10.0);
+    }
+
+    #[test]
+    fn e333_enchantment_armor_reduces_damage_and_respects_bypass_tags() {
+        // Protection IV total = 4 -> 10 * (1 - 4/25) = 8.4
+        let mut v = victim();
+        let mut rng = Rng::new(31);
+        let ctx = DamageContext { enchantment_armor: 4.0, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::of_type("mob_attack"), &ctx, 10.0, &mut rng).unwrap();
+        assert!((out.health_lost - 8.4).abs() < 1e-6, "{}", out.health_lost);
+
+        // Capped at 20 -> 10 * (1 - 20/25) = 2.0, even for an over-cap total.
+        let mut v = victim();
+        let ctx = DamageContext { enchantment_armor: 40.0, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::of_type("mob_attack"), &ctx, 10.0, &mut rng).unwrap();
+        assert!((out.health_lost - 2.0).abs() < 1e-6, "{}", out.health_lost);
+
+        // BYPASSES_EFFECTS (starve) skips the enchantment stage entirely.
+        let mut v = victim();
+        let ctx = DamageContext { enchantment_armor: 20.0, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::of_type("starve"), &ctx, 10.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 10.0, "BYPASSES_EFFECTS skips enchantment armor");
+
+        // BYPASSES_ENCHANTMENTS (sonic_boom) skips it too.  (Armour is gated separately
+        // by BYPASSES_ARMOR in the caller; this test isolates the enchantment stage.)
+        let mut v = victim();
+        let boom_ctx = DamageContext {
+            enchantment_armor: 4.0,
+            ..DamageContext::default()
+        };
+        let out = apply(&mut v, &DamageSource::of_type("sonic_boom"), &boom_ctx, 10.0, &mut rng).unwrap();
+        assert_eq!(out.health_lost, 10.0, "BYPASSES_ENCHANTMENTS skips enchantment armor");
+
+        // Zero enchantment armor is a no-op (no division-by-zero / phantom reduction).
+        let mut v = victim();
+        let ctx = DamageContext { enchantment_armor: 0.0, ..DamageContext::default() };
+        let out = apply(&mut v, &DamageSource::of_type("mob_attack"), &ctx, 10.0, &mut rng).unwrap();
         assert_eq!(out.health_lost, 10.0);
     }
 
