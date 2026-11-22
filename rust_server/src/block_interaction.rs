@@ -933,6 +933,8 @@ pub struct BlockWorld {
     pub mob_vitals: std::collections::BTreeMap<u32, crate::vitals::Vitals>,
     /// E86: per-player `attackStrengthTicker`.
     pub attack_ticks: std::collections::BTreeMap<u64, u32>,
+    /// E361: `LivingEntity#useItemRemaining` per player (None = not using).
+    pub use_item_remaining: std::collections::BTreeMap<u64, i32>,
     /// E77: world difficulty (hunger + starvation thresholds).
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION` (default true).
@@ -1085,6 +1087,7 @@ impl BlockWorld {
             last_item_tick: None,
             mob_vitals: std::collections::BTreeMap::new(),
             attack_ticks: std::collections::BTreeMap::new(),
+            use_item_remaining: std::collections::BTreeMap::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
             scoreboard: crate::scores::Scoreboard::default(),
@@ -1545,6 +1548,8 @@ impl BlockWorld {
             self.clock.tick();
             // E77: every player gets one FoodData#tick per world tick.
             self.tick_all_food();
+            // E361: `LivingEntity#updateUsingItem` runs on the entity tick.
+            self.tick_all_using_items();
             self.tick_all_furnaces();
             // R04.2d1: `ServerLevel.tick` also ticks every experience orb
             // (motion, merge scan, pickup) on the same 20 Hz step.
@@ -1597,6 +1602,15 @@ impl BlockWorld {
         let keys: Vec<u64> = self.vitals.keys().copied().collect();
         for key in keys {
             self.tick_player_food(key);
+        }
+    }
+
+    /// E361: advance every in-progress `use_item` action once per world tick
+    /// (`LivingEntity#updateUsingItem` is part of the entity tick).
+    fn tick_all_using_items(&mut self) {
+        let keys: Vec<u64> = self.use_item_remaining.keys().copied().collect();
+        for key in keys {
+            self.tick_using_item(key);
         }
     }
 
@@ -2813,6 +2827,57 @@ impl BlockWorld {
         let delay = crate::damage::attack_delay_ticks(held);
         let ticks = self.attack_ticks.get(&key).copied().unwrap_or(delay.ceil() as u32);
         crate::damage::attack_strength_scale_f32(ticks as f32, delay)
+    }
+
+    /// `LivingEntity#startUsingItem`: begin a use action with the stack's own
+    /// `getUseDuration` (CONSUMABLE component or the 1.6s food default).  Returns
+    /// false when a use is already in progress or the held stack is not edible.
+    pub fn start_using_item(&mut self, key: u64, hand: u32) -> bool {
+        if hand != 0 || self.use_item_remaining.contains_key(&key) {
+            return false;
+        }
+        let held = {
+            let inv = self.join_inventory(key);
+            inv.slot(inv.selected())
+        };
+        if held.is_empty() {
+            return false;
+        }
+        // Only consumables with FOOD can complete; other use paths are separate.
+        if !crate::food::is_edible_stack(&held) {
+            return false;
+        }
+        let vitals = self.join_vitals(key);
+        if !crate::food::can_eat(vitals, crate::food::stack_can_always_eat(&held)) {
+            return false;
+        }
+        self.use_item_remaining
+            .insert(key, crate::food::consume_ticks(&held).max(1));
+        true
+    }
+
+    /// `LivingEntity#updateUsingItem`: decrement, and complete at zero.  Returns
+    /// true when a use completed on this tick.
+    pub fn tick_using_item(&mut self, key: u64) -> bool {
+        let Some(remaining) = self.use_item_remaining.get_mut(&key) else {
+            return false;
+        };
+        *remaining -= 1;
+        if *remaining > 0 {
+            return false;
+        }
+        self.use_item_remaining.remove(&key);
+        self.consume_held_food(key, 0)
+    }
+
+    /// `LivingEntity#releaseUsingItem`/`stopUsingItem`: cancelling before
+    /// completion consumes nothing.
+    pub fn stop_using_item(&mut self, key: u64) -> bool {
+        self.use_item_remaining.remove(&key).is_some()
+    }
+
+    pub fn use_item_remaining_ticks(&self, key: u64) -> Option<i32> {
+        self.use_item_remaining.get(&key).copied()
     }
 
     /// Consume one held food stack through the component-aware `FoodData#eat`
@@ -6597,11 +6662,18 @@ impl PlayerInteraction {
                 effects.extend(self.handle_block_break(world, packet));
                 self.ack(sequence);
             }
+            // E361: `LivingEntity#releaseUsingItem` cancels a timed use.
+            Action::ReleaseUseItem => {
+                if let Some(key) = self.player_key {
+                    world.stop_using_item(key);
+                }
+                self.ack(packet.sequence);
+            }
             // Inventory-backed
-// actions (drop / swap / release) need the
+// actions (drop / swap) need the
             // inventory runtime; documented
 // boundary.
-            Action::DropAllItems | Action::DropItem | Action::ReleaseUseItem
+            Action::DropAllItems | Action::DropItem
             | Action::SwapItemWithOffhand | Action::Stab => {}
         }
         effects
@@ -10226,6 +10298,72 @@ mod tests {
         world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
         assert!(!world.consume_held_food(key, 0), "stone is not food");
         assert_eq!(world.inventories[&key].slot(0).count, 1);
+    }
+
+    /// E361: `use_item` is a timed action.  `startUsingItem` sets the stack's own
+    /// `getUseDuration`, each world tick decrements, and eating happens only at
+    /// zero.  Releasing early consumes nothing.
+    #[test]
+    fn e361_use_item_completes_only_after_the_stack_duration() {
+        use component_core::component_ids::{CONSUMABLE, FOOD};
+        use component_core::{Consumable, FoodProperties, Patch, Value};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        // 0.5s -> ceil(0.5 * 20) = 10 ticks.
+        let mut patch = Patch::default();
+        patch.set(FOOD, Value::Food(FoodProperties::new(7, 0.5, true)));
+        patch.set(
+            CONSUMABLE,
+            Value::Consumable(Consumable {
+                consume_seconds_bits: 0.5f32.to_bits(),
+                animation: 1,
+                has_consume_particles: true,
+            }),
+        );
+        let food = crate::inventory::Stack::with_patch(apple, 3, patch);
+
+        let mut world = BlockWorld::new(9911);
+        let key = 191u64;
+        world.join_vitals(key);
+        world.join_inventory(key).set_slot(0, food.clone());
+
+        assert!(world.start_using_item(key, 0), "eating starts");
+        assert_eq!(world.use_item_remaining_ticks(key), Some(10));
+        assert_eq!(
+            world.inventories[&key].slot(0).count,
+            3,
+            "nothing is consumed when the action starts"
+        );
+
+        // Nine ticks are not enough.
+        for _ in 0..9 {
+            assert!(!world.tick_using_item(key), "still using");
+        }
+        assert_eq!(world.use_item_remaining_ticks(key), Some(1));
+        assert_eq!(world.inventories[&key].slot(0).count, 3);
+
+        // The tenth completes and consumes exactly one, keeping the patch.
+        assert!(world.tick_using_item(key), "completes on the tenth tick");
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        let after = world.inventories[&key].slot(0);
+        assert_eq!(after.count, 2);
+        assert!(after.has_components(), "the surviving stack keeps its components");
+        assert_eq!(world.player_vitals(key).unwrap().food, 20);
+
+        // A second start is refused while already using.
+        assert!(world.start_using_item(key, 0));
+        assert!(!world.start_using_item(key, 0), "already using");
+        // Releasing early cancels and consumes nothing.
+        assert!(world.stop_using_item(key));
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        assert_eq!(world.inventories[&key].slot(0).count, 2, "cancel consumed nothing");
+        assert!(!world.stop_using_item(key), "no use to stop");
+
+        // Off-hand and non-food are refused at start.
+        assert!(!world.start_using_item(key, 1), "off-hand is not modelled");
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
+        assert!(!world.start_using_item(key, 0), "stone is not edible");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

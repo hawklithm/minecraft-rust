@@ -135,6 +135,28 @@ pub fn saturation_by_modifier(nutrition: i32, modifier: f32) -> f32 {
     nutrition as f32 * modifier * 2.0
 }
 
+/// Whether this stack can complete a `use_item` food action: it needs either a
+/// FOOD component or a static `FOODS` entry for its item id.
+pub fn is_edible_stack(stack: &crate::inventory::Stack) -> bool {
+    if matches!(
+        stack.effective_value(component_core::component_ids::FOOD),
+        Some(component_core::Value::Food(_))
+    ) {
+        return true;
+    }
+    let Some(item) = stack.item else { return false };
+    crate::food_data::FOODS.iter().any(|(id, _, _)| *id == item)
+}
+
+/// The stack's effective `canAlwaysEat`: the FOOD component wins over the static
+/// table, and registry foods are never always-edible.
+pub fn stack_can_always_eat(stack: &crate::inventory::Stack) -> bool {
+    match stack.effective_value(component_core::component_ids::FOOD) {
+        Some(component_core::Value::Food(food)) => food.can_always_eat,
+        _ => false,
+    }
+}
+
 /// `FoodData#eat(int, float)`。
 pub fn eat(vitals: &mut Vitals, nutrition: i32, saturation_modifier: f32) {
     add(

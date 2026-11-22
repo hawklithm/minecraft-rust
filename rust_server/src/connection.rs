@@ -2205,9 +2205,9 @@ async fn configuration_stage(
                     0
                 };
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                // Component-aware: a per-stack FOOD/CONSUMABLE patch must be
-                // honoured, and the surviving stack keeps its component patch.
-                w.consume_held_food(player_key, hand);
+                // E361: `LivingEntity#startUsingItem` — eating is a timed use
+                // action; completion happens in the world tick, not here.
+                w.start_using_item(player_key, hand);
             }
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。
