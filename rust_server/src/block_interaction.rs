@@ -1426,6 +1426,20 @@ impl BlockWorld {
         source: &crate::damage::DamageSource,
     ) -> Option<crate::damage::DamageOutcome> {
         self.join_vitals(key);
+        // E345: `Player#hurtServer` L687-697 scales ALWAYS sources at the player
+        // boundary.  WHEN_CAUSED_BY_LIVING_NON_PLAYER is not applied here: Rust's
+        // DamageSource has no causing-entity identity, and most such sources are
+        // environmental.  Existing mob/projectile callers already derive their
+        // difficulty-scaled amount before reaching this function.  Treat the
+        // missing causing-entity gate as an explicitly documented limitation.
+        if crate::damage_tags_data::damage_scales_always(source.type_name) {
+            amount = crate::damage::damage_scaled_for_difficulty(
+                amount, self.difficulty, source, false,
+            );
+            if amount == 0.0 {
+                return None;
+            }
+        }
         // E343: players are not in FREEZE_HURTS_EXTRA_TYPES, so the L1167-1168
         // freezing x5 multiplier deliberately does not apply here.
         // E341: `LivingEntity#hurtServer` L1170-1172 — a DAMAGES_HELMET source (falling
@@ -10106,6 +10120,47 @@ mod tests {
         off += 16; // uuid
         let item_type = read_varint(&add, &mut off);
         assert_eq!(EntityRegistry::builtin().id_of("item"), Some(item_type as usize));
+    }
+
+    /// E345: Player#hurtServer L687-697 applies the difficulty curve only to
+    /// damage types whose jar `scaling` is `always`.  Normal is unchanged, easy
+    /// is `min(amount/2 + 1, amount)`, hard is `amount*1.5`, peaceful is 0.
+    #[test]
+    fn e345_player_difficulty_scaling_applies_to_always_sources() {
+        use crate::food::Difficulty;
+
+        let cases = [
+            (Difficulty::Peaceful, 0.0),
+            (Difficulty::Easy, 5.5),
+            (Difficulty::Normal, 9.0),
+            (Difficulty::Hard, 13.5),
+        ];
+        for (difficulty, expected) in cases {
+            let mut world = BlockWorld::new(9831);
+            world.difficulty = difficulty;
+            let key = 170u64;
+            world.join_vitals(key);
+            let hit = world.hurt_player(key, 9.0, &crate::damage::DamageSource::of_type("sonic_boom"));
+            if difficulty == Difficulty::Peaceful {
+                assert!(hit.is_none(), "peaceful ALWAYS damage must be ignored");
+                assert_eq!(world.player_vitals(key).unwrap().health, 20.0);
+            } else {
+                let hit = hit.unwrap();
+                assert!((hit.health_lost - expected).abs() < 1e-3,
+                    "{difficulty:?}: expected {expected}, got {}", hit.health_lost);
+            }
+        }
+
+        // A mob attack is WHEN_CAUSED_BY_LIVING_NON_PLAYER and its amount is
+        // already derived from the difficulty by MobAi; hurt_player must not
+        // scale it again.
+        let mut world = BlockWorld::new(9832);
+        world.difficulty = Difficulty::Hard;
+        let key = 171u64;
+        world.join_vitals(key);
+        let hit = world.hurt_player(key, 4.5, &crate::damage::DamageSource::of_type("mob_attack")).unwrap();
+        assert!((hit.health_lost - 4.5).abs() < 1e-3,
+            "already-scaled mob attack must not be scaled twice: {}", hit.health_lost);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

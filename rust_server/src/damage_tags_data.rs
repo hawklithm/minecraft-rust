@@ -87,6 +87,63 @@ pub static FREEZE_HURTS_EXTRA_TYPES: &[&str] = &[
     "strider",
 ];
 
+pub static DAMAGE_SCALING_ALWAYS: &[&str] = &[
+    "bad_respawn_point",
+    "explosion",
+    "player_explosion",
+    "sonic_boom",
+];
+
+pub static DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER: &[&str] = &[
+    "arrow",
+    "cactus",
+    "campfire",
+    "cramming",
+    "dragon_breath",
+    "drown",
+    "dry_out",
+    "ender_pearl",
+    "fall",
+    "falling_anvil",
+    "falling_block",
+    "falling_stalactite",
+    "fireball",
+    "fireworks",
+    "fly_into_wall",
+    "freeze",
+    "generic",
+    "generic_kill",
+    "hot_floor",
+    "in_fire",
+    "in_wall",
+    "indirect_magic",
+    "lava",
+    "lightning_bolt",
+    "mace_smash",
+    "magic",
+    "mob_attack",
+    "mob_attack_no_aggro",
+    "mob_projectile",
+    "on_fire",
+    "out_of_world",
+    "outside_border",
+    "player_attack",
+    "spear",
+    "spit",
+    "stalagmite",
+    "starve",
+    "sting",
+    "sulfur_cube_hot",
+    "sweet_berry_bush",
+    "thorns",
+    "thrown",
+    "trident",
+    "unattributed_fireball",
+    "wind_charge",
+    "wither",
+    "wither_skull",
+];
+
 fn in_tag(tag: &[&str], type_name: &str) -> bool {
     tag.contains(&type_name.trim_start_matches("minecraft:"))
 }
@@ -102,6 +159,8 @@ pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name)
 pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }
 pub fn is_freezing(type_name: &str) -> bool { in_tag(IS_FREEZING, type_name) }
 pub fn freeze_hurts_extra(entity_path: &str) -> bool { in_tag(FREEZE_HURTS_EXTRA_TYPES, entity_path) }
+pub fn damage_scales_always(type_name: &str) -> bool { in_tag(DAMAGE_SCALING_ALWAYS, type_name) }
+pub fn damage_scales_living_non_player(type_name: &str) -> bool { in_tag(DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER, type_name) }
 
 #[cfg(test)]
 mod tests {
@@ -124,5 +183,9 @@ mod tests {
         assert!(!damages_helmet("player_attack"));
         assert!(is_freezing("freeze") && !is_freezing("player_attack"));
         assert!(freeze_hurts_extra("blaze") && !freeze_hurts_extra("cow"));
+        assert_eq!(DAMAGE_SCALING_ALWAYS.len(), 4);
+        assert_eq!(DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER.len(), 47);
+        assert!(damage_scales_always("sonic_boom") && !damage_scales_always("mob_attack"));
+        assert!(damage_scales_living_non_player("mob_attack") && !damage_scales_living_non_player("sonic_boom"));
     }
 }

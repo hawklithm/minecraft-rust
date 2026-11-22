@@ -31,6 +31,9 @@ ENTITY_TAGS = [
     ("freeze_hurts_extra_types", "FREEZE_HURTS_EXTRA_TYPES"),
 ]
 
+SCALING_ALWAYS = "DAMAGE_SCALING_ALWAYS"
+SCALING_LIVING_NON_PLAYER = "DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER"
+
 
 def main():
     z = zipfile.ZipFile(JAR)
@@ -56,6 +59,26 @@ def main():
             lines.append('    "%s",' % v)
         lines.append("];")
         lines.append("")
+    always = []
+    living_non_player = []
+    for name in sorted(z.namelist()):
+        if not (name.startswith("data/minecraft/damage_type/") and name.endswith(".json")):
+            continue
+        type_name = name.split("/")[-1][:-5]
+        scaling = json.loads(z.read(name)).get("scaling", "never")
+        if scaling == "always":
+            always.append(type_name)
+        elif scaling == "when_caused_by_living_non_player":
+            living_non_player.append(type_name)
+        elif scaling != "never":
+            raise SystemExit("unknown damage_type scaling %r in %s" % (scaling, name))
+    all_tags += [(SCALING_ALWAYS, always), (SCALING_LIVING_NON_PLAYER, living_non_player)]
+    for const, values in [(SCALING_ALWAYS, always), (SCALING_LIVING_NON_PLAYER, living_non_player)]:
+        lines.append("pub static %s: &[&str] = &[" % const)
+        for v in values:
+            lines.append('    "%s",' % v)
+        lines.append("];")
+        lines.append("")
     lines += [
         "fn in_tag(tag: &[&str], type_name: &str) -> bool {",
         "    tag.contains(&type_name.trim_start_matches(\"minecraft:\"))",
@@ -72,6 +95,8 @@ def main():
         "pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }",
         "pub fn is_freezing(type_name: &str) -> bool { in_tag(IS_FREEZING, type_name) }",
         "pub fn freeze_hurts_extra(entity_path: &str) -> bool { in_tag(FREEZE_HURTS_EXTRA_TYPES, entity_path) }",
+        "pub fn damage_scales_always(type_name: &str) -> bool { in_tag(DAMAGE_SCALING_ALWAYS, type_name) }",
+        "pub fn damage_scales_living_non_player(type_name: &str) -> bool { in_tag(DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER, type_name) }",
         "",
         "#[cfg(test)]",
         "mod tests {",
@@ -94,6 +119,10 @@ def main():
         "        assert!(!damages_helmet(\"player_attack\"));",
         "        assert!(is_freezing(\"freeze\") && !is_freezing(\"player_attack\"));",
         "        assert!(freeze_hurts_extra(\"blaze\") && !freeze_hurts_extra(\"cow\"));",
+        "        assert_eq!(DAMAGE_SCALING_ALWAYS.len(), 4);",
+        "        assert_eq!(DAMAGE_SCALING_WHEN_CAUSED_BY_LIVING_NON_PLAYER.len(), 47);",
+        "        assert!(damage_scales_always(\"sonic_boom\") && !damage_scales_always(\"mob_attack\"));",
+        "        assert!(damage_scales_living_non_player(\"mob_attack\") && !damage_scales_living_non_player(\"sonic_boom\"));",
         "    }",
         "}",
         "",

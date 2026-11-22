@@ -60,6 +60,29 @@ pub fn damage_type_id(name: &str) -> Option<u32> {
     combat::DAMAGE_TYPES.iter().position(|n| *n == name).map(|i| i as u32)
 }
 
+/// `Player#hurtServer` L687-697: apply the level difficulty only to sources whose
+/// `DamageType.scaling` selects it.  `WHEN_CAUSED_BY_LIVING_NON_PLAYER` additionally
+/// requires a non-player living causing entity.
+pub fn damage_scaled_for_difficulty(
+    amount: f32,
+    difficulty: crate::food::Difficulty,
+    source: &DamageSource,
+    caused_by_non_player_living: bool,
+) -> f32 {
+    let scales = crate::damage_tags_data::damage_scales_always(source.type_name)
+        || (crate::damage_tags_data::damage_scales_living_non_player(source.type_name)
+            && caused_by_non_player_living);
+    if !scales {
+        return amount;
+    }
+    match difficulty {
+        crate::food::Difficulty::Peaceful => 0.0,
+        crate::food::Difficulty::Easy => (amount / 2.0 + 1.0).min(amount),
+        crate::food::Difficulty::Normal => amount,
+        crate::food::Difficulty::Hard => amount * 1.5,
+    }
+}
+
 /// 一次伤害的来源。`cause *= 施加者（玩家/生物），`direct` = 直接实体（箭/火球）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DamageSource {
