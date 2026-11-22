@@ -3495,7 +3495,12 @@ impl BlockWorld {
             // `Entity#getAirDrag()` = 0.98; on the ground the horizontal drag is
             // additionally multiplied by the block friction (0.6 for most blocks).
             const AIR_DRAG: f64 = 0.98;
-            const BLOCK_FRICTION: f64 = 0.6;
+            // `level.getBlockState(posBelow).getBlock().getFriction()`.
+            let block_friction = self
+                .block((item.pos.0.floor() as i32, item.pos.1.floor() as i32 - 1,
+                        item.pos.2.floor() as i32))
+                .map(|id| crate::blocks::friction_of(&block_name_of(id)))
+                .unwrap_or(0.6);
             let next_x = item.pos.0 + item.vx;
             let next_z = item.pos.2 + item.vz;
             if item.on_ground {
@@ -3505,8 +3510,8 @@ impl BlockWorld {
                     || item.pos.2.floor() != next_z.floor();
                 item.pos.0 = next_x;
                 item.pos.2 = next_z;
-                item.vx *= BLOCK_FRICTION * AIR_DRAG;
-                item.vz *= BLOCK_FRICTION * AIR_DRAG;
+                item.vx *= block_friction * AIR_DRAG;
+                item.vz *= block_friction * AIR_DRAG;
                 let due =
                     interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
                 if due {
@@ -3538,8 +3543,8 @@ impl BlockWorld {
                 item.on_ground = true;
                 // `setDeltaMovement(movement.multiply(1, -0.5, 1))` on landing.
                 item.vy = -item.vy * 0.5;
-                item.vx *= BLOCK_FRICTION * AIR_DRAG;
-                item.vz *= BLOCK_FRICTION * AIR_DRAG;
+                item.vx *= block_friction * AIR_DRAG;
+                item.vz *= block_friction * AIR_DRAG;
             } else {
                 item.pos.1 = next_y;
                 item.pos.0 = next_x;
@@ -10883,6 +10888,44 @@ mod tests {
             after_ground.vx
         );
         assert!((after_ground.pos.0 - 1.5).abs() < 1e-9);
+    }
+
+    /// E389: ground friction comes from the block below — ice/slime decay
+    /// horizontal item motion differently from the 0.6 default.
+    #[test]
+    fn e389_item_ground_friction_uses_the_block_below() {
+        use crate::inventory::DroppedItem;
+
+        assert_eq!(crate::blocks::friction_of("ice"), 0.98);
+        assert_eq!(crate::blocks::friction_of("slime_block"), 0.8);
+        assert_eq!(crate::blocks::friction_of("blue_ice"), 0.989);
+        assert_eq!(crate::blocks::friction_of("stone"), 0.6);
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let ice = crate::worldgen::block_id("ice").expect("ice block");
+        let stone = crate::worldgen::block_id("stone").expect("stone block");
+
+        let mut world = BlockWorld::new(9997);
+        world.set_block((0, 63, 0), ice);
+        world.set_block((8, 63, 0), stone);
+
+        let mut on_ice = DroppedItem::new(740, (0.5, 64.0, 0.5), apple, 1);
+        on_ice.vx = 1.0;
+        on_ice.on_ground = true;
+        on_ice.pickup_delay = 0;
+        world.dropped_items.insert(740, on_ice);
+        let mut on_stone = DroppedItem::new(741, (8.5, 64.0, 0.5), apple, 1);
+        on_stone.vx = 1.0;
+        on_stone.on_ground = true;
+        on_stone.pickup_delay = 0;
+        world.dropped_items.insert(741, on_stone);
+
+        world.step_items();
+        let ice_vx = world.dropped_items[&740].vx;
+        let stone_vx = world.dropped_items[&741].vx;
+        assert!((ice_vx - 0.98 * 0.98).abs() < 1e-9, "ice: {}", ice_vx);
+        assert!((stone_vx - 0.98 * 0.6).abs() < 1e-9, "stone: {}", stone_vx);
+        assert!(ice_vx > stone_vx, "ice must preserve more horizontal speed");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

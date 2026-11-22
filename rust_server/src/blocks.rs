@@ -37,6 +37,13 @@ pub struct Block {
 }
 
 impl Block {
+    /// `BlockBehaviour.Properties#friction` — default 0.6; only ice, packed ice,
+    /// frosted ice (0.98), slime block (0.8) and blue ice (0.989) override it in
+    /// 26.3 `Blocks.java`.
+    pub fn friction(&self) -> f64 {
+        friction_of(self.name)
+    }
+
     /// `BlockBehaviour#getDestroyProgress` (L351-358): -1.0 destroy speed means
     /// the block never takes progress; otherwise per-tick fraction =
     /// playerSpeed / blockSpeed / modifier (30 with correct tool, 100 without).
@@ -46,6 +53,17 @@ impl Block {
         }
         let modifier: f32 = if has_correct_tool { 30.0 } else { 100.0 };
         player_speed / self.destroy_time / modifier
+    }
+}
+
+/// `BlockBehaviour.Properties#friction` by block name.  Only these five 26.3
+/// blocks override the 0.6 default.
+pub fn friction_of(name: &str) -> f64 {
+    match name {
+        "ice" | "packed_ice" | "frosted_ice" => 0.98,
+        "slime_block" => 0.8,
+        "blue_ice" => 0.989,
+        _ => 0.6,
     }
 }
 
