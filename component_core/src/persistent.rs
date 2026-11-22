@@ -67,6 +67,7 @@ fn modeled(id: u32) -> bool {
         | INTANGIBLE_PROJECTILE
         | FOOD
         | CONSUMABLE
+            | USE_COOLDOWN
             | CUSTOM_NAME
             | ITEM_NAME
             | LORE
@@ -306,6 +307,14 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
             map.insert(key("can_always_eat"), Tag::Byte(food.can_always_eat as i8));
             Tag::Compound(map)
         }
+        Value::UseCooldown(group, seconds) => {
+            let mut map = object();
+            map.insert(key("seconds"), Tag::Float(*seconds));
+            if let Some(group) = group {
+                map.insert(key("cooldown_group"), Tag::literal(group));
+            }
+            Tag::Compound(map)
+        }
         Value::Rarity(n) => Tag::literal(["common", "uncommon", "rare", "epic"][*n as usize]),
         Value::CustomData(tag) | Value::Component(tag) => tag.clone(),
         Value::Lore(lines) => Tag::list(lines.clone()),
@@ -405,6 +414,21 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
                 _ => return Err(Error::Invalid),
             };
             Value::Consumable(Consumable { consume_seconds_bits, animation, has_consume_particles })
+        }
+        USE_COOLDOWN => {
+            // UseCooldown.CODEC: `seconds` is POSITIVE_FLOAT and `cooldown_group`
+            // is an optional Identifier.  Both are required to be well-formed.
+            let f = fields(tag)?;
+            let seconds = match f.get(&key("seconds")) {
+                Some(Tag::Float(bits)) if f32::from_bits(*bits).is_finite()
+                    && f32::from_bits(*bits) > 0.0 => *bits,
+                _ => return Err(Error::Invalid),
+            };
+            let group = match f.get(&key("cooldown_group")) {
+                Some(tag) => Some(identifier(&text(tag)?)?),
+                None => None,
+            };
+            Value::UseCooldown(group, seconds)
         }
         FOOD => {
             // Native FoodProperties.DIRECT_CODEC is a record codec, so the persistent

@@ -116,6 +116,14 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             ops::int(food.saturation_bits as i32),
             ops::int(food.can_always_eat as i32),
         ])),
+        // UseCooldown: seconds float + Optional<Identifier> group.
+        (USE_COOLDOWN, Value::UseCooldown(group, seconds)) => Ok(ops::list(&[
+            ops::int(*seconds as i32),
+            match group {
+                Some(group) => text(group),
+                None => ops::empty(),
+            },
+        ])),
         (RARITY, Value::Rarity(value)) if *value <= 3 => Ok(text(["common", "uncommon", "rare", "epic"][*value as usize])),
         (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => ops::nbt(tag),
         (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => {

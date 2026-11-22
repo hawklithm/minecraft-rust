@@ -935,6 +935,10 @@ pub struct BlockWorld {
     pub attack_ticks: std::collections::BTreeMap<u64, u32>,
     /// E361: `LivingEntity#useItemRemaining` per player (None = not using).
     pub use_item_remaining: std::collections::BTreeMap<u64, i32>,
+    /// E369: `ItemCooldowns` per player: cooldown group -> (end tick, duration).
+    pub item_cooldowns: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, (u64, u64)>>,
+    /// E369: `ItemCooldowns#tickCount` per player.
+    pub cooldown_ticks: std::collections::BTreeMap<u64, u64>,
     /// E365: the stack a `use_item` action started with, for
     /// `completeUsingItem`'s "same stack in hand" re-check.
     pub use_item_snapshot: std::collections::BTreeMap<u64, crate::inventory::Stack>,
@@ -1091,6 +1095,8 @@ impl BlockWorld {
             mob_vitals: std::collections::BTreeMap::new(),
             attack_ticks: std::collections::BTreeMap::new(),
             use_item_remaining: std::collections::BTreeMap::new(),
+            item_cooldowns: std::collections::BTreeMap::new(),
+            cooldown_ticks: std::collections::BTreeMap::new(),
             use_item_snapshot: std::collections::BTreeMap::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
@@ -1554,6 +1560,8 @@ impl BlockWorld {
             self.tick_all_food();
             // E361: `LivingEntity#updateUsingItem` runs on the entity tick.
             self.tick_all_using_items();
+            // E369: `ItemCooldowns#tick` runs on the player tick.
+            self.tick_all_item_cooldowns();
             self.tick_all_furnaces();
             // R04.2d1: `ServerLevel.tick` also ticks every experience orb
             // (motion, merge scan, pickup) on the same 20 Hz step.
@@ -2899,6 +2907,64 @@ impl BlockWorld {
         self.use_item_remaining.get(&key).copied()
     }
 
+    /// `ItemCooldowns#getCooldownGroup`: the USE_COOLDOWN group when present,
+    /// otherwise the item's own registry id.
+    fn cooldown_group(stack: &crate::inventory::Stack) -> Option<String> {
+        let item = stack.item?;
+        let name = crate::items::item_registry().name_of(item as usize)?;
+        if let Some(component_core::Value::UseCooldown(group, _)) =
+            stack.effective_value(component_core::component_ids::USE_COOLDOWN)
+        {
+            if let Some(group) = group {
+                return Some(group.clone());
+            }
+        }
+        Some(format!("minecraft:{name}"))
+    }
+
+    /// `UseCooldown#apply` + `ItemCooldowns#addCooldown`: `ticks()` is
+    /// `seconds * 20`, truncated like the native `(int)` cast.
+    fn apply_use_cooldown(&mut self, key: u64, stack: &crate::inventory::Stack) {
+        let Some(component_core::Value::UseCooldown(_, seconds_bits)) =
+            stack.effective_value(component_core::component_ids::USE_COOLDOWN)
+        else {
+            return;
+        };
+        let seconds = f32::from_bits(*seconds_bits);
+        let ticks = (seconds * 20.0) as u64;
+        let Some(group) = Self::cooldown_group(stack) else { return };
+        let now = self.cooldown_ticks.get(&key).copied().unwrap_or(0);
+        self.item_cooldowns
+            .entry(key)
+            .or_default()
+            .insert(group, (now + ticks, ticks));
+    }
+
+    /// `ItemCooldowns#isOnCooldown`.
+    pub fn item_on_cooldown(&self, key: u64, stack: &crate::inventory::Stack) -> bool {
+        let Some(group) = Self::cooldown_group(stack) else { return false };
+        let now = self.cooldown_ticks.get(&key).copied().unwrap_or(0);
+        self.item_cooldowns
+            .get(&key)
+            .and_then(|groups| groups.get(&group))
+            .is_some_and(|(end, _)| *end > now)
+    }
+
+    /// `ItemCooldowns#tick`: advance the clock and drop expired entries.
+    fn tick_all_item_cooldowns(&mut self) {
+        let keys: Vec<u64> = self.item_cooldowns.keys().copied().collect();
+        for key in keys {
+            let now = self.cooldown_ticks.get(&key).copied().unwrap_or(0) + 1;
+            self.cooldown_ticks.insert(key, now);
+            if let Some(groups) = self.item_cooldowns.get_mut(&key) {
+                groups.retain(|_, (end, _)| *end > now);
+                if groups.is_empty() {
+                    self.item_cooldowns.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Consume one held food stack through the component-aware `FoodData#eat`
     /// path.  Returns false for a non-food item, a full player, or a non-main
     /// hand (off-hand eating is a separate native path not modelled here).
@@ -2920,6 +2986,9 @@ impl BlockWorld {
         if !crate::food::eat_stack(vitals, &held) {
             return false;
         }
+        // `ItemStack#applyAfterUseComponentSideEffects` applies USE_COOLDOWN to
+        // the *used* stack before it is consumed.
+        self.apply_use_cooldown(key, &held);
         if infinite {
             return true;
         }
@@ -10448,6 +10517,42 @@ mod tests {
         assert_eq!(world.inventories[&key].slot(0).count, 2, "apple untouched");
         assert_eq!(world.inventories[&key].slot(1).count, 2, "bread untouched");
         assert_eq!(world.player_vitals(key).unwrap().food, 4, "nothing eaten");
+    }
+
+    /// E369: `UseCooldown#apply` adds a cooldown after a completed use, and
+    /// `ItemCooldowns#isOnCooldown` blocks another use until it expires.
+    #[test]
+    fn e369_use_cooldown_blocks_and_expires() {
+        use component_core::component_ids::USE_COOLDOWN;
+        use component_core::{Patch, Value};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut patch = Patch::default();
+        // 0.5s -> (int)(0.5 * 20) = 10 ticks, default group = the item id.
+        patch.set(USE_COOLDOWN, Value::UseCooldown(None, 0.5f32.to_bits()));
+        let food = crate::inventory::Stack::with_patch(apple, 3, patch);
+
+        let mut world = BlockWorld::new(9941);
+        let key = 195u64;
+        let mut vitals = world.join_vitals(key);
+        vitals.food = 4;
+        vitals.saturation = 0.0;
+        world.join_inventory(key).set_slot(0, food.clone());
+
+        assert!(!world.item_on_cooldown(key, &food), "no cooldown yet");
+        assert!(world.consume_held_food(key, 0));
+        assert!(world.item_on_cooldown(key, &food), "the use starts a cooldown");
+
+        for _ in 0..9 {
+            world.tick_all_item_cooldowns();
+        }
+        assert!(world.item_on_cooldown(key, &food), "still cooling at 9 ticks");
+        world.tick_all_item_cooldowns();
+        assert!(!world.item_on_cooldown(key, &food), "expired after 10 ticks");
+
+        // A different item is a different group and is not on cooldown.
+        let bread = crate::items::item_registry().id_of("bread").unwrap() as u32;
+        assert!(!world.item_on_cooldown(key, &crate::inventory::Stack::of(bread, 1)));
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

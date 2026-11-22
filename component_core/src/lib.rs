@@ -59,6 +59,8 @@ pub enum Value {
     Food(FoodProperties),
     /// `Consumable`, restricted to the registry-free fields (see the type docs).
     Consumable(Consumable),
+    /// `UseCooldown`: `(cooldown_group, seconds as IEEE-754 bits)`.
+    UseCooldown(Option<String>, u32),
 }
 
 /// Native `Consumable`, limited to the fields that need no registry.
@@ -296,6 +298,27 @@ impl<'a> Cursor<'a> {
                         has_consume_particles: particles,
                     })
                 }
+                USE_COOLDOWN => {
+                    // UseCooldown.STREAM_CODEC: float seconds, then
+                    // Optional<Identifier> (a boolean presence byte).
+                    let seconds = self.f32()?;
+                    if !seconds.is_finite() || seconds <= 0.0 {
+                        return Err(Error::Invalid);
+                    }
+                    let group = if self.boolean()? {
+                        let len = self.varint()? as usize;
+                        if len > 32767 * 3 { return Err(Error::Limit); }
+                        let text = std::str::from_utf8(self.take(len)?)
+                            .map_err(|_| Error::Invalid)?;
+                        if text.encode_utf16().count() > 32767 {
+                            return Err(Error::Limit);
+                        }
+                        Some(crate::identifier::canonical(text)?)
+                    } else {
+                        None
+                    };
+                    Value::UseCooldown(group, seconds.to_bits())
+                }
                 CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -464,6 +487,14 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 out.extend(c.consume_seconds_bits.to_be_bytes());
                 varint(out, c.animation);
                 out.push(c.has_consume_particles as u8);
+            },
+            Value::UseCooldown(group, seconds) => {
+                out.extend(seconds.to_be_bytes());
+                out.push(group.is_some() as u8);
+                if let Some(group) = group {
+                    varint(out, group.len() as u32);
+                    out.extend(group.as_bytes());
+                }
             },
             Value::Firework(firework) => {
                 varint(out, firework.shape);
