@@ -2895,8 +2895,14 @@ impl BlockWorld {
             return false;
         }
         let vitals = self.join_vitals(key);
+        // `ItemStack#consume(1, owner)` does not shrink for infinite materials
+        // (creative), so the stack is returned unchanged.
+        let infinite = vitals.abilities().instabuild;
         if !crate::food::eat_stack(vitals, &held) {
             return false;
+        }
+        if infinite {
+            return true;
         }
         let Some(inv) = self.inventories.get_mut(&key) else {
             return false;
@@ -10364,6 +10370,37 @@ mod tests {
         let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
         world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
         assert!(!world.start_using_item(key, 0), "stone is not edible");
+    }
+
+    /// E363: `ItemStack#consume(1, owner)` skips the shrink when the user has
+    /// infinite materials (creative), while still applying the food.
+    #[test]
+    fn e363_creative_eating_does_not_consume_the_stack() {
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut world = BlockWorld::new(9921);
+        let key = 192u64;
+        let mut vitals = world.join_vitals(key);
+        vitals.food = 4;
+        vitals.saturation = 0.0;
+        vitals.set_game_mode(crate::vitals::GameMode::Creative);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(apple, 3));
+
+        assert!(world.consume_held_food(key, 0), "creative can eat");
+        assert_eq!(
+            world.inventories[&key].slot(0).count,
+            3,
+            "infinite materials never shrink the stack"
+        );
+        assert!(world.player_vitals(key).unwrap().food > 4, "the food still applies");
+
+        // Survival still shrinks.
+        let key2 = 193u64;
+        let mut survival = world.join_vitals(key2);
+        survival.food = 4;
+        survival.saturation = 0.0;
+        world.join_inventory(key2).set_slot(0, crate::inventory::Stack::of(apple, 3));
+        assert!(world.consume_held_food(key2, 0));
+        assert_eq!(world.inventories[&key2].slot(0).count, 2);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
