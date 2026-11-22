@@ -6463,19 +6463,19 @@ impl PlayerInteraction {
         Some(inv.slot(index))
     }
 
-    /// E335: refresh `mining_efficiency` from the held stack's Efficiency enchantment.
-    /// `Player#getDestroySpeed` adds `Attributes.MINING_EFFICIENCY` (= L²+1) to the base
-    /// speed only when that speed exceeds 1.0 — the gate is in `destroy_progress`.
-    /// An explicit pinned `mining_efficiency` (unit tests) wins; only real connections
-    /// derive it from the component.
-    fn refresh_mining_efficiency(&mut self, world: &BlockWorld) {
+    /// E335/E337: refresh the held-stack-driven mining effects: `mining_efficiency` from
+    /// Efficiency (`L²+1`, added by `Player#getDestroySpeed` only when base speed > 1.0) and
+    /// `silk_touch` from the `minecraft:tool/can_silk_touch` loot predicate (Silk Touch >= 1).
+    /// An explicit `held_override` (name-only pin in unit tests) leaves both fields untouched;
+    /// only real connections derive them from the component.
+    fn refresh_held_enchantments(&mut self, world: &BlockWorld) {
         if self.held_override.is_some() {
             return;
         }
-        let level = self.held_stack(world)
-            .map(|s| crate::enchantments::efficiency_level(&s))
-            .unwrap_or(0);
+        let stack = self.held_stack(world);
+        let level = stack.as_ref().map(|s| crate::enchantments::efficiency_level(s)).unwrap_or(0);
         self.mining_efficiency = crate::enchantments::mining_efficiency(level);
+        self.silk_touch = stack.as_ref().map(|s| crate::enchantments::has_silk_touch(s)).unwrap_or(false);
     }
 
     /// `Player#hasCorrectToolForDrops` (E70 replaced the hard-coded
@@ -6539,8 +6539,8 @@ impl PlayerInteraction {
         let mut effects = Vec::new();
         // E70: `Inventory#getSelectedItem()`
 // for this action.
-        // E335: derive MINING_EFFICIENCY from the held stack's Efficiency enchantment.
-        self.refresh_mining_efficiency(world);
+        // E335/E337: derive MINING_EFFICIENCY and Silk Touch from the held stack.
+        self.refresh_held_enchantments(world);
         let held = self.held_item(world);
         let pos = packet.pos;
         // vanilla:
@@ -6803,8 +6803,8 @@ impl PlayerInteraction {
         }
         self.game_ticks += 1;
         // E70: one lookup per tick feeds every `destroy_progress` below.
-        // E335: refresh Efficiency's MINING_EFFICIENCY from the held stack.
-        self.refresh_mining_efficiency(world);
+        // E335/E337: refresh Efficiency and Silk Touch from the held stack.
+        self.refresh_held_enchantments(world);
         let held = self.held_item(world);
         if let Some((pos, start)) = self.delayed {
             let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
@@ -10076,6 +10076,45 @@ mod tests {
 
     /// E335: an Efficiency-enchanted held pickaxe must speed up digging through the
     /// real stack -> MINING_EFFICIENCY attribute -> destroy_progress path.
+    /// E337: a real Silk Touch pickaxe must make stone drop itself, not cobblestone,
+    /// through the full `destroy_block` path (which reads the derived `silk_touch` flag).
+    #[test]
+    fn e337_silk_touch_changes_the_dropped_block() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let pick = pm_item("diamond_pickaxe");
+        let pos: Pos = (20, 70, 20);
+
+        let dig = |silk: bool| -> String {
+            let mut world = BlockWorld::new(9804);
+            let key = 163u64;
+            world.join_inventory(key);
+            world.join_vitals(key);
+            let stone_id = crate::worldgen::STONE;
+            world.set_block(pos, stone_id);
+            let stack = if silk {
+                let mut levels = std::collections::BTreeMap::new();
+                levels.insert(crate::enchantments::SILK_TOUCH_ID as u32, 1);
+                let mut patch = Patch::default();
+                patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+                crate::inventory::Stack::with_patch(pick, 1, patch)
+            } else {
+                crate::inventory::Stack::of(pick, 1)
+            };
+            world.inventories.get_mut(&key).unwrap().set_slot(0, stack);
+            let mut it = PlayerInteraction::new();
+            it.player_key = Some(key);
+            it.refresh_held_enchantments(&world);
+            assert_eq!(it.silk_touch, silk);
+            it.destroy_block(&mut world, pos);
+            let item_id = world.dropped_items.values().next().expect("one drop").stack.item.unwrap();
+            crate::items::item_registry().name_of(item_id as usize).unwrap().to_string()
+        };
+
+        assert_eq!(dig(false), "cobblestone", "plain pickaxe drops cobblestone");
+        assert_eq!(dig(true), "stone", "Silk Touch drops the block itself");
+    }
+
     #[test]
     fn e335_efficiency_speeds_up_digging_through_the_held_stack() {
         use component_core::{Patch, Value};
@@ -10097,7 +10136,7 @@ mod tests {
         world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(pick, 1));
         let mut plain_it = PlayerInteraction::new();
         plain_it.player_key = Some(key);
-        plain_it.refresh_mining_efficiency(&world);
+        plain_it.refresh_held_enchantments(&world);
         assert_eq!(plain_it.mining_efficiency, 0.0);
         let plain = plain_it.destroy_progress(Some("diamond_pickaxe"), "stone", 1.5);
 
@@ -10105,7 +10144,7 @@ mod tests {
         world.inventories.get_mut(&key).unwrap().set_slot(0, enchanted);
         let mut buffed = PlayerInteraction::new();
         buffed.player_key = Some(key);
-        buffed.refresh_mining_efficiency(&world);
+        buffed.refresh_held_enchantments(&world);
         assert!((buffed.mining_efficiency - 5.0).abs() < 1e-6, "L²+1 = 5");
         let speed = buffed.destroy_progress(Some("diamond_pickaxe"), "stone", 1.5);
         assert!(

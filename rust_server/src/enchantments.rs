@@ -83,6 +83,8 @@ pub const BLAST_PROTECTION_ID: usize = 3;
 pub const PROJECTILE_PROTECTION_ID: usize = 4;
 /// `Enchantments.EFFICIENCY` id in the data-registry order (`enchantments_data.rs` row 20).
 pub const EFFICIENCY_ID: usize = 20;
+/// `Enchantments.SILK_TOUCH` id in the data-registry order (`enchantments_data.rs` row 21).
+pub const SILK_TOUCH_ID: usize = 21;
 
 /// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
 ///
@@ -207,6 +209,20 @@ pub fn efficiency_level(stack: &crate::inventory::Stack) -> u32 {
 /// (already implemented in `PlayerInteraction::destroy_progress`).
 pub fn mining_efficiency(level: u32) -> f32 {
     if level == 0 { 0.0 } else { (level as f32) * (level as f32) + 1.0 }
+}
+
+/// Whether the stack has Silk Touch at level >= 1.
+///
+/// The vanilla `minecraft:tool/can_silk_touch` loot predicate is
+/// `MatchTool.toolMatches(ItemPredicate.withComponents(ENCHANTMENTS,
+/// EnchantmentsPredicate(silk_touch, atLeast(1))))` — i.e. just the component level.
+pub fn has_silk_touch(stack: &crate::inventory::Stack) -> bool {
+    match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => {
+            levels.get(&(SILK_TOUCH_ID as u32)).copied().unwrap_or(0) >= 1
+        }
+        _ => false,
+    }
 }
 
 /// `CombatRules#getDamageAfterMagicAbsorb`: `damage * (1 - clamp(armor,0,20)/25)`.
@@ -388,6 +404,31 @@ mod tests {
         assert!(close(damage_bonus(2, 1, 0, true, false), 1.5 + 2.5));
         // No enchantment -> no bonus.
         assert!(close(damage_bonus(0, 0, 0, true, true), 0.0));
+    }
+
+    /// E337: Silk Touch's loot predicate is just `ENCHANTMENTS[silk_touch] >= 1`;
+    /// level 0 / absent / unrelated enchantments must not trigger it.
+    #[test]
+    fn e337_silk_touch_predicate_reads_a_real_stack() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let r = reg();
+        assert_eq!(r.by_id(SILK_TOUCH_ID).map(|e| e.path), Some("silk_touch"));
+        assert_eq!(r.id_of("silk_touch"), Some(SILK_TOUCH_ID));
+
+        let pick = crate::items::item_registry().id_of("diamond_pickaxe").unwrap() as u32;
+        assert!(!has_silk_touch(&crate::inventory::Stack::of(pick, 1)));
+
+        let enchanted = |level: u32| {
+            let mut levels = std::collections::BTreeMap::new();
+            levels.insert(SILK_TOUCH_ID as u32, level);
+            levels.insert(EFFICIENCY_ID as u32, 3); // unrelated
+            let mut patch = Patch::default();
+            patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+            crate::inventory::Stack::with_patch(pick, 1, patch)
+        };
+        assert!(!has_silk_touch(&enchanted(0)));
+        assert!(has_silk_touch(&enchanted(1)));
     }
 
     /// E335: Efficiency's LevelsSquared(added 1.0) = L² + 1, from efficiency.json.
