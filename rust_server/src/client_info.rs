@@ -213,7 +213,14 @@ pub fn decode_command_suggestions(
     let start = varint(buf, &mut off)? as i32;
     let length = varint(buf, &mut off)? as i32;
     let count = varint(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count.min(256));
+    // Each Entry is at least two bytes: a one-byte UTF-8 string length and the
+    // optional-tooltip presence byte.  Reject declared counts the payload
+    // cannot support before allocating or looping (ByteBufCodecs.list must not
+    // become a remote allocation/loop amplifier).
+    if count > usize::MAX / 2 || count.saturating_mul(2) > buf.len().saturating_sub(off) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let text = read_string_checked(buf, &mut off)?;
         let present = byte(buf, &mut off)? != 0;
@@ -222,6 +229,9 @@ pub fn decode_command_suggestions(
         // mis-parsing the following bytes.
         let tooltip = if present { Some(String::new()) } else { None };
         out.push((text, tooltip));
+    }
+    if off != buf.len() {
+        return None;
     }
     Some((id, start, length, out))
 }
@@ -390,6 +400,32 @@ mod tests {
         assert_eq!(decode_system_chat(&overlay), Some(("hi".into(), true)));
         assert_eq!(decode_system_chat(&[]), None);
         assert_eq!(decode_system_chat(&[10, 0]), None); // TAG_Compound, unsupported here
+    }
+
+    #[test]
+    fn e351_suggestion_list_rejects_oversized_count_and_trailing_bytes() {
+        let valid = encode_command_suggestions(7, 1, 2, &["tick".into(), "title".into()]);
+        assert!(decode_command_suggestions(&valid).is_some());
+
+        let mut trailing = valid;
+        trailing.push(0);
+        assert_eq!(decode_command_suggestions(&trailing), None);
+
+        let mut oversized = Vec::new();
+        p::write_varint(&mut oversized, 1);
+        p::write_varint(&mut oversized, 0);
+        p::write_varint(&mut oversized, 0);
+        p::write_varint(&mut oversized, u32::MAX);
+        assert_eq!(decode_command_suggestions(&oversized), None);
+
+        // One entry needs at least string length 0 + optional byte 0.
+        let mut too_short = Vec::new();
+        p::write_varint(&mut too_short, 1);
+        p::write_varint(&mut too_short, 0);
+        p::write_varint(&mut too_short, 0);
+        p::write_varint(&mut too_short, 1);
+        too_short.push(0);
+        assert_eq!(decode_command_suggestions(&too_short), None);
     }
 
     #[test]
