@@ -446,6 +446,10 @@ pub fn decode_player_action(payload: &[u8]) -> Option<PlayerAction> {
     let direction = *payload.get(off)?;
     off += 1;
     let sequence = read_varint(payload, &mut off);
+    // `PacketDecoder#decode` throws when bytes remain after the codec.
+    if off != payload.len() {
+        return None;
+    }
     Some(PlayerAction { action, pos, direction, sequence })
 }
 
@@ -519,6 +523,10 @@ pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
     let world_border_hit = payload[off + 1] != 0;
     off += 2;
     let sequence = read_varint(payload, &mut off);
+    // `PacketDecoder#decode` throws when bytes remain after the codec.
+    if off != payload.len() {
+        return None;
+    }
     Some(BlockHit { hand, pos, direction, click: (cx, cy, cz), inside, world_border_hit, sequence })
 }
 
@@ -684,6 +692,11 @@ pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), boo
     let hand = read_varint(payload, &mut off);
     let location = crate::game_packets_extra::read_lp_vec3(payload, &mut off)?;
     let secondary = *payload.get(off)? != 0;
+    off += 1;
+    // `PacketDecoder#decode` throws when bytes remain after the codec.
+    if off != payload.len() {
+        return None;
+    }
     Some((entity, hand, location, secondary))
 }
 
@@ -10241,6 +10254,46 @@ mod tests {
         let d2 = decode_player_action(&buf2).unwrap();
         assert_eq!(d2.pos, (-1, -60, -2));
         assert_eq!(d2.action, Action::StopDestroyBlock);
+    }
+
+    /// E383: `PacketDecoder#decode` rejects a frame with leftover bytes, so the
+    /// serverbound interaction decoders must reject trailing data too.
+    #[test]
+    fn e383_interaction_decoders_reject_trailing_bytes() {
+        let mut action = Vec::new();
+        write_varint(&mut action, 0); // START_DESTROY_BLOCK
+        write_block_pos(&mut action, (1, 64, 2));
+        action.push(DIR_UP);
+        write_varint(&mut action, 7);
+        assert!(decode_player_action(&action).is_some());
+        let mut padded = action.clone();
+        padded.push(0);
+        assert_eq!(decode_player_action(&padded), None);
+
+        let mut hit = Vec::new();
+        write_varint(&mut hit, 0);
+        write_block_pos(&mut hit, (5, 63, 7));
+        write_varint(&mut hit, DIR_UP as u32);
+        hit.extend_from_slice(&0.5f32.to_be_bytes());
+        hit.extend_from_slice(&1.0f32.to_be_bytes());
+        hit.extend_from_slice(&0.25f32.to_be_bytes());
+        hit.push(1);
+        hit.push(0);
+        write_varint(&mut hit, 42);
+        assert!(decode_use_item_on(&hit).is_some());
+        let mut padded = hit.clone();
+        padded.push(0);
+        assert_eq!(decode_use_item_on(&padded), None);
+
+        let mut interact = Vec::new();
+        write_varint(&mut interact, 9);
+        write_varint(&mut interact, 0);
+        crate::game_packets_extra::write_lp_vec3(&mut interact, 0.5, 64.0, 0.5);
+        interact.push(0);
+        assert!(decode_interact(&interact).is_some());
+        let mut padded = interact.clone();
+        padded.push(0);
+        assert_eq!(decode_interact(&padded), None);
     }
 
     #[test]
