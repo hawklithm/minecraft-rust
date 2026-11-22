@@ -412,6 +412,20 @@ pub fn attack_damage_scale(scale: f32) -> f32 {
     0.2 + scale * scale * 0.8
 }
 
+/// `Player#attack` total damage (Player.java:906-929), as the two separately-scaled parts.
+///
+/// `base` is the ATTACK_DAMAGE attribute + item bonus; `bonus` is `getEnchantedDamage - base`
+/// (Sharpness/Smite/Bane); `s` is `getAttackStrengthScale(0.5)`.  The base is multiplied by
+/// `0.2 + s²*0.8` and crit is applied to it; the enchantment boost is `s * bonus` and is added
+/// **after** crit.  E331 wrongly put the bonus in `base` before both stages.
+pub fn total_attack_damage(base: f32, bonus: f32, strength: f32, crit: bool) -> f32 {
+    let mut charged = base * attack_damage_scale(strength);
+    if crit {
+        charged *= CRIT_MULTIPLIER;
+    }
+    charged + strength * bonus
+}
+
 /// `Player#attack` 的暴击判定（`isCriticalHit`）：下落中且未落地 → ×1.5。
 pub const CRIT_MULTIPLIER: f32 = 1.5;
 
@@ -603,6 +617,25 @@ mod tests {
         assert!((attack_damage_scale(0.0) - 0.2).abs() < 1e-6);
         assert!((attack_damage_scale(1.0) - 1.0).abs() < 1e-6);
         assert!((attack_damage_scale(0.5) - 0.4).abs() < 1e-6);
+    }
+
+    /// E339: `Player#attack` scales the weapon base and the enchantment boost DIFFERENTLY.
+    /// `magicBoost = s * bonus` is added after crit; E331 wrongly folded the bonus into the
+    /// base, so it got the quadratic scale and the crit multiplier.
+    #[test]
+    fn e339_enchantment_boost_uses_linear_scale_and_is_added_after_crit() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        // Full charge: s = 1, base 7 (diamond sword), Sharpness V bonus 3.
+        assert!(close(total_attack_damage(7.0, 3.0, 1.0, false), 10.0));
+        // Critical full charge: base*1.5 + bonus (NOT (base+bonus)*1.5).
+        assert!(close(total_attack_damage(7.0, 3.0, 1.0, true), 7.0 * 1.5 + 3.0));
+        // Partial charge s = 0.5: base*(0.2+0.25*0.8)=base*0.4, bonus*0.5 (NOT *0.4).
+        assert!(close(total_attack_damage(7.0, 3.0, 0.5, false), 7.0 * 0.4 + 1.5));
+        assert!(close(total_attack_damage(7.0, 3.0, 0.5, true), 7.0 * 0.4 * 1.5 + 1.5));
+        // No enchantment reduces to the old base-only behaviour.
+        assert!(close(total_attack_damage(7.0, 0.0, 0.5, true), 7.0 * 0.4 * 1.5));
+        // The old (wrong) formula would be (7+3)*0.4*1.5 = 6.0; the correct one is 5.7.
+        assert!(!close(total_attack_damage(7.0, 3.0, 0.5, true), 10.0 * 0.4 * 1.5));
     }
 
     /// R04.4.1: `attack_damage` must equal vanilla's total melee damage.

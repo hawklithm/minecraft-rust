@@ -2759,15 +2759,19 @@ impl BlockWorld {
     /// needs 12.5 ticks, an axe 20-25, a pickaxe ~16.7.  The previous code used a single
     /// 20-tick delay for everything, which made swords charge 60% too slowly.
     pub fn attack_scale(&self, key: u64) -> f32 {
+        crate::damage::attack_damage_scale(self.attack_strength_scale(key))
+    }
+
+    /// `Player#getAttackStrengthScale(0.5f)` — the raw linear charge scale `s` (0..1).
+    ///
+    /// Vanilla uses `s` directly for the enchantment `magicBoost`, but the quadratic
+    /// `0.2 + s²*0.8` for the weapon's base damage (see `attack_scale`).  E339 exposed that
+    /// the E331 wiring had used the quadratic scale for both.
+    pub fn attack_strength_scale(&self, key: u64) -> f32 {
         let held = self.held_item_name(key);
         let delay = crate::damage::attack_delay_ticks(held);
-        // No entry means the player has not swung since joining; vanilla is then at full
-        // strength once a full delay has elapsed.
         let ticks = self.attack_ticks.get(&key).copied().unwrap_or(delay.ceil() as u32);
-        crate::damage::attack_damage_scale(crate::damage::attack_strength_scale_f32(
-            ticks as f32,
-            delay,
-        ))
+        crate::damage::attack_strength_scale_f32(ticks as f32, delay)
     }
 
     /// The selected hotbar item's registry name, if any.

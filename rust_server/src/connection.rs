@@ -1930,11 +1930,17 @@ async fn configuration_stage(
                         let held_path = held.and_then(|item| {
                             crate::items::item_registry().name_of(item as usize)
                         });
-                        let mut base = crate::damage::attack_damage(held_path);
-                        // `EnchantmentHelper#getDamageBonus`: Sharpness always applies;
-                        // Smite/Bane only against their entity tags.  Added to the base
-                        // BEFORE the charge scale and crit multiplier, matching
-                        // `Player#attack`'s `baseDamage3`.
+                        let base = crate::damage::attack_damage(held_path);
+                        // E339: `Player#attack` (Player.java:906-929) keeps the weapon's
+                        // charge scale and the enchantment `magicBoost` SEPARATE:
+                        //   s = getAttackStrengthScale(0.5)
+                        //   baseDamage2 = baseDamage * (0.2 + s²*0.8)   [baseDamageScaleFactor]
+                        //   baseDamage3 = baseDamage2 + itemBonus; if crit: *= 1.5
+                        //   magicBoost  = s * (getEnchantedDamage - baseDamage)
+                        //   totalDamage = baseDamage3 + magicBoost
+                        // The E331 wiring added `bonus` to `base` BEFORE both the quadratic
+                        // scale and the crit multiplier, so a partial-charge Sharpness hit was
+                        // scaled by s² instead of s and a crit doubled the bonus.  Fixed here.
                         let target_path = w
                             .mobs
                             .get(&target)
@@ -1958,9 +1964,7 @@ async fn configuration_stage(
                             crate::enchantments::target_is_smite_sensitive(target_path),
                             crate::enchantments::target_is_arthropod(target_path),
                         );
-                        base += bonus;
-                        let scale = w.attack_scale(player_key);
-                        let mut amount = base * scale;
+                        let strength = w.attack_strength_scale(player_key);
                         // 暴击判定用服务端跟踪的位姿（`SimPlayer` 只在
                         // 移动包处理时可变借用，这里读世界里的权威坐标）。
                         let (ppos, on_ground) = (
@@ -1968,9 +1972,7 @@ async fn configuration_stage(
                             sim_player.as_ref().map_or(true, |p| p.on_ground),
                         );
                         let crit = !on_ground;
-                        if crit {
-                            amount *= crate::damage::CRIT_MULTIPLIER;
-                        }
+                        let amount = crate::damage::total_attack_damage(base, bonus, strength, crit);
                         w.reset_attack_ticks(player_key);
                         let source = crate::damage::DamageSource {
                             position: Some(ppos),
