@@ -24,6 +24,11 @@ TAGS = [
     ("is_explosion", "IS_EXPLOSION"),
     ("is_projectile", "IS_PROJECTILE"),
     ("damages_helmet", "DAMAGES_HELMET"),
+    ("is_freezing", "IS_FREEZING"),
+]
+
+ENTITY_TAGS = [
+    ("freeze_hurts_extra_types", "FREEZE_HURTS_EXTRA_TYPES"),
 ]
 
 
@@ -36,8 +41,11 @@ def main():
         "",
     ]
     all_tags = []
-    for tag, const in TAGS:
-        name = "data/minecraft/tags/damage_type/%s.json" % tag
+    for category, tag, const in (
+        [("damage_type", t, c) for t, c in TAGS]
+        + [("entity_type", t, c) for t, c in ENTITY_TAGS]
+    ):
+        name = "data/minecraft/tags/%s/%s.json" % (category, tag)
         values = []
         if name in z.namelist():
             data = json.loads(z.read(name))
@@ -62,6 +70,8 @@ def main():
         "pub fn is_explosion(type_name: &str) -> bool { in_tag(IS_EXPLOSION, type_name) }",
         "pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name) }",
         "pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }",
+        "pub fn is_freezing(type_name: &str) -> bool { in_tag(IS_FREEZING, type_name) }",
+        "pub fn freeze_hurts_extra(entity_path: &str) -> bool { in_tag(FREEZE_HURTS_EXTRA_TYPES, entity_path) }",
         "",
         "#[cfg(test)]",
         "mod tests {",
@@ -82,6 +92,8 @@ def main():
         "        assert!(!is_fire(\"player_attack\"));",
         "        assert!(damages_helmet(\"falling_anvil\") && damages_helmet(\"falling_block\"));",
         "        assert!(!damages_helmet(\"player_attack\"));",
+        "        assert!(is_freezing(\"freeze\") && !is_freezing(\"player_attack\"));",
+        "        assert!(freeze_hurts_extra(\"blaze\") && !freeze_hurts_extra(\"cow\"));",
         "    }",
         "}",
         "",

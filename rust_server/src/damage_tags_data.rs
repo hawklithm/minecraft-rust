@@ -77,6 +77,16 @@ pub static DAMAGES_HELMET: &[&str] = &[
     "falling_stalactite",
 ];
 
+pub static IS_FREEZING: &[&str] = &[
+    "freeze",
+];
+
+pub static FREEZE_HURTS_EXTRA_TYPES: &[&str] = &[
+    "blaze",
+    "magma_cube",
+    "strider",
+];
+
 fn in_tag(tag: &[&str], type_name: &str) -> bool {
     tag.contains(&type_name.trim_start_matches("minecraft:"))
 }
@@ -90,6 +100,8 @@ pub fn is_fire(type_name: &str) -> bool { in_tag(IS_FIRE, type_name) }
 pub fn is_explosion(type_name: &str) -> bool { in_tag(IS_EXPLOSION, type_name) }
 pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name) }
 pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }
+pub fn is_freezing(type_name: &str) -> bool { in_tag(IS_FREEZING, type_name) }
+pub fn freeze_hurts_extra(entity_path: &str) -> bool { in_tag(FREEZE_HURTS_EXTRA_TYPES, entity_path) }
 
 #[cfg(test)]
 mod tests {
@@ -110,5 +122,7 @@ mod tests {
         assert!(!is_fire("player_attack"));
         assert!(damages_helmet("falling_anvil") && damages_helmet("falling_block"));
         assert!(!damages_helmet("player_attack"));
+        assert!(is_freezing("freeze") && !is_freezing("player_attack"));
+        assert!(freeze_hurts_extra("blaze") && !freeze_hurts_extra("cow"));
     }
 }

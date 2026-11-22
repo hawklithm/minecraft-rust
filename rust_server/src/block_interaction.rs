@@ -1426,6 +1426,8 @@ impl BlockWorld {
         source: &crate::damage::DamageSource,
     ) -> Option<crate::damage::DamageOutcome> {
         self.join_vitals(key);
+        // E343: players are not in FREEZE_HURTS_EXTRA_TYPES, so the L1167-1168
+        // freezing x5 multiplier deliberately does not apply here.
         // E341: `LivingEntity#hurtServer` L1170-1172 — a DAMAGES_HELMET source (falling
         // anvil/block/stalactite) that meets a non-empty head slot damages the helmet via
         // `Player#hurtHelmet` and then multiplies the incoming damage by 0.75.  This happens
@@ -2728,6 +2730,16 @@ impl BlockWorld {
         let (path, pos) = {
             let mob = self.mobs.get(&id)?;
             (self.mob_path(id)?, mob.pos())
+        };
+        // E343: `LivingEntity#hurtServer` L1167-1168 applies before helmet damage,
+        // armour absorb and the cooldown gate.  The jar's FREEZE_HURTS_EXTRA_TYPES
+        // is exactly strider/blaze/magma_cube.
+        let mut amount = if crate::damage_tags_data::is_freezing(source.type_name)
+            && crate::damage_tags_data::freeze_hurts_extra(path)
+        {
+            amount * 5.0
+        } else {
+            amount
         };
         let max = crate::mob_spawn::max_health(path);
         let vitals = self.mob_vitals.entry(id).or_insert_with(|| {
@@ -10094,6 +10106,51 @@ mod tests {
         off += 16; // uuid
         let item_type = read_varint(&add, &mut off);
         assert_eq!(EntityRegistry::builtin().id_of("item"), Some(item_type as usize));
+    }
+
+    /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
+    /// (strider/blaze/magma_cube) is five times the incoming amount before the
+    /// ordinary damage pipeline; players are not in that entity-type tag.
+    #[test]
+    fn e343_freezing_damage_is_five_times_only_for_extra_types() {
+        let freeze = crate::damage::DamageSource::of_type("freeze");
+        let make_mob = |path: &'static str| -> (u32, BlockWorld) {
+            let mut world = BlockWorld::new(9823);
+            let entity_type = crate::entity_types::ENTITY_TYPES.id_of(path).unwrap() as u32;
+            let category = crate::entity_types::ENTITY_TYPES.by_id(entity_type as usize).unwrap().category;
+            let id = world.take_entity_id();
+            world.mobs.insert(id, crate::mob_spawn::Mob {
+                id, entity_type, category, x: 0.5, y: 64.0, z: 0.5, age: 0,
+            });
+            (id, world)
+        };
+
+        let (blaze, mut blaze_world) = make_mob("blaze");
+        let blaze_hit = blaze_world.hurt_mob(blaze, 1.0, &freeze).unwrap();
+        let blaze_health = blaze_world.mob_vitals[&blaze].health;
+        let blaze_max = crate::mob_spawn::max_health("blaze");
+        assert!((blaze_max - blaze_health - 5.0).abs() < 1e-3,
+            "blaze freeze must lose 5 health, got {}", blaze_max - blaze_health);
+        assert!((blaze_hit.outcome.health_lost - 5.0).abs() < 1e-3);
+
+        let (cow, mut cow_world) = make_mob("cow");
+        let cow_hit = cow_world.hurt_mob(cow, 1.0, &freeze).unwrap();
+        let cow_health = cow_world.mob_vitals[&cow].health;
+        let cow_max = crate::mob_spawn::max_health("cow");
+        assert!((cow_max - cow_health - 1.0).abs() < 1e-3,
+            "cow is not FREEZE_HURTS_EXTRA_TYPES, got {}", cow_max - cow_health);
+        assert!((cow_hit.outcome.health_lost - 1.0).abs() < 1e-3);
+
+        // A player is not in FREEZE_HURTS_EXTRA_TYPES, so no x5 is applied.
+        let key = 166u64;
+        let mut world = BlockWorld::new(9824);
+        world.join_vitals(key);
+        let before = world.player_vitals(key).unwrap().health;
+        let hit = world.hurt_player(key, 1.0, &freeze).unwrap();
+        let after = world.player_vitals(key).unwrap().health;
+        assert!((before - after - 1.0).abs() < 1e-3,
+            "player freeze must stay at 1.0, got {}", before - after);
+        assert!((hit.health_lost - 1.0).abs() < 1e-3);
     }
 
     /// E335: an Efficiency-enchanted held pickaxe must speed up digging through the
