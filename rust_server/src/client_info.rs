@@ -127,6 +127,10 @@ pub fn decode_client_information(buf: &[u8]) -> Option<ClientInformation> {
     let allows_listing = byte(buf, &mut off)? != 0;
     // ParticleStatus.STREAM_CODEC uses ByIdMap.continuous(..., WRAP).
     let particle_status = (varint(buf, &mut off)? as i32).rem_euclid(3) as u8;
+    // `PacketDecoder#decode` throws when bytes remain after the packet codec.
+    if off != buf.len() {
+        return None;
+    }
     Some(ClientInformation {
         language, view_distance, chat_visibility, chat_colors,
         model_customisation, main_hand, text_filtering_enabled,
@@ -160,6 +164,9 @@ pub fn decode_command_suggestion(buf: &[u8]) -> Option<CommandSuggestionRequest>
     let mut off = 0usize;
     let id = varint(buf, &mut off)? as i32;
     let command = read_string_checked(buf, &mut off)?;
+    if off != buf.len() {
+        return None;
+    }
     Some(CommandSuggestionRequest { id, command })
 }
 
@@ -248,6 +255,9 @@ pub fn decode_command_suggestions(
 pub fn decode_chat_command(buf: &[u8]) -> Option<String> {
     let mut off = 0usize;
     let command = read_string_checked_max(buf, &mut off, 256)?; // stringUtf8(256)
+    if off != buf.len() {
+        return None;
+    }
     Some(command)
 }
 
@@ -375,6 +385,31 @@ mod tests {
         let signed_info = decode_client_information(&signed).unwrap();
         assert_eq!(signed_info.chat_visibility, 2);
         assert_eq!(signed_info.particle_status, 2);
+    }
+
+    #[test]
+    fn e373_trailing_bytes_are_rejected_like_packet_decoder() {
+        // `PacketDecoder#decode` throws when bytes remain after the codec, so a
+        // packet with trailing data must be rejected rather than silently
+        // accepted with the tail ignored.
+        let info = ClientInformation::default();
+        let mut wire = encode_client_information(&info);
+        assert_eq!(decode_client_information(&wire), Some(info));
+        wire.push(0);
+        assert_eq!(decode_client_information(&wire), None);
+
+        let mut suggestion = Vec::new();
+        p::write_varint(&mut suggestion, 7);
+        p::write_string(&mut suggestion, "/ti");
+        assert!(decode_command_suggestion(&suggestion).is_some());
+        suggestion.push(0);
+        assert_eq!(decode_command_suggestion(&suggestion), None);
+
+        let mut command = Vec::new();
+        p::write_string(&mut command, "list");
+        assert_eq!(decode_chat_command(&command), Some("list".into()));
+        command.push(0);
+        assert_eq!(decode_chat_command(&command), None);
     }
 
     #[test]
