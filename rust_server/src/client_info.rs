@@ -83,22 +83,37 @@ fn varint(buf: &[u8], off: &mut usize) -> Option<u32> {
     Some(result)
 }
 
-/// Bounds-checked `readUtf` (varint byte length + UTF-8 payload).
+/// Bounds-checked `readUtf(maxLength)` from Minecraft 26.3 `Utf8String.read`:
+/// a VarInt byte length, strict UTF-8, and a UTF-16-unit limit (Java
+/// `String.length()`), not a byte limit.  Netty replaces malformed input with
+/// U+FFFD rather than throwing; Rust's `from_utf8_lossy` matches that behaviour
+/// while still enforcing the encoded-length and decoded-length bounds.
 #[inline]
-fn read_string_checked(buf: &[u8], off: &mut usize) -> Option<String> {
+fn read_string_checked_max(buf: &[u8], off: &mut usize, max_length: usize) -> Option<String> {
     let len = varint(buf, off)? as usize;
-    if !enough(buf, *off, len) { return None; }
+    // ByteBufUtil.utf8MaxBytes(maxLength) is 3 * maxLength for normal UTF-16
+    // units.  Reject oversized encoded buffers before looking at the payload.
+    if len > max_length.saturating_mul(3) || !enough(buf, *off, len) {
+        return None;
+    }
     let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
     *off += len;
+    if s.encode_utf16().count() > max_length {
+        return None;
+    }
     Some(s)
+}
+
+#[inline]
+fn read_string_checked(buf: &[u8], off: &mut usize) -> Option<String> {
+    read_string_checked_max(buf, off, 32767)
 }
 
 /// Decode SB 14 `client_information`. Malformed/truncated packets return
 /// `None` so the connection can keep going instead of panicking (T2).
 pub fn decode_client_information(buf: &[u8]) -> Option<ClientInformation> {
     let mut off = 0usize;
-    let language = read_string_checked(buf, &mut off)?;
-    if language.len() > 16 { return None; } // readUtf(16)
+    let language = read_string_checked_max(buf, &mut off, 16)?; // readUtf(16)
     let view_distance = byte(buf, &mut off)? as i8;
     let chat_visibility = varint(buf, &mut off)? as u8;
     let chat_colors = byte(buf, &mut off)? != 0;
@@ -217,10 +232,7 @@ pub fn decode_command_suggestions(
 /// (`ServerboundChatCommandPacket.write` L45-47).
 pub fn decode_chat_command(buf: &[u8]) -> Option<String> {
     let mut off = 0usize;
-    let command = read_string_checked(buf, &mut off)?;
-    if command.len() > 256 {
-        return None; // CHAT_ONLY_STREAM_CODEC uses stringUtf8(256)
-    }
+    let command = read_string_checked_max(buf, &mut off, 256)?; // stringUtf8(256)
     Some(command)
 }
 
@@ -283,6 +295,38 @@ mod tests {
     fn default_client_information_decodes() {
         let d = ClientInformation::default();
         assert_eq!(decode_client_information(&encode_client_information(&d)), Some(d));
+    }
+
+    #[test]
+    fn e349_read_utf_enforces_java_utf16_length_and_bounded_encoded_length() {
+        // "你好" is two Java UTF-16 units but six UTF-8 bytes: a byte-length
+        // limit of 2 would wrongly reject it.
+        let mut info = ClientInformation::default();
+        info.language = "你好".into();
+        let wire = encode_client_information(&info);
+        assert_eq!(decode_client_information(&wire), Some(info));
+
+        // Seventeen Java units exceed readUtf(16) by one, even though the
+        // encoded byte length is below utf8MaxBytes(16) for BMP non-ASCII.
+        let mut over = ClientInformation::default();
+        over.language = "一二三四五六七八九十一二三四五六七".into();
+        let wire = encode_client_information(&over);
+        assert_eq!(decode_client_information(&wire), None);
+
+        // A declared length larger than utf8MaxBytes(maxLength) is rejected
+        // before the payload is consumed.
+        let lang: Vec<u8> = vec![49, 0, 0]; // Java readUtf(16): 3*16 = 48 max
+        assert_eq!(decode_client_information(&lang), None);
+
+        // chat_command uses stringUtf8(256); 257 UTF-16 units are rejected.
+        let mut command = Vec::new();
+        p::write_string(&mut command, &"你".repeat(257));
+        assert_eq!(decode_chat_command(&command), None);
+
+        // Malformed UTF-8 is replaced, as Netty's ByteBuf.toString(UTF_8),
+        // but a wrong encoded-length prefix still cannot read past the slice.
+        assert!(decode_chat_command(&[1, 0xff]).is_some());
+        assert_eq!(decode_chat_command(&[2, 0xff]), None);
     }
 
     #[test]
