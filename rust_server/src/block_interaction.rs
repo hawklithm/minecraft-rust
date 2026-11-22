@@ -935,6 +935,9 @@ pub struct BlockWorld {
     pub attack_ticks: std::collections::BTreeMap<u64, u32>,
     /// E361: `LivingEntity#useItemRemaining` per player (None = not using).
     pub use_item_remaining: std::collections::BTreeMap<u64, i32>,
+    /// E365: the stack a `use_item` action started with, for
+    /// `completeUsingItem`'s "same stack in hand" re-check.
+    pub use_item_snapshot: std::collections::BTreeMap<u64, crate::inventory::Stack>,
     /// E77: world difficulty (hunger + starvation thresholds).
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION` (default true).
@@ -1088,6 +1091,7 @@ impl BlockWorld {
             mob_vitals: std::collections::BTreeMap::new(),
             attack_ticks: std::collections::BTreeMap::new(),
             use_item_remaining: std::collections::BTreeMap::new(),
+            use_item_snapshot: std::collections::BTreeMap::new(),
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
             scoreboard: crate::scores::Scoreboard::default(),
@@ -2853,6 +2857,7 @@ impl BlockWorld {
         }
         self.use_item_remaining
             .insert(key, crate::food::consume_ticks(&held).max(1));
+        self.use_item_snapshot.insert(key, held);
         true
     }
 
@@ -2867,12 +2872,26 @@ impl BlockWorld {
             return false;
         }
         self.use_item_remaining.remove(&key);
+        // `completeUsingItem` re-reads the used hand and aborts when it no longer
+        // holds the stack the action started with.
+        let still_held = {
+            let inv = self.join_inventory(key);
+            let held = inv.slot(inv.selected());
+            self.use_item_snapshot
+                .get(&key)
+                .is_some_and(|started| started == &held)
+        };
+        self.use_item_snapshot.remove(&key);
+        if !still_held {
+            return false;
+        }
         self.consume_held_food(key, 0)
     }
 
     /// `LivingEntity#releaseUsingItem`/`stopUsingItem`: cancelling before
     /// completion consumes nothing.
     pub fn stop_using_item(&mut self, key: u64) -> bool {
+        self.use_item_snapshot.remove(&key);
         self.use_item_remaining.remove(&key).is_some()
     }
 
@@ -10401,6 +10420,34 @@ mod tests {
         world.join_inventory(key2).set_slot(0, crate::inventory::Stack::of(apple, 3));
         assert!(world.consume_held_food(key2, 0));
         assert_eq!(world.inventories[&key2].slot(0).count, 2);
+    }
+
+    /// E365: `completeUsingItem` aborts when the hand no longer holds the stack
+    /// the action started with (e.g. switching hotbar slots mid-eat).
+    #[test]
+    fn e365_switching_slots_mid_use_cancels_without_consuming() {
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let bread = crate::items::item_registry().id_of("bread").unwrap() as u32;
+        let mut world = BlockWorld::new(9931);
+        let key = 194u64;
+        let mut vitals = world.join_vitals(key);
+        vitals.food = 4;
+        vitals.saturation = 0.0;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(apple, 2));
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(bread, 2));
+
+        assert!(world.start_using_item(key, 0));
+        assert_eq!(world.use_item_remaining_ticks(key), Some(32));
+
+        world.join_inventory(key).set_selected(1);
+        for _ in 0..31 {
+            assert!(!world.tick_using_item(key));
+        }
+        assert!(!world.tick_using_item(key), "the changed stack cancels completion");
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        assert_eq!(world.inventories[&key].slot(0).count, 2, "apple untouched");
+        assert_eq!(world.inventories[&key].slot(1).count, 2, "bread untouched");
+        assert_eq!(world.player_vitals(key).unwrap().food, 4, "nothing eaten");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
