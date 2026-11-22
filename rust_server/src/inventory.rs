@@ -639,6 +639,10 @@ pub struct DroppedItem {
     pub stack: Stack,
     /// E84: 竖直速度（`ItemEntity.tick` 的重力积分）。落地后归零。
     pub vy: f64,
+    /// `ItemEntity#getDeltaMovement().x` / `.z`; integrated with the same
+    /// air/ground drag as vanilla.
+    pub vx: f64,
+    pub vz: f64,
     /// E84: 已经落地（落地后不再积分重力，也不再发 CB 50）。
     pub on_ground: bool,
     /// E149: 上次同步给客户端的 y（CB 50 VecDelta 基准）与 tick 计数
@@ -695,6 +699,8 @@ impl DroppedItem {
             pickup_delay: DEFAULT_PICKUP_DELAY_TICKS,
             stack,
             vy: 0.2,
+            vx: 0.0,
+            vz: 0.0,
             on_ground: false,
             last_sent_y: pos.1,
             sync_ticks: 0,

@@ -3491,15 +3491,41 @@ impl BlockWorld {
         let interval = crate::entity_types::update_interval_of("item");
         for id in ids {
             let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
+            let prev_y = item.pos.1;
+            // `Entity#getAirDrag()` = 0.98; on the ground the horizontal drag is
+            // additionally multiplied by the block friction (0.6 for most blocks).
+            const AIR_DRAG: f64 = 0.98;
+            const BLOCK_FRICTION: f64 = 0.6;
+            let next_x = item.pos.0 + item.vx;
+            let next_z = item.pos.2 + item.vz;
             if item.on_ground {
+                // Resting item: no vertical integration, but horizontal motion
+                // still decays under ground friction.
+                item.moved_this_tick = item.pos.0.floor() != next_x.floor()
+                    || item.pos.2.floor() != next_z.floor();
+                item.pos.0 = next_x;
+                item.pos.2 = next_z;
+                item.vx *= BLOCK_FRICTION * AIR_DRAG;
+                item.vz *= BLOCK_FRICTION * AIR_DRAG;
+                let due =
+                    interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
+                if due {
+                    moves.push((id, item.pos.1 - item.last_sent_y));
+                    item.last_sent_y = item.pos.1;
+                }
+                item.sync_ticks = item.sync_ticks.wrapping_add(1);
+                self.dropped_items.insert(id, item);
                 continue;
             }
-            let prev_y = item.pos.1;
-            item.vy = (item.vy - 0.04) * 0.98;
+            item.vy = (item.vy - 0.04) * AIR_DRAG;
             let next_y = prev_y + item.vy;
+            let next_x = item.pos.0 + item.vx;
+            let next_z = item.pos.2 + item.vz;
             // `ItemEntity#tick` `moved` compares the floor of the previous and
-            // current position; only vertical motion is integrated here.
-            item.moved_this_tick = prev_y.floor() != next_y.floor();
+            // current position in all three axes.
+            item.moved_this_tick = prev_y.floor() != next_y.floor()
+                || item.pos.0.floor() != next_x.floor()
+                || item.pos.2.floor() != next_z.floor();
             let (bx, bz) = (item.pos.0.floor() as i32, item.pos.2.floor() as i32);
             let foot = next_y.floor() as i32;
             let top = (foot + 1) as f64;
@@ -3509,10 +3535,17 @@ impl BlockWorld {
                 .unwrap_or(false);
             if item.vy < 0.0 && solid && prev_y >= top - 1e-9 {
                 item.pos.1 = top;
-                item.vy = 0.0;
                 item.on_ground = true;
+                // `setDeltaMovement(movement.multiply(1, -0.5, 1))` on landing.
+                item.vy = -item.vy * 0.5;
+                item.vx *= BLOCK_FRICTION * AIR_DRAG;
+                item.vz *= BLOCK_FRICTION * AIR_DRAG;
             } else {
                 item.pos.1 = next_y;
+                item.pos.0 = next_x;
+                item.pos.2 = next_z;
+                item.vx *= AIR_DRAG;
+                item.vz *= AIR_DRAG;
             }
             // 只有到期 tick 才发 CB 50；中间 tick 的高度差累积到基准上。
             let due = interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
@@ -5434,6 +5467,8 @@ impl BlockWorld {
                                     pickup_delay: crate::inventory::DEFAULT_PICKUP_DELAY_TICKS,
                                     stack: crate::inventory::Stack::of(item_id as u32,count),
                                     vy: 0.0,
+                                    vx: 0.0,
+                                    vz: 0.0,
                                     on_ground: false,
                                     last_sent_y: stack_pos.1,
                                     sync_ticks: 0,
@@ -10810,6 +10845,44 @@ mod tests {
         let star = crate::items::item_registry().id_of("nether_star").unwrap() as u32;
         assert_eq!(hit.drops, vec![(star, 1)], "exactly one nether star");
         assert_eq!(hit.extended_drops, vec![star], "the star is extended-lifetime");
+    }
+
+    /// E387: `ItemEntity#tick` integrates horizontal motion and applies
+    /// `getAirDrag()` 0.98 in air and `0.98 * blockFriction` (0.6) on the ground.
+    #[test]
+    fn e387_item_horizontal_motion_uses_air_and_ground_drag() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut world = BlockWorld::new(9995);
+
+        // Airborne: horizontal velocity decays by exactly 0.98 per tick.
+        let mut air = DroppedItem::new(730, (0.5, 90.0, 0.5), apple, 1);
+        air.vx = 1.0;
+        air.vz = 0.0;
+        air.vy = 0.0;
+        world.dropped_items.insert(730, air);
+        world.step_items();
+        let after_air = world.dropped_items[&730].clone();
+        assert!((after_air.vx - 0.98).abs() < 1e-9, "air drag 0.98, got {}", after_air.vx);
+        assert!((after_air.pos.0 - 1.5).abs() < 1e-9, "moved by the pre-drag velocity");
+
+        // Resting: horizontal velocity decays by 0.98 * 0.6.
+        let mut ground = DroppedItem::new(731, (0.5, 64.0, 0.5), apple, 1);
+        ground.vx = 1.0;
+        ground.vz = 0.0;
+        ground.vy = 0.0;
+        ground.on_ground = true;
+        world.dropped_items.insert(731, ground);
+        world.step_items();
+        let after_ground = world.dropped_items[&731].clone();
+        let expected = 0.98 * 0.6;
+        assert!(
+            (after_ground.vx - expected).abs() < 1e-9,
+            "ground friction 0.98*0.6, got {}",
+            after_ground.vx
+        );
+        assert!((after_ground.pos.0 - 1.5).abs() < 1e-9);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
