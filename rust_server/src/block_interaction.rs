@@ -2859,6 +2859,10 @@ impl BlockWorld {
         if !crate::food::is_edible_stack(&held) {
             return false;
         }
+        // `ServerPlayerGameMode#useItem` returns PASS while the stack is cooling.
+        if self.item_on_cooldown(key, &held) {
+            return false;
+        }
         let vitals = self.join_vitals(key);
         if !crate::food::can_eat(vitals, crate::food::stack_can_always_eat(&held)) {
             return false;
@@ -10553,6 +10557,43 @@ mod tests {
         // A different item is a different group and is not on cooldown.
         let bread = crate::items::item_registry().id_of("bread").unwrap() as u32;
         assert!(!world.item_on_cooldown(key, &crate::inventory::Stack::of(bread, 1)));
+    }
+
+    /// E371: `ServerPlayerGameMode#useItem` returns PASS while the stack is on
+    /// cooldown, so a cooling item cannot start another use.
+    #[test]
+    fn e371_cooling_item_cannot_start_another_use() {
+        use component_core::component_ids::USE_COOLDOWN;
+        use component_core::{Patch, Value};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(USE_COOLDOWN, Value::UseCooldown(None, 0.5f32.to_bits()));
+        let food = crate::inventory::Stack::with_patch(apple, 3, patch);
+
+        let mut world = BlockWorld::new(9951);
+        let key = 196u64;
+        let mut vitals = world.join_vitals(key);
+        vitals.food = 4;
+        vitals.saturation = 0.0;
+        world.join_inventory(key).set_slot(0, food.clone());
+
+        assert!(world.start_using_item(key, 0), "first use starts");
+        assert!(world.stop_using_item(key), "cancel it");
+        assert!(world.consume_held_food(key, 0), "eat to start the cooldown");
+        assert!(world.item_on_cooldown(key, &food));
+
+        assert!(
+            !world.start_using_item(key, 0),
+            "a cooling stack must not start another use"
+        );
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+
+        for _ in 0..10 {
+            world.tick_all_item_cooldowns();
+        }
+        assert!(!world.item_on_cooldown(key, &food), "expired");
+        assert!(world.start_using_item(key, 0), "usable again after expiry");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
