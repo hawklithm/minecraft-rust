@@ -146,24 +146,47 @@ impl GameConnection {
         }
     }
 
+    /// Decode a Minecraft 26.3 frame length prefix.  `Varint21FrameDecoder`
+    /// allows at most three bytes (21 bits) and rejects zero-length frames.
+    pub fn frame_length(bytes: &[u8]) -> Result<u32, std::io::Error> {
+        let mut total = 0u32;
+        for (index, byte) in bytes.iter().enumerate() {
+            total |= ((byte & 0x7f) as u32) << (7 * index);
+            if byte & 0x80 == 0 {
+                if total == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "zero-len",
+                    ));
+                }
+                return Ok(total);
+            }
+            if index + 1 >= 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "frame length wider than 21 bits",
+                ));
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))
+    }
+
     /// Read one plain (unencrypted) framed packet.
     async fn read_packet_plain(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
-        let mut shift = 0u32;
-        let mut total = 0u32;
-        loop {
+        let mut prefix = Vec::new();
+        let total = loop {
             let b = self.read_exact_n(1).await?;
-            total |= ((b[0] & 0x7F) as u32) << shift;
+            prefix.push(b[0]);
             if b[0] & 0x80 == 0 {
-                break;
+                break Self::frame_length(&prefix)?;
             }
-            shift += 7;
-            if shift >= 35 {
-                return Ok(None);
+            if prefix.len() >= 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "frame length wider than 21 bits",
+                ));
             }
-        }
-        if total == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "zero-len"));
-        }
+        };
         // rate limit (RateKickingConnection): drop + kick when exceeded
         if self.rate_limit > 0 {
             let now = std::time::Instant::now();
@@ -231,21 +254,22 @@ impl GameConnection {
     /// so we decrypt byte-by-byte on the same instance to keep feedback state.
     async fn read_packet_encrypted(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
         let dec = self.dec.as_mut().expect("no dec");
-        let mut shift = 0u32;
-        let mut total = 0u32;
-        loop {
+        let mut prefix = Vec::new();
+        let total = loop {
             let mut b = [0u8; 1];
             self.stream.read_exact(&mut b).await?;
             dec.process(&mut b);
-            total |= ((b[0] & 0x7F) as u32) << shift;
+            prefix.push(b[0]);
             if b[0] & 0x80 == 0 {
-                break;
+                break Self::frame_length(&prefix)?;
             }
-            shift += 7;
-            if shift >= 35 {
-                return Ok(None);
+            if prefix.len() >= 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "frame length wider than 21 bits",
+                ));
             }
-        }
+        };
         let mut body = vec![0u8; total as usize];
         self.stream.read_exact(&mut body).await?;
         dec.process(&mut body);
@@ -7783,4 +7807,20 @@ mod r07_chunk_generation_tests {
             .expect("completed CPU work did not release its permit").unwrap();
     }
 
+}
+
+#[cfg(test)]
+mod e357_frame_length_tests {
+    use super::GameConnection;
+
+    #[test]
+    fn e357_frame_length_prefix_matches_varint21_decoder() {
+        assert_eq!(GameConnection::frame_length(&[1]).unwrap(), 1);
+        assert_eq!(GameConnection::frame_length(&[0xff, 0x7f]).unwrap(), 16383);
+        assert_eq!(GameConnection::frame_length(&[0xff, 0xff, 0x7f]).unwrap(), 2097151);
+        assert!(GameConnection::frame_length(&[0x80, 0x80, 0x80]).is_err());
+        assert!(GameConnection::frame_length(&[0x80, 0x80, 0x80, 0x01]).is_err());
+        assert!(GameConnection::frame_length(&[0]).is_err());
+        assert!(GameConnection::frame_length(&[]).is_err());
+    }
 }
