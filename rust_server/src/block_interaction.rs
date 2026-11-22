@@ -3288,6 +3288,7 @@ impl BlockWorld {
                     || right.stack.count == 0
                     || right.stack.count >= max_stack
                     || right.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                    || right.unlimited_lifetime
                     || right.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
                     || left.stack.count.saturating_add(right.stack.count) > max_stack
                 {
@@ -3334,7 +3335,10 @@ impl BlockWorld {
             let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
             for id in ids {
                 if let Some(item) = self.dropped_items.get_mut(&id) {
-                    item.age = item.age.saturating_add(1);
+                    // `ItemEntity#tick`: `age` is frozen for unlimited lifetime.
+                    if !item.unlimited_lifetime {
+                        item.age = item.age.saturating_add(1);
+                    }
                     if item.pickup_delay > 0
                         && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
                     {
@@ -3342,7 +3346,8 @@ impl BlockWorld {
                     }
                 }
                 if self.dropped_items.get(&id).is_some_and(|item|
-                    item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS)
+                    !item.unlimited_lifetime
+                        && item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS)
                 {
                     self.dropped_items.remove(&id);
                     outcome.removed.push(id);
@@ -3359,18 +3364,22 @@ impl BlockWorld {
         let keys: Vec<u32> = self.dropped_items.keys().copied().collect();
         for id in keys {
             let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
-            item.age = item.age.saturating_add(1);
+            if !item.unlimited_lifetime {
+                item.age = item.age.saturating_add(1);
+            }
             if item.pickup_delay > 0
                 && item.pickup_delay != crate::inventory::INFINITE_PICKUP_DELAY_TICKS
             {
                 item.pickup_delay -= 1;
             }
-            if item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS {
+            if !item.unlimited_lifetime
+                && item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+            {
                 self.dropped_items.remove(&id);
                 outcome.removed.push(id);
                 continue;
             }
-            if item.pickup_delay > 0 {
+            if item.pickup_delay > 0 || item.unlimited_lifetime {
                 self.dropped_items.insert(id, item);
                 continue;
             }
@@ -5394,6 +5403,7 @@ impl BlockWorld {
                                     on_ground: false,
                                     last_sent_y: stack_pos.1,
                                     sync_ticks: 0,
+                                    unlimited_lifetime: false,
                                 },
                             );
                             self.pending_item_spawns.push(entity_id);
@@ -10594,6 +10604,43 @@ mod tests {
         }
         assert!(!world.item_on_cooldown(key, &food), "expired");
         assert!(world.start_using_item(key, 0), "usable again after expiry");
+    }
+
+    /// E375: `ItemEntity#setUnlimitedLifetime` freezes `age`, so the item never
+    /// expires and (matching native `isMergable`/pickup rules) is never picked up.
+    #[test]
+    fn e375_unlimited_lifetime_items_never_expire_or_get_picked_up() {
+        use crate::inventory::{DroppedItem, ITEM_ENTITY_LIFETIME_TICKS};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut world = BlockWorld::new(9961);
+        let key = 197u64;
+        world.join_vitals(key);
+        world.join_inventory(key);
+        world.set_player_pos(key, (0.5, 64.0, 0.5));
+
+        let mut permanent = DroppedItem::new(700, (0.5, 64.0, 0.5), apple, 1);
+        permanent.pickup_delay = 0;
+        permanent.unlimited_lifetime = true;
+        world.dropped_items.insert(700, permanent);
+
+        for _ in 0..(ITEM_ENTITY_LIFETIME_TICKS + 10) {
+            world.tick_pickup();
+        }
+        let item = world.dropped_items.get(&700).expect("unlimited item survives");
+        assert_eq!(item.age, 0, "age stays frozen");
+        assert_eq!(
+            world.inventories[&key].slot(0).count, 0,
+            "an unlimited-lifetime item is never picked up"
+        );
+
+        // A normal drop still expires on schedule.
+        let mut normal = DroppedItem::new(701, (0.5, 64.0, 0.5), apple, 1);
+        normal.pickup_delay = 0;
+        normal.age = ITEM_ENTITY_LIFETIME_TICKS - 1;
+        world.dropped_items.insert(701, normal);
+        world.tick_pickup();
+        assert!(!world.dropped_items.contains_key(&701), "normal drop expires");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

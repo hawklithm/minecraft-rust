@@ -645,6 +645,9 @@ pub struct DroppedItem {
     /// （`EntityType.ITEM.update_interval = 20`）。
     pub last_sent_y: f64,
     pub sync_ticks: u32,
+    /// `ItemEntity#setUnlimitedLifetime`: such an item never ages out and is
+    /// never pickable (native `age == INFINITE_LIFETIME`).
+    pub unlimited_lifetime: bool,
 }
 
 impl DroppedItem {
@@ -666,6 +669,7 @@ impl DroppedItem {
             on_ground: false,
             last_sent_y: pos.1,
             sync_ticks: 0,
+            unlimited_lifetime: false,
         }
     }
 }
