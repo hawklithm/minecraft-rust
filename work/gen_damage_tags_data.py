@@ -23,6 +23,7 @@ TAGS = [
     ("is_fire", "IS_FIRE"),
     ("is_explosion", "IS_EXPLOSION"),
     ("is_projectile", "IS_PROJECTILE"),
+    ("damages_helmet", "DAMAGES_HELMET"),
 ]
 
 
@@ -60,6 +61,7 @@ def main():
         "pub fn is_fire(type_name: &str) -> bool { in_tag(IS_FIRE, type_name) }",
         "pub fn is_explosion(type_name: &str) -> bool { in_tag(IS_EXPLOSION, type_name) }",
         "pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name) }",
+        "pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }",
         "",
         "#[cfg(test)]",
         "mod tests {",
@@ -78,6 +80,8 @@ def main():
         "        assert!(is_explosion(\"explosion\") && is_explosion(\"player_explosion\"));",
         "        assert!(is_projectile(\"arrow\") && is_projectile(\"trident\"));",
         "        assert!(!is_fire(\"player_attack\"));",
+        "        assert!(damages_helmet(\"falling_anvil\") && damages_helmet(\"falling_block\"));",
+        "        assert!(!damages_helmet(\"player_attack\"));",
         "    }",
         "}",
         "",

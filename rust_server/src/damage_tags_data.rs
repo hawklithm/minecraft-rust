@@ -71,6 +71,12 @@ pub static IS_PROJECTILE: &[&str] = &[
     "wither_skull",
 ];
 
+pub static DAMAGES_HELMET: &[&str] = &[
+    "falling_anvil",
+    "falling_block",
+    "falling_stalactite",
+];
+
 fn in_tag(tag: &[&str], type_name: &str) -> bool {
     tag.contains(&type_name.trim_start_matches("minecraft:"))
 }
@@ -83,6 +89,7 @@ pub fn bypasses_invulnerability(type_name: &str) -> bool { in_tag(BYPASSES_INVUL
 pub fn is_fire(type_name: &str) -> bool { in_tag(IS_FIRE, type_name) }
 pub fn is_explosion(type_name: &str) -> bool { in_tag(IS_EXPLOSION, type_name) }
 pub fn is_projectile(type_name: &str) -> bool { in_tag(IS_PROJECTILE, type_name) }
+pub fn damages_helmet(type_name: &str) -> bool { in_tag(DAMAGES_HELMET, type_name) }
 
 #[cfg(test)]
 mod tests {
@@ -101,5 +108,7 @@ mod tests {
         assert!(is_explosion("explosion") && is_explosion("player_explosion"));
         assert!(is_projectile("arrow") && is_projectile("trident"));
         assert!(!is_fire("player_attack"));
+        assert!(damages_helmet("falling_anvil") && damages_helmet("falling_block"));
+        assert!(!damages_helmet("player_attack"));
     }
 }

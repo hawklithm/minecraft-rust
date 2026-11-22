@@ -1422,10 +1422,28 @@ impl BlockWorld {
     pub fn hurt_player(
         &mut self,
         key: u64,
-        amount: f32,
+        mut amount: f32,
         source: &crate::damage::DamageSource,
     ) -> Option<crate::damage::DamageOutcome> {
         self.join_vitals(key);
+        // E341: `LivingEntity#hurtServer` L1170-1172 — a DAMAGES_HELMET source (falling
+        // anvil/block/stalactite) that meets a non-empty head slot damages the helmet via
+        // `Player#hurtHelmet` and then multiplies the incoming damage by 0.75.  This happens
+        // BEFORE armour absorb and the cooldown gate.
+        if crate::damage_tags_data::damages_helmet(source.type_name) && amount > 0.0 {
+            let head = self.inventories.get(&key).map(|inv| inv.slot(39)).unwrap_or_default();
+            if !head.is_empty() {
+                let mut helmet = [head];
+                let broken = crate::armor_data::hurt_armor(&mut helmet, amount);
+                if let Some(inv) = self.inventories.get_mut(&key) {
+                    inv.set_slot(39, helmet[0].clone());
+                    if !broken.is_empty() {
+                        inv.dirty = true;
+                    }
+                }
+                amount *= 0.75;
+            }
+        }
         let (pos, yaw) = (
             self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0)),
             self.player_rot.get(&key).map(|(yaw, _)| *yaw).unwrap_or(0.0),
@@ -10080,6 +10098,54 @@ mod tests {
 
     /// E335: an Efficiency-enchanted held pickaxe must speed up digging through the
     /// real stack -> MINING_EFFICIENCY attribute -> destroy_progress path.
+    /// E341: a DAMAGES_HELMET source (falling_anvil) meeting a head slot must damage the
+    /// helmet and multiply incoming damage by 0.75 (LivingEntity L1170-1172).
+    #[test]
+    fn e341_damages_helmet_sources_hurt_the_helmet_and_scale_damage() {
+        let anvil = crate::damage::DamageSource::of_type("falling_anvil");
+        let make = |helmet: bool, amount: f32| -> (f32, u32) {
+            let mut world = BlockWorld::new(9805);
+            let key = 164u64;
+            world.join_vitals(key);
+            world.join_inventory(key);
+            if helmet {
+                let helm = pm_item("diamond_helmet");
+                world.inventories.get_mut(&key).unwrap().set_slot(39, crate::inventory::Stack::of(helm, 1));
+            }
+            let lost = world.hurt_player(key, amount, &anvil).map(|o| o.health_lost).unwrap_or(0.0);
+            let dmg = world.inventories[&key].slot(39).damage();
+            (lost, dmg)
+        };
+
+        // With a helmet: damage scaled to 0.75 BEFORE the normal armour absorb, and the
+        // helmet takes max(1, floor(amount/4)).  A diamond helmet has defense 3/toughness 2,
+        // so the expected health loss is damage_after_armor(8*0.75, 3, 2) = 5.856.
+        let (with, helm_dmg) = make(true, 8.0);
+        let expected = crate::combat::damage_after_armor(6.0, 3.0, 2.0);
+        assert!((with - expected).abs() < 1e-3, "0.75 then armour absorb: {expected}, got {with}");
+        assert!(with < 6.0, "the 0.75 step must reduce damage below the raw 6.0");
+        // Vanilla damages the head TWICE for these sources: Player#hurtHelmet uses the
+        // pre-scale damage (max(1, floor(8/4))=2), then Player#hurtArmor damages all four
+        // slots with the post-scale damage (max(1, floor(6/4))=1).  Total 3.
+        assert_eq!(helm_dmg, 3, "hurtHelmet(8)=2 + hurtArmor(6)=1");
+
+        // Without a helmet: no scaling, full 8 damage.
+        let (without, _) = make(false, 8.0);
+        assert!((without - 8.0).abs() < 1e-3, "no helmet -> no 0.75, got {without}");
+
+        // A non-damages-helmet source ignores the head slot entirely.
+        let mut world = BlockWorld::new(9806);
+        let key = 165u64;
+        world.join_vitals(key);
+        world.join_inventory(key);
+        let helm = pm_item("diamond_helmet");
+        world.inventories.get_mut(&key).unwrap().set_slot(39, crate::inventory::Stack::of(helm, 1));
+        let mob = crate::damage::DamageSource::of_type("mob_attack");
+        let lost = world.hurt_player(key, 8.0, &mob).map(|o| o.health_lost).unwrap_or(0.0);
+        assert!(lost < 8.0, "mob hit is reduced by the helmet's armour value");
+        assert_eq!(world.inventories[&key].slot(39).damage(), 2, "normal hurt_armor still damages it");
+    }
+
     /// E337: a real Silk Touch pickaxe must make stone drop itself, not cobblestone,
     /// through the full `destroy_block` path (which reads the derived `silk_touch` flag).
     #[test]
