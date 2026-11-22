@@ -3274,7 +3274,8 @@ impl BlockWorld {
             let max_stack = left.stack.max_stack_size();
             if left.stack.count == 0
                 || left.stack.count >= max_stack
-                || left.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                || left.age >= left.lifetime_ticks()
+                || left.unlimited_lifetime
                 || left.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
             {
                 continue;
@@ -3287,7 +3288,7 @@ impl BlockWorld {
                 if !right.stack.same_item(&left.stack)
                     || right.stack.count == 0
                     || right.stack.count >= max_stack
-                    || right.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                    || right.age >= right.lifetime_ticks()
                     || right.unlimited_lifetime
                     || right.pickup_delay == crate::inventory::INFINITE_PICKUP_DELAY_TICKS
                     || left.stack.count.saturating_add(right.stack.count) > max_stack
@@ -3347,7 +3348,7 @@ impl BlockWorld {
                 }
                 if self.dropped_items.get(&id).is_some_and(|item|
                     !item.unlimited_lifetime
-                        && item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS)
+                        && item.age >= item.lifetime_ticks())
                 {
                     self.dropped_items.remove(&id);
                     outcome.removed.push(id);
@@ -3373,7 +3374,7 @@ impl BlockWorld {
                 item.pickup_delay -= 1;
             }
             if !item.unlimited_lifetime
-                && item.age >= crate::inventory::ITEM_ENTITY_LIFETIME_TICKS
+                && item.age >= item.lifetime_ticks()
             {
                 self.dropped_items.remove(&id);
                 outcome.removed.push(id);
@@ -5404,6 +5405,7 @@ impl BlockWorld {
                                     last_sent_y: stack_pos.1,
                                     sync_ticks: 0,
                                     unlimited_lifetime: false,
+                                    extended_lifetime: false,
                                 },
                             );
                             self.pending_item_spawns.push(entity_id);
@@ -10641,6 +10643,38 @@ mod tests {
         world.dropped_items.insert(701, normal);
         world.tick_pickup();
         assert!(!world.dropped_items.contains_key(&701), "normal drop expires");
+    }
+
+    /// E377: `ItemEntity#setExtendedLifetime` starts `age` at `-6000`, so the drop
+    /// survives twice the normal lifetime before being discarded.
+    #[test]
+    fn e377_extended_lifetime_items_survive_twice_as_long() {
+        use crate::inventory::{DroppedItem, ITEM_ENTITY_LIFETIME_TICKS};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut world = BlockWorld::new(9971);
+
+        let mut extended = DroppedItem::new(710, (0.5, 64.0, 0.5), apple, 1);
+        extended.pickup_delay = 0;
+        extended.extended_lifetime = true;
+        extended.age = ITEM_ENTITY_LIFETIME_TICKS;
+        world.dropped_items.insert(710, extended);
+
+        // At the normal lifetime it must still exist.
+        world.tick_pickup();
+        assert!(
+            world.dropped_items.contains_key(&710),
+            "an extended-lifetime drop outlives the normal 6000 ticks"
+        );
+        assert_eq!(
+            world.dropped_items[&710].lifetime_ticks(),
+            ITEM_ENTITY_LIFETIME_TICKS * 2
+        );
+
+        // Advance to the doubled deadline and it expires.
+        world.dropped_items.get_mut(&710).unwrap().age = ITEM_ENTITY_LIFETIME_TICKS * 2 - 1;
+        world.tick_pickup();
+        assert!(!world.dropped_items.contains_key(&710), "expires at 12000 ticks");
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES

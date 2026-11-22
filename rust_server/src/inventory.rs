@@ -648,6 +648,21 @@ pub struct DroppedItem {
     /// `ItemEntity#setUnlimitedLifetime`: such an item never ages out and is
     /// never pickable (native `age == INFINITE_LIFETIME`).
     pub unlimited_lifetime: bool,
+    /// `ItemEntity#setExtendedLifetime`: native starts `age = -6000`, so the item
+    /// survives `2 * ITEM_ENTITY_LIFETIME_TICKS` ticks from spawn.
+    pub extended_lifetime: bool,
+}
+
+impl DroppedItem {
+    /// `ItemEntity#getLifetimeDeadline`: `setExtendedLifetime` starts `age` at
+    /// `-6000`, so the effective lifetime is doubled.
+    pub fn lifetime_ticks(&self) -> u32 {
+        if self.extended_lifetime {
+            ITEM_ENTITY_LIFETIME_TICKS.saturating_mul(2)
+        } else {
+            ITEM_ENTITY_LIFETIME_TICKS
+        }
+    }
 }
 
 impl DroppedItem {
@@ -670,6 +685,7 @@ impl DroppedItem {
             last_sent_y: pos.1,
             sync_ticks: 0,
             unlimited_lifetime: false,
+            extended_lifetime: false,
         }
     }
 }
