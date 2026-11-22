@@ -296,6 +296,10 @@ pub fn decode_system_chat(buf: &[u8]) -> Option<(String, bool)> {
     }
     let text = read_java_utf_checked(buf, &mut off)?;
     let overlay = byte(buf, &mut off)? != 0;
+    // `PacketDecoder#decode` throws when bytes remain after the codec.
+    if off != buf.len() {
+        return None;
+    }
     Some((text, overlay))
 }
 
@@ -457,6 +461,17 @@ mod tests {
         assert_eq!(decode_chat_command(&buf), Some("list".into()));
         assert_eq!(decode_chat_command(&[]), None);
         assert_eq!(decode_chat_command(&[9, b'a', b'b']), None);
+    }
+
+    /// E385: the CB 124 probe decoder must also reject trailing bytes, matching
+    /// `PacketDecoder#decode`.
+    #[test]
+    fn e385_system_chat_rejects_trailing_bytes() {
+        let wire = encode_system_chat("hi", false);
+        assert_eq!(decode_system_chat(&wire), Some(("hi".into(), false)));
+        let mut padded = wire;
+        padded.push(0);
+        assert_eq!(decode_system_chat(&padded), None);
     }
 
     #[test]
