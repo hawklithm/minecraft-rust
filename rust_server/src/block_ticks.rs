@@ -46,8 +46,8 @@ impl TickPriority {
 /// per-position dedupe, exactly like vanilla's `LevelTicks`.
 #[derive(Debug, Clone, Default)]
 pub struct BlockTicks {
-    queue: BTreeMap<(u64, i8, i64), Pos>,
-    by_pos: HashMap<Pos, (u64, i8, i64)>,
+    queue: BTreeMap<(u64, i8, i64, Pos), Pos>,
+    by_pos: HashMap<Pos, (u64, i8, i64, Pos)>,
     next_order: i64,
     /// Mirrors `ServerLevel`'s `gameTime` for this queue.
     pub ticks: u64,
@@ -79,7 +79,7 @@ impl BlockTicks {
 
     /// `LevelTicks.schedule` with an absolute trigger tick.
     pub fn schedule_at(&mut self, pos: Pos, trigger_tick: u64, priority: TickPriority) {
-        if let Some(&(queued_trigger, _, _)) = self.by_pos.get(&pos) {
+        if let Some(&(queued_trigger, _, _, _)) = self.by_pos.get(&pos) {
             // Vanilla keeps the earliest trigger: a later schedule is a no-op.
             if queued_trigger <= trigger_tick {
                 return;
@@ -88,7 +88,10 @@ impl BlockTicks {
         }
         let order = self.next_order;
         self.next_order = self.next_order.wrapping_add(1);
-        let key = (trigger_tick, priority.as_i8(), order);
+        // ScheduledTick.DRAIN_ORDER is (triggerTick, priority, subTickOrder);
+        // the position breaks exact ties in our simplified single-type queue so
+        // two ticks scheduled through independent APIs still have a total order.
+        let key = (trigger_tick, priority.as_i8(), order, pos);
         self.queue.insert(key, pos);
         self.by_pos.insert(pos, key);
     }
@@ -191,6 +194,29 @@ mod tests {
         let second = q.collect_due(0);
         assert_eq!(second.len(), 10);
         assert_eq!(q.pending(), 0);
+    }
+
+    #[test]
+    fn e353_exact_ties_are_deterministically_ordered_by_position() {
+        let mut q = BlockTicks::new();
+        // All three fields used by ScheduledTick.DRAIN_ORDER are equal here;
+        // the queue must still give a stable total order for different positions.
+        let first = (3, 64, -2);
+        let second = (-1, 64, 5);
+        let third = (0, 64, 0);
+        q.schedule_at(first, 7, TickPriority::Normal);
+        q.schedule_at(second, 7, TickPriority::Normal);
+        q.schedule_at(third, 7, TickPriority::Normal);
+        let mut seen = q.collect_due(7);
+        assert_eq!(seen, vec![first, second, third],
+            "equal DRAIN_ORDER fields keep vanilla subTickOrder FIFO");
+        assert_eq!(q.pending(), 0);
+
+        // A higher-priority tick still wins even if scheduled last.
+        q.schedule_at((9, 64, 9), 8, TickPriority::Low);
+        q.schedule_at((-9, 64, -9), 8, TickPriority::ExtremelyHigh);
+        seen = q.collect_due(8);
+        assert_eq!(seen, vec![(-9, 64, -9), (9, 64, 9)]);
     }
 
     #[test]
