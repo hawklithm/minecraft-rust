@@ -64,8 +64,83 @@ pub struct EnchantmentRegistry {
     registry: Registry<Enchantment>,
 }
 
-/// `Enchantments.UNBREAKING` id in the data-registry order.
-pub const UNBREAKING_ID: usize = 1;
+/// `Enchantments.UNBREAKING` id in the data-registry order (`enchantments_data.rs` row 22).
+///
+/// NOTE: E329 originally had this as `1`, which is **fire_protection** — so the Unbreaking
+/// durability reduction never fired for a real Unbreaking tool.  The unit tests still passed
+/// because they injected this constant rather than a registry id.
+pub const UNBREAKING_ID: usize = 22;
+
+/// Data-registry ids for the `minecraft:damage` weapon enchantments.
+pub const SHARPNESS_ID: usize = 13;
+pub const SMITE_ID: usize = 14;
+pub const BANE_OF_ARTHROPODS_ID: usize = 15;
+/// `Enchantments.PROTECTION` (row 0) — used by the armour damage-reduction path.
+pub const PROTECTION_ID: usize = 0;
+
+/// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
+///
+/// Each effect is `minecraft:add` with a `linear` value:
+///   sharpness: base 1.0, per level above first 0.5   (always)
+///   smite    : base 2.5, per level above first 2.5   (only `#sensitive_to_smite`)
+///   bane     : base 2.5, per level above first 2.5   (only `#sensitive_to_bane_of_arthropods`)
+///
+/// `linear(base, per)` at level `L` is `base + per * (L - 1)`; level 0 contributes nothing.
+/// The two conditional enchantments take an explicit target-class flag rather than a full
+/// entity tag test, which the caller resolves.
+pub fn damage_bonus(
+    sharpness: u32,
+    smite: u32,
+    bane: u32,
+    target_is_smite_sensitive: bool,
+    target_is_arthropod: bool,
+) -> f32 {
+    let mut total = 0.0;
+    if sharpness > 0 {
+        total += 1.0 + 0.5 * (sharpness - 1) as f32;
+    }
+    if smite > 0 && target_is_smite_sensitive {
+        total += 2.5 + 2.5 * (smite - 1) as f32;
+    }
+    if bane > 0 && target_is_arthropod {
+        total += 2.5 + 2.5 * (bane - 1) as f32;
+    }
+    total
+}
+
+/// `#minecraft:sensitive_to_smite` membership, expanded from the jar's tags:
+/// `#undead` = `#skeletons` + `#zombies` + `wither` + `phantom`.
+pub fn target_is_smite_sensitive(entity_path: Option<&str>) -> bool {
+    let Some(path) = entity_path else { return false };
+    matches!(
+        path,
+        // #skeletons
+        "skeleton" | "stray" | "wither_skeleton" | "skeleton_horse" | "bogged" | "parched"
+        // #zombies
+        | "zombie_horse" | "camel_husk" | "zombie" | "zombie_villager"
+        | "zombified_piglin" | "zoglin" | "drowned" | "husk" | "zombie_nautilus"
+        // #undead direct members
+        | "wither" | "phantom"
+    )
+}
+
+/// `#minecraft:sensitive_to_bane_of_arthropods` membership = `#arthropod`.
+pub fn target_is_arthropod(entity_path: Option<&str>) -> bool {
+    let Some(path) = entity_path else { return false };
+    matches!(path, "bee" | "endermite" | "silverfish" | "spider" | "cave_spider")
+}
+
+/// Levels of the three `minecraft:damage` enchantments on a stack.
+pub fn damage_enchantment_levels(stack: &crate::inventory::Stack) -> (u32, u32, u32) {
+    match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => (
+            levels.get(&(SHARPNESS_ID as u32)).copied().unwrap_or(0),
+            levels.get(&(SMITE_ID as u32)).copied().unwrap_or(0),
+            levels.get(&(BANE_OF_ARTHROPODS_ID as u32)).copied().unwrap_or(0),
+        ),
+        _ => (0, 0, 0),
+    }
+}
 
 /// `unbreaking.json` -> `remove_binomial` chance, as a fraction `num/den`.
 ///
@@ -182,6 +257,118 @@ pub static ENCHANTMENTS: LazyLock<EnchantmentRegistry> = LazyLock::new(Enchantme
 
 mod tests {
     use super::*;
+
+    /// The enchantment id constants must point at the right registry rows.
+    ///
+    /// E329 shipped `UNBREAKING_ID = 1`, which is **fire_protection** — so the Unbreaking
+    /// durability reduction never fired for a real tool, while its unit test passed because it
+    /// injected the constant instead of a registry id.  This test resolves every constant
+    /// against the real registry by NAME, so a wrong number fails immediately.
+    #[test]
+    fn e331_enchantment_id_constants_match_the_registry_by_name() {
+        let r = reg();
+        let cases: &[(&str, usize)] = &[
+            ("protection", PROTECTION_ID),
+            ("sharpness", SHARPNESS_ID),
+            ("smite", SMITE_ID),
+            ("bane_of_arthropods", BANE_OF_ARTHROPODS_ID),
+            ("unbreaking", UNBREAKING_ID),
+        ];
+        for (name, id) in cases {
+            assert_eq!(
+                r.by_id(*id).map(|e| e.path),
+                Some(*name),
+                "id {id} must be {name}, got {:?}",
+                r.by_id(*id).map(|e| e.path)
+            );
+            // ... and the reverse direction agrees.
+            assert_eq!(r.id_of(name), Some(*id), "id_of({name})");
+        }
+    }
+
+    /// `minecraft:damage` bonus values for Sharpness / Smite / Bane.
+    ///
+    /// sharpness: linear(base 1.0, per 0.5) always
+    /// smite    : linear(base 2.5, per 2.5) vs #sensitive_to_smite
+    /// bane     : linear(base 2.5, per 2.5) vs #sensitive_to_bane_of_arthropods
+    #[test]
+    fn e331_damage_bonus_matches_the_enchantment_data_files() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // Sharpness applies to any target: L1 1.0, L2 1.5, L3 2.0, L5 3.0
+        assert!(close(damage_bonus(1, 0, 0, false, false), 1.0));
+        assert!(close(damage_bonus(2, 0, 0, false, false), 1.5));
+        assert!(close(damage_bonus(3, 0, 0, false, false), 2.0));
+        assert!(close(damage_bonus(5, 0, 0, false, false), 3.0));
+
+        // Smite only against its tag.
+        assert!(close(damage_bonus(0, 1, 0, false, false), 0.0), "wrong target");
+        assert!(close(damage_bonus(0, 1, 0, true, false), 2.5), "L1 vs undead");
+        assert!(close(damage_bonus(0, 3, 0, true, false), 7.5), "L3 vs undead");
+        assert!(close(damage_bonus(0, 5, 0, true, false), 12.5), "L5 vs undead");
+
+        // Bane only against arthropods.
+        assert!(close(damage_bonus(0, 0, 2, false, false), 0.0), "wrong target");
+        assert!(close(damage_bonus(0, 0, 2, false, true), 5.0), "L2 vs arthropod");
+
+        // They add (a weapon cannot normally have both, but the sum must be right).
+        assert!(close(damage_bonus(2, 1, 0, true, false), 1.5 + 2.5));
+        // No enchantment -> no bonus.
+        assert!(close(damage_bonus(0, 0, 0, true, true), 0.0));
+    }
+
+    /// `damage_enchantment_levels` must read the three ids from a REAL patched stack.
+    ///
+    /// This is the boundary that E329 lacked: its pure test injected the constant, so a wrong
+    /// id went unnoticed for a real tool.  Here the levels are stored under the constant ids
+    /// and must come back out, and an unrelated enchantment must be ignored.
+    #[test]
+    fn e331_damage_levels_read_from_a_real_enchanted_stack() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let sword = crate::items::item_registry().id_of("diamond_sword").unwrap() as u32;
+
+        let plain = crate::inventory::Stack::of(sword, 1);
+        assert_eq!(damage_enchantment_levels(&plain), (0, 0, 0));
+
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(SHARPNESS_ID as u32, 3);
+        levels.insert(SMITE_ID as u32, 2);
+        levels.insert(BANE_OF_ARTHROPODS_ID as u32, 1);
+        levels.insert(UNBREAKING_ID as u32, 3); // unrelated: must be ignored
+        let mut patch = Patch::default();
+        patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+        let enchanted = crate::inventory::Stack::with_patch(sword, 1, patch);
+        assert_eq!(damage_enchantment_levels(&enchanted), (3, 2, 1));
+    }
+
+    /// The Smite/Bane target tags, expanded from the jar's `entity_type` tags.
+    #[test]
+    fn e331_smite_and_bane_target_tags_match_the_data_pack() {
+        // #sensitive_to_smite -> #undead -> #skeletons + #zombies + wither + phantom
+        for undead in [
+            "skeleton", "stray", "wither_skeleton", "skeleton_horse", "bogged", "parched",
+            "zombie_horse", "camel_husk", "zombie", "zombie_villager", "zombified_piglin",
+            "zoglin", "drowned", "husk", "zombie_nautilus", "wither", "phantom",
+        ] {
+            assert!(target_is_smite_sensitive(Some(undead)), "{undead} is undead");
+        }
+        for not_undead in ["cow", "pig", "player", "bee", "spider"] {
+            assert!(!target_is_smite_sensitive(Some(not_undead)), "{not_undead}");
+        }
+
+        for arthropod in ["bee", "endermite", "silverfish", "spider", "cave_spider"] {
+            assert!(target_is_arthropod(Some(arthropod)), "{arthropod} is an arthropod");
+        }
+        for not_arthropod in ["cow", "zombie", "skeleton", "player"] {
+            assert!(!target_is_arthropod(Some(not_arthropod)), "{not_arthropod}");
+        }
+
+        // Unknown / absent targets match nothing.
+        assert!(!target_is_smite_sensitive(None));
+        assert!(!target_is_arthropod(None));
+        assert!(!target_is_smite_sensitive(Some("nonexistent_entity")));
+    }
 
     /// R04.4.1: the Unbreaking chance curves must match `unbreaking.json`.
     ///

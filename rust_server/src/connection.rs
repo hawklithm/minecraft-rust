@@ -1930,7 +1930,35 @@ async fn configuration_stage(
                         let held_path = held.and_then(|item| {
                             crate::items::item_registry().name_of(item as usize)
                         });
-                        let base = crate::damage::attack_damage(held_path);
+                        let mut base = crate::damage::attack_damage(held_path);
+                        // `EnchantmentHelper#getDamageBonus`: Sharpness always applies;
+                        // Smite/Bane only against their entity tags.  Added to the base
+                        // BEFORE the charge scale and crit multiplier, matching
+                        // `Player#attack`'s `baseDamage3`.
+                        let target_path = w
+                            .mobs
+                            .get(&target)
+                            .and_then(|mob| {
+                                crate::entity_types::ENTITY_TYPES
+                                    .by_id(mob.entity_type as usize)
+                            })
+                            .map(|kind| kind.path);
+                        let (sharp, smite, bane) = w
+                            .inventories
+                            .get(&player_key)
+                            .map(|inv| {
+                                let slot = inv.selected();
+                                crate::enchantments::damage_enchantment_levels(&inv.slot(slot))
+                            })
+                            .unwrap_or((0, 0, 0));
+                        let bonus = crate::enchantments::damage_bonus(
+                            sharp,
+                            smite,
+                            bane,
+                            crate::enchantments::target_is_smite_sensitive(target_path),
+                            crate::enchantments::target_is_arthropod(target_path),
+                        );
+                        base += bonus;
                         let scale = w.attack_scale(player_key);
                         let mut amount = base * scale;
                         // 暴击判定用服务端跟踪的位姿（`SimPlayer` 只在
