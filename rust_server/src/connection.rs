@@ -2204,28 +2204,10 @@ async fn configuration_stage(
                 } else {
                     0
                 };
-                if hand == 0 {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let inv = w.join_inventory(player_key);
-                    let selected = inv.selected();
-                    let held = inv.slot(selected);
-                    if let Some(item) = held.item {
-                        let vitals = w.join_vitals(player_key);
-                        if crate::food::eat_item(vitals, item) {
-                            let inv = w.join_inventory(player_key);
-                            let left = held.count.saturating_sub(1);
-                            inv.set_slot(
-                                selected,
-                                if left == 0 {
-                                    crate::inventory::Stack::EMPTY
-                                } else {
-                                    crate::inventory::Stack::of(item, left)
-                                },
-                            );
-                            inv.dirty = true;
-                        }
-                    }
-                }
+                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                // Component-aware: a per-stack FOOD/CONSUMABLE patch must be
+                // honoured, and the surviving stack keeps its component patch.
+                w.consume_held_food(player_key, hand);
             }
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。

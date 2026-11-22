@@ -2815,6 +2815,33 @@ impl BlockWorld {
         crate::damage::attack_strength_scale_f32(ticks as f32, delay)
     }
 
+    /// Consume one held food stack through the component-aware `FoodData#eat`
+    /// path.  Returns false for a non-food item, a full player, or a non-main
+    /// hand (off-hand eating is a separate native path not modelled here).
+    pub fn consume_held_food(&mut self, key: u64, hand: u32) -> bool {
+        if hand != 0 {
+            return false;
+        }
+        let held = {
+            let inv = self.join_inventory(key);
+            inv.slot(inv.selected())
+        };
+        if held.is_empty() {
+            return false;
+        }
+        let vitals = self.join_vitals(key);
+        if !crate::food::eat_stack(vitals, &held) {
+            return false;
+        }
+        let Some(inv) = self.inventories.get_mut(&key) else {
+            return false;
+        };
+        let selected = inv.selected();
+        inv.set_slot(selected, held.with_count(held.count.saturating_sub(1)));
+        inv.dirty = true;
+        true
+    }
+
     /// The selected hotbar item's registry name, if any.
     fn held_item_name(&self, key: u64) -> Option<&'static str> {
         let inv = self.inventories.get(&key)?;
@@ -10162,6 +10189,43 @@ mod tests {
         let hit = world.hurt_player(key, 4.0, &mob).unwrap();
         assert!((hit.health_lost - 6.0).abs() < 1e-3,
             "non-player living mob attack scales to 6: {}", hit.health_lost);
+    }
+
+    /// E359: `use_item` must eat through the stack's own FOOD/CONSUMABLE
+    /// components (not just the static food table), and the surviving stack must
+    /// keep its component patch when the count shrinks.
+    #[test]
+    fn e359_held_food_uses_stack_components_and_keeps_patch() {
+        use component_core::component_ids::FOOD;
+        use component_core::{FoodProperties, Patch, Value};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(FOOD, Value::Food(FoodProperties::new(7, 0.5, true)));
+        let boosted = crate::inventory::Stack::with_patch(apple, 3, patch);
+
+        let mut world = BlockWorld::new(9901);
+        let key = 190u64;
+        world.join_vitals(key);
+        world.join_inventory(key).set_slot(0, boosted.clone());
+
+        // A full survival player can only eat because the patch sets canAlwaysEat.
+        assert!(world.consume_held_food(key, 0), "patched food is edible while full");
+        let after = world.inventories[&key].slot(0);
+        assert_eq!(after.count, 2, "one item consumed");
+        assert!(after.has_components(), "the surviving stack keeps its FOOD patch");
+        assert_eq!(world.player_vitals(key).unwrap().food, 20);
+
+        // Off-hand is not modelled: must not eat or mutate.
+        let before = world.inventories[&key].slot(0);
+        assert!(!world.consume_held_food(key, 1), "off-hand eating is not modelled");
+        assert_eq!(world.inventories[&key].slot(0), before);
+
+        // A non-food item must be refused without consuming.
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
+        assert!(!world.consume_held_food(key, 0), "stone is not food");
+        assert_eq!(world.inventories[&key].slot(0).count, 1);
     }
 
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
