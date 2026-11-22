@@ -6453,6 +6453,31 @@ impl PlayerInteraction {
         world.selected_item_name(self.player_key?)
     }
 
+    /// E335: the selected hotbar Stack itself, for component-driven effects (Efficiency).
+    /// `held_override` pins only an item *name*, so tests that pin it have no stack and
+    /// contribute no efficiency (their `mining_efficiency` field still applies directly).
+    fn held_stack(&self, world: &BlockWorld) -> Option<crate::inventory::Stack> {
+        let key = self.player_key?;
+        let inv = world.inventories.get(&key)?;
+        let index = inv.selected();
+        Some(inv.slot(index))
+    }
+
+    /// E335: refresh `mining_efficiency` from the held stack's Efficiency enchantment.
+    /// `Player#getDestroySpeed` adds `Attributes.MINING_EFFICIENCY` (= L²+1) to the base
+    /// speed only when that speed exceeds 1.0 — the gate is in `destroy_progress`.
+    /// An explicit pinned `mining_efficiency` (unit tests) wins; only real connections
+    /// derive it from the component.
+    fn refresh_mining_efficiency(&mut self, world: &BlockWorld) {
+        if self.held_override.is_some() {
+            return;
+        }
+        let level = self.held_stack(world)
+            .map(|s| crate::enchantments::efficiency_level(&s))
+            .unwrap_or(0);
+        self.mining_efficiency = crate::enchantments::mining_efficiency(level);
+    }
+
     /// `Player#hasCorrectToolForDrops` (E70 replaced the hard-coded
     /// `!requiresCorrectTool` table with the real `Tool` component rules).
     fn can_harvest(&self, held: Option<&'static str>, block_name: &str) -> bool {
@@ -6514,6 +6539,8 @@ impl PlayerInteraction {
         let mut effects = Vec::new();
         // E70: `Inventory#getSelectedItem()`
 // for this action.
+        // E335: derive MINING_EFFICIENCY from the held stack's Efficiency enchantment.
+        self.refresh_mining_efficiency(world);
         let held = self.held_item(world);
         let pos = packet.pos;
         // vanilla:
@@ -6775,8 +6802,9 @@ impl PlayerInteraction {
             self.ack_up_to = -1;
         }
         self.game_ticks += 1;
-        // E70: one lookup per tick feeds every `destroy_progress`
-// below.
+        // E70: one lookup per tick feeds every `destroy_progress` below.
+        // E335: refresh Efficiency's MINING_EFFICIENCY from the held stack.
+        self.refresh_mining_efficiency(world);
         let held = self.held_item(world);
         if let Some((pos, start)) = self.delayed {
             let block_id = world.block(pos).unwrap_or(crate::worldgen::AIR);
@@ -10044,6 +10072,54 @@ mod tests {
         off += 16; // uuid
         let item_type = read_varint(&add, &mut off);
         assert_eq!(EntityRegistry::builtin().id_of("item"), Some(item_type as usize));
+    }
+
+    /// E335: an Efficiency-enchanted held pickaxe must speed up digging through the
+    /// real stack -> MINING_EFFICIENCY attribute -> destroy_progress path.
+    #[test]
+    fn e335_efficiency_speeds_up_digging_through_the_held_stack() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let pick = pm_item("diamond_pickaxe");
+        let mut world = BlockWorld::new(9803);
+        let key = 162u64;
+        world.join_inventory(key);
+
+        let enchanted = {
+            let mut levels = std::collections::BTreeMap::new();
+            levels.insert(crate::enchantments::EFFICIENCY_ID as u32, 2); // L²+1 = 5
+            let mut patch = Patch::default();
+            patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+            crate::inventory::Stack::with_patch(pick, 1, patch)
+        };
+
+        // Plain pickaxe: base diamond speed 8.0 (above 1.0), no Efficiency bonus.
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(pick, 1));
+        let mut plain_it = PlayerInteraction::new();
+        plain_it.player_key = Some(key);
+        plain_it.refresh_mining_efficiency(&world);
+        assert_eq!(plain_it.mining_efficiency, 0.0);
+        let plain = plain_it.destroy_progress(Some("diamond_pickaxe"), "stone", 1.5);
+
+        // Efficiency II: +5 mining_efficiency, so base 8 -> 13.
+        world.inventories.get_mut(&key).unwrap().set_slot(0, enchanted);
+        let mut buffed = PlayerInteraction::new();
+        buffed.player_key = Some(key);
+        buffed.refresh_mining_efficiency(&world);
+        assert!((buffed.mining_efficiency - 5.0).abs() < 1e-6, "L²+1 = 5");
+        let speed = buffed.destroy_progress(Some("diamond_pickaxe"), "stone", 1.5);
+        assert!(
+            speed > plain,
+            "Efficiency must speed up digging: plain {plain}, buffed {speed}"
+        );
+        let expected = (8.0 + 5.0) / 1.5 / 30.0;
+        assert!((speed - expected).abs() < 1e-6, "expected {expected}, got {speed}");
+
+        // The +1.0 gate: a bare hand (speed 1.0) gets no Efficiency bonus even if the
+        // held stack somehow has it — the gate is in destroy_progress.
+        let bare = buffed.destroy_progress(None, "stone", 1.5);
+        // bare hand on stone: base 1.0 (<= 1.0 so no +5), no correct tool -> /100.
+        assert_eq!(bare, 1.0 / 1.5 / 100.0, "base <= 1.0 skips the attribute");
     }
 
     #[test]

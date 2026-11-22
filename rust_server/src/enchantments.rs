@@ -81,6 +81,8 @@ pub const PROTECTION_ID: usize = 0;
 pub const FIRE_PROTECTION_ID: usize = 1;
 pub const BLAST_PROTECTION_ID: usize = 3;
 pub const PROJECTILE_PROTECTION_ID: usize = 4;
+/// `Enchantments.EFFICIENCY` id in the data-registry order (`enchantments_data.rs` row 20).
+pub const EFFICIENCY_ID: usize = 20;
 
 /// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
 ///
@@ -187,6 +189,24 @@ pub fn damage_protection(
         }
     }
     total
+}
+
+/// Efficiency level on a stack (0 when absent).
+pub fn efficiency_level(stack: &crate::inventory::Stack) -> u32 {
+    match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => {
+            levels.get(&(EFFICIENCY_ID as u32)).copied().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// `minecraft:mining_efficiency` contributed by Efficiency: `LevelsSquared(added 1.0)` =
+/// `L * L + 1` at level `L`, and 0 at level 0.  Read from the jar's `efficiency.json`.
+/// `Player#getDestroySpeed` adds this to the item's base speed only when that speed > 1.0
+/// (already implemented in `PlayerInteraction::destroy_progress`).
+pub fn mining_efficiency(level: u32) -> f32 {
+    if level == 0 { 0.0 } else { (level as f32) * (level as f32) + 1.0 }
 }
 
 /// `CombatRules#getDamageAfterMagicAbsorb`: `damage * (1 - clamp(armor,0,20)/25)`.
@@ -369,6 +389,39 @@ mod tests {
         // No enchantment -> no bonus.
         assert!(close(damage_bonus(0, 0, 0, true, true), 0.0));
     }
+
+    /// E335: Efficiency's LevelsSquared(added 1.0) = L² + 1, from efficiency.json.
+    #[test]
+    fn e335_mining_efficiency_matches_levels_squared() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(mining_efficiency(0), 0.0));
+        assert!(close(mining_efficiency(1), 2.0));
+        assert!(close(mining_efficiency(2), 5.0));
+        assert!(close(mining_efficiency(3), 10.0));
+        assert!(close(mining_efficiency(5), 26.0));
+        let r = reg();
+        assert_eq!(r.by_id(EFFICIENCY_ID).map(|e| e.path), Some("efficiency"));
+        assert_eq!(r.id_of("efficiency"), Some(EFFICIENCY_ID));
+    }
+
+    /// E335: the Efficiency level must be read from a real patched stack.
+    #[test]
+    fn e335_efficiency_level_reads_from_a_real_enchanted_stack() {
+        use component_core::{Patch, Value};
+        use component_core::component_ids::ENCHANTMENTS as ENCH_COMPONENT;
+        let pick = crate::items::item_registry().id_of("diamond_pickaxe").unwrap() as u32;
+        assert_eq!(efficiency_level(&crate::inventory::Stack::of(pick, 1)), 0);
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(EFFICIENCY_ID as u32, 4);
+        levels.insert(UNBREAKING_ID as u32, 3); // unrelated: ignored
+        let mut patch = Patch::default();
+        patch.set(ENCH_COMPONENT, Value::Enchantments(levels));
+        let enchanted = crate::inventory::Stack::with_patch(pick, 1, patch);
+        assert_eq!(efficiency_level(&enchanted), 4);
+        assert!(close_f32(mining_efficiency(efficiency_level(&enchanted)), 17.0));
+    }
+
+    fn close_f32(a: f32, b: f32) -> bool { (a - b).abs() < 1e-6 }
 
     /// E333: armour protection linear curves, class predicates and the clamp formula all
     /// come from the jar's data files / `CombatRules#getDamageAfterMagicAbsorb`.
