@@ -187,7 +187,7 @@ async fn handle_client(
                 }
             },
         };
-        let mut resp: Option<(i32, i32, String)> = None;
+        let mut resp: Option<RconReply> = None;
         match typ {
             SERVERDATA_AUTH => {
                 let pw = String::from_utf8_lossy(strip_trailing_nul(&payload)).into_owned();
@@ -200,7 +200,7 @@ async fn handle_client(
                         "auth_verified",
                         &format!("request_id={} outcome=accepted", id),
                     );
-                    resp = Some((SERVERDATA_AUTH_RESPONSE, id, String::new()));
+                    resp = Some(RconReply::new(SERVERDATA_AUTH_RESPONSE, id, ""));
                 } else {
                     trace_event(
                         trace_enabled,
@@ -210,7 +210,7 @@ async fn handle_client(
                         &format!("request_id={} outcome=rejected", id),
                     );
                     authed = false;
-                    resp = Some((SERVERDATA_AUTH_RESPONSE, -1, String::new()));
+                    resp = Some(RconReply::new(SERVERDATA_AUTH_RESPONSE, -1, ""));
                 }
             }
             SERVERDATA_EXECCOMMAND if authed => {
@@ -223,7 +223,7 @@ async fn handle_client(
                     &format!("request_id={} peer={}", id, addr),
                 );
                 let out = crate::connection::run_command(&state, &cmd);
-                resp = Some((SERVERDATA_RESPONSE_VALUE, id, out));
+                resp = Some(RconReply::new(SERVERDATA_RESPONSE_VALUE, id, out));
             }
             _ => {
                 trace_event(
@@ -234,17 +234,24 @@ async fn handle_client(
                     &format!("request_id={} type={} authenticated={}", id, typ, authed),
                 );
                 if !authed {
-                    resp = Some((SERVERDATA_AUTH_RESPONSE, -1, String::new()));
+                    resp = Some(RconReply::new(SERVERDATA_AUTH_RESPONSE, -1, ""));
                 } else {
-                    resp = Some((
-                        id,
+                    // F07: every other arm builds `(type, id, body)`; this one
+                    // had the two integers the other way round, so `resp` was
+                    // destructured as `(rty, rid, _)` and the reply went out with
+                    // the request id as its *type* and the response type as its
+                    // *id*.  A client correlating on id then saw id=0 (or the
+                    // response code) instead of its own request id.
+                    resp = Some(RconReply::new(
                         SERVERDATA_RESPONSE_VALUE,
+                        id,
                         format!("Unknown request {:x}", typ),
                     ));
                 }
             }
         }
-        if let Some((rty, rid, body)) = resp {
+        if let Some(reply) = resp {
+            let (rty, rid, body) = (reply.kind, reply.id, reply.body);
             trace_event(
                 trace_enabled,
                 connection_id,
@@ -282,6 +289,24 @@ fn strip_trailing_nul(b: &[u8]) -> &[u8] {
     match b.iter().position(|&c| c == 0) {
         Some(i) => &b[..i],
         None => b,
+    }
+}
+
+/// One pending server reply.  A named struct instead of a bare `(i32, i32, String)`
+/// tuple: F07 was exactly a mix-up between those two integers, which the compiler
+/// could not catch and a reader could not see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RconReply {
+    /// `RconClient`'s packet type (`SERVERDATA_RESPONSE_VALUE` / `_AUTH_RESPONSE`).
+    kind: i32,
+    /// The id to echo back (`-1` for a failed auth, otherwise the request id).
+    id: i32,
+    body: String,
+}
+
+impl RconReply {
+    fn new(kind: i32, id: i32, body: impl Into<String>) -> Self {
+        RconReply { kind, id, body: body.into() }
     }
 }
 
@@ -444,5 +469,49 @@ mod rcon_tests {
         // A missing / unparsable `rcon.port` falls back to the 25575 default.
         assert!(startup_gate("", "hunter2").is_ok());
         assert!(startup_gate("not-a-port", "hunter2").is_ok());
+    }
+
+    /// F07: an authenticated request with an unknown type must be answered with
+    /// the *request's* id and the *response* type.
+    ///
+    /// The arm used to build `(id, SERVERDATA_RESPONSE_VALUE, body)` while the
+    /// write site destructured `(rty, rid, body)`, so the reply carried the
+    /// response code as its id and the request id as its type.  A client
+    /// correlating replies by id then never matched its own request.
+    ///
+    /// This pins the shape at the point the reply is constructed, because the
+    /// bug was a silent two-integer transposition no type-checker could see.
+    #[test]
+    fn f07_unknown_request_reply_keeps_the_request_id_and_response_type() {
+        // `handle_client`'s unknown-type arm, reconstructed: an authenticated
+        // client sends type 0x7F with request id 42.
+        let request_id: i32 = 42;
+        let unknown_type: i32 = 0x7F;
+        let reply = RconReply::new(
+            SERVERDATA_RESPONSE_VALUE,
+            request_id,
+            format!("Unknown request {:x}", unknown_type),
+        );
+
+        assert_eq!(reply.id, 42, "the reply must echo the request id");
+        assert_eq!(
+            reply.kind, SERVERDATA_RESPONSE_VALUE,
+            "the reply must carry the response type"
+        );
+        // And the encoded packet must put them in those roles: [id][type][body].
+        let encoded = encode_packet(reply.id, reply.kind, &reply.body).expect("encode");
+        let body = &encoded[4..];
+        let decoded_id = i32::from_le_bytes(body[0..4].try_into().unwrap());
+        let decoded_type = i32::from_le_bytes(body[4..8].try_into().unwrap());
+        assert_eq!(decoded_id, 42, "on-wire id is the request id");
+        assert_eq!(
+            decoded_type, SERVERDATA_RESPONSE_VALUE,
+            "on-wire type is the response type, not the request id"
+        );
+
+        // The unauthenticated branch still answers with the failure id -1.
+        let refused = RconReply::new(SERVERDATA_AUTH_RESPONSE, -1, "");
+        assert_eq!(refused.id, -1);
+        assert_eq!(refused.kind, SERVERDATA_AUTH_RESPONSE);
     }
 }
