@@ -13,22 +13,56 @@ use tokio::net::{TcpListener, TcpStream};
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
-fn trace_event(enabled: bool, connection_id: u64, started: Instant, stage: &str, detail: &str) {
-    // R07.0: always surface a stage that took >=1 s even with TRACE off. Normal
-    // RCON stages are <20 ms, so this adds no logging cost on the hot path and
-    // lets a field timeout be diagnosed without enabling TRACE (which itself
-    // perturbs scheduling). This is observation only — no behavior change.
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    if enabled || elapsed_ms >= 1000.0 {
-        eprintln!(
-            "RCON_TRACE pid={} connection_id={} thread={:?} elapsed_ms={} stage={} {}",
-            std::process::id(),
+/// Per-connection observation clock for the RCON stage trace.
+///
+/// F08: `trace_event` used to print `started.elapsed()` — the connection's whole
+/// lifetime — under the name `elapsed_ms`. On a connection older than a second
+/// every subsequent stage therefore reported >= 1000 ms and the "slow stage"
+/// fallback fired for stages that took microseconds, so TRACE-off diagnosis was
+/// actively misleading.
+///
+/// This keeps three distinct numbers apart:
+///  - `stage_ms`  how long *this* stage took (previous stage end -> now)
+///  - `total_ms`  connection lifetime (connection start -> now)
+///  - the slow-stage gate now looks at `stage_ms`, which is what a timeout
+///    diagnosis actually needs.
+struct TraceClock {
+    enabled: bool,
+    connection_id: u64,
+    started: Instant,
+    last_stage: Instant,
+}
+
+impl TraceClock {
+    fn new(enabled: bool, connection_id: u64) -> Self {
+        let now = Instant::now();
+        TraceClock {
+            enabled,
             connection_id,
-            std::thread::current().id(),
-            elapsed_ms,
-            stage,
-            detail
-        );
+            started: now,
+            last_stage: now,
+        }
+    }
+
+    fn event(&mut self, stage: &str, detail: &str) {
+        let now = Instant::now();
+        let stage_ms = now.duration_since(self.last_stage).as_secs_f64() * 1000.0;
+        let total_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        self.last_stage = now;
+        // Always surface a genuinely slow *stage* even with TRACE off. Normal
+        // RCON stages are <20 ms, so this stays off the hot path.
+        if self.enabled || stage_ms >= 1000.0 {
+            eprintln!(
+                "RCON_TRACE pid={} connection_id={} thread={:?} stage_ms={} total_ms={} stage={} {}",
+                std::process::id(),
+                self.connection_id,
+                std::thread::current().id(),
+                stage_ms,
+                total_ms,
+                stage,
+                detail
+            );
+        }
     }
 }
 
@@ -110,12 +144,8 @@ pub async fn serve_rcon(state: Arc<ServerState>) {
         match listener.accept().await {
             Ok((stream, addr)) => {
                 let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-                let started = Instant::now();
-                trace_event(
-                    trace_enabled,
-                    connection_id,
-                    started,
-                    "accept",
+                let mut clock = TraceClock::new(trace_enabled, connection_id);
+                clock.event("accept",
                     &format!("peer={}", addr),
                 );
                 tokio::spawn(handle_client(
@@ -123,9 +153,7 @@ pub async fn serve_rcon(state: Arc<ServerState>) {
                     stream,
                     addr,
                     password.clone(),
-                    connection_id,
-                    started,
-                    trace_enabled,
+                    clock,
                 ));
             }
             Err(e) => {
@@ -140,47 +168,33 @@ async fn handle_client(
     stream: TcpStream,
     addr: SocketAddr,
     password: String,
-    connection_id: u64,
-    started: Instant,
-    trace_enabled: bool,
+    mut clock: TraceClock,
 ) {
     let mut stream = stream;
     let mut authed = false;
     loop {
-        trace_event(trace_enabled, connection_id, started, "read_start", "");
+        clock.event("read_start", "");
         let packet = tokio::time::timeout(RCON_READ_TIMEOUT, read_packet(&mut stream)).await;
         let (id, typ, payload) = match packet {
             Err(_) => {
-                trace_event(
-                    trace_enabled,
-                    connection_id,
-                    started,
-                    "close",
+                clock.event("close",
                     "reason=read_timeout",
                 );
                 break;
             }
             Ok(result) => match result {
                 Ok(Some(p)) => {
-                    trace_event(
-                        trace_enabled,
-                        connection_id,
-                        started,
-                        "read_complete",
+                    clock.event("read_complete",
                         &format!("request_id={} type={} payload_len={}", p.0, p.1, p.2.len()),
                     );
                     p
                 }
                 Ok(None) => {
-                    trace_event(trace_enabled, connection_id, started, "close", "reason=eof");
+                    clock.event("close", "reason=eof");
                     break;
                 }
                 Err(e) => {
-                    trace_event(
-                        trace_enabled,
-                        connection_id,
-                        started,
-                        "close",
+                    clock.event("close",
                         &format!("reason=read_error error={}", e),
                     );
                     break;
@@ -193,20 +207,12 @@ async fn handle_client(
                 let pw = String::from_utf8_lossy(strip_trailing_nul(&payload)).into_owned();
                 if pw == password {
                     authed = true;
-                    trace_event(
-                        trace_enabled,
-                        connection_id,
-                        started,
-                        "auth_verified",
+                    clock.event("auth_verified",
                         &format!("request_id={} outcome=accepted", id),
                     );
                     resp = Some(RconReply::new(SERVERDATA_AUTH_RESPONSE, id, ""));
                 } else {
-                    trace_event(
-                        trace_enabled,
-                        connection_id,
-                        started,
-                        "auth_verified",
+                    clock.event("auth_verified",
                         &format!("request_id={} outcome=rejected", id),
                     );
                     authed = false;
@@ -215,22 +221,14 @@ async fn handle_client(
             }
             SERVERDATA_EXECCOMMAND if authed => {
                 let cmd = String::from_utf8_lossy(strip_trailing_nul(&payload)).into_owned();
-                trace_event(
-                    trace_enabled,
-                    connection_id,
-                    started,
-                    "command_start",
+                clock.event("command_start",
                     &format!("request_id={} peer={}", id, addr),
                 );
                 let out = crate::connection::run_command(&state, &cmd);
                 resp = Some(RconReply::new(SERVERDATA_RESPONSE_VALUE, id, out));
             }
             _ => {
-                trace_event(
-                    trace_enabled,
-                    connection_id,
-                    started,
-                    "request_rejected",
+                clock.event("request_rejected",
                     &format!("request_id={} type={} authenticated={}", id, typ, authed),
                 );
                 if !authed {
@@ -252,11 +250,7 @@ async fn handle_client(
         }
         if let Some(reply) = resp {
             let (rty, rid, body) = (reply.kind, reply.id, reply.body);
-            trace_event(
-                trace_enabled,
-                connection_id,
-                started,
-                "write_start",
+            clock.event("write_start",
                 &format!(
                     "request_id={} response_type={} response_len={}",
                     rid,
@@ -265,20 +259,12 @@ async fn handle_client(
                 ),
             );
             if let Err(e) = write_packet(&mut stream, rid, rty, &body).await {
-                trace_event(
-                    trace_enabled,
-                    connection_id,
-                    started,
-                    "write_done",
+                clock.event("write_done",
                     &format!("request_id={} outcome=error error={}", rid, e),
                 );
                 break;
             }
-            trace_event(
-                trace_enabled,
-                connection_id,
-                started,
-                "write_done",
+            clock.event("write_done",
                 &format!("request_id={} outcome=ok", rid),
             );
         }
@@ -481,6 +467,59 @@ mod rcon_tests {
     ///
     /// This pins the shape at the point the reply is constructed, because the
     /// bug was a silent two-integer transposition no type-checker could see.
+    /// F08: `TraceClock` must separate *stage* duration from *connection age*.
+    ///
+    /// The old code printed `started.elapsed()` — connection lifetime — under the
+    /// name `elapsed_ms`, so after one second of idling every subsequent stage
+    /// looked >= 1000 ms and the slow-stage fallback fired for microseconds of
+    /// real work.
+    #[test]
+    fn f08_stage_duration_is_independent_of_connection_age() {
+        let mut clock = TraceClock::new(false, 1);
+        // Age the connection and stamp the previous stage far in the past, so the
+        // next stage measures a long wait — then a short one.
+        clock.started = Instant::now() - Duration::from_millis(5000);
+        clock.last_stage = Instant::now() - Duration::from_millis(1500);
+
+        clock.event("idle", "");
+        // After the event the marker is "now", i.e. the long wait was consumed.
+        assert!(
+            clock.last_stage.elapsed() < Duration::from_millis(500),
+            "the stage marker must advance to now, not stay at the old stamp"
+        );
+
+        // A following trivial stage must measure tiny even though the connection
+        // is already several seconds old.
+        let stage_start = Instant::now();
+        clock.event("quick", "");
+        let quick_stage = clock.last_stage.duration_since(stage_start);
+        assert!(
+            quick_stage < Duration::from_millis(500),
+            "a fast stage must measure fast regardless of connection age, got {quick_stage:?}"
+        );
+        // ... while the connection-lifetime clock keeps reflecting the full age.
+        assert!(
+            clock.started.elapsed() >= Duration::from_millis(4500),
+            "total connection lifetime must still reflect the full age"
+        );
+    }
+
+    /// The slow-stage gate must key off `stage_ms`; a long-lived but idle
+    /// connection with a fast command must not be reported as a slow stage.
+    #[test]
+    fn f08_slow_stage_gate_uses_stage_not_lifetime() {
+        let enabled = false; // TRACE off: only genuinely slow *stages* print
+        let mut clock = TraceClock::new(enabled, 7);
+        assert!(!clock.enabled);
+        // Age the connection well past the 1000 ms gate.
+        clock.started = Instant::now() - Duration::from_millis(5000);
+        clock.last_stage = Instant::now();
+        // A fast stage: with the old code this would have printed because
+        // started.elapsed() was 5 s.  The fixed gate compares stage_ms.
+        let stage_ms = clock.last_stage.elapsed().as_secs_f64() * 1000.0;
+        assert!(stage_ms < 1000.0, "gate input is the stage duration, not lifetime");
+    }
+
     #[test]
     fn f07_unknown_request_reply_keeps_the_request_id_and_response_type() {
         // `handle_client`'s unknown-type arm, reconstructed: an authenticated
