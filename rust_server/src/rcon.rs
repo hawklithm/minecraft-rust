@@ -39,17 +39,56 @@ const SERVERDATA_AUTH_RESPONSE: i32 = 2;
 const MAX_RCON_PACKET_SIZE: usize = 64 * 1024;
 const RCON_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Why `serve_rcon` declined to start, mirroring `RconThread#create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupRefusal {
+    /// `rcon.password` is empty — vanilla logs "No rcon password set in
+    /// server.properties, rcon disabled!" and returns null.
+    NoPassword,
+    /// `rcon.port` parsed but is outside `1..=65535`.
+    InvalidPort(u32),
+}
+
+/// `RconThread#create`'s startup validation.
+///
+/// Vanilla refuses to open the listener at all in these cases; it never falls
+/// back to "anyone may authenticate with an empty password".
+pub fn startup_gate(port: &str, password: &str) -> Result<u16, StartupRefusal> {
+    let port: u32 = port.parse().unwrap_or(25575);
+    if !(1..=65535).contains(&port) {
+        return Err(StartupRefusal::InvalidPort(port));
+    }
+    if password.is_empty() {
+        return Err(StartupRefusal::NoPassword);
+    }
+    Ok(port as u16)
+}
+
 pub async fn serve_rcon(state: Arc<ServerState>) {
-    let port: u16 = state
+    let port = state
         .properties
         .get("rcon.port")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(25575);
+        .cloned()
+        .unwrap_or_default();
     let password = state
         .properties
         .get("rcon.password")
         .cloned()
         .unwrap_or_default();
+    let port = match startup_gate(&port, &password) {
+        Ok(port) => port,
+        Err(StartupRefusal::NoPassword) => {
+            eprintln!("No rcon password set in server.properties, rcon disabled!");
+            return;
+        }
+        Err(StartupRefusal::InvalidPort(port)) => {
+            eprintln!(
+                "Invalid rcon port {} found in server.properties, rcon disabled!",
+                port
+            );
+            return;
+        }
+    };
     let listener =
         TcpListener::bind((std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port)).await;
     if let Err(e) = listener {
@@ -375,5 +414,35 @@ mod rcon_tests {
         .concat();
         body[9] = 1;
         assert!(decode_packet_body(&body).is_err());
+    }
+
+    /// E393: `RconThread#create` refuses to start unless the port is in
+    /// `1..=65535` and the password is non-empty:
+    ///
+    /// ```java
+    /// if (0 >= port || 65535 < port) { LOGGER.warn("Invalid rcon port ..."); return null; }
+    /// String password = settings.rconPassword;
+    /// if (password.isEmpty()) { LOGGER.warn("No rcon password set ..."); return null; }
+    /// ```
+    ///
+    /// Without this gate an empty `rcon.password` left the listener bound and any
+    /// client that sent an empty password authenticated, which is strictly weaker
+    /// than vanilla.
+    #[test]
+    fn e393_rcon_refuses_to_start_without_a_password_or_valid_port() {
+        // Valid settings start.
+        assert!(startup_gate("25575", "hunter2").is_ok());
+
+        // No password: refused, exactly like vanilla's "rcon disabled!".
+        assert_eq!(startup_gate("25575", ""), Err(StartupRefusal::NoPassword));
+        // Ports outside 1..=65535 are refused.
+        assert_eq!(startup_gate("0", "hunter2"), Err(StartupRefusal::InvalidPort(0)));
+        assert_eq!(
+            startup_gate("65536", "hunter2"),
+            Err(StartupRefusal::InvalidPort(65536))
+        );
+        // A missing / unparsable `rcon.port` falls back to the 25575 default.
+        assert!(startup_gate("", "hunter2").is_ok());
+        assert!(startup_gate("not-a-port", "hunter2").is_ok());
     }
 }

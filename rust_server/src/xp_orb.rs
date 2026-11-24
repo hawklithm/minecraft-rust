@@ -692,6 +692,10 @@ impl BlockWorld {
                 .map(|_| lava_jitter_for_orb(self.seed, orb.id, orb.age));
             orb.tick_motion(eye, underwater, lava_jitter, &collision_box);
             if orb.age >= LIFETIME {
+                // `Entity#discard()`: the orb leaves the level in the same tick
+                // it expires. Leaving it in the map would re-queue CB 78 on
+                // every subsequent tick and keep the entity alive forever.
+                self.xp_orbs.remove(&id);
                 removed.push(id);
                 continue;
             }
@@ -1142,6 +1146,37 @@ mod tests {
         assert_eq!(kind.update_interval, 20, "positions sync every 20 ticks");
         assert_eq!(kind.client_tracking_range, 6);
         assert_eq!(tracking_range(), 96.0);
+    }
+
+    /// E391: `ExperienceOrb#tick` ends with `if (this.age >= 6000) discard();`.
+    /// The expiry branch must therefore drop the orb from the world, not only
+    /// queue a CB 78 removal: a leaked orb stays in `xp_orbs`, is re-queued for
+    /// removal on every later tick and keeps re-broadcasting CB 78 forever.
+    #[test]
+    fn expired_orb_is_removed_from_the_world() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        let mut orb = ExperienceOrb::new(95, (0.5, 64.25, 0.5), 3);
+        orb.age = LIFETIME;
+        world.xp_orbs.insert(orb.id, orb);
+
+        let outcome = world.tick_xp_orbs();
+        assert_eq!(outcome.removed, vec![95], "the expiry tick broadcasts CB 78");
+        assert!(
+            !world.xp_orbs.contains_key(&95),
+            "an expired orb must leave the world, not linger in xp_orbs"
+        );
+
+        // The next tick must be silent: nothing left to expire or broadcast.
+        let again = world.tick_xp_orbs();
+        assert!(
+            again.removed.is_empty(),
+            "an expired orb must not be re-removed every tick, got {:?}",
+            again.removed
+        );
+        assert!(
+            !world.xp_orbs.contains_key(&95),
+            "the expired orb must stay gone"
+        );
     }
 
     #[test]

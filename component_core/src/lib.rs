@@ -177,6 +177,21 @@ impl<'a> Cursor<'a> {
         if id > i32::MAX as u32 { return Err(Error::Invalid); }
         Ok(id) // holderRegistry is a raw registry ID, unlike direct-capable holder codecs.
     }
+
+    /// E395: `ByteBufCodecs.holder(registry, directCodec)` — used by
+    /// `ArmorTrim.STREAM_CODEC` via `TrimMaterial.STREAM_CODEC` and
+    /// `TrimPattern.STREAM_CODEC`.
+    ///
+    /// The wire form is `id + 1`, and `0` means "a direct (inline) holder
+    /// follows".  The inline form carries a full `TrimMaterial` (palette id +
+    /// description) or `TrimPattern` (asset id + description + decal), which
+    /// this bounded codec does not model, so a direct holder is refused rather
+    /// than misread as registry entry -1.
+    fn trim_holder(&mut self) -> Result<u32, Error> {
+        let id = self.varint()?;
+        if id == 0 { return Err(Error::Invalid); }
+        Ok(id - 1)
+    }
     fn effect_details(&mut self, depth: usize) -> Result<EffectDetails, Error> {
         if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
         Ok(EffectDetails { amplifier: self.varint()? as i32, duration: self.varint()? as i32,
@@ -327,7 +342,11 @@ impl<'a> Cursor<'a> {
                     let mut levels = BTreeMap::new();
                     for _ in 0..n { let holder = self.varint()?; let level = self.varint()?;
                         if holder > i32::MAX as u32 { return Err(Error::Invalid); }
-                        if level > i32::MAX as u32 { return Err(Error::Invalid); }
+                        // `ItemEnchantments`'s constructor throws unless
+                        // `0 <= level <= 255`, and the persistent codec here
+                        // enforces `1..=255`.  Accepting more on the wire would
+                        // store a value the save path then rejects.
+                        if !(1..=255).contains(&level) { return Err(Error::Invalid); }
                         if levels.insert(holder, level).is_some() { return Err(Error::Duplicate(id)); }
                     } Value::Enchantments(levels) },
                 POTION_CONTENTS => {
@@ -357,7 +376,7 @@ impl<'a> Cursor<'a> {
                     Value::Potion(PotionContents { potion, color, effects, name })
                 },
                 DYED_COLOR => Value::Color(self.i32()? as u32),
-                TRIM => Value::ArmorTrim(ArmorTrim { material: self.holder(id)?, pattern: self.holder(id)? }),
+                TRIM => Value::ArmorTrim(ArmorTrim { material: self.trim_holder()?, pattern: self.trim_holder()? }),
                 FIREWORK_EXPLOSION => {
                     let shape = self.varint()?;
                     let read_colors = |cursor: &mut Self| -> Result<Vec<u32>, Error> {
@@ -477,7 +496,12 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 if let Some(name) = &p.name { varint(out,name.len() as u32); out.extend(name.as_bytes()); }
             },
             Value::Color(color) => out.extend(color.to_be_bytes()),
-            Value::ArmorTrim(trim) => { varint(out, trim.material); varint(out, trim.pattern); },
+            Value::ArmorTrim(trim) => {
+                // `ByteBufCodecs.holder` writes `registryId + 1`; 0 is reserved
+                // for a direct holder, which this codec does not emit.
+                varint(out, trim.material + 1);
+                varint(out, trim.pattern + 1);
+            },
             Value::Food(food) => {
                 varint(out, food.nutrition as u32);
                 out.extend(food.saturation_bits.to_be_bytes());
@@ -522,11 +546,12 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &WireStack) {
 mod tests {
     use super::*;
     #[test]
-    fn trim_component_uses_the_two_raw_dynamic_holder_varints() {
-        // DataComponentPatch: added=1, removed=0, component=58, material=10,
-        // pattern=17. ArmorTrim.STREAM_CODEC is holder(trim_material) followed
-        // by holder(trim_pattern), with no discriminator or NBT framing.
-        let raw = [1, 0, 58, 10, 17];
+    fn trim_component_uses_the_two_dynamic_holder_varints() {
+        // DataComponentPatch: added=1, removed=0, component=58, then the two
+        // `ByteBufCodecs.holder` values.  Registry ids 10 and 17 are written as
+        // 11 and 18 because that codec encodes `id + 1` (0 = direct holder).
+        // See `e395_trim_wire_holders_are_written_as_registry_id_plus_one`.
+        let raw = [1, 0, 58, 11, 18];
         let patch = Cursor::new(&raw, 0).patch().unwrap();
         assert_eq!(patch.added_value(58), Some(&Value::ArmorTrim(ArmorTrim { material: 10, pattern: 17 })));
         let mut written = Vec::new(); write_patch(&mut written, &patch);
@@ -534,6 +559,165 @@ mod tests {
         let wire = WireStack { item: Some(1), count: 1, patch };
         let mut stack = Vec::new(); write_stack_checked(&mut stack, &wire, 2).unwrap();
         assert_eq!(&stack[2..], raw);
+    }
+
+    /// E395: `ArmorTrim.STREAM_CODEC` uses **`ByteBufCodecs.holder`**, not
+    /// `ByteBufCodecs.holderRegistry`, so each holder is written as `id + 1`
+    /// with `0` reserved for a *direct* (inline) holder.
+    ///
+    /// `ByteBufCodecs.java:801-831`:
+    ///
+    /// ```java
+    /// private static final int DIRECT_HOLDER_ID = 0;
+    /// public Holder<T> decode(RegistryFriendlyByteBuf input) {
+    ///     int id = VarInt.read(input);
+    ///     if (id == 0) return Holder.direct(directCodec.decode(input));
+    ///     return getRegistryOrThrow(input).byIdOrThrow(id - 1);
+    /// }
+    /// public void encode(RegistryFriendlyByteBuf output, Holder<T> holder) {
+    ///     case 1: VarInt.write(output, getRegistryOrThrow(output).getIdOrThrow(holder) + 1);
+    ///     case 2: VarInt.write(output, 0); directCodec.encode(output, holder.value());
+    /// }
+    /// ```
+    ///
+    /// `TrimMaterial.STREAM_CODEC` / `TrimPattern.STREAM_CODEC` are both
+    /// `ByteBufCodecs.holder(...)` (TrimMaterial.java:35, TrimPattern.java:45),
+    /// whereas `Potion.STREAM_CODEC` and `Enchantment.STREAM_CODEC` use
+    /// `holderRegistry` (raw ids).  The two are not interchangeable.
+    #[test]
+    fn e395_trim_wire_holders_are_written_as_registry_id_plus_one() {
+        // Registry ids 0..=n are written as 1..=n+1.
+        for (material, pattern) in [(0u32, 0u32), (3, 7), (10, 17), (10, 10)] {
+            let value = Value::ArmorTrim(ArmorTrim { material, pattern });
+            let mut patch = Patch::default();
+            patch.set(TRIM, value.clone());
+            let mut written = Vec::new();
+            write_patch(&mut written, &patch);
+            assert_eq!(
+                written,
+                vec![1, 0, TRIM as u8, (material + 1) as u8, (pattern + 1) as u8],
+                "trim {material}/{pattern} must encode as id+1 on the wire"
+            );
+
+            // And it must decode back to the same registry ids.
+            let decoded = Cursor::new(&written, 0).patch().unwrap();
+            assert_eq!(
+                decoded.added_value(TRIM),
+                Some(&value),
+                "trim {material}/{pattern} must decode back to its registry ids"
+            );
+        }
+
+        // `0` is the direct-holder discriminator.  The direct form carries the
+        // full inline value (palette id + description, etc.) which this bounded
+        // codec does not model, so it must be refused rather than silently read
+        // as registry entry -1.
+        let direct = [1u8, 0, TRIM as u8, 0, 1];
+        assert!(
+            Cursor::new(&direct, 0).patch().is_err(),
+            "a direct trim holder must be rejected, not decoded as registry id -1"
+        );
+
+        // Potion keeps the raw-id codec; the +1 rule must NOT leak into it.
+        // PotionContents: has-potion=true, potion id=5, no custom colour,
+        // no effects, no custom name.
+        let potion = [1u8, 0, POTION_CONTENTS as u8, 1, 5, 0, 0, 0];
+        let decoded = Cursor::new(&potion, 0).patch().unwrap();
+        match decoded.added_value(POTION_CONTENTS) {
+            Some(Value::Potion(contents)) => assert_eq!(contents.potion, Some(5)),
+            other => panic!("expected a potion at id 5, got {other:?}"),
+        }
+    }
+
+    /// E395: `ItemEnchantments` rejects a level outside `0..=255` in its
+    /// constructor, and the persistent codec already enforces `1..=255`.  The
+    /// **wire** codec only checked `<= i32::MAX`, so a client could send level
+    /// 300 and the server would accept a value its own save path then rejects —
+    /// an asymmetry that loses the component on the next save.
+    ///
+    /// `ItemEnchantments.java:39-52`:
+    ///
+    /// ```java
+    /// STREAM_CODEC = composite(ByteBufCodecs.map(..., Enchantment.STREAM_CODEC,
+    ///                                            ByteBufCodecs.VAR_INT), ...);
+    /// private ItemEnchantments(Object2IntOpenHashMap<Holder<Enchantment>> e) {
+    ///     for (entry : e) {
+    ///         int level = entry.getIntValue();
+    ///         if (level < 0 || level > 255)
+    ///             throw new IllegalArgumentException("Enchantment ... has invalid level " + level);
+    ///     }
+    /// }
+    /// ```
+    #[test]
+    fn e395_wire_enchantment_levels_are_bounded_like_the_persistent_codec() {
+        // Patch: added=1, removed=0, component=ENCHANTMENTS, count=1, id=0, level.
+        let encode = |level: u32| {
+            let mut out = vec![1u8, 0, ENCHANTMENTS as u8, 1, 0];
+            varint(&mut out, level);
+            out
+        };
+
+        // Levels 1..=255 decode.
+        for level in [1u32, 2, 100, 255] {
+            let raw = encode(level);
+            let patch = Cursor::new(&raw, 0)
+                .patch()
+                .unwrap_or_else(|e| panic!("level {level} must decode: {e:?}"));
+            match patch.added_value(ENCHANTMENTS) {
+                Some(Value::Enchantments(levels)) => {
+                    assert_eq!(levels.get(&0).copied(), Some(level));
+                }
+                other => panic!("expected enchantments, got {other:?}"),
+            }
+        }
+
+        // 256 and above are refused on the wire, matching the constructor and
+        // the persistent codec rather than silently storing an unsavable value.
+        for level in [256u32, 300, 1000, i32::MAX as u32] {
+            assert!(
+                Cursor::new(&encode(level), 0).patch().is_err(),
+                "enchantment level {level} must be rejected on the wire"
+            );
+        }
+
+        // 0 is also outside the persistent codec's 1..=255 range.
+        assert!(
+            Cursor::new(&encode(0), 0).patch().is_err(),
+            "enchantment level 0 must be rejected on the wire"
+        );
+    }
+
+    /// E395: the checked-output writer is a **second** TRIM encoder, so it must
+    /// agree with the main wire writer.  They had already drifted once (both
+    /// wrote raw ids, but only because both were wrong); this pins them together.
+    #[test]
+    fn e395_checked_output_agrees_with_the_trim_wire_writer() {
+        for (material, pattern) in [(0u32, 0u32), (3, 7), (10, 17)] {
+            let mut patch = Patch::default();
+            patch.set(
+                TRIM,
+                Value::ArmorTrim(ArmorTrim { material, pattern }),
+            );
+            let wire = WireStack {
+                item: Some(1),
+                count: 1,
+                patch,
+            };
+
+            let mut plain = Vec::new();
+            write_stack_checked(&mut plain, &wire, 2).unwrap();
+
+            // `checked_output` reports the same length it writes.
+            let expected_len = crate::checked_output::encoded_stack_len(&wire, 2).unwrap();
+            assert_eq!(plain.len(), expected_len);
+
+            // Both encoders must emit `id + 1`.
+            assert_eq!(
+                &plain[plain.len() - 2..],
+                &[(material + 1) as u8, (pattern + 1) as u8],
+                "checked output must encode trim {material}/{pattern} as id+1"
+            );
+        }
     }
 
     /// The persistent codec must be **symmetric about what it supports**: any id that

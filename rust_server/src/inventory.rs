@@ -38,6 +38,15 @@ pub const SELECTION_SIZE: usize = 9;
 pub const SLOT_OFFHAND: usize = 40;
 /// Slots the runtime keeps: 0..35 inventory + 40 offhand.
 pub const SLOT_COUNT: usize = 41;
+/// `Inventory#getFreeSlot` scans `this.items` only, and `items` is
+/// `NonNullList.withSize(36, ...)`.  So an *empty* slot can never be the
+/// offhand (40) or one of the four armour slots (36..39), even though those are
+/// reachable through `getItem` via `EQUIPMENT_SLOT_MAPPING`.
+pub const MAIN_SLOT_COUNT: usize = INVENTORY_SIZE;
+/// First armour slot: `EquipmentSlot.FEET.getIndex(36)` (`Inventory.java:40`).
+pub const SLOT_ARMOR_FIRST: usize = 36;
+/// Last armour slot: `EquipmentSlot.HEAD.getIndex(36)`.
+pub const SLOT_ARMOR_LAST: usize = 39;
 /// `InventoryMenu` slot count for container id 0 (0..45).
 pub const MENU_SLOTS: usize = 46;
 /// `Item.DEFAULT_MAX_STACK_SIZE`.
@@ -55,7 +64,12 @@ pub fn max_stack_size(item: u32) -> u32 {
 }
 /// `ItemEntity` pickup delay in ticks (`ItemEntity.java`: `pickupDelay = 10`).
 pub const DEFAULT_PICKUP_DELAY_TICKS: u32 = 10;
+/// `Entity#setDefaultPickUpDelay()` — `ItemEntity#DEFAULT_PICKUP_DELAY` is 10.
 pub const INFINITE_PICKUP_DELAY_TICKS: u32 = 32_767;
+/// `LivingEntity#createItemStackToDrop` calls `entity.setPickUpDelay(40)`, so a
+/// player-dropped item (death drop, thrown item, menu remainder) waits 40 ticks
+/// rather than the 10-tick default.
+pub const PLAYER_DROP_PICKUP_DELAY_TICKS: u32 = 40;
 pub const ITEM_ENTITY_LIFETIME_TICKS: u32 = 6_000;
 /// Kept for existing probe/test callers; this is the spawnAtLocation default.
 pub const PICKUP_DELAY_TICKS: u32 = DEFAULT_PICKUP_DELAY_TICKS;
@@ -473,78 +487,128 @@ impl PlayerInventory {
         true
     }
 
-    /// `Inventory#add` (`addResource`): merge into matching stacks first (in
-    /// slot order, hotbar first), then fill empty slots. Returns the count that
-    /// did not fit.
-    pub fn add(&mut self, item: u32, mut count: u32) -> u32 {
-        let max_stack = max_stack_size(item);
-        for i in 0..self.slots.len() {
-            if count == 0 {
-                break;
-            }
-            let s = &mut self.slots[i];
-            if s.same_item(&Stack::of(item,1))
-                && s.count < max_stack
-            {
-                let space = max_stack - s.count;
-                let moved = space.min(count);
-                s.count += moved;
-                count -= moved;
-                self.dirty = true;
-            }
-        }
-        for i in 0..self.slots.len() {
-            if count == 0 {
-                break;
-            }
-            // Armor/body slots (36..39) are not modelled; the runtime only ever
-            // holds 0..35 + 40, so a plain scan is already narrow enough.
-            if self.slots[i].is_empty() {
-                let moved = max_stack.min(count);
-                self.slots[i] = Stack::of(item, moved);
-                count -= moved;
-                self.dirty = true;
-            }
-        }
-        count
+    /// Merge order for a partial insert — exactly `getSlotWithRemainingSpace`:
+    /// the selected hotbar slot first, then the offhand (40), then `items`
+    /// (0..35).  The four armour slots are **never** a merge target.
+    ///
+    /// Native re-tests the selected slot in the `0..items.size()` loop; that is
+    /// a no-op there because it is already full, but here the list is also used
+    /// by `space_for`, where a duplicate would double-count the free space.
+    fn merge_order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(MAIN_SLOT_COUNT + 1);
+        order.push(self.selected);
+        order.push(SLOT_OFFHAND);
+        order.extend((0..MAIN_SLOT_COUNT).filter(|slot| *slot != self.selected));
+        order
     }
 
-    /// Insert an authoritative stack without merging stacks that differ in
-    /// modeled components. Unlike `add(item, count)`, this preserves component
-    /// values when a menu returns an item to the player.
-    pub fn add_stack(&mut self, stack: Stack) -> u32 {
-        let Some(_) = stack.item.filter(|_| !stack.is_empty()) else {
-            return 0;
-        };
-        let max_stack = stack.max_stack_size();
-        let mut left = stack.count;
-        for slot in &mut self.slots {
+    /// `Inventory#add` (`addResource`): merge into matching stacks first (in
+    /// `getSlotWithRemainingSpace` order), then fill empty slots. Returns the
+    /// count that did not fit.
+    ///
+    /// The empty-slot pass must stay inside `items` (`0..35`): `getFreeSlot`
+    /// scans `this.items` only, so armour (36..39) and the offhand (40) are
+    /// never auto-filled.  Scanning all 41 slots used to let a plain item land
+    /// in `FurnaceFuelSlot`-style equipment slots that refuse it on a manual
+    /// click.
+    pub fn add(&mut self, item: u32, count: u32) -> u32 {
+        let max_stack = max_stack_size(item);
+        let probe = Stack::of(item, 1);
+        let mut left = count;
+        for slot in self.merge_order() {
             if left == 0 {
                 break;
             }
-            if slot.same_item(&stack)
-                && slot.count < max_stack
-            {
-                let moved = (max_stack - slot.count).min(left);
-                slot.count += moved;
+            let s = &mut self.slots[slot];
+            // `hasRemainingSpaceForItem`: same item *and* components, stackable,
+            // and not yet at the cap.
+            if s.same_item(&probe) && s.is_stackable() && s.count < max_stack {
+                let moved = (max_stack - s.count).min(left);
+                s.count += moved;
                 left -= moved;
                 self.dirty = true;
             }
         }
-        for slot in &mut self.slots {
+        for slot in 0..MAIN_SLOT_COUNT {
             if left == 0 {
                 break;
             }
-            if slot.is_empty() {
+            if self.slots[slot].is_empty() {
                 let moved = max_stack.min(left);
-                let mut inserted = stack.clone();
-                inserted.count = moved;
-                *slot = inserted;
+                self.slots[slot] = Stack::of(item, moved);
                 left -= moved;
                 self.dirty = true;
             }
         }
         left
+    }
+
+    /// Insert an authoritative stack without merging stacks that differ in
+    /// modeled components. Unlike `add(item, count)`, this preserves component
+    /// values when a menu returns an item to the player.
+    ///
+    /// Mirrors `Inventory#add(ItemStack)`: a damaged (non-stackable) stack skips
+    /// the merge pass entirely and takes the first free slot, then the whole
+    /// stack is moved with its components intact.
+    pub fn add_stack(&mut self, stack: Stack) -> u32 {
+        if stack.is_empty() {
+            return 0;
+        }
+        let max_stack = stack.max_stack_size();
+        let mut left = stack.count;
+        if stack.is_stackable() {
+            for slot in self.merge_order() {
+                if left == 0 {
+                    break;
+                }
+                let s = &mut self.slots[slot];
+                if s.same_item(&stack) && s.is_stackable() && s.count < max_stack {
+                    let moved = (max_stack - s.count).min(left);
+                    s.count += moved;
+                    left -= moved;
+                    self.dirty = true;
+                }
+            }
+        }
+        for slot in 0..MAIN_SLOT_COUNT {
+            if left == 0 {
+                break;
+            }
+            if self.slots[slot].is_empty() {
+                let moved = max_stack.min(left);
+                let mut inserted = stack.clone();
+                inserted.count = moved;
+                self.slots[slot] = inserted;
+                left -= moved;
+                self.dirty = true;
+            }
+        }
+        left
+    }
+
+    /// How many items of `stack` this inventory could still accept, without
+    /// mutating anything.  Used to refuse a grant that would otherwise be
+    /// silently truncated (`add`/`add_stack` return the remainder, and a caller
+    /// that ignores it destroys the difference).
+    pub fn space_for(&self, stack: &Stack) -> u32 {
+        if stack.is_empty() {
+            return 0;
+        }
+        let max_stack = stack.max_stack_size();
+        let mut space = 0u32;
+        if stack.is_stackable() {
+            for slot in self.merge_order() {
+                let s = &self.slots[slot];
+                if s.same_item(stack) && s.is_stackable() && s.count < max_stack {
+                    space += max_stack - s.count;
+                }
+            }
+        }
+        space += (0..MAIN_SLOT_COUNT)
+            .filter(|slot| self.slots[*slot].is_empty())
+            .count() as u32
+            * max_stack;
+        space
     }
 
     /// Overwrite a slot (`Inventory#setItem`) — the container-window path.
@@ -680,6 +744,15 @@ impl DroppedItem {
         } else {
             40
         }
+    }
+
+    /// `new ItemEntity(level, x, y, z, stack)` seeds a random horizontal scatter:
+    /// `(random*0.2 - 0.1, 0.2, random*0.2 - 0.1)`.  Callers pass the three
+    /// uniforms explicitly so the result stays deterministic and testable.
+    pub fn apply_spawn_scatter(&mut self, rand_x: f64, rand_z: f64) {
+        self.vx = rand_x * 0.2 - 0.1;
+        self.vz = rand_z * 0.2 - 0.1;
+        self.vy = 0.2;
     }
 }
 
@@ -822,6 +895,228 @@ mod tests {
                 "id {id} must survive the server component-NBT round trip"
             );
         }
+    }
+
+    /// E393: TRIM (component 58) must round-trip through the server component-NBT
+    /// helpers **with a real registry context**.
+    ///
+    /// `e309_dyed_color_trim_and_firework_survive_server_component_nbt` deliberately
+    /// excludes TRIM because `ArmorTrim` carries dynamic-registry holder ids: with
+    /// the empty `RegistryContext::default()` the codec fails closed with
+    /// `UnknownReference`.  That is correct behaviour but it leaves the actual
+    /// trim round trip unproven, so this test builds the registry the way the
+    /// native configuration phase does (`observe_registry_data`) and then
+    /// checks the real path.
+    ///
+    /// Registry contents are the 26.3 bootstrap order from
+    /// `work/jadx-out/sources/net/minecraft/world/item/equipment/trim/TrimMaterials.java`
+    /// (11 materials) and `TrimPatterns.java` (18 patterns).
+    #[test]
+    fn e393_armor_trim_round_trips_with_a_real_registry_context() {
+        use component_core::component_ids::TRIM;
+        use component_core::{ArmorTrim, Patch, Value};
+
+        const MATERIALS: [&str; 11] = [
+            "quartz", "iron", "netherite", "redstone", "copper", "gold", "emerald", "diamond",
+            "lapis", "amethyst", "resin",
+        ];
+        const PATTERNS: [&str; 18] = [
+            "sentry", "dune", "coast", "wild", "ward", "eye", "vex", "tide", "snout", "rib",
+            "spire", "wayfinder", "shaper", "silence", "raiser", "host", "flow", "bolt",
+        ];
+
+        // `RegistryData` payload: identifier, varint count, then per entry an
+        // identifier and a boolean "has data" byte.
+        fn varint(out: &mut Vec<u8>, mut value: u32) {
+            loop {
+                if value & !0x7F == 0 {
+                    out.push(value as u8);
+                    return;
+                }
+                out.push((value as u8 & 0x7F) | 0x80);
+                value >>= 7;
+            }
+        }
+        fn registry_payload(registry: &str, names: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            varint(&mut out, registry.len() as u32);
+            out.extend_from_slice(registry.as_bytes());
+            varint(&mut out, names.len() as u32);
+            for name in names {
+                varint(&mut out, name.len() as u32);
+                out.extend_from_slice(name.as_bytes());
+                out.push(0); // no element data
+            }
+            out
+        }
+
+        let mut ctx = component_core::registry_context::RegistryContext::default();
+        ctx.observe_registry_data(&registry_payload("minecraft:trim_material", &MATERIALS))
+            .expect("trim_material registry must load");
+        ctx.observe_registry_data(&registry_payload("minecraft:trim_pattern", &PATTERNS))
+            .expect("trim_pattern registry must load");
+
+        // Every (material, pattern) pair must survive encode -> decode.
+        for (material, material_name) in MATERIALS.iter().enumerate() {
+            for (pattern, pattern_name) in PATTERNS.iter().enumerate() {
+                let value = Value::ArmorTrim(ArmorTrim {
+                    material: material as u32,
+                    pattern: pattern as u32,
+                });
+                let mut patch = Patch::default();
+                patch.set(TRIM, value);
+
+                let mut stack = Stack::of(1, 1);
+                stack.patch = Some(std::sync::Arc::new(patch));
+
+                let nbt = super::components_to_nbt(&stack, &ctx)
+                    .unwrap_or_else(|e| {
+                        panic!("trim {material_name}/{pattern_name} must encode: {e}")
+                    })
+                    .unwrap_or_else(|| panic!("trim {material_name}/{pattern_name} produced no NBT"));
+
+                let mut decoded = Stack::of(1, 1);
+                super::apply_components_nbt(&mut decoded, &nbt, &ctx).unwrap_or_else(|e| {
+                    panic!("trim {material_name}/{pattern_name} must load back: {e}")
+                });
+                assert_eq!(
+                    decoded, stack,
+                    "trim {material_name}/{pattern_name} must survive the round trip"
+                );
+            }
+        }
+    }
+
+    /// E393: the encoded component NBT must carry the **correct** holder names,
+    /// not merely be self-consistent.  A round trip alone would still pass if the
+    /// encoder and decoder shared the same off-by-one mapping, so this pins the
+    /// wire-level names against the 26.3 bootstrap order.
+    #[test]
+    fn e393_armor_trim_encodes_the_native_holder_names() {
+        use component_core::component_ids::TRIM;
+        use component_core::{ArmorTrim, Patch, Value};
+
+        const MATERIALS: [&str; 11] = [
+            "quartz", "iron", "netherite", "redstone", "copper", "gold", "emerald", "diamond",
+            "lapis", "amethyst", "resin",
+        ];
+        const PATTERNS: [&str; 18] = [
+            "sentry", "dune", "coast", "wild", "ward", "eye", "vex", "tide", "snout", "rib",
+            "spire", "wayfinder", "shaper", "silence", "raiser", "host", "flow", "bolt",
+        ];
+
+        fn varint(out: &mut Vec<u8>, mut value: u32) {
+            loop {
+                if value & !0x7F == 0 {
+                    out.push(value as u8);
+                    return;
+                }
+                out.push((value as u8 & 0x7F) | 0x80);
+                value >>= 7;
+            }
+        }
+        fn registry_payload(registry: &str, names: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            varint(&mut out, registry.len() as u32);
+            out.extend_from_slice(registry.as_bytes());
+            varint(&mut out, names.len() as u32);
+            for name in names {
+                varint(&mut out, name.len() as u32);
+                out.extend_from_slice(name.as_bytes());
+                out.push(0);
+            }
+            out
+        }
+
+        let mut ctx = component_core::registry_context::RegistryContext::default();
+        ctx.observe_registry_data(&registry_payload("minecraft:trim_material", &MATERIALS))
+            .expect("trim_material registry");
+        ctx.observe_registry_data(&registry_payload("minecraft:trim_pattern", &PATTERNS))
+            .expect("trim_pattern registry");
+
+        // One probe per entry proves the whole index->name mapping, not just 0..n.
+        for (index, expected) in MATERIALS.iter().enumerate() {
+            let mut patch = Patch::default();
+            patch.set(
+                TRIM,
+                Value::ArmorTrim(ArmorTrim {
+                    material: index as u32,
+                    pattern: 0,
+                }),
+            );
+            let mut stack = Stack::of(1, 1);
+            stack.patch = Some(std::sync::Arc::new(patch));
+            let nbt = super::components_to_nbt(&stack, &ctx)
+                .expect("encode")
+                .expect("some NBT");
+            let text = format!("{nbt:?}");
+            assert!(
+                text.contains(&format!("minecraft:{expected}")),
+                "material {index} must encode as minecraft:{expected}, got {text}"
+            );
+        }
+        for (index, expected) in PATTERNS.iter().enumerate() {
+            let mut patch = Patch::default();
+            patch.set(
+                TRIM,
+                Value::ArmorTrim(ArmorTrim {
+                    material: 0,
+                    pattern: index as u32,
+                }),
+            );
+            let mut stack = Stack::of(1, 1);
+            stack.patch = Some(std::sync::Arc::new(patch));
+            let nbt = super::components_to_nbt(&stack, &ctx)
+                .expect("encode")
+                .expect("some NBT");
+            let text = format!("{nbt:?}");
+            assert!(
+                text.contains(&format!("minecraft:{expected}")),
+                "pattern {index} must encode as minecraft:{expected}, got {text}"
+            );
+        }
+
+        // An out-of-range holder id must be refused, never clamped or wrapped.
+        let mut patch = Patch::default();
+        patch.set(
+            TRIM,
+            Value::ArmorTrim(ArmorTrim {
+                material: MATERIALS.len() as u32,
+                pattern: 0,
+            }),
+        );
+        let mut stack = Stack::of(1, 1);
+        stack.patch = Some(std::sync::Arc::new(patch));
+        assert!(
+            super::components_to_nbt(&stack, &ctx).is_err(),
+            "an out-of-range trim material id must not encode"
+        );
+    }
+
+    /// E393: the trim round trip must fail closed rather than invent an id when
+    /// the registry is absent or the holder id is out of range.
+    #[test]
+    fn e393_armor_trim_fails_closed_without_a_registry() {        use component_core::component_ids::TRIM;
+        use component_core::{ArmorTrim, Patch, Value};
+
+        let ctx = component_core::registry_context::RegistryContext::default();
+        let mut patch = Patch::default();
+        patch.set(
+            TRIM,
+            Value::ArmorTrim(ArmorTrim {
+                material: 3,
+                pattern: 7,
+            }),
+        );
+        let mut stack = Stack::of(1, 1);
+        stack.patch = Some(std::sync::Arc::new(patch));
+
+        // With no trim registries the encoder cannot name the holders, so it must
+        // refuse instead of writing a bogus name.
+        assert!(
+            super::components_to_nbt(&stack, &ctx).is_err(),
+            "TRIM must not encode without trim_material/trim_pattern registries"
+        );
     }
 
     fn e248_stack(row:&serde_json::Value)->Stack {
@@ -1245,10 +1540,18 @@ mod tests {
     #[test]
     fn adding_more_than_the_inventory_holds_returns_the_remainder() {
         let mut inv = PlayerInventory::new();
-        let capacity = SLOT_COUNT as u32 * DEFAULT_MAX_STACK_SIZE;
+        // F04: the auto-insert capacity is `items.size()` = 36 slots, not the
+        // 41-slot runtime array.  The four armour slots and the offhand are
+        // reachable through `getItem` but are never *filled* by `add`.
+        let capacity = MAIN_SLOT_COUNT as u32 * DEFAULT_MAX_STACK_SIZE;
         assert_eq!(inv.add(1, capacity), 0);
         assert_eq!(inv.add(1, 7), 7);
         assert_eq!(inv.total_items(), capacity);
+        assert_eq!(inv.add(1, 1), 1, "a full backpack accepts nothing more");
+        for slot in SLOT_ARMOR_FIRST..=SLOT_ARMOR_LAST {
+            assert!(inv.slot(slot).is_empty(), "armour slot {slot} untouched");
+        }
+        assert!(inv.slot(SLOT_OFFHAND).is_empty(), "offhand untouched");
     }
 
     #[test]
@@ -1258,6 +1561,125 @@ mod tests {
         assert_eq!(inv.selected(), 8);
         assert!(!inv.set_selected(9));
         assert_eq!(inv.selected(), 8);
+    }
+
+    /// F04: auto-insert must never land in the armour slots.
+    ///
+    /// `Inventory#getFreeSlot` scans `this.items`, and `items` is
+    /// `NonNullList.withSize(36, ...)`, so slots 36..39 (armour) and 40
+    /// (offhand) are not auto-fill targets.  A plain item used to be inserted
+    /// into an empty armour slot, where the same item is refused on a manual
+    /// click (`ArmorSlot#mayPlace`).
+    #[test]
+    fn f04_auto_insert_never_fills_an_armor_slot() {
+        let mut inv = PlayerInventory::new();
+        // Empty the whole main inventory but leave the four armour slots free.
+        for slot in 0..MAIN_SLOT_COUNT {
+            inv.set_slot(slot, Stack::of(1, 64));
+        }
+        assert!(inv.slot(SLOT_ARMOR_FIRST).is_empty());
+
+        // Full backpack: add() must refuse, not spill into armour.
+        let leftover = inv.add(2, 10);
+        assert_eq!(leftover, 10, "a full backpack must refuse, not use armour");
+        for slot in SLOT_ARMOR_FIRST..=SLOT_ARMOR_LAST {
+            assert!(
+                inv.slot(slot).is_empty(),
+                "armour slot {slot} must stay empty"
+            );
+        }
+        assert!(inv.slot(SLOT_OFFHAND).is_empty(), "offhand is not auto-filled");
+
+        // Same for the authoritative-stack path.
+        let leftover = inv.add_stack(Stack::of(2, 5));
+        assert_eq!(leftover, 5);
+        assert!(inv.slot(SLOT_ARMOR_FIRST).is_empty());
+    }
+
+    /// F04: an equipped armour stack must survive an unrelated `add`.
+    ///
+    /// The old code scanned all 41 slots for a matching stack, so adding a
+    /// helmet could merge into the *worn* helmet and then report a smaller
+    /// remainder, silently moving equipment into the backpack accounting.
+    #[test]
+    fn f04_auto_insert_does_not_merge_into_worn_armor() {
+        let id = |name: &str| crate::items::item_registry().id_of(name).unwrap() as u32;
+        let helmet = id("diamond_helmet");
+        let mut inv = PlayerInventory::new();
+        // A worn helmet at full-ish durability is a single non-stackable stack.
+        inv.set_slot(SLOT_ARMOR_LAST, Stack::of(helmet, 1));
+        let before = inv.slot(SLOT_ARMOR_LAST);
+
+        let leftover = inv.add(helmet, 1);
+        assert_eq!(leftover, 0, "the spare helmet fits in the backpack");
+        assert_eq!(
+            inv.slot(SLOT_ARMOR_LAST),
+            before,
+            "the worn helmet must not be touched"
+        );
+        assert_eq!(inv.slot(0), Stack::of(helmet, 1), "it went to slot 0");
+    }
+
+    /// F04: `getSlotWithRemainingSpace` order is selected -> 40 -> 0..35.
+    #[test]
+    fn f04_merge_order_is_selected_then_offhand_then_backpack() {
+        let mut inv = PlayerInventory::new();
+        inv.set_selected(3);
+        inv.set_slot(3, Stack::of(5, 60));
+        inv.set_slot(SLOT_OFFHAND, Stack::of(5, 60));
+        inv.set_slot(0, Stack::of(5, 60));
+
+        // 4 spare units: selected grabs them first, then offhand, then slot 0.
+        assert_eq!(inv.add(5, 4), 0);
+        assert_eq!(inv.slot(3).count, 64, "selected slot is the first target");
+        assert_eq!(inv.slot(SLOT_OFFHAND).count, 60);
+        assert_eq!(inv.slot(0).count, 60);
+
+        assert_eq!(inv.add(5, 8), 0);
+        assert_eq!(inv.slot(3).count, 64);
+        assert_eq!(inv.slot(SLOT_OFFHAND).count, 64, "offhand is second");
+        assert_eq!(inv.slot(0).count, 64, "then the backpack");
+    }
+
+    /// F04 conservation: `space_for` must never over-report, or a caller that
+    /// trusts it will destroy the difference.
+    #[test]
+    fn f04_space_for_matches_what_add_actually_accepts() {
+        let mut inv = PlayerInventory::new();
+        inv.set_slot(0, Stack::of(5, 60));
+        inv.set_slot(SLOT_OFFHAND, Stack::of(5, 63));
+        inv.set_slot(SLOT_ARMOR_LAST, Stack::of(5, 1)); // worn, not a target
+
+        let probe = Stack::of(5, 1);
+        let predicted = inv.space_for(&probe);
+        let mut copy = inv.clone();
+        let leftover = copy.add(5, predicted);
+        assert_eq!(leftover, 0, "space_for must not under-report");
+        // And it must not over-report either: one more unit has nowhere to go.
+        let mut copy2 = inv.clone();
+        assert_eq!(
+            copy2.add(5, predicted + 1),
+            1,
+            "space_for must not over-report"
+        );
+        assert_eq!(inv.slot(SLOT_ARMOR_LAST).count, 1, "armour untouched");
+    }
+
+    /// F04: `take_from_inventory` must consume the stack's own components
+    /// instead of rebuilding a bare `Stack::of`.
+    #[test]
+    fn f04_take_from_inventory_preserves_the_component_patch() {
+        let id = |name: &str| crate::items::item_registry().id_of(name).unwrap() as u32;
+        let sword = id("diamond_sword");
+        let mut inv = PlayerInventory::new();
+        inv.set_slot(0, Stack::damaged(sword, 1, 37));
+        // A second, pristine sword in slot 1.
+        inv.set_slot(1, Stack::of(sword, 1));
+
+        crate::block_interaction::take_from_inventory_for_test(&mut inv, sword, 1);
+        // Slot 0 was consumed; slot 1 is untouched and still pristine.
+        assert!(inv.slot(0).is_empty() || inv.slot(0).raw_damage() == 0);
+        assert_eq!(inv.slot(1).raw_damage(), 0);
     }
 
     #[test]

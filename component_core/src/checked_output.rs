@@ -113,7 +113,13 @@ impl Size {
                 Ok(())
             }
             (DYED_COLOR, Value::Color(_)) => self.add(4),
-            (TRIM, Value::ArmorTrim(value)) => { self.varint(value.material)?; self.varint(value.pattern) },
+            // E395: `ArmorTrim.STREAM_CODEC` uses `ByteBufCodecs.holder`, which
+            // writes `registryId + 1` (0 = direct holder).  Must match
+            // `lib.rs::trim_holder` / the `Value::ArmorTrim` writer.
+            (TRIM, Value::ArmorTrim(value)) => {
+                self.varint(value.material.checked_add(1).ok_or(Error::Limit)?)?;
+                self.varint(value.pattern.checked_add(1).ok_or(Error::Limit)?)
+            }
             (FIREWORK_EXPLOSION, Value::Firework(value)) => {
                 if value.colors.len() > 256 || value.fade_colors.len() > 256 { return Err(Error::Limit); }
                 self.varint(value.shape)?;

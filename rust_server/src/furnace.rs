@@ -431,6 +431,14 @@ pub fn furnaces_to_nbt_with_context(entries:&[(FurnaceKey,FurnaceRuntime)],conte
                 recipes.put_int(id, *count as i32);
             }
             c.put_compound("RecipesUsed", recipes);
+            // Pre-R04.2d sidecar migration: `furnaces_from_nbt_with_context`
+            // reads an aggregated `Experience` float and keeps it in
+            // `legacy_experience` until a player takes the result. The writer
+            // must round-trip it, otherwise any autosave between load and take
+            // silently destroys the old furnace's stored experience.
+            if rt.legacy_experience > 0.0 {
+                c.put_float("Experience", rt.legacy_experience);
+            }
             Ok(Tag::Compound(c))
         })
         .collect::<Result<Vec<_>,String>>()?;
@@ -800,6 +808,36 @@ mod tests {
         let crate::nbt::Tag::Compound(c) = &list[0] else { panic!("compound") };
         let used = c.get_compound("RecipesUsed").expect("RecipesUsed compound");
         assert_eq!(used.get_int(recipe.id), Some(2));
+    }
+
+    #[test]
+    fn r042d_legacy_experience_survives_sidecar_resave() {
+        use crate::nbt::{Compound, Tag};
+
+        // A pre-R04.2d world stored one aggregate XP value on the furnace.
+        // Loading it is already supported; it must remain available if any
+        // later autosave happens before a player takes the result.
+        let mut old_furnace = Compound::new();
+        old_furnace.put_byte("Dim", 0);
+        old_furnace.put_int("X", 4);
+        old_furnace.put_int("Y", 64);
+        old_furnace.put_int("Z", 4);
+        old_furnace.put_string("Id", "minecraft:furnace");
+        old_furnace.put_list("Items", Vec::new());
+        old_furnace.put_float("Experience", 1.75);
+        let mut old_world = Compound::new();
+        old_world.put_list("Furnaces", vec![Tag::Compound(old_furnace)]);
+
+        let loaded = furnaces_from_nbt(&old_world);
+        assert_eq!(loaded[0].1.legacy_experience, 1.75);
+
+        let after_autosave = furnaces_to_nbt(&loaded);
+        let after_restart = furnaces_from_nbt(&after_autosave);
+        assert_eq!(
+            after_restart[0].1.legacy_experience,
+            1.75,
+            "a save before result take must not discard legacy XP"
+        );
     }
 
     #[test]

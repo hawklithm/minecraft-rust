@@ -7290,12 +7290,35 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             if w.inventories.is_empty() {
                 return "No player is online".into();
             }
+            // `GiveCommand#giveItem` (`:59-67`): when `add` cannot take the
+            // whole stack, the remainder is spawned at the player
+            // (`createItemStackToDrop(...).setNoPickUpDelay()`), never lost.
+            let keys: Vec<u64> = w.inventories.keys().copied().collect();
             let mut leftover = 0;
             let mut n = 0;
-            for inv in w.inventories.values_mut() {
-                leftover = inv.add(item_id as u32, count);
+            for key in keys {
+                let (left, at) = {
+                    let inv = w.inventories.get_mut(&key).unwrap();
+                    let left = inv.add(item_id as u32, count);
+                    inv.bump_state();
+                    (left, w.players.get(&key).copied())
+                };
+                if left > 0 {
+                    if let Some(at) = at {
+                        let overflow = crate::inventory::Stack::of(item_id as u32, left);
+                        if let Some(id) = w.drop_from_player(key, overflow, false, false) {
+                            if let Some(item) = w.dropped_items.get_mut(&id) {
+                                // `ItemEntity#setNoPickUpDelay`.
+                                item.pickup_delay = 0;
+                            }
+                        } else {
+                            w.spawn_scattered_drop(at, crate::inventory::Stack::of(item_id as u32, left));
+                        }
+                    } else {
+                        leftover = left;
+                    }
+                }
                 n += 1;
-                inv.bump_state();
             }
             if leftover > 0 {
                 format!("Gave {} x{} to {} player(s), {} did not fit", name, count - leftover, n, leftover)

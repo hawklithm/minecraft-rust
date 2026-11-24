@@ -631,6 +631,19 @@ pub fn item_entity_type_id() -> u32 {
     })
 }
 
+/// `EntityTypes.ITEM.getHeight()` — the 26.3 item entity is 0.25 x 0.25.
+pub fn item_entity_height() -> f64 {
+    f64::from(
+        crate::entity_types::ENTITY_TYPES
+            .by_id(item_entity_type_id() as usize)
+            .map(|kind| kind.height)
+            .unwrap_or(0.25),
+    )
+}
+
+/// `Player#getEyeHeight()` for a standing, non-sneaking, non-swimming player.
+pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
+
 /// Resolve an item registry id by
 /// path (for tests and the connection layer).
 pub fn item_id_of(name: &str) -> Option<usize> {
@@ -1805,18 +1818,10 @@ impl BlockWorld {
             }
         }
         for (fkey, stack) in remainders {
-            let Some(item) = stack.item else { continue };
-            let at = (
-                fkey.pos.0 as f64 + 0.5,
-                fkey.pos.1 as f64 + 0.5,
-                fkey.pos.2 as f64 + 0.5,
-            );
-            let id = self.take_entity_id();
-            self.dropped_items.insert(
-                id,
-                crate::inventory::DroppedItem::from_stack(id, at, stack),
-            );
-            self.pending_item_spawns.push(id);
+            let Some(_item) = stack.item else { continue };
+            // `AbstractFurnaceBlockEntity#consumeFuel` drops the empty bucket
+            // through `Block.popResource` at the block entity's position.
+            self.pop_resource(fkey.pos, stack);
         }
         for (fkey, before, after) in changes {
             // CB 20 is pushed per open view by `sync_furnace_data` (which uses
@@ -2442,19 +2447,16 @@ impl BlockWorld {
             inv.dirty = true;
         }
         let mut dropped = Vec::with_capacity(stacks.len());
-        for (index, (_, stack)) in stacks.into_iter().enumerate() {
-            let id = self.take_entity_id();
-            // Spread the drops slightly so they do not stack on one point
-            // (vanilla uses a random impulse; a fixed sequence keeps probes
-            // deterministic).
-            let offset = 0.25 * (index as f64 % 4.0) - 0.375;
-            let Some(item) = stack.item else { continue };
-            let drop_pos = (pos.0 + offset, pos.1 + 0.25, pos.2 - offset);
-            self.dropped_items.insert(
-                id,
-                crate::inventory::DroppedItem::from_stack(id, drop_pos, stack),
-            );
-            dropped.push((id, drop_pos.0, drop_pos.1, drop_pos.2));
+        for (_, stack) in stacks.into_iter() {
+            // E392: `Inventory#dropAll` calls
+            // `createItemStackToDrop(itemStack, true, false)` — the `randomly`
+            // variant: a random horizontal impulse of up to 0.5 and a fixed
+            // 0.2 upward, at `getEyeY() - 0.3` with a 40-tick pickup delay.
+            let Some(id) = self.drop_from_player(key, stack, true, false) else {
+                continue;
+            };
+            let at = self.dropped_items[&id].pos;
+            dropped.push((id, at.0, at.1, at.2));
         }
         dropped
     }
@@ -2627,11 +2629,10 @@ impl BlockWorld {
         self.merchant_slots.insert(villager, slots);
         // The result goes straight to the player inventory (vanilla puts it on
         // the cursor and the client drops it into the inventory afterwards).
-        {
-            let inv = self.join_inventory(player_key);
-            inv.add(offer.result.0, offer.result.1);
-            inv.dirty = true;
-        }
+        // A full inventory must not destroy the trade result: whatever does not
+        // fit is dropped at the player, which is what `doCloseContainer` does to
+        // a carried stack the inventory cannot take.
+        self.grant_to_player_or_drop(player_key, offer.result.0, offer.result.1);
         let xp_gain = offer.xp;
         if let Some(m) = self.merchants.get_mut(&villager) {
             m.villager_xp += xp_gain;
@@ -2709,9 +2710,11 @@ impl BlockWorld {
             if let Some((id, _)) = offer.cost_b {
                 take_from_inventory(inv, id, spent_b);
             }
-            inv.add(offer.result.0, offer.result.1);
             inv.dirty = true;
         }
+        // Payment has already been consumed above, so the result must never be
+        // truncated: drop whatever the inventory cannot hold.
+        self.grant_to_player_or_drop(player_key, offer.result.0, offer.result.1);
 
         // `merchant.overrideXp(xp + offer.getXp())` + the re-sent CB 53.
         let xp_gain = offer.xp;
@@ -4043,25 +4046,26 @@ impl BlockWorld {
 
     /// R02: `Player#drop(..., PREDICTED)` — turn stacks that leave a menu into
     /// real `ItemEntity`s at the player position (never a silent deletion).
+    ///
+    /// E392: each stack goes through `LivingEntity#createItemStackToDrop`, so it
+    /// leaves the player's hand with the native rotation-based impulse and the
+    /// 40-tick pickup delay instead of a fixed probe spread.
     fn spawn_menu_drops(&mut self, key: u64, dropped: &[crate::inventory::Stack]) {
-        let pos = self
-            .players
-            .get(&key)
-            .map(|pos| (pos.0, pos.1 + 1.0, pos.2))
-            .unwrap_or((0.0, 64.0, 0.0));
-        for (index, stack) in dropped.iter().enumerate() {
-            let Some(item) = stack.item else { continue };
-            let spread = 0.25 * (index as f64 % 4.0) - 0.375;
-            let id = self.take_entity_id();
-            self.dropped_items.insert(
-                id,
-                crate::inventory::DroppedItem::from_stack(
-                    id,
-                    (pos.0 + spread, pos.1, pos.2 - spread),
-                    stack.clone(),
-                ),
-            );
-            self.pending_item_spawns.push(id);
+        for stack in dropped.iter() {
+            if self
+                .drop_from_player(key, stack.clone(), false, true)
+                .is_some()
+            {
+                continue;
+            }
+            // No player position for this key: fall back to the menu position so
+            // the stack is still materialised rather than silently lost.
+            let pos = self
+                .players
+                .get(&key)
+                .map(|pos| (pos.0, pos.1 + 1.0, pos.2))
+                .unwrap_or((0.0, 64.0, 0.0));
+            self.spawn_scattered_drop(pos, stack.clone());
         }
     }
 
@@ -4329,6 +4333,34 @@ impl BlockWorld {
         })
     }
 
+    /// Give `item × count` to a player, dropping whatever the inventory cannot
+    /// take.  Every grant path that has *already consumed* something (trade
+    /// payment, command argument, menu result) must use this: `add` returns the
+    /// remainder and silently ignoring it destroys items.
+    fn grant_to_player_or_drop(&mut self, key: u64, item: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        // `join_inventory` (not `get_mut`) — a player that has not opened a menu
+        // yet has no inventory entry, and the grant must still land.
+        let leftover = {
+            let inv = self.join_inventory(key);
+            let leftover = inv.add(item, count);
+            inv.dirty = true;
+            leftover
+        };
+        if leftover == 0 {
+            return;
+        }
+        let remainder = crate::inventory::Stack::of(item, leftover);
+        if self.drop_from_player(key, remainder.clone(), false, false).is_some() {
+            return;
+        }
+        if let Some(at) = self.players.get(&key).copied() {
+            self.spawn_scattered_drop(at, remainder);
+        }
+    }
+
     /// `ServerPlayer#doCloseContainer`:
 /// return the carried stack to the
     ///
@@ -4338,8 +4370,18 @@ impl BlockWorld {
         if stack.is_empty(){return;}
         let leftover=self.inventories.get_mut(&key).map(|inv|inv.add_stack(stack.clone())).unwrap_or(stack.count);
         if leftover>0{
+            // E392: `ServerPlayer#doCloseContainer` drops the remainder through
+            // `Player#drop`, i.e. `createItemStackToDrop` at the player.
+            let remainder = stack.with_count(leftover);
+            if self
+                .drop_from_player(key, remainder.clone(), false, true)
+                .is_some()
+            {
+                return;
+            }
+            // No tracked player: keep the old behaviour of dropping at `at`.
             let id=self.take_entity_id();
-            self.dropped_items.insert(id,crate::inventory::DroppedItem::from_stack(id,at,stack.with_count(leftover)));
+            self.dropped_items.insert(id,crate::inventory::DroppedItem::from_stack(id,at,remainder));
             self.pending_item_spawns.push(id);
         }
     }
@@ -6517,16 +6559,12 @@ impl BlockWorld {
         // pending `RecipesUsed` experience when the block entity is removed.
         self.settle_furnace_runtime(&mut runtime, at);
         for stack in [runtime.input, runtime.fuel, runtime.output] {
-            let Some(item) = stack.item else { continue };
+            let Some(_item) = stack.item else { continue };
             if stack.count == 0 {
                 continue;
             }
-            let id = self.take_entity_id();
-            self.dropped_items.insert(
-                id,
-                crate::inventory::DroppedItem::from_stack(id, at, stack),
-            );
-            self.pending_item_spawns.push(id);
+            // `Block.dropResources` -> `Block.popResource(level, pos, stack)`.
+            self.pop_resource(pos, stack);
         }
         true
     }
@@ -6558,6 +6596,140 @@ impl BlockWorld {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
         id
+    }
+
+    /// E391: `new ItemEntity(level, x, y, z, stack)`.
+    ///
+    /// The official constructor (`ItemEntity.java:69-74`) ends with
+    /// `setDeltaMovement(random.nextDouble() * 0.2 - 0.1, 0.2, random.nextDouble() * 0.2 - 0.1)`,
+    /// so a dropped stack always leaves with a small random horizontal
+    /// scatter and a fixed `0.2` upward impulse. `BlockWorld` drives it from
+    /// the world's `item_rng` stream so a given seed reproduces the same
+    /// scatter. Returns the new entity id and queues the CB 2 spawn.
+    pub fn spawn_scattered_drop(
+        &mut self,
+        pos: (f64, f64, f64),
+        stack: crate::inventory::Stack,
+    ) -> u32 {
+        let id = self.take_entity_id();
+        let mut item = crate::inventory::DroppedItem::from_stack(id, pos, stack);
+        let rand_x = self.next_item_random();
+        let rand_z = self.next_item_random();
+        item.apply_spawn_scatter(rand_x, rand_z);
+        self.dropped_items.insert(id, item);
+        self.pending_item_spawns.push(id);
+        id
+    }
+
+    /// `Level#getRandom().nextDouble()` for the item-level stream: a uniform
+    /// in `[0, 1)` drawn from the same LCG `unbreaking` durability rolls use.
+    pub fn next_item_random(&mut self) -> f64 {
+        self.item_rng = self
+            .item_rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.item_rng >> 33) as f64) / ((1u64 << 31) as f64)
+    }
+
+    /// `Mth.nextDouble(random, min, max)`.
+    fn next_item_double(&mut self, min: f64, max: f64) -> f64 {
+        min + self.next_item_random() * (max - min)
+    }
+
+    /// E392: `Block#popResource(Level, BlockPos, ItemStack)` — the block-break
+    /// and block-entity-removal drop path.
+    ///
+    /// ```java
+    /// double halfHeight = EntityTypes.ITEM.getHeight() / 2.0;   // 0.25 / 2
+    /// double x = pos.getX() + 0.5 + Mth.nextDouble(random, -0.25, 0.25);
+    /// double y = pos.getY() + 0.5 + Mth.nextDouble(random, -0.25, 0.25) - halfHeight;
+    /// double z = pos.getZ() + 0.5 + Mth.nextDouble(random, -0.25, 0.25);
+    /// ... new ItemEntity(level, x, y, z, itemStack)
+    /// ```
+    ///
+    /// The constructor then applies its own horizontal scatter, so the full
+    /// path draws five uniforms: three for the position, two for the impulse.
+    pub fn pop_resource(&mut self, pos: (i32, i32, i32), stack: crate::inventory::Stack) -> u32 {
+        let half_height = item_entity_height() / 2.0;
+        let at = (
+            pos.0 as f64 + 0.5 + self.next_item_double(-0.25, 0.25),
+            pos.1 as f64 + 0.5 + self.next_item_double(-0.25, 0.25) - half_height,
+            pos.2 as f64 + 0.5 + self.next_item_double(-0.25, 0.25),
+        );
+        self.spawn_scattered_drop(at, stack)
+    }
+
+    /// E392: `LivingEntity#createItemStackToDrop(stack, randomly, thrownFromHand)`
+    /// — the shared item-drop constructor used by `Player#drop` (menu remainder,
+    /// thrown items) and `Inventory#dropAll` (death drops).
+    ///
+    /// ```java
+    /// double yHandPos = getEyeY() - 0.3;
+    /// new ItemEntity(level(), getX(), yHandPos, getZ(), itemStack);  // scatter
+    /// entity.setPickUpDelay(40);
+    /// if (randomly) {                       // Inventory#dropAll
+    ///     float pow = random.nextFloat() * 0.5f;
+    ///     float dir = random.nextFloat() * 6.2831855f;
+    ///     setDeltaMovement(-Mth.sin(dir) * pow, 0.2, Mth.cos(dir) * pow);
+    /// } else {                              // Player#drop
+    ///     float sinX = Mth.sin(getXRot() * 0.017453292f);   // pitch
+    ///     float cosX = Mth.cos(getXRot() * 0.017453292f);
+    ///     float sinY = Mth.sin(getYRot() * 0.017453292f);   // yaw
+    ///     float cosY = Mth.cos(getYRot() * 0.017453292f);
+    ///     float dir2 = random.nextFloat() * 6.2831855f;
+    ///     float pow2 = 0.02f * random.nextFloat();
+    ///     setDeltaMovement(-sinY*cosX*0.3 + cos(dir2)*pow2,
+    ///                      -sinX*0.3 + 0.1 + (nextFloat()-nextFloat())*0.1,
+    ///                      cosY*cosX*0.3 + sin(dir2)*pow2);
+    /// }
+    /// ```
+    ///
+    /// Both branches **overwrite** the constructor scatter. Returns the id, or
+    /// `None` for an empty stack (`createItemStackToDrop` returns null) or an
+    /// untracked player.
+    pub fn drop_from_player(
+        &mut self,
+        key: u64,
+        stack: crate::inventory::Stack,
+        randomly: bool,
+        thrown_from_hand: bool,
+    ) -> Option<u32> {
+        if stack.is_empty() {
+            return None;
+        }
+        let pos = self.players.get(&key).copied()?;
+        let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        // `getEyeY()` = y + eye height (1.62 for a standing player).
+        let y_hand = pos.1 + PLAYER_EYE_HEIGHT - 0.3;
+        let id = self.spawn_scattered_drop((pos.0, y_hand, pos.2), stack);
+        // Draw every uniform before taking the mutable borrow of the map.
+        let impulse = if randomly {
+            let pow = self.next_item_random() * 0.5;
+            let dir = self.next_item_random() * std::f64::consts::TAU;
+            (-dir.sin() * pow, 0.2, dir.cos() * pow)
+        } else {
+            let sin_x = (f64::from(pitch) * 0.017453292f64).sin();
+            let cos_x = (f64::from(pitch) * 0.017453292f64).cos();
+            let sin_y = (f64::from(yaw) * 0.017453292f64).sin();
+            let cos_y = (f64::from(yaw) * 0.017453292f64).cos();
+            let dir2 = self.next_item_random() * std::f64::consts::TAU;
+            let pow2 = 0.02 * self.next_item_random();
+            let jitter = self.next_item_random() - self.next_item_random();
+            (
+                -sin_y * cos_x * 0.3 + dir2.cos() * pow2,
+                -sin_x * 0.3 + 0.1 + jitter * 0.1,
+                cos_y * cos_x * 0.3 + dir2.sin() * pow2,
+            )
+        };
+        if let Some(item) = self.dropped_items.get_mut(&id) {
+            // `createItemStackToDrop` always sets the 40-tick pickup delay.
+            item.pickup_delay = crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS;
+            item.vx = impulse.0;
+            item.vy = impulse.1;
+            item.vz = impulse.2;
+        }
+        let _ = thrown_from_hand; // only `setThrower`; not modelled yet
+        Some(id)
     }
 
     /// `Level#getRandom().nextInt/nextFloat` source for experience orbs.
@@ -8973,6 +9145,191 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// E392: `Block#popResource(Level, BlockPos, ItemStack)` jitters the drop
+    /// position by `Mth.nextDouble(random, -0.25, 0.25)` on each axis and
+    /// subtracts half the item entity height (`0.25 / 2`) from Y. The
+    /// constructor then adds its own horizontal scatter.
+    #[test]
+    fn e392_pop_resource_jitters_the_block_centre() {
+        let stone = pm_item("stone");
+        let mut a = BlockWorld::new(7321);
+        let mut b = BlockWorld::new(7321);
+        let id_a = a.pop_resource((5, 64, 7), crate::inventory::Stack::of(stone, 1));
+        let id_b = b.pop_resource((5, 64, 7), crate::inventory::Stack::of(stone, 1));
+        let da = a.dropped_items[&id_a].clone();
+        let db = b.dropped_items[&id_b].clone();
+        assert_eq!(
+            (da.pos, da.vx, da.vz),
+            (db.pos, db.vx, db.vz),
+            "same seed -> identical drop"
+        );
+
+        // Position stays inside the native jitter window around the block centre.
+        let half = item_entity_height() / 2.0;
+        assert!((da.pos.0 - 5.5).abs() <= 0.25, "x jitter, got {}", da.pos.0);
+        assert!((da.pos.2 - 7.5).abs() <= 0.25, "z jitter, got {}", da.pos.2);
+        assert!(
+            (da.pos.1 - (64.5 - half)).abs() <= 0.25,
+            "y is the block centre minus half the item height, got {}",
+            da.pos.1
+        );
+
+        // The constructor still applies its own scatter and 0.2 impulse.
+        assert!((da.vy - 0.2).abs() < 1e-12);
+        assert!(da.vx.abs() <= 0.1 && da.vz.abs() <= 0.1);
+        assert_eq!(da.stack.item, Some(stone));
+        assert!(a.pending_item_spawns.contains(&id_a), "CB 2 is queued");
+    }
+
+    /// E392: `LivingEntity#createItemStackToDrop(stack, false, thrownFromHand)`
+    /// places the drop at `getEyeY() - 0.3`, sets `pickupDelay = 40` and
+    /// overwrites the constructor scatter with the rotation-based impulse.
+    #[test]
+    fn e392_player_drop_uses_the_hand_position_and_rotation() {
+        let apple = pm_item("apple");
+        let mut world = BlockWorld::new(7322);
+        let key = 77;
+        world.players.insert(key, (10.0, 64.0, -3.0));
+
+        // Facing +Z (yaw 0, pitch 0): the throw is +Z and slightly up.
+        world.set_player_rot(key, 0.0, 0.0);
+        let id = world
+            .drop_from_player(key, crate::inventory::Stack::of(apple, 1), false, true)
+            .expect("non-empty stack drops");
+        let item = world.dropped_items[&id].clone();
+
+        assert!(
+            (item.pos.1 - (64.0 + PLAYER_EYE_HEIGHT - 0.3)).abs() < 1e-12,
+            "drop sits at getEyeY() - 0.3, got {}",
+            item.pos.1
+        );
+        assert!(
+            (item.pos.0 - 10.0).abs() < 1e-12 && (item.pos.2 + 3.0).abs() < 1e-12
+        );
+        assert_eq!(item.pickup_delay, 40, "createItemStackToDrop always sets 40");
+        // yaw 0 -> sinY 0, cosY 1; pitch 0 -> sinX 0, cosX 1.
+        assert!(
+            (item.vz - 0.3).abs() < 0.02 + 1e-9,
+            "facing +Z throws forward, got {}",
+            item.vz
+        );
+        assert!(
+            (item.vy - 0.1).abs() <= 0.1 + 1e-9,
+            "vertical is 0.1 plus a +/-0.1 jitter, got {}",
+            item.vy
+        );
+        assert!(
+            item.vx.abs() < 0.02 + 1e-9,
+            "no sideways throw at yaw 0, got {}",
+            item.vx
+        );
+
+        // An empty stack returns None (`createItemStackToDrop` -> null).
+        assert!(world
+            .drop_from_player(key, crate::inventory::Stack::EMPTY, false, true)
+            .is_none());
+
+        // An untracked player returns None so callers can fall back.
+        assert!(world
+            .drop_from_player(9999, crate::inventory::Stack::of(apple, 1), false, true)
+            .is_none());
+    }
+
+    /// E392: `Inventory#dropAll` uses the `randomly = true` branch of
+    /// `createItemStackToDrop`: `(-Mth.sin(dir) * pow, 0.2, Mth.cos(dir) * pow)`
+    /// with `pow = nextFloat() * 0.5` and `dir = nextFloat() * 6.2831855`.
+    /// That is a different impulse from the rotation-based `Player#drop` one.
+    #[test]
+    fn e392_death_drops_use_the_random_impulse() {
+        let apple = pm_item("apple");
+        let stone = pm_item("stone");
+        let mut world = BlockWorld::new(7323);
+        let key = 88;
+        world.players.insert(key, (2.0, 70.0, 4.0));
+        // Rotation must not matter for the random branch.
+        world.set_player_rot(key, 123.0, 45.0);
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(0, crate::inventory::Stack::of(apple, 1));
+            inv.set_slot(9, crate::inventory::Stack::of(stone, 3));
+        }
+
+        let dropped = world.record_death(key);
+        assert_eq!(dropped.len(), 2, "both non-empty slots drop");
+        assert!(
+            world.inventories[&key].entries().iter().all(|(_, s)| s.is_empty()),
+            "dropAll empties the inventory"
+        );
+
+        for (id, x, y, z) in dropped {
+            let item = &world.dropped_items[&id];
+            assert_eq!(item.pickup_delay, 40);
+            assert!(
+                (y - (70.0 + PLAYER_EYE_HEIGHT - 0.3)).abs() < 1e-12,
+                "death drop sits at getEyeY() - 0.3, got {y}"
+            );
+            assert!((x - 2.0).abs() < 1e-12 && (z - 4.0).abs() < 1e-12);
+            // Random branch: vertical is exactly 0.2 (no rotation term).
+            assert!(
+                (item.vy - 0.2).abs() < 1e-12,
+                "random branch has a fixed 0.2 rise, got {}",
+                item.vy
+            );
+            // Horizontal magnitude is `pow <= 0.5`, and sin/cos of one angle.
+            let mag = (item.vx * item.vx + item.vz * item.vz).sqrt();
+            assert!(mag <= 0.5 + 1e-9, "horizontal magnitude <= 0.5, got {mag}");
+        }
+    }
+
+    /// E391: `AbstractFurnaceMenu#quickMoveStack` picks exactly one branch, so
+    /// a shift-clicked non-fuel must not be auto-inserted into the fuel slot
+    /// (`FurnaceFuelSlot#mayPlace` refuses it on a manual click), and a
+    /// non-smeltable must not land in the input slot.
+    #[test]
+    fn e391_quick_move_respects_the_fuel_slot_domain() {
+        let mut world = BlockWorld::new(4311);
+        let key = 60;
+        let ore = pm_item("iron_ore");
+        {
+            let inv = world.join_inventory(key);
+            // Hotbar slot 0 holds a non-fuel stack.
+            inv.set_slot(0, crate::inventory::Stack::of(ore, 5));
+        }
+        world.open_container(key, (7, 64, 7), crate::containers::MenuKind::Furnace);
+
+        // Menu slot 30 is hotbar 0 for a 3-slot furnace menu.
+        let c = furnace_click(&world, key, 30, 0, crate::containers::INPUT_QUICK_MOVE);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(outcome.applied);
+
+        let be = furnace_be(&world, key);
+        assert!(
+            be.fuel.is_empty(),
+            "a non-fuel must not be auto-inserted into the fuel slot, got {:?}",
+            be.fuel
+        );
+        assert_eq!(
+            be.input,
+            crate::inventory::Stack::of(ore, 5),
+            "it belongs in the input slot"
+        );
+
+        // A real fuel still goes to the fuel slot.
+        let coal = pm_item("coal");
+        {
+            let inv = world.join_inventory(key);
+            inv.set_slot(1, crate::inventory::Stack::of(coal, 2));
+        }
+        let c = furnace_click(&world, key, 31, 0, crate::containers::INPUT_QUICK_MOVE);
+        let outcome = world.click_furnace(key, &c).expect("decodes");
+        assert!(outcome.applied);
+        assert_eq!(
+            furnace_be(&world, key).fuel,
+            crate::inventory::Stack::of(coal, 2),
+            "coal is a CookingFuel and belongs in the fuel slot"
+        );
+    }
+
     #[test]
     fn r04_furnace_menu_holds_input_fuel_and_result() {
         let mut world = BlockWorld::new(4310);
@@ -10928,6 +11285,39 @@ mod tests {
         assert!(ice_vx > stone_vx, "ice must preserve more horizontal speed");
     }
 
+    /// E391: a freshly spawned `ItemEntity` gets the native random horizontal
+    /// scatter `(random*0.2 - 0.1, 0.2, random*0.2 - 0.1)`.
+    #[test]
+    fn e391_spawned_items_get_the_native_horizontal_scatter() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut item = DroppedItem::new(1, (0.5, 64.0, 0.5), apple, 1);
+        assert_eq!((item.vx, item.vz), (0.0, 0.0), "constructed without scatter");
+
+        // Uniforms of 0 and 1 map to the inclusive-ish ends of the native range.
+        item.apply_spawn_scatter(0.0, 1.0);
+        assert!((item.vx - (-0.1)).abs() < 1e-12, "vx lower bound, got {}", item.vx);
+        assert!((item.vz - 0.1).abs() < 1e-12, "vz upper bound, got {}", item.vz);
+        assert!((item.vy - 0.2).abs() < 1e-12);
+
+        // Midpoint uniform gives zero horizontal velocity.
+        item.apply_spawn_scatter(0.5, 0.5);
+        assert!(item.vx.abs() < 1e-12 && item.vz.abs() < 1e-12);
+
+        // The world helper scatters deterministically from the seed and is
+        // reproducible across identical worlds.
+        let mut a = BlockWorld::new(9999);
+        let mut b = BlockWorld::new(9999);
+        let stack = crate::inventory::Stack::of(apple, 1);
+        let id_a = a.spawn_scattered_drop((0.5, 64.0, 0.5), stack.clone());
+        let id_b = b.spawn_scattered_drop((0.5, 64.0, 0.5), stack);
+        let da = &a.dropped_items[&id_a];
+        let db = &b.dropped_items[&id_b];
+        assert_eq!((da.vx, da.vz), (db.vx, db.vz), "same seed -> same scatter");
+        assert!(da.vx.abs() <= 0.1 && da.vz.abs() <= 0.1, "within the native range");
+    }
+
     /// E343: freezing damage against the jar's FREEZE_HURTS_EXTRA_TYPES
     /// (strider/blaze/magma_cube) is five times the incoming amount before the
     /// ordinary damage pipeline; players are not in that entity-type tag.
@@ -11478,7 +11868,9 @@ mod e66_tests {
         expected.set_repair_cost(5);expected.set_custom_name(crate::inventory::ItemName::from_anvil_request("Drop汉😀").unwrap());
         world.inventories.get_mut(&key).unwrap().set_slot(0,expected.clone());
         assert_eq!(world.record_death(key).len(),1);
-        for _ in 0..crate::inventory::DEFAULT_PICKUP_DELAY_TICKS{world.tick_pickup();}
+        // E392: `createItemStackToDrop` sets `setPickUpDelay(40)`, not the
+        // default 10, so a death drop needs 40 ticks before it is collectable.
+        for _ in 0..crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS{world.tick_pickup();}
         assert!(world.dropped_items.is_empty());
         assert_eq!(world.inventories[&key].slot(0),expected,"real death/drop/pickup must retain component payload");
     }
@@ -12656,16 +13048,22 @@ fn take_from_inventory(inv: &mut crate::inventory::PlayerInventory, item: u32, c
         }
         let take = st.count.min(left);
         let remain = st.count - take;
-        inv.set_slot(
-            slot,
-            if remain == 0 {
-                crate::inventory::Stack::EMPTY
-            } else {
-                crate::inventory::Stack::of(item, remain)
-            },
-        );
+        // `ItemStack#split` keeps the component patch; rebuilding with
+        // `Stack::of(item, remain)` would strip DAMAGE/name/enchantments.
+        inv.set_slot(slot, st.with_count(remain));
         left -= take;
     }
+}
+
+/// `ItemStack#split` keeps the component patch; rebuilding with
+/// `Stack::of(item, remain)` would strip DAMAGE/name/enchantments.
+#[cfg(test)]
+pub fn take_from_inventory_for_test(
+    inv: &mut crate::inventory::PlayerInventory,
+    item: u32,
+    count: u32,
+) {
+    take_from_inventory(inv, item, count)
 }
 
 /// E145: 世界级广播队列（每连接游标）的单测。
@@ -13105,6 +13503,37 @@ impl FurnaceMenuView<'_> {
     }
 }
 
+impl FurnaceMenuView<'_> {
+    /// Menu slots 3..=38 are the player section of a furnace menu.
+    fn is_player_slot(menu_slot: i16) -> bool {
+        (3..39).contains(&menu_slot)
+    }
+
+    /// The player-section stack at `menu_slot` (empty outside the section).
+    fn player_stack(&self, menu_slot: i16) -> crate::inventory::Stack {
+        Self::inventory_slot(menu_slot)
+            .map(|i| self.inv.slot(i))
+            .unwrap_or(crate::inventory::Stack::EMPTY)
+    }
+
+    /// `AbstractFurnaceMenu#canSmelt`: the stack is in the menu's
+    /// `acceptedInputs` recipe-property set for this furnace kind.
+    fn is_smeltable(kind: u8, item: Option<u32>) -> bool {
+        item.and_then(|id| crate::furnace::recipe_for(kind, id))
+            .is_some()
+    }
+
+    /// `AbstractFurnaceMenu#isFuel`: the stack carries a `CookingFuel`
+    /// component. `FurnaceFuelSlot#mayPlace` additionally accepts buckets.
+    fn is_fuel_stack(stack: &crate::inventory::Stack) -> bool {
+        stack
+            .item
+            .and_then(crate::furnace::fuel_ticks)
+            .is_some()
+            || stack.item == crate::items::item_registry().id_of("bucket").map(|id| id as u32)
+    }
+}
+
 impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
     fn slot_count(&self) -> i16 {
         crate::containers::FURNACE_SLOTS as i16 + 36
@@ -13141,11 +13570,8 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
         match menu_slot {
             // `FurnaceResultSlot#mayPlace` = false.
             crate::furnace::SLOT_OUTPUT => false,
-            // `FurnaceFuelSlot#mayPlace`: only items with a `CookingFuel` value.
-            crate::furnace::SLOT_FUEL => stack
-                .item
-                .and_then(crate::furnace::fuel_ticks)
-                .is_some(),
+            // `FurnaceFuelSlot#mayPlace`: a `CookingFuel` item, or a bucket.
+            crate::furnace::SLOT_FUEL => Self::is_fuel_stack(stack),
             _ => true,
         }
     }
@@ -13163,17 +13589,30 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
     /// `FurnaceMenu#quickMoveStack`: the furnace slots move into the player
     /// section, and a player stack goes to input (0) then fuel (1).
     fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        // `AbstractFurnaceMenu#quickMoveStack` picks exactly one branch and
+        // returns `ItemStack.EMPTY` (no move at all) when that branch's
+        // `moveItemStackTo` fails. An empty target list models that refusal,
+        // so a non-fuel stack never lands in `FurnaceFuelSlot` and a
+        // non-smeltable never lands in the input slot.
         let player = 3..self.slot_count();
         match from {
-            crate::furnace::SLOT_INPUT
-            | crate::furnace::SLOT_FUEL
-            | crate::furnace::SLOT_OUTPUT => player.collect(),
-            3..=38 => {
-                // Input first, then fuel, then the rest of the player section.
-                let mut targets =
-                    vec![crate::furnace::SLOT_INPUT, crate::furnace::SLOT_FUEL];
-                targets.extend(player);
-                targets
+            // slotIndex 2 (result) and 0 | 1 move into the player section.
+            crate::furnace::SLOT_OUTPUT
+            | crate::furnace::SLOT_INPUT
+            | crate::furnace::SLOT_FUEL => player.collect(),
+            _ if Self::is_player_slot(from) => {
+                let stack = Self::player_stack(self, from);
+                if !stack.is_empty() && Self::is_smeltable(self.rt.kind, stack.item) {
+                    // `canSmelt` -> `moveItemStackTo(stack, 0, 1, false)`.
+                    vec![crate::furnace::SLOT_INPUT]
+                } else if !stack.is_empty() && Self::is_fuel_stack(&stack) {
+                    // `isFuel` -> `moveItemStackTo(stack, 1, 2, false)`.
+                    vec![crate::furnace::SLOT_FUEL]
+                } else if (3..30).contains(&from) {
+                    (30..self.slot_count()).collect()
+                } else {
+                    (3..30).collect()
+                }
             }
             _ => Vec::new(),
         }
