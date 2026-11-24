@@ -19,6 +19,8 @@ pub mod game;
 pub mod packet_ids;
 pub mod inventory;
 pub mod item_damage_data;
+pub mod lang;
+pub mod lang_data;
 pub mod mining;
 pub mod physics;
 pub mod protocol;

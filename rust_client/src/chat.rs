@@ -461,8 +461,9 @@ impl<'a> ChatReader<'a> {
                 Some(s)
             }
             10 => {
-                let (mut text, mut fallback, mut translate, mut extra) =
-                    (None, None, None, String::new());
+                let (mut text, mut fallback, mut translate) = (None, None, None);
+                let mut extra = String::new();
+                let mut with: Vec<String> = Vec::new();
                 loop {
                     let t = self.byte()?;
                     if t == 0 {
@@ -475,7 +476,20 @@ impl<'a> ChatReader<'a> {
                         }
                         ("fallback", 8) => fallback = Some(self.nbt_string()?),
                         ("translate", 8) => translate = Some(self.nbt_string()?),
-                        ("extra", 9) | ("with", 9) => {
+                        ("with", 9) => {
+                            // `TranslatableContents` arguments: each is itself a
+                            // component and is substituted into the format string,
+                            // never concatenated after it.
+                            let elem = self.byte()?;
+                            let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                            if !(0..=4096).contains(&n) {
+                                return None;
+                            }
+                            for _ in 0..n {
+                                with.push(self.component_payload(elem, depth + 1)?)
+                            }
+                        }
+                        ("extra", 9) => {
                             let elem = self.byte()?;
                             let n = i32::from_be_bytes(self.take(4)?.try_into().ok()?);
                             if !(0..=4096).contains(&n) {
@@ -488,7 +502,16 @@ impl<'a> ChatReader<'a> {
                         (_, other) => self.skip(other, depth + 1)?,
                     }
                 }
-                let mut s = text.or(fallback).or(translate).unwrap_or_default();
+                // `TranslatableContents#visit`: look the key up in the language
+                // table and substitute the arguments.  `fallback` is only used
+                // when the key is absent from the table (26.3 semantics), and an
+                // unknown key with no fallback renders as the key itself.
+                let mut s = match translate {
+                    Some(key) => crate::lang::translate_with_args(&key, &with)
+                        .or(fallback)
+                        .unwrap_or(key),
+                    None => text.unwrap_or_default(),
+                };
                 s.push_str(&extra);
                 Some(s)
             }
