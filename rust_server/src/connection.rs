@@ -1647,22 +1647,48 @@ async fn configuration_stage(
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.take_restored_pose(player_key)
                 };
+                // E399 (T2): vanilla `PlayerList#placeNewPlayer` always calls
+                // `ServerPlayer#teleport(...)` for the initial placement, which
+                // sends `ClientboundPlayerPositionPacket` (CB 73) right after the
+                // chunk batches. A fresh join previously skipped it and the real
+                // 26.3 client then never left `ReceivingLevelScreen`
+                // ("Loading terrain..."): `LevelLoadTracker` stays in
+                // `WaitingForPlayerChunk` until the camera has a block position
+                // and the player section is compiled, which only happens once the
+                // position sync arrives. The reference capture (same-version
+                // vanilla server, one real client) shows id=73 as the 10th play
+                // packet, 61 bytes, teleport id 1.
                 let (spawn_pos, spawn_rot) = if let Some(pose) = restored_pose {
-                    teleport_id += 1;
-                    let payload = crate::death::encode_player_position(
-                        teleport_id,
-                        pose.0,
-                        (0.0, 0.0, 0.0),
-                        pose.1 .0,
-                        pose.1 .1,
-                        crate::death::RELATIVE_NONE,
-                    );
-                    let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
-                    pending_teleport = Some(teleport_id);
-                    pose
+                    (pose.0, pose.1)
                 } else {
                     ((8.0, 62.0, 8.0), (0.0, 0.0))
                 };
+                teleport_id += 1;
+                let payload = crate::death::encode_player_position(
+                    teleport_id,
+                    spawn_pos,
+                    (0.0, 0.0, 0.0),
+                    spawn_rot.0,
+                    spawn_rot.1,
+                    crate::death::RELATIVE_NONE,
+                );
+                let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
+                pending_teleport = Some(teleport_id);
+                // E399 (T2): `PlayerList#sendLevelInfo` also emits
+                // `game_event` (CB 39) with `LEVEL_CHUNKS_LOAD_START` (event 13,
+                // param 0). The real 26.3 client only leaves its
+                // `WaitingForServer` state on that event
+                // (`ClientPacketListener#handleGameEvent` →
+                // `LevelLoadTracker#loadingPacketsReceived`), so without it the
+                // join screen stops at "Loading terrain..." forever even though
+                // every chunk arrived. Reference capture: id=39, 5 bytes,
+                // payload `0d 00000000`.
+                let _ = conn
+                    .write_packet_plain(
+                        CB_GAME_EVENT,
+                        &crate::worldclock::encode_game_event(13, 0.0),
+                    )
+                    .await;
                 let _ = spawn_rot;
                 // Spawn the simulation zombie + a grounded player at the surface.
                 let pos = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
@@ -7816,6 +7842,63 @@ mod r07_chunk_generation_tests {
             .expect("completed CPU work did not release its permit").unwrap();
     }
 
+}
+
+#[cfg(test)]
+mod e399_join_readiness_tests {
+    //! E399: the two packets a real 26.3 client needs before it leaves
+    //! "Loading terrain...". Both were missing for a first join and only a
+    //! real official client surfaced it; these pin the wire bytes against the
+    //! same-version reference capture
+    //! (`work/alignment/remaining_20261120/R00.2/20261125_E398_f04_slot_domain/official_capture_r1.json`).
+
+    use crate::death::{encode_player_position, RELATIVE_NONE};
+    use crate::worldclock::encode_game_event;
+
+    /// Reference: `id=73 clientbound len=61`.
+    #[test]
+    fn join_player_position_matches_reference_length() {
+        let payload = encode_player_position(
+            1,
+            (8.0, 62.0, 8.0),
+            (0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            RELATIVE_NONE,
+        );
+        assert_eq!(payload.len(), 61, "vanilla join player_position is 61 bytes");
+        // teleportId = 1 (the first id the connection hands out)
+        assert_eq!(payload[0], 1);
+        // position follows as three BE f64
+        assert_eq!(&payload[1..9], &8.0f64.to_be_bytes());
+        assert_eq!(&payload[9..17], &62.0f64.to_be_bytes());
+        assert_eq!(&payload[17..25], &8.0f64.to_be_bytes());
+    }
+
+    /// Reference: `id=39 clientbound len=5 hex 0d00000000`.
+    #[test]
+    fn join_level_chunks_load_start_matches_reference_bytes() {
+        let payload = encode_game_event(13, 0.0);
+        assert_eq!(payload, vec![0x0d, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            crate::game_packets_data::CB_GAME_EVENT,
+            39,
+            "game_event clientbound id in 26.3"
+        );
+        assert_eq!(crate::game_packets_data::CB_PLAYER_POSITION, 73);
+    }
+
+    /// `LEVEL_CHUNKS_LOAD_START` is `Type` ordinal 13 in 26.3
+    /// (`ClientboundGameEventPacket` field order); the weather events the
+    /// server already sends must keep their ids.
+    #[test]
+    fn game_event_ids_stay_stable() {
+        assert_eq!(encode_game_event(1, 0.0)[0], 1); // START_RAINING
+        assert_eq!(encode_game_event(2, 0.0)[0], 2); // STOP_RAINING
+        assert_eq!(encode_game_event(7, 1.0)[0], 7); // RAIN_LEVEL_CHANGE
+        assert_eq!(encode_game_event(8, 1.0)[0], 8); // THUNDER_LEVEL_CHANGE
+        assert_eq!(encode_game_event(13, 0.0)[0], 13); // LEVEL_CHUNKS_LOAD_START
+    }
 }
 
 #[cfg(test)]
