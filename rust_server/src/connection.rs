@@ -941,19 +941,8 @@ async fn configuration_stage(
                         crate::movement_packets::encode_move_entity_pos(e.id, e.on_ground, &d);
                     let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
                 }
-                if let Some(p) = &mut sim_player {
-                    let corrected = p.tick();
-                    if let Some(rep) = p.reported {
-                        if crate::simulation::needs_correction(&rep, &corrected) {
-                            let pos = corrected;
-                            let delta = Vec3::new(0.0, 0.0, 0.0);
-                            let self_id = state.world.lock().unwrap_or_else(|e| e.into_inner())
-                                .player_entity_ids.get(&player_key).copied().unwrap_or(0);
-                            let payload = crate::entity_sync::encode_teleport_entity(self_id, &pos, &delta, 0.0, 0.0, 0, p.on_ground);
-                            let _ = conn.write_packet_plain(CB_TELEPORT_ENTITY, &payload).await;
-                        }
-                    }
-                }
+                // Keep movement client-authoritative here. Without terrain collision
+                // resolution, gravity integration would send a false self-teleport.
                 // S1: advance the block-interaction runtime (dig progress +
                 // coalesced ack flush), then emit the effects on the wire.
                 let effects = {
