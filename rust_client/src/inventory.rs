@@ -22,6 +22,8 @@ use crate::protocol as p;
 pub const PLAYER_MENU_SLOTS: usize = 46;
 /// Hotbar menu slots inside container 0 (`InventoryMenu` puts the hotbar last).
 pub const PLAYER_HOTBAR_FIRST: usize = 36;
+/// HUD-only menu type for the local player inventory projection; never encoded on the wire.
+pub const LOCAL_PLAYER_MENU_TYPE: u32 = u32::MAX;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -425,6 +427,25 @@ impl InventoryState {
         });
     }
 
+    /// Open the local InventoryMenu view (container id 0) from the latest
+    /// authoritative player inventory state. This does not send a server
+    /// open-screen request; the server already owns this menu for the player.
+    pub fn open_player_inventory(&mut self) {
+        self.window = Some(Window {
+            container_id: 0,
+            menu_type: LOCAL_PLAYER_MENU_TYPE,
+            title: "Inventory".into(),
+            slots: {
+                let mut slots = self.player.clone();
+                slots.resize(PLAYER_MENU_SLOTS, None);
+                slots
+            },
+            carried: self.player_carried.clone(),
+            state_id: self.player_state_id,
+            selected_recipe: None,
+        });
+    }
+
     pub fn close_window(&mut self, container_id: u32) {
         if self.window.as_ref().map(|w| w.container_id) == Some(container_id) {
             self.window = None;
@@ -698,6 +719,9 @@ pub const WINDOW_HOTBAR_GAP: f32 = 12.0;
 
 impl WindowLayout {
     pub fn new(window: &Window, screen: (u32, u32)) -> Self {
+        if window.container_id == 0 {
+            return Self::player_inventory(screen);
+        }
         Self::for_menu(window.menu_type, window.container_slots(), screen)
     }
 
@@ -705,6 +729,9 @@ impl WindowLayout {
     /// The server menu index is retained as the layout slot id, so pointer hit
     /// testing and the packet's slot field always share the same mapping.
     pub fn for_menu(menu_type: u32, container: usize, screen: (u32, u32)) -> Self {
+        if menu_type == LOCAL_PLAYER_MENU_TYPE {
+            return Self::player_inventory(screen);
+        }
         let mut positions = Vec::<(i16, f32, f32)>::with_capacity(container + 36);
         let mut add = |slot: usize, x: f32, y: f32| {
             positions.push((slot as i16, x, y));
@@ -1099,6 +1126,57 @@ mod tests {
         assert_eq!(layout.slot_at(2.0, 2.0), None);
         // The panel is centred.
         assert!((layout.panel.x + layout.panel.w / 2.0 - 640.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn local_player_inventory_opens_from_and_tracks_authoritative_state() {
+        let mut inv = InventoryState::default();
+        inv.apply_content(0, 7, vec![Some(stack(3, 2)); PLAYER_MENU_SLOTS], Some(stack(4, 1)));
+        inv.open_player_inventory();
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.container_id, 0);
+        assert_eq!(window.state_id, 7);
+        assert_eq!(window.carried, Some(stack(4, 1)));
+        assert_eq!(window.slots.len(), PLAYER_MENU_SLOTS);
+        assert_eq!(window.slots, inv.player);
+
+        // Container-0 updates remain authoritative while the local view is open.
+        inv.apply_slot(0, 8, 45, Some(stack(9, 1)));
+        inv.apply_cursor(Some(stack(5, 3)));
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.state_id, 8);
+        assert_eq!(window.slots[45], Some(stack(9, 1)));
+        assert_eq!(window.carried, Some(stack(5, 3)));
+        assert_eq!(inv.player[45], Some(stack(9, 1)));
+
+        inv.close_window(0);
+        inv.open_player_inventory();
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.state_id, 8);
+        assert_eq!(window.slots[45], Some(stack(9, 1)));
+        assert_eq!(window.carried, Some(stack(5, 3)));
+    }
+
+    #[test]
+    fn local_player_inventory_layout_has_all_46_menu_slots() {
+        let mut inv = InventoryState::default();
+        inv.open_player_inventory();
+        let window = inv.window.as_ref().unwrap();
+        let layout = WindowLayout::new(window, (1280, 720));
+        // The HUD draws through for_menu(menu_type, container_slots), not new().
+        let hud_layout = WindowLayout::for_menu(
+            window.menu_type,
+            window.container_slots(),
+            (1280, 720),
+        );
+        assert_eq!(window.slots.len(), PLAYER_MENU_SLOTS);
+        assert_eq!(layout.slots.len(), PLAYER_MENU_SLOTS);
+        assert_eq!(hud_layout, layout);
+        for (slot, rect) in &layout.slots {
+            let cx = rect.x + rect.w / 2.0;
+            let cy = rect.y + rect.h / 2.0;
+            assert_eq!(layout.slot_at(cx, cy), Some(*slot), "slot {slot}");
+        }
     }
 
     #[test]
