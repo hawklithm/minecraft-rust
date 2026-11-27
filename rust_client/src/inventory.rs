@@ -820,6 +820,7 @@ impl WindowLayout {
         if menu_type == LOCAL_PLAYER_MENU_TYPE {
             return Self::player_inventory(screen);
         }
+        let native_generic_rows = Self::native_generic_rows(menu_type, container);
         let mut positions = Vec::<(i16, f32, f32)>::with_capacity(container + 36);
         let mut add = |slot: usize, x: f32, y: f32| {
             positions.push((slot as i16, x, y));
@@ -876,7 +877,9 @@ impl WindowLayout {
             add(container + 27 + k, player_x + k as f32 * 18.0, player_top + 58.0);
         }
         let native_background = matches!(menu_type, 10 | 12 | 14 | 22);
-        let mut layout = if native_background {
+        let mut layout = if let Some(rows) = native_generic_rows {
+            Self::from_native_generic(rows, positions, screen)
+        } else if native_background {
             Self::from_native_176x166(positions, screen)
         } else {
             Self::from_vanilla_positions(positions, screen)
@@ -894,6 +897,17 @@ impl WindowLayout {
             layout.recipe_buttons = Some((button(12.0), button(35.0)));
         }
         layout
+    }
+
+    /// Whether this menu/count pair is one of the native 26.3 generic chest
+    /// menus (rows 1 through 6, with nine container slots per row).
+    pub fn is_native_generic_menu(menu_type: u32, container: usize) -> bool {
+        Self::native_generic_rows(menu_type, container).is_some()
+    }
+
+    fn native_generic_rows(menu_type: u32, container: usize) -> Option<u32> {
+        let rows = menu_type.checked_add(1).filter(|rows| (1..=6).contains(rows))?;
+        (container == rows as usize * 9).then_some(rows)
     }
 
     /// Layout from just the container slot count for older HUD snapshots.
@@ -929,6 +943,58 @@ impl WindowLayout {
             panel,
             slots,
             title: Rect { x: panel.x + pad, y: panel.y + pad, w: content_w, h: title_h },
+            recipe_buttons: None,
+        }
+    }
+
+    /// Generic `ContainerScreen` uses the 176x(114+18*rows) native panel and
+    /// centers it in the ceil-scaled logical viewport.
+    fn from_native_generic(
+        rows: u32,
+        positions: Vec<(i16, f32, f32)>,
+        screen: (u32, u32),
+    ) -> Self {
+        let mut scale = 1u32;
+        while screen.0 / (scale + 1) >= 320 && screen.1 / (scale + 1) >= 240 {
+            scale += 1;
+        }
+        let s = scale as f32;
+        let image_height = 114 + 18 * rows;
+        let logical_w = screen.0.div_ceil(scale) as i64;
+        let logical_h = screen.1.div_ceil(scale) as i64;
+        let left = (logical_w - 176) / 2;
+        let top = (logical_h - i64::from(image_height)) / 2;
+        let panel = Rect {
+            x: left as f32 * s,
+            y: top as f32 * s,
+            w: 176.0 * s,
+            h: image_height as f32 * s,
+        };
+        let slots = positions
+            .into_iter()
+            .map(|(slot, x, y)| {
+                (
+                    slot,
+                    Rect {
+                        // The native item origin is (x,y); its 18x18 hitbox
+                        // starts one logical pixel earlier in each direction.
+                        x: panel.x + (x - 1.0) * s,
+                        y: panel.y + (y - 1.0) * s,
+                        w: 18.0 * s,
+                        h: 18.0 * s,
+                    },
+                )
+            })
+            .collect();
+        WindowLayout {
+            panel,
+            slots,
+            title: Rect {
+                x: panel.x + 8.0 * s,
+                y: panel.y + 6.0 * s,
+                w: 160.0 * s,
+                h: 10.0 * s,
+            },
             recipe_buttons: None,
         }
     }
@@ -1302,8 +1368,9 @@ mod tests {
         }
         // Outside the panel.
         assert_eq!(layout.slot_at(2.0, 2.0), None);
-        // The panel is centred.
-        assert!((layout.panel.x + layout.panel.w / 2.0 - 640.0).abs() < 0.5);
+        // Native GUI scale 3 uses ceil(1280/3)=427 logical pixels, then
+        // integer centering: left=(427-176)/2=125, rather than pixel center 640.
+        assert_eq!(layout.panel, Rect { x: 375.0, y: 108.0, w: 528.0, h: 504.0 });
     }
 
     #[test]
@@ -1466,6 +1533,49 @@ mod tests {
         let at_1024 = WindowLayout::for_menu(14, 3, (1024, 768));
         assert_eq!(at_1024.slots[0].1.w, 54.0, "native effective GUI scale is 3");
         assert_eq!((at_1024.panel.x, at_1024.panel.y), (249.0, 135.0));
+    }
+
+    #[test]
+    fn generic_container_layout_matches_native_rows_scale_and_hitboxes() {
+        for rows in 1..=6u32 {
+            let menu_type = rows - 1;
+            let container = rows as usize * 9;
+            assert!(WindowLayout::is_native_generic_menu(menu_type, container));
+            let layout = WindowLayout::for_menu(menu_type, container, (1024, 768));
+            assert_eq!(
+                layout.panel,
+                Rect {
+                    x: 249.0,
+                    y: ((256 - (114 + 18 * rows)) / 2 * 3) as f32,
+                    w: 528.0,
+                    h: (114 + 18 * rows) as f32 * 3.0,
+                }
+            );
+            assert_eq!(layout.slots.len(), container + 36);
+            let scale = 3.0;
+            let first = layout.slots.iter().find(|(slot, _)| *slot == 0).unwrap().1;
+            assert_eq!(
+                (first.x + scale, first.y + scale),
+                (layout.panel.x + 8.0 * scale, layout.panel.y + 18.0 * scale)
+            );
+            assert_eq!((first.w, first.h), (18.0 * scale, 18.0 * scale));
+            assert_eq!(layout.slot_at(first.x, first.y), Some(0));
+            assert_eq!(layout.slot_at(first.x + first.w, first.y), Some(1));
+            let last = layout.slots.iter().find(|(slot, _)| *slot == 8).unwrap().1;
+            assert_eq!(layout.slot_at(last.x + last.w, last.y), None);
+
+            let main = layout.slots.iter().find(|(slot, _)| *slot == container as i16).unwrap().1;
+            let expected_main_y = layout.panel.y + (18 * rows + 31) as f32 * scale;
+            assert_eq!(main.y + scale, expected_main_y);
+            let hotbar = layout.slots.iter().find(|(slot, _)| *slot == (container + 27) as i16).unwrap().1;
+            assert_eq!(hotbar.y + scale, layout.panel.y + (18 * rows + 89) as f32 * scale);
+        }
+
+        assert!(!WindowLayout::is_native_generic_menu(0, 0));
+        assert!(!WindowLayout::is_native_generic_menu(6, 63));
+        assert!(!WindowLayout::is_native_generic_menu(2, 26));
+        let undersized = WindowLayout::for_menu(0, 9, (100, 100));
+        assert_eq!((undersized.panel.x, undersized.panel.y), (-38.0, -16.0));
     }
 
     #[test]

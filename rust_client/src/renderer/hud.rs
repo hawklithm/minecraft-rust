@@ -1140,6 +1140,13 @@ fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),stack:&cra
     }
 }
 
+fn draw_window_item_count(out: &mut (Vec<HudVertex>, Vec<u32>), x: f32, y: f32,
+                          label: &str, scale: f32, w: u32, h: u32) {
+    push_text(out, x + scale, y + scale, label, scale,
+              [63.0 / 255.0, 63.0 / 255.0, 63.0 / 255.0, 1.0], w, h);
+    push_text(out, x, y, label, scale, [1.0; 4], w, h);
+}
+
 fn draw_gui_sprite(out: &mut (Vec<HudVertex>, Vec<u32>), key: &str,
                    dest: (f32, f32, f32, f32), crop: Option<(u32, u32)>, w: u32, h: u32) -> bool {
     let crop = crop.map(|(width, height)| (0, 0, width, height));
@@ -1176,8 +1183,8 @@ fn draw_window_stack(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32,
             let label = stack.count.to_string();
             let text_scale = scale;
             let tw = text_width(&label, text_scale);
-            push_text(out, rect.2 - tw - scale, rect.3 - 8.0 * scale, &label, text_scale,
-                      [1.0, 1.0, 1.0, 1.0], w, h);
+            draw_window_item_count(out, icon.2 + scale - tw, icon.1 + 9.0 * scale,
+                                   &label, text_scale, w, h);
         }
     }
     if hover {
@@ -1188,6 +1195,20 @@ fn draw_window_stack(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32,
         push_quad(out, rect.0, rect.1, rect.0 + edge, rect.3, color, w, h);
         push_quad(out, rect.2 - edge, rect.1, rect.2, rect.3, color, w, h);
     }
+}
+
+fn draw_window_slot_highlight(
+    out: &mut (Vec<HudVertex>, Vec<u32>),
+    rect: (f32, f32, f32, f32),
+    scale: f32,
+    sprite: &str,
+    w: u32,
+    h: u32,
+) {
+    let x = rect.0 - 3.0 * scale;
+    let y = rect.1 - 3.0 * scale;
+    let _ = draw_gui_sprite(out, sprite,
+        (x, y, x + 24.0 * scale, y + 24.0 * scale), Some((24, 24)), w, h);
 }
 
 fn draw_durability_bar(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32, f32), stack: &crate::inventory::Stack, w: u32, h: u32) {
@@ -1290,8 +1311,29 @@ fn draw_window(
     let layout = crate::inventory::WindowLayout::for_menu(panel.menu_type, panel.container_slots, (w, h));
     let p = layout.panel;
     push_quad(out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.20], w, h);
+    let native_generic = crate::inventory::WindowLayout::is_native_generic_menu(
+        panel.menu_type,
+        panel.container_slots,
+    );
     let native_core = matches!(panel.menu_type, 12 | 14);
-    if native_core {
+    if native_generic {
+        let scale = p.w / 176.0;
+        let rows = panel.menu_type + 1;
+        let upper_h = 18 * rows + 17;
+        let _ = draw_gui_sprite_crop(out, "container/generic_54",
+            (p.x, p.y, p.x + 176.0 * scale, p.y + upper_h as f32 * scale),
+            Some((0, 0, 176, upper_h)), w, h);
+        let lower_y = p.y + upper_h as f32 * scale;
+        let _ = draw_gui_sprite_crop(out, "container/generic_54",
+            (p.x, lower_y, p.x + 176.0 * scale, lower_y + 96.0 * scale),
+            Some((0, 126, 176, 96)), w, h);
+        let label_color = [64.0 / 255.0, 64.0 / 255.0, 64.0 / 255.0, 1.0];
+        push_text(out, p.x + 8.0 * scale, p.y + 6.0 * scale, &panel.title, scale,
+                  label_color, w, h);
+        let inventory_label = crate::lang::translate("container.inventory").unwrap_or("Inventory");
+        push_text(out, p.x + 8.0 * scale, p.y + (20 + 18 * rows) as f32 * scale,
+                  inventory_label, scale, label_color, w, h);
+    } else if native_core {
         let key = if panel.menu_type == 12 { "container/crafting_table" } else { "container/furnace" };
         if !draw_gui_sprite(out, key, (p.x, p.y, p.x + p.w, p.y + p.h), Some((176, 166)), w, h) {
             push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
@@ -1360,35 +1402,66 @@ fn draw_window(
         }
     }
     let hover = layout.slot_at(cursor.0, cursor.1);
-    let scale = if native_core { p.w / 176.0 } else { 1.0 };
+    let scale = if native_core || native_generic { p.w / 176.0 } else { 1.0 };
+    if native_generic {
+        if let Some((_, rect)) = layout.slots.iter().find(|(slot, _)| hover == Some(*slot)) {
+            draw_window_slot_highlight(
+                out,
+                (rect.x, rect.y, rect.x + rect.w, rect.y + rect.h),
+                scale,
+                "container/slot_highlight_back",
+                w,
+                h,
+            );
+        }
+    }
     for (slot, r) in &layout.slots {
         let stack = panel.slots.get(*slot as usize).and_then(Option::as_ref);
-        if native_core {
+        if native_core || native_generic {
             draw_window_stack(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
-                              hover == Some(*slot), scale, registry, tick, w, h);
+                              hover == Some(*slot) && !native_generic, scale, registry, tick, w, h);
         } else {
             draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
                       [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), registry, w, h, tick);
         }
         // Separator row between the container grid and the player inventory.
-        if !native_core && *slot as usize == panel.container_slots - 1 {
+        if !native_core && !native_generic && *slot as usize == panel.container_slots - 1 {
             push_quad(out, p.x + 10.0, r.y + r.h + 5.0, p.x + p.w - 10.0, r.y + r.h + 7.0,
                       [0.35, 0.35, 0.38, 0.9], w, h);
         }
     }
+    if native_generic {
+        if let Some((_, rect)) = layout.slots.iter().find(|(slot, _)| hover == Some(*slot)) {
+            draw_window_slot_highlight(
+                out,
+                (rect.x, rect.y, rect.x + rect.w, rect.y + rect.h),
+                scale,
+                "container/slot_highlight_front",
+                w,
+                h,
+            );
+        }
+    }
     if let Some(stack) = panel.carried.as_ref() {
         let count = stack.count;
-        let s = if native_core { scale * 16.0 } else { 32.0 };
+        let s = if native_core || native_generic { scale * 16.0 } else { 32.0 };
         let (cx, cy) = cursor;
         let icon = (cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0);
         draw_item(out,icon,stack,registry,tick,w,h);
         draw_durability_bar(out, icon, stack, w, h);
         if count > 1 {
-            push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
-                      1.5, [1.0, 1.0, 1.0, 0.98], w, h);
+            if native_generic {
+                let label = count.to_string();
+                let text_w = text_width(&label, scale);
+                draw_window_item_count(out, icon.2 + scale - text_w, icon.1 + 9.0 * scale,
+                                       &label, scale, w, h);
+            } else {
+                push_text(out, cx + s / 2.0 - 8.0, cy + s / 2.0 - 12.0, &format!("{}", count),
+                          1.5, [1.0, 1.0, 1.0, 0.98], w, h);
+            }
         }
     }
-    if !native_core {
+    if !native_core && !native_generic {
         push_text(out, p.x + 10.0, p.y + p.h + 4.0,
                   "LEFT PICK  RIGHT ONE  SHIFT MOVE  ESC CLOSE", 1.5,
                   [0.85, 0.85, 0.9, 0.9], w, h);
