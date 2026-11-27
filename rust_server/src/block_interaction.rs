@@ -6074,14 +6074,19 @@ impl BlockWorld {
             let mut block_updates = Vec::new();
             for (si, section) in chunk.sections.iter().enumerate() {
                 if section.block_light.data.iter().any(|&b| b != 0) {
-                    block_y_mask |= 1u64 << si;
+                    block_y_mask |= 1u64 << (si + 1);
                     block_updates.push(section.block_light.data.clone());
                 } else {
-                    empty_block_y_mask |= 1u64 << si;
+                    empty_block_y_mask |= 1u64 << (si + 1);
                 }
             }
             debug_assert_eq!(block_updates.len(), block_y_mask.count_ones() as usize);
-            debug_assert_eq!(block_y_mask | empty_block_y_mask, (1u64 << SECTION_COUNT) - 1);
+            debug_assert_eq!(
+                block_y_mask | empty_block_y_mask,
+                ((1u64 << SECTION_COUNT) - 1) << 1
+            );
+            debug_assert_eq!((block_y_mask | empty_block_y_mask) & 1, 0);
+            debug_assert_eq!((block_y_mask | empty_block_y_mask) & (1u64 << (SECTION_COUNT + 1)), 0);
             out.push((
                 pos.0,
                 pos.1,
@@ -7378,6 +7383,44 @@ pub fn block_registry() -> &'static crate::blocks::BlockRegistry {
 mod tests {
     use super::*;
     use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
+
+    #[test]
+    fn light_delta_uses_padded_wire_section_bits_and_keeps_nibbles() {
+        let (cx, cz) = (-1, -1);
+        let mut world = BlockWorld::new(42);
+        let mut chunk = crate::worldgen::generate_chunk(cx, cz, 42);
+        for section in &mut chunk.sections {
+            section.block_light.data.fill(0);
+        }
+        let torch = crate::worldgen::block_id("torch").unwrap();
+        chunk.set_block_in_section(8, 100, 8, torch);
+        world.chunks.insert((cx, cz), chunk);
+        world.light_dirty.insert((cx, cz));
+
+        let updates = world.take_light_updates();
+        let (_, _, update) = updates
+            .iter()
+            .find(|(x, z, _)| (*x, *z) == (cx, cz))
+            .expect("dirty chunk produces a light delta");
+        let wire_section_mask = ((1u64 << crate::worldgen::SECTION_COUNT) - 1) << 1;
+        assert_eq!(update.block_y_mask | update.empty_block_y_mask, wire_section_mask);
+        assert_eq!(update.block_y_mask & update.empty_block_y_mask, 0);
+        assert_eq!((update.block_y_mask | update.empty_block_y_mask) & 1, 0);
+        assert_eq!(
+            (update.block_y_mask | update.empty_block_y_mask)
+                & (1u64 << (crate::worldgen::SECTION_COUNT + 1)),
+            0
+        );
+
+        let section_index = ((100 - crate::worldgen::MIN_Y) / 16) as usize;
+        let wire_bit = 1u64 << (section_index + 1);
+        assert_ne!(update.block_y_mask & wire_bit, 0, "section 10 maps to wire bit 11");
+        let update_index = (update.block_y_mask & (wire_bit - 1)).count_ones() as usize;
+        assert_eq!(update.block_updates[update_index].len(), 2048);
+        let section = &world.chunks[&(cx, cz)].sections[section_index];
+        assert_eq!(section.block_light.get(8, 4, 8), 14, "torch source nibble survives");
+        assert_eq!(update.block_updates[update_index], section.block_light.data);
+    }
 
     #[test]
     fn e249_native23_container_three_world_restarts(){

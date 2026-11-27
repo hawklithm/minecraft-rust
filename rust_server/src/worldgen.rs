@@ -967,16 +967,18 @@ impl WorldChunk {
     /// `ClientboundLightUpdatePacketData(pos, lightEngine, skyFilter, blockFilter)`
     /// does (see `LayerLightSectionStorage`).
     pub fn light_data(&self) -> LightUpdateData {
-        let section_mask: u64 = (1u64 << SECTION_COUNT) - 1;
+        // The protocol bitset includes a lower padding layer at bit 0, so
+        // world sections 0..SECTION_COUNT map to wire bits 1..=SECTION_COUNT.
+        let section_mask: u64 = ((1u64 << SECTION_COUNT) - 1) << 1;
         let mut block_y_mask = 0u64;
         let mut empty_block_y_mask = 0u64;
         let mut block_updates = Vec::new();
         for (si, section) in self.sections.iter().enumerate() {
             if section.block_light.data.iter().any(|&b| b != 0) {
-                block_y_mask |= 1u64 << si;
+                block_y_mask |= 1u64 << (si + 1);
                 block_updates.push(section.block_light.data.clone());
             } else {
-                empty_block_y_mask |= 1u64 << si;
+                empty_block_y_mask |= 1u64 << (si + 1);
             }
         }
         LightUpdateData {
@@ -1389,12 +1391,17 @@ mod tests {
         assert_eq!(p::read_varint(&payload, &mut off), 0); // block entities
         let light = chunk_packet::read_light_data(&payload, &mut off);
         assert_eq!(light.sky_updates.len(), SECTION_COUNT);
-        assert_eq!(light.sky_y_mask, (1u64 << SECTION_COUNT) - 1);
+        let wire_section_mask = ((1u64 << SECTION_COUNT) - 1) << 1;
+        assert_eq!(light.sky_y_mask, wire_section_mask);
+        assert_eq!(light.sky_y_mask & 1, 0, "bit 0 is lower padding");
+        assert_eq!(light.sky_y_mask & (1u64 << (SECTION_COUNT + 1)), 0, "bit 25 is upper padding");
         // E91 (M4-2): non-empty block-light layers are shipped, the rest are
         // advertised via empty_block_y_mask (vanilla LightUpdatePacketData).
         assert_eq!(light.block_updates.len(), light.block_y_mask.count_ones() as usize);
-        assert_eq!(light.block_y_mask | light.empty_block_y_mask, (1u64 << SECTION_COUNT) - 1);
+        assert_eq!(light.block_y_mask | light.empty_block_y_mask, wire_section_mask);
         assert_eq!(light.block_y_mask & light.empty_block_y_mask, 0);
+        assert_eq!((light.block_y_mask | light.empty_block_y_mask) & 1, 0);
+        assert_eq!((light.block_y_mask | light.empty_block_y_mask) & (1u64 << (SECTION_COUNT + 1)), 0);
         assert!(light.block_updates.iter().all(|l| l.len() == 2048));
         assert_eq!(off, payload.len());
         // Re-encode + compare (byte-level end-to-end).
@@ -1444,6 +1451,11 @@ mod tests {
         crate::light_engine::recompute(&mut c.sections);
         let data = c.light_data();
         assert_ne!(data.block_y_mask, 0, "generated chunk must ship block-light layers");
+        let torch_section = ((100 - MIN_Y) / 16) as usize;
+        let torch_wire_bit = 1u64 << (torch_section + 1);
+        assert_ne!(data.block_y_mask & torch_wire_bit, 0, "torch section uses its padded wire bit");
+        assert_eq!(data.block_y_mask & 1, 0, "bit 0 is lower padding");
+        assert_eq!(data.block_y_mask & (1u64 << (SECTION_COUNT + 1)), 0, "bit 25 is upper padding");
         assert!(!data.block_updates.is_empty());
         let mut sources = 0usize;
         let mut lit_cells = 0usize;
