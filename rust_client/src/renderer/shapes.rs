@@ -401,10 +401,25 @@ mod tests {
     #[test]
     fn shape_table_has_the_expected_size() {
         if !available() { return; }
-        // E132: multipart blocks (walls/fences/panes/fire/vines...) now merge all
-        // of their refs instead of only `refs[0]`, so both counts grew.
-        assert_eq!(shape_count(), 12197, "形状数（含 multipart 合并）");
-        assert_eq!(box_count(), 176270, "显式四边形数");
+        // Both frozen 26.3 profiles remain usable as controls. The native
+        // closed-chest profile adds exactly eight shapes and 312 quads.
+        // Require all sixteen mappings together, so a partially baked profile
+        // cannot silently select the old baseline expectations.
+        let chest_states = [5543, 5544, 5549, 5550, 5555, 5556, 5561, 5562,
+                            12974, 12975, 12980, 12981, 12986, 12987, 12992, 12993];
+        let ids: std::collections::BTreeSet<_> = chest_states.iter().map(|&s| shape_id(s)).collect();
+        if ids.iter().any(|&id| id != NO_SHAPE) {
+            assert!(!ids.contains(&NO_SHAPE), "native chest mappings must be complete");
+            assert_eq!(ids.len(), 8, "two materials and four facing geometries");
+            for state in chest_states {
+                assert_eq!(shape_of(state).len(), 39, "native UV-cell split for state {state}");
+            }
+            assert_eq!(shape_count(), 12205, "native closed-chest profile shapes");
+            assert_eq!(box_count(), 176582, "native closed-chest profile quads");
+        } else {
+            assert_eq!(shape_count(), 12197, "frozen baseline profile shapes");
+            assert_eq!(box_count(), 176270, "frozen baseline profile quads");
+        }
     }
 
     /// 面方向码必须与 `mesher::Face::code()` 一致。
