@@ -39,6 +39,9 @@ use crate::chunk_nbt::DataLayer;
 use crate::worldgen::{WorldSection, SECTION_COUNT};
 use std::sync::OnceLock;
 
+#[path = "light_engine_optical_data.rs"]
+mod optical_state_data;
+
 const WIDTH: usize = 16;
 const SECTION_HEIGHT: usize = 16;
 const WORLD_CELLS_Y: usize = SECTION_COUNT * SECTION_HEIGHT; // 384
@@ -101,6 +104,15 @@ pub fn emission_for_block(id: u32) -> u8 {
 pub fn opacity_for_block(id: u32) -> u8 {
     let table = OPACITY_TABLE.get_or_init(build_opacity_table);
     table.get(id as usize).copied().unwrap_or(crate::lighting::MIN_OPACITY)
+}
+
+/// Official 26.3 optical tuple for a resolved native state id.
+fn optical_for_state(state_id: u32) -> Option<optical_state_data::NativeOptical> {
+    optical_state_data::optical(state_id)
+}
+
+pub(super) fn same_state_optics(a: u32, b: u32) -> bool {
+    optical_for_state(a) == optical_for_state(b)
 }
 
 /// Solve the block-light field for one chunk.  Returns `CELLS` nibbles
@@ -309,6 +321,148 @@ pub fn solve_region(
     Some(out)
 }
 
+
+const FACE_DOWN: u8 = 1 << 0;
+const FACE_UP: u8 = 1 << 1;
+const FACE_NORTH: u8 = 1 << 2;
+const FACE_SOUTH: u8 = 1 << 3;
+const FACE_WEST: u8 = 1 << 4;
+const FACE_EAST: u8 = 1 << 5;
+
+fn optical_or_opaque(state_id: u32) -> optical_state_data::NativeOptical {
+    optical_state_data::optical(state_id).unwrap_or(optical_state_data::NativeOptical {
+        light_dampening: 15, propagates_skylight_down: false, light_permeable: false, face_mask: 63,
+    })
+}
+
+/// Solve state-aware sky light for one loaded chunk. `state_at` accepts world coordinates.
+pub fn solve_sky<F>(sections: &[WorldSection], chunk: (i32, i32), mut state_at: F) -> Vec<u8>
+where F: FnMut(i32, i32, i32) -> u32 {
+    assert_eq!(sections.len(), SECTION_COUNT);
+    let mut ids = vec![0u32; CELLS];
+    for gy in 0..WORLD_CELLS_Y {
+        for z in 0..WIDTH { for x in 0..WIDTH {
+            let index = cell_index(x, gy, z);
+            let wx = chunk.0 * 16 + x as i32;
+            let wz = chunk.1 * 16 + z as i32;
+            let wy = crate::worldgen::MIN_Y + gy as i32;
+            ids[index] = state_at(wx, wy, wz);
+        }}
+    }
+    solve_sky_field(&ids, WIDTH, WIDTH)
+}
+
+fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
+    let height = WORLD_CELLS_Y;
+    let count = width * depth * height;
+    assert_eq!(ids.len(), count);
+    let idx = |x: usize, y: usize, z: usize| (y * depth + z) * width + x;
+    let mut light = vec![0u8; count];
+    let mut buckets: Vec<Vec<usize>> = (0..16).map(|_| Vec::new()).collect();
+    // Native propagatesSkylightDown preserves direct 15; it is not attenuated per block.
+    for z in 0..depth { for x in 0..width {
+        for y in (0..height).rev() {
+            let i = idx(x, y, z);
+            if !optical_or_opaque(ids[i]).propagates_skylight_down { break; }
+            light[i] = 15;
+        }
+    }}
+    // Only direct-sky cells bordering a lower cell can increase the field.
+    for z in 0..depth { for x in 0..width { for y in 0..height {
+        let i=idx(x,y,z);
+        if light[i]!=15 { continue; }
+        let needs_edge = (x>0 && light[idx(x-1,y,z)]<15)
+            || (x+1<width && light[idx(x+1,y,z)]<15)
+            || (z>0 && light[idx(x,y,z-1)]<15)
+            || (z+1<depth && light[idx(x,y,z+1)]<15)
+            || (y>0 && light[idx(x,y-1,z)]<15)
+            || (y+1<height && light[idx(x,y+1,z)]<15);
+        if needs_edge { buckets[15].push(i); }
+    }}}
+    for level in (1..=15usize).rev() {
+        let queue = std::mem::take(&mut buckets[level]);
+        for i in queue {
+            if light[i] != level as u8 { continue; }
+            let x = i % width;
+            let rest = i / width;
+            let z = rest % depth;
+            let y = rest / depth;
+            let from = optical_or_opaque(ids[i]);
+            let mut visit = |nx: usize, ny: usize, nz: usize, out: &mut Vec<u8>, qs: &mut Vec<Vec<usize>>, toward: u8, opposite: u8| {
+                let ni = idx(nx, ny, nz);
+                let to = optical_or_opaque(ids[ni]);
+                // shortcut: only fully light-impermeable face pairs occlude; partial voxel faces are treated as open until native shape-union data is modeled.
+                if !from.light_permeable && !to.light_permeable && from.face_mask & toward != 0 && to.face_mask & opposite != 0 { return; }
+                let attenuation = to.light_dampening.max(1);
+                let next = (level as u8).saturating_sub(attenuation);
+                if next > out[ni] {
+                    out[ni] = next;
+                    if next > 1 { qs[next as usize].push(ni); }
+                }
+            };
+            if x > 0 { visit(x-1,y,z,&mut light,&mut buckets,FACE_WEST,FACE_EAST); }
+            if x+1 < width { visit(x+1,y,z,&mut light,&mut buckets,FACE_EAST,FACE_WEST); }
+            if z > 0 { visit(x,y,z-1,&mut light,&mut buckets,FACE_NORTH,FACE_SOUTH); }
+            if z+1 < depth { visit(x,y,z+1,&mut light,&mut buckets,FACE_SOUTH,FACE_NORTH); }
+            if y > 0 { visit(x,y-1,z,&mut light,&mut buckets,FACE_DOWN,FACE_UP); }
+            if y+1 < height { visit(x,y+1,z,&mut light,&mut buckets,FACE_UP,FACE_DOWN); }
+        }
+    }
+    light
+}
+
+/// Solve state-aware sky over all nine loaded chunks; `None` means caller must use local fallback.
+pub fn solve_sky_region<F>(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    mut state_at: F,
+) -> Option<Vec<((i32, i32), Vec<u8>)>>
+where F: FnMut(i32, i32, i32) -> u32 {
+    const RW: usize = REGION_WIDTH;
+    let mut coords = Vec::with_capacity(9);
+    for dz in -1..=1 { for dx in -1..=1 {
+        let p=(center.0+dx,center.1+dz);
+        if !chunks.contains_key(&p) { return None; }
+        coords.push(p);
+    }}
+    let mut ids=vec![0u32;REGION_CELLS];
+    for &p in &coords {
+        let chunk=&chunks[&p];
+        let ox=((p.0-(center.0-1)) as usize)*WIDTH;
+        let oz=((p.1-(center.1-1)) as usize)*WIDTH;
+        for gy in 0..WORLD_CELLS_Y {
+            for z in 0..WIDTH { for x in 0..WIDTH {
+                let wx=p.0*16+x as i32; let wz=p.1*16+z as i32; let wy=crate::worldgen::MIN_Y+gy as i32;
+                ids[region_index(ox+x,gy,oz+z)]=state_at(wx,wy,wz);
+            }}
+        }
+    }
+    let field=solve_sky_field(&ids,RW,RW);
+    let mut out=Vec::with_capacity(coords.len());
+    for p in coords {
+        let ox=((p.0-(center.0-1)) as usize)*WIDTH;
+        let oz=((p.1-(center.1-1)) as usize)*WIDTH;
+        let mut chunkfield=vec![0u8;CELLS];
+        for y in 0..WORLD_CELLS_Y { for z in 0..WIDTH { for x in 0..WIDTH {
+            chunkfield[cell_index(x,y,z)]=field[region_index(ox+x,y,oz+z)];
+        }}}
+        out.push((p,chunkfield));
+    }
+    Some(out)
+}
+
+pub fn apply_sky_to_sections(sections: &mut [WorldSection], light: &[u8]) {
+    assert_eq!(sections.len(), SECTION_COUNT);
+    assert_eq!(light.len(), CELLS);
+    for (si, section) in sections.iter_mut().enumerate() {
+        section.sky_light = DataLayer::empty();
+        for sy in 0..SECTION_HEIGHT { for z in 0..WIDTH { for x in 0..WIDTH {
+            let v=light[cell_index(x,si*SECTION_HEIGHT+sy,z)];
+            if v!=0 { section.sky_light.set(x as u8,sy as u8,z as u8,v); }
+        }}}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +603,33 @@ mod tests {
     }
 
     #[test]
+    fn sky_region_propagates_laterally_across_loaded_chunk_edge() {
+        let mut chunks=region();
+        let stone=worldgen::STONE;
+        let center=chunks.get_mut(&(0,0)).unwrap();
+        put(&mut center.sections,15,195,0,stone); // world roof y=131
+        let results=solve_sky_region((0,0),&chunks,|x,y,z| {
+            let chunk=&chunks[&(x>>4,z>>4)];
+            crate::block_states::state_of(chunk.block_at((x&15) as usize,y,(z&15) as usize))
+        }).unwrap();
+        assert_eq!(at(region_field(&results,(0,0)),15,195,0),0);
+        assert_eq!(at(region_field(&results,(0,0)),15,194,0),14);
+        assert_eq!(at(region_field(&results,(1,0)),0,194,0),15);
+        put(&mut chunks.get_mut(&(0,0)).unwrap().sections,15,195,0,worldgen::AIR);
+        let opened=solve_sky_region((0,0),&chunks,|x,y,z| {
+            let chunk=&chunks[&(x>>4,z>>4)];
+            crate::block_states::state_of(chunk.block_at((x&15) as usize,y,(z&15) as usize))
+        }).unwrap();
+        assert_eq!(at(region_field(&opened,(0,0)),15,194,0),15);
+        put(&mut chunks.get_mut(&(0,0)).unwrap().sections,15,195,0,stone);
+        let restored=solve_sky_region((0,0),&chunks,|x,y,z| {
+            let chunk=&chunks[&(x>>4,z>>4)];
+            crate::block_states::state_of(chunk.block_at((x&15) as usize,y,(z&15) as usize))
+        }).unwrap();
+        assert_eq!(at(region_field(&restored,(0,0)),15,194,0),14);
+    }
+
+    #[test]
     fn solve_region_needs_all_nine_neighbours() {
         let mut one = std::collections::HashMap::new();
         one.insert((0, 0), world_chunk(0, 0));
@@ -502,6 +683,26 @@ mod tests {
         // opposite corner chunk (-1,-1).
         assert_eq!(at(region_field(&results, (-1, -1)), 0, 100, 8), 0);
         assert_eq!(at(region_field(&results, (1, 1)), 15, 100, 8), 15);
+    }
+
+    #[test]
+    fn native_direct_sky_grass_air_trapped_chest_sequence() {
+        let sections = empty_column();
+        let pos = (8, crate::worldgen::MIN_Y + 100, 8);
+        let grass = crate::block_states::state_of(crate::worldgen::GRASS_BLOCK);
+        let chest = 12975; // native trapped_chest[facing=north,type=single,waterlogged=false]
+        let solve_with = |target_state: u32| solve_sky(&sections, (0,0), |x,y,z| {
+            if (x,y,z) == pos { target_state } else { crate::block_states::state_of(crate::worldgen::AIR) }
+        });
+        let grass_light=solve_with(grass);
+        assert_eq!(at(&grass_light,8,100,8),0);
+        let air_light=solve_with(0);
+        assert_eq!(at(&air_light,8,100,8),15);
+        let chest_light=solve_with(chest);
+        assert_eq!(at(&chest_light,8,100,8),15);
+        assert_eq!(at(&chest_light,8,101,8),15);
+        assert_eq!(optical_for_state(chest).unwrap().light_dampening,0);
+        assert!(optical_for_state(chest).unwrap().propagates_skylight_down);
     }
 
     #[test]

@@ -1066,10 +1066,9 @@ async fn configuration_stage(
                     interaction.tick(&mut world)
                 };
                 send_effects(conn, &state, player_key, &effects).await;
-                // E91 (M4-2): block changes recompute the chunk's block light
-                // and stream it as CB 49 `light_update` ([varint x][varint z]
-                // + ClientboundLightUpdatePacketData). Sky layers are omitted:
-                // vanilla only sends the layers that actually changed.
+                // Block/sky changes stream through CB 49 `light_update`
+                // ([varint x][varint z] + ClientboundLightUpdatePacketData);
+                // only layers whose canonical values changed are included.
                 let light_updates = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     let updates = world.take_light_updates();
@@ -3378,6 +3377,9 @@ async fn sync_chunk_view(
         // All required chunks are ready. Build and publish the batch only now.
         let payloads: Vec<Vec<u8>> = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            // A newly loaded/generated chunk can carry stale stored light.
+            // Settle its loaded neighborhood before freezing any CB 46 bytes.
+            world.settle_light_before_chunk_send();
             add.iter()
                 .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
                 .collect()
@@ -3420,38 +3422,26 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     // signal and immediately issue RCON commands; previously the 5x5 spawn
     // region and biome payloads were still generated under `world.lock()`
     // after that signal, blocking `respawn`/`gamerule` for 9-10 s. Packet
-    // order and bytes are unchanged — only the readiness point moves.
+    // order stays the same; CB 46 light now reflects the settled world state.
     // S1 (E55): the chunk comes from the shared live world so dig/place edits
     // made by later connections see the same blocks. First generation is the
-    // pinned worldgen (seed 42) — initial wire bytes unchanged.
-    let center_payload = {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        // E104: the overlay switch lives in `chunk_payload`; the NBT needs the
-        // chunk itself, so it stays here.
-        let overlay = world.states.clone();
-        let chunk = world.get_or_generate(0, 0);
-        let _nbt = chunk.to_full_chunk_nbt();
-        if overlay.is_empty() {
-            chunk.level_chunk_payload()
-        } else {
-            chunk.level_chunk_payload_with(|x, y, z| overlay.get(&(x, y, z)).copied())
-        }
-    };
-    // S3 (E57): the surrounding spawn region, one batch.
-    let region: Vec<Vec<u8>> = {
+    // pinned worldgen (seed 42); sky settles before initial serialization.
+    let (center_payload, region, biomes) = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
-        keys.into_iter()
-            .filter(|k| *k != (0, 0))
-            .map(|(cx, cz)| chunk_payload(&mut world, cx, cz))
-            .collect()
-    };
-    // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla sends
-    // biome data alongside the initial chunk load).
-    let biomes = {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
-        chunks_biomes_payload(&mut world, &keys)
+        // Load the spawn neighborhood before solving; otherwise the center
+        // payload can freeze a single-chunk fallback before neighbors exist.
+        world.settle_light_before_chunk_send();
+        let center = chunk_payload(&mut world, 0, 0);
+        // S3 (E57): the surrounding spawn region, one batch.
+        let region: Vec<Vec<u8>> = keys.iter()
+            .filter(|k| **k != (0, 0))
+            .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
+            .collect();
+        // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla
+        // sends biome data alongside the initial chunk load).
+        let biomes = chunks_biomes_payload(&mut world, &keys);
+        (center, region, biomes)
     };
 
     conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;

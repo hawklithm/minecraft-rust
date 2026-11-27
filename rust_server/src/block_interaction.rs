@@ -1036,6 +1036,8 @@ pub struct BlockWorld {
     pub last_minecart_tick: Option<std::time::Instant>,
     dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
     light_dirty: std::collections::BTreeSet<(i32, i32)>,
+    sky_dirty: std::collections::BTreeSet<(i32, i32)>,
+    pending_light_updates: Vec<(i32, i32, crate::chunk_packet::LightUpdateData)>,
     last_save: Option<std::time::Instant>,
     last_pickup_tick: Option<std::time::Instant>,
     next_container_id: u32,
@@ -1078,6 +1080,8 @@ impl BlockWorld {
             storage: None,
             dirty_chunks: std::collections::BTreeSet::new(),
             light_dirty: std::collections::BTreeSet::new(),
+            sky_dirty: std::collections::BTreeSet::new(),
+            pending_light_updates: Vec::new(),
             client_information: std::collections::BTreeMap::new(),
             last_save: None,
             inventories: std::collections::BTreeMap::new(),
@@ -1847,11 +1851,13 @@ impl BlockWorld {
             }
         }
         for (pos, block_id, state) in lit_updates {
+            let old_state = self.state_at(pos);
             if state == crate::block_states::state_of(block_id) {
                 self.states.remove(&pos);
             } else {
                 self.states.insert(pos, state);
             }
+            self.note_light_state_change(pos, old_state, state);
             self.prop_broadcast.push((pos, state));
             self.notify_block_change(pos);
         }
@@ -4623,6 +4629,7 @@ impl BlockWorld {
     /// Insert a loaded or generated chunk and restore its block-entity state.
     fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk) {
         self.chunks.insert((cx, cz), chunk);
+        self.mark_sky_dirty_neighborhood(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
         let restored=match Self::container_items_from_chunk_with_context(&self.chunks[&(cx,cz)],self.component_context.as_ref()){
             Ok(restored)=>restored,Err(error)=>{eprintln!("component storage chunk ({cx},{cz}): {error}");self.component_storage_error=Some(error);return;}
@@ -4679,6 +4686,24 @@ impl BlockWorld {
         self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted")
     }
 
+    fn mark_sky_dirty_neighborhood(&mut self, cx: i32, cz: i32) {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let chunk = (cx + dx, cz + dz);
+                if self.chunks.contains_key(&chunk) {
+                    self.sky_dirty.insert(chunk);
+                }
+            }
+        }
+    }
+
+    /// Canonicalize loaded light before serializing a chunk batch. Preserve
+    /// resulting CB 49 deltas for the ordinary tracked-client broadcast path.
+    pub fn settle_light_before_chunk_send(&mut self) {
+        let updates = self.take_light_updates();
+        self.pending_light_updates.extend(updates);
+    }
+
     /// E65: how many chunks actually came back from
 /// disk (probe diagnostic).
     pub fn chunks_loaded_from_storage(&self) -> u64 {
@@ -4689,6 +4714,8 @@ impl BlockWorld {
 /// images.
     pub fn save_world(&mut self) -> Result<(), String> {
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
+        let light_updates = self.take_light_updates();
+        self.pending_light_updates.extend(light_updates);
         let keys: Vec<(i32, i32)> = self.dirty_chunks.iter().copied().collect();
         // Embed the runtime container contents before borrowing
         // &mut self.storage (otherwise the borrow checker rejects it).
@@ -5338,6 +5365,7 @@ impl BlockWorld {
         if new_state == old_state {
             return;
         }
+        self.note_light_state_change(pos, old_state, new_state);
         if new_state != crate::block_states::state_of(id) {
             self.states.insert(pos, new_state);
         } else {
@@ -5466,6 +5494,15 @@ impl BlockWorld {
             return base + age as u32;
         }
         base
+    }
+
+    fn note_light_state_change(&mut self, pos: Pos, old_state: u32, new_state: u32) {
+        if !crate::light_engine::same_state_optics(old_state, new_state) {
+            let chunk = (pos.0 >> 4, pos.2 >> 4);
+            self.light_dirty.insert(chunk);
+            self.mark_sky_dirty_neighborhood(chunk.0, chunk.1);
+            self.dirty_chunks.insert(chunk);
+        }
     }
 
     ///
@@ -6000,105 +6037,72 @@ impl BlockWorld {
         // chunk's light
 // field. Recompute once per tick, not per write.
         self.light_dirty.insert((cx, cz));
+        self.mark_sky_dirty_neighborhood(cx, cz);
         true
     }
 
-    ///
-/// E91 (M4-2): drain the dirty chunk set, recompute each chunk's block
-    /// light with `light_engine`, and
-/// return the wire payloads for CB 49
-    /// `light_update`. Sky light is
-/// static in this world model, so the delta
-    /// carries **only** the block
-/// layer (vanilla sends only changed layers).
+    /// Recompute block and state-aware sky light for dirty loaded regions, apply
+    /// both canonical fields, and return independent per-section CB 49 deltas.
     pub fn take_light_updates(
         &mut self,
     ) -> Vec<(i32, i32, crate::chunk_packet::LightUpdateData)> {
         use crate::chunk_packet::LightUpdateData;
         use crate::worldgen::SECTION_COUNT;
-        let dirty: std::collections::BTreeSet<(i32, i32)> =
-            std::mem::take(&mut self.light_dirty);
-
-        //
-// E93 (M4-4 follow-up): solve a 3x3 region whenever all nine chunks
-        // are loaded, so block light crosses chunk borders instead of being
-        // cut
-// off (E91's documented limitation). At the view edge fall back
-        // to the single-chunk
-// solver. Overlapping dirty regions are merged
-        // by chunk coordinate so each chunk is solved
-// once.
-        let mut solved: std::collections::BTreeMap<(i32, i32), Vec<u8>> =
-            std::collections::BTreeMap::new();
+        let mut out = std::mem::take(&mut self.pending_light_updates);
+        let dirty: std::collections::BTreeSet<(i32, i32)> = std::mem::take(&mut self.light_dirty);
+        let sky_dirty: std::collections::BTreeSet<(i32, i32)> = std::mem::take(&mut self.sky_dirty);
+        let mut block_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
+        let mut sky_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         for &(cx, cz) in &dirty {
             if let Some(results) = crate::light_engine::solve_region((cx, cz), &self.chunks) {
-                for (pos, field) in results {
-                    solved.insert(pos, field);
+                for (pos, field) in results { block_solved.insert(pos, field); }
+            } else if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+                block_solved.insert((cx, cz), crate::light_engine::solve(&chunk.sections));
+            }
+        }
+        for &(cx, cz) in &sky_dirty {
+            if let Some(results) = crate::light_engine::solve_sky_region((cx, cz), &self.chunks, |x, y, z| self.state_at((x, y, z))) {
+                if let Some((_, field)) = results.into_iter().find(|(pos, _)| *pos == (cx, cz)) {
+                    sky_solved.insert((cx, cz), field);
                 }
             } else if let Some(chunk) = self.chunks.get(&(cx, cz)) {
-                solved.insert((cx, cz), crate::light_engine::solve(&chunk.sections));
+                let field = crate::light_engine::solve_sky(&chunk.sections, (cx, cz), |x, y, z| self.state_at((x, y, z)));
+                sky_solved.insert((cx, cz), field);
             }
         }
-
-        // Emit the
-// dirty (centre) chunks first: probes expect the packet for
-        // the chunk they just edited, not an alphabetically earlier
-// neighbour.
-        let mut order: Vec<(i32, i32)> = dirty.iter().copied().collect();
-        for pos in solved.keys() {
-            if !dirty.contains(pos) {
-                order.push(*pos);
-            }
+        let mut order: Vec<(i32, i32)> = dirty.union(&sky_dirty).copied().collect();
+        for pos in block_solved.keys().chain(sky_solved.keys()) {
+            if !order.contains(pos) { order.push(*pos); }
         }
-
-        let mut out = Vec::new();
         for pos in order {
-            let Some(field) = solved.get(&pos) else { continue };
             let Some(chunk) = self.chunks.get_mut(&pos) else { continue };
-            let before: Vec<Vec<i8>> = chunk
-                .sections
-                .iter()
-                .map(|s| s.block_light.data.clone())
-                .collect();
-            crate::light_engine::apply_to_sections(&mut chunk.sections, field);
-            let changed = chunk
-                .sections
-                .iter()
-                .zip(before.iter())
-                .any(|(s, b)| s.block_light.data != *b);
-            if !changed {
-                continue;
-            }
-            let mut block_y_mask = 0u64;
-            let mut empty_block_y_mask = 0u64;
-            let mut block_updates = Vec::new();
+            let before_block: Vec<Vec<i8>> = chunk.sections.iter().map(|s| s.block_light.data.clone()).collect();
+            let before_sky: Vec<Vec<i8>> = chunk.sections.iter().map(|s| s.sky_light.data.clone()).collect();
+            if let Some(field) = block_solved.get(&pos) { crate::light_engine::apply_to_sections(&mut chunk.sections, field); }
+            if let Some(field) = sky_solved.get(&pos) { crate::light_engine::apply_sky_to_sections(&mut chunk.sections, field); }
+            let mut update = LightUpdateData::default();
             for (si, section) in chunk.sections.iter().enumerate() {
-                if section.block_light.data.iter().any(|&b| b != 0) {
-                    block_y_mask |= 1u64 << (si + 1);
-                    block_updates.push(section.block_light.data.clone());
-                } else {
-                    empty_block_y_mask |= 1u64 << (si + 1);
+                if section.sky_light.data != before_sky[si] {
+                    if section.sky_light.data.iter().any(|&b| b != 0) {
+                        update.sky_y_mask |= 1u64 << (si + 1);
+                        update.sky_updates.push(section.sky_light.data.clone());
+                    } else { update.empty_sky_y_mask |= 1u64 << (si + 1); }
+                }
+                if section.block_light.data != before_block[si] {
+                    if section.block_light.data.iter().any(|&b| b != 0) {
+                        update.block_y_mask |= 1u64 << (si + 1);
+                        update.block_updates.push(section.block_light.data.clone());
+                    } else { update.empty_block_y_mask |= 1u64 << (si + 1); }
                 }
             }
-            debug_assert_eq!(block_updates.len(), block_y_mask.count_ones() as usize);
-            debug_assert_eq!(
-                block_y_mask | empty_block_y_mask,
-                ((1u64 << SECTION_COUNT) - 1) << 1
-            );
-            debug_assert_eq!((block_y_mask | empty_block_y_mask) & 1, 0);
-            debug_assert_eq!((block_y_mask | empty_block_y_mask) & (1u64 << (SECTION_COUNT + 1)), 0);
-            out.push((
-                pos.0,
-                pos.1,
-                LightUpdateData {
-                    sky_y_mask: 0,
-                    block_y_mask,
-                    empty_sky_y_mask: 0,
-                    empty_block_y_mask,
-                    sky_updates: Vec::new(),
-                    block_updates,
-                },
-            ));
+            if (update.sky_y_mask | update.empty_sky_y_mask | update.block_y_mask | update.empty_block_y_mask) == 0 { continue; }
+            let wire_mask = ((1u64 << SECTION_COUNT) - 1) << 1;
+            debug_assert_eq!(update.sky_y_mask & update.empty_sky_y_mask, 0);
+            debug_assert_eq!(update.block_y_mask & update.empty_block_y_mask, 0);
+            debug_assert_eq!((update.sky_y_mask | update.empty_sky_y_mask) & !wire_mask, 0);
+            debug_assert_eq!((update.block_y_mask | update.empty_block_y_mask) & !wire_mask, 0);
+            self.dirty_chunks.insert(pos);
+            out.push((pos.0, pos.1, update));
         }
         out
     }
@@ -7384,6 +7388,117 @@ mod tests {
     use super::*;
     use crate::worldgen::{AIR, DIRT, GRASS_BLOCK, SAND, STONE};
 
+    fn empty_light_chunk(cx: i32, cz: i32) -> crate::worldgen::WorldChunk {
+        crate::worldgen::WorldChunk {
+            x: cx,
+            z: cz,
+            seed: 42,
+            sections: (0..crate::worldgen::SECTION_COUNT)
+                .map(|si| crate::worldgen::WorldSection::empty((si as i32 + crate::worldgen::MIN_Y / 16) as i8))
+                .collect(),
+            heightmaps: Vec::new(),
+            block_entities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inserted_stale_chunk_is_settled_before_chunk_payload_and_delta_is_kept() {
+        let mut world = BlockWorld::new(42);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0));
+        assert!(world.sky_dirty.contains(&(0, 0)));
+
+        world.settle_light_before_chunk_send();
+        assert_eq!(world.sky_light_at((8, 65, 8)), 15);
+        assert!(world.pending_light_updates.iter().any(|(cx, cz, update)| {
+            (*cx, *cz) == (0, 0) && update.sky_y_mask != 0
+        }), "settlement keeps a CB 49 delta for already-tracked clients");
+
+        let chunk = world.chunk(0, 0).unwrap();
+        let payload = chunk.level_chunk_payload();
+        let mut offset = 8usize;
+        crate::chunk_packet::read_heightmaps(&payload, &mut offset);
+        let chunk_data_len = crate::protocol::read_varint(&payload, &mut offset) as usize;
+        offset += chunk_data_len;
+        assert_eq!(crate::protocol::read_varint(&payload, &mut offset), 0);
+        let wire_light = crate::chunk_packet::read_light_data(&payload, &mut offset);
+        let section = ((65 - crate::worldgen::MIN_Y) / 16) as usize;
+        let local_y = ((65 - crate::worldgen::MIN_Y) % 16) as u8;
+        let wire_bit = 1u64 << (section + 1);
+        let data_index = (wire_light.sky_y_mask & (wire_bit - 1)).count_ones() as usize;
+        let cell = ((local_y as usize) << 8) | (8 << 4) | 8;
+        let packed = wire_light.sky_updates[data_index][cell / 2];
+        let value = if cell & 1 == 0 { packed & 0x0f } else { packed >> 4 };
+        assert_eq!(value, 0x0f);
+        assert_eq!(offset, payload.len());
+    }
+
+    #[test]
+    fn dirty_sky_centers_keep_their_own_region_result() {
+        let mut world = BlockWorld::new(42);
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                world.insert_chunk(cx, cz, empty_light_chunk(cx, cz));
+            }
+        }
+        let roof_y = 66;
+        for x in 0..16 {
+            for z in 0..16 {
+                assert!(world.set_block_raw((x, roof_y, z), STONE));
+            }
+        }
+        let expected_for = |center| {
+            crate::light_engine::solve_sky_region(center, &world.chunks, |x, y, z| world.state_at((x, y, z)))
+                .unwrap()
+                .into_iter()
+                .find(|(pos, _)| *pos == center)
+                .unwrap()
+                .1
+        };
+        let center_zero = expected_for((0, 0));
+        let center_one = expected_for((1, 0));
+        let sample_index = (((65 - crate::worldgen::MIN_Y) as usize) << 8) | (8 << 4);
+        assert_ne!(center_zero[sample_index], center_one[sample_index], "fixture distinguishes shifted solve windows");
+        let expected_one = expected_for((1, 0));
+
+        world.take_light_updates();
+        assert_eq!(world.sky_light_at((0, 65, 8)), center_zero[sample_index]);
+        let neighbor_index = (((65 - crate::worldgen::MIN_Y) as usize) << 8) | (8 << 4);
+        assert_eq!(world.sky_light_at((16, 65, 8)), expected_one[neighbor_index]);
+    }
+
+    fn export_light_fixture(
+        out: &std::path::Path,
+        chunk: &crate::worldgen::WorldChunk,
+        delta: &crate::chunk_packet::LightUpdateData,
+        sample: Pos,
+        state: &str,
+    ) {
+        std::fs::create_dir_all(out).expect("create optional native fixture directory");
+        let mut cb49 = Vec::new();
+        crate::protocol::write_varint(&mut cb49, chunk.x as u32);
+        crate::protocol::write_varint(&mut cb49, chunk.z as u32);
+        crate::chunk_packet::write_light_data(&mut cb49, delta);
+        let cb46 = chunk.level_chunk_payload();
+        let mut full_light = Vec::new();
+        crate::chunk_packet::write_light_data(&mut full_light, &chunk.light_data());
+        let nbt = crate::nbt::to_bytes(&chunk.to_full_chunk_nbt(), "");
+        std::fs::write(out.join("cb49_packet_body.bin"), &cb49).unwrap();
+        std::fs::write(out.join("cb46_payload_body.bin"), &cb46).unwrap();
+        std::fs::write(out.join("full_light_data_body.bin"), &full_light).unwrap();
+        std::fs::write(out.join("chunk_nbt.bin"), &nbt).unwrap();
+        let section = ((sample.1 - crate::worldgen::MIN_Y) / 16) as usize;
+        let local_y = ((sample.1 - crate::worldgen::MIN_Y) % 16) as u8;
+        let manifest = format!(
+            "{{\n  \"producer\": \"production take_light_updates + CB49 coordinate writer + write_light_data; WorldChunk CB46/light/NBT serializers\",\n  \"packet_ids\": {{\"light_update\":49,\"level_chunk_with_light\":46}},\n  \"packet_id_excluded\": true,\n  \"cb49_body_prefix\": \"varint chunk_x, varint chunk_z\",\n  \"chunk_pos\": [{},{}],\n  \"sample_pos\": [{},{},{}],\n  \"sample_state\": \"{}\",\n  \"sample_sky\": {},\n  \"sample_block_light\": {},\n  \"delta_masks\": {{\"sky\":{},\"empty_sky\":{},\"block\":{},\"empty_block\":{}}},\n  \"payload_bytes\": {{\"cb49_packet_body\":{},\"cb46_payload_body\":{},\"full_light_data_body\":{},\"chunk_nbt\":{}}}\n}}\n",
+            chunk.x, chunk.z, sample.0, sample.1, sample.2, state,
+            chunk.sections[section].sky_light.get((sample.0 & 15) as u8, local_y, (sample.2 & 15) as u8),
+            chunk.sections[section].block_light.get((sample.0 & 15) as u8, local_y, (sample.2 & 15) as u8),
+            delta.sky_y_mask, delta.empty_sky_y_mask, delta.block_y_mask, delta.empty_block_y_mask,
+            cb49.len(), cb46.len(), full_light.len(), nbt.len(),
+        );
+        std::fs::write(out.join("fixture_manifest.json"), manifest).unwrap();
+    }
+
     #[test]
     fn light_delta_uses_padded_wire_section_bits_and_keeps_nibbles() {
         let (cx, cz) = (-1, -1);
@@ -7403,14 +7518,9 @@ mod tests {
             .find(|(x, z, _)| (*x, *z) == (cx, cz))
             .expect("dirty chunk produces a light delta");
         let wire_section_mask = ((1u64 << crate::worldgen::SECTION_COUNT) - 1) << 1;
-        assert_eq!(update.block_y_mask | update.empty_block_y_mask, wire_section_mask);
+        assert_ne!(update.block_y_mask, 0);
         assert_eq!(update.block_y_mask & update.empty_block_y_mask, 0);
-        assert_eq!((update.block_y_mask | update.empty_block_y_mask) & 1, 0);
-        assert_eq!(
-            (update.block_y_mask | update.empty_block_y_mask)
-                & (1u64 << (crate::worldgen::SECTION_COUNT + 1)),
-            0
-        );
+        assert_eq!((update.block_y_mask | update.empty_block_y_mask) & !wire_section_mask, 0);
 
         let section_index = ((100 - crate::worldgen::MIN_Y) / 16) as usize;
         let wire_bit = 1u64 << (section_index + 1);
@@ -7420,6 +7530,89 @@ mod tests {
         let section = &world.chunks[&(cx, cz)].sections[section_index];
         assert_eq!(section.block_light.get(8, 4, 8), 14, "torch source nibble survives");
         assert_eq!(update.block_updates[update_index], section.block_light.data);
+    }
+
+    #[test]
+    fn sky_light_delta_sends_empty_masks_when_a_section_becomes_dark() {
+        let mut world=BlockWorld::new(42);
+        let mut chunk=crate::worldgen::generate_chunk(0,0,42);
+        for section in &mut chunk.sections {
+            section.blocks.fill(crate::worldgen::AIR);
+            section.block_light.data.fill(0);
+            section.sky_light.data.fill(-1);
+        }
+        let roof_y=crate::worldgen::MIN_Y+101;
+        for x in 0..16 { for z in 0..16 { chunk.set_block_in_section(x,roof_y,z,crate::worldgen::STONE); }}
+        world.chunks.insert((0,0),chunk);
+        world.light_dirty.insert((0,0));
+        world.sky_dirty.insert((0,0));
+        let updates=world.take_light_updates();
+        let (_,_,delta)=updates.iter().find(|(cx,cz,_)|(*cx,*cz)==(0,0)).expect("roof emits sky update");
+        assert_eq!(delta.block_y_mask|delta.empty_block_y_mask,0);
+        let expected_empty=((1u64<<((roof_y-crate::worldgen::MIN_Y)/16))-1)<<1;
+        assert_eq!(delta.empty_sky_y_mask & expected_empty,expected_empty);
+        assert_eq!(delta.sky_y_mask & delta.empty_sky_y_mask,0);
+        assert_eq!((delta.sky_y_mask|delta.empty_sky_y_mask) & !(((1u64<<crate::worldgen::SECTION_COUNT)-1)<<1),0);
+        if let Ok(out)=std::env::var("MCX_SKY_FIXTURE_OUT") {
+            let chunk=world.chunks[&(0,0)].clone();
+            export_light_fixture(
+                &std::path::PathBuf::from(out).join("empty_sky"),
+                &chunk,
+                delta,
+                (8,crate::worldgen::MIN_Y+95,8),
+                "minecraft:air",
+            );
+        }
+    }
+
+    #[test]
+    fn save_settles_sky_and_keeps_undrained_light_delta() {
+        let dir=std::env::temp_dir().join(format!("re_minecraft_sky_save_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(42,&dir);
+        let chunk=world.get_or_generate(0,0);
+        for section in &mut chunk.sections {
+            section.blocks.fill(crate::worldgen::AIR);
+            section.block_light.data.fill(0);
+            section.sky_light.data.fill(0);
+        }
+        let target=(8,crate::worldgen::MIN_Y+100,8);
+        assert!(world.set_block_raw(target,crate::worldgen::GRASS_BLOCK));
+        world.save_world().expect("grass save must settle pending sky");
+        let initial=world.take_light_updates();
+        let (_,_,delta)=initial.iter().find(|(cx,cz,_)|(*cx,*cz)==(0,0)).expect("initial lighting delta");
+        let section=((target.1-crate::worldgen::MIN_Y)/16) as usize;
+        let bit=1u64 << (section+1);
+        assert_eq!(world.sky_light_at(target),0);
+        assert_ne!(delta.sky_y_mask|delta.empty_sky_y_mask,0);
+
+        assert!(world.set_block_raw(target,crate::worldgen::AIR));
+        world.save_world().expect("air save must settle sky before Anvil snapshots");
+        let air_delta=world.take_light_updates();
+        let (_,_,delta)=air_delta.iter().find(|(cx,cz,_)|(*cx,*cz)==(0,0)).expect("save must retain sky delta for tick delivery");
+        assert_ne!(delta.sky_y_mask & bit,0);
+        assert_eq!(delta.block_y_mask|delta.empty_block_y_mask,0,"sky-only mutation leaves block layer untouched");
+        assert_eq!(world.sky_light_at(target),15);
+        let fixture_delta=delta.clone();
+        let fixture_chunk=world.chunks[&(0,0)].clone();
+
+        let trapped=crate::worldgen::block_id("trapped_chest").unwrap();
+        assert!(world.set_block_with_props(target,trapped,&[("facing","north"),("type","single"),("waterlogged","false")]));
+        world.save_world().expect("transparent chest save");
+        let _=world.take_light_updates();
+        let mut restored=BlockWorld::with_storage(42,&dir);
+        restored.get_or_generate(0,0);
+        assert_eq!(restored.sky_light_at((target.0,target.1+1,target.2)),15);
+        assert_eq!(restored.sky_light_at(target),15);
+        assert_eq!(restored.state_at(target),crate::state_props::state_id_or_default(trapped,&[("facing","north"),("type","single"),("waterlogged","false")]));
+        if let Ok(out)=std::env::var("MCX_SKY_FIXTURE_OUT") {
+            export_light_fixture(
+                &std::path::PathBuf::from(out).join("air_sky"),
+                &fixture_chunk,
+                &fixture_delta,
+                target,
+                "minecraft:air",
+            );
+        }
     }
 
     #[test]
