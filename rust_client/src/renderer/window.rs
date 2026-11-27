@@ -974,6 +974,7 @@ struct PlayApp {
     cfg: PlayConfig,
     state: Option<GpuState>,
     mouse_grabbed: bool,
+    last_server_container_id: Option<u32>,
     input_focused: Option<bool>,
     input_trace: bool,
     debug_title: bool,
@@ -1047,6 +1048,19 @@ fn container_click_action(button: winit::event::MouseButton, shift_held: bool) -
         }
         winit::event::MouseButton::Left => Some((crate::inventory::INPUT_PICKUP, 0)),
         winit::event::MouseButton::Right => Some((crate::inventory::INPUT_PICKUP, 1)),
+        _ => None,
+    }
+}
+
+fn container_cursor_grab_target(
+    previous: Option<u32>,
+    current: Option<u32>,
+    can_resume_gameplay: bool,
+) -> Option<bool> {
+    match (previous, current) {
+        (None, Some(_)) => Some(false),
+        (Some(old), Some(new)) if old != new => Some(false),
+        (Some(_), None) => Some(can_resume_gameplay),
         _ => None,
     }
 }
@@ -1724,13 +1738,36 @@ impl PlayApp {
     /// E68: copy the shared inventory state into the HUD snapshot.
     /// Called before `self.state.as_mut()` so the borrows stay disjoint.
     fn sync_inventory_hud(&mut self) {
-        let (hotbar, selected, panel, registry_context) = {
+        let (hotbar, selected, panel, registry_context, server_container_id) = {
             let inv = match self.session.inventory.lock() {
                 Ok(inv) => inv,
                 Err(_) => return,
             };
-            HudState::inventory_projection(&inv)
+            let (hotbar, selected, panel, context) = HudState::inventory_projection(&inv);
+            let server_container_id = inv.window.as_ref()
+                .map(|window| window.container_id)
+                .filter(|id| *id != 0);
+            (hotbar, selected, panel, context, server_container_id)
         };
+        let transition = container_cursor_grab_target(
+            self.last_server_container_id,
+            server_container_id,
+            self.app_state == crate::renderer::session_state::ApplicationState::Playing
+                && self.input_focused == Some(true)
+                && !self.hud.paused
+                && !self.hud.chat_open,
+        );
+        if let Some(grabbed) = transition {
+            self.session.input.clear_keys();
+            set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+            self.control_held = false;
+            self.left_down = false;
+            self.pending_container_press = None;
+            if self.mouse_grabbed != grabbed {
+                self.toggle_grab();
+            }
+        }
+        self.last_server_container_id = server_container_id;
         self.hud.hotbar = hotbar;
         self.hud.registry_context = registry_context;
         self.hud.selected_slot = selected;
@@ -3158,6 +3195,7 @@ pub fn run_windowed(
         cfg,
         state: None,
         mouse_grabbed: false,
+        last_server_container_id: None,
         input_focused: None,
         input_trace: std::env::var_os("MC_INPUT_TRACE").is_some(),
         cursor: (0.0, 0.0),
@@ -3278,6 +3316,29 @@ mod window_outcome_tests {
             let stats = RunStats { frames_presented, ..RunStats::default() };
             assert_eq!(finish_window_run(stats, None).unwrap().frames_presented, frames_presented);
         }
+    }
+}
+
+#[cfg(test)]
+mod container_cursor_grab_tests {
+    use super::container_cursor_grab_target;
+
+    #[test]
+    fn remote_open_and_replacement_release_cursor() {
+        assert_eq!(container_cursor_grab_target(None, Some(4), true), Some(false));
+        assert_eq!(container_cursor_grab_target(Some(4), Some(9), true), Some(false));
+    }
+
+    #[test]
+    fn close_restores_only_when_gameplay_can_resume() {
+        assert_eq!(container_cursor_grab_target(Some(4), None, true), Some(true));
+        assert_eq!(container_cursor_grab_target(Some(4), None, false), Some(false));
+    }
+
+    #[test]
+    fn local_inventory_and_unchanged_container_do_not_change_grab() {
+        assert_eq!(container_cursor_grab_target(None, None, true), None);
+        assert_eq!(container_cursor_grab_target(Some(4), Some(4), true), None);
     }
 }
 
