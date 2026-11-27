@@ -9,8 +9,8 @@ async fn main(){
     assert!(result.finish_configuration,"configuration failed: {:?}",result.configuration_error);
     let live=live.expect("no live play session");let context=live.registry_context();assert_eq!(context.registry_keys().count(),32);
     let mut world=World::new();for payload in &result.chunk_payloads{world.insert_chunk(mc_client::world::decode_level_chunk_with_light(payload));}
-    let session=GameSession::new(world,Vec3::new(8.5,80.0,8.5));let stop=Arc::new(AtomicBool::new(false));
-    let worker=mc_client::game::spawn_net_thread(live,session.net_state(),session.world.clone(),session.world_dirty.clone(),session.entities.clone(),session.entities_dirty.clone(),session.inventory.clone(),session.mining.clone(),session.chat.clone(),stop.clone(),Arc::new(AtomicU64::new(0)),Arc::new(AtomicU64::new(0)));
+    let session=GameSession::new(world,Vec3::new(8.5,80.0,8.5));session.set_initial_player_state(result.game_mode,result.player_abilities);let stop=Arc::new(AtomicBool::new(false));
+    let worker=mc_client::game::spawn_net_thread(live,session.net_state(),session.world.clone(),session.world_dirty.clone(),session.entities.clone(),session.entities_dirty.clone(),session.inventory.clone(),session.mining.clone(),session.chat.clone(),session.player_mode.clone(),stop.clone(),Arc::new(AtomicU64::new(0)),Arc::new(AtomicU64::new(0)));
     let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
     let projected=loop{
         let snapshot={let inv=session.inventory.lock().unwrap();assert!(Arc::ptr_eq(&context,&inv.registry_context));let(hotbar,_,_,_)=HudState::inventory_projection(&inv);if hotbar.len()==9&&hotbar.iter().all(Option::is_some){Some((hotbar,(0..9).map(|i|inv.hotbar(i).unwrap().patch).collect::<Vec<_>>()))}else{None}};

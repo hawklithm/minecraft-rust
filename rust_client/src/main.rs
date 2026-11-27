@@ -129,6 +129,7 @@ fn run_play(
 ) {
     // 1. live connect (same handshake as `run`, socket stays open)
     let (result, live) = rt.block_on(mc_client::client::LiveClient::connect(host, port, name, online));
+    eprintln!("[play] initial_game_mode={:?} initial_player_abilities={:?}", result.game_mode, result.player_abilities);
     println!("connected              : {}", result.connected);
     println!("logged_in              : {}", result.logged_in);
     println!("encrypted              : {}", result.encrypted);
@@ -157,6 +158,7 @@ fn run_play(
         .map(|position| mc_client::physics::Vec3::new(position.pos.0, position.pos.1, position.pos.2))
         .unwrap_or_else(|| mc_client::physics::Vec3::new(8.5, 88.0, 8.5));
     let mut session = mc_client::game::GameSession::new(world, spawn);
+    session.set_initial_player_state(result.game_mode, result.player_abilities);
     if let Some(position) = initial_position {
         session.player.velocity = mc_client::physics::Vec3::new(
             position.velocity.0,
@@ -180,6 +182,7 @@ fn run_play(
         session.inventory.clone(),
         session.mining.clone(),
         session.chat.clone(),
+        session.player_mode.clone(),
         stop.clone(),
         net_packets.clone(),
         chunks_streamed.clone(),

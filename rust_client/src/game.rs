@@ -22,7 +22,7 @@
 //! Mouse-look: yaw += dx * sensitivity, pitch += dy * sensitivity clamped to
 //! ±90°, pitch positive = looking down (vanilla `xRot` sign convention).
 
-use crate::client::{GameEvent, LiveClient};
+use crate::client::{GameEvent, GameMode, LiveClient, PlayerAbilities};
 use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
@@ -90,6 +90,22 @@ pub struct NetState {
     pending_player_position: Option<crate::client::PlayerPosition>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlayerModeState {
+    pub game_mode: Option<GameMode>,
+    pub abilities: Option<PlayerAbilities>,
+}
+
+impl PlayerModeState {
+    fn apply(&mut self, event: GameEvent) {
+        match event {
+            GameEvent::GameModeChanged(mode) => self.game_mode = Some(mode),
+            GameEvent::PlayerAbilities(abilities) => self.abilities = Some(abilities),
+            _ => {}
+        }
+    }
+}
+
 /// The live game session: player physics + look angles + input + shared world.
 pub struct GameSession {
     pub world: Arc<Mutex<World>>,
@@ -112,6 +128,8 @@ pub struct GameSession {
     pub mining: Arc<Mutex<crate::mining::MiningState>>,
     /// Decoded inbound chat history shared with the net thread and HUD.
     pub chat: Arc<Mutex<crate::chat::ChatHistory>>,
+    /// Server game mode and abilities, shared with inbound packets and UI gates.
+    pub player_mode: Arc<Mutex<PlayerModeState>>,
     pub ticks: u64,
 }
 
@@ -194,10 +212,38 @@ impl GameSession {
             inventory: Arc::new(Mutex::new(crate::inventory::InventoryState::default())),
             mining: Arc::new(Mutex::new(crate::mining::MiningState::default())),
             chat: Arc::new(Mutex::new(crate::chat::ChatHistory::default())),
+            player_mode: Arc::new(Mutex::new(PlayerModeState::default())),
             ticks: 0,
         };
         session.reset_net_baseline();
         session
+    }
+
+    pub fn set_initial_player_state(
+        &self,
+        game_mode: Option<GameMode>,
+        abilities: Option<PlayerAbilities>,
+    ) {
+        let mut state = self.player_mode.lock().unwrap();
+        state.game_mode = game_mode;
+        state.abilities = abilities;
+    }
+
+    pub fn is_creative_mode(&self) -> bool {
+        self.player_mode.lock().unwrap().game_mode == Some(GameMode::Creative)
+    }
+
+    pub fn shows_survival_hud(&self) -> bool {
+        self.player_mode
+            .lock()
+            .unwrap()
+            .game_mode
+            .is_some_and(GameMode::shows_survival_hud)
+    }
+
+    #[cfg(test)]
+    fn apply_player_mode_event(&self, event: GameEvent) {
+        self.player_mode.lock().unwrap().apply(event);
     }
 
     /// Refresh the pre-thread report baseline after applying the server's
@@ -317,6 +363,43 @@ impl GameSession {
     }
 }
 
+#[cfg(test)]
+mod player_mode_state_tests {
+    use super::*;
+
+    #[test]
+    fn login_and_live_mode_are_shared_without_abilities_overwriting_mode() {
+        let session = GameSession::new(World::new(), Vec3::new(0.0, 0.0, 0.0));
+        session.set_initial_player_state(Some(GameMode::Creative), None);
+        assert!(session.is_creative_mode());
+        assert!(!session.shows_survival_hud());
+
+        session.apply_player_mode_event(GameEvent::PlayerAbilities(PlayerAbilities {
+            flags: 0x0d,
+            flying_speed: 0.05,
+            walking_speed: 0.1,
+        }));
+        assert!(session.is_creative_mode());
+        assert!(session.player_mode.lock().unwrap().abilities.unwrap().instant_build());
+
+        session.apply_player_mode_event(GameEvent::GameModeChanged(GameMode::Survival));
+        assert!(!session.is_creative_mode());
+        assert!(session.shows_survival_hud());
+        session.apply_player_mode_event(GameEvent::GameModeChanged(GameMode::Adventure));
+        assert!(session.shows_survival_hud());
+        session.apply_player_mode_event(GameEvent::GameModeChanged(GameMode::Spectator));
+        assert!(!session.shows_survival_hud());
+
+        let unknown = GameSession::new(World::new(), Vec3::new(0.0, 0.0, 0.0));
+        unknown.set_initial_player_state(
+            None,
+            Some(PlayerAbilities { flags: 0x08, flying_speed: 0.05, walking_speed: 0.1 }),
+        );
+        assert!(!unknown.is_creative_mode(), "abilities alone do not grant game mode");
+        assert!(!unknown.shows_survival_hud());
+    }
+}
+
 /// Spawn the background network thread for a live session. Position reports
 /// follow the vanilla 20 TPS client tick and `LocalPlayer.sendPosition` delta
 /// rules; CB 42 chunks are folded into the shared world and inbound packets
@@ -331,6 +414,7 @@ pub fn spawn_net_thread(
     inventory: Arc<Mutex<crate::inventory::InventoryState>>,
     mining: Arc<Mutex<crate::mining::MiningState>>,
     chat: Arc<Mutex<crate::chat::ChatHistory>>,
+    player_mode: Arc<Mutex<PlayerModeState>>,
     stop: Arc<AtomicBool>,
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
@@ -398,6 +482,9 @@ pub fn spawn_net_thread(
                 for ev in live.poll_game_events(Duration::from_millis(10)).await {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     match ev {
+                        event @ (GameEvent::GameModeChanged(_) | GameEvent::PlayerAbilities(_)) => {
+                            player_mode.lock().unwrap().apply(event);
+                        }
                         GameEvent::Chunk { payload, .. } => {
                             let chunk = decode_level_chunk_with_light(&payload);
                             world.lock().unwrap().insert_chunk(chunk);

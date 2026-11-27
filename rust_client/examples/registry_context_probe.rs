@@ -29,6 +29,7 @@ async fn main() {
         world.insert_chunk(mc_client::world::decode_level_chunk_with_light(payload));
     }
     let session = GameSession::new(world, Vec3::new(8.5, 80.0, 8.5));
+    session.set_initial_player_state(result.game_mode, result.player_abilities);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = mc_client::game::spawn_net_thread(
         live,
@@ -40,6 +41,7 @@ async fn main() {
         session.inventory.clone(),
         session.mining.clone(),
         session.chat.clone(),
+        session.player_mode.clone(),
         stop.clone(),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),

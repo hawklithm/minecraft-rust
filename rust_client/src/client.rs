@@ -60,6 +60,138 @@ pub struct ClientResult {
     pub entity_teleported: bool,
     /// Last server-authoritative local-player position received during login.
     pub player_position: Option<PlayerPosition>,
+    /// Initial mode from the 26.3 ClientboundLoginPacket spawn info.
+    pub game_mode: Option<GameMode>,
+    /// Initial CB 65 abilities, retained separately from game mode.
+    pub player_abilities: Option<PlayerAbilities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GameMode {
+    Survival = 0,
+    Creative = 1,
+    Adventure = 2,
+    Spectator = 3,
+}
+
+impl GameMode {
+    pub fn from_id(id: u32) -> Option<Self> {
+        match id {
+            0 => Some(Self::Survival),
+            1 => Some(Self::Creative),
+            2 => Some(Self::Adventure),
+            3 => Some(Self::Spectator),
+            _ => None,
+        }
+    }
+
+    pub fn shows_survival_hud(self) -> bool {
+        matches!(self, Self::Survival | Self::Adventure)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerAbilities {
+    pub flags: u8,
+    pub flying_speed: f32,
+    pub walking_speed: f32,
+}
+
+impl PlayerAbilities {
+    pub fn instant_build(self) -> bool {
+        self.flags & 0x08 != 0
+    }
+}
+
+fn read_checked_varint(bytes: &[u8], offset: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for index in 0..5 {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        if index == 4 && byte & 0xf0 != 0 {
+            return None;
+        }
+        value |= u32::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn skip_login_string(bytes: &[u8], offset: &mut usize) -> Option<()> {
+    let len = read_checked_varint(bytes, offset)? as usize;
+    let end = offset.checked_add(len)?;
+    bytes.get(*offset..end)?;
+    *offset = end;
+    Some(())
+}
+
+/// Read GameType from 26.3 ClientboundLoginPacket.commonPlayerSpawnInfo.
+pub fn decode_login_game_mode(bytes: &[u8]) -> Option<GameMode> {
+    let mut offset = 4; // ByteBufCodecs.INT player id
+    bytes.get(offset)?;
+    offset += 1; // hardcore
+    let levels = read_checked_varint(bytes, &mut offset)? as usize;
+    if levels > bytes.len() {
+        return None;
+    }
+    for _ in 0..levels {
+        skip_login_string(bytes, &mut offset)?;
+    }
+    for _ in 0..3 {
+        read_checked_varint(bytes, &mut offset)?; // maxPlayers, chunkRadius, simulationDistance
+    }
+    bytes.get(offset..offset + 3)?; // reducedDebugInfo, showDeathScreen, doLimitedCrafting
+    offset += 3;
+    read_checked_varint(bytes, &mut offset)?; // DimensionType holder
+    skip_login_string(bytes, &mut offset)?; // dimension key
+    bytes.get(offset..offset.checked_add(8)?)?; // seed
+    offset += 8;
+    let mode = GameMode::from_id(read_checked_varint(bytes, &mut offset)?)?;
+    let previous_mode = read_checked_varint(bytes, &mut offset)?;
+    if previous_mode != u32::MAX && GameMode::from_id(previous_mode).is_none() {
+        return None;
+    }
+    bytes.get(offset..offset.checked_add(2)?)?; // isDebug, isFlat
+    offset += 2;
+    let has_last_death = *bytes.get(offset)? != 0;
+    offset += 1;
+    if has_last_death {
+        skip_login_string(bytes, &mut offset)?; // last-death dimension
+        bytes.get(offset..offset.checked_add(8)?)?; // packed BlockPos
+        offset += 8;
+    }
+    read_checked_varint(bytes, &mut offset)?; // portalCooldown
+    read_checked_varint(bytes, &mut offset)?; // seaLevel
+    bytes.get(offset..offset.checked_add(2)?)?; // onlineMode, enforcesSecureChat
+    offset += 2;
+    (offset == bytes.len()).then_some(mode)
+}
+
+/// Decode the official ClientboundGameEventPacket CHANGE_GAME_MODE event.
+pub fn decode_game_mode_change(bytes: &[u8]) -> Option<GameMode> {
+    if bytes.len() != 5 || bytes[0] != 3 {
+        return None;
+    }
+    let value = f32::from_be_bytes(bytes[1..5].try_into().ok()?);
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=3.0).contains(&value) {
+        return None;
+    }
+    GameMode::from_id(value as u32)
+}
+
+/// Decode CB 65 `[flags][f32 flying speed][f32 walking speed]`.
+pub fn decode_player_abilities(bytes: &[u8]) -> Option<PlayerAbilities> {
+    if bytes.len() != 9 {
+        return None;
+    }
+    Some(PlayerAbilities {
+        flags: bytes[0],
+        flying_speed: f32::from_be_bytes(bytes[1..5].try_into().ok()?),
+        walking_speed: f32::from_be_bytes(bytes[5..9].try_into().ok()?),
+    })
 }
 
 /// Absolute local-player transform resolved from a clientbound player-position
@@ -592,7 +724,18 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             eprintln!("DUMP id={id} len={}", payload.len());
         }
         match id {
-            CB_LOGIN => login_id = CB_LOGIN,
+            CB_LOGIN => {
+                login_id = CB_LOGIN;
+                r.game_mode = decode_login_game_mode(&payload);
+            }
+            CB_GAME_EVENT => {
+                if let Some(mode) = decode_game_mode_change(&payload) {
+                    r.game_mode = Some(mode);
+                }
+            }
+            CB_PLAYER_ABILITIES => {
+                r.player_abilities = decode_player_abilities(&payload);
+            }
             CB_SET_DEFAULT_SPAWN_POSITION => spawn_id = CB_SET_DEFAULT_SPAWN_POSITION,
             CB_PLAYER_INFO_UPDATE => pinfo_id = CB_PLAYER_INFO_UPDATE,
             CB_PLAYER_POSITION => {
@@ -647,7 +790,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             2 => {
                 r.entity_added = true;
             }
-            50 => {
+            CB_MOVE_ENTITY_POS => {
                 r.entity_moved = true;
             }
             115 => {
@@ -672,6 +815,10 @@ pub enum GameEvent {
     Chunk { cx: i32, cz: i32, payload: Vec<u8> },
     /// CB 73 `player_position`, decoded to the absolute authoritative pose.
     PlayerPosition(PlayerPosition),
+    /// Current player mode from login or `change_game_mode`.
+    GameModeChanged(GameMode),
+    /// Current CB 65 abilities; this is separate from the game mode.
+    PlayerAbilities(PlayerAbilities),
     /// Any other clientbound game packet. C4-3 keeps the payload so the
     /// session can consume CB 9 / 2 / 73 / 50 / 115 incrementally.
     Packet { id: u32, payload: Vec<u8> },
@@ -756,11 +903,81 @@ impl LiveClient {
                         }
                     }
                 }
+                Ok(Some((CB_GAME_EVENT, payload))) => {
+                    if let Some(mode) = decode_game_mode_change(&payload) {
+                        out.push(GameEvent::GameModeChanged(mode));
+                    } else {
+                        out.push(GameEvent::Packet { id: CB_GAME_EVENT, payload });
+                    }
+                }
+                Ok(Some((CB_PLAYER_ABILITIES, payload))) => {
+                    if let Some(abilities) = decode_player_abilities(&payload) {
+                        out.push(GameEvent::PlayerAbilities(abilities));
+                    } else {
+                        out.push(GameEvent::Packet { id: CB_PLAYER_ABILITIES, payload });
+                    }
+                }
                 Ok(Some((id, payload))) => out.push(GameEvent::Packet { id, payload }),
                 _ => break,
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod game_mode_tests {
+    use super::*;
+
+    fn official_creative_login_fixture() -> Vec<u8> {
+        let hex: String = include_str!("../tests/fixtures/clientbound_login_creative_26_3.hex")
+            .split_whitespace()
+            .collect();
+        hex::decode(hex).unwrap()
+    }
+
+    #[test]
+    fn protocol_777_login_fixture_reads_official_creative_mode() {
+        let payload = official_creative_login_fixture();
+        assert_eq!(decode_login_game_mode(&payload), Some(GameMode::Creative));
+
+        let seed = payload.windows(8).position(|bytes| bytes == 42i64.to_be_bytes()).unwrap();
+        let mode_offset = seed + 8;
+        for end in 0..payload.len() {
+            assert_eq!(decode_login_game_mode(&payload[..end]), None, "accepted truncation at {end}");
+        }
+        let mut unknown_mode = payload;
+        unknown_mode[mode_offset] = 4;
+        assert_eq!(decode_login_game_mode(&unknown_mode), None);
+    }
+
+    #[test]
+    fn official_change_game_mode_event_updates_only_valid_modes() {
+        for (id, expected) in [
+            (0u32, GameMode::Survival),
+            (1, GameMode::Creative),
+            (2, GameMode::Adventure),
+            (3, GameMode::Spectator),
+        ] {
+            let mut packet = vec![3];
+            packet.extend_from_slice(&(id as f32).to_be_bytes());
+            assert_eq!(decode_game_mode_change(&packet), Some(expected));
+        }
+        assert_eq!(decode_game_mode_change(&[13, 0, 0, 0, 1]), None);
+        assert_eq!(decode_game_mode_change(&[3, 0, 0, 0, 4]), None);
+        assert_eq!(decode_game_mode_change(&[3, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn player_abilities_are_decoded_separately_from_game_mode() {
+        let mut packet = vec![0x0d];
+        packet.extend_from_slice(&0.05f32.to_be_bytes());
+        packet.extend_from_slice(&0.1f32.to_be_bytes());
+        let abilities = decode_player_abilities(&packet).unwrap();
+        assert!(abilities.instant_build());
+        assert_eq!(abilities.flying_speed, 0.05);
+        assert_eq!(abilities.walking_speed, 0.1);
+        assert!(decode_player_abilities(&packet[..8]).is_none());
     }
 }
 

@@ -874,6 +874,52 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
 }
 
 /// The winit application driving the windowed session.
+fn queue_container_close(session: &mut GameSession, container_id: u32) {
+    session.queue_packet(
+        crate::packet_ids::SB_CONTAINER_CLOSE,
+        crate::inventory::encode_close(container_id),
+    );
+}
+
+fn queue_set_carried_item(session: &mut GameSession, slot: usize) {
+    session.queue_packet(
+        crate::packet_ids::SB_SET_CARRIED_ITEM,
+        crate::inventory::encode_set_carried_item(slot),
+    );
+}
+
+fn queue_player_action(
+    session: &mut GameSession,
+    action: u32,
+    pos: (i32, i32, i32),
+    face: u8,
+    sequence: u32,
+) {
+    session.queue_packet(
+        crate::packet_ids::SB_PLAYER_ACTION,
+        crate::mining::encode_player_action(action, pos, face, sequence),
+    );
+}
+
+fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Vec<u8>) {
+    let (x, y, z) = pos;
+    // 26.3 BlockPos.asLong = Y12@0 | Z26@12 | X26@38, raw 8-byte BE long.
+    let packed = ((x as i64 as u64 & 0x3FF_FFFF) << 38)
+        | ((y as i64 as u64 & 0xFFF) << 0)
+        | ((z as i64 as u64 & 0x3FF_FFFF) << 12);
+    let mut payload = Vec::with_capacity(24);
+    payload.push(0); // hand = MAIN_HAND
+    payload.extend_from_slice(&packed.to_be_bytes());
+    payload.push(face);
+    for value in [0.5f32, 0.5, 0.5] {
+        payload.extend_from_slice(&value.to_be_bytes());
+    }
+    payload.push(1); // inside
+    payload.push(0); // world border hit
+    crate::protocol::write_varint(&mut payload, sequence);
+    (crate::packet_ids::SB_USE_ITEM_ON, payload)
+}
+
 struct PlayApp {
     session: GameSession,
     app_state: crate::renderer::session_state::ApplicationState,
@@ -903,9 +949,6 @@ struct PlayApp {
     /// E68: shift held (quick-move clicks).
     shift_held: bool,
     control_held: bool,
-    /// The protocol handshake currently does not surface the server game mode;
-    /// keep creative-only inputs disabled until that state is decoded.
-    creative_mode: bool,
     last_container_click: Option<(i16, Instant)>,
     pending_container_press: Option<PendingContainerPress>,
     chat_input_history: crate::chat::ChatInputHistory,
@@ -1012,6 +1055,7 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
             Ok(connection) => connection,
             Err(error) => { let _ = result_tx.send(ConnectionResult::Failed(error)); return; }
         };
+        eprintln!("[play] initial_game_mode={:?} initial_player_abilities={:?}", client_result.game_mode, client_result.player_abilities);
         let mut world = crate::world::World::new();
         for payload in &client_result.chunk_payloads {
             world.insert_chunk(crate::world::decode_level_chunk_with_light(payload));
@@ -1025,6 +1069,7 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
             .map(|position| crate::physics::Vec3::new(position.pos.0, position.pos.1, position.pos.2))
             .unwrap_or_else(|| crate::physics::Vec3::new(8.5, 88.0, 8.5));
         let mut session = GameSession::new(world, spawn);
+        session.set_initial_player_state(client_result.game_mode, client_result.player_abilities);
         if let Some(position) = initial_position {
             session.player.velocity = crate::physics::Vec3::new(
                 position.velocity.0,
@@ -1041,7 +1086,8 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
         let net_thread = crate::game::spawn_net_thread(
             live, session.net_state(), session.world.clone(), session.world_dirty.clone(),
             session.entities.clone(), session.entities_dirty.clone(), session.inventory.clone(),
-            session.mining.clone(), session.chat.clone(), stop.clone(), packets.clone(), chunks.clone(),
+            session.mining.clone(), session.chat.clone(), session.player_mode.clone(),
+            stop.clone(), packets.clone(), chunks.clone(),
         );
         let connected = ConnectedSession { session, stop, packets, chunks, net_thread };
         if let Err(error) = result_tx.send(ConnectionResult::Connected(connected)) {
@@ -1335,26 +1381,12 @@ impl PlayApp {
         None
     }
 
-    /// SB 59 `use_item_on`: `[hand][BlockPos 8B][direction][3×f32][inside]
+    /// SB 66 `use_item_on`: `[hand][BlockPos 8B][direction][3×f32][inside]
     /// [worldBorderHit][sequence]`.
     fn send_use_item_on(&mut self, pos: (i32, i32, i32), face: u8) {
-        let (x, y, z) = pos;
-        // 26.3 BlockPos.asLong = Y12@0 | Z26@12 | X26@38, raw 8-byte BE long.
-        let packed = ((x as i64 as u64 & 0x3FF_FFFF) << 38)
-            | ((y as i64 as u64 & 0xFFF) << 0)
-            | ((z as i64 as u64 & 0x3FF_FFFF) << 12);
-        let mut p = Vec::with_capacity(24);
-        p.push(0); // hand = MAIN_HAND
-        p.extend_from_slice(&packed.to_be_bytes());
-        p.push(face);
-        for v in [0.5f32, 0.5, 0.5] {
-            p.extend_from_slice(&v.to_be_bytes());
-        }
-        p.push(1); // inside
-        p.push(0); // world border hit
-        crate::protocol::write_varint(&mut p, self.next_action_seq);
+        let packet = use_item_on_packet(pos, face, self.next_action_seq);
         self.next_action_seq += 1;
-        self.session.queue_packet(59, p);
+        self.session.queue_packet(packet.0, packet.1);
     }
 
     /// E69: keep the dig target in sync with what the crosshair points at.
@@ -1377,15 +1409,7 @@ impl PlayApp {
                 if let Some(pos) = self.mining_target.take() {
                     let seq = self.next_dig_seq;
                     self.next_dig_seq += 1;
-                    self.session.queue_packet(
-                        36,
-                        crate::mining::encode_player_action(
-                            crate::mining::ACTION_STOP_DESTROY,
-                            pos,
-                            1,
-                            seq,
-                        ),
-                    );
+                    queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
                     if let Ok(mut m) = self.session.mining.lock() {
                         m.stop();
                     }
@@ -1410,28 +1434,12 @@ impl PlayApp {
         if let Some(old) = self.mining_target.take() {
             let seq = self.next_dig_seq;
             self.next_dig_seq += 1;
-            self.session.queue_packet(
-                36,
-                crate::mining::encode_player_action(
-                    crate::mining::ACTION_ABORT_DESTROY,
-                    old,
-                    1,
-                    seq,
-                ),
-            );
+            queue_player_action(&mut self.session, crate::mining::ACTION_ABORT_DESTROY, old, 1, seq);
         }
         if let Some((pos, face)) = target {
             let seq = self.next_dig_seq;
             self.next_dig_seq += 1;
-            self.session.queue_packet(
-                36,
-                crate::mining::encode_player_action(
-                    crate::mining::ACTION_START_DESTROY,
-                    pos,
-                    face,
-                    seq,
-                ),
-            );
+            queue_player_action(&mut self.session, crate::mining::ACTION_START_DESTROY, pos, face, seq);
             self.mining_target = Some(pos);
             if let Ok(mut m) = self.session.mining.lock() {
                 m.start(pos);
@@ -1509,7 +1517,7 @@ impl PlayApp {
                 _ => return,
             }
         };
-        let Some((input, button_num)) = crate::inventory::container_action_packet(action, self.creative_mode) else {
+        let Some((input, button_num)) = crate::inventory::container_action_packet(action, self.session.is_creative_mode()) else {
             return;
         };
         let payload = crate::inventory::encode_click(
@@ -1529,7 +1537,7 @@ impl PlayApp {
             let Some(window) = inv.window.as_ref() else { return };
             (window.container_id, window.state_id, window.carried.clone())
         };
-        let Some((input, button)) = crate::inventory::container_action_packet(action, self.creative_mode) else { return };
+        let Some((input, button)) = crate::inventory::container_action_packet(action, self.session.is_creative_mode()) else { return };
         self.session.queue_packet(crate::packet_ids::SB_CONTAINER_CLICK, crate::inventory::encode_click(container_id, state_id, slot, button, input, carried));
     }
 
@@ -1543,7 +1551,7 @@ impl PlayApp {
         let button_code = match button {
             winit::event::MouseButton::Left => 0,
             winit::event::MouseButton::Right => 1,
-            winit::event::MouseButton::Middle if self.creative_mode => 2,
+            winit::event::MouseButton::Middle if self.session.is_creative_mode() => 2,
             _ => { self.handle_window_click(button); return; }
         };
         if let (Some(start_slot), Some(_)) = slot_and_carried {
@@ -1619,7 +1627,7 @@ impl PlayApp {
             crate::inventory::WindowLayout::new(window, (extent_w, extent_h)).slot_at(self.cursor.0, self.cursor.1)
         };
         let Some(target) = target else { return };
-        let Some((input, button)) = crate::inventory::container_action_packet(crate::inventory::ContainerAction::Throw { all }, self.creative_mode) else { return };
+        let Some((input, button)) = crate::inventory::container_action_packet(crate::inventory::ContainerAction::Throw { all }, self.session.is_creative_mode()) else { return };
         let (container_id, state_id, carried) = {
             let Ok(inv) = self.session.inventory.lock() else { return };
             let Some(window) = inv.window.as_ref() else { return };
@@ -1721,6 +1729,17 @@ impl PlayApp {
                 }
             }
         }
+    }
+
+    fn close_inventory_window(&mut self) -> bool {
+        let cid = self.session.inventory.lock().ok()
+            .and_then(|inv| inv.window.as_ref().map(|window| window.container_id));
+        let Some(cid) = cid else { return false };
+        queue_container_close(&mut self.session, cid);
+        if let Ok(mut inv) = self.session.inventory.lock() {
+            inv.close_window(cid);
+        }
+        true
     }
 
     fn init_gpu(window: &Arc<Window>) -> Result<GpuState, String> {
@@ -2282,15 +2301,7 @@ impl ApplicationHandler for PlayApp {
                         if let Some(pos) = self.mining_target.take() {
                             let seq = self.next_dig_seq;
                             self.next_dig_seq += 1;
-                            self.session.queue_packet(
-                                36,
-                                crate::mining::encode_player_action(
-                                    crate::mining::ACTION_STOP_DESTROY,
-                                    pos,
-                                    1,
-                                    seq,
-                                ),
-                            );
+                            queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
                         }
                     }
                 } else if state == ElementState::Pressed
@@ -2438,24 +2449,29 @@ impl ApplicationHandler for PlayApp {
                 }
                 if pressed {
                     match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyE) => {
+                            if self.close_inventory_window() {
+                                self.session.input.clear_keys();
+                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+                                if !self.mouse_grabbed { self.toggle_grab(); }
+                            } else {
+                                if let Ok(mut inventory) = self.session.inventory.lock() {
+                                    inventory.open_player_inventory();
+                                }
+                                self.session.input.clear_keys();
+                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+                                if self.mouse_grabbed { self.toggle_grab(); }
+                            }
+                            return;
+                        }
                         PhysicalKey::Code(KeyCode::Escape) => {
                             // E68: Esc closes an open container window first
                             // (SB 18), exactly like vanilla; only the second
                             // press opens the pause menu.
-                            let open_cid = self
-                                .session
-                                .inventory
-                                .lock()
-                                .ok()
-                                .and_then(|inv| inv.window.as_ref().map(|w| w.container_id));
-                            if let Some(cid) = open_cid {
-                                self.session.queue_packet(
-                                    18,
-                                    crate::inventory::encode_close(cid),
-                                );
-                                if let Ok(mut inv) = self.session.inventory.lock() {
-                                    inv.close_window(cid);
-                                }
+                            if self.close_inventory_window() {
+                                self.session.input.clear_keys();
+                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+                                if !self.mouse_grabbed { self.toggle_grab(); }
                                 return;
                             }
                             self.hud.paused = true;
@@ -2534,48 +2550,39 @@ impl ApplicationHandler for PlayApp {
                     | PhysicalKey::Code(KeyCode::ControlRight) => inp.sprint = event.state == ElementState::Pressed,
                     PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 0;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(0));
+                        queue_set_carried_item(&mut self.session, 0);
                     }
                     PhysicalKey::Code(KeyCode::Digit2) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 1;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(1));
+                        queue_set_carried_item(&mut self.session, 1);
                     }
                     PhysicalKey::Code(KeyCode::Digit3) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 2;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(2));
+                        queue_set_carried_item(&mut self.session, 2);
                     }
                     PhysicalKey::Code(KeyCode::Digit4) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 3;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(3));
+                        queue_set_carried_item(&mut self.session, 3);
                     }
                     PhysicalKey::Code(KeyCode::Digit5) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 4;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(4));
+                        queue_set_carried_item(&mut self.session, 4);
                     }
                     PhysicalKey::Code(KeyCode::Digit6) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 5;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(5));
+                        queue_set_carried_item(&mut self.session, 5);
                     }
                     PhysicalKey::Code(KeyCode::Digit7) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 6;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(6));
+                        queue_set_carried_item(&mut self.session, 6);
                     }
                     PhysicalKey::Code(KeyCode::Digit8) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 7;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(7));
+                        queue_set_carried_item(&mut self.session, 7);
                     }
                     PhysicalKey::Code(KeyCode::Digit9) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 8;
-                        self.session
-                            .queue_packet(47, crate::inventory::encode_set_carried_item(8));
+                        queue_set_carried_item(&mut self.session, 8);
                     }
                     _ if event.state == ElementState::Pressed => {
                         // Escape / F3 handled on press only.
@@ -2633,15 +2640,7 @@ impl ApplicationHandler for PlayApp {
                 if let Some(pos) = self.mining_target.take() {
                     let seq = self.next_dig_seq;
                     self.next_dig_seq += 1;
-                    self.session.queue_packet(
-                        36,
-                        crate::mining::encode_player_action(
-                            crate::mining::ACTION_STOP_DESTROY,
-                            pos,
-                            1,
-                            seq,
-                        ),
-                    );
+                    queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
                 }
             }
         }
@@ -2752,6 +2751,7 @@ impl ApplicationHandler for PlayApp {
         // C4-2 HUD: refresh the in-frame debug text every frame and upload
         // geometry only when the state actually changed (or on resize).
         self.hud.selected_slot = self.session.selected_slot;
+        self.hud.show_survival_stats = self.session.shows_survival_hud();
         self.hud.animation_tick = self.session.ticks;
         // F3 text is refreshed at 20-frame intervals, not every frame: the
         // HUD geometry upload destroys/recreates its VBO+IBO, so rebuilding
@@ -3009,7 +3009,6 @@ pub fn run_windowed(
         cursor: (0.0, 0.0),
         shift_held: false,
         control_held: false,
-        creative_mode: false,
         last_container_click: None,
         pending_container_press: None,
         chat_input_history: crate::chat::ChatInputHistory::default(),
@@ -3099,4 +3098,59 @@ pub fn run_windowed(
     };
     event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
     Ok(app.stats)
+}
+
+#[cfg(test)]
+mod serverbound_input_packet_tests {
+    use super::{queue_container_close, queue_player_action, queue_set_carried_item, use_item_on_packet};
+    use crate::game::GameSession;
+    use crate::physics::Vec3;
+    use crate::world::World;
+
+    fn packed_pos((x, y, z): (i32, i32, i32)) -> u64 {
+        ((x as i64 as u64 & 0x3FF_FFFF) << 38)
+            | ((y as i64 as u64 & 0xFFF) << 0)
+            | ((z as i64 as u64 & 0x3FF_FFFF) << 12)
+    }
+
+    #[test]
+    fn input_actions_queue_verified_777_packet_ids_and_payloads() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        queue_container_close(&mut session, 0);
+        queue_set_carried_item(&mut session, 4);
+        queue_player_action(
+            &mut session,
+            crate::mining::ACTION_START_DESTROY,
+            (1, 2, 3),
+            1,
+            7,
+        );
+        let (id, payload) = use_item_on_packet((1, 2, 3), 2, 8);
+        session.queue_packet(id, payload);
+
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(
+            packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                crate::packet_ids::SB_CONTAINER_CLOSE,
+                crate::packet_ids::SB_SET_CARRIED_ITEM,
+                crate::packet_ids::SB_PLAYER_ACTION,
+                crate::packet_ids::SB_USE_ITEM_ON,
+            ]
+        );
+        assert_eq!(packets[0].1, [0]);
+        assert_eq!(packets[1].1, [0, 4]);
+
+        let mut action = vec![0]; // START_DESTROY_BLOCK
+        action.extend_from_slice(&packed_pos((1, 2, 3)).to_be_bytes());
+        action.extend_from_slice(&[1, 7]);
+        assert_eq!(packets[2].1, action);
+
+        let mut use_on = vec![0]; // MAIN_HAND
+        use_on.extend_from_slice(&packed_pos((1, 2, 3)).to_be_bytes());
+        use_on.push(2);
+        for _ in 0..3 { use_on.extend_from_slice(&0.5f32.to_be_bytes()); }
+        use_on.extend_from_slice(&[1, 0, 8]); // inside, border hit, sequence
+        assert_eq!(packets[3].1, use_on);
+    }
 }

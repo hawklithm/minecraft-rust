@@ -14,12 +14,13 @@ async fn main() {
         world.insert_chunk(mc_client::world::decode_level_chunk_with_light(payload));
     }
     let session = GameSession::new(world, Vec3::new(8.5, 80.0, 8.5));
+    session.set_initial_player_state(result.game_mode, result.player_abilities);
     let stop = Arc::new(AtomicBool::new(false));
     let packets = Arc::new(AtomicU64::new(0));
     let worker = mc_client::game::spawn_net_thread(
         live.expect("missing live socket"), session.net_state(), session.world.clone(), session.world_dirty.clone(),
         session.entities.clone(), session.entities_dirty.clone(), session.inventory.clone(), session.mining.clone(),
-        session.chat.clone(), stop.clone(), packets.clone(), Arc::new(AtomicU64::new(0)),
+        session.chat.clone(), session.player_mode.clone(), stop.clone(), packets.clone(), Arc::new(AtomicU64::new(0)),
     );
     println!("{}", serde_json::json!({"event":"connected","name":"E234Patch"}));
     let started = Instant::now();

@@ -438,6 +438,7 @@ pub struct HudState {
     pub max_hunger: f32,
     pub air: f32,
     pub max_air: f32,
+    pub show_survival_stats: bool,
     pub show_f3: bool,
     pub f3_lines: Vec<String>,
     pub chat_lines: Vec<String>,
@@ -508,6 +509,7 @@ impl Default for HudState {
             max_hunger: 20.0,
             air: 300.0,
             max_air: 300.0,
+            show_survival_stats: true,
             show_f3: false,
             f3_lines: Vec::new(),
             chat_lines: Vec::new(),
@@ -707,21 +709,23 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     let cx = w as f32 / 2.0;
     let bar_w = 9.0 * SLOT_PX + 8.0 * SLOT_GAP_PX;
 
-    // Health / hunger bars above the hotbar (vanilla order: left/right).
-    let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
-    let left_x = cx - bar_w / 2.0;
-    let right_x = cx + bar_w / 2.0 - 10.0 * 20.0;
-    push_bar(&mut out, left_x, bars_y, 10, state.health, state.max_health,
-             [0.86, 0.12, 0.16, 0.95], w, h);
-    push_bar(&mut out, right_x, bars_y, 10, state.hunger, state.max_hunger,
-             [0.82, 0.62, 0.18, 0.95], w, h);
-    if state.air < state.max_air {
-        push_bar(&mut out, right_x, bars_y - 12.0, 10, state.air, state.max_air,
-                 [0.30, 0.62, 0.92, 0.95], w, h);
+    if state.show_survival_stats {
+        // Health / hunger bars above the hotbar (vanilla order: left/right).
+        let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
+        let left_x = cx - bar_w / 2.0;
+        let right_x = cx + bar_w / 2.0 - 10.0 * 20.0;
+        push_bar(&mut out, left_x, bars_y, 10, state.health, state.max_health,
+                 [0.86, 0.12, 0.16, 0.95], w, h);
+        push_bar(&mut out, right_x, bars_y, 10, state.hunger, state.max_hunger,
+                 [0.82, 0.62, 0.18, 0.95], w, h);
+        if state.air < state.max_air {
+            push_bar(&mut out, right_x, bars_y - 12.0, 10, state.air, state.max_air,
+                     [0.30, 0.62, 0.92, 0.95], w, h);
+        }
+        push_text(&mut out, left_x, bars_y - 14.0,
+                  &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
+                  1.5, white, w, h);
     }
-    push_text(&mut out, left_x, bars_y - 14.0,
-              &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
-              1.5, white, w, h);
 
     // E69: break progress under the crosshair (vanilla draws crack stages on
     // the block; the opaque block pipeline cannot blend, so the progress is a
@@ -1166,6 +1170,18 @@ mod tests {
         }).sum();
         assert!((actual - area).abs() < 0.01, "glyph pixel area {actual} != {area}");
         assert_eq!(out.1.len(), out.0.len() / 4 * 6);
+    }
+
+    #[test]
+    fn game_mode_hud_stats_are_present_only_when_enabled() {
+        let mut creative = HudState::default();
+        creative.show_survival_stats = false;
+        let hidden = build_hud_ex(1024, 768, &creative);
+        let base = build_base(1024, 768, 0);
+        assert_eq!(hidden.0.len(), base.0.len());
+
+        let survival = build_hud_ex(1024, 768, &HudState::default());
+        assert!(survival.0.len() > base.0.len(), "health/hunger bars and text are drawn");
     }
 
     #[test]
