@@ -572,17 +572,88 @@ pub fn decode_open_screen(payload: &[u8]) -> Option<(u32, u32, String)> {
     let mut off = 0usize;
     let container_id = p::read_varint(payload, &mut off);
     let menu_type = p::read_varint(payload, &mut off);
-    // ComponentSerialization.TRUSTED_STREAM_CODEC: TAG_String is a literal.
-    let tag = *payload.get(off)?;
-    off += 1;
-    let title = if tag == 8 {
-        let len = u16::from_be_bytes(payload.get(off..off + 2)?.try_into().ok()?) as usize;
-        off += 2;
-        String::from_utf8_lossy(payload.get(off..off + len)?).to_string()
-    } else {
-        String::new()
-    };
+    // ComponentSerialization.TRUSTED_STREAM_CODEC carries a full network NBT
+    // component: literal TAG_String or structured TAG_Compound/TAG_List.
+    let mut cursor = component_core::Cursor::new(payload, off);
+    let component = cursor.nbt().ok()?;
+    if cursor.remaining() != 0 {
+        return None;
+    }
+    let title = component_plain_text(&component, 0)?;
     Some((container_id, menu_type, title))
+}
+
+fn component_field<'a>(
+    fields: &'a std::collections::BTreeMap<Vec<u16>, component_core::Tag>,
+    name: &str,
+) -> Option<&'a component_core::Tag> {
+    let key: Vec<u16> = name.encode_utf16().collect();
+    fields.get(&key)
+}
+
+fn component_string(tag: &component_core::Tag) -> Option<String> {
+    match tag {
+        component_core::Tag::String(units) => String::from_utf16(units).ok(),
+        _ => None,
+    }
+}
+
+/// Resolve the title subset of Minecraft's network Component NBT using the
+/// existing checked NBT reader and bundled language table. Formatting/style
+/// metadata is intentionally ignored; visible text, translation arguments,
+/// fallbacks, and `extra` siblings are retained.
+fn component_plain_text(tag: &component_core::Tag, depth: usize) -> Option<String> {
+    if depth > 64 {
+        return None;
+    }
+    match tag {
+        component_core::Tag::String(units) => String::from_utf16(units).ok(),
+        component_core::Tag::List(_, values) => {
+            let mut text = String::new();
+            for value in values {
+                text.push_str(&component_plain_text(value, depth + 1)?);
+            }
+            Some(text)
+        }
+        component_core::Tag::Compound(fields) => {
+            let mut text = if let Some(literal) = component_field(fields, "text") {
+                component_string(literal)?
+            } else if let Some(translate) = component_field(fields, "translate") {
+                let key = component_string(translate)?;
+                let args = match component_field(fields, "with") {
+                    None => Vec::new(),
+                    Some(component_core::Tag::List(_, values)) => values
+                        .iter()
+                        .map(|value| component_plain_text(value, depth + 1))
+                        .collect::<Option<Vec<_>>>()?,
+                    Some(_) => return None,
+                };
+                match crate::lang::translate_with_args(&key, &args) {
+                    Some(translated) => translated,
+                    None => match component_field(fields, "fallback") {
+                        Some(fallback) => {
+                            crate::lang::format_template(&component_string(fallback)?, &args)
+                        }
+                        None => key,
+                    },
+                }
+            } else if let Some(fallback) = component_field(fields, "fallback") {
+                component_string(fallback)?
+            } else {
+                return None;
+            };
+            if let Some(extra) = component_field(fields, "extra") {
+                let component_core::Tag::List(_, siblings) = extra else {
+                    return None;
+                };
+                for sibling in siblings {
+                    text.push_str(&component_plain_text(sibling, depth + 1)?);
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 /// CB 18 body → container id.
@@ -1062,6 +1133,38 @@ mod tests {
         assert_eq!((cid, menu, title.as_str()), (1, 2, "Chest"));
         assert_eq!(decode_close(&[1]), Some(1));
         assert_eq!(decode_close(&[]), Some(0));
+    }
+
+    #[test]
+    fn decodes_official_translatable_workbench_title_component() {
+        // Native 26.3 ComponentSerialization.TRUSTED_STREAM_CODEC bytes for
+        // Component.translatable("container.crafting"), preceded by an
+        // illustrative [container=1, menuType=12] CB 56 header.
+        let payload = hex::decode(
+            "010c0a0800097472616e736c6174650012636f6e7461696e65722e6372616674696e6700",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_open_screen(&payload),
+            Some((1, 12, "Crafting".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_trailing_open_screen_component_bytes() {
+        let mut truncated = hex::decode(
+            "010c0a0800097472616e736c6174650012636f6e7461696e65722e6372616674696e6700",
+        )
+        .unwrap();
+        truncated.pop();
+        assert_eq!(decode_open_screen(&truncated), None);
+
+        let mut trailing = hex::decode(
+            "010c0a0800097472616e736c6174650012636f6e7461696e65722e6372616674696e6700",
+        )
+        .unwrap();
+        trailing.push(0);
+        assert_eq!(decode_open_screen(&trailing), None);
     }
 
     #[test]
