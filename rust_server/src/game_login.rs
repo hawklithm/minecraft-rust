@@ -57,10 +57,9 @@ fn write_global_pos(out: &mut Vec<u8>, dim: &str, x: i32, y: i32, z: i32) {
 }
 
 /// `CommonPlayerSpawnInfo` with a bounded-but-structurally-correct overworld
-/// payload (id 0 dimension type, survival, sea level 64).
-fn common_player_spawn_info(seed: i64) -> Vec<u8> {
-    // 登录包沿用有界值：生存模式、无死亡点。
-    encode_common_player_spawn_info(seed, 0, None)
+/// payload and the authoritative current player mode.
+fn common_player_spawn_info(seed: i64, game_mode: u8) -> Vec<u8> {
+    encode_common_player_spawn_info(seed, game_mode, None)
 }
 
 /// `CommonPlayerSpawnInfo.STREAM_CODEC`（`CommonPlayerSpawnInfo.java:20-44`）：
@@ -123,7 +122,7 @@ pub fn encode_respawn(
 }
 
 /// `login` first batch (CB id 46).
-pub fn encode_login(player_id: i32, seed: i64) -> Vec<u8> {
+pub fn encode_login(player_id: i32, seed: i64, game_mode: u8) -> Vec<u8> {
     let mut b = Vec::new();
     write_i32(&mut b, player_id);
     write_bool(&mut b, false); // hardcore
@@ -136,7 +135,7 @@ pub fn encode_login(player_id: i32, seed: i64) -> Vec<u8> {
     write_bool(&mut b, false); // reducedDebugInfo
     write_bool(&mut b, true); // showDeathScreen
     write_bool(&mut b, false); // doLimitedCrafting
-    b.extend_from_slice(&common_player_spawn_info(seed));
+    b.extend_from_slice(&common_player_spawn_info(seed, game_mode));
     write_bool(&mut b, false); // onlineMode (offline server)
     write_bool(&mut b, false); // enforcesSecureChat
     b
@@ -158,7 +157,7 @@ mod tests {
 
     #[test]
     fn login_packet_layout_is_structurally_correct() {
-        let b = encode_login(1, 42);
+        let b = encode_login(1, 42, 0);
         let mut off = 0usize;
         // int playerId
         let pid = i32::from_be_bytes(b[off..off + 4].try_into().unwrap());
@@ -176,6 +175,26 @@ mod tests {
         assert_eq!(p::read_varint(&b, &mut off), 20);
         assert_eq!(p::read_varint(&b, &mut off), 5);
         assert_eq!(p::read_varint(&b, &mut off), 10);
+    }
+
+    fn login_game_mode(bytes: &[u8]) -> u32 {
+        let mut off = 4 + 1;
+        assert_eq!(p::read_varint(bytes, &mut off), 1);
+        assert_eq!(p::read_string(bytes, &mut off), "minecraft:overworld");
+        for expected in [20, 5, 10] {
+            assert_eq!(p::read_varint(bytes, &mut off), expected);
+        }
+        off += 3; // reducedDebugInfo, showDeathScreen, doLimitedCrafting
+        assert_eq!(p::read_varint(bytes, &mut off), 1); // overworld dimension type holder
+        assert_eq!(p::read_string(bytes, &mut off), "minecraft:overworld");
+        off += 8; // seed
+        p::read_varint(bytes, &mut off)
+    }
+
+    #[test]
+    fn login_packet_carries_authoritative_survival_and_creative_modes() {
+        assert_eq!(login_game_mode(&encode_login(1, 42, 0)), 0);
+        assert_eq!(login_game_mode(&encode_login(1, 42, 1)), 1);
     }
 
     #[test]

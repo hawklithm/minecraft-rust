@@ -40,6 +40,118 @@ fn e153_trace(event: &str, detail: impl std::fmt::Display) {
     }
 }
 
+fn encode_self_player_info(uuid: [u8; 16], name: &str, game_mode: u32) -> Vec<u8> {
+    let profile = crate::player_sync::PlayerProfile { name: name.to_owned(), properties: Vec::new() };
+    let data = crate::player_sync::PlayerEntryData {
+        game_mode, listed: true, latency: 0, list_order: 0, show_hat: false,
+    };
+    crate::player_sync::encode_player_info_update(&[(
+        u64::from_be_bytes(uuid[..8].try_into().unwrap()),
+        u64::from_be_bytes(uuid[8..].try_into().unwrap()),
+        &profile, data, None,
+    )])
+}
+
+#[cfg(test)]
+mod self_player_info_tests {
+    use super::*;
+
+    #[test]
+    fn self_player_info_uses_the_login_identity_used_by_chat() {
+        let uuid = crypt::offline_player_uuid("Alice");
+        let payload = encode_self_player_info(uuid, "Alice", 1);
+        let mut off = 0;
+        let entries = crate::player_sync::decode_player_info_update(&payload, &mut off);
+        assert_eq!(off, payload.len());
+        assert_eq!(entries.len(), 1);
+        let (msb, lsb, profile, _, _) = &entries[0];
+        let info_uuid = [msb.to_be_bytes(), lsb.to_be_bytes()].concat();
+        assert_eq!(info_uuid, uuid);
+        assert_eq!(profile.name, "Alice");
+        assert_eq!(uuid, crypt::offline_player_uuid(&profile.name));
+        let chat = crate::chat_input::encode_offline_player(0, uuid, "hello", "Alice");
+        assert_eq!(&chat[1..17], info_uuid.as_slice(), "PlayerChat sender matches self PlayerInfo UUID");
+    }
+}
+
+fn decode_creative_slot_request(
+    payload: &[u8],
+    context: &component_core::registry_context::RegistryContext,
+) -> Result<(i16, crate::inventory::Stack), &'static str> {
+    if payload.len() < 2 {
+        return Err("truncated-slot");
+    }
+    let slot = i16::from_be_bytes([payload[0], payload[1]]);
+    let mut offset = 2;
+    let wire = component_core::read_stack(
+        payload,
+        &mut offset,
+        crate::items::item_registry().len() as u32,
+    )
+    .map_err(|_| "invalid-stack")?;
+    if offset != payload.len() {
+        return Err("trailing-stack-bytes");
+    }
+    if wire.item.is_none() {
+        if wire.count != 0 || !wire.patch.added.is_empty() || !wire.patch.removed.is_empty() {
+            return Err("invalid-empty-stack");
+        }
+        return Ok((slot, crate::inventory::Stack::EMPTY));
+    }
+    let item = wire.item.ok_or("missing-item")?;
+    if crate::items::item_registry().name_of(item as usize).is_none() {
+        return Err("unknown-item");
+    }
+    let stack = crate::inventory::Stack::with_patch(item, wire.count, wire.patch);
+    if stack.count > stack.max_stack_size() {
+        return Err("stack-count-exceeds-maximum");
+    }
+    // Admit only component patches that this server can persist without loss.
+    // This also resolves registry-backed values through the exact context sent
+    // to this client, rather than accepting dangling numeric references.
+    crate::inventory::components_to_nbt(&stack, context).map_err(|_| "unsupported-components")?;
+    Ok((slot, stack))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreativeSlotOutcome {
+    SetInventorySlot(usize),
+    Dropped(u32),
+    EmptyDrop,
+}
+
+fn apply_creative_slot(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+    slot: i16,
+    stack: crate::inventory::Stack,
+) -> Result<CreativeSlotOutcome, &'static str> {
+    // Both accepted writes and refusals need a full authoritative menu update:
+    // the vanilla client predicts creative inventory changes locally.
+    world.join_inventory(player_key).dirty = true;
+    if !world.player_has_infinite_materials(player_key) {
+        return Err("not-creative");
+    }
+    if stack.count > stack.max_stack_size() {
+        return Err("stack-count-exceeds-maximum");
+    }
+    if slot < 0 {
+        if stack.is_empty() {
+            return Ok(CreativeSlotOutcome::EmptyDrop);
+        }
+        let pos = world.players.get(&player_key).copied().ok_or("player-position-missing")?;
+        let id = world.spawn_scattered_drop(pos, stack);
+        return Ok(CreativeSlotOutcome::Dropped(id));
+    }
+    let inventory_slot = crate::containers::player_menu_inventory_slot(slot)
+        .ok_or("unsupported-player-menu-slot")?;
+    if inventory_slot >= crate::inventory::SLOT_COUNT {
+        return Err("unsupported-player-inventory-slot");
+    }
+    world.join_inventory(player_key).set_slot(inventory_slot, stack);
+    Ok(CreativeSlotOutcome::SetInventorySlot(inventory_slot))
+}
+
 pub struct GameConnection {
     stream: TcpStream,
     pending: Vec<u8>,
@@ -841,16 +953,20 @@ async fn configuration_stage(
     p::write_string(&mut cp, "minecraft:brand");
     p::write_string(&mut cp, "vanilla");
     conn.write_packet_plain(1, &cp).await?;
-    // UpdateEnabledFeatures (config id 0x0D): empty list for a vanilla-flag world
-    let mut feats = Vec::new();
-    p::write_varint(&mut feats, 0);
+    // 26.3 vanilla worlds enable the `minecraft:vanilla` feature flag.
+    let features = crate::configuration_packets::VANILLA_ENABLED_FEATURES
+        .iter()
+        .map(|feature| (*feature).to_string())
+        .collect::<Vec<_>>();
+    let feats = crate::configuration_packets::encode_update_enabled_features(&features);
     conn.write_packet_plain(0x0D, &feats).await?;
-    // SelectKnownPacks (config id 0x0F): the vanilla pack entry
-    let mut packs = Vec::new();
-    p::write_varint(&mut packs, 1);
-    p::write_string(&mut packs, "vanilla");
-    p::write_string(&mut packs, VERSION_NAME);
-    p::write_string(&mut packs, "1");
+    // The selected built-in data pack advertises KnownPack(minecraft, core, 26.3).
+    let packs = crate::configuration_packets::encode_select_known_packs(&[
+        crate::configuration_packets::KnownPack::vanilla(
+            crate::configuration_packets::VANILLA_CORE_PACK_ID,
+            VERSION_NAME,
+        ),
+    ]);
     conn.write_packet_plain(0x0F, &packs).await?;
     // Replay the same immutable bytes that established the world's reference
     // context at startup. A later filesystem edit cannot rebind one peer.
@@ -888,7 +1004,6 @@ async fn configuration_stage(
     let mut keepalive_id: u64 = 0;
     let mut last_ka = std::time::Instant::now();
     let mut game_entered = false;
-    let mut sim_entity: Option<crate::simulation::SimEntity> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
     // E70: bound to this player so the runtime can read the selected hotbar
@@ -935,18 +1050,19 @@ async fn configuration_stage(
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     queue_entity_tracking(&mut world, player_key);
                 }
-                if let Some(e) = &mut sim_entity {
-                    let d = crate::simulation::tick_entity(e);
-                    let payload =
-                        crate::movement_packets::encode_move_entity_pos(e.id, e.on_ground, &d);
-                    let _ = conn.write_packet_plain(CB_MOVE_ENTITY_POS, &payload).await;
-                }
-                // Keep movement client-authoritative here. Without terrain collision
-                // resolution, gravity integration would send a false self-teleport.
+                // Keep the player's latest reported position, ground flag, and
+                // sprint state from serverbound movement packets. This layer
+                // has no terrain collision solver, so it must not integrate
+                // gravity and send a synthetic self-teleport (CB 128).
                 // S1: advance the block-interaction runtime (dig progress +
                 // coalesced ack flush), then emit the effects on the wire.
                 let effects = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    interaction.creative = world
+                        .player_vitals(player_key)
+                        .unwrap_or_default()
+                        .game_mode
+                        == crate::vitals::GameMode::Creative;
                     interaction.tick(&mut world)
                 };
                 send_effects(conn, &state, player_key, &effects).await;
@@ -1467,18 +1583,32 @@ async fn configuration_stage(
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66). Bounded-but-structurally-correct
                 // overworld values; see game_login.rs + ledger E45.
-                let _ = conn.write_packet_plain(CB_LOGIN, &crate::game_login::encode_login(player_entity_id as i32, 42)).await;
+                let (initial_vitals, login_uuid) = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.register_player_name(player_key, player_name);
+                    let uuid = world.player_uuids.get(&player_key).copied()
+                        .expect("login player UUID is registered before configuration");
+                    (*world.join_vitals(player_key), uuid)
+                };
+                let _ = conn.write_packet_plain(
+                    CB_LOGIN,
+                    &crate::game_login::encode_login(
+                        player_entity_id as i32,
+                        42,
+                        initial_vitals.game_mode.id(),
+                    ),
+                ).await;
+                // Vanilla sends PlayerAbilities unconditionally after login, including
+                // the all-zero survival abilities the client otherwise assumes.
+                let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
+                let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
                 let _ = conn
                     .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &crate::game_login::encode_set_default_spawn_position())
                     .await;
-                {
-                    use crate::player_sync::{encode_player_info_update, PlayerEntryData, PlayerProfile};
-                    let profile = PlayerProfile { name: "Player".to_string(), properties: Vec::new() };
-                    let data = PlayerEntryData { game_mode: 0, listed: true, latency: 0, list_order: 0, show_hat: false };
-                    let payload =
-                        encode_player_info_update(&[(0x0102_0304u64, 0x0506_0708u64, &profile, data, None)]);
-                    let _ = conn.write_packet_plain(CB_PLAYER_INFO_UPDATE, &payload).await;
-                }
+                let player_info = encode_self_player_info(
+                    login_uuid, player_name, initial_vitals.game_mode.id() as u32,
+                );
+                let _ = conn.write_packet_plain(CB_PLAYER_INFO_UPDATE, &player_info).await;
                 // R07.0: the player's inventory/state must exist *before* the
                 // chunk batch is streamed. Probes (and vanilla clients) treat
                 // CHUNK_BATCH_FINISHED as the join-ready signal and immediately
@@ -1490,7 +1620,6 @@ async fn configuration_stage(
                 // idempotent — the restored-inventory block below reuses it.
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.register_player_name(player_key, player_name);
                     world.join_inventory(player_key);
                 }
                 let (known_recipes, highlighted_recipes, recipe_book_settings) = {
@@ -1701,36 +1830,9 @@ async fn configuration_stage(
                     )
                     .await;
                 let _ = spawn_rot;
-                // Spawn the simulation zombie + a grounded player at the surface.
+                // Seed the player's movement validator from the initial placement.
                 let pos = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
                 sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
-                sim_entity = Some(crate::simulation::SimEntity {
-                    id: 1000,
-                    uuid: [1u8; 16],
-                    entity_type_id: 154,
-                    pos: pos.clone(),
-                    vel: Vec3::new(0.0, 0.0, 0.0),
-                    on_ground: true,
-                    stride: 0.0625,
-                });
-                if let Some(e) = &sim_entity {
-                    let mut buf = Vec::new();
-                    crate::entity_packets::AddEntityPacket {
-                        id: e.id,
-                        uuid: e.uuid,
-                        entity_type_id: e.entity_type_id,
-                        x: e.pos.x,
-                        y: e.pos.y,
-                        z: e.pos.z,
-                        movement: (e.vel.x, e.vel.y, e.vel.z),
-                        x_rot: 0,
-                        y_rot: 0,
-                        y_head_rot: 0,
-                        data: 0,
-                    }
-                    .encode(&mut buf);
-                    let _ = conn.write_packet_plain(CB_ADD_ENTITY, &buf).await;
-                }
                 // S3 (E57): the natural-spawn rules measure against the
                 // player position (24-block exclusion, despawn distance).
                 {
@@ -1877,6 +1979,22 @@ async fn configuration_stage(
                     player.on_ground = on_ground;
                 }
             }
+            Ok(Ok(Some((crate::game_packets_data::SB_SET_CREATIVE_MODE_SLOT, payload)))) if game_entered => {
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let context = world.component_context.clone();
+                    let request = decode_creative_slot_request(&payload, &context);
+                    match request {
+                        Ok((slot, stack)) => { let _ = apply_creative_slot(&mut world, player_key, slot, stack); }
+                        Err(_) => {}
+                    }
+                    // Always return the authoritative player menu, including on
+                    // rejected creative-only packets, so a client prediction is
+                    // rolled back rather than left visible as a ghost stack.
+                    world.join_inventory(player_key).dirty = true;
+                }
+                sync_inventory(conn, &state, player_key).await;
+            }
             Ok(Ok(Some((crate::block_interaction::SB_PLAYER_ACTION, payload)))) if game_entered => {
                 // S1 (E55): serverbound player_action — the dig/placement
                 // action surface. Effects go out immediately; the sequence
@@ -1885,7 +2003,9 @@ async fn configuration_stage(
                 if let Some(action) = crate::block_interaction::decode_player_action(&payload) {
                     let effects = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        interaction.handle_player_action(&mut world, action)
+                        interaction.creative = world.player_vitals(player_key).unwrap_or_default().game_mode
+                            == crate::vitals::GameMode::Creative;
+                        interaction.handle_player_action(&mut world, action.clone())
                     };
                     send_effects(conn, &state, player_key, &effects).await;
                 }
@@ -1899,8 +2019,10 @@ async fn configuration_stage(
                     // E67: a right-click on a chest/hopper opens its menu
                     // (`ChestBlock#useWithoutItem` → `ServerPlayer#openMenu`)
                     // instead of the placement path.
-                    let opened = {
+                    let (opened, mode) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
+                        interaction.creative = mode == crate::vitals::GameMode::Creative;
                         let kind = world
                             .block(hit.pos)
                             .map(|id| crate::worldgen::block_name(id))
@@ -1908,7 +2030,8 @@ async fn configuration_stage(
                                 let bare = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
                                 crate::containers::MenuKind::of_block(&bare)
                             });
-                        kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind))
+                        let opened = kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind));
+                        (opened, mode)
                     };
                     if let Some((container_id, kind)) = opened {
                         let payload = crate::containers::encode_open_screen(container_id, kind);
@@ -1927,6 +2050,7 @@ async fn configuration_stage(
                     } else {
                         let effects = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            interaction.creative = mode == crate::vitals::GameMode::Creative;
                             interaction.handle_use_item_on(&mut world, hit)
                         };
                         send_effects(conn, &state, player_key, &effects).await;
@@ -2253,7 +2377,7 @@ async fn configuration_stage(
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。
             Ok(Ok(Some((SB_INTERACT, payload)))) if game_entered => {
-                if let Some((entity, _hand, _loc, _secondary)) =
+                if let Some((entity, _, _, _)) =
                     crate::block_interaction::decode_interact(&payload)
                 {
                     let eid = entity.max(0) as u32;
@@ -2996,7 +3120,17 @@ async fn configuration_stage(
                 }
             }
             Ok(Ok(Some((SB_CHAT, payload)))) if game_entered => {
-                let message = match crate::chat_input::decode(&payload) {
+                let online_mode = state.properties.get("online-mode")
+                    .map(|value| value.eq_ignore_ascii_case("true"))
+                    .unwrap_or(true);
+                let decoded = if online_mode {
+                    crate::chat_input::decode(&payload)
+                } else {
+                    // Offline mode cannot authenticate profile signatures. Keep
+                    // only the bounded text and forward it as unsigned chat.
+                    crate::chat_input::decode_offline(&payload)
+                };
+                let message = match decoded {
                     Ok(message) => message,
                     Err(crate::chat_input::DecodeError::SignedSessionRequired) => {
                         let reply = crate::client_info::encode_system_chat(
@@ -3025,9 +3159,16 @@ async fn configuration_stage(
                 let Ok(global) = state.chat_message_index.fetch_update(
                     std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
                     |index| (index < i32::MAX as u32).then_some(index + 1)) else { continue };
-                let packet = crate::chat_input::encode_player(global, sender,
-                    chat_session.next_index, &message, player_name);
-                chat_session.next_index += 1;
+                let packet = if state.online_mode() {
+                    let packet = crate::chat_input::encode_player(global, sender,
+                        chat_session.next_index, &message, player_name);
+                    chat_session.next_index += 1;
+                    packet
+                } else {
+                    crate::chat_input::encode_offline_player(
+                        global, sender, &message.text, player_name,
+                    )
+                };
                 queue_chat_packet(&mut world, CB_PLAYER_CHAT, packet, false);
             }
             // E93 (G1.7): `chat_command` (SB 7) -> execute through the same
@@ -8104,5 +8245,125 @@ mod e357_frame_length_tests {
         assert!(GameConnection::frame_length(&[0x80, 0x80, 0x80, 0x01]).is_err());
         assert!(GameConnection::frame_length(&[0]).is_err());
         assert!(GameConnection::frame_length(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod creative_inventory_packet_tests {
+    use super::*;
+
+    const PLAYER: u64 = 0x4352_4541_5449_5645;
+
+    fn packet(slot: i16, stack: &crate::inventory::Stack) -> Vec<u8> {
+        let mut payload = slot.to_be_bytes().to_vec();
+        crate::inventory::write_stack(&mut payload, stack);
+        payload
+    }
+
+    fn synced_stack(payload: &[u8], menu_slot: usize) -> component_core::WireStack {
+        let mut offset = 0;
+        assert_eq!(p::read_varint(payload, &mut offset), crate::inventory::PLAYER_CONTAINER_ID);
+        let _state_id = p::read_varint(payload, &mut offset);
+        let count = p::read_varint(payload, &mut offset) as usize;
+        let mut selected = None;
+        for index in 0..count {
+            let stack = component_core::read_stack(
+                payload,
+                &mut offset,
+                crate::items::item_registry().len() as u32,
+            ).unwrap();
+            if index == menu_slot {
+                selected = Some(stack);
+            }
+        }
+        let _carried = component_core::read_stack(
+            payload,
+            &mut offset,
+            crate::items::item_registry().len() as u32,
+        ).unwrap();
+        assert_eq!(offset, payload.len());
+        selected.expect("menu slot exists in full content sync")
+    }
+
+    fn named_trapped_chest() -> crate::inventory::Stack {
+        let item = crate::items::item_registry().id_of("trapped_chest").expect("trapped chest item");
+        let mut stack = crate::inventory::Stack::of(item as u32, 1);
+        stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("Creative chest").unwrap());
+        stack
+    }
+
+    #[test]
+    fn creative_slot_36_maps_to_hotbar_zero_and_component_survives_reconnect() {
+        let context = Arc::new(crate::inventory::native_component_context());
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_creative_slot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let stack = named_trapped_chest();
+        {
+            let mut world = crate::block_interaction::BlockWorld::with_storage_context(42, &dir, context.clone());
+            world.register_player_name(PLAYER, "CreativeSlotReconnect");
+            world.set_player_game_mode(PLAYER, crate::vitals::GameMode::Creative);
+            let payload = packet(36, &stack);
+            let (slot, decoded) = decode_creative_slot_request(&payload, context.as_ref()).unwrap();
+            assert_eq!(slot, 36);
+            assert_eq!(decoded, stack);
+            assert_eq!(
+                apply_creative_slot(&mut world, PLAYER, slot, decoded),
+                Ok(CreativeSlotOutcome::SetInventorySlot(0))
+            );
+            assert_eq!(world.inventories[&PLAYER].slot(0), stack);
+
+            let sync_payload = world.player_menu_content_payload(PLAYER);
+            let synced = synced_stack(&sync_payload, 36);
+            assert_eq!(synced.item, stack.item);
+            assert_eq!(synced.count, 1);
+            world.save_world().expect("save creative player inventory");
+        }
+
+        let mut restored = crate::block_interaction::BlockWorld::with_storage_context(42, &dir, context);
+        restored.register_player_name(PLAYER, "CreativeSlotReconnect");
+        assert_eq!(restored.join_inventory(PLAYER).slot(0), stack);
+        assert_eq!(
+            restored.player_vitals(PLAYER).unwrap().game_mode,
+            crate::vitals::GameMode::Creative,
+            "reconnect restores the authoritative player game mode"
+        );
+        drop(restored);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn creative_slot_45_maps_to_offhand_and_survival_rejection_resyncs_authority() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_game_mode(PLAYER, crate::vitals::GameMode::Creative);
+        let stone = crate::items::item_registry().id_of("stone").expect("stone item") as u32;
+        let stack = crate::inventory::Stack::of(stone, 1);
+        assert_eq!(crate::containers::player_menu_inventory_slot(45), Some(crate::inventory::SLOT_OFFHAND));
+        assert_eq!(
+            apply_creative_slot(&mut world, PLAYER, 45, stack),
+            Ok(CreativeSlotOutcome::SetInventorySlot(crate::inventory::SLOT_OFFHAND))
+        );
+        assert_eq!(world.inventories[&PLAYER].slot(crate::inventory::SLOT_OFFHAND).item, Some(stone));
+
+        world.inventories.get_mut(&PLAYER).unwrap().dirty = false;
+        assert_eq!(
+            apply_creative_slot(&mut world, PLAYER, 1, crate::inventory::Stack::of(stone, 1)),
+            Err("unsupported-player-menu-slot")
+        );
+        assert!(world.inventories[&PLAYER].dirty, "invalid menu slots must schedule authoritative menu sync");
+        assert!(world.inventories[&PLAYER].slot(0).is_empty());
+
+        world.set_player_game_mode(PLAYER, crate::vitals::GameMode::Survival);
+        world.inventories.get_mut(&PLAYER).unwrap().dirty = false;
+        let ghost = crate::inventory::Stack::of(stone, 1);
+        assert_eq!(apply_creative_slot(&mut world, PLAYER, 36, ghost), Err("not-creative"));
+        assert!(world.inventories[&PLAYER].dirty, "rejection must schedule authoritative menu sync");
+        assert!(world.inventories[&PLAYER].slot(0).is_empty());
+
+        let sync_payload = world.player_menu_content_payload(PLAYER);
+        let synced = synced_stack(&sync_payload, 36);
+        assert_eq!(synced.item, None, "the rejected client prediction is absent from the authority snapshot");
     }
 }

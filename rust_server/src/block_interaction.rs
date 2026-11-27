@@ -534,7 +534,7 @@ pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
 pub fn encode_block_update(pos: Pos, block_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     write_block_pos(&mut out, pos);
-    write_varint(&mut out, block_id);
+    write_varint(&mut out, crate::block_states::state_of(block_id));
     out
 }
 
@@ -7192,8 +7192,10 @@ impl PlayerInteraction {
         }
         // inventory
 // sync (CB 19) carries the decremented hotbar slot.
-        if let Some(key) = self.player_key {
-            world.consume_selected_item(key);
+        if !self.creative {
+            if let Some(key) = self.player_key {
+                world.consume_selected_item(key);
+            }
         }
         if props.is_empty() {
             let mut fx = vec![Effect::BlockUpdate { pos: target, block_id: place_id }];
@@ -7242,48 +7244,43 @@ impl PlayerInteraction {
         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
         effects.push(Effect::LevelEvent { event: 2001, pos, data: state_id as i32 });
         world.remove_block_entity(pos);
-        // Block#playerDestroy (Block.java:465): breaking a block
-        // costs 0.005 exhaustion.
-        if let Some(key) = self.player_key {
-            world.cause_exhaustion(key, crate::food::EXHAUSTION_MINE);
-        }
         let held = self.held_item(world);
-        // `Item#mineBlock` (`Item.java:555-568`): a tool loses `damagePerBlock`
-        // durability
-// for every block whose destroy time is non-zero, whether or
-        // not it was the correct
-// tool.
-        if let (Some(item), Some(key)) = (held, self.player_key) {
-            let per_block = crate::tools::damage_per_block(item);
-            if per_block > 0 && destroy_time_of(block_id) != 0.0 {
-                world.hurt_held_tool(key, per_block);
+        if !self.creative {
+            // Survival breaking costs exhaustion and damages tools.
+            if let Some(key) = self.player_key {
+                world.cause_exhaustion(key, crate::food::EXHAUSTION_MINE);
             }
-        }
-        if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(held, name)) {
-            let (bx, by, bz) = pos;
-            for d in drops {
-                let entity_id = world.take_entity_id();
-                let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
-                // E66: remember the entity so `tick_pickup` can hand it to a
-                // player whose box comes within one
-// block.
-                if let Some(item_id) = item_id_of(d.item) {
-                    world.dropped_items.insert(
-                        entity_id,
-                        crate::inventory::DroppedItem::new(
-                            entity_id,
-                            stack_pos,
-                            item_id as u32,
-                            d.count,
-                        ),
-                    );
+            if let (Some(item), Some(key)) = (held, self.player_key) {
+                let per_block = crate::tools::damage_per_block(item);
+                if per_block > 0 && destroy_time_of(block_id) != 0.0 {
+                    world.hurt_held_tool(key, per_block);
                 }
-                effects.push(Effect::SpawnItem {
-                    entity_id,
-                    pos: stack_pos,
-                    item: d.item,
-                    count: d.count,
-                });
+            }
+            if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(held, name)) {
+                let (bx, by, bz) = pos;
+                for d in drops {
+                    let entity_id = world.take_entity_id();
+                    let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
+                    // E66: remember the entity so `tick_pickup` can hand it to a
+                    // player whose box comes within one block.
+                    if let Some(item_id) = item_id_of(d.item) {
+                        world.dropped_items.insert(
+                            entity_id,
+                            crate::inventory::DroppedItem::new(
+                                entity_id,
+                                stack_pos,
+                                item_id as u32,
+                                d.count,
+                            ),
+                        );
+                    }
+                    effects.push(Effect::SpawnItem {
+                        entity_id,
+                        pos: stack_pos,
+                        item: d.item,
+                        count: d.count,
+                    });
+                }
             }
         }
         effects
@@ -10724,8 +10721,16 @@ mod tests {
         let packed = u64::from_be_bytes(out[0..8].try_into().unwrap());
         off = 8;
         assert_eq!(unpack_block_pos(packed), (0, 63, 0));
-        assert_eq!(read_varint(&out, &mut off), 9);
+        assert_eq!(read_varint(&out, &mut off), crate::block_states::state_of(9));
         assert_eq!(off, out.len());
+        let trapped_chest = crate::worldgen::block_id("trapped_chest").expect("registry block");
+        let chest_update = encode_block_update((1, 64, 2), trapped_chest);
+        let mut chest_off = 8;
+        assert_eq!(read_varint(&chest_update, &mut chest_off), crate::block_states::state_of(trapped_chest));
+        assert_eq!(crate::block_states::state_of(trapped_chest), 12975);
+        let explicit = encode_block_update_state((1, 64, 2), 523);
+        let mut explicit_off = 8;
+        assert_eq!(read_varint(&explicit, &mut explicit_off), 523);
     }
 
     #[test]
@@ -13628,6 +13633,76 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod creative_mode_authority_tests {
+    use super::*;
+    use crate::inventory::Stack;
+    use crate::vitals::GameMode;
+
+    fn item(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).unwrap() as u32
+    }
+
+    fn creative_world(key: u64, held: Stack) -> BlockWorld {
+        let mut world = BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        world.set_player_pos(key, (8.0, 62.0, 8.0));
+        world.set_player_game_mode(key, GameMode::Creative);
+        world.join_inventory(key).set_slot(0, held);
+        world
+    }
+
+    #[test]
+    fn creative_break_does_not_drop_items_cost_exhaustion_or_damage_tools() {
+        let key = 0x4352_4541_5449_5645;
+        let pos = (5, 70, 5);
+        let mut world = creative_world(key, Stack::of(item("iron_pickaxe"), 1));
+        world.set_block(pos, crate::worldgen::DIRT);
+        let held_before = world.inventories[&key].slot(0);
+        let exhaustion_before = world.player_vitals(key).unwrap().exhaustion;
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.creative = true;
+
+        let effects = interaction.handle_player_action(&mut world, PlayerAction {
+            action: Action::StartDestroyBlock,
+            pos,
+            direction: DIR_UP,
+            sequence: 1,
+        });
+
+        assert_eq!(world.block(pos), Some(crate::worldgen::AIR));
+        assert_eq!(world.inventories[&key].slot(0), held_before);
+        assert_eq!(world.player_vitals(key).unwrap().exhaustion, exhaustion_before);
+        assert!(world.dropped_items.is_empty());
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::SpawnItem { .. })));
+    }
+
+    #[test]
+    fn creative_block_placement_keeps_the_selected_stack() {
+        let key = 0x4352_4541_5449_5646;
+        let mut world = creative_world(key, Stack::of(item("trapped_chest"), 2));
+        world.set_block((5, 70, 5), crate::worldgen::STONE);
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.creative = true;
+
+        interaction.handle_use_item_on(&mut world, BlockHit {
+            hand: 0,
+            pos: (5, 70, 5),
+            direction: DIR_UP,
+            click: (0.5, 1.0, 0.5),
+            inside: false,
+            world_border_hit: false,
+            sequence: 1,
+        });
+
+        assert_eq!(world.block((5, 71, 5)), crate::worldgen::block_id("trapped_chest"));
+        assert_eq!(world.inventories[&key].slot(0).item, Some(item("trapped_chest")));
+        assert_eq!(world.inventories[&key].slot(0).count, 2);
     }
 }
 

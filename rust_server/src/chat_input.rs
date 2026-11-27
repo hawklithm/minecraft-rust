@@ -23,8 +23,7 @@ fn varint(buf: &[u8], off: &mut usize) -> Option<u32> {
     None
 }
 
-pub fn decode(buf: &[u8]) -> Result<UnsignedChat, DecodeError> {
-    fn checked(buf: &[u8]) -> Option<(UnsignedChat, bool)> {
+fn checked(buf: &[u8]) -> Option<(UnsignedChat, bool)> {
         let mut off = 0;
         let size = varint(buf, &mut off)? as usize;
         if size > 256 * 3 { return None; }
@@ -54,10 +53,18 @@ pub fn decode(buf: &[u8]) -> Result<UnsignedChat, DecodeError> {
             || acknowledged != [0, 0, 0] || checksum != 0;
         // 26.3 passes packet.message() to SignedMessageBody unchanged.
         Some((UnsignedChat { text: text.to_owned(), timestamp, salt }, needs_signed_session))
-    }
+}
+
+pub fn decode(buf: &[u8]) -> Result<UnsignedChat, DecodeError> {
     let (message, signed) = checked(buf).ok_or(DecodeError::Invalid)?;
     if signed { return Err(DecodeError::SignedSessionRequired); }
     Ok(message)
+}
+
+/// Offline mode has no authenticated chat key. Accept the bounded message text
+/// but discard signatures and last-seen claims; callers must forward it unsigned.
+pub fn decode_offline(buf: &[u8]) -> Result<UnsignedChat, DecodeError> {
+    checked(buf).map(|(message, _)| message).ok_or(DecodeError::Invalid)
 }
 
 pub struct Session {
@@ -102,6 +109,19 @@ pub fn encode_player(global: u32, sender: [u8; 16], index: u32,
     out.extend_from_slice(&crate::game_packets_extra::text_component(name));
     out.push(0); // target absent
     out
+}
+
+/// Vanilla's offline chat decoder creates an unsigned link at index zero and
+/// builds its body with the server's current timestamp, zero salt, and no
+/// acknowledged signatures. The packet-level global index still advances.
+pub fn encode_offline_player(global: u32, sender: [u8; 16], text: &str, name: &str) -> Vec<u8> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    let message = UnsignedChat { text: text.to_owned(), timestamp, salt: 0 };
+    encode_player(global, sender, 0, &message, name)
 }
 
 pub fn encode_announcement(message: &str, name: &str) -> Vec<u8> {
@@ -151,6 +171,45 @@ mod tests {
         let spaces = "  a\u{a0}\u{a0}b\u{85}c  ";
         assert_eq!(decode(&incoming(spaces)).unwrap().text, spaces);
     }
+
+    #[test]
+    fn offline_mode_accepts_text_but_discards_unverified_signature_data() {
+        let mut packet = incoming("offline marker");
+        let signature_flag = packet.len() - 6;
+        packet[signature_flag] = 1;
+        packet.splice(signature_flag + 1..signature_flag + 1, vec![0; 256]);
+
+        assert_eq!(decode(&packet), Err(DecodeError::SignedSessionRequired));
+        assert_eq!(decode_offline(&packet).unwrap().text, "offline marker");
+        assert_eq!(decode_offline(&packet[..packet.len() - 1]), Err(DecodeError::Invalid));
+    }
+
+    #[test]
+    fn consecutive_offline_packets_keep_global_index_but_use_unsigned_link_zero() {
+        fn fields(packet: &[u8], expected_global: u32, expected_text: &str) -> i64 {
+            let mut off = 0;
+            assert_eq!(p::read_varint(packet, &mut off), expected_global);
+            assert_eq!(&packet[off..off + 16], &[0x42; 16]);
+            off += 16;
+            assert_eq!(p::read_varint(packet, &mut off), 0, "offline link index");
+            assert_eq!(packet[off], 0, "unsigned signature absent"); off += 1;
+            assert_eq!(p::read_string(packet, &mut off), expected_text);
+            let timestamp = i64::from_be_bytes(packet[off..off + 8].try_into().unwrap()); off += 8;
+            assert_eq!(i64::from_be_bytes(packet[off..off + 8].try_into().unwrap()), 0); off += 8;
+            assert_eq!(packet[off], 0, "empty last-seen list");
+            assert!(timestamp > 0);
+            timestamp
+        }
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let first = encode_offline_player(17, [0x42; 16], "first", "Alice");
+        let second = encode_offline_player(18, [0x42; 16], "second", "Alice");
+        let first_ts = fields(&first, 17, "first");
+        let second_ts = fields(&second, 18, "second");
+        let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert!((before..=after).contains(&first_ts));
+        assert!((before..=after).contains(&second_ts));
+    }
+
     #[test]
     fn order_and_rate_are_session_scoped() {
         let mut session = Session::new();

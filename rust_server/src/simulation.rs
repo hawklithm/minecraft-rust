@@ -1,6 +1,6 @@
-//! Entity & player movement simulation (L4-405 + L5-503 runtime), driven at
-//! 20 TPS. Pure logic (no I/O) so the tick math is unit-testable; the
-//! connection layer supplies the send/receive hooks.
+//! Player movement integration (L5-503 runtime), driven at 20 TPS. Pure logic
+//! (no I/O) so the tick math is unit-testable; the connection layer supplies
+//! the send/receive hooks. `SimEntity` below is only a unit-test fixture.
 //!
 //! Evidence (work/FINDINGS_LEDGER.md E44):
 //!  - 26.3 movement model is per-tick: gravity default 0.08 (attribute),
@@ -15,14 +15,16 @@
 //!    position + zero delta + on-ground flag, sent when the integrated
 //!    position drifts beyond the client-authoritative bound (E35 wire format).
 //!
-//! The test entity is a zombie walking at a fixed per-tick stride so its
+//! The test-only zombie fixture walks at a fixed per-tick stride so its
 //! `move_entity_pos` VecDelta bytes are a pinned, deterministic constant.
 
 use crate::core::Vec3;
+#[cfg(test)]
 use crate::movement_packets::AxisDeltas;
 use crate::player_physics::GRAVITY;
 
-/// One entity the world drives at 20 TPS.
+/// Test-only dummy entity used to pin the `move_entity_pos` wire math.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct SimEntity {
     pub id: u32,
@@ -41,6 +43,7 @@ pub struct SimEntity {
 /// the new grounded flag. Mirrors `Entity.tickMovement`: integrate velocity,
 /// then apply gravity and the ground collision.
 #[must_use]
+#[cfg(test)]
 pub fn tick_entity(e: &mut SimEntity) -> AxisDeltas {
     let base = e.pos;
     // Horizontal motion: constant stride while grounded.

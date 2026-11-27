@@ -38,6 +38,9 @@ pub struct KnownPack {
     pub version: String,
 }
 
+pub const VANILLA_ENABLED_FEATURES: &[&str] = &["minecraft:vanilla"];
+pub const VANILLA_CORE_PACK_ID: &str = "core";
+
 impl KnownPack {
     pub fn vanilla(id: &str, version: &str) -> Self {
         KnownPack { namespace: "minecraft".into(), id: id.into(), version: version.into() }
@@ -158,5 +161,24 @@ mod tests {
         assert_eq!(p.namespace, "minecraft");
         assert_eq!(p.id, "foo");
         assert_eq!(p.version, "bar");
+    }
+
+    #[test]
+    fn vanilla_server_sync_uses_official_feature_and_core_pack_names() {
+        let features = VANILLA_ENABLED_FEATURES.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        let feature_payload = encode_update_enabled_features(&features);
+        let mut off = 0;
+        assert_eq!(decode_update_enabled_features(&feature_payload, &mut off), vec!["minecraft:vanilla"]);
+        assert_eq!(off, feature_payload.len());
+
+        let packs = vec![KnownPack::vanilla(VANILLA_CORE_PACK_ID, crate::server::VERSION_NAME)];
+        let pack_payload = encode_select_known_packs(&packs);
+        let mut off = 0;
+        let decoded = decode_select_known_packs(&pack_payload, &mut off);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].namespace, "minecraft");
+        assert_eq!(decoded[0].id, "core");
+        assert_eq!(decoded[0].version, "26.3");
+        assert_eq!(off, pack_payload.len());
     }
 }
