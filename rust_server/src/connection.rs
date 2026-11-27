@@ -1661,7 +1661,29 @@ async fn configuration_stage(
                 let (spawn_pos, spawn_rot) = if let Some(pose) = restored_pose {
                     (pose.0, pose.1)
                 } else {
-                    ((8.0, 62.0, 8.0), (0.0, 0.0))
+                    // T2 fix: vanilla `PlayerSpawnFinder` does not use a fixed
+                    // coordinate; it looks for a column whose surface is above
+                    // sea level with solid ground underneath, then places the
+                    // player one block above that surface. The previous
+                    // hardcoded `(8.0, 62.0, 8.0)` landed inside water for seed
+                    // 42 (that column's surface top is 44 and the water column
+                    // reaches y=62), so a fresh player fell forever.
+                    //
+                    // Oracle: the same-version vanilla 26.3 server on seed 42
+                    // writes spawn pos [-32, 71, 0] into `level.dat`.
+                    let chosen = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        find_player_spawn(&mut world)
+                    };
+                    let Some(chosen) = chosen else {
+                        let payload = crate::game_packets_extra::encode_disconnect(
+                            "No safe spawn position is available in this world.",
+                        );
+                        conn.write_packet_plain(crate::game_packets_data::CB_DISCONNECT, &payload)
+                            .await?;
+                        return Ok(());
+                    };
+                    ((chosen.0, chosen.1, chosen.2), (0.0, 0.0))
                 };
                 teleport_id += 1;
                 let payload = crate::death::encode_player_position(
@@ -4189,6 +4211,185 @@ fn mob_uuid(id: u32) -> [u8; 16] {
     uuid
 }
 
+/// Find a conservative fresh-player spawn near the world origin.
+///
+/// This bounded approximation is deterministic, generates/caches chunks as
+/// needed, and does not edit terrain. It does not reproduce vanilla's search.
+fn find_player_spawn(world: &mut crate::block_interaction::BlockWorld) -> Option<(f64, f64, f64)> {
+    const SEARCH_RADIUS: i32 = 64;
+    find_player_spawn_with_radius(world, SEARCH_RADIUS)
+}
+
+fn find_player_spawn_with_radius(
+    world: &mut crate::block_interaction::BlockWorld,
+    search_radius: i32,
+) -> Option<(f64, f64, f64)> {
+    use crate::worldgen::{is_solid, MAX_Y, MIN_Y, SEA_LEVEL};
+
+    // Never accept a surface at or below sea level: that column is underwater.
+    let min_acceptable = SEA_LEVEL + 1;
+
+    // Candidate columns in search order; the chunks they live in are generated
+    // on demand below so the scan works even on a fresh world where nothing has
+    // been streamed yet.
+    for radius in 0..=search_radius {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if radius > 0 && dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = dx;
+                let z = dz;
+                // Only generate the chunk for this column; `get_or_generate` is
+                // deterministic from the world seed and reuses the cached chunk.
+                world.get_or_generate(x >> 4, z >> 4);
+                let mut top = None;
+                for y in (MIN_Y..MAX_Y).rev() {
+                    match world.block((x, y, z)) {
+                        Some(id) if is_solid(id) => {
+                            top = Some((y, id));
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                let Some((top, support)) = top else { continue };
+                if top < min_acceptable {
+                    continue;
+                }
+                if !is_safe_spawn_column(world, x, z, top, support) {
+                    continue;
+                }
+                return Some((x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5));
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_spawn_column(
+    world: &crate::block_interaction::BlockWorld,
+    x: i32,
+    z: i32,
+    top: i32,
+    support: u32,
+) -> bool {
+    // shortcut: only known full terrain blocks and two air cells are modeled;
+    // expand when the server has collision shapes and vanilla spawn parity.
+    top + 2 < crate::worldgen::MAX_Y
+        && is_spawn_support_block(support)
+        && world.block((x, top + 1, z)) == Some(crate::worldgen::AIR)
+        && world.block((x, top + 2, z)) == Some(crate::worldgen::AIR)
+}
+
+fn is_spawn_support_block(id: u32) -> bool {
+    matches!(
+        crate::worldgen::block_name(id).as_str(),
+        "minecraft:stone"
+            | "minecraft:granite"
+            | "minecraft:diorite"
+            | "minecraft:andesite"
+            | "minecraft:deepslate"
+            | "minecraft:tuff"
+            | "minecraft:calcite"
+            | "minecraft:dirt"
+            | "minecraft:coarse_dirt"
+            | "minecraft:rooted_dirt"
+            | "minecraft:grass_block"
+            | "minecraft:podzol"
+            | "minecraft:mycelium"
+            | "minecraft:sand"
+            | "minecraft:red_sand"
+            | "minecraft:gravel"
+            | "minecraft:clay"
+            | "minecraft:snow_block"
+            | "minecraft:sandstone"
+            | "minecraft:red_sandstone"
+            | "minecraft:netherrack"
+            | "minecraft:basalt"
+            | "minecraft:blackstone"
+            | "minecraft:end_stone"
+    )
+}
+
+#[cfg(test)]
+mod spawn_safety_tests {
+    use super::*;
+    use crate::worldgen::{AIR, MIN_Y, STONE, WATER};
+
+    fn column_world() -> crate::block_interaction::BlockWorld {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        for y in MIN_Y..crate::worldgen::MAX_Y {
+            world.set_block((0, y, 0), AIR);
+        }
+        world
+    }
+
+    #[test]
+    fn seed_42_spawn_has_full_support_and_clear_feet_and_head() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        let spawn = find_player_spawn(&mut world).expect("seed 42 should have a safe candidate");
+        let (x, y, z) = (spawn.0.floor() as i32, spawn.1 as i32, spawn.2.floor() as i32);
+        assert!(y > crate::worldgen::SEA_LEVEL);
+        assert!(is_spawn_support_block(world.block((x, y - 1, z)).unwrap()));
+        assert_eq!(world.block((x, y, z)), Some(AIR));
+        assert_eq!(world.block((x, y + 1, z)), Some(AIR));
+        // The vanilla 26.3 oracle is (-32, 71, 0); this bounded safety search
+        // does not claim vanilla coordinate or selection-rule parity.
+    }
+
+    #[test]
+    fn spawn_search_returns_none_when_no_safe_column_exists() {
+        let mut world = column_world();
+        world.set_block((0, MIN_Y, 0), STONE);
+        assert_eq!(find_player_spawn_with_radius(&mut world, 0), None);
+    }
+
+    #[test]
+    fn spawn_column_predicate_rejects_blocked_or_fluid_feet_and_head() {
+        let mut world = column_world();
+        let top = crate::worldgen::SEA_LEVEL + 2;
+        world.set_block((0, top, 0), STONE);
+        assert!(is_safe_spawn_column(&world, 0, 0, top, STONE));
+
+        world.set_block((0, top + 1, 0), STONE);
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, STONE));
+        world.set_block((0, top + 1, 0), WATER);
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, STONE));
+
+        world.set_block((0, top + 1, 0), AIR);
+        world.set_block((0, top + 2, 0), STONE);
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, STONE));
+        world.set_block((0, top + 2, 0), WATER);
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, STONE));
+    }
+
+    #[test]
+    fn spawn_column_predicate_rejects_missing_or_non_full_support() {
+        let mut world = column_world();
+        let top = crate::worldgen::SEA_LEVEL + 2;
+        world.set_block((0, top + 1, 0), AIR);
+        world.set_block((0, top + 2, 0), AIR);
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, AIR));
+
+        // A solid but non-whitelisted block is conservatively not accepted.
+        let leaves = crate::worldgen::block_id("oak_leaves").unwrap();
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, leaves));
+    }
+
+    #[test]
+    fn spawn_column_predicate_rejects_non_full_height_support() {
+        let mut world = column_world();
+        let top = crate::worldgen::SEA_LEVEL + 2;
+        world.set_block((0, top + 1, 0), AIR);
+        world.set_block((0, top + 2, 0), AIR);
+        let mud = crate::worldgen::block_id("mud").unwrap();
+        assert!(!is_spawn_support_block(mud));
+        assert!(!is_safe_spawn_column(&world, 0, 0, top, mud));
+    }
+}
 #[cfg(test)]
 mod e153_player_entity_tests {
     use super::*;
