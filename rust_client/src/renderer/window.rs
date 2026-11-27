@@ -939,8 +939,8 @@ fn update_mining_target(
         return;
     }
     if let Some(old) = mining_target.take() {
-        queue_player_action(session, crate::mining::ACTION_ABORT_DESTROY, old, 1, *next_sequence);
-        *next_sequence += 1;
+        // The native three-argument ABORT packet defaults its sequence to zero.
+        queue_player_action(session, crate::mining::ACTION_ABORT_DESTROY, old, 1, 0);
     }
     if let Some((pos, face)) = target {
         queue_player_action(session, crate::mining::ACTION_START_DESTROY, pos, face, *next_sequence);
@@ -994,6 +994,17 @@ fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Ve
     payload.push(0); // world border hit
     crate::protocol::write_varint(&mut payload, sequence);
     (crate::packet_ids::SB_USE_ITEM_ON, payload)
+}
+
+fn queue_use_item_on(
+    session: &mut GameSession,
+    pos: (i32, i32, i32),
+    face: u8,
+    next_prediction_sequence: &mut u32,
+) {
+    let packet = use_item_on_packet(pos, face, *next_prediction_sequence);
+    *next_prediction_sequence += 1;
+    session.queue_packet(packet.0, packet.1);
 }
 
 static INPUT_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1060,10 +1071,8 @@ struct PlayApp {
     chat_suggestion_index: Option<usize>,
     chat_suggestion_pending: bool,
     chat_suggestion_base: String,
-    /// SB 59 sequence counter (`ServerboundUseItemOnPacket.sequence`).
-    next_action_seq: u32,
-    /// E69: SB 36 `player_action` sequence counter.
-    next_dig_seq: u32,
+    /// Shared native prediction sequence for dig and use-item-on actions.
+    next_prediction_seq: u32,
     /// E69: left button held (digging).
     left_down: bool,
     /// Button transitions are consumed in order before the frame's held-button update.
@@ -1799,9 +1808,7 @@ impl PlayApp {
     /// SB 66 `use_item_on`: `[hand][BlockPos 8B][direction][3×f32][inside]
     /// [worldBorderHit][sequence]`.
     fn send_use_item_on(&mut self, pos: (i32, i32, i32), face: u8) {
-        let packet = use_item_on_packet(pos, face, self.next_action_seq);
-        self.next_action_seq += 1;
-        self.session.queue_packet(packet.0, packet.1);
+        queue_use_item_on(&mut self.session, pos, face, &mut self.next_prediction_seq);
     }
 
     fn process_attack_edges(&mut self) {
@@ -1819,7 +1826,7 @@ impl PlayApp {
                 &mut self.session,
                 &mut self.mining_target,
                 &mut self.mining_pending_break,
-                &mut self.next_dig_seq,
+                &mut self.next_prediction_seq,
                 edge,
                 target,
             );
@@ -1831,13 +1838,13 @@ impl PlayApp {
             &mut self.session,
             &mut self.mining_target,
             &mut self.mining_pending_break,
-            &mut self.next_dig_seq,
+            &mut self.next_prediction_seq,
             target,
         );
     }
 
     fn stop_mining_target(&mut self) {
-        stop_mining_target(&mut self.session, &mut self.mining_target, &mut self.next_dig_seq);
+        stop_mining_target(&mut self.session, &mut self.mining_target, &mut self.next_prediction_seq);
     }
 
     /// E69: keep the dig target in sync with what the crosshair points at.
@@ -1858,8 +1865,8 @@ impl PlayApp {
                 .unwrap_or(false);
             if complete {
                 if let Some(pos) = self.mining_target.take() {
-                    let seq = self.next_dig_seq;
-                    self.next_dig_seq += 1;
+                    let seq = self.next_prediction_seq;
+                    self.next_prediction_seq += 1;
                     queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
                     if let Ok(mut m) = self.session.mining.lock() {
                         m.stop();
@@ -3574,8 +3581,8 @@ impl ApplicationHandler for PlayApp {
             if self.frames_done == 30 + hold as u64 {
                 self.left_down = false;
                 if let Some(pos) = self.mining_target.take() {
-                    let seq = self.next_dig_seq;
-                    self.next_dig_seq += 1;
+                    let seq = self.next_prediction_seq;
+                    self.next_prediction_seq += 1;
                     queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
                 }
             }
@@ -3958,8 +3965,7 @@ pub fn run_windowed(
         chat_suggestion_index: None,
         chat_suggestion_pending: false,
         chat_suggestion_base: String::new(),
-        next_action_seq: 1,
-        next_dig_seq: 1,
+        next_prediction_seq: 1,
         left_down: false,
         pending_attack_edges: VecDeque::new(),
         mining_target: None,
@@ -4272,7 +4278,10 @@ mod container_cursor_grab_tests {
 
 #[cfg(test)]
 mod serverbound_input_packet_tests {
-    use super::{queue_container_close, queue_player_action, queue_set_carried_item, use_item_on_packet};
+    use super::{
+        dispatch_attack_edge, queue_container_close, queue_player_action, queue_set_carried_item,
+        queue_use_item_on, use_item_on_packet, AttackEdge,
+    };
     use crate::game::GameSession;
     use crate::physics::Vec3;
     use crate::world::World;
@@ -4322,5 +4331,49 @@ mod serverbound_input_packet_tests {
         for _ in 0..3 { use_on.extend_from_slice(&0.5f32.to_be_bytes()); }
         use_on.extend_from_slice(&[1, 0, 8]); // inside, border hit, sequence
         assert_eq!(packets[3].1, use_on);
+    }
+
+    #[test]
+    fn dig_and_use_share_prediction_sequence_and_abort_does_not_advance_it() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut next_sequence = 1;
+        let mut mining_target = None;
+        let mut pending_break = None;
+
+        // A container identifier is a separate field and must not consume prediction ids.
+        queue_container_close(&mut session, 17);
+        dispatch_attack_edge(
+            &mut session,
+            &mut mining_target,
+            &mut pending_break,
+            &mut next_sequence,
+            AttackEdge::Pressed,
+            Some(((1, 2, 3), 1)),
+        );
+        queue_use_item_on(&mut session, (1, 2, 3), 2, &mut next_sequence);
+        // Changing targets sends native's non-predicted ABORT(seq=0), then START(seq=3).
+        dispatch_attack_edge(
+            &mut session,
+            &mut mining_target,
+            &mut pending_break,
+            &mut next_sequence,
+            AttackEdge::Pressed,
+            Some(((4, 5, 6), 3)),
+        );
+
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![
+            crate::packet_ids::SB_CONTAINER_CLOSE,
+            crate::packet_ids::SB_PLAYER_ACTION,
+            crate::packet_ids::SB_USE_ITEM_ON,
+            crate::packet_ids::SB_PLAYER_ACTION,
+            crate::packet_ids::SB_PLAYER_ACTION,
+        ]);
+        assert_eq!(packets[0].1, [17]);
+        assert_eq!(packets[1].1.last(), Some(&1));
+        assert_eq!(packets[2].1.last(), Some(&2));
+        assert_eq!(packets[3].1.last(), Some(&0));
+        assert_eq!(packets[4].1.last(), Some(&3));
+        assert_eq!(next_sequence, 4);
     }
 }
