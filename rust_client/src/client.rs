@@ -286,6 +286,8 @@ struct Conn {
     trace_file: Option<File>,
     trace_phase: &'static str,
     trace_sequence: u64,
+    // Preserve state received before the first chunk batch for the live consumer.
+    pending_play_packets: std::collections::VecDeque<(u32, Vec<u8>)>,
 }
 
 /// Packet names are taken from the checked-in 26.3 tables for play. Login and
@@ -361,6 +363,16 @@ fn trace_chunk_key(phase: &str, direction: &str, id: u32, payload: &[u8]) -> ser
 }
 
 impl Conn {
+    fn retain_initial_play_packet(&mut self, id: u32, payload: &[u8]) {
+        // These packets are already applied or acknowledged during establish.
+        // Everything else must reach the normal live state handlers in wire order.
+        if !matches!(id, CB_LOGIN | CB_PLAYER_POSITION | CB_KEEP_ALIVE | CB_PING
+            | CB_CHUNK_BATCH_START | CB_LEVEL_CHUNK_WITH_LIGHT | CB_CHUNK_BATCH_FINISHED)
+        {
+            self.pending_play_packets.push_back((id, payload.to_vec()));
+        }
+    }
+
     fn set_trace_phase(&mut self, phase: &'static str) {
         self.trace_phase = phase;
     }
@@ -498,6 +510,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
         trace_file,
         trace_phase: "handshake",
         trace_sequence: 0,
+        pending_play_packets: std::collections::VecDeque::new(),
     };
     r.connected = true;
 
@@ -718,6 +731,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             Some(x) => x,
             None => break,
         };
+        conn.retain_initial_play_packet(id, &payload);
         // 调试：MC_DUMP_IDS=1 时把游戏阶段收到的每个包打出来（探针用来
         // 校准原版真实包号，平时关掉）。
         if std::env::var("MC_DUMP_IDS").is_ok() {
@@ -881,7 +895,11 @@ impl LiveClient {
     pub async fn poll_game_events(&mut self, idle: Duration) -> Vec<GameEvent> {
         let mut out = Vec::new();
         for _ in 0..64 {
-            match tokio::time::timeout(idle, self.conn.recv()).await {
+            let received = match self.conn.pending_play_packets.pop_front() {
+                Some(packet) => Ok(Some(packet)),
+                None => tokio::time::timeout(idle, self.conn.recv()).await,
+            };
+            match received {
                 Ok(Some((CB_LEVEL_CHUNK_WITH_LIGHT, payload))) => {
                     if payload.len() >= 8 {
                         let cx = i32::from_be_bytes(payload[0..4].try_into().unwrap());
@@ -1053,6 +1071,54 @@ impl MinecraftClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn initial_play_handoff_keeps_inventory_before_live_deltas_once() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let make_conn = |stream| Conn {
+            stream, enc_in: None, enc_out: None, compressed: false, threshold: -1,
+            trace_file: None, trace_phase: "play", trace_sequence: 0,
+            pending_play_packets: std::collections::VecDeque::new(),
+        };
+        let mut conn = make_conn(stream);
+        let mut server = make_conn(peer);
+        let stack = |count| vec![count, 55, 0, 0];
+        let mut content = vec![0, 1, 46];
+        for slot in 0..46 {
+            if slot == 9 { content.extend(stack(1)); } else { content.push(0); }
+        }
+        content.push(0); // carried
+        let slot_packet = |state, count| {
+            let mut payload = vec![0, state, 0, 9]; // menu 0, state, signed short slot
+            payload.extend(stack(count));
+            payload
+        };
+        conn.retain_initial_play_packet(CB_CONTAINER_SET_CONTENT, &content);
+        conn.retain_initial_play_packet(CB_CONTAINER_SET_SLOT, &slot_packet(2, 2));
+        for id in [CB_LOGIN, CB_PLAYER_POSITION, CB_KEEP_ALIVE, CB_PING,
+            CB_CHUNK_BATCH_START, CB_LEVEL_CHUNK_WITH_LIGHT, CB_CHUNK_BATCH_FINISHED]
+        {
+            conn.retain_initial_play_packet(id, &[]);
+        }
+        assert_eq!(conn.pending_play_packets.len(), 2, "handled frames must not replay");
+        server.send(CB_CONTAINER_SET_SLOT, &slot_packet(3, 3)).await.unwrap();
+        server.stream.shutdown().await.unwrap();
+        let mut client = LiveClient {
+            conn, player_position: None, registry_context: std::sync::Arc::default(),
+        };
+        let events = client.poll_game_events(Duration::from_millis(20)).await;
+        assert_eq!(events.len(), 3);
+        let mut inventory = crate::inventory::InventoryState::default();
+        for (index, event) in events.into_iter().enumerate() {
+            let GameEvent::Packet { id, payload } = event else { panic!("unexpected event") };
+            assert!(inventory.apply_packet(id, &payload).unwrap());
+            assert_eq!(inventory.player[9], Some(crate::inventory::Stack::of(55, index as u32 + 1)));
+        }
+        assert_eq!((inventory.content_packets, inventory.slot_packets), (1, 2));
+        assert!(client.poll_game_events(Duration::from_millis(20)).await.is_empty());
+    }
 
     /// SB 27 `move_player_pos_rot` wire format, mirrored from rust_server
     /// `movement_packets::encode_move_player_pos_rot`: doubles, floats, flags
