@@ -1041,6 +1041,73 @@ fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pre
     *shift_held = pressed;
 }
 
+fn is_ctrl_v(pressed: bool, control_held: bool, key: PhysicalKey) -> bool {
+    cfg!(target_os = "windows")
+        && pressed
+        && control_held
+        && key == PhysicalKey::Code(KeyCode::KeyV)
+}
+
+#[cfg(target_os = "windows")]
+struct ClipboardOpen;
+
+#[cfg(target_os = "windows")]
+impl ClipboardOpen {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard;
+        (unsafe { OpenClipboard(std::ptr::null_mut()) } != 0).then_some(Self)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ClipboardOpen {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::DataExchange::CloseClipboard(); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ClipboardMemoryLock(windows_sys::Win32::Foundation::HGLOBAL);
+
+#[cfg(target_os = "windows")]
+impl Drop for ClipboardMemoryLock {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Memory::GlobalUnlock(self.0); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::{
+        DataExchange::GetClipboardData,
+        Memory::{GlobalLock, GlobalSize},
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_UTF16_UNITS: usize = 16 * 1024;
+
+    let _clipboard = ClipboardOpen::open()?;
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() { return None; }
+    let byte_len = unsafe { GlobalSize(handle) };
+    let units_len = (byte_len / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_UTF16_UNITS);
+    if units_len == 0 { return None; }
+    let locked = unsafe { GlobalLock(handle) }.cast::<u16>();
+    if locked.is_null() { return None; }
+    let _memory = ClipboardMemoryLock(handle);
+    let units = unsafe { std::slice::from_raw_parts(locked, units_len) };
+    let mut text_len = units.iter().position(|unit| *unit == 0).unwrap_or(units_len);
+    if text_len == units_len
+        && units.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+    {
+        text_len -= 1;
+    }
+    Some(String::from_utf16_lossy(&units[..text_len]))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_clipboard_text() -> Option<String> { None }
+
 fn container_click_action(button: winit::event::MouseButton, shift_held: bool) -> Option<(u32, i8)> {
     match button {
         winit::event::MouseButton::Left if shift_held => {
@@ -2316,6 +2383,7 @@ impl ApplicationHandler for PlayApp {
                 self.hud.screen_manager.set_window_focused(false);
                 ws.window.set_ime_allowed(false);
                 self.session.input.clear_keys();
+                self.control_held = false;
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                 if self.mouse_grabbed {
                     self.toggle_grab();
@@ -2533,6 +2601,13 @@ impl ApplicationHandler for PlayApp {
                                     self.request_chat_suggestions();
                                 }
                             }
+                            PhysicalKey::Code(KeyCode::KeyV) if is_ctrl_v(pressed, self.control_held, event.physical_key) => {
+                                if let Some(text) = read_clipboard_text() {
+                                    let before = self.hud.chat_input.clone();
+                                    crate::chat::append_input_text(&mut self.hud.chat_input, &text);
+                                    if self.hud.chat_input != before { self.invalidate_chat_suggestions(); }
+                                }
+                            }
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 self.hud.chat_input.clear();
                                 self.hud.chat_open = false;
@@ -2570,6 +2645,15 @@ impl ApplicationHandler for PlayApp {
                                 self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or(self.hud.menu_index);
                             }
                             PhysicalKey::Code(KeyCode::Backspace) => self.hud.screen_manager.backspace(),
+                            PhysicalKey::Code(KeyCode::KeyV) if is_ctrl_v(pressed, self.control_held, event.physical_key) => {
+                                let focused_text_field = self.hud.screen_manager.focus()
+                                    .is_some_and(|id| self.hud.screen_manager.text_value(id).is_some());
+                                if focused_text_field {
+                                    if let Some(text) = read_clipboard_text() {
+                                        self.hud.screen_manager.insert_text(&text);
+                                    }
+                                }
+                            }
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
                                     self.cancel_connection_to_server_list();
@@ -3297,6 +3381,43 @@ fn finish_window_run(stats: RunStats, fatal_error: Option<String>) -> Result<Run
     match fatal_error {
         Some(error) => Err(error),
         None => Ok(stats),
+    }
+}
+
+#[cfg(test)]
+mod clipboard_paste_tests {
+    use super::is_ctrl_v;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    #[test]
+    fn ctrl_v_is_consumed_only_on_key_down_with_control_held() {
+        let key_v = PhysicalKey::Code(KeyCode::KeyV);
+        assert_eq!(is_ctrl_v(true, true, key_v), cfg!(target_os = "windows"));
+        assert!(!is_ctrl_v(true, false, key_v));
+        assert!(!is_ctrl_v(false, true, key_v));
+        assert!(!is_ctrl_v(true, true, PhysicalKey::Code(KeyCode::KeyC)));
+    }
+
+    #[test]
+    fn pasted_menu_text_preserves_unicode_and_obeys_field_limit() {
+        let mut screens = crate::renderer::screens::ScreenManager::default();
+        screens.set_widgets(vec![crate::renderer::screens::Widget::text_field(
+            7,
+            crate::renderer::screens::Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
+            "",
+            4,
+        )]);
+        screens.set_focus(7);
+        screens.insert_text("猫é\r\nABCD");
+        assert_eq!(screens.text_value(7), Some("猫éAB"));
+    }
+
+    #[test]
+    fn pasted_chat_text_filters_controls_and_obeys_utf16_limit() {
+        let mut text = "x".repeat(254);
+        crate::chat::append_input_text(&mut text, "😀\nZ");
+        assert_eq!(text.encode_utf16().count(), 256);
+        assert!(text.ends_with('😀'));
     }
 }
 
