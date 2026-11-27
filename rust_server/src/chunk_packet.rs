@@ -33,6 +33,40 @@
 use crate::chunk_nbt::palette_bits;
 use crate::protocol::{read_varint, write_varint};
 
+/// Block entity types captured from the 26.3 built-in registry.
+pub const BLOCK_ENTITY_CHEST_TYPE: u32 = 1;
+pub const BLOCK_ENTITY_TRAPPED_CHEST_TYPE: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkBlockEntityInfo {
+    pub pos: (i32, i32, i32),
+    pub type_id: u32,
+}
+
+/// Write the native chunk `blockEntities` list for the given chunk. Supported
+/// chest entries use `Optional.empty` exactly as observed in the 26.3 stream
+/// codec (one `00` byte; no update tag or inventory NBT).
+pub fn write_block_entity_infos(
+    out: &mut Vec<u8>,
+    chunk_x: i32,
+    chunk_z: i32,
+    entries: &[ChunkBlockEntityInfo],
+) {
+    write_varint(out, entries.len() as u32);
+    for entry in entries {
+        let (x, y, z) = entry.pos;
+        let local_x = x - chunk_x * 16;
+        let local_z = z - chunk_z * 16;
+        debug_assert!((0..16).contains(&local_x));
+        debug_assert!((0..16).contains(&local_z));
+        debug_assert!(i16::try_from(y).is_ok());
+        out.push(((local_x as u8) << 4) | local_z as u8);
+        out.extend_from_slice(&(y as i16).to_be_bytes());
+        write_varint(out, entry.type_id);
+        out.push(0); // Optional.empty update tag, native 26.3 encoding.
+    }
+}
+
 /// Bit pack used by both the NBT palette (L3-301) and this wire format.
 ///
 /// 26.3 `SimpleBitStorage` (SimpleBitStorage.java L67-79, L100-127) uses a
@@ -334,6 +368,38 @@ mod tests {
         assert_eq!(back[1].0, 4);
         assert_eq!(back[1].1.len(), 4096);
         assert_eq!(off, buf.len());
+    }
+
+    #[test]
+    fn chest_block_entity_infos_match_native_chunk_stream_bytes() {
+        let mut zero = Vec::new();
+        write_block_entity_infos(&mut zero, -3, -1, &[]);
+        assert_eq!(zero, [0]);
+
+        // Official 26.3 chunk (-3,-1), trapped chest at (-42,82,-3):
+        // local X/Z 6/13 -> 0x6d, Y=82, registry id=2, no tag=00.
+        let one_entry = [ChunkBlockEntityInfo {
+            pos: (-42, 82, -3),
+            type_id: BLOCK_ENTITY_TRAPPED_CHEST_TYPE,
+        }];
+        let mut one = Vec::new();
+        write_block_entity_infos(&mut one, -3, -1, &one_entry);
+        assert_eq!(one, [1, 0x6d, 0x00, 0x52, 2, 0x00]);
+
+        let two_entries = [
+            one_entry[0],
+            ChunkBlockEntityInfo {
+                pos: (-33, -64, -16),
+                type_id: BLOCK_ENTITY_CHEST_TYPE,
+            },
+        ];
+        let mut two = Vec::new();
+        write_block_entity_infos(&mut two, -3, -1, &two_entries);
+        assert_eq!(two, [
+            2,
+            0x6d, 0x00, 0x52, 2, 0x00,
+            0xf0, 0xff, 0xc0, 1, 0x00,
+        ]);
     }
 
     #[test]

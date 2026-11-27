@@ -992,14 +992,40 @@ impl WorldChunk {
     /// Full `level_chunk_with_light` payload (without the varint packet id):
     /// [x:i32][z:i32][chunkData][lightData].
     pub fn level_chunk_payload(&self) -> Vec<u8> {
+        self.level_chunk_payload_with_block_entities(&[])
+    }
+
+    /// Full payload with the native `BlockEntityInfo` list supplied by the
+    /// live block-entity runtime. The legacy method remains the empty-list
+    /// wrapper used by callers that have no runtime view.
+    pub fn level_chunk_payload_with_block_entities(
+        &self,
+        block_entities: &[chunk_packet::ChunkBlockEntityInfo],
+    ) -> Vec<u8> {
+        self.level_chunk_payload_internal(None, block_entities)
+    }
+
+    fn level_chunk_payload_internal(
+        &self,
+        overlay: Option<&dyn Fn(i32, i32, i32) -> Option<u32>>,
+        block_entities: &[chunk_packet::ChunkBlockEntityInfo],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.x.to_be_bytes());
         out.extend_from_slice(&self.z.to_be_bytes());
         chunk_packet::write_heightmaps(&mut out, &self.heightmaps_for_client());
-        let buffer = self.chunk_data_buffer();
+        let buffer = match overlay {
+            Some(overlay) => self.chunk_data_buffer_with(|x, y, z| overlay(x, y, z)),
+            None => self.chunk_data_buffer(),
+        };
         p::write_varint(&mut out, buffer.len() as u32);
         out.extend_from_slice(&buffer);
-        p::write_varint(&mut out, 0); // no block entities
+        chunk_packet::write_block_entity_infos(
+            &mut out,
+            self.x,
+            self.z,
+            block_entities,
+        );
         chunk_packet::write_light_data(&mut out, &self.light_data());
         out
     }
@@ -1009,16 +1035,20 @@ impl WorldChunk {
     where
         F: Fn(i32, i32, i32) -> Option<u32>,
     {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.x.to_be_bytes());
-        out.extend_from_slice(&self.z.to_be_bytes());
-        chunk_packet::write_heightmaps(&mut out, &self.heightmaps_for_client());
-        let buffer = self.chunk_data_buffer_with(overlay);
-        p::write_varint(&mut out, buffer.len() as u32);
-        out.extend_from_slice(&buffer);
-        p::write_varint(&mut out, 0); // no block entities
-        chunk_packet::write_light_data(&mut out, &self.light_data());
-        out
+        self.level_chunk_payload_with_overlay_and_block_entities(overlay, &[])
+    }
+
+    /// E104 plus the native chunk block-entity list, preserving the old
+    /// overlay API as the empty-list wrapper.
+    pub fn level_chunk_payload_with_overlay_and_block_entities<F>(
+        &self,
+        overlay: F,
+        block_entities: &[chunk_packet::ChunkBlockEntityInfo],
+    ) -> Vec<u8>
+    where
+        F: Fn(i32, i32, i32) -> Option<u32>,
+    {
+        self.level_chunk_payload_internal(Some(&overlay), block_entities)
     }
 }
 
@@ -1372,6 +1402,35 @@ mod tests {
         assert_eq!(packet_id(PacketDirection::Clientbound, "level_chunk_with_light"), Some(46));
         assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_start"), Some(12));
         assert_eq!(packet_id(PacketDirection::Clientbound, "chunk_batch_finished"), Some(11));
+    }
+
+    #[test]
+    fn level_chunk_payload_decodes_native_trapped_chest_entry_before_light() {
+        let mut c = chunk();
+        c.x = -3;
+        c.z = -1;
+        let entry = chunk_packet::ChunkBlockEntityInfo {
+            pos: (-42, 82, -3),
+            type_id: chunk_packet::BLOCK_ENTITY_TRAPPED_CHEST_TYPE,
+        };
+        let payload = c.level_chunk_payload_with_block_entities(&[entry]);
+        assert_eq!(i32::from_be_bytes(payload[0..4].try_into().unwrap()), -3);
+        assert_eq!(i32::from_be_bytes(payload[4..8].try_into().unwrap()), -1);
+        let mut off = 8usize;
+        let _ = chunk_packet::read_heightmaps(&payload, &mut off);
+        let chunk_len = p::read_varint(&payload, &mut off) as usize;
+        off += chunk_len;
+        assert_eq!(p::read_varint(&payload, &mut off), 1);
+        assert_eq!(payload[off], 0x6d); // packed local X/Z
+        off += 1;
+        assert_eq!(i16::from_be_bytes(payload[off..off + 2].try_into().unwrap()), 82);
+        off += 2;
+        assert_eq!(p::read_varint(&payload, &mut off), 2); // trapped_chest registry id
+        assert_eq!(payload[off], 0); // Optional.empty tag, as in native 26.3 bytes
+        off += 1;
+        let light = chunk_packet::read_light_data(&payload, &mut off);
+        assert_eq!(light.sky_updates.len(), SECTION_COUNT);
+        assert_eq!(off, payload.len());
     }
 
     #[test]

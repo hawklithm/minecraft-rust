@@ -4324,12 +4324,46 @@ fn chunk_payload(
     cz: i32,
 ) -> Vec<u8> {
     let overlay = world.states.clone();
-    let chunk = world.get_or_generate(cx, cz);
+    world.get_or_generate(cx, cz);
+    let block_entities = chunk_block_entity_infos(world, cx, cz);
+    let chunk = world.chunk(cx, cz).expect("chunk was just generated");
     if overlay.is_empty() {
-        chunk.level_chunk_payload()
+        chunk.level_chunk_payload_with_block_entities(&block_entities)
     } else {
-        chunk.level_chunk_payload_with(|x, y, z| overlay.get(&(x, y, z)).copied())
+        chunk.level_chunk_payload_with_overlay_and_block_entities(
+            |x, y, z| overlay.get(&(x, y, z)).copied(),
+            &block_entities,
+        )
     }
+}
+
+/// Build only the supported chest entries for one chunk's initial/re-entry
+/// packet. The container runtime is authoritative for occupancy; the block
+/// state distinguishes normal from trapped chests for the native registry id.
+fn chunk_block_entity_infos(
+    world: &crate::block_interaction::BlockWorld,
+    cx: i32,
+    cz: i32,
+) -> Vec<crate::chunk_packet::ChunkBlockEntityInfo> {
+    let mut by_pos = std::collections::BTreeMap::new();
+    for (pos, container) in &world.block_entities.containers {
+        if pos.0 >> 4 != cx || pos.2 >> 4 != cz
+            || container.kind != crate::block_entities::ContainerKind::Chest
+        {
+            continue;
+        }
+        let Some(block_id) = world.block(*pos) else { continue };
+        let type_id = match crate::worldgen::block_name(block_id).as_str() {
+            "minecraft:chest" => crate::chunk_packet::BLOCK_ENTITY_CHEST_TYPE,
+            "minecraft:trapped_chest" => crate::chunk_packet::BLOCK_ENTITY_TRAPPED_CHEST_TYPE,
+            _ => continue,
+        };
+        by_pos.entry(*pos).or_insert(type_id);
+    }
+    by_pos
+        .into_iter()
+        .map(|(pos, type_id)| crate::chunk_packet::ChunkBlockEntityInfo { pos, type_id })
+        .collect()
 }
 
 /// Deterministic per-mob uuid (the same derivation S1 uses for item entities).
@@ -4520,6 +4554,44 @@ mod spawn_safety_tests {
         assert!(!is_safe_spawn_column(&world, 0, 0, top, mud));
     }
 }
+#[cfg(test)]
+mod chunk_block_entity_tests {
+    use super::chunk_block_entity_infos;
+    use crate::{block_entities::ContainerKind, block_interaction::BlockWorld, chunk_packet::ChunkBlockEntityInfo, worldgen};
+
+    #[test]
+    fn chest_block_entities_are_sorted_and_filtered_by_negative_chunk() {
+        let mut world = BlockWorld::new(42);
+        let trapped = (-4, 66, -1);
+        let chest = (-3, 66, -1);
+        let adjacent = (-17, 66, -1);
+        for (pos, name) in [
+            (trapped, "trapped_chest"),
+            (chest, "chest"),
+            (adjacent, "trapped_chest"),
+        ] {
+            world.set_block(pos, worldgen::block_id(name).unwrap());
+            world.block_entities.ensure_container(pos, ContainerKind::Chest);
+        }
+
+        assert_eq!(
+            chunk_block_entity_infos(&world, -1, -1),
+            vec![
+                ChunkBlockEntityInfo { pos: trapped, type_id: crate::chunk_packet::BLOCK_ENTITY_TRAPPED_CHEST_TYPE },
+                ChunkBlockEntityInfo { pos: chest, type_id: crate::chunk_packet::BLOCK_ENTITY_CHEST_TYPE },
+            ]
+        );
+        assert_eq!(
+            chunk_block_entity_infos(&world, -2, -1),
+            vec![ChunkBlockEntityInfo {
+                pos: adjacent,
+                type_id: crate::chunk_packet::BLOCK_ENTITY_TRAPPED_CHEST_TYPE,
+            }]
+        );
+        assert!(chunk_block_entity_infos(&world, 0, 0).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod e153_player_entity_tests {
     use super::*;
