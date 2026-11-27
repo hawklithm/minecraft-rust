@@ -1460,6 +1460,9 @@ impl PlayApp {
             return false;
         }
         self.app_state = next;
+        if next != crate::renderer::session_state::ApplicationState::Playing {
+            self.hud.creative.close();
+        }
         true
     }
 
@@ -1787,6 +1790,159 @@ impl PlayApp {
         self.update_mining_target(target);
     }
 
+    fn scroll_creative_catalog(&mut self, direction: f32, width: u32, height: u32) {
+        let Ok(catalog) = crate::creative_catalog::official() else { return };
+        let entries = if self.hud.creative.selected_tab == "minecraft:search" {
+            catalog.search_items(&self.hud.creative.search).len()
+        } else {
+            catalog.all_tabs.iter().find(|tab| tab.key == self.hud.creative.selected_tab)
+                .map(|tab| tab.entries.len()).unwrap_or(0)
+        };
+        let max_row = entries.div_ceil(9).saturating_sub(5);
+        let step = direction.abs().ceil().max(1.0) as usize;
+        if direction > 0.0 {
+            self.hud.creative.scroll_row = self.hud.creative.scroll_row.saturating_sub(step);
+        } else if direction < 0.0 {
+            self.hud.creative.scroll_row = (self.hud.creative.scroll_row + step).min(max_row);
+        }
+        if let Some(ws) = self.state.as_ref() {
+            let layout = super::hud::CreativeLayout::for_screen(width, height, self.hud.client_options.gui_scale,
+                self.hud.creative.selected_tab == "minecraft:inventory");
+            if layout.scrollbar.contains(self.cursor.0, self.cursor.1) && max_row > 0 {
+                let t = ((self.cursor.1 - layout.scrollbar.y) / layout.scrollbar.h).clamp(0.0, 1.0);
+                self.hud.creative.scroll_row = (t * max_row as f32).round() as usize;
+            }
+            ws.window.request_redraw();
+        }
+    }
+
+    fn handle_creative_click(&mut self, button: winit::event::MouseButton, width: u32, height: u32) {
+        if !self.session.is_creative_mode() { return; }
+        let layout = super::hud::CreativeLayout::for_screen(width, height, self.hud.client_options.gui_scale,
+            self.hud.creative.selected_tab == "minecraft:inventory");
+        let Ok(catalog) = crate::creative_catalog::official() else {
+            self.hud.creative.feedback = Some("CATALOG UNAVAILABLE".into());
+            return;
+        };
+
+        if button == winit::event::MouseButton::Left {
+            for &tab_index in &catalog.visible_tabs {
+                let Some(tab) = catalog.all_tabs.get(tab_index) else { continue };
+                if layout.tab_rect(&tab.row, tab.column, tab.aligned_right).contains(self.cursor.0, self.cursor.1) {
+                    self.hud.creative.select_tab(&tab.key);
+                    return;
+                }
+            }
+            if self.hud.creative.selected_tab == "minecraft:search"
+                && layout.search_field.contains(self.cursor.0, self.cursor.1)
+            {
+                self.hud.creative.search_focused = true;
+                self.hud.creative.feedback = None;
+                return;
+            }
+            if layout.scrollbar.contains(self.cursor.0, self.cursor.1) {
+                self.scroll_creative_catalog(0.0, width, height);
+                return;
+            }
+        }
+
+        if self.hud.creative.selected_tab == "minecraft:inventory" {
+            let slot = (0..=45i16).find(|slot| layout.inventory_slot(*slot)
+                .is_some_and(|rect| rect.contains(self.cursor.0, self.cursor.1)));
+            if let Some(slot) = slot {
+                if let Some(carried) = self.hud.creative.carried.clone() {
+                    if !(9..=44).contains(&slot) {
+                        self.hud.creative.feedback = Some("USE MAIN INVENTORY OR HOTBAR".into());
+                        return;
+                    }
+                    if button == winit::event::MouseButton::Left {
+                        self.send_creative_stack_to_slot(slot, carried);
+                    } else {
+                        self.hud.creative.feedback = Some("USE LEFT CLICK TO PLACE".into());
+                    }
+                } else {
+                    self.hud.creative.search_focused = false;
+                    self.handle_window_click_at(button, Some(slot));
+                }
+                return;
+            }
+        } else {
+            let entries: Vec<crate::creative_catalog::CreativeStack> = if self.hud.creative.selected_tab == "minecraft:search" {
+                catalog.search_items(&self.hud.creative.search).into_iter().cloned().collect()
+            } else {
+                catalog.all_tabs.iter().find(|tab| tab.key == self.hud.creative.selected_tab)
+                    .map(|tab| tab.entries.clone()).unwrap_or_default()
+            };
+            let max_row = entries.len().div_ceil(9).saturating_sub(5);
+            self.hud.creative.scroll_row = self.hud.creative.scroll_row.min(max_row);
+            let first = self.hud.creative.scroll_row * 9;
+            let grid_slot = (0..45).find(|index| layout.grid_slot(*index)
+                .contains(self.cursor.0, self.cursor.1));
+            if let Some(index) = grid_slot {
+                if button != winit::event::MouseButton::Left {
+                    return;
+                }
+                if let Some(entry) = entries.get(first + index) {
+                    if entry.decoded.is_none() {
+                        self.hud.creative.feedback = Some("ITEM COMPONENTS NOT SUPPORTED".into());
+                    } else if self.has_authoritative_carried_stack() {
+                        self.hud.creative.feedback = Some("RETURN HELD STACK FIRST".into());
+                    } else {
+                        self.hud.creative.carried = Some(entry.clone());
+                        self.hud.creative.feedback = None;
+                    }
+                }
+                self.hud.creative.search_focused = false;
+                return;
+            }
+            if let Some(slot) = (0..9).find(|slot| layout.hotbar_slot(*slot)
+                .contains(self.cursor.0, self.cursor.1)) {
+                if let Some(carried) = self.hud.creative.carried.clone() {
+                    if button == winit::event::MouseButton::Left {
+                        self.send_creative_stack_to_slot((36 + slot) as i16, carried);
+                    }
+                } else {
+                    self.hud.creative.search_focused = false;
+                    self.handle_window_click_at(button, Some((36 + slot) as i16));
+                }
+                return;
+            }
+        }
+
+        // A catalog stack is a local cursor preview, not a server-held item.
+        // Dropping it outside the creative panel must never send a drop packet.
+        let tabs_contains = catalog.visible_tabs.iter().filter_map(|&index| catalog.all_tabs.get(index))
+            .any(|tab| layout.tab_rect(&tab.row, tab.column, tab.aligned_right).contains(self.cursor.0, self.cursor.1));
+        if !layout.panel.contains(self.cursor.0, self.cursor.1) && !tabs_contains {
+            self.hud.creative.carried = None;
+            self.hud.creative.feedback = None;
+        }
+        self.hud.creative.search_focused = false;
+    }
+
+    fn send_creative_stack_to_slot(&mut self, slot: i16, entry: crate::creative_catalog::CreativeStack) {
+        if !self.session.is_creative_mode() || entry.decoded.is_none() || entry.count == 0 || !(9..=44).contains(&slot) {
+            self.hud.creative.feedback = Some("ITEM CANNOT BE PLACED".into());
+            return;
+        }
+        if self.has_authoritative_carried_stack() {
+            self.hud.creative.feedback = Some("RETURN HELD STACK FIRST".into());
+            return;
+        }
+        let mut payload = slot.to_be_bytes().to_vec();
+        payload.extend_from_slice(&entry.stack_wire);
+        self.session.queue_packet(crate::packet_ids::SB_SET_CREATIVE_MODE_SLOT, payload);
+        // Wait for the authoritative inventory packet before rendering the slot.
+        self.hud.creative.carried = None;
+        self.hud.creative.feedback = None;
+    }
+
+    fn has_authoritative_carried_stack(&self) -> bool {
+        self.session.inventory.lock().ok()
+            .and_then(|inventory| inventory.window.as_ref().map(|window| window.carried.is_some()))
+            .unwrap_or(false)
+    }
+
     /// E68: route a mouse click inside a container window to SB 18, or a
     /// stonecutter recipe button to SB 17.
     ///
@@ -2034,6 +2190,12 @@ impl PlayApp {
                 && !self.hud.paused
                 && !self.hud.chat_open,
         );
+        if server_container_id.is_some() {
+            self.hud.creative.close();
+        }
+        if panel.is_none() {
+            self.hud.creative.close();
+        }
         if let Some(grabbed) = transition {
             self.session.input.clear_keys();
             set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -2610,13 +2772,22 @@ impl ApplicationHandler for PlayApp {
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("focused=true"));
                 self.hud.screen_manager.set_window_focused(true);
-                ws.window.set_ime_allowed(self.hud.chat_open);
+                ws.window.set_ime_allowed(self.hud.chat_open || (self.hud.creative.open && self.hud.creative.search_focused));
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let direction = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.hud.creative.open {
+                    let (w, h) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                    let layout = super::hud::CreativeLayout::for_screen(w, h, self.hud.client_options.gui_scale,
+                        self.hud.creative.selected_tab == "minecraft:inventory");
+                    if layout.grid.contains(self.cursor.0, self.cursor.1) || layout.scrollbar.contains(self.cursor.0, self.cursor.1) {
+                        self.scroll_creative_catalog(direction, w, h);
+                    }
+                    return;
+                }
                 let max_scroll = self.hud.chat_lines.len().saturating_sub(8);
                 if direction > 0.0 { self.hud.chat_scroll = (self.hud.chat_scroll + 1).min(max_scroll); }
                 else if direction < 0.0 { self.hud.chat_scroll = self.hud.chat_scroll.saturating_sub(1); }
@@ -2651,12 +2822,18 @@ impl ApplicationHandler for PlayApp {
                     winit::event::Ime::Commit(text) if self.hud.paused => {
                         self.hud.screen_manager.insert_text(&text);
                     }
+                    winit::event::Ime::Commit(text) if self.hud.creative.open && self.hud.creative.search_focused => {
+                        self.hud.creative.append_search(&text);
+                    }
                     _ => {}
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.chat_open => {
                 crate::chat::append_input_text(&mut self.hud.chat_input, &text);
                 self.invalidate_chat_suggestions();
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.creative.open && self.hud.creative.search_focused => {
+                self.hud.creative.append_search(&text);
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.paused => {
                 self.hud.screen_manager.insert_text(&text);
@@ -2674,6 +2851,8 @@ impl ApplicationHandler for PlayApp {
                         self.hud.menu_index = index;
                     }
                     if self.hud.menu_page == 1 { apply_focused_option_slider(&mut self.hud); }
+                } else if self.hud.creative.open {
+                    self.pending_container_press = None;
                 } else if self.pending_container_press.is_some() {
                     self.update_container_drag();
                 }
@@ -2682,6 +2861,13 @@ impl ApplicationHandler for PlayApp {
                 trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
+                if self.hud.creative.open {
+                    if state == ElementState::Pressed {
+                        let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                        self.handle_creative_click(button, width, height);
+                    }
+                    return;
+                }
                 if self.hud.paused {
                     let size = ws.window.inner_size();
                     self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
@@ -2834,6 +3020,37 @@ impl ApplicationHandler for PlayApp {
                     }
                     return;
                 }
+                if self.hud.creative.open {
+                    if pressed {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::KeyE) | PhysicalKey::Code(KeyCode::Escape) => {
+                                self.close_inventory_window();
+                                self.hud.creative.close();
+                                self.session.input.clear_keys();
+                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+                                if !self.mouse_grabbed { self.toggle_grab(); }
+                            }
+                            PhysicalKey::Code(KeyCode::Backspace) if self.hud.creative.search_focused => {
+                                self.hud.creative.backspace_search();
+                            }
+                            PhysicalKey::Code(KeyCode::KeyA) if self.hud.creative.search_focused && self.control_held => {
+                                self.hud.creative.search.clear();
+                                self.hud.creative.scroll_row = 0;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyV) if self.hud.creative.search_focused
+                                && is_ctrl_v(pressed, self.control_held, event.physical_key) => {
+                                if let Some(text) = read_clipboard_text() {
+                                    self.hud.creative.append_search(&text);
+                                }
+                            }
+                            _ if self.hud.creative.search_focused => {
+                                if let Some(text) = &event.text { self.hud.creative.append_search(text); }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if self.hud.paused {
                     if pressed {
                         let size = ws.window.inner_size();
@@ -2914,19 +3131,30 @@ impl ApplicationHandler for PlayApp {
                 }
                 if pressed {
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyE) => {
+                        PhysicalKey::Code(KeyCode::KeyE)
+                            if self.app_state == crate::renderer::session_state::ApplicationState::Playing => {
                             let open_cid = self.session.inventory.lock().ok()
                                 .and_then(|inv| inv.window.as_ref().map(|window| window.container_id));
                             trace_input(self.input_trace, "inventory_key", self.mouse_grabbed, self.input_focused,
                                 self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                                 format_args!("key=E open_cid={open_cid:?}"));
                             if self.close_inventory_window() {
+                                self.hud.creative.close();
+                                self.pending_container_press = None;
+                                self.last_container_click = None;
                                 self.session.input.clear_keys();
                                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                                 if !self.mouse_grabbed { self.toggle_grab(); }
                             } else {
                                 if let Ok(mut inventory) = self.session.inventory.lock() {
                                     inventory.open_player_inventory();
+                                }
+                                self.pending_container_press = None;
+                                self.last_container_click = None;
+                                if self.session.is_creative_mode() {
+                                    self.hud.creative.open_search();
+                                } else {
+                                    self.hud.creative.close();
                                 }
                                 self.session.input.clear_keys();
                                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -3105,6 +3333,9 @@ impl ApplicationHandler for PlayApp {
         self.poll_connection_result();
         self.poll_net_terminal();
         self.sync_inventory_hud();
+        if let Some(ws) = self.state.as_ref() {
+            ws.window.set_ime_allowed(self.hud.chat_open || (self.hud.creative.open && self.hud.creative.search_focused));
+        }
         let ping_feedback = self.server_ping_result.lock().ok().and_then(|mut result| result.take());
         if let Some(feedback) = ping_feedback { self.hud.server_feedback = feedback; }
         if let Some((yaw, pitch)) = self.debug_look {
