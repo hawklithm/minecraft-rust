@@ -838,6 +838,19 @@ pub enum GameEvent {
     Packet { id: u32, payload: Vec<u8> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GamePollStatus {
+    Idle,
+    Active,
+    Closed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct GamePoll {
+    pub events: Vec<GameEvent>,
+    pub status: GamePollStatus,
+}
+
 /// A **live** game-phase connection: the socket stays open after `establish`
 /// so the windowed session can stream `move_player_*` reports back to the
 /// server (SB 27 `move_player_pos_rot`, mirrored byte-for-byte from
@@ -893,13 +906,26 @@ impl LiveClient {
     /// housekeeping, not game state, and a render session that ignored them
     /// would be dropped by the vanilla server after 30 s.
     pub async fn poll_game_events(&mut self, idle: Duration) -> Vec<GameEvent> {
+        self.poll_game_events_with_status(idle).await.events
+    }
+
+    /// As above, while distinguishing a quiet socket from a terminal receive.
+    /// Conn::recv currently represents EOF and malformed frames with `None`, so
+    /// that terminal reason deliberately stays combined until the decoder is
+    /// upgraded separately.
+    pub async fn poll_game_events_with_status(&mut self, idle: Duration) -> GamePoll {
         let mut out = Vec::new();
+        let mut status = GamePollStatus::Active;
         for _ in 0..64 {
             let received = match self.conn.pending_play_packets.pop_front() {
                 Some(packet) => Ok(Some(packet)),
                 None => tokio::time::timeout(idle, self.conn.recv()).await,
             };
             match received {
+                Ok(Some((CB_DISCONNECT, _payload))) => {
+                    status = GamePollStatus::Closed("server_disconnect_packet".into());
+                    break;
+                }
                 Ok(Some((CB_LEVEL_CHUNK_WITH_LIGHT, payload))) => {
                     if payload.len() >= 8 {
                         let cx = i32::from_be_bytes(payload[0..4].try_into().unwrap());
@@ -908,16 +934,28 @@ impl LiveClient {
                     }
                 }
                 Ok(Some((CB_KEEP_ALIVE, payload))) => {
-                    let _ = self.conn.send(SB_KEEP_ALIVE, &payload).await;
+                    if let Err(error) = self.conn.send(SB_KEEP_ALIVE, &payload).await {
+                        status = GamePollStatus::Closed(format!("serverbound_keepalive_send_failed: {error}"));
+                        break;
+                    }
                 }
                 Ok(Some((CB_PING, payload))) => {
-                    let _ = self.conn.send(SB_PONG, &payload).await;
+                    if let Err(error) = self.conn.send(SB_PONG, &payload).await {
+                        status = GamePollStatus::Closed(format!("serverbound_pong_send_failed: {error}"));
+                        break;
+                    }
                 }
                 Ok(Some((CB_PLAYER_POSITION, payload))) => {
                     if let Some(position) = decode_player_position(&payload, self.player_position) {
-                        if self.conn.send(SB_ACCEPT_TELEPORTATION, &encode_accept_teleportation(position)).await.is_ok() {
-                            self.player_position = Some(position);
-                            out.push(GameEvent::PlayerPosition(position));
+                        match self.conn.send(SB_ACCEPT_TELEPORTATION, &encode_accept_teleportation(position)).await {
+                            Ok(()) => {
+                                self.player_position = Some(position);
+                                out.push(GameEvent::PlayerPosition(position));
+                            }
+                            Err(error) => {
+                                status = GamePollStatus::Closed(format!("serverbound_teleport_ack_failed: {error}"));
+                                break;
+                            }
                         }
                     }
                 }
@@ -936,10 +974,17 @@ impl LiveClient {
                     }
                 }
                 Ok(Some((id, payload))) => out.push(GameEvent::Packet { id, payload }),
-                _ => break,
+                Ok(None) => {
+                    status = GamePollStatus::Closed("transport_closed_or_invalid_frame".into());
+                    break;
+                }
+                Err(_) => {
+                    if out.is_empty() { status = GamePollStatus::Idle; }
+                    break;
+                }
             }
         }
-        out
+        GamePoll { events: out, status }
     }
 }
 
@@ -1071,6 +1116,140 @@ impl MinecraftClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_conn(stream: TcpStream) -> Conn {
+        Conn {
+            stream,
+            enc_in: None,
+            enc_out: None,
+            compressed: false,
+            threshold: -1,
+            trace_file: None,
+            trace_phase: "play",
+            trace_sequence: 0,
+            pending_play_packets: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_poll_reports_idle_separately_from_eof() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut live = LiveClient {
+            conn: live_conn(stream),
+            player_position: None,
+            registry_context: std::sync::Arc::default(),
+        };
+        let idle = live.poll_game_events_with_status(Duration::from_millis(5)).await;
+        assert!(idle.events.is_empty());
+        assert_eq!(idle.status, GamePollStatus::Idle);
+
+        let mut peer = peer;
+        peer.shutdown().await.unwrap();
+        let closed = live.poll_game_events_with_status(Duration::from_millis(100)).await;
+        assert!(closed.events.is_empty());
+        assert_eq!(closed.status, GamePollStatus::Closed("transport_closed_or_invalid_frame".into()));
+    }
+
+    #[test]
+    fn legacy_initial_connection_sets_stop_on_server_eof() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let stream = runtime.block_on(TcpStream::connect(address)).unwrap();
+        let live = LiveClient {
+            conn: live_conn(stream),
+            player_position: None,
+            registry_context: std::sync::Arc::default(),
+        };
+        let session = crate::game::GameSession::new(
+            crate::world::World::new(),
+            crate::physics::Vec3::new(0.0, 64.0, 0.0),
+        );
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let net_thread = crate::game::spawn_net_thread(
+            live,
+            session.net_state(),
+            session.world.clone(),
+            session.world_dirty.clone(),
+            session.entities.clone(),
+            session.entities_dirty.clone(),
+            session.inventory.clone(),
+            session.mining.clone(),
+            session.chat.clone(),
+            session.player_mode.clone(),
+            stop.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
+
+        server.join().unwrap();
+        net_thread.join().unwrap();
+        assert!(stop.load(std::sync::atomic::Ordering::Acquire));
+        drop(runtime);
+    }
+
+    #[test]
+    fn transferred_runtime_keeps_real_socket_usable_across_reconnects() {
+        for generation in [41u64, 42] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut length = [0u8; 1];
+                std::io::Read::read_exact(&mut stream, &mut length).unwrap();
+                assert_eq!(length[0], 4);
+                let mut body = [0u8; 4];
+                std::io::Read::read_exact(&mut stream, &mut body).unwrap();
+                body
+            });
+
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let stream = runtime.block_on(TcpStream::connect(address)).unwrap();
+            let live = LiveClient {
+                conn: live_conn(stream),
+                player_position: None,
+                registry_context: std::sync::Arc::default(),
+            };
+            let session = crate::game::GameSession::new(
+                crate::world::World::new(),
+                crate::physics::Vec3::new(0.0, 64.0, 0.0),
+            );
+            session.queue_packet(77, vec![1, 2, 3]);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let net_thread = crate::game::spawn_net_thread_with_runtime(
+                live,
+                session.net_state(),
+                session.world.clone(),
+                session.world_dirty.clone(),
+                session.entities.clone(),
+                session.entities_dirty.clone(),
+                session.inventory.clone(),
+                session.mining.clone(),
+                session.chat.clone(),
+                session.player_mode.clone(),
+                stop,
+                packets,
+                chunks,
+                generation,
+                runtime,
+                terminal.clone(),
+            );
+
+            assert_eq!(server.join().unwrap(), [77, 1, 2, 3]);
+            net_thread.join().unwrap();
+            assert_eq!(terminal.lock().unwrap().as_ref().map(|(id, _)| *id), Some(generation));
+        }
+    }
 
     #[tokio::test]
     async fn initial_play_handoff_keeps_inventory_before_live_deltas_once() {

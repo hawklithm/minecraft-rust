@@ -425,10 +425,94 @@ pub fn spawn_net_thread(
     packets_seen: Arc<AtomicU64>,
     chunks_seen: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_net_thread_inner(live, net, world, dirty, entities, entities_dirty, inventory,
+        mining, chat, player_mode, stop, packets_seen, chunks_seen, 0, None, None)
+}
+
+pub fn spawn_net_thread_generation(
+    live: LiveClient,
+    net: Arc<Mutex<NetState>>,
+    world: Arc<Mutex<World>>,
+    dirty: Arc<AtomicBool>,
+    entities: Arc<Mutex<EntityTable>>,
+    entities_dirty: Arc<AtomicBool>,
+    inventory: Arc<Mutex<crate::inventory::InventoryState>>,
+    mining: Arc<Mutex<crate::mining::MiningState>>,
+    chat: Arc<Mutex<crate::chat::ChatHistory>>,
+    player_mode: Arc<Mutex<PlayerModeState>>,
+    stop: Arc<AtomicBool>,
+    packets_seen: Arc<AtomicU64>,
+    chunks_seen: Arc<AtomicU64>,
+    generation: u64,
+) -> std::thread::JoinHandle<()> {
+    spawn_net_thread_inner(live, net, world, dirty, entities, entities_dirty, inventory,
+        mining, chat, player_mode, stop, packets_seen, chunks_seen, generation, None, None)
+}
+
+pub type NetTerminal = Arc<Mutex<Option<(u64, String)>>>;
+
+pub fn spawn_net_thread_with_runtime(
+    live: LiveClient,
+    net: Arc<Mutex<NetState>>,
+    world: Arc<Mutex<World>>,
+    dirty: Arc<AtomicBool>,
+    entities: Arc<Mutex<EntityTable>>,
+    entities_dirty: Arc<AtomicBool>,
+    inventory: Arc<Mutex<crate::inventory::InventoryState>>,
+    mining: Arc<Mutex<crate::mining::MiningState>>,
+    chat: Arc<Mutex<crate::chat::ChatHistory>>,
+    player_mode: Arc<Mutex<PlayerModeState>>,
+    stop: Arc<AtomicBool>,
+    packets_seen: Arc<AtomicU64>,
+    chunks_seen: Arc<AtomicU64>,
+    generation: u64,
+    runtime: tokio::runtime::Runtime,
+    terminal: NetTerminal,
+) -> std::thread::JoinHandle<()> {
+    spawn_net_thread_inner(live, net, world, dirty, entities, entities_dirty, inventory,
+        mining, chat, player_mode, stop, packets_seen, chunks_seen, generation,
+        Some(runtime), Some(terminal))
+}
+
+fn publish_net_terminal(terminal: &Option<NetTerminal>, generation: u64, reason: String) {
+    if let Some(terminal) = terminal {
+        if let Ok(mut slot) = terminal.lock() {
+            if slot.is_none() { *slot = Some((generation, reason)); }
+        }
+    }
+}
+
+fn spawn_net_thread_inner(
+    live: LiveClient,
+    net: Arc<Mutex<NetState>>,
+    world: Arc<Mutex<World>>,
+    dirty: Arc<AtomicBool>,
+    entities: Arc<Mutex<EntityTable>>,
+    entities_dirty: Arc<AtomicBool>,
+    inventory: Arc<Mutex<crate::inventory::InventoryState>>,
+    mining: Arc<Mutex<crate::mining::MiningState>>,
+    chat: Arc<Mutex<crate::chat::ChatHistory>>,
+    player_mode: Arc<Mutex<PlayerModeState>>,
+    stop: Arc<AtomicBool>,
+    packets_seen: Arc<AtomicU64>,
+    chunks_seen: Arc<AtomicU64>,
+    generation: u64,
+    runtime: Option<tokio::runtime::Runtime>,
+    terminal: Option<NetTerminal>,
+) -> std::thread::JoinHandle<()> {
+    eprintln!("[connection:{generation}] net_thread_spawn stop={}", stop.load(Ordering::Acquire));
     inventory.lock().unwrap().registry_context=live.registry_context();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("net thread runtime");
+        struct NetThreadExit { generation: u64, stop: Arc<AtomicBool> }
+        impl Drop for NetThreadExit {
+            fn drop(&mut self) {
+                eprintln!("[connection:{}] net_thread_drop stop={}", self.generation, self.stop.load(Ordering::Acquire));
+            }
+        }
+        let _exit = NetThreadExit { generation, stop: stop.clone() };
+        let rt = runtime.unwrap_or_else(|| tokio::runtime::Runtime::new().expect("net thread runtime"));
         rt.block_on(async move {
+            eprintln!("[connection:{generation}] net_loop_start");
             let mut live = live;
             let (mut last_revision, initial_snapshot) = {
                 let state = net.lock().unwrap();
@@ -437,17 +521,21 @@ pub fn spawn_net_thread(
             let mut reporter = PositionReporter::new(initial_snapshot);
             loop {
                 if stop.load(Ordering::Relaxed) {
+                    eprintln!("[connection:{generation}] net_loop_stop_flag");
                     break;
                 }
                 // E68: flush queued serverbound packets without tying input
                 // latency to whether the player needs a movement report.
                 let queued = net.lock().unwrap().drain_outbox();
                 for (id, payload) in queued {
-                    if live.send_game_packet(id, &payload).await.is_err() {
+                    if let Err(error) = live.send_game_packet(id, &payload).await {
+                        eprintln!("[connection:{generation}] socket_send_error source=queued packet_id={id} kind={:?} error={error}", error.kind());
+                        publish_net_terminal(&terminal, generation, format!("queued_send_failed packet_id={id}: {error}"));
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
+                if stop.load(Ordering::Relaxed) { break; }
 
                 let (revision, snapshot) = {
                     let state = net.lock().unwrap();
@@ -463,7 +551,9 @@ pub fn spawn_net_thread(
                         // packets in the same server tick and trigger the
                         // server's receivedPositionThisTick guard.
                         if let Some(packet) = reporter.on_client_ticks(snapshot, elapsed_ticks) {
-                            if live.send_game_packet(packet.id, &packet.payload).await.is_err() {
+                            if let Err(error) = live.send_game_packet(packet.id, &packet.payload).await {
+                                eprintln!("[connection:{generation}] socket_send_error source=movement packet_id={} kind={:?} error={error}", packet.id, error.kind());
+                                publish_net_terminal(&terminal, generation, format!("movement_send_failed packet_id={}: {error}", packet.id));
                                 stop.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -474,7 +564,9 @@ pub fn spawn_net_thread(
                         // for every published client tick.
                         for _ in 0..elapsed_ticks {
                             let marker = client_tick_end_packet();
-                            if live.send_game_packet(marker.id, &marker.payload).await.is_err() {
+                            if let Err(error) = live.send_game_packet(marker.id, &marker.payload).await {
+                                eprintln!("[connection:{generation}] socket_send_error source=tick_end packet_id={} kind={:?} error={error}", marker.id, error.kind());
+                                publish_net_terminal(&terminal, generation, format!("tick_end_send_failed packet_id={}: {error}", marker.id));
                                 stop.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -485,7 +577,9 @@ pub fn spawn_net_thread(
                     }
                     last_revision = revision;
                 }
-                for ev in live.poll_game_events(Duration::from_millis(10)).await {
+                let poll = live.poll_game_events_with_status(Duration::from_millis(10)).await;
+                let poll_status = poll.status;
+                for ev in poll.events {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     match ev {
                         event @ (GameEvent::GameModeChanged(_) | GameEvent::PlayerAbilities(_)) => {
@@ -630,9 +724,16 @@ pub fn spawn_net_thread(
                         },
                     }
                 }
+                if let crate::client::GamePollStatus::Closed(reason) = poll_status {
+                    eprintln!("[connection:{generation}] socket_terminal source=receive reason={reason}");
+                    publish_net_terminal(&terminal, generation, format!("receive_closed: {reason}"));
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
             stop.store(true, Ordering::Relaxed);
         });
+        drop(rt);
     })
 }
 

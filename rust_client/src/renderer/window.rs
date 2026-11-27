@@ -1030,6 +1030,8 @@ struct PlayApp {
     /// E69 debug hook: `MC_E69_LOOK=yaw,pitch` pins the camera angles.
     debug_look: Option<(f32, f32)>,
     stop_net: Arc<AtomicBool>,
+    active_connection_generation: u64,
+    net_terminal: Option<crate::game::NetTerminal>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
     chunks_streamed: Arc<std::sync::atomic::AtomicU64>,
     net_thread: Option<JoinHandle<()>>,
@@ -1133,19 +1135,22 @@ fn container_cursor_grab_target(
 }
 
 struct ConnectedSession {
+    generation: u64,
     session: GameSession,
     stop: Arc<AtomicBool>,
     packets: Arc<std::sync::atomic::AtomicU64>,
     chunks: Arc<std::sync::atomic::AtomicU64>,
+    terminal: crate::game::NetTerminal,
     net_thread: JoinHandle<()>,
 }
 
 enum ConnectionResult {
     Connected(ConnectedSession),
-    Failed(String),
+    Failed(u64, String),
 }
 
 struct PendingConnection {
+    generation: u64,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     result: Receiver<ConnectionResult>,
     worker: JoinHandle<()>,
@@ -1160,17 +1165,28 @@ struct PendingContainerPress {
     visited: Vec<i16>,
 }
 
+static NEXT_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 fn start_connection_worker(host: String, port: u16, name: String, online: bool) -> PendingConnection {
+    let generation = NEXT_CONNECTION_GENERATION.fetch_add(1, Ordering::Relaxed);
+    eprintln!("[connection:{generation}] worker_start host={host} port={port} online={online}");
     let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result) = mpsc::channel();
     let worker = std::thread::spawn(move || {
+        struct WorkerExit(u64);
+        impl Drop for WorkerExit {
+            fn drop(&mut self) { eprintln!("[connection:{}] worker_drop", self.0); }
+        }
+        let _worker_exit = WorkerExit(generation);
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
-                let _ = result_tx.send(ConnectionResult::Failed(format!("cannot start connection runtime: {error}")));
+                eprintln!("[connection:{generation}] runtime_error={error}");
+                let _ = result_tx.send(ConnectionResult::Failed(generation, format!("cannot start connection runtime: {error}")));
                 return;
             }
         };
+        eprintln!("[connection:{generation}] connect_begin");
         let connection = runtime.block_on(async {
             tokio::select! {
                 _ = cancel_rx => Err("connection cancelled".to_owned()),
@@ -1183,15 +1199,20 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
         });
         let (client_result, live) = match connection {
             Ok(connection) => connection,
-            Err(error) => { let _ = result_tx.send(ConnectionResult::Failed(error)); return; }
+            Err(error) => {
+                eprintln!("[connection:{generation}] connect_failed reason={error}");
+                let _ = result_tx.send(ConnectionResult::Failed(generation, error)); return;
+            }
         };
-        eprintln!("[play] initial_game_mode={:?} initial_player_abilities={:?}", client_result.game_mode, client_result.player_abilities);
+        eprintln!("[connection:{generation}] connect_ready finish_configuration={} chunks={} chunk_batch_finished={} entity_added={} game_mode={:?} abilities={:?}", client_result.finish_configuration, client_result.chunk_payloads.len(), client_result.chunk_batch_finished, client_result.entity_added, client_result.game_mode, client_result.player_abilities);
         let mut world = crate::world::World::new();
         for payload in &client_result.chunk_payloads {
             world.insert_chunk(crate::world::decode_level_chunk_with_light(payload));
         }
+        eprintln!("[connection:{generation}] initial_world chunks={} empty={}", client_result.chunk_payloads.len(), world.is_empty());
         if world.is_empty() {
-            let _ = result_tx.send(ConnectionResult::Failed("server entered the game without an initial world chunk".into()));
+            eprintln!("[connection:{generation}] initial_world_gate_failed");
+            let _ = result_tx.send(ConnectionResult::Failed(generation, "server entered the game without an initial world chunk".into()));
             return;
         }
         let initial_position = client_result.player_position;
@@ -1213,21 +1234,46 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let net_thread = crate::game::spawn_net_thread(
+        let terminal = Arc::new(Mutex::new(None));
+        eprintln!("[connection:{generation}] runtime_transfer_to_net_thread");
+        let net_thread = crate::game::spawn_net_thread_with_runtime(
             live, session.net_state(), session.world.clone(), session.world_dirty.clone(),
             session.entities.clone(), session.entities_dirty.clone(), session.inventory.clone(),
             session.mining.clone(), session.chat.clone(), session.player_mode.clone(),
-            stop.clone(), packets.clone(), chunks.clone(),
+            stop.clone(), packets.clone(), chunks.clone(), generation, runtime, terminal.clone(),
         );
-        let connected = ConnectedSession { session, stop, packets, chunks, net_thread };
+        let connected = ConnectedSession { generation, session, stop, packets, chunks, terminal, net_thread };
+        eprintln!("[connection:{generation}] handoff_send_begin");
         if let Err(error) = result_tx.send(ConnectionResult::Connected(connected)) {
             if let ConnectionResult::Connected(connection) = error.0 {
+                eprintln!("[connection:{generation}] handoff_receiver_gone stop=true");
                 connection.stop.store(true, Ordering::Release);
                 let _ = connection.net_thread.join();
             }
+        } else {
+            eprintln!("[connection:{generation}] handoff_send_done");
         }
+        eprintln!("[connection:{generation}] worker_runtime_transferred");
     });
-    PendingConnection { cancel: Some(cancel), result, worker }
+    PendingConnection { generation, cancel: Some(cancel), result, worker }
+}
+
+fn take_current_generation_terminal(active: u64, terminal: Option<(u64, String)>) -> Option<String> {
+    terminal.and_then(|(generation, reason)| (active != 0 && active == generation).then_some(reason))
+}
+
+fn bootstrap_stop_is_terminal(
+    state: crate::renderer::session_state::ApplicationState,
+    generation: u64,
+    has_net_thread: bool,
+    has_terminal: bool,
+    stopped: bool,
+) -> bool {
+    state == crate::renderer::session_state::ApplicationState::Playing
+        && generation == 0
+        && has_net_thread
+        && !has_terminal
+        && stopped
 }
 
 #[cfg(test)]
@@ -1333,9 +1379,12 @@ impl PlayApp {
     }
 
     fn stop_current_network(&mut self) {
+        eprintln!("[connection:{}] ui_stop_current_network previous_stop={}", self.active_connection_generation, self.stop_net.load(Ordering::Acquire));
         self.stop_net.store(true, Ordering::Release);
         if let Some(thread) = self.net_thread.take() { self.retired_threads.push(thread); }
         self.stop_net = Arc::new(AtomicBool::new(true));
+        self.active_connection_generation = 0;
+        self.net_terminal = None;
         self.net_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.chunks_streamed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.reap_retired_threads();
@@ -1354,6 +1403,7 @@ impl PlayApp {
 
     fn cancel_pending_connection(&mut self) {
         if let Some(mut pending) = self.pending_connection.take() {
+            eprintln!("[connection:{}] ui_cancel_pending", pending.generation);
             if let Some(cancel) = pending.cancel.take() { let _ = cancel.send(()); }
             self.retired_threads.push(pending.worker);
         }
@@ -1361,12 +1411,43 @@ impl PlayApp {
     }
 
     fn disconnect_to_server_list(&mut self) {
+        self.disconnect_to_server_list_with_feedback("DISCONNECTED".into());
+    }
+
+    fn disconnect_to_server_list_with_feedback(&mut self, feedback: String) {
         if !self.set_application_state(crate::renderer::session_state::ApplicationState::Disconnecting) { return; }
+        if self.mouse_grabbed { self.toggle_grab(); }
         self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
         self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
-        self.hud.server_feedback = "DISCONNECTED".into();
+        self.hud.server_feedback = feedback;
         self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
         self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+    }
+
+    fn poll_net_terminal(&mut self) {
+        let Some(terminal) = self.net_terminal.as_ref() else {
+            if bootstrap_stop_is_terminal(
+                self.app_state,
+                self.active_connection_generation,
+                self.net_thread.is_some(),
+                false,
+                self.stop_net.load(Ordering::Acquire),
+            ) {
+                eprintln!("[connection:bootstrap] ui_terminal_disconnect source=worker_stop state={:?}", self.app_state);
+                self.disconnect_to_server_list_with_feedback("CONNECTION CLOSED".into());
+            }
+            return;
+        };
+        let event = terminal.lock().ok().and_then(|mut slot| slot.take());
+        let Some((generation, reason)) = event else { return };
+        if let Some(reason) = take_current_generation_terminal(self.active_connection_generation, Some((generation, reason))) {
+            eprintln!("[connection:{generation}] ui_terminal_disconnect reason={reason} state={:?}", self.app_state);
+            if self.app_state == crate::renderer::session_state::ApplicationState::Playing {
+                self.disconnect_to_server_list_with_feedback("CONNECTION CLOSED".into());
+            }
+        } else {
+            eprintln!("[connection:{generation}] ui_terminal_ignored active_generation={}", self.active_connection_generation);
+        }
     }
 
     fn connect_to_server_list_selection(&mut self) {
@@ -1383,6 +1464,9 @@ impl PlayApp {
         self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
         self.hud.server_feedback = format!("CONNECTING TO {host}:{port}");
         self.pending_connection = Some(start_connection_worker(host, port, self.player_name.clone(), self.online));
+        if let Some(pending) = &self.pending_connection {
+            eprintln!("[connection:{}] ui_connect_started", pending.generation);
+        }
     }
 
     fn cancel_connection_to_server_list(&mut self) {
@@ -1403,29 +1487,41 @@ impl PlayApp {
         self.reap_retired_threads();
         let result = match self.pending_connection.as_ref() {
             Some(pending) => match pending.result.try_recv() {
-                Ok(result) => Some(result), Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+                Ok(result) => { eprintln!("[connection:{}] ui_result_received", pending.generation); Some(result) },
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    eprintln!("[connection:{}] ui_result_channel_disconnected", pending.generation);
+                    Some(ConnectionResult::Failed(pending.generation, "connection worker ended without a result".into()))
+                },
             }, None => None,
         };
         let Some(result) = result else { return };
         if let Some(pending) = self.pending_connection.take() { self.retired_threads.push(pending.worker); }
         match result {
-            ConnectionResult::Failed(error) => {
+            ConnectionResult::Failed(generation, error) => {
+                eprintln!("[connection:{generation}] ui_install_failed reason={error}");
                 self.hud.server_feedback = format!("CONNECT FAILED: {error}");
                 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
                     self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
                 }
             }
             ConnectionResult::Connected(connection) => {
+                eprintln!("[connection:{}] ui_handoff_received stop={} initial_chunks={}", connection.generation, connection.stop.load(Ordering::Acquire), connection.chunks.load(Ordering::Relaxed));
                 if self.app_state != crate::renderer::session_state::ApplicationState::Connecting {
+                    eprintln!("[connection:{}] ui_handoff_rejected app_state={:?}", connection.generation, self.app_state);
                     connection.stop.store(true, Ordering::Release); self.retired_threads.push(connection.net_thread); return;
                 }
+                self.active_connection_generation = connection.generation;
                 self.session = connection.session; self.stop_net = connection.stop;
+                self.net_terminal = Some(connection.terminal);
                 self.net_packets = connection.packets; self.chunks_streamed = connection.chunks;
                 self.net_thread = Some(connection.net_thread);
+                eprintln!("[connection:{}] ui_session_installed state={:?} stop={}", self.active_connection_generation, self.app_state, self.stop_net.load(Ordering::Acquire));
                 self.hud.paused = false; self.hud.menu_page = 0; self.hud.menu_index = 0;
                 self.hud.server_feedback = "CONNECTED".into();
                 self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Pause);
                 self.set_application_state(crate::renderer::session_state::ApplicationState::Playing);
+                eprintln!("[connection:{}] ui_session_playing stop={}", self.active_connection_generation, self.stop_net.load(Ordering::Acquire));
                 self.toggle_grab();
             }
         }
@@ -2893,6 +2989,7 @@ impl ApplicationHandler for PlayApp {
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         self.poll_connection_result();
+        self.poll_net_terminal();
         self.sync_inventory_hud();
         let ping_feedback = self.server_ping_result.lock().ok().and_then(|mut result| result.take());
         if let Some(feedback) = ping_feedback { self.hud.server_feedback = feedback; }
@@ -3368,6 +3465,8 @@ pub fn run_windowed(
         pending_connection: None,
         retired_threads: Vec::new(),
         stop_net,
+        active_connection_generation: 0,
+        net_terminal: None,
         net_packets,
         chunks_streamed,
         net_thread: Some(net_thread),
@@ -3423,7 +3522,7 @@ mod clipboard_paste_tests {
 
 #[cfg(test)]
 mod window_outcome_tests {
-    use super::{finish_window_run, RunStats};
+    use super::{bootstrap_stop_is_terminal, finish_window_run, take_current_generation_terminal, RunStats};
 
     #[test]
     fn fatal_callback_error_survives_event_loop_exit() {
@@ -3437,6 +3536,25 @@ mod window_outcome_tests {
             let stats = RunStats { frames_presented, ..RunStats::default() };
             assert_eq!(finish_window_run(stats, None).unwrap().frames_presented, frames_presented);
         }
+    }
+
+    #[test]
+    fn old_connection_terminal_cannot_clear_current_generation() {
+        assert_eq!(take_current_generation_terminal(8, Some((7, "old EOF".into()))), None);
+        assert_eq!(take_current_generation_terminal(8, Some((8, "current EOF".into()))), Some("current EOF".into()));
+        assert_eq!(take_current_generation_terminal(0, Some((8, "inactive".into()))), None);
+    }
+
+    #[test]
+    fn bootstrap_stop_only_closes_initial_playing_connection() {
+        use crate::renderer::session_state::ApplicationState as State;
+
+        assert!(bootstrap_stop_is_terminal(State::Playing, 0, true, false, true));
+        assert!(!bootstrap_stop_is_terminal(State::Playing, 0, true, false, false));
+        assert!(!bootstrap_stop_is_terminal(State::Playing, 0, true, true, true));
+        assert!(!bootstrap_stop_is_terminal(State::Playing, 1, true, false, true));
+        assert!(!bootstrap_stop_is_terminal(State::ServerList, 0, true, false, true));
+        assert!(!bootstrap_stop_is_terminal(State::Connecting, 0, false, false, true));
     }
 }
 
