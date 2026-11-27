@@ -439,6 +439,8 @@ pub struct HudState {
     pub air: f32,
     pub max_air: f32,
     pub show_survival_stats: bool,
+    /// Latest authoritative 26.3 experience packet for the active connection.
+    pub experience: Option<crate::game::ExperienceState>,
     pub show_f3: bool,
     pub f3_lines: Vec<String>,
     pub chat_lines: Vec<String>,
@@ -487,6 +489,8 @@ pub struct WindowPanel {
     pub carried: Option<crate::inventory::Stack>,
     /// Stonecutter recipe index acknowledged by CB 20 (negative means none).
     pub selected_recipe: Option<i16>,
+    /// Native furnace properties: lit time/duration, cooking progress/total.
+    pub furnace_data: [Option<i16>; 4],
 }
 
 /// UI-only state for the vanilla creative inventory. Catalog picks remain a
@@ -591,7 +595,7 @@ impl CreativeLayout {
         Self::for_screen(width, height, requested_scale, false)
     }
 
-    pub fn for_screen(width: u32, height: u32, requested_scale: u8, inventory_tab: bool) -> Self {
+    pub fn for_screen(width: u32, height: u32, requested_scale: u8, _inventory_tab: bool) -> Self {
         let mut max_scale = 1u32;
         while width / (max_scale + 1) >= 320 && height / (max_scale + 1) >= 240 {
             max_scale += 1;
@@ -602,45 +606,63 @@ impl CreativeLayout {
             u32::from(requested_scale).clamp(1, max_scale)
         };
         let s = scale as f32;
-        let logical_w = width as f32 / s;
-        let logical_h = height as f32 / s;
-        let panel_w = 194.0;
-        let panel_h = if inventory_tab { 166.0 } else { 133.0 };
-        let x = (logical_w - panel_w) * 0.5;
-        let y = (logical_h - panel_h) * 0.5 + 10.0;
+        let logical_w = width.div_ceil(scale);
+        let logical_h = height.div_ceil(scale);
+        let panel_w = 195u32;
+        let panel_h = 136u32;
+        // Window.getGuiScaledWidth/Height uses ceil; AbstractContainerScreen
+        // then uses Java integer division for leftPos/topPos.
+        let x = logical_w.saturating_sub(panel_w) / 2;
+        let y = logical_h.saturating_sub(panel_h) / 2;
         let rect = |x: f32, y: f32, w: f32, h: f32| CreativeRect {
             x: x * s, y: y * s, w: w * s, h: h * s,
         };
         Self {
             scale,
-            panel: rect(x, y, panel_w, panel_h),
-            search_field: rect(x + 80.0, y + 3.0, 89.0, 12.0),
-            grid: rect(x + 8.0, y + 16.0, 162.0, 90.0),
-            scrollbar: rect(x + 174.0, y + 16.0, 13.0, 90.0),
+            panel: rect(x as f32, y as f32, panel_w as f32, panel_h as f32),
+            search_field: rect(x as f32 + 82.0, y as f32 + 6.0, 80.0, 9.0),
+            grid: rect(x as f32 + 9.0, y as f32 + 18.0, 162.0, 90.0),
+            scrollbar: rect(x as f32 + 174.0, y as f32 + 18.0, 12.0, 90.0),
         }
     }
 
-    pub fn tab_rect(&self, row: &str, column: i32, aligned_right: bool) -> CreativeRect {
+    pub fn tab_art_rect(&self, row: &str, column: i32, aligned_right: bool) -> CreativeRect {
         let s = self.scale as f32;
         let column = column.max(0) as f32;
         let x = if aligned_right {
-            self.panel.x + self.panel.w - (7.0 - column) * 28.0 * s + 2.0 * s
+            195.0 - 27.0 * (7.0 - column) + 1.0
         } else {
-            self.panel.x + column * 28.0 * s
+            27.0 * column
         };
-        let y = if row.eq_ignore_ascii_case("bottom") {
-            self.panel.y + self.panel.h
-        } else {
-            self.panel.y - 27.0 * s
-        };
-        CreativeRect { x, y, w: 26.0 * s, h: 27.0 * s }
+        let y = if row.eq_ignore_ascii_case("bottom") { 132.0 } else { -28.0 };
+        CreativeRect { x: self.panel.x + x * s, y: self.panel.y + y * s, w: 26.0 * s, h: 32.0 * s }
+    }
+
+    /// Native `checkTabClicked` rectangle, distinct from the inset tooltip hover.
+    pub fn tab_rect(&self, row: &str, column: i32, aligned_right: bool) -> CreativeRect {
+        let s = self.scale as f32;
+        let art = self.tab_art_rect(row, column, aligned_right);
+        let y = if row.eq_ignore_ascii_case("bottom") { self.panel.y + self.panel.h }
+                else { self.panel.y - 32.0 * s };
+        CreativeRect { x: art.x, y, w: 26.0 * s, h: 32.0 * s }
+    }
+
+    /// Native `checkTabHovering` passes (x+3,y+3,21,27) through the generic
+    /// isHovering helper, which expands that area by one pixel on each side.
+    pub fn tab_hover_rect(&self, row: &str, column: i32, aligned_right: bool) -> CreativeRect {
+        let click = self.tab_rect(row, column, aligned_right);
+        let inset = 2.0 * self.scale as f32;
+        CreativeRect { x: click.x + inset, y: click.y + inset,
+                       w: 23.0 * self.scale as f32, h: 29.0 * self.scale as f32 }
     }
 
     pub fn grid_slot(&self, index: usize) -> CreativeRect {
         let s = self.scale as f32;
         CreativeRect {
-            x: self.grid.x + (index % 9) as f32 * 18.0 * s,
-            y: self.grid.y + (index / 9) as f32 * 18.0 * s,
+            // `grid` is the content origin. The native 16x16 slot is hovered
+            // as an 18x18 rect starting one GUI pixel up and left.
+            x: self.grid.x + ((index % 9) as f32 * 18.0 - 1.0) * s,
+            y: self.grid.y + ((index / 9) as f32 * 18.0 - 1.0) * s,
             w: 18.0 * s,
             h: 18.0 * s,
         }
@@ -649,7 +671,7 @@ impl CreativeLayout {
     pub fn hotbar_slot(&self, index: usize) -> CreativeRect {
         let s = self.scale as f32;
         CreativeRect {
-            x: self.grid.x + index.min(8) as f32 * 18.0 * s,
+            x: self.grid.x + (index.min(8) as f32 * 18.0 - 1.0) * s,
             y: self.panel.y + 111.0 * s,
             w: 18.0 * s,
             h: 18.0 * s,
@@ -675,8 +697,8 @@ impl CreativeLayout {
             _ => return None,
         };
         Some(CreativeRect {
-            x: self.panel.x + (x - 8.0) * s,
-            y: self.panel.y + (y - 8.0) * s,
+            x: self.panel.x + (x - 9.0) * s,
+            y: self.panel.y + (y - 9.0) * s,
             w: 18.0 * s,
             h: 18.0 * s,
         })
@@ -690,6 +712,7 @@ impl HudState {
             title: window.title.clone(), menu_type: window.menu_type,
             container_slots: window.container_slots(), slots: window.slots.clone(),
             carried: window.carried.clone(), selected_recipe: window.selected_recipe,
+            furnace_data: window.furnace_data,
         });
         (hotbar, inv.selected, panel, inv.registry_context.clone())
     }
@@ -706,6 +729,7 @@ impl Default for HudState {
             air: 300.0,
             max_air: 300.0,
             show_survival_stats: true,
+            experience: None,
             show_f3: false,
             f3_lines: Vec::new(),
             chat_lines: Vec::new(),
@@ -925,6 +949,11 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         push_text(&mut out, left_x, bars_y - 14.0,
                   &format!("HEALTH {:.0}/{:.0}", state.health, state.max_health),
                   1.5, white, w, h);
+        if state.window.is_none() {
+            if let Some(experience) = state.experience {
+            draw_experience_bar(&mut out, w, h, experience, state.client_options.gui_scale);
+            }
+        }
     }
 
     // E69: break progress under the crosshair (vanilla draws crack stages on
@@ -1066,6 +1095,37 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     out
 }
 
+fn draw_experience_bar(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
+                       experience: crate::game::ExperienceState, requested_scale: u8) {
+    let mut max_scale = 1u32;
+    while w / (max_scale + 1) >= 320 && h / (max_scale + 1) >= 240 { max_scale += 1; }
+    let scale = if requested_scale == 0 { max_scale } else { u32::from(requested_scale).clamp(1, max_scale) } as f32;
+    let gui_w = w.div_ceil(scale as u32);
+    let gui_h = h.div_ceil(scale as u32);
+    let x = ((gui_w.saturating_sub(182)) / 2) as f32 * scale;
+    let y = gui_h.saturating_sub(29) as f32 * scale;
+    let _ = draw_gui_sprite(out, "hud/experience_bar_background",
+        (x, y, x + 182.0 * scale, y + 5.0 * scale), Some((182, 5)), w, h);
+    let progress = experience.progress.clamp(0.0, 1.0);
+    let progress_width = (progress * 183.0) as u32;
+    if progress_width > 0 {
+        let _ = draw_gui_sprite(out, "hud/experience_bar_progress",
+            (x, y, x + progress_width as f32 * scale, y + 5.0 * scale),
+            Some((progress_width.min(182), 5)), w, h);
+    }
+    if experience.level > 0 {
+        let arg = experience.level.to_string();
+        let Some(label) = crate::lang::translate_with_args("gui.experience.level", &[arg]) else { return; };
+        let text_w = text_width(&label, scale);
+        let text_x = (gui_w as f32 * scale - text_w) / 2.0;
+        let text_y = gui_h.saturating_sub(35) as f32 * scale;
+        for (dx, dy) in [(scale, 0.0), (-scale, 0.0), (0.0, scale), (0.0, -scale)] {
+            push_text(out, text_x + dx, text_y + dy, &label, scale, [0.0, 0.0, 0.0, 1.0], w, h);
+        }
+        push_text(out, text_x, text_y, &label, scale, [0.50, 1.0, 0.13, 1.0], w, h);
+    }
+}
+
 
 // ── E68: inventory + container window drawing ──────────────────────────────
 
@@ -1077,6 +1137,56 @@ fn draw_item(out:&mut(Vec<HudVertex>,Vec<u32>),rect:(f32,f32,f32,f32),stack:&cra
         let(uv0,uv1)=icons.uv(*sprite);
         let color=[((argb>>16)&255)as f32/255.0,((argb>>8)&255)as f32/255.0,(argb&255)as f32/255.0,(argb>>24)as f32/255.0];
         push_textured_quad(out,rect.0,rect.1,rect.2,rect.3,color,w,h,uv0,uv1);
+    }
+}
+
+fn draw_gui_sprite(out: &mut (Vec<HudVertex>, Vec<u32>), key: &str,
+                   dest: (f32, f32, f32, f32), crop: Option<(u32, u32)>, w: u32, h: u32) -> bool {
+    let crop = crop.map(|(width, height)| (0, 0, width, height));
+    draw_gui_sprite_crop(out, key, dest, crop, w, h)
+}
+
+fn draw_gui_sprite_crop(out: &mut (Vec<HudVertex>, Vec<u32>), key: &str,
+                        dest: (f32, f32, f32, f32),
+                        crop: Option<(u32, u32, u32, u32)>, w: u32, h: u32) -> bool {
+    let icons = super::item_icons::global();
+    let Some(mut sprite) = icons.gui_sprite(key) else { return false };
+    if let Some((crop_x, crop_y, crop_w, crop_h)) = crop {
+        if crop_w == 0 || crop_h == 0 || crop_x.checked_add(crop_w).is_none_or(|right| right > sprite.width)
+            || crop_y.checked_add(crop_h).is_none_or(|bottom| bottom > sprite.height) { return false; }
+        sprite.x += crop_x;
+        sprite.y += crop_y;
+        sprite.width = crop_w;
+        sprite.height = crop_h;
+    }
+    let (uv0, uv1) = icons.uv(sprite);
+    push_textured_quad(out, dest.0, dest.1, dest.2, dest.3, [1.0; 4], w, h, uv0, uv1);
+    true
+}
+
+fn draw_window_stack(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32, f32),
+                     stack: Option<&crate::inventory::Stack>, hover: bool, scale: f32,
+                     registry: &component_core::registry_context::RegistryContext,
+                     tick: u64, w: u32, h: u32) {
+    if let Some(stack) = stack.filter(|stack| stack.count > 0) {
+        let icon = (rect.0 + scale, rect.1 + scale, rect.2 - scale, rect.3 - scale);
+        draw_item(out, icon, stack, registry, tick, w, h);
+        draw_durability_bar(out, icon, stack, w, h);
+        if stack.count > 1 {
+            let label = stack.count.to_string();
+            let text_scale = scale;
+            let tw = text_width(&label, text_scale);
+            push_text(out, rect.2 - tw - scale, rect.3 - 8.0 * scale, &label, text_scale,
+                      [1.0, 1.0, 1.0, 1.0], w, h);
+        }
+    }
+    if hover {
+        let edge = scale.max(1.0);
+        let color = [1.0, 1.0, 1.0, 0.85];
+        push_quad(out, rect.0, rect.1, rect.2, rect.1 + edge, color, w, h);
+        push_quad(out, rect.0, rect.3 - edge, rect.2, rect.3, color, w, h);
+        push_quad(out, rect.0, rect.1, rect.0 + edge, rect.3, color, w, h);
+        push_quad(out, rect.2 - edge, rect.1, rect.2, rect.3, color, w, h);
     }
 }
 
@@ -1180,9 +1290,57 @@ fn draw_window(
     let layout = crate::inventory::WindowLayout::for_menu(panel.menu_type, panel.container_slots, (w, h));
     let p = layout.panel;
     push_quad(out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.20], w, h);
-    push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
-    push_text(out, layout.title.x + 2.0, layout.title.y, &panel.title, 2.0,
-              [1.0, 1.0, 1.0, 0.96], w, h);
+    let native_core = matches!(panel.menu_type, 12 | 14);
+    if native_core {
+        let key = if panel.menu_type == 12 { "container/crafting_table" } else { "container/furnace" };
+        if !draw_gui_sprite(out, key, (p.x, p.y, p.x + p.w, p.y + p.h), Some((176, 166)), w, h) {
+            push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
+        }
+        let scale = p.w / 176.0;
+        let title_x = if panel.menu_type == 12 {
+            p.x + 29.0 * scale
+        } else {
+            p.x + (176.0 * scale - text_width(&panel.title, scale)) / 2.0
+        };
+        push_text(out, title_x, p.y + 6.0 * scale, &panel.title, scale,
+                  [0.25, 0.25, 0.25, 1.0], w, h);
+        push_text(out, p.x + 8.0 * scale, p.y + 72.0 * scale, "Inventory", scale,
+                  [0.25, 0.25, 0.25, 1.0], w, h);
+        if panel.menu_type == 14 {
+            if let (Some(lit_value), Some(duration_value)) = (panel.furnace_data[0], panel.furnace_data[1]) {
+                let lit = lit_value.max(0) as f32;
+                let duration = duration_value.max(0) as f32;
+                let lit_progress = (lit / if duration > 0.0 { duration } else { 200.0 }).clamp(0.0, 1.0);
+                if lit > 0.0 {
+                    let flame_height = ((lit_progress * 13.0).ceil() as u32 + 1).min(14);
+                    let flame_y = 14 - flame_height;
+                    let x = p.x + 56.0 * scale;
+                    let y = p.y + (36.0 + flame_y as f32) * scale;
+                    let _ = draw_gui_sprite_crop(out, "container/furnace/lit_progress",
+                        (x, y, x + 14.0 * scale, y + flame_height as f32 * scale),
+                        Some((0, flame_y, 14, flame_height)), w, h);
+                }
+            }
+            if let (Some(cooking_value), Some(total_value)) = (panel.furnace_data[2], panel.furnace_data[3]) {
+                let cooking = cooking_value.max(0) as f32;
+                let total = total_value.max(0) as f32;
+                let burn_width = if total > 0.0 && cooking > 0.0 {
+                    (cooking / total).clamp(0.0, 1.0).mul_add(24.0, 0.0).ceil() as u32
+                } else { 0 };
+                if burn_width > 0 {
+                    let x = p.x + 79.0 * scale;
+                    let y = p.y + 34.0 * scale;
+                    let _ = draw_gui_sprite(out, "container/furnace/burn_progress",
+                        (x, y, x + burn_width as f32 * scale, y + 16.0 * scale),
+                        Some((burn_width.min(24), 16)), w, h);
+                }
+            }
+        }
+    } else {
+        push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
+        push_text(out, layout.title.x + 2.0, layout.title.y, &panel.title, 2.0,
+                  [1.0, 1.0, 1.0, 0.96], w, h);
+    }
     if panel.menu_type == 24 {
         if let Some((previous, next)) = layout.recipe_buttons {
             for (rect, label) in [(previous, "PREV"), (next, "NEXT")] {
@@ -1202,19 +1360,25 @@ fn draw_window(
         }
     }
     let hover = layout.slot_at(cursor.0, cursor.1);
+    let scale = if native_core { p.w / 176.0 } else { 1.0 };
     for (slot, r) in &layout.slots {
         let stack = panel.slots.get(*slot as usize).and_then(Option::as_ref);
-        draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
-                  [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), registry, w, h, tick);
+        if native_core {
+            draw_window_stack(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
+                              hover == Some(*slot), scale, registry, tick, w, h);
+        } else {
+            draw_slot(out, (r.x, r.y, r.x + r.w, r.y + r.h), stack,
+                      [0.07, 0.07, 0.08, 0.85], hover == Some(*slot), registry, w, h, tick);
+        }
         // Separator row between the container grid and the player inventory.
-        if *slot as usize == panel.container_slots - 1 {
+        if !native_core && *slot as usize == panel.container_slots - 1 {
             push_quad(out, p.x + 10.0, r.y + r.h + 5.0, p.x + p.w - 10.0, r.y + r.h + 7.0,
                       [0.35, 0.35, 0.38, 0.9], w, h);
         }
     }
     if let Some(stack) = panel.carried.as_ref() {
         let count = stack.count;
-        let s = 32.0;
+        let s = if native_core { scale * 16.0 } else { 32.0 };
         let (cx, cy) = cursor;
         let icon = (cx-s/2.0,cy-s/2.0,cx+s/2.0,cy+s/2.0);
         draw_item(out,icon,stack,registry,tick,w,h);
@@ -1224,9 +1388,11 @@ fn draw_window(
                       1.5, [1.0, 1.0, 1.0, 0.98], w, h);
         }
     }
-    push_text(out, p.x + 10.0, p.y + p.h + 4.0,
-              "LEFT PICK  RIGHT ONE  SHIFT MOVE  ESC CLOSE", 1.5,
-              [0.85, 0.85, 0.9, 0.9], w, h);
+    if !native_core {
+        push_text(out, p.x + 10.0, p.y + p.h + 4.0,
+                  "LEFT PICK  RIGHT ONE  SHIFT MOVE  ESC CLOSE", 1.5,
+                  [0.85, 0.85, 0.9, 0.9], w, h);
+    }
 }
 
 #[cfg(test)]
@@ -1240,12 +1406,18 @@ mod tests {
         assert_eq!(at_1024.grid_slot(0).w, 54.0);
         assert_eq!(at_1024.grid_slot(8).x - at_1024.grid_slot(7).x, 54.0);
         assert_eq!(at_1024.grid_slot(9).y - at_1024.grid_slot(0).y, 54.0);
-        assert_eq!(at_1024.hotbar_slot(0).y, 547.5);
+        assert_eq!(at_1024.panel, CreativeRect { x: 219.0, y: 180.0, w: 585.0, h: 408.0 });
+        assert_eq!(at_1024.grid_slot(0), CreativeRect { x: 243.0, y: 231.0, w: 54.0, h: 54.0 });
+        assert_eq!((at_1024.grid_slot(0).x + 3.0, at_1024.grid_slot(0).y + 3.0), (246.0, 234.0));
+        assert_eq!(at_1024.search_field, CreativeRect { x: 465.0, y: 198.0, w: 240.0, h: 27.0 });
+        assert_eq!(at_1024.hotbar_slot(0), CreativeRect { x: 243.0, y: 513.0, w: 54.0, h: 54.0 });
+        assert_eq!((at_1024.hotbar_slot(0).x + 3.0, at_1024.hotbar_slot(0).y + 3.0), (246.0, 516.0));
 
         let at_854 = CreativeLayout::for_viewport(854, 480, 0);
         assert_eq!(at_854.scale, 2);
         assert_eq!(at_854.grid_slot(0).w, 36.0);
         assert_eq!(at_854.hotbar_slot(0).w, 36.0);
+        assert_eq!(at_854.panel, CreativeRect { x: 232.0, y: 104.0, w: 390.0, h: 272.0 });
     }
 
     #[test]
@@ -1255,9 +1427,14 @@ mod tests {
         let last_left = layout.tab_rect("TOP", 6, false);
         let last_right = layout.tab_rect("TOP", 6, true);
         let bottom = layout.tab_rect("BOTTOM", 0, false);
-        assert!((last_left.x - first.x - 6.0 * 28.0 * 3.0).abs() < 0.01);
-        assert!((last_right.x - (layout.panel.x + layout.panel.w - 26.0 * 3.0)).abs() < 0.01);
+        assert!((last_left.x - first.x - 6.0 * 27.0 * 3.0).abs() < 0.01);
+        assert!((last_right.x - (layout.panel.x + 169.0 * 3.0)).abs() < 0.01);
         assert_eq!(bottom.y, layout.panel.y + layout.panel.h);
+        assert_eq!(layout.tab_art_rect("TOP", 0, false).y, layout.panel.y - 28.0 * 3.0);
+        assert_eq!(layout.tab_hover_rect("TOP", 0, false).x, first.x + 6.0);
+        assert_eq!(first.w, 78.0);
+        assert_eq!(first.h, 96.0);
+        assert_eq!(layout.tab_hover_rect("TOP", 0, false).w, 69.0);
     }
 
     /// Evidence pin: WGSL compiles to SPIR-V (CPU, no device needed).
@@ -1472,12 +1649,9 @@ fn build_creative_inventory(width: u32, height: u32, state: &HudState) -> (Vec<H
     let screen = (width as f32, height as f32);
     push_quad(&mut out, 0.0, 0.0, screen.0, screen.1, [0.0, 0.0, 0.0, 0.58], width, height);
     let panel = layout.panel;
-    push_quad(&mut out, panel.x - s, panel.y - s, panel.x + panel.w + s, panel.y + panel.h + s,
-              [0.08, 0.08, 0.09, 1.0], width, height);
-    push_quad(&mut out, panel.x, panel.y, panel.x + panel.w, panel.y + panel.h,
-              [0.77, 0.77, 0.77, 1.0], width, height);
-
     let Ok(catalog) = crate::creative_catalog::official() else {
+        push_quad(&mut out, panel.x, panel.y, panel.x + panel.w, panel.y + panel.h,
+                  [0.77, 0.77, 0.77, 1.0], width, height);
         push_text(&mut out, panel.x + 8.0 * s, panel.y + 24.0 * s,
                   "CREATIVE CATALOG UNAVAILABLE", s, [0.55, 0.05, 0.05, 1.0], width, height);
         return out;
@@ -1485,41 +1659,49 @@ fn build_creative_inventory(width: u32, height: u32, state: &HudState) -> (Vec<H
     let tab = catalog.all_tabs.iter().find(|tab| tab.key == state.creative.selected_tab)
         .or_else(|| catalog.all_tabs.iter().find(|tab| tab.key == "minecraft:search"));
     let Some(tab) = tab else { return out };
-    let hovered_tab = catalog.visible_tabs.iter().filter_map(|&index| catalog.all_tabs.get(index))
-        .find(|candidate| layout.tab_rect(&candidate.row, candidate.column, candidate.aligned_right)
-            .contains(state.cursor.0, state.cursor.1));
 
+    // Vanilla extracts every unselected tab before the panel background, then
+    // draws only the selected tab again over the panel's overlapping edge.
     for &index in &catalog.visible_tabs {
         let Some(candidate) = catalog.all_tabs.get(index) else { continue };
-        let rect = layout.tab_rect(&candidate.row, candidate.column, candidate.aligned_right);
-        let selected = candidate.key == tab.key;
-        let hovered = rect.contains(state.cursor.0, state.cursor.1);
-        let base = if selected { [0.77, 0.77, 0.77, 1.0] }
-                   else if hovered { [0.84, 0.84, 0.84, 1.0] }
-                   else { [0.62, 0.62, 0.62, 1.0] };
-        push_quad(&mut out, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, base, width, height);
-        let ix = rect.x + 5.0 * s;
-        let iy = rect.y + 5.0 * s;
-        draw_catalog_icon(&mut out, (ix, iy, ix + 16.0 * s, iy + 16.0 * s), &candidate.icon,
-                          &state.registry_context, state.animation_tick, width, height);
+        if candidate.key != tab.key {
+            draw_creative_tab_button(&mut out, &layout, candidate, false, state, width, height);
+        }
+    }
+    let panel_key = match state.creative.selected_tab.as_str() {
+        "minecraft:inventory" => "container/creative_inventory/tab_inventory",
+        "minecraft:search" => "container/creative_inventory/tab_item_search",
+        _ => "container/creative_inventory/tab_items",
+    };
+    if !draw_gui_sprite(&mut out, panel_key,
+        (panel.x, panel.y, panel.x + panel.w, panel.y + panel.h), Some((195, 136)), width, height)
+    {
+        // Explicit resource-missing fallback. Normal 26.3 GUI assets are supplied
+        // by the verified runtime GUI atlas; this branch remains diagnostic.
+        push_quad(&mut out, panel.x - s, panel.y - s, panel.x + panel.w + s, panel.y + panel.h + s,
+                  [0.08, 0.08, 0.09, 1.0], width, height);
+        push_quad(&mut out, panel.x, panel.y, panel.x + panel.w, panel.y + panel.h,
+                  [0.77, 0.77, 0.77, 1.0], width, height);
     }
 
-    if tab.key == "minecraft:search" {
-        push_text(&mut out, panel.x + 8.0 * s, panel.y + 3.2 * s, "Search Items", s,
+    let hovered_tab = catalog.visible_tabs.iter().filter_map(|&index| catalog.all_tabs.get(index))
+        .find(|candidate| layout.tab_hover_rect(&candidate.row, candidate.column, candidate.aligned_right)
+            .contains(state.cursor.0, state.cursor.1));
+    draw_creative_tab_button(&mut out, &layout, tab, true, state, width, height);
+
+    if tab.show_title {
+        push_text(&mut out, panel.x + 8.0 * s, panel.y + 6.0 * s, &tab.display_name, s,
                   [0.20, 0.20, 0.20, 1.0], width, height);
+    }
+    if tab.key == "minecraft:search" {
         let search = layout.search_field;
-        push_quad(&mut out, search.x - s, search.y - s,
-                  search.x + search.w + s, search.y + search.h + s,
-                  if state.creative.search_focused { [0.17, 0.17, 0.17, 1.0] } else { [0.32, 0.32, 0.32, 1.0] }, width, height);
-        push_quad(&mut out, search.x, search.y, search.x + search.w, search.y + search.h,
-                  [0.52, 0.52, 0.52, 1.0], width, height);
         let text = if state.creative.search.is_empty() { "" } else { &state.creative.search };
-        push_text(&mut out, search.x + 2.0 * s, search.y + 2.0 * s, text, s,
-                  [0.10, 0.10, 0.10, 1.0], width, height);
-        if state.creative.search_focused && state.creative.search.len() % 2 == 0 {
-            let caret_x = search.x + (2.0 + text_width(text, s)) .min(search.w - 2.0 * s);
-            push_quad(&mut out, caret_x, search.y + 2.0 * s, caret_x + s, search.y + search.h - 2.0 * s,
-                      [0.12, 0.12, 0.12, 1.0], width, height);
+        push_text(&mut out, search.x, search.y, text, s,
+                  [1.0, 1.0, 1.0, 1.0], width, height);
+        if state.creative.search_focused && state.animation_tick % 20 < 10 {
+            let caret_x = search.x + text_width(text, s).min(search.w - s);
+            push_quad(&mut out, caret_x, search.y + s, caret_x + s, search.y + search.h,
+                      [1.0, 1.0, 1.0, 1.0], width, height);
         }
     }
 
@@ -1545,11 +1727,18 @@ fn build_creative_inventory(width: u32, height: u32, state: &HudState) -> (Vec<H
         draw_creative_hotbar(&mut out, width, height, &layout, state);
         if let Some(index) = hovered_grid {
             if let Some(entry) = entries.get(first + index) {
-                let mut lines = vec![entry.display_name.as_str(), tab.display_name.as_str()];
-                if !entry.unsupported_component_ids.is_empty() {
-                    lines.push("Unavailable: unsupported component data");
+                let mut lines = vec![entry.display_name.clone()];
+                for source_key in entry.search_tab_keys.iter().filter(|_| tab.key == "minecraft:search") {
+                    if source_key == "minecraft:search" { continue; }
+                    if let Some(source_tab) = catalog.all_tabs.iter().find(|candidate| candidate.key == *source_key) {
+                        lines.push(source_tab.display_name.clone());
+                    }
                 }
-                draw_creative_tooltip(&mut out, width, height, state.cursor, &lines, s);
+                if !entry.unsupported_component_ids.is_empty() {
+                    lines.push("Unavailable: unsupported component data".to_string());
+                }
+                let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                draw_creative_tooltip(&mut out, width, height, state.cursor, &line_refs, s);
             }
         }
     }
@@ -1582,6 +1771,28 @@ fn build_creative_inventory(width: u32, height: u32, state: &HudState) -> (Vec<H
         }
     }
     out
+}
+
+fn draw_creative_tab_button(out: &mut (Vec<HudVertex>, Vec<u32>), layout: &CreativeLayout,
+                            tab: &crate::creative_catalog::CreativeTab, selected: bool,
+                            state: &HudState, w: u32, h: u32) {
+    let rect = layout.tab_art_rect(&tab.row, tab.column, tab.aligned_right);
+    let row = tab.row.to_ascii_lowercase();
+    let state_key = if selected { "selected" } else { "unselected" };
+    let key = format!("container/creative_inventory/tab_{row}_{state_key}_{}", tab.column + 1);
+    let hovered = layout.tab_hover_rect(&tab.row, tab.column, tab.aligned_right)
+        .contains(state.cursor.0, state.cursor.1);
+    if !draw_gui_sprite(out, &key, (rect.x, rect.y, rect.x + rect.w, rect.y + rect.h), None, w, h) {
+        let shade = if selected { [0.77, 0.77, 0.77, 1.0] }
+                    else if hovered { [0.84, 0.84, 0.84, 1.0] }
+                    else { [0.62, 0.62, 0.62, 1.0] };
+        push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, shade, w, h);
+    }
+    let scale = layout.scale as f32;
+    let icon_x = rect.x + 5.0 * scale;
+    let icon_y = rect.y + if tab.row.eq_ignore_ascii_case("top") { 9.0 } else { 7.0 } * scale;
+    draw_catalog_icon(out, (icon_x, icon_y, icon_x + 16.0 * scale, icon_y + 16.0 * scale),
+                      &tab.icon, &state.registry_context, state.animation_tick, w, h);
 }
 
 fn draw_creative_hotbar(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
@@ -1643,16 +1854,12 @@ fn draw_scaled_stack_slot(out: &mut (Vec<HudVertex>, Vec<u32>), rect: CreativeRe
 
 fn draw_slot_bevel(out: &mut (Vec<HudVertex>, Vec<u32>), rect: CreativeRect,
                    highlight: bool, scale: f32, w: u32, h: u32) {
+    if !highlight { return; }
     let border = scale.max(1.0);
-    push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, [0.52, 0.52, 0.52, 1.0], w, h);
-    push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + border, [0.78, 0.78, 0.78, 1.0], w, h);
-    push_quad(out, rect.x, rect.y, rect.x + border, rect.y + rect.h, [0.78, 0.78, 0.78, 1.0], w, h);
-    push_quad(out, rect.x, rect.y + rect.h - border, rect.x + rect.w, rect.y + rect.h, [0.20, 0.20, 0.20, 1.0], w, h);
-    push_quad(out, rect.x + rect.w - border, rect.y, rect.x + rect.w, rect.y + rect.h, [0.20, 0.20, 0.20, 1.0], w, h);
-    if highlight {
-        push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + border, [1.0, 1.0, 1.0, 1.0], w, h);
-        push_quad(out, rect.x, rect.y, rect.x + border, rect.y + rect.h, [1.0, 1.0, 1.0, 1.0], w, h);
-    }
+    push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + border, [1.0, 1.0, 1.0, 0.75], w, h);
+    push_quad(out, rect.x, rect.y, rect.x + border, rect.y + rect.h, [1.0, 1.0, 1.0, 0.75], w, h);
+    push_quad(out, rect.x, rect.y + rect.h - border, rect.x + rect.w, rect.y + rect.h, [1.0, 1.0, 1.0, 0.75], w, h);
+    push_quad(out, rect.x + rect.w - border, rect.y, rect.x + rect.w, rect.y + rect.h, [1.0, 1.0, 1.0, 0.75], w, h);
 }
 
 fn draw_catalog_icon(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32, f32),
@@ -1675,13 +1882,16 @@ fn draw_catalog_icon(out: &mut (Vec<HudVertex>, Vec<u32>), rect: (f32, f32, f32,
 fn draw_creative_scrollbar(out: &mut (Vec<HudVertex>, Vec<u32>), layout: &CreativeLayout,
                            scroll: usize, max_scroll: usize, w: u32, h: u32) {
     let track = layout.scrollbar;
-    push_quad(out, track.x, track.y, track.x + track.w, track.y + track.h,
-              [0.72, 0.72, 0.72, 1.0], w, h);
-    let thumb_h = if max_scroll == 0 { track.h } else { (track.h * 5.0 / (max_scroll + 5) as f32).max(10.0) };
+    let scale = layout.scale as f32;
+    let thumb_h = 15.0 * scale;
     let range = (track.h - thumb_h).max(0.0);
     let thumb_y = track.y + if max_scroll == 0 { 0.0 } else { range * scroll as f32 / max_scroll as f32 };
-    push_quad(out, track.x + 2.0, thumb_y + 2.0, track.x + track.w - 2.0,
-              thumb_y + thumb_h - 2.0, [0.42, 0.42, 0.42, 1.0], w, h);
+    let key = if max_scroll == 0 { "container/creative_inventory/scroller_disabled" }
+              else { "container/creative_inventory/scroller" };
+    if !draw_gui_sprite(out, key, (track.x, thumb_y, track.x + track.w, thumb_y + thumb_h), None, w, h) {
+        push_quad(out, track.x + 2.0, thumb_y + 2.0, track.x + track.w - 2.0,
+                  thumb_y + thumb_h - 2.0, [0.42, 0.42, 0.42, 1.0], w, h);
+    }
 }
 
 fn draw_creative_tooltip(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
@@ -1694,7 +1904,7 @@ fn draw_creative_tooltip(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
     let y = (cursor.1 + 12.0 * scale).min((h as f32 - box_h - 2.0).max(2.0));
     push_quad(out, x, y, x + box_w, y + box_h, [0.05, 0.02, 0.12, 0.98], w, h);
     for (index, line) in lines.iter().enumerate() {
-        let color = if index == 0 { [1.0, 1.0, 1.0, 1.0] } else { [0.55, 0.55, 1.0, 1.0] };
+        let color = if index == 0 { [1.0, 1.0, 1.0, 1.0] } else { [1.0 / 3.0, 1.0 / 3.0, 1.0, 1.0] };
         push_text(out, x + 4.0 * scale, y + 2.0 * scale + index as f32 * 10.0 * scale,
                   line, scale, color, w, h);
     }

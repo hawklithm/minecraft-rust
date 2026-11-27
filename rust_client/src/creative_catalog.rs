@@ -69,6 +69,9 @@ pub struct CreativeStack {
     pub unsupported_component_ids: Vec<u32>,
     /// English display label from the bundled language table, or stable item key fallback.
     pub display_name: String,
+    /// Native tabs whose `getSearchTabDisplayItems()` contains this item and
+    /// component identity. Count is ignored by the official identity check.
+    pub search_tab_keys: Vec<String>,
     /// Lowercase identifiers, official English label and component strings for local filtering.
     pub search_terms: Vec<String>,
 }
@@ -117,6 +120,7 @@ struct RawStack {
     item_id: u32,
     count: u32,
     display_name_key: String,
+    search_tab_keys: Vec<String>,
     search_terms: Vec<String>,
     unsupported_component_ids: Vec<u32>,
     stack_wire_base64: String,
@@ -160,7 +164,7 @@ impl CreativeCatalog {
 fn load_official() -> Result<CreativeCatalog, CatalogError> {
     let raw: RawCatalog = serde_json::from_slice(RESOURCE)
         .map_err(|error| CatalogError(format!("creative catalog JSON: {error}")))?;
-    if raw.schema_version != 1 || raw.source_version != "Minecraft Java 26.3 / protocol 777" {
+    if raw.schema_version != 2 || raw.source_version != "Minecraft Java 26.3 / protocol 777" {
         return Err(CatalogError(
             "creative catalog version/schema mismatch".into(),
         ));
@@ -329,6 +333,7 @@ fn decode_stack(
         decoded: wire_stack,
         unsupported_component_ids: raw.unsupported_component_ids,
         display_name,
+        search_tab_keys: raw.search_tab_keys,
         search_terms,
     })
 }
@@ -361,6 +366,21 @@ mod tests {
         );
         assert_eq!(catalog.item_registry_count, 1_658);
         assert_eq!(catalog.search_items("").len(), 2_000);
+        let door = catalog
+            .all_tabs
+            .iter()
+            .flat_map(|tab| tab.entries.iter())
+            .find(|entry| entry.item_key == "minecraft:spruce_door")
+            .expect("native spruce door display entry");
+        assert_eq!(door.display_name, "Spruce Door");
+        assert!(door.search_tab_keys.iter().any(|key| key == "minecraft:building_blocks"));
+        let chest = catalog
+            .all_tabs
+            .iter()
+            .flat_map(|tab| tab.entries.iter())
+            .find(|entry| entry.item_key == "minecraft:chest")
+            .expect("native chest display entry");
+        assert!(chest.search_tab_keys.iter().any(|key| key == "minecraft:functional_blocks"));
     }
 
     #[test]

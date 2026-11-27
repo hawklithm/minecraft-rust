@@ -24,6 +24,8 @@ pub const PLAYER_MENU_SLOTS: usize = 46;
 pub const PLAYER_HOTBAR_FIRST: usize = 36;
 /// HUD-only menu type for the local player inventory projection; never encoded on the wire.
 pub const LOCAL_PLAYER_MENU_TYPE: u32 = u32::MAX;
+/// Native 26.3 `MenuType` registry ids for AbstractFurnaceMenu implementations.
+pub const FURNACE_MENU_TYPES: [u32; 3] = [10, 14, 22]; // blast furnace, furnace, smoker
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -211,6 +213,9 @@ pub struct Window {
     /// StonecutterMenu.DataSlot(0), received in CB 20. `None` means no update
     /// has arrived for this menu yet; -1 is the server's explicit no-recipe state.
     pub selected_recipe: Option<i16>,
+    /// AbstractFurnaceMenu data slots: lit time, lit duration, cooking
+    /// progress, and total cooking time. Updates arrive independently.
+    pub furnace_data: [Option<i16>; 4],
 }
 
 impl Window {
@@ -223,7 +228,7 @@ impl Window {
             0..=5 => 9 * (self.menu_type as usize + 1),
             6 | 7 => 9,
             12 => 10, // Crafting: result + 3x3 grid
-            14 => 3,  // Furnace: input, fuel, result
+            10 | 14 | 22 => 3, // Blast furnace / furnace / smoker
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -233,6 +238,10 @@ impl Window {
 
     pub fn rows(&self) -> usize {
         self.container_slots().div_ceil(9)
+    }
+
+    pub fn is_furnace_menu(&self) -> bool {
+        FURNACE_MENU_TYPES.contains(&self.menu_type)
     }
 }
 
@@ -391,11 +400,20 @@ impl InventoryState {
         self.write_player_slot(menu_slot, stack);
     }
 
-    /// Apply CB 20 `container_set_data` to the currently open menu.
+    /// Apply `CB_CONTAINER_SET_DATA` to the currently open menu.
     pub fn apply_data(&mut self, container_id: u32, property: i16, value: i16) {
         if let Some(window) = self.window.as_mut() {
-            if window.container_id == container_id && window.menu_type == 24 && property == 0 {
+            if window.container_id != container_id {
+                return;
+            }
+            if window.menu_type == 24 && property == 0 {
                 window.selected_recipe = Some(value);
+            } else if window.is_furnace_menu() {
+                if let Ok(index) = usize::try_from(property) {
+                    if let Some(slot) = window.furnace_data.get_mut(index) {
+                        *slot = Some(value);
+                    }
+                }
             }
         }
     }
@@ -411,7 +429,7 @@ impl InventoryState {
             0..=5 => 9 * (menu_type as usize + 1) + 36,
             6 | 7 => 9 + 36,
             12 => 10 + 36,
-            14 | 19 => 3 + 36,
+            10 | 14 | 19 | 22 => 3 + 36,
             16 => 5 + 36,
             24 => 2 + 36,
             _ => 36,
@@ -424,6 +442,7 @@ impl InventoryState {
             carried: None,
             state_id: 0,
             selected_recipe: None,
+            furnace_data: [None; 4],
         });
     }
 
@@ -443,6 +462,7 @@ impl InventoryState {
             carried: self.player_carried.clone(),
             state_id: self.player_state_id,
             selected_recipe: None,
+            furnace_data: [None; 4],
         });
     }
 
@@ -547,14 +567,11 @@ pub fn decode_set_player_inventory_checked(payload: &[u8]) -> Result<(usize, Opt
 
 /// CB 20 body → (container_id, property, value).
 pub fn decode_set_data(payload: &[u8]) -> Option<(u32, i16, i16)> {
-    let mut off = 0usize;
-    let container_id = p::read_varint(payload, &mut off);
-    let property_end = off.checked_add(2)?;
-    let property = i16::from_be_bytes(payload.get(off..property_end)?.try_into().ok()?);
-    off = property_end;
-    let value_end = off.checked_add(2)?;
-    let value = i16::from_be_bytes(payload.get(off..value_end)?.try_into().ok()?);
-    if value_end != payload.len() {
+    let mut cursor = component_core::Cursor::new(payload, 0);
+    let container_id = cursor.varint().ok()?;
+    let property = cursor.i16().ok()?;
+    let value = cursor.i16().ok()?;
+    if cursor.pos != payload.len() {
         return None;
     }
     Some((container_id, property, value))
@@ -823,7 +840,7 @@ impl WindowLayout {
                     }
                 }
             }
-            14 => {
+            10 | 14 | 22 => {
                 add(0, 56.0, 17.0);
                 add(1, 56.0, 53.0);
                 add(2, 116.0, 35.0);
@@ -858,7 +875,12 @@ impl WindowLayout {
         for k in 0..9usize {
             add(container + 27 + k, player_x + k as f32 * 18.0, player_top + 58.0);
         }
-        let mut layout = Self::from_vanilla_positions(positions, screen);
+        let native_background = matches!(menu_type, 10 | 12 | 14 | 22);
+        let mut layout = if native_background {
+            Self::from_native_176x166(positions, screen)
+        } else {
+            Self::from_vanilla_positions(positions, screen)
+        };
         if menu_type == 24 {
             let scale = WINDOW_SLOT_PX / 18.0;
             let origin_x = layout.panel.x + 10.0 - 8.0 * scale;
@@ -907,6 +929,59 @@ impl WindowLayout {
             panel,
             slots,
             title: Rect { x: panel.x + pad, y: panel.y + pad, w: content_w, h: title_h },
+            recipe_buttons: None,
+        }
+    }
+
+    /// Crafting and furnace-family screens use the native 176x166 container
+    /// background. Their 18-unit slot pitch follows the same integer GUI scale
+    /// as the creative screen, keeping drawing and hit testing aligned.
+    fn from_native_176x166(positions: Vec<(i16, f32, f32)>, screen: (u32, u32)) -> Self {
+        let mut scale = 1u32;
+        while screen.0 / (scale + 1) >= 320 && screen.1 / (scale + 1) >= 240 {
+            scale += 1;
+        }
+        let s = scale as f32;
+        // Native Window uses ceil-scaled dimensions, then integer division for
+        // AbstractContainerScreen.leftPos/topPos. Project that logical origin
+        // back to device pixels so odd viewport remainders match vanilla.
+        let logical_w = screen.0.div_ceil(scale);
+        let logical_h = screen.1.div_ceil(scale);
+        let left = logical_w.saturating_sub(176) / 2;
+        let top = logical_h.saturating_sub(166) / 2;
+        let panel = Rect {
+            x: left as f32 * s,
+            y: top as f32 * s,
+            w: 176.0 * s,
+            h: 166.0 * s,
+        };
+        let slots = positions
+            .into_iter()
+            .map(|(slot, x, y)| {
+                (
+                    slot,
+                    Rect {
+                        // Native Slot content begins at (x,y), while
+                        // AbstractContainerScreen.isHovering uses an 18x18
+                        // hitbox from (x-1,y-1). draw_window_stack insets this
+                        // rect by one logical pixel to recover item origin.
+                        x: panel.x + (x - 1.0) * s,
+                        y: panel.y + (y - 1.0) * s,
+                        w: 18.0 * s,
+                        h: 18.0 * s,
+                    },
+                )
+            })
+            .collect();
+        WindowLayout {
+            panel,
+            slots,
+            title: Rect {
+                x: panel.x + 8.0 * s,
+                y: panel.y + 6.0 * s,
+                w: 160.0 * s,
+                h: 10.0 * s,
+            },
             recipe_buttons: None,
         }
     }
@@ -1361,27 +1436,42 @@ mod tests {
     fn crafting_and_furnace_use_vanilla_slot_geometry_and_indices() {
         let crafting = WindowLayout::for_menu(12, 10, (1280, 720));
         assert_eq!(crafting.slots.len(), 46);
+        assert_eq!((crafting.panel.w, crafting.panel.h), (176.0 * 3.0, 166.0 * 3.0));
+        assert!((crafting.panel.x + crafting.panel.w / 2.0 - 639.0).abs() < 0.01);
+        assert!((crafting.panel.y + crafting.panel.h / 2.0 - 360.0).abs() < 0.01);
         let at = |layout: &WindowLayout, slot| layout.slots.iter().find(|(s, _)| *s == slot).unwrap().1;
         let result = at(&crafting, 0);
         let input00 = at(&crafting, 1);
         let input10 = at(&crafting, 2);
         let input01 = at(&crafting, 4);
-        assert!((result.x - input00.x - (94.0 * WINDOW_SLOT_PX / 18.0)).abs() < 0.01);
-        assert!((input10.x - input00.x - WINDOW_SLOT_PX).abs() < 0.01);
-        assert!((input01.y - input00.y - WINDOW_SLOT_PX).abs() < 0.01);
+        let scale = 3.0;
+        assert!((result.x + scale - crafting.panel.x - 124.0 * scale).abs() < 0.01);
+        assert!((input00.x + scale - crafting.panel.x - 30.0 * scale).abs() < 0.01);
+        assert!((input00.y + scale - crafting.panel.y - 17.0 * scale).abs() < 0.01);
+        assert!((result.x - input00.x - (94.0 * scale)).abs() < 0.01);
+        assert!((input10.x - input00.x - 18.0 * scale).abs() < 0.01);
+        assert!((input01.y - input00.y - 18.0 * scale).abs() < 0.01);
+        assert_eq!(input00.w, 18.0 * scale);
 
         let furnace = WindowLayout::for_menu(14, 3, (1280, 720));
         let input = at(&furnace, 0);
         let fuel = at(&furnace, 1);
         let output = at(&furnace, 2);
-        assert!((fuel.y - input.y - 2.0 * WINDOW_SLOT_PX).abs() < 0.01);
-        assert!((output.x - input.x - (60.0 * WINDOW_SLOT_PX / 18.0)).abs() < 0.01);
+        assert!((input.x + scale - furnace.panel.x - 56.0 * scale).abs() < 0.01);
+        assert!((input.y + scale - furnace.panel.y - 17.0 * scale).abs() < 0.01);
+        assert!((fuel.y - input.y - 36.0 * scale).abs() < 0.01);
+        assert!((output.x - input.x - (60.0 * scale)).abs() < 0.01);
+        assert_eq!(output.w, 18.0 * scale);
+
+        let at_1024 = WindowLayout::for_menu(14, 3, (1024, 768));
+        assert_eq!(at_1024.slots[0].1.w, 54.0, "native effective GUI scale is 3");
+        assert_eq!((at_1024.panel.x, at_1024.panel.y), (249.0, 135.0));
     }
 
     #[test]
     fn vanilla_menu_layouts_hit_test_every_server_slot() {
         for screen in [(1280, 720), (854, 480)] {
-            for (menu_type, container) in [(2, 27), (12, 10), (14, 3), (16, 5), (19, 3), (24, 2)] {
+            for (menu_type, container) in [(2, 27), (10, 3), (12, 10), (14, 3), (16, 5), (19, 3), (22, 3), (24, 2)] {
                 let layout = WindowLayout::for_menu(menu_type, container, screen);
                 assert_eq!(layout.slots.len(), container + 36, "menu type {menu_type}");
                 for (slot, rect) in &layout.slots {
@@ -1447,5 +1537,81 @@ mod e255_native_bar_tests {
         assert_eq!(results.len(),80);
         if let Some(path)=std::env::var_os("MC_E255_CLIENT_BAR_RESULTS") { std::fs::write(path,serde_json::to_vec_pretty(&results).unwrap()).unwrap(); }
         assert!(mismatches.is_empty(),"Native bar property mismatch: {mismatches:?}");
+    }
+}
+
+#[cfg(test)]
+mod furnace_data_tests {
+    use super::*;
+
+    fn set_data_payload(container_id: u32, property: i16, value: i16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, container_id);
+        payload.extend_from_slice(&property.to_be_bytes());
+        payload.extend_from_slice(&value.to_be_bytes());
+        payload
+    }
+
+    #[test]
+    fn set_data_decoder_is_bounded_and_requires_exact_packet_body() {
+        let payload = set_data_payload(300, 3, 200);
+        assert_eq!(decode_set_data(&payload), Some((300, 3, 200)));
+        assert_eq!(decode_set_data(&payload[..payload.len() - 1]), None, "truncated value");
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert_eq!(decode_set_data(&trailing), None, "trailing bytes");
+        assert_eq!(decode_set_data(&[0x80]), None, "truncated container VarInt");
+        assert_eq!(decode_set_data(&[0x80, 0x80, 0x80, 0x80, 0x10, 0, 0, 0, 0]), None,
+            "overflowing container VarInt");
+        assert_eq!(decode_set_data(&[0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0]), None,
+            "container VarInt longer than five bytes");
+    }
+
+    #[test]
+    fn abstract_furnace_properties_are_scoped_by_container_menu_and_index() {
+        for menu_type in FURNACE_MENU_TYPES {
+            let mut inv = InventoryState::default();
+            inv.open_window(300, menu_type, "Furnace family".into());
+            let window = inv.window.as_ref().unwrap();
+            assert!(window.is_furnace_menu());
+            assert_eq!(window.container_slots(), 3);
+            assert_eq!(window.slots.len(), 39);
+            assert_eq!(window.furnace_data, [None; 4]);
+
+            let mut expected = [None; 4];
+            for property in 0..4i16 {
+                inv.apply_data(299, property, 99);
+                assert_eq!(inv.window.as_ref().unwrap().furnace_data, expected, "wrong container preserves every prior property");
+                inv.apply_data(300, property, 20 + property);
+                expected[property as usize] = Some(20 + property);
+                assert_eq!(inv.window.as_ref().unwrap().furnace_data, expected);
+            }
+            let before = inv.window.as_ref().unwrap().furnace_data;
+            inv.apply_data(300, -1, 9);
+            inv.apply_data(300, 4, 9);
+            assert_eq!(inv.window.as_ref().unwrap().furnace_data, before, "out-of-range property");
+
+            let layout = WindowLayout::new(inv.window.as_ref().unwrap(), (1024, 768));
+            assert_eq!(layout.slots.len(), 39);
+            assert_eq!(layout.slots[0].0, 0);
+            assert_eq!(layout.slots[1].0, 1);
+            assert_eq!(layout.slots[2].0, 2);
+
+            inv.open_window(300, menu_type, "Reopened".into());
+            assert_eq!(inv.window.as_ref().unwrap().furnace_data, [None; 4], "new window starts clean");
+        }
+    }
+
+    #[test]
+    fn non_furnace_menu_ids_do_not_accept_furnace_data() {
+        for menu_type in [2, 8, 23, 24] {
+            let mut inv = InventoryState::default();
+            inv.open_window(7, menu_type, "Other".into());
+            inv.apply_data(7, 0, 12);
+            let window = inv.window.as_ref().unwrap();
+            assert!(!window.is_furnace_menu());
+            assert_eq!(window.furnace_data, [None; 4]);
+            assert_eq!(window.selected_recipe, if menu_type == 24 { Some(12) } else { None });
+        }
     }
 }

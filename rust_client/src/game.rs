@@ -85,6 +85,27 @@ pub struct NetSnapshot {
     pub on_ground: bool,
 }
 
+/// The authoritative values from 26.3 `ClientboundSetExperiencePacket`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExperienceState {
+    pub progress: f32,
+    pub level: i32,
+    pub total_experience: i32,
+}
+
+/// Decode the 26.3 `ClientboundSetExperiencePacket` body (packet ID removed).
+/// Native wire order is `[f32 progress][VarInt level][VarInt total XP]`.
+pub fn decode_set_experience(payload: &[u8]) -> Option<ExperienceState> {
+    let progress = f32::from_be_bytes(payload.get(..4)?.try_into().ok()?);
+    let mut cursor = component_core::Cursor::new(payload, 4);
+    let level = cursor.varint().ok()? as i32;
+    let total_experience = cursor.varint().ok()? as i32;
+    if cursor.pos != payload.len() {
+        return None;
+    }
+    Some(ExperienceState { progress, level, total_experience })
+}
+
 /// Position/rotation state the session publishes for the net thread
 /// (opaque: read through `snapshot`, written only by `GameSession`), plus the
 /// E68 serverbound outbox (hotbar selection / container clicks).
@@ -94,6 +115,8 @@ pub struct NetState {
     teleport_revision: u64,
     outbox: std::collections::VecDeque<(u32, Vec<u8>)>,
     pending_player_position: Option<crate::client::PlayerPosition>,
+    connection_generation: Option<u64>,
+    experience: Option<ExperienceState>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -153,11 +176,36 @@ impl Default for NetState {
             teleport_revision: 0,
             outbox: std::collections::VecDeque::new(),
             pending_player_position: None,
+            connection_generation: None,
+            experience: None,
         }
     }
 }
 
 impl NetState {
+    fn begin_connection_generation(&mut self, generation: u64) {
+        self.connection_generation = Some(generation);
+        self.experience = None;
+    }
+
+    fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
+        if self.connection_generation == Some(generation) {
+            self.experience = Some(experience);
+        }
+    }
+
+    fn clear_connection_generation(&mut self, generation: u64) {
+        if self.connection_generation == Some(generation) {
+            self.connection_generation = None;
+            self.experience = None;
+        }
+    }
+
+    /// Latest authoritative experience packet for the active connection.
+    pub fn experience(&self) -> Option<ExperienceState> {
+        self.experience
+    }
+
     /// The latest published snapshot, if any.
     pub fn snapshot(&self) -> Option<NetSnapshot> {
         self.snapshot
@@ -501,15 +549,25 @@ fn spawn_net_thread_inner(
     terminal: Option<NetTerminal>,
 ) -> std::thread::JoinHandle<()> {
     eprintln!("[connection:{generation}] net_thread_spawn stop={}", stop.load(Ordering::Acquire));
+    if let Ok(mut state) = net.lock() {
+        state.begin_connection_generation(generation);
+    }
     inventory.lock().unwrap().registry_context=live.registry_context();
     std::thread::spawn(move || {
-        struct NetThreadExit { generation: u64, stop: Arc<AtomicBool> }
+        struct NetThreadExit {
+            generation: u64,
+            stop: Arc<AtomicBool>,
+            net: Arc<Mutex<NetState>>,
+        }
         impl Drop for NetThreadExit {
             fn drop(&mut self) {
+                if let Ok(mut state) = self.net.lock() {
+                    state.clear_connection_generation(self.generation);
+                }
                 eprintln!("[connection:{}] net_thread_drop stop={}", self.generation, self.stop.load(Ordering::Acquire));
             }
         }
-        let _exit = NetThreadExit { generation, stop: stop.clone() };
+        let _exit = NetThreadExit { generation, stop: stop.clone(), net: net.clone() };
         let rt = runtime.unwrap_or_else(|| tokio::runtime::Runtime::new().expect("net thread runtime"));
         rt.block_on(async move {
             eprintln!("[connection:{generation}] net_loop_start");
@@ -611,6 +669,11 @@ fn spawn_net_thread_inner(
                             reporter.reset(snapshot);
                         }
                         GameEvent::Packet { id, payload } => match id {
+                            CB_SET_EXPERIENCE => {
+                                if let Some(experience) = decode_set_experience(&payload) {
+                                    net.lock().unwrap().update_experience(generation, experience);
+                                }
+                            }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
                                 chat.lock().unwrap().receive(id, &payload);
                             }
@@ -1110,5 +1173,61 @@ mod tests {
         assert!((eye[1] - 65.62).abs() < 1e-4, "eye height 1.62");
         assert_eq!(eye[2], 9.0);
         assert!(target[2] > eye[2], "yaw 0 looks +Z");
+    }
+}
+
+#[cfg(test)]
+mod experience_state_tests {
+    use super::*;
+
+    #[test]
+    fn set_experience_decodes_official_26_3_stream_samples() {
+        // Official STREAM_CODEC construction: progress=1/7,total=1,level=0.
+        let first = decode_set_experience(&[0x3e, 0x12, 0x49, 0x25, 0x00, 0x01]).unwrap();
+        assert_eq!(first.progress.to_bits(), (1.0f32 / 7.0).to_bits());
+        assert_eq!(first.level, 0);
+        assert_eq!(first.total_experience, 1);
+
+        // Distinct values prove the two VarInt fields are not swapped.
+        let second = decode_set_experience(&[0x3f, 0x00, 0x00, 0x00, 0x07, 0x7b]).unwrap();
+        assert_eq!(second.progress, 0.5);
+        assert_eq!(second.level, 7);
+        assert_eq!(second.total_experience, 123);
+    }
+
+    #[test]
+    fn set_experience_rejects_truncation_trailing_and_invalid_varints() {
+        assert_eq!(decode_set_experience(&[]), None);
+        assert_eq!(decode_set_experience(&[0; 5]), None, "missing total XP VarInt");
+        assert_eq!(decode_set_experience(&[0; 4]), None, "missing level and total XP");
+        assert_eq!(decode_set_experience(&[0; 4].into_iter().chain([0, 0, 0]).collect::<Vec<_>>()), None,
+            "trailing payload bytes are rejected");
+        assert_eq!(decode_set_experience(&[0, 0, 0, 0, 0x80]), None, "truncated VarInt");
+        assert_eq!(decode_set_experience(&[0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x10, 0]), None,
+            "overflowing fifth VarInt byte");
+        assert_eq!(decode_set_experience(&[0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0]), None,
+            "more than five VarInt bytes");
+    }
+
+    #[test]
+    fn experience_snapshot_is_generation_scoped_and_clears_on_disconnect() {
+        let first = ExperienceState { progress: 1.0 / 7.0, level: 0, total_experience: 1 };
+        let second = ExperienceState { progress: 0.5, level: 7, total_experience: 123 };
+        let mut state = NetState::default();
+        assert_eq!(state.experience(), None);
+
+        state.begin_connection_generation(3);
+        state.update_experience(3, first);
+        assert_eq!(state.experience(), Some(first));
+
+        state.begin_connection_generation(4);
+        assert_eq!(state.experience(), None, "new connection cannot reuse stale XP");
+        state.update_experience(3, first);
+        assert_eq!(state.experience(), None, "stale connection update is ignored");
+        state.update_experience(4, second);
+        state.clear_connection_generation(3);
+        assert_eq!(state.experience(), Some(second), "old connection cleanup cannot clear new XP");
+        state.clear_connection_generation(4);
+        assert_eq!(state.experience(), None, "disconnect clears authoritative XP");
     }
 }

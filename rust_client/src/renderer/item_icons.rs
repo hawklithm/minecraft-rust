@@ -134,6 +134,18 @@ pub struct ItemIcons {
     pub pixels: Vec<u8>,
     missing: IconRect,
     items: Vec<Entry>,
+    gui_sprites: std::collections::BTreeMap<String, IconRect>,
+}
+
+#[derive(Deserialize)]
+struct GuiManifest {
+    schema: u32,
+    side: u32,
+    pages: u32,
+    format: String,
+    pixel_bytes: usize,
+    pixels_crc32c: u32,
+    sprites: std::collections::BTreeMap<String, IconRect>,
 }
 
 /// A strict `MM-dd` value as produced by the native `minecraft:local_time`
@@ -292,7 +304,8 @@ impl ItemIcons {
                 _ => return Err(format!("item icon status invalid at {id}")),
             }
         }
-        Ok(Self { side: manifest.side, layers: manifest.pages, pixels, missing: manifest.missing, items: manifest.items })
+        Ok(Self { side: manifest.side, layers: manifest.pages, pixels, missing: manifest.missing, items: manifest.items,
+            gui_sprites: Default::default() })
     }
 
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -305,7 +318,55 @@ impl ItemIcons {
         };
         let metadata = read(&dir.join("item_icons.json"), MAX_MANIFEST_BYTES)?;
         let pixels = read(&dir.join("item_icons.rgba"), MAX_PIXEL_BYTES as u64)?;
-        Self::decode_for_keys(&metadata, pixels, &component_core::prototypes::ITEM_KEYS)
+        let mut icons = Self::decode_for_keys(&metadata, pixels, &component_core::prototypes::ITEM_KEYS)?;
+        let gui_metadata = dir.join("gui_sprites.json");
+        let gui_pixels = dir.join("gui_sprites.rgba");
+        if gui_metadata.exists() || gui_pixels.exists() {
+            icons.append_gui_atlas(&read(&gui_metadata, 1024 * 1024)?,
+                read(&gui_pixels, MAX_PIXEL_BYTES as u64)?)?;
+        }
+        Ok(icons)
+    }
+
+    /// Share the existing RGBA texture array without changing any item layers.
+    /// GUI resources have their own manifest and never become inventory items.
+    fn append_gui_atlas(&mut self, metadata: &[u8], pixels: Vec<u8>) -> Result<(), String> {
+        if metadata.len() > 1024 * 1024 || !self.gui_sprites.is_empty() {
+            return Err("invalid or repeated GUI atlas manifest".into());
+        }
+        let manifest: GuiManifest = serde_json::from_slice(metadata)
+            .map_err(|e| format!("GUI atlas manifest: {e}"))?;
+        let size = (manifest.side as usize).checked_mul(manifest.side as usize)
+            .and_then(|n| n.checked_mul(4)).ok_or("GUI atlas size overflow")?;
+        if manifest.schema != 1 || manifest.format != "RGBA8" || manifest.side != self.side
+            || manifest.pages != 1 || self.layers >= 8
+            || size != pixels.len() || size != manifest.pixel_bytes
+            || self.pixels.len().checked_add(size).is_none_or(|n| n > MAX_PIXEL_BYTES)
+            || component_core::hash_ops::crc32c(&pixels) != manifest.pixels_crc32c
+            || manifest.sprites.is_empty() || manifest.sprites.len() > 256
+        {
+            return Err("GUI atlas header or checksum invalid".into());
+        }
+        let mut sprites = manifest.sprites;
+        for (key, rect) in &mut sprites {
+            if key.is_empty() || key.len() > 160 || !key.bytes().all(|b| b.is_ascii_lowercase()
+                || b.is_ascii_digit() || matches!(b, b'/' | b'_' | b'-'))
+                || rect.layer != 0 || rect.width == 0 || rect.height == 0
+                || rect.x.checked_add(rect.width).is_none_or(|n| n > self.side)
+                || rect.y.checked_add(rect.height).is_none_or(|n| n > self.side)
+            {
+                return Err("GUI sprite outside atlas or invalid resource key".into());
+            }
+            rect.layer = self.layers;
+        }
+        self.pixels.extend_from_slice(&pixels);
+        self.layers += 1;
+        self.gui_sprites = sprites;
+        Ok(())
+    }
+
+    pub fn gui_sprite(&self, key: &str) -> Option<IconRect> {
+        self.gui_sprites.get(key).copied()
     }
 
     pub fn missing() -> Self {
@@ -313,7 +374,8 @@ impl ItemIcons {
         for y in 0..16 { for x in 0..16 {
             pixels.extend_from_slice(if (x / 8 + y / 8) % 2 == 0 { &[248, 0, 248, 255] } else { &[0, 0, 0, 255] });
         }}
-        Self { side: 16, layers: 1, pixels, missing: IconRect { x: 0, y: 0, width: 16, height: 16, layer: 0 }, items: Vec::new() }
+        Self { side: 16, layers: 1, pixels, missing: IconRect { x: 0, y: 0, width: 16, height: 16, layer: 0 }, items: Vec::new(),
+            gui_sprites: Default::default() }
     }
 
     pub fn icon(&self, item: u32) -> &[IconRect] {
@@ -467,6 +529,47 @@ mod tests {
     }
     fn decode(value:&serde_json::Value,pixels:Vec<u8>)->Result<ItemIcons,String>{
         ItemIcons::decode_for_keys(&serde_json::to_vec(value).unwrap(),pixels,&["minecraft:air","minecraft:paper"])
+    }
+    fn gui_fixture() -> (serde_json::Value, Vec<u8>) {
+        let pixels = vec![19; 4 * 4 * 4];
+        (serde_json::json!({"schema":1,"side":4,"pages":1,"format":"RGBA8",
+            "pixel_bytes":pixels.len(),"pixels_crc32c":component_core::hash_ops::crc32c(&pixels),
+            "sprites":{"container/furnace":{"x":1,"y":1,"width":2,"height":2,"layer":0}}}), pixels)
+    }
+    #[test]
+    fn gui_atlas_preserves_item_pixels_and_uses_separate_rgba_layer() {
+        let (metadata, original) = fixture();
+        let mut icons = decode(&metadata, original.clone()).unwrap();
+        let old_item = icons.icon(1).to_vec();
+        let (gui, pixels) = gui_fixture();
+        icons.append_gui_atlas(&serde_json::to_vec(&gui).unwrap(), pixels.clone()).unwrap();
+        assert_eq!(icons.layers, 2);
+        assert_eq!(&icons.pixels[..original.len()], original.as_slice());
+        assert_eq!(&icons.pixels[original.len()..], pixels.as_slice());
+        assert_eq!(icons.icon(1), old_item.as_slice());
+        let rect = icons.gui_sprite("container/furnace").unwrap();
+        assert_eq!(rect.layer, 1);
+        assert_eq!(icons.uv(rect), ([0.25,0.25,-2.0], [0.75,0.75,-2.0]));
+        assert!(icons.gui_sprite("container/unknown").is_none());
+        assert!(icons.append_gui_atlas(&serde_json::to_vec(&gui).unwrap(), pixels).is_err());
+    }
+    #[test]
+    fn corrupt_or_out_of_bounds_gui_atlas_never_mutates_items() {
+        for mode in 0..4 {
+            let (metadata, original) = fixture();
+            let mut icons = decode(&metadata, original.clone()).unwrap();
+            let (mut gui, mut pixels) = gui_fixture();
+            match mode {
+                0 => pixels[0] ^= 1,
+                1 => gui["sprites"]["container/furnace"]["x"] = u32::MAX.into(),
+                2 => gui["side"] = 8.into(),
+                _ => gui["sprites"]["container/furnace"]["layer"] = 1.into(),
+            }
+            assert!(icons.append_gui_atlas(&serde_json::to_vec(&gui).unwrap(), pixels).is_err());
+            assert_eq!(icons.pixels, original);
+            assert_eq!(icons.layers, 1);
+            assert!(icons.gui_sprite("container/furnace").is_none());
+        }
     }
     #[test]
     fn cache_rejects_corruption_and_wrong_registry_before_exposing_sprites(){
