@@ -1711,6 +1711,7 @@ impl PlayApp {
                 }
                 self.active_connection_generation = connection.generation;
                 self.session = connection.session; self.stop_net = connection.stop;
+                self.next_prediction_seq = 1;
                 self.net_terminal = Some(connection.terminal);
                 self.net_packets = connection.packets; self.chunks_streamed = connection.chunks;
                 self.net_thread = Some(connection.net_thread);
