@@ -1031,6 +1031,7 @@ struct PlayApp {
     last_server_container_id: Option<u32>,
     input_focused: Option<bool>,
     input_trace: bool,
+    address_trace: bool,
     debug_title: bool,
     last_tick: Instant,
     tick_accum_ms: f64,
@@ -1147,14 +1148,73 @@ fn is_ctrl_v(pressed: bool, control_held: bool, key: PhysicalKey) -> bool {
         && key == PhysicalKey::Code(KeyCode::KeyV)
 }
 
+fn address_trace_key(key: PhysicalKey) -> &'static str {
+    match key {
+        PhysicalKey::Code(KeyCode::ControlLeft) => "ControlLeft",
+        PhysicalKey::Code(KeyCode::ControlRight) => "ControlRight",
+        PhysicalKey::Code(KeyCode::Enter) => "Enter",
+        PhysicalKey::Code(KeyCode::NumpadEnter) => "NumpadEnter",
+        PhysicalKey::Code(KeyCode::KeyV) => "KeyV",
+        _ => "TextKey",
+    }
+}
+
+struct ClipboardRead {
+    text: Option<String>,
+    stage: &'static str,
+    win_error: Option<u32>,
+    utf16_units: usize,
+}
+
+fn address_field_char_count(screen: &crate::renderer::screens::ScreenManager) -> usize {
+    screen.text_value(1).map(|value| value.chars().count()).unwrap_or(0)
+}
+
+fn trace_address_input(
+    enabled: bool,
+    route: &str,
+    key: &str,
+    pressed: bool,
+    control_before: bool,
+    control_after: bool,
+    input_focused: Option<bool>,
+    app_state: crate::renderer::session_state::ApplicationState,
+    menu_page: u8,
+    menu_index: usize,
+    screen: &crate::renderer::screens::ScreenManager,
+    ctrl_v_recognized: bool,
+    focused_text_field: bool,
+    clipboard_stage: &str,
+    clipboard_error: Option<u32>,
+    clipboard_utf16_units: usize,
+    address_chars_before: usize,
+    address_chars_after: usize,
+) {
+    if !enabled { return; }
+    let focus_id = screen.focus();
+    let focus_kind = focus_id.and_then(|id| screen.widgets().iter().find(|widget| widget.id == id))
+        .map(|widget| match &widget.kind {
+            crate::renderer::screens::WidgetKind::TextField { .. } => "text_field",
+            crate::renderer::screens::WidgetKind::Button => "button",
+            crate::renderer::screens::WidgetKind::Slider { .. } => "slider",
+        }).unwrap_or("none");
+    eprintln!(
+        "[MC_ADDRESS_TRACE] route={route} key={key} pressed={pressed} control={control_before}->{control_after} window_focused={input_focused:?} app={app_state:?} menu_page={menu_page} menu_index={menu_index} focus_id={focus_id:?} focus_kind={focus_kind} ctrl_v={ctrl_v_recognized} focused_text_field={focused_text_field} clipboard_stage={clipboard_stage} clipboard_error={clipboard_error:?} clipboard_utf16_units={clipboard_utf16_units} address_chars={address_chars_before}->{address_chars_after}"
+    );
+}
+
 #[cfg(target_os = "windows")]
 struct ClipboardOpen;
 
 #[cfg(target_os = "windows")]
 impl ClipboardOpen {
-    fn open() -> Option<Self> {
+    fn open() -> Result<Self, u32> {
         use windows_sys::Win32::System::DataExchange::OpenClipboard;
-        (unsafe { OpenClipboard(std::ptr::null_mut()) } != 0).then_some(Self)
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            Ok(Self)
+        } else {
+            Err(unsafe { windows_sys::Win32::Foundation::GetLastError() })
+        }
     }
 }
 
@@ -1176,7 +1236,7 @@ impl Drop for ClipboardMemoryLock {
 }
 
 #[cfg(target_os = "windows")]
-fn read_clipboard_text() -> Option<String> {
+fn read_clipboard_text_diagnostic() -> ClipboardRead {
     use windows_sys::Win32::System::{
         DataExchange::GetClipboardData,
         Memory::{GlobalLock, GlobalSize},
@@ -1185,14 +1245,27 @@ fn read_clipboard_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
     const MAX_CLIPBOARD_UTF16_UNITS: usize = 16 * 1024;
 
-    let _clipboard = ClipboardOpen::open()?;
+    let _clipboard = match ClipboardOpen::open() {
+        Ok(clipboard) => clipboard,
+        Err(error) => return ClipboardRead { text: None, stage: "open", win_error: Some(error), utf16_units: 0 },
+    };
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-    if handle.is_null() { return None; }
+    if handle.is_null() {
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return ClipboardRead { text: None, stage: "handle", win_error: Some(error), utf16_units: 0 };
+    }
     let byte_len = unsafe { GlobalSize(handle) };
+    if byte_len == 0 {
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return ClipboardRead { text: None, stage: "size", win_error: Some(error), utf16_units: 0 };
+    }
     let units_len = (byte_len / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_UTF16_UNITS);
-    if units_len == 0 { return None; }
+    if units_len == 0 { return ClipboardRead { text: None, stage: "size", win_error: None, utf16_units: 0 }; }
     let locked = unsafe { GlobalLock(handle) }.cast::<u16>();
-    if locked.is_null() { return None; }
+    if locked.is_null() {
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return ClipboardRead { text: None, stage: "lock", win_error: Some(error), utf16_units: 0 };
+    }
     let _memory = ClipboardMemoryLock(handle);
     let units = unsafe { std::slice::from_raw_parts(locked, units_len) };
     let mut text_len = units.iter().position(|unit| *unit == 0).unwrap_or(units_len);
@@ -1201,11 +1274,26 @@ fn read_clipboard_text() -> Option<String> {
     {
         text_len -= 1;
     }
-    Some(String::from_utf16_lossy(&units[..text_len]))
+    ClipboardRead {
+        text: Some(String::from_utf16_lossy(&units[..text_len])),
+        stage: "success",
+        win_error: None,
+        utf16_units: text_len,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_clipboard_text() -> Option<String> {
+    read_clipboard_text_diagnostic().text
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_clipboard_text() -> Option<String> { None }
+fn read_clipboard_text_diagnostic() -> ClipboardRead {
+    ClipboardRead { text: None, stage: "unsupported", win_error: None, utf16_units: 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_clipboard_text() -> Option<String> { read_clipboard_text_diagnostic().text }
 
 fn container_click_action(button: winit::event::MouseButton, shift_held: bool) -> Option<(u32, i8)> {
     match button {
@@ -2768,6 +2856,7 @@ impl ApplicationHandler for PlayApp {
             }
             WindowEvent::Focused(false) => {
                 self.input_focused = Some(false);
+                let control_before = self.control_held;
                 trace_input(self.input_trace, "focus_changed", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("focused=false"));
@@ -2776,6 +2865,13 @@ impl ApplicationHandler for PlayApp {
                 clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
                 self.session.input.clear_keys();
                 self.control_held = false;
+                if self.address_trace && self.hud.paused && self.hud.menu_page == 2 {
+                    let count = address_field_char_count(&self.hud.screen_manager);
+                    trace_address_input(true, "focus", "Focused(false)", false, control_before,
+                        self.control_held, self.input_focused, self.app_state, self.hud.menu_page,
+                        self.hud.menu_index, &self.hud.screen_manager, false, false, "not_read",
+                        None, 0, count, count);
+                }
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                 if self.mouse_grabbed {
                     self.toggle_grab();
@@ -2783,6 +2879,13 @@ impl ApplicationHandler for PlayApp {
             }
             WindowEvent::Focused(true) => {
                 self.input_focused = Some(true);
+                if self.address_trace && self.hud.paused && self.hud.menu_page == 2 {
+                    let count = address_field_char_count(&self.hud.screen_manager);
+                    trace_address_input(true, "focus", "Focused(true)", false, self.control_held,
+                        self.control_held, self.input_focused, self.app_state, self.hud.menu_page,
+                        self.hud.menu_index, &self.hud.screen_manager, false, false, "not_read",
+                        None, 0, count, count);
+                }
                 trace_input(self.input_trace, "focus_changed", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("focused=true"));
@@ -2835,7 +2938,17 @@ impl ApplicationHandler for PlayApp {
                         self.invalidate_chat_suggestions();
                     }
                     winit::event::Ime::Commit(text) if self.hud.paused => {
+                        let trace_address = self.address_trace && self.hud.menu_page == 2;
+                        let before = address_field_char_count(&self.hud.screen_manager);
                         self.hud.screen_manager.insert_text(&text);
+                        if trace_address {
+                            let after = address_field_char_count(&self.hud.screen_manager);
+                            trace_address_input(true, "ime_commit", "ImeCommit", true,
+                                self.control_held, self.control_held, self.input_focused, self.app_state,
+                                self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                false, self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                                "not_read", None, 0, before, after);
+                        }
                     }
                     winit::event::Ime::Commit(text) if self.hud.creative.open && self.hud.creative.search_focused => {
                         self.hud.creative.append_search(&text);
@@ -2851,7 +2964,17 @@ impl ApplicationHandler for PlayApp {
                 self.hud.creative.append_search(&text);
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.paused => {
+                let trace_address = self.address_trace && self.hud.menu_page == 2;
+                let before = address_field_char_count(&self.hud.screen_manager);
                 self.hud.screen_manager.insert_text(&text);
+                if trace_address {
+                    let after = address_field_char_count(&self.hud.screen_manager);
+                    trace_address_input(true, "ime_commit", "ImeCommit", true,
+                        self.control_held, self.control_held, self.input_focused, self.app_state,
+                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                        false, self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                        "not_read", None, 0, before, after);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 trace_input(self.input_trace, "viewport_cursor_moved", self.mouse_grabbed, self.input_focused,
@@ -2901,6 +3024,15 @@ impl ApplicationHandler for PlayApp {
                                 }
                             } else if button == winit::event::MouseButton::Left {
                                 self.hud.screen_manager.pointer_down(self.cursor);
+                                if self.address_trace && self.hud.menu_page == 2 {
+                                    let count = address_field_char_count(&self.hud.screen_manager);
+                                    trace_address_input(true, "mouse_focus", "MouseLeft", true,
+                                        self.control_held, self.control_held, self.input_focused,
+                                        self.app_state, self.hud.menu_page, self.hud.menu_index,
+                                        &self.hud.screen_manager, false,
+                                        self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                                        "not_read", None, 0, count, count);
+                                }
                                 if self.hud.menu_page == 2 {
                                     match index {
                                         5 => self.connect_to_server_list_selection(),
@@ -2964,9 +3096,35 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                let control_before = self.control_held;
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::ControlLeft) | PhysicalKey::Code(KeyCode::ControlRight) => self.control_held = pressed,
                     _ => {}
+                }
+                let address_list_trace = self.address_trace && self.hud.paused && self.hud.menu_page == 2;
+                if address_list_trace && matches!(event.physical_key,
+                    PhysicalKey::Code(KeyCode::ControlLeft) | PhysicalKey::Code(KeyCode::ControlRight))
+                {
+                    let count = address_field_char_count(&self.hud.screen_manager);
+                    trace_address_input(true, "modifier", address_trace_key(event.physical_key), pressed,
+                        control_before, self.control_held, self.input_focused, self.app_state,
+                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                        false, false, "not_read", None, 0, count, count);
+                }
+                if address_list_trace && !pressed && matches!(event.physical_key,
+                    PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) | PhysicalKey::Code(KeyCode::KeyV))
+                {
+                    let count = address_field_char_count(&self.hud.screen_manager);
+                    let route = if matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                        "ctrl_v_candidate"
+                    } else {
+                        "enter_action"
+                    };
+                    trace_address_input(true, route, address_trace_key(event.physical_key), false,
+                        control_before, self.control_held, self.input_focused, self.app_state,
+                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                        false, self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                        "not_read", None, 0, count, count);
                 }
                 if self.hud.chat_open {
                     if pressed {
@@ -3073,6 +3231,12 @@ impl ApplicationHandler for PlayApp {
                         let count = widgets.len().max(1);
                         self.hud.screen_manager.set_widgets(widgets);
                         self.hud.screen_manager.set_focus(self.hud.menu_index);
+                        let address_key_route = match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => Some("enter_action"),
+                            PhysicalKey::Code(KeyCode::KeyV) if is_ctrl_v(pressed, self.control_held, event.physical_key) => Some("ctrl_v_candidate"),
+                            _ if event.text.is_some() => Some("event_text"),
+                            _ => None,
+                        };
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
                                 self.hud.screen_manager.focus_next(true);
@@ -3091,9 +3255,23 @@ impl ApplicationHandler for PlayApp {
                                 let focused_text_field = self.hud.screen_manager.focus()
                                     .is_some_and(|id| self.hud.screen_manager.text_value(id).is_some());
                                 if focused_text_field {
-                                    if let Some(text) = read_clipboard_text() {
+                                    let before = address_field_char_count(&self.hud.screen_manager);
+                                    let clipboard = read_clipboard_text_diagnostic();
+                                    if let Some(text) = clipboard.text {
                                         self.hud.screen_manager.insert_text(&text);
                                     }
+                                    let after = address_field_char_count(&self.hud.screen_manager);
+                                    trace_address_input(address_list_trace, "ctrl_v_candidate", address_trace_key(event.physical_key), pressed,
+                                        control_before, self.control_held, self.input_focused, self.app_state,
+                                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                        true, true, clipboard.stage, clipboard.win_error, clipboard.utf16_units,
+                                        before, after);
+                                } else {
+                                    let count = address_field_char_count(&self.hud.screen_manager);
+                                    trace_address_input(address_list_trace, "ctrl_v_candidate", address_trace_key(event.physical_key), pressed,
+                                        control_before, self.control_held, self.input_focused, self.app_state,
+                                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                        true, false, "skipped_no_text_field", None, 0, count, count);
                                 }
                             }
                             PhysicalKey::Code(KeyCode::Escape) => {
@@ -3119,6 +3297,7 @@ impl ApplicationHandler for PlayApp {
                                 adjust_option(&mut self.hud, steps);
                             }
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                                let address_chars_before = address_field_char_count(&self.hud.screen_manager);
                                 if self.hud.menu_page == 2 {
                                     let index = self.hud.menu_index;
                                     match index {
@@ -3136,9 +3315,37 @@ impl ApplicationHandler for PlayApp {
                                     if resume { self.toggle_grab(); }
                                     if quit { elwt.exit(); }
                                 }
+                                if address_list_trace {
+                                    let after = address_field_char_count(&self.hud.screen_manager);
+                                    trace_address_input(true, "enter_action", address_trace_key(event.physical_key), pressed,
+                                        control_before, self.control_held, self.input_focused, self.app_state,
+                                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                        false, self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                                        "not_read", None, 0, address_chars_before, after);
+                                }
                             }
                             _ => {
-                                if let Some(text) = &event.text { self.hud.screen_manager.insert_text(text); }
+                                if let Some(text) = &event.text {
+                                    let before = address_field_char_count(&self.hud.screen_manager);
+                                    self.hud.screen_manager.insert_text(text);
+                                    let after = address_field_char_count(&self.hud.screen_manager);
+                                    if address_list_trace {
+                                        trace_address_input(true, address_key_route.unwrap_or("event_text"),
+                                            if address_key_route == Some("event_text") { "TextKey" } else { address_trace_key(event.physical_key) }, pressed,
+                                            control_before, self.control_held, self.input_focused, self.app_state,
+                                            self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                            is_ctrl_v(pressed, self.control_held, event.physical_key),
+                                            self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                                            "not_read", None, 0, before, after);
+                                    }
+                                } else if address_list_trace && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV)) {
+                                    let count = address_field_char_count(&self.hud.screen_manager);
+                                    trace_address_input(true, "ctrl_v_candidate", address_trace_key(event.physical_key), pressed,
+                                        control_before, self.control_held, self.input_focused, self.app_state,
+                                        self.hud.menu_page, self.hud.menu_index, &self.hud.screen_manager,
+                                        false, self.hud.screen_manager.focus().is_some_and(|id| self.hud.screen_manager.text_value(id).is_some()),
+                                        "not_recognized", None, 0, count, count);
+                                }
                             }
                         }
                     }
@@ -3740,6 +3947,7 @@ pub fn run_windowed(
         last_server_container_id: None,
         input_focused: None,
         input_trace: std::env::var_os("MC_INPUT_TRACE").is_some(),
+        address_trace: std::env::var_os("MC_ADDRESS_TRACE").is_some(),
         cursor: (0.0, 0.0),
         shift_held: false,
         control_held: false,
@@ -3847,8 +4055,18 @@ fn finish_window_run(stats: RunStats, fatal_error: Option<String>) -> Result<Run
 
 #[cfg(test)]
 mod clipboard_paste_tests {
-    use super::is_ctrl_v;
+    use super::{address_trace_key, is_ctrl_v};
     use winit::keyboard::{KeyCode, PhysicalKey};
+
+    #[test]
+    fn address_trace_redacts_ordinary_typed_keys() {
+        for key in [KeyCode::KeyA, KeyCode::KeyZ, KeyCode::Digit0,
+                    KeyCode::Digit9, KeyCode::Slash, KeyCode::Space] {
+            assert_eq!(address_trace_key(PhysicalKey::Code(key)), "TextKey");
+        }
+        assert_eq!(address_trace_key(PhysicalKey::Code(KeyCode::KeyV)), "KeyV");
+        assert_eq!(address_trace_key(PhysicalKey::Code(KeyCode::ControlLeft)), "ControlLeft");
+    }
 
     #[test]
     fn ctrl_v_is_consumed_only_on_key_down_with_control_held() {
