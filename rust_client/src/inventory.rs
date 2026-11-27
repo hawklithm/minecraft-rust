@@ -400,6 +400,31 @@ impl InventoryState {
         self.write_player_slot(menu_slot, stack);
     }
 
+    /// Apply a valid creative-mode placement locally before its serverbound
+    /// packet. Vanilla does not promise a same-slot echo for accepted writes.
+    /// This changes only the canonical player slot and its local menu mirror;
+    /// it does not fabricate packet counters or state ids.
+    pub fn predict_creative_slot(&mut self, slot: i16, stack: Stack) -> bool {
+        let Ok(slot) = usize::try_from(slot) else { return false };
+        if !(9..=44).contains(&slot)
+            || stack.item == 0
+            || stack.count == 0
+            || self.player.get(slot).is_none()
+        {
+            return false;
+        }
+        if let Some(window) = self.window.as_ref() {
+            if window.container_id != 0
+                || window.carried.is_some()
+                || window.slots.get(slot).is_none()
+            {
+                return false;
+            }
+        }
+        self.write_player_slot(slot, Some(stack));
+        true
+    }
+
     /// Apply `CB_CONTAINER_SET_DATA` to the currently open menu.
     pub fn apply_data(&mut self, container_id: u32, property: i16, value: i16) {
         if let Some(window) = self.window.as_mut() {
@@ -1098,6 +1123,96 @@ mod tests {
             p::write_varint(&mut out, 0);
         }
         out
+    }
+
+    fn creative_prediction_stack() -> Stack {
+        let mut patch = component_core::Patch::default();
+        patch.set(COMPONENT_DAMAGE, component_core::Value::Int(17));
+        patch.set(COMPONENT_CUSTOM_NAME, component_core::Value::Component(
+            component_core::Tag::literal("Predicted item"),
+        ));
+        patch.remove(COMPONENT_REPAIR_COST);
+        Stack {
+            item: 7,
+            count: 3,
+            damage: 17,
+            patch: std::sync::Arc::new(patch),
+        }
+    }
+
+    #[test]
+    fn creative_prediction_updates_player_and_local_inventory_menu_without_ack() {
+        let mut inventory = InventoryState::default();
+        inventory.open_player_inventory();
+        let stack = creative_prediction_stack();
+        let counters = (
+            inventory.content_packets,
+            inventory.slot_packets,
+            inventory.cursor_packets,
+            inventory.player_inventory_packets,
+            inventory.player_state_id,
+            inventory.window.as_ref().unwrap().state_id,
+        );
+
+        assert!(inventory.predict_creative_slot(36, stack.clone()));
+        assert_eq!(inventory.hotbar(0), Some(stack.clone()));
+        assert_eq!(inventory.player[36], Some(stack.clone()));
+        assert_eq!(inventory.window.as_ref().unwrap().slots[36], Some(stack.clone()));
+        assert!(std::sync::Arc::ptr_eq(
+            &inventory.player[36].as_ref().unwrap().patch,
+            &stack.patch,
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &inventory.window.as_ref().unwrap().slots[36].as_ref().unwrap().patch,
+            &stack.patch,
+        ));
+        assert_eq!(
+            counters,
+            (
+                inventory.content_packets,
+                inventory.slot_packets,
+                inventory.cursor_packets,
+                inventory.player_inventory_packets,
+                inventory.player_state_id,
+                inventory.window.as_ref().unwrap().state_id,
+            ),
+            "local prediction does not invent an authoritative packet or state id",
+        );
+    }
+
+    #[test]
+    fn creative_prediction_rejects_invalid_slots_and_remote_windows_without_mutation() {
+        let stack = creative_prediction_stack();
+        let mut local = InventoryState::default();
+        local.open_player_inventory();
+        let before = local.clone();
+        assert!(!local.predict_creative_slot(8, stack.clone()));
+        assert_eq!(local, before);
+        assert!(!local.predict_creative_slot(36, Stack::of(0, 0)));
+        assert_eq!(local, before);
+
+        local.open_window(7, 2, "Remote chest".into());
+        let before_remote = local.clone();
+        assert!(!local.predict_creative_slot(36, stack));
+        assert_eq!(local, before_remote);
+    }
+
+    #[test]
+    fn authoritative_player_inventory_packet_replaces_creative_prediction() {
+        let mut inventory = InventoryState::default();
+        inventory.open_player_inventory();
+        assert!(inventory.predict_creative_slot(36, creative_prediction_stack()));
+
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, 0); // raw player Inventory hotbar slot 0
+        payload.extend(stack_bytes(55, 2));
+        assert!(inventory.apply_packet(crate::packet_ids::CB_SET_PLAYER_INVENTORY, &payload).unwrap());
+
+        let authoritative = Some(stack(55, 2));
+        assert_eq!(inventory.hotbar(0), authoritative);
+        assert_eq!(inventory.player[36], authoritative);
+        assert_eq!(inventory.window.as_ref().unwrap().slots[36], authoritative);
+        assert_eq!(inventory.player_inventory_packets, 1);
     }
 
     /// The exact bytes the server writes for a damaged stack (ledger E71).

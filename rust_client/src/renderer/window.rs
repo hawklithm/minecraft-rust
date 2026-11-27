@@ -1925,14 +1925,27 @@ impl PlayApp {
             self.hud.creative.feedback = Some("ITEM CANNOT BE PLACED".into());
             return;
         }
+        let Some(stack) = entry.decoded.as_ref()
+            .filter(|stack| stack.item == entry.item_id && stack.count == entry.count && stack.count > 0)
+            .cloned()
+        else {
+            self.hud.creative.feedback = Some("ITEM CANNOT BE PLACED".into());
+            return;
+        };
         if self.has_authoritative_carried_stack() {
             self.hud.creative.feedback = Some("RETURN HELD STACK FIRST".into());
+            return;
+        }
+        let predicted = self.session.inventory.lock()
+            .map(|mut inventory| inventory.predict_creative_slot(slot, stack))
+            .unwrap_or(false);
+        if !predicted {
+            self.hud.creative.feedback = Some("ITEM CANNOT BE PLACED".into());
             return;
         }
         let mut payload = slot.to_be_bytes().to_vec();
         payload.extend_from_slice(&entry.stack_wire);
         self.session.queue_packet(crate::packet_ids::SB_SET_CREATIVE_MODE_SLOT, payload);
-        // Wait for the authoritative inventory packet before rendering the slot.
         self.hud.creative.carried = None;
         self.hud.creative.feedback = None;
     }
