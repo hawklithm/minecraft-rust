@@ -386,7 +386,17 @@ fn emit_quad(
     ao_sig: u16,
 ) {
     let pts = quad_points(face, w, u, v, width, height);
-    let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    // FaceBakery.defaultFaceUV / FaceInfo / CuboidFace in the pinned 26.3
+    // cube model. Geometry's plane axes are YZ, XZ, XY, so X faces need
+    // both texture axes reassigned; every vertical face has V decreasing Y.
+    let uvs = match face {
+        Face::NegX => [(0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+        Face::PosX => [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0)],
+        Face::NegY => [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
+        Face::PosY => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        Face::NegZ => [(1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)],
+        Face::PosZ => [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
+    };
     // E125：按面取贴图（草方块顶/侧/底不同图、原木顶面=年轮）。
     let sprite = (sprite_for_face(block, face.code()) as u32) | (face.code() << SPRITE_BITS);
     // E130: per-vertex AO for the greedy path (the signature says
@@ -1065,6 +1075,42 @@ mod tests {
             assert_eq!(v.origin, [0, 0, 0]);
             assert!(v.sprite >> SPRITE_BITS >= 1 && v.sprite >> SPRITE_BITS <= 6);
             assert_eq!(v.sprite & 8191, 1, "stone sprite");
+        }
+    }
+
+    #[test]
+    fn cube_vertex_uvs_match_official_26_3_face_bakery_oracle() {
+        // Produced by the official Java FaceBakery/FaceInfo/CuboidFace,
+        // independently of this mesher. Match by position, not vertex order.
+        let oracle: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native_cube_face_uv_26_3.json")).unwrap();
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 4, 8, 8, 8, 1);
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        assert_eq!(mesh.quad_count(), 6);
+        let faces = oracle["faces_in_native_order"].as_array().unwrap();
+        assert_eq!(faces.len(), 6);
+        for (q, &code) in mesh.face_codes.iter().enumerate() {
+            let name = match Face::ALL[(code - 1) as usize] {
+                Face::NegX => "west", Face::PosX => "east",
+                Face::NegY => "down", Face::PosY => "up",
+                Face::NegZ => "north", Face::PosZ => "south",
+            };
+            let native = faces.iter().find(|f| f["direction"] == name).unwrap();
+            for vertex in &mesh.vertices[q * 4..q * 4 + 4] {
+                let position = decode_pos(vertex).map(|p| p - 8.0);
+                let expected = native["vertices"].as_array().unwrap().iter().find(|v| {
+                    v["position_unit_cube_xyz"].as_array().unwrap().iter()
+                        .zip(position).all(|(a,b)| (a.as_f64().unwrap() as f32 - b).abs() < 1e-4)
+                }).expect("every emitted corner exists in native cube");
+                let uv = [(vertex.uv & 4095) as f64 / 4095.0,
+                    ((vertex.uv >> 12) & 4095) as f64 / 4095.0];
+                for axis in 0..2 {
+                    assert!((uv[axis] - expected["uv_normalized"][axis].as_f64().unwrap()).abs() < 1e-6,
+                        "native {name} corner {position:?}, UV axis {axis}");
+                }
+            }
         }
     }
 

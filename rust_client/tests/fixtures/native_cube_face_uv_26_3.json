@@ -1,0 +1,854 @@
+{
+  "oracle": "official Minecraft 26.3 jar: FaceBakery.defaultFaceUV + FaceInfo.VertexInfo.select + CuboidFace.getU/getV",
+  "client_jar": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+  "client_jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+  "cube_all_model_path": "assets/minecraft/models/block/cube_all.json",
+  "cube_all_model_sha256": "be3205d629ffb9e03834c3d1d083f8a2c62e9f9ae80820755129408634e9144a",
+  "cube_model_path": "assets/minecraft/models/block/cube.json",
+  "cube_model_sha256": "3e4aacd02e816aeba38f83076596e18ded4cf49c01e17c62d1fce79850ffb84e",
+  "cube_all_model": {
+    "parent": "block/cube",
+    "textures": {
+      "particle": "#all",
+      "down": "#all",
+      "up": "#all",
+      "north": "#all",
+      "east": "#all",
+      "south": "#all",
+      "west": "#all"
+    }
+  },
+  "cube_model": {
+    "parent": "block/block",
+    "elements": [
+      {
+        "from": [
+          0,
+          0,
+          0
+        ],
+        "to": [
+          16,
+          16,
+          16
+        ],
+        "faces": {
+          "down": {
+            "texture": "#down",
+            "cullface": "down"
+          },
+          "up": {
+            "texture": "#up",
+            "cullface": "up"
+          },
+          "north": {
+            "texture": "#north",
+            "cullface": "north"
+          },
+          "south": {
+            "texture": "#south",
+            "cullface": "south"
+          },
+          "west": {
+            "texture": "#west",
+            "cullface": "west"
+          },
+          "east": {
+            "texture": "#east",
+            "cullface": "east"
+          }
+        }
+      }
+    ]
+  },
+  "position_conversion": "FaceBakery bakeVertex: FaceInfo.getVertexInfo(i).select(from,to) divided by 16",
+  "uv_conversion": "FaceBakery defaultFaceUV; CuboidFace.getU/getV(uvs, Quadrant.R0, i); normalized UV, with 0..16 pixel values also emitted",
+  "faces_in_native_order": [
+    {
+      "direction": "down",
+      "cullface": "down",
+      "texture_ref": "#down",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "texture_u_world_axis": "+X",
+      "texture_v_world_tangent": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "texture_v_world_axis": "-Z"
+    },
+    {
+      "direction": "up",
+      "cullface": "up",
+      "texture_ref": "#up",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "texture_u_world_axis": "+X",
+      "texture_v_world_tangent": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "texture_v_world_axis": "+Z"
+    },
+    {
+      "direction": "north",
+      "cullface": "north",
+      "texture_ref": "#north",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "texture_u_world_axis": "-X",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    },
+    {
+      "direction": "south",
+      "cullface": "south",
+      "texture_ref": "#south",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "texture_u_world_axis": "+X",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    },
+    {
+      "direction": "west",
+      "cullface": "west",
+      "texture_ref": "#west",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "texture_u_world_axis": "+Z",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    },
+    {
+      "direction": "east",
+      "cullface": "east",
+      "texture_ref": "#east",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "texture_u_world_axis": "-Z",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    }
+  ],
+  "x_face_uv_axes": {
+    "west": {
+      "direction": "west",
+      "cullface": "west",
+      "texture_ref": "#west",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            0.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "texture_u_world_axis": "+Z",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    },
+    "east": {
+      "direction": "east",
+      "cullface": "east",
+      "texture_ref": "#east",
+      "rotation": "R0 (default; face JSON omits rotation)",
+      "default_uv_bounds_pixels": [
+        0.0,
+        0.0,
+        16.0
+      ],
+      "default_uv_max_v_pixels": 16.0,
+      "vertices": [
+        {
+          "face_info_vertex_index": 0,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 1,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            1.0
+          ],
+          "uv_normalized": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            0.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 2,
+          "position_unit_cube_xyz": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            16.0,
+            0.0
+          ]
+        },
+        {
+          "face_info_vertex_index": 3,
+          "position_unit_cube_xyz": [
+            1.0,
+            1.0,
+            0.0
+          ],
+          "uv_normalized": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "uv_pixels_0_to_16": [
+            16.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "texture_u_world_tangent": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "texture_u_world_axis": "-Z",
+      "texture_v_world_tangent": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "texture_v_world_axis": "-Y"
+    }
+  }
+}
