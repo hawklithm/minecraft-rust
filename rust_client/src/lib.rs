@@ -18,6 +18,7 @@ pub mod chat;
 pub mod game;
 pub mod packet_ids;
 pub mod inventory;
+pub mod creative_catalog;
 pub mod item_damage_data;
 pub mod lang;
 pub mod lang_data;
