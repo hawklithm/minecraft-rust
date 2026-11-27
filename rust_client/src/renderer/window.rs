@@ -41,6 +41,7 @@ use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
 use pyronyx::vk;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -923,6 +924,59 @@ fn queue_player_action(
     );
 }
 
+fn update_mining_target(
+    session: &mut GameSession,
+    mining_target: &mut Option<(i32, i32, i32)>,
+    pending_break: &mut Option<(i32, i32, i32)>,
+    next_sequence: &mut u32,
+    target: Option<((i32, i32, i32), u8)>,
+) {
+    let wanted = target.map(|(pos, _)| pos);
+    if wanted != *pending_break {
+        *pending_break = None;
+    }
+    if wanted == *pending_break || wanted == *mining_target {
+        return;
+    }
+    if let Some(old) = mining_target.take() {
+        queue_player_action(session, crate::mining::ACTION_ABORT_DESTROY, old, 1, *next_sequence);
+        *next_sequence += 1;
+    }
+    if let Some((pos, face)) = target {
+        queue_player_action(session, crate::mining::ACTION_START_DESTROY, pos, face, *next_sequence);
+        *next_sequence += 1;
+        *mining_target = Some(pos);
+        if let Ok(mut mining) = session.mining.lock() {
+            mining.start(pos);
+        }
+    }
+}
+
+fn stop_mining_target(
+    session: &mut GameSession,
+    mining_target: &mut Option<(i32, i32, i32)>,
+    next_sequence: &mut u32,
+) {
+    if let Some(pos) = mining_target.take() {
+        queue_player_action(session, crate::mining::ACTION_STOP_DESTROY, pos, 1, *next_sequence);
+        *next_sequence += 1;
+    }
+}
+
+fn dispatch_attack_edge(
+    session: &mut GameSession,
+    mining_target: &mut Option<(i32, i32, i32)>,
+    pending_break: &mut Option<(i32, i32, i32)>,
+    next_sequence: &mut u32,
+    edge: AttackEdge,
+    target: Option<((i32, i32, i32), u8)>,
+) {
+    match edge {
+        AttackEdge::Pressed => update_mining_target(session, mining_target, pending_break, next_sequence, target),
+        AttackEdge::Released => stop_mining_target(session, mining_target, next_sequence),
+    }
+}
+
 fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Vec<u8>) {
     let (x, y, z) = pos;
     // 26.3 BlockPos.asLong = Y12@0 | Z26@12 | X26@38, raw 8-byte BE long.
@@ -1011,6 +1065,8 @@ struct PlayApp {
     next_dig_seq: u32,
     /// E69: left button held (digging).
     left_down: bool,
+    /// Button transitions are consumed in order before the frame's held-button update.
+    pending_attack_edges: VecDeque<AttackEdge>,
     /// E69: the block we sent START for (None = not digging).
     mining_target: Option<(i32, i32, i32)>,
     /// E70: a block whose dig completed but whose `block_update` has not
@@ -1041,6 +1097,47 @@ struct PlayApp {
 fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pressed: bool) {
     input.sneak = pressed;
     *shift_held = pressed;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttackEdge {
+    Pressed,
+    Released,
+}
+
+fn record_attack_edge(edges: &mut VecDeque<AttackEdge>, held: &mut bool, state: ElementState) {
+    match state {
+        ElementState::Pressed if !*held => {
+            edges.push_back(AttackEdge::Pressed);
+            *held = true;
+        }
+        ElementState::Released if *held => {
+            edges.push_back(AttackEdge::Released);
+            *held = false;
+        }
+        _ => {}
+    }
+}
+
+fn should_record_block_attack_edge(
+    button: winit::event::MouseButton,
+    mouse_grabbed: bool,
+    playing: bool,
+    paused: bool,
+    chat_open: bool,
+    has_container: bool,
+) -> bool {
+    button == winit::event::MouseButton::Left
+        && mouse_grabbed
+        && playing
+        && !paused
+        && !chat_open
+        && !has_container
+}
+
+fn clear_attack_edges(edges: &mut VecDeque<AttackEdge>, held: &mut bool) {
+    edges.clear();
+    *held = false;
 }
 
 fn is_ctrl_v(pressed: bool, control_held: bool, key: PhysicalKey) -> bool {
@@ -1396,7 +1493,8 @@ impl PlayApp {
         self.hud.window = None;
         self.hud.chat_lines.clear(); self.hud.chat_suggestions.clear(); self.hud.chat_input.clear();
         self.hud.chat_scroll = 0; self.hud.target_block = None; self.hud.mining_fraction = 0.0;
-        self.hud.selected_slot = 0; self.shift_held = false; self.left_down = false;
+        self.hud.selected_slot = 0; self.shift_held = false;
+        clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
         self.mining_target = None; self.mining_pending_break = None;
         self.invalidate_chat_suggestions();
     }
@@ -1615,6 +1713,42 @@ impl PlayApp {
         self.session.queue_packet(packet.0, packet.1);
     }
 
+    fn process_attack_edges(&mut self) {
+        let can_attack = self.app_state == crate::renderer::session_state::ApplicationState::Playing
+            && self.mouse_grabbed
+            && !self.hud.paused
+            && !self.hud.chat_open;
+        if !can_attack {
+            clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
+            return;
+        }
+        while let Some(edge) = self.pending_attack_edges.pop_front() {
+            let target = if edge == AttackEdge::Pressed { self.raycast_block(4.5) } else { None };
+            dispatch_attack_edge(
+                &mut self.session,
+                &mut self.mining_target,
+                &mut self.mining_pending_break,
+                &mut self.next_dig_seq,
+                edge,
+                target,
+            );
+        }
+    }
+
+    fn update_mining_target(&mut self, target: Option<((i32, i32, i32), u8)>) {
+        update_mining_target(
+            &mut self.session,
+            &mut self.mining_target,
+            &mut self.mining_pending_break,
+            &mut self.next_dig_seq,
+            target,
+        );
+    }
+
+    fn stop_mining_target(&mut self) {
+        stop_mining_target(&mut self.session, &mut self.mining_target, &mut self.next_dig_seq);
+    }
+
     /// E69: keep the dig target in sync with what the crosshair points at.
     /// Vanilla `MultiPlayerGameMode`: a different block aborts the old dig and
     /// starts a new one; releasing the button sends `STOP_DESTROY_BLOCK`.
@@ -1650,27 +1784,7 @@ impl PlayApp {
             return;
         }
         let target = self.raycast_block(4.5);
-        let wanted = target.map(|(pos, _)| pos);
-        if wanted != self.mining_pending_break {
-            self.mining_pending_break = None;
-        }
-        if wanted == self.mining_pending_break || wanted == self.mining_target {
-            return;
-        }
-        if let Some(old) = self.mining_target.take() {
-            let seq = self.next_dig_seq;
-            self.next_dig_seq += 1;
-            queue_player_action(&mut self.session, crate::mining::ACTION_ABORT_DESTROY, old, 1, seq);
-        }
-        if let Some((pos, face)) = target {
-            let seq = self.next_dig_seq;
-            self.next_dig_seq += 1;
-            queue_player_action(&mut self.session, crate::mining::ACTION_START_DESTROY, pos, face, seq);
-            self.mining_target = Some(pos);
-            if let Ok(mut m) = self.session.mining.lock() {
-                m.start(pos);
-            }
-        }
+        self.update_mining_target(target);
     }
 
     /// E68: route a mouse click inside a container window to SB 18, or a
@@ -1962,6 +2076,10 @@ impl PlayApp {
     }
 
     fn toggle_grab(&mut self) {
+        if self.mouse_grabbed && self.app_state == crate::renderer::session_state::ApplicationState::Playing {
+            self.stop_mining_target();
+        }
+        clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
         if let Some(ws) = &self.state {
             trace_input(
                 self.input_trace, "grab_transition_begin", self.mouse_grabbed, self.input_focused,
@@ -2478,6 +2596,7 @@ impl ApplicationHandler for PlayApp {
                     format_args!("focused=false"));
                 self.hud.screen_manager.set_window_focused(false);
                 ws.window.set_ime_allowed(false);
+                clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
                 self.session.input.clear_keys();
                 self.control_held = false;
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -2625,20 +2744,15 @@ impl ApplicationHandler for PlayApp {
                     if let Some((pos, face)) = self.raycast_block(4.5) {
                         self.send_use_item_on(pos, face);
                     }
-                } else if matches!(button, winit::event::MouseButton::Left)
-                    && self.mouse_grabbed
-                {
-                    // E69: hold left = `START_DESTROY_BLOCK`, release = `STOP`.
-                    if state == ElementState::Pressed {
-                        self.left_down = true;
-                    } else {
-                        self.left_down = false;
-                        if let Some(pos) = self.mining_target.take() {
-                            let seq = self.next_dig_seq;
-                            self.next_dig_seq += 1;
-                            queue_player_action(&mut self.session, crate::mining::ACTION_STOP_DESTROY, pos, 1, seq);
-                        }
-                    }
+                } else if should_record_block_attack_edge(
+                    button,
+                    self.mouse_grabbed,
+                    self.app_state == crate::renderer::session_state::ApplicationState::Playing,
+                    self.hud.paused,
+                    self.hud.chat_open,
+                    has_window,
+                ) {
+                    record_attack_edge(&mut self.pending_attack_edges, &mut self.left_down, state);
                 } else if state == ElementState::Pressed
                     && matches!(button, winit::event::MouseButton::Left)
                     && !self.mouse_grabbed
@@ -3013,6 +3127,7 @@ impl ApplicationHandler for PlayApp {
                 }
             }
         }
+        self.process_attack_edges();
         self.update_mining();
         // E69: mirror the broadcast break progress into the HUD snapshot.
         {
@@ -3392,6 +3507,7 @@ pub fn run_windowed(
         next_action_seq: 1,
         next_dig_seq: 1,
         left_down: false,
+        pending_attack_edges: VecDeque::new(),
         mining_target: None,
         mining_pending_break: None,
         debug_click: std::env::var("MC_E68_CLICK").ok().and_then(|v| {
@@ -3555,6 +3671,115 @@ mod window_outcome_tests {
         assert!(!bootstrap_stop_is_terminal(State::Playing, 1, true, false, true));
         assert!(!bootstrap_stop_is_terminal(State::ServerList, 0, true, false, true));
         assert!(!bootstrap_stop_is_terminal(State::Connecting, 0, false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod attack_edge_tests {
+    use super::{
+        clear_attack_edges, dispatch_attack_edge, record_attack_edge,
+        should_record_block_attack_edge, update_mining_target, AttackEdge,
+    };
+    use crate::game::GameSession;
+    use crate::physics::Vec3;
+    use crate::packet_ids;
+    use crate::world::World;
+    use std::collections::VecDeque;
+    use winit::event::{ElementState, MouseButton};
+
+    #[test]
+    fn rapid_click_edges_dispatch_each_start_and_release_in_order() {
+        let mut edges = VecDeque::new();
+        let mut held = false;
+        for state in [
+            ElementState::Pressed,
+            ElementState::Pressed,
+            ElementState::Released,
+            ElementState::Released,
+            ElementState::Pressed,
+            ElementState::Released,
+        ] {
+            record_attack_edge(&mut edges, &mut held, state);
+        }
+        assert_eq!(edges.iter().copied().collect::<Vec<_>>(), [
+            AttackEdge::Pressed,
+            AttackEdge::Released,
+            AttackEdge::Pressed,
+            AttackEdge::Released,
+        ]);
+        assert!(!held);
+
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut target = None;
+        let mut pending_break = None;
+        let mut sequence = 0;
+        let block = (2, 64, -3);
+        while let Some(edge) = edges.pop_front() {
+            let hit = (edge == AttackEdge::Pressed).then_some((block, 3));
+            dispatch_attack_edge(
+                &mut session,
+                &mut target,
+                &mut pending_break,
+                &mut sequence,
+                edge,
+                hit,
+            );
+        }
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets, vec![
+            (packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_START_DESTROY, block, 3, 0)),
+            (packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_STOP_DESTROY, block, 1, 1)),
+            (packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_START_DESTROY, block, 3, 2)),
+            (packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_STOP_DESTROY, block, 1, 3)),
+        ]);
+        assert!(target.is_none());
+    }
+
+    #[test]
+    fn held_update_does_not_duplicate_the_press_edge_start() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut target = None;
+        let mut pending_break = None;
+        let mut sequence = 0;
+        let block = (2, 64, -3);
+        dispatch_attack_edge(
+            &mut session,
+            &mut target,
+            &mut pending_break,
+            &mut sequence,
+            AttackEdge::Pressed,
+            Some((block, 3)),
+        );
+        update_mining_target(&mut session, &mut target, &mut pending_break, &mut sequence, Some((block, 3)));
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], (
+            packet_ids::SB_PLAYER_ACTION,
+            crate::mining::encode_player_action(crate::mining::ACTION_START_DESTROY, block, 3, 0),
+        ));
+    }
+
+    #[test]
+    fn overlays_and_containers_keep_left_clicks_out_of_block_mining() {
+        let left_is_gameplay = |paused, chat, container| {
+            should_record_block_attack_edge(MouseButton::Left, true, true, paused, chat, container)
+        };
+        assert!(left_is_gameplay(false, false, false));
+        assert!(!left_is_gameplay(true, false, false));
+        assert!(!left_is_gameplay(false, true, false));
+        assert!(!left_is_gameplay(false, false, true));
+        assert!(!should_record_block_attack_edge(MouseButton::Right, true, true, false, false, false));
+        assert!(!should_record_block_attack_edge(MouseButton::Left, false, true, false, false, false));
+        assert!(!should_record_block_attack_edge(MouseButton::Left, true, false, false, false, false));
+    }
+
+    #[test]
+    fn focus_grab_or_disconnect_clear_queued_attack_edges() {
+        let mut edges = VecDeque::from([AttackEdge::Pressed, AttackEdge::Released]);
+        let mut held = false;
+        clear_attack_edges(&mut edges, &mut held);
+        assert!(edges.is_empty());
+        assert!(!held);
     }
 }
 
