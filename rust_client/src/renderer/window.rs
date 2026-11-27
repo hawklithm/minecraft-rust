@@ -42,7 +42,7 @@ use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapch
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
 use pyronyx::vk;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
@@ -148,6 +148,10 @@ struct GpuState {
     // runtime
     last_cam_chunk: (i32, i32),
     last_presented_index: Option<u32>,
+    /// Set when the surface went away (WSLg compositor restart, GPU reset).
+    /// The swapchain and its images are already destroyed at that point, so the
+    /// exit screenshot must not try to read from them.
+    surface_lost: Option<String>,
 }
 
 impl GpuState {
@@ -219,9 +223,20 @@ impl GpuState {
     /// don't depend on the swapchain).
     fn recreate(&mut self) -> Result<(), String> {
         let size = self.window.inner_size();
+        vk_res(self.ctx.device.wait_idle(), "device wait idle before swapchain teardown")?;
         self.teardown_swapchain();
-        self.swapchain = Swapchain::new(&self.ctx, size.width.max(1), size.height.max(1))
-            .map_err(|e| format!("recreate swapchain: {e:?}"))?;
+        // Nothing below can succeed once the surface is gone, and the old
+        // swapchain handle is already destroyed: record it so the exit path
+        // skips the screenshot instead of reading a dead swapchain.
+        self.swapchain = match Swapchain::new(&self.ctx, size.width.max(1), size.height.max(1)) {
+            Ok(swapchain) => swapchain,
+            Err(e) => {
+                let msg = format!("recreate swapchain: {e:?}");
+                self.surface_lost = Some(msg.clone());
+                self.last_presented_index = None;
+                return Err(msg);
+            }
+        };
         self.block = BlockPipeline::new(
             &self.ctx.device,
             self.render_pass,
@@ -244,6 +259,10 @@ impl GpuState {
 
     /// Rebuild the world mesh + vertex/index buffers from the session world.
     fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32) -> Result<(), String> {
+        vk_res(
+            self.ctx.device.wait_for_fences(&[self.fence], true, u64::MAX),
+            "wait fence before mesh buffer replacement",
+        )?;
         let cam = session_camera(session, fov_degrees);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         // C4-3: append live entity geometry to the world mesh in the same
@@ -338,6 +357,10 @@ impl GpuState {
         if !self.hud_dirty {
             return Ok(());
         }
+        vk_res(
+            self.ctx.device.wait_for_fences(&[self.fence], true, u64::MAX),
+            "wait fence before HUD buffer upload",
+        )?;
         let (verts, indices) = build_hud_ex(
             self.swapchain.extent.width,
             self.swapchain.extent.height,
@@ -388,17 +411,12 @@ impl GpuState {
         }
         // wait for the previous frame (single slot)
         vk_res(device.wait_for_fences(&[self.fence], true, u64::MAX), "wait fence")?;
-        vk_res(device.reset_fences(&[self.fence]), "reset fence")?;
 
         // acquire
         let acquired = device
             .acquire_next_image(self.swapchain.handle, u64::MAX, self.image_available, vk::Fence::null())
             .map_err(|e| format!("acquire_next_image: {e:?}"))?;
         let index = acquired.value;
-        if acquired.suboptimal {
-            self.recreate()?;
-            return Ok(false); // skip this frame, next one draws at the new size
-        }
         self.last_presented_index = Some(index);
         if dbg {
             eprintln!("[c4debug] render: acquired image {index}");
@@ -478,6 +496,7 @@ impl GpuState {
         vk_res(self.cmd.end(), "cmd.end")?;
 
         // submit
+        vk_res(device.reset_fences(&[self.fence]), "reset fence")?;
         let waits = [self.image_available];
         let stages = [vk::PipelineStageFlags::ColorAttachmentOutput];
         let signals = [self.render_finished];
@@ -512,6 +531,9 @@ impl GpuState {
             Ok(()) => {
                 if dbg {
                     eprintln!("[c4debug] render: presented");
+                }
+                if acquired.suboptimal {
+                    self.recreate()?;
                 }
                 Ok(true)
             }
@@ -920,6 +942,30 @@ fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Ve
     (crate::packet_ids::SB_USE_ITEM_ON, payload)
 }
 
+static INPUT_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn trace_input(
+    enabled: bool,
+    event: &str,
+    grabbed: bool,
+    focused: Option<bool>,
+    yaw: f32,
+    pitch: f32,
+    pending: (f64, f64),
+    details: std::fmt::Arguments<'_>,
+) {
+    if !enabled { return; }
+    let seq = INPUT_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!(
+        "[MC_INPUT_TRACE] seq={seq} epoch_ms={epoch_ms} event={event} grabbed={grabbed} focused={focused:?} yaw={yaw:.3} pitch={pitch:.3} pending=({:.3},{:.3}) {details}",
+        pending.0, pending.1,
+    );
+}
+
 struct PlayApp {
     session: GameSession,
     app_state: crate::renderer::session_state::ApplicationState,
@@ -928,6 +974,8 @@ struct PlayApp {
     cfg: PlayConfig,
     state: Option<GpuState>,
     mouse_grabbed: bool,
+    input_focused: Option<bool>,
+    input_trace: bool,
     debug_title: bool,
     last_tick: Instant,
     tick_accum_ms: f64,
@@ -984,6 +1032,7 @@ struct PlayApp {
     net_packets: Arc<std::sync::atomic::AtomicU64>,
     chunks_streamed: Arc<std::sync::atomic::AtomicU64>,
     net_thread: Option<JoinHandle<()>>,
+    fatal_error: Option<String>,
 }
 
 fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pressed: bool) {
@@ -1714,8 +1763,20 @@ impl PlayApp {
 
     fn toggle_grab(&mut self) {
         if let Some(ws) = &self.state {
+            trace_input(
+                self.input_trace, "grab_transition_begin", self.mouse_grabbed, self.input_focused,
+                self.session.yaw, self.session.pitch,
+                (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                format_args!("cursor_grab_request={}", if self.mouse_grabbed { "None" } else { "Confined_then_Locked" }),
+            );
             if self.mouse_grabbed {
-                let _ = ws.window.set_cursor_grab(CursorGrabMode::None);
+                let result = ws.window.set_cursor_grab(CursorGrabMode::None);
+                trace_input(
+                    self.input_trace, "cursor_grab_result", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch,
+                    (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("request=None ok={} error={:?}", result.is_ok(), result.err()),
+                );
                 ws.window.set_cursor_visible(true);
                 self.mouse_grabbed = false;
             } else {
@@ -1723,11 +1784,26 @@ impl PlayApp {
                     .window
                     .set_cursor_grab(CursorGrabMode::Confined)
                     .or_else(|_| ws.window.set_cursor_grab(CursorGrabMode::Locked));
+                trace_input(
+                    self.input_trace, "cursor_grab_result", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch,
+                    (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("request=Confined_then_Locked ok={} error={:?}", grabbed.is_ok(), grabbed.as_ref().err()),
+                );
                 if grabbed.is_ok() {
                     ws.window.set_cursor_visible(false);
                     self.mouse_grabbed = true;
                 }
             }
+            // Cursor-grab transitions must not carry pending gameplay look input.
+            let pending_before_clear = (self.session.input.mouse_dx, self.session.input.mouse_dy);
+            self.session.input.clear_mouse();
+            trace_input(
+                self.input_trace, "grab_transition_end", self.mouse_grabbed, self.input_focused,
+                self.session.yaw, self.session.pitch,
+                (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                format_args!("pending_before_clear=({:.3},{:.3})", pending_before_clear.0, pending_before_clear.1),
+            );
         }
     }
 
@@ -2118,6 +2194,7 @@ impl PlayApp {
             hud_state: HudState::default(),
             last_cam_chunk: (i32::MAX, i32::MAX),
             last_presented_index: None,
+            surface_lost: None,
         })
     }
 }
@@ -2130,7 +2207,9 @@ impl ApplicationHandler for PlayApp {
         let window = match elwt.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                eprintln!("create_window failed: {e}");
+                let message = format!("create_window failed: {e}");
+                eprintln!("{message}");
+                self.fatal_error.get_or_insert(message);
                 elwt.exit();
                 return;
             }
@@ -2141,12 +2220,16 @@ impl ApplicationHandler for PlayApp {
                     eprintln!("[c4debug] gpu init ok: {}", ws.ctx.gpu_name);
                 }
                 if let Err(e) = ws.create_framebuffers() {
-                    eprintln!("framebuffers failed: {e}");
+                    let message = format!("framebuffers failed: {e}");
+                    eprintln!("{message}");
+                    self.fatal_error.get_or_insert(message);
                     elwt.exit();
                     return;
                 }
                 if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
-                    eprintln!("initial mesh failed: {e}");
+                    let message = format!("initial mesh failed: {e}");
+                    eprintln!("{message}");
+                    self.fatal_error.get_or_insert(message);
                     elwt.exit();
                     return;
                 }
@@ -2156,7 +2239,9 @@ impl ApplicationHandler for PlayApp {
                 self.state = Some(ws);
             }
             Err(e) => {
-                eprintln!("GPU init failed: {e}");
+                let message = format!("GPU init failed: {e}");
+                eprintln!("{message}");
+                self.fatal_error.get_or_insert(message);
                 elwt.exit();
                 return;
             }
@@ -2178,13 +2263,19 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     if let Err(e) = ws.recreate() {
-                        eprintln!("swapchain recreate failed: {e}");
+                        let message = format!("swapchain recreate failed: {e}");
+                        eprintln!("{message}");
+                        self.fatal_error.get_or_insert(message);
                         elwt.exit();
                     }
                     self.recreations += 1;
                 }
             }
             WindowEvent::Focused(false) => {
+                self.input_focused = Some(false);
+                trace_input(self.input_trace, "focus_changed", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("focused=false"));
                 self.hud.screen_manager.set_window_focused(false);
                 ws.window.set_ime_allowed(false);
                 self.session.input.clear_keys();
@@ -2194,6 +2285,10 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.input_focused = Some(true);
+                trace_input(self.input_trace, "focus_changed", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("focused=true"));
                 self.hud.screen_manager.set_window_focused(true);
                 ws.window.set_ime_allowed(self.hud.chat_open);
             }
@@ -2206,6 +2301,39 @@ impl ApplicationHandler for PlayApp {
                 if direction > 0.0 { self.hud.chat_scroll = (self.hud.chat_scroll + 1).min(max_scroll); }
                 else if direction < 0.0 { self.hud.chat_scroll = self.hud.chat_scroll.saturating_sub(1); }
             }
+            WindowEvent::Ime(ime_event) if std::env::var("MC_IME_TRACE").is_ok() => {
+                // E399: `MC_IME_TRACE=1` records every IME event winit delivers,
+                // including Preedit/Enabled/Disabled. A cross-process
+                // ImmGetContext from a test harness always returns NULL, so the
+                // client's own event stream is the only reliable oracle for
+                // "did composition happen".
+                let described = match &ime_event {
+                    winit::event::Ime::Enabled => "Enabled".to_string(),
+                    winit::event::Ime::Preedit(text, cursor) => {
+                        format!("Preedit(text={:?} cursor={:?})", text, cursor)
+                    }
+                    winit::event::Ime::Commit(text) => format!("Commit(text={:?})", text),
+                    winit::event::Ime::Disabled => "Disabled".to_string(),
+                };
+                let points: Vec<String> = match &ime_event {
+                    winit::event::Ime::Commit(text) | winit::event::Ime::Preedit(text, _) => text
+                        .chars()
+                        .map(|c| format!("U+{:04X}", c as u32))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                eprintln!("[ime] event={} codepoints=[{}]", described, points.join(","));
+                match ime_event {
+                    winit::event::Ime::Commit(text) if self.hud.chat_open => {
+                        crate::chat::append_input_text(&mut self.hud.chat_input, &text);
+                        self.invalidate_chat_suggestions();
+                    }
+                    winit::event::Ime::Commit(text) if self.hud.paused => {
+                        self.hud.screen_manager.insert_text(&text);
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.hud.chat_open => {
                 crate::chat::append_input_text(&mut self.hud.chat_input, &text);
                 self.invalidate_chat_suggestions();
@@ -2214,6 +2342,9 @@ impl ApplicationHandler for PlayApp {
                 self.hud.screen_manager.insert_text(&text);
             }
             WindowEvent::CursorMoved { position, .. } => {
+                trace_input(self.input_trace, "viewport_cursor_moved", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("position=({:.2},{:.2})", position.x, position.y));
                 self.cursor = (position.x as f32, position.y as f32);
                 if self.hud.paused {
                     let size = ws.window.inner_size();
@@ -2228,6 +2359,9 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
                 if self.hud.paused {
                     let size = ws.window.inner_size();
                     self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
@@ -2450,6 +2584,11 @@ impl ApplicationHandler for PlayApp {
                 if pressed {
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyE) => {
+                            let open_cid = self.session.inventory.lock().ok()
+                                .and_then(|inv| inv.window.as_ref().map(|window| window.container_id));
+                            trace_input(self.input_trace, "inventory_key", self.mouse_grabbed, self.input_focused,
+                                self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                                format_args!("key=E open_cid={open_cid:?}"));
                             if self.close_inventory_window() {
                                 self.session.input.clear_keys();
                                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -2468,6 +2607,11 @@ impl ApplicationHandler for PlayApp {
                             // E68: Esc closes an open container window first
                             // (SB 18), exactly like vanilla; only the second
                             // press opens the pause menu.
+                            let open_cid = self.session.inventory.lock().ok()
+                                .and_then(|inv| inv.window.as_ref().map(|window| window.container_id));
+                            trace_input(self.input_trace, "escape_key", self.mouse_grabbed, self.input_focused,
+                                self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                                format_args!("open_cid={open_cid:?}"));
                             if self.close_inventory_window() {
                                 self.session.input.clear_keys();
                                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
@@ -2611,11 +2755,18 @@ impl ApplicationHandler for PlayApp {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if self.mouse_grabbed {
-            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            let pending_before = (self.session.input.mouse_dx, self.session.input.mouse_dy);
+            let accepted = self.mouse_grabbed;
+            if accepted {
                 self.session.input.mouse_dx += dx;
                 self.session.input.mouse_dy += dy;
             }
+            trace_input(self.input_trace, "device_mouse_motion", self.mouse_grabbed, self.input_focused,
+                self.session.yaw, self.session.pitch,
+                (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                format_args!("accepted={accepted} delta=({dx:.3},{dy:.3}) pending_before=({:.3},{:.3})",
+                    pending_before.0, pending_before.1));
         }
     }
 
@@ -2698,8 +2849,17 @@ impl ApplicationHandler for PlayApp {
         let Some(ws) = self.state.as_mut() else { return };
 
         // fixed 20 TPS physics ticks (look applied per frame, before ticks)
+        let pending_before = (self.session.input.mouse_dx, self.session.input.mouse_dy);
+        let yaw_before = self.session.yaw;
+        let pitch_before = self.session.pitch;
         let (dx, dy) = self.session.input.drain_mouse();
+        trace_input(self.input_trace, "mouse_apply_begin", self.mouse_grabbed, self.input_focused,
+            yaw_before, pitch_before, pending_before,
+            format_args!("drained=({dx:.3},{dy:.3}) sensitivity={:.4}", self.options.sensitivity));
         self.session.apply_mouse_with_sensitivity(dx, dy, self.options.sensitivity);
+        trace_input(self.input_trace, "mouse_apply_end", self.mouse_grabbed, self.input_focused,
+            self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+            format_args!("applied=({dx:.3},{dy:.3}) yaw_before={yaw_before:.3} pitch_before={pitch_before:.3}"));
         let elapsed_ms = self.last_tick.elapsed().as_secs_f64() * 1000.0;
         self.last_tick = Instant::now();
         self.tick_accum_ms += elapsed_ms.min(250.0); // clamp catch-up (tab-switch)
@@ -2741,7 +2901,9 @@ impl ApplicationHandler for PlayApp {
             || entity_due;
         if needs_mesh {
             if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
-                eprintln!("mesh rebuild failed: {e}");
+                let message = format!("mesh rebuild failed: {e}");
+                eprintln!("{message}");
+                self.fatal_error.get_or_insert(message);
                 elwt.exit();
                 return;
             }
@@ -2787,7 +2949,9 @@ impl ApplicationHandler for PlayApp {
         }
         ws.hud_slot = self.session.selected_slot;
         if let Err(e) = ws.update_hud() {
-            eprintln!("hud upload failed: {e}");
+            let message = format!("hud upload failed: {e}");
+            eprintln!("{message}");
+            self.fatal_error.get_or_insert(message);
             elwt.exit();
             return;
         }
@@ -2795,7 +2959,9 @@ impl ApplicationHandler for PlayApp {
         match ws.render_frame(&self.session) {
             Ok(_) => {}
             Err(e) => {
-                eprintln!("frame failed: {e}");
+                let message = format!("frame failed: {e}");
+                eprintln!("{message}");
+                self.fatal_error.get_or_insert(message);
                 elwt.exit();
                 return;
             }
@@ -2944,27 +3110,13 @@ impl ApplicationHandler for PlayApp {
         }
         if let Some(ws) = &self.state {
             let _ = ws.ctx.device.wait_idle();
-            // Decisive evidence pair: swapchain readback vs the proven C3-4
-            // offscreen path, same camera, same moment.
-            let cam = session_camera(&self.session, self.hud.fov_degrees);
-            let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
-            let (mesh, used) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
-            eprintln!(
-                "[c4debug] exit: cam at {:?}/{:?}, {} chunks survived, {} indices",
-                cam.eye, cam.target, used, mesh.indices.len()
-            );
-            if let Ok((rf, rgba)) = crate::renderer::frame::render_rgba(
-                &mesh.vertices,
-                &mesh.indices,
-                ws.swapchain.extent.width,
-                ws.swapchain.extent.height,
-                &cam,
-            ) {
-                let img = image::RgbaImage::from_raw(rf.width, rf.height, rgba).unwrap();
-                let _ = img.save("work/c4_offscreen.png");
-                eprintln!("[c4debug] exit offscreen replay painted={}", rf.painted_pixels);
-            }
-            if let (Some(path), Some(index)) = (&self.cfg.screenshot_path, ws.last_presented_index) {
+            if let Some(reason) = &ws.surface_lost {
+                // The swapchain was torn down before the surface disappeared;
+                // reading it here is a use-after-destroy (observed as SIGSEGV).
+                eprintln!("screenshot skipped: surface lost ({reason})");
+            } else if let (Some(path), Some(index)) =
+                (&self.cfg.screenshot_path, ws.last_presented_index)
+            {
                 match ws.save_screenshot(index, path) {
                     Ok(painted) => {
                         self.stats.screenshot = Some(path.clone());
@@ -3006,6 +3158,8 @@ pub fn run_windowed(
         cfg,
         state: None,
         mouse_grabbed: false,
+        input_focused: None,
+        input_trace: std::env::var_os("MC_INPUT_TRACE").is_some(),
         cursor: (0.0, 0.0),
         shift_held: false,
         control_held: false,
@@ -3095,9 +3249,36 @@ pub fn run_windowed(
         net_packets,
         chunks_streamed,
         net_thread: Some(net_thread),
+        fatal_error: None,
     };
     event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
-    Ok(app.stats)
+    finish_window_run(app.stats, app.fatal_error)
+}
+
+fn finish_window_run(stats: RunStats, fatal_error: Option<String>) -> Result<RunStats, String> {
+    match fatal_error {
+        Some(error) => Err(error),
+        None => Ok(stats),
+    }
+}
+
+#[cfg(test)]
+mod window_outcome_tests {
+    use super::{finish_window_run, RunStats};
+
+    #[test]
+    fn fatal_callback_error_survives_event_loop_exit() {
+        let stats = RunStats { frames_presented: 121, ..RunStats::default() };
+        assert_eq!(finish_window_run(stats, Some("submit: DeviceLost".into())).unwrap_err(), "submit: DeviceLost");
+    }
+
+    #[test]
+    fn normal_close_or_frame_limit_preserves_success_stats() {
+        for frames_presented in [0, 121] {
+            let stats = RunStats { frames_presented, ..RunStats::default() };
+            assert_eq!(finish_window_run(stats, None).unwrap().frames_presented, frames_presented);
+        }
+    }
 }
 
 #[cfg(test)]

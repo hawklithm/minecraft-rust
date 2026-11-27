@@ -44,3 +44,6 @@ naga = { version = "23", features = ["wgsl-in", "spv-out"] }
 # System-local calendar day for the native `minecraft:local_time` item selector.
 # `clock` reads the OS local time zone; UTC would not match the native renderer.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[patch.crates-io]
+winit = { path = "vendor/winit-0.30.13" }

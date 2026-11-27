@@ -65,6 +65,12 @@ impl InputState {
         self.mouse_dy = 0.0;
         d
     }
+    /// Drop pending look input. Used on a cursor-grab transition, where the OS's
+    /// own cursor repositioning would otherwise be read as mouse-look.
+    pub fn clear_mouse(&mut self) {
+        self.mouse_dx = 0.0;
+        self.mouse_dy = 0.0;
+    }
     pub fn clear_keys(&mut self) {
         *self = InputState::default();
     }
