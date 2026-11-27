@@ -53,15 +53,15 @@ pub fn data_layer_get(layer: &[i8], x: usize, y: usize, z: usize) -> u8 {
     ((layer[pos] as u8) >> (4 * nibble)) & 15
 }
 
-/// Map a section index to its light-layer index using the wire mask.
-/// Layer k is the k-th set bit of `mask`. When a fixture sends no mask but
-/// still sends one layer per section (C1's synthetic wires), fall back to the
-/// identity mapping so decoding stays usable.
+/// Map a world-section index to the corresponding padded wire-mask bit.
+/// Wire bit 0 is the light section below the dimension; world section 0 is bit 1.
+/// Layer k is the k-th set bit of `mask`. Synthetic maskless C1 fixtures keep
+/// their identity fallback.
 pub fn layer_index_for_section(mask: u64, si: usize, layer_count: usize) -> Option<usize> {
     if si >= SECTION_COUNT {
         return None;
     }
-    let bit = 1u64 << si;
+    let bit = 1u64 << (si + 1);
     let idx = if mask == 0 && layer_count >= SECTION_COUNT {
         si
     } else {
@@ -77,9 +77,9 @@ pub fn layer_index_for_section(mask: u64, si: usize, layer_count: usize) -> Opti
     }
 }
 
-/// (sky, block) light levels at section-local coords. A section with no sky
-/// layer is `empty_sky_y_mask` in vanilla = fully exposed sky (15); a missing
-/// block layer means 0.
+/// (sky, block) light levels at section-local coords. World section `si` uses
+/// wire bit `si + 1`; any lower padding layer remains ahead of it in wire order.
+/// A section with no sky data layer reads as sky 15; missing block light reads 0.
 pub fn light_at(chunk: &ChunkData, si: usize, x: usize, y: usize, z: usize) -> (u8, u8) {
     let sky = layer_index_for_section(chunk.sky_y_mask, si, chunk.sky_light.len())
         .map(|k| data_layer_get(&chunk.sky_light[k], x, y, z))
@@ -422,20 +422,43 @@ mod tests {
 
     #[test]
     fn sky_mask_maps_layers_to_sections() {
-        // Real rust_server: (1<<24)-1, one layer per section -> identity.
-        let full = (1u64 << 24) - 1;
+        // Official wire world sections occupy bits 1..=24; bit 0/25 pad the ends.
+        let full = (1u64 << 25) - 2;
         assert_eq!(layer_index_for_section(full, 0, 24), Some(0));
         assert_eq!(layer_index_for_section(full, 4, 24), Some(4));
         assert_eq!(layer_index_for_section(full, 23, 24), Some(23));
-        // Sparse mask: sections 0 and 2 -> layers 0 and 1.
-        assert_eq!(layer_index_for_section(0b101, 0, 2), Some(0));
-        assert_eq!(layer_index_for_section(0b101, 1, 2), None);
-        assert_eq!(layer_index_for_section(0b101, 2, 2), Some(1));
+        // Lower and upper padding layers count in wire order but are never world sections.
+        let with_padding = full | 1 | (1u64 << 25);
+        assert_eq!(layer_index_for_section(with_padding, 0, 26), Some(1));
+        assert_eq!(layer_index_for_section(with_padding, 23, 26), Some(24));
+        assert_eq!(layer_index_for_section(with_padding, 24, 26), None);
+        // Sparse world sections 0 and 2, with both padding bits also present.
+        let sparse = 1 | (1 << 1) | (1 << 3) | (1 << 25);
+        assert_eq!(layer_index_for_section(sparse, 0, 4), Some(1));
+        assert_eq!(layer_index_for_section(sparse, 1, 4), None);
+        assert_eq!(layer_index_for_section(sparse, 2, 4), Some(2));
         // C1 synthetic wires with no mask but 24 layers -> identity fallback.
         assert_eq!(layer_index_for_section(0, 7, 24), Some(7));
         // Out of range / missing layer.
         assert_eq!(layer_index_for_section(full, 24, 24), None);
         assert_eq!(layer_index_for_section(full, 3, 2), None);
+    }
+
+    #[test]
+    fn light_at_skips_wire_padding_and_reads_world_sections() {
+        let mut sky = vec![layer_with(&[(0, 0, 0, 1)]), layer_with(&[(0, 0, 0, 5)])];
+        sky.push(layer_with(&[(0, 0, 0, 7)]));
+        sky.push(layer_with(&[(0, 0, 0, 11)]));
+        let mut block = vec![layer_with(&[(0, 0, 0, 2)]), layer_with(&[(0, 0, 0, 3)])];
+        block.push(layer_with(&[(0, 0, 0, 9)]));
+        block.push(layer_with(&[(0, 0, 0, 12)]));
+        let mask = 1 | (1 << 1) | (1 << 24) | (1 << 25);
+        let chunk = chunk_with_light(mask, mask, sky, block);
+
+        // The first and last data layers belong to padding bits 0 and 25.
+        assert_eq!(light_at(&chunk, 0, 0, 0, 0), (5, 3));
+        assert_eq!(light_at(&chunk, 23, 0, 0, 0), (7, 9));
+        assert_eq!(layer_index_for_section(mask, 24, 4), None);
     }
 
     #[test]
@@ -451,7 +474,7 @@ mod tests {
     fn face_light_samples_the_outside_air_cell() {
         let mut layers = vec![vec![0i8; 2048]; 24];
         layers[5] = vec![-1i8; 2048]; // section 5 (y 16..31): full daylight
-        let c = chunk_with_light((1u64 << 24) - 1, 0, layers, Vec::new());
+        let c = chunk_with_light((1u64 << 25) - 2, 0, layers, Vec::new());
         // Block at section 4 / y=15, i.e. absolute y=15. Its UP neighbour is
         // absolute y=16 → section 5 (daylight). Side neighbour stays in 4.
         let top = face_light(&c, 4, 5, 15, 5, 4);
@@ -466,7 +489,7 @@ mod tests {
     #[test]
     fn chunk_border_face_is_sky_exposed() {
         let layers = vec![vec![0i8; 2048]; 24]; // no light anywhere in-chunk
-        let c = chunk_with_light((1u64 << 24) - 1, 0, layers, Vec::new());
+        let c = chunk_with_light((1u64 << 25) - 2, 0, layers, Vec::new());
         let border_west = face_light(&c, 4, 0, 5, 5, 1); // -X, outside x = -1
         let border_north = face_light(&c, 4, 5, 5, 0, 5); // -Z, outside z = -1
         let interior = face_light(&c, 4, 5, 5, 5, 1); // -X, outside x = 4
@@ -515,8 +538,8 @@ mod tests {
             }
             data
         };
-        let c_dim = chunk_with_light(1 << 4, 0, vec![dim], Vec::new());
-        let c_bright = chunk_with_light(1 << 4, 0, vec![bright], Vec::new());
+        let c_dim = chunk_with_light(1 << 5, 0, vec![dim], Vec::new());
+        let c_bright = chunk_with_light(1 << 5, 0, vec![bright], Vec::new());
         assert_eq!(light_at(&c_dim, 4, 0, 0, 0), (0, 0));
         assert_eq!(light_at(&c_bright, 4, 0, 0, 0), (15, 0));
         let top_dim = face_light(&c_dim, 4, 0, 0, 0, 4); // up face

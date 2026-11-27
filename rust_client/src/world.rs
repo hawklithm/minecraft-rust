@@ -1,6 +1,6 @@
 //! World data surface (C1) — reconstruct the client-side world from
-//! `level_chunk_with_light` (CB 42) wire bytes, **mirrored from rust_server's
-//! chunk codecs** (rust_server/src/chunk_packet.rs `read_section` /
+//! `level_chunk_with_light` (CB 42) wire bytes, mirrored from the shared chunk
+//! codecs (rust_server/src/chunk_packet.rs `read_section` /
 //! `read_section_palette` / `read_heightmaps` / `read_light_data`, and
 //! rust_server/src/chunk_nbt.rs `palette_bits` / `bit_storage_long_count`).
 //!
@@ -11,6 +11,9 @@
 //!   [varint block-entity-count (0 in L6)]
 //!   [light data: 4 bitsets + varint sky-count + 2048-byte layers
 //!                + varint block-count + 2048-byte layers]
+//! Light wire bits are padded: bit 0 is sectionY -5, world sections -4..19
+//! map to bits 1..24, and bit 25 is sectionY 20. Payload decoding retains the
+//! full wire masks/layer order; rendering and updates skip the two pads.
 //!
 //! Each section: [u16 BE nonEmptyBlocks][u16 BE fluids]
 //!               [block palette][biome palette].
@@ -63,14 +66,13 @@ pub struct ChunkData {
     /// Heightmaps (id, values) — id 1=WORLD_SURFACE, 4=MOTION_BLOCKING,
     /// 5=MOTION_BLOCKING_NO_LEAVES. Values are per-column (256 columns).
     pub heightmaps: Vec<(u32, Vec<i64>)>,
-    /// Sky light layers (2048-byte DataLayer each). Layer k belongs to the
-    /// section whose index is the k-th set bit of `sky_y_mask`.
+    /// Sky light layers (2048-byte DataLayer each) in raw wire-mask order.
+    /// A lower padding bit 0, when present, occupies a layer before world bit 1.
     pub sky_light: Vec<Vec<i8>>,
-    /// Block light layers (same mask ordering via `block_y_mask`).
+    /// Block light layers in raw wire-mask order.
     pub block_light: Vec<Vec<i8>>,
-    /// `ClientboundLightUpdatePacketData` masks (bit k = section index k).
-    /// C1 originally discarded these; C3-3 needs them to map a light layer
-    /// back to its section without guessing.
+    /// `ClientboundLightUpdatePacketData` masks retained as wire bitsets:
+    /// world section index `si` maps to bit `si + 1`; bits 0 and 25 are padding.
     pub sky_y_mask: u64,
     pub block_y_mask: u64,
     pub empty_sky_y_mask: u64,
@@ -378,9 +380,29 @@ mod e91_tests {
             })
             .is_err());
         }
+
+        let world_mask = (1u64 << 25) - 2;
+        let padded_mask = 1 | (1u64 << 6) | (1u64 << 25); // lower pad, section 5, upper pad
+        let padded_sky_mask = 1 | (1u64 << 1) | (1u64 << 25);
+        let padded = light_payload(
+            [padded_sky_mask, padded_mask, world_mask & !(1u64 << 1), world_mask & !(1u64 << 6)],
+            &[2048, 2048, 2048],
+            &[2048, 2048, 2048],
+        );
+        let mut with_following_field = padded.clone();
+        with_following_field.extend_from_slice(&[0xA5, 0x5A]);
+        let mut offset = 0;
+        let decoded = read_light_layers(&with_following_field, &mut offset);
+        assert_eq!(decoded.0, padded_sky_mask);
+        assert_eq!(decoded.1, padded_mask);
+        assert_eq!(decoded.4.len(), 3, "sky padding layers are consumed before block light");
+        assert_eq!(decoded.5.len(), 3, "block padding layers and its world layer are consumed");
+        assert_eq!(offset, padded.len(), "the following field starts after every padded layer");
+        assert_eq!(&with_following_field[offset..], &[0xA5, 0x5A]);
     }
 
     fn chunk(x: i32, z: i32) -> ChunkData {
+        let world_section_mask = (1u64 << 25) - 2; // official wire bits 1..=24; bit 0/25 are padding
         ChunkData {
             x, z,
             sections: (0..24)
@@ -389,10 +411,10 @@ mod e91_tests {
             heightmaps: Vec::new(),
             sky_light: vec![vec![0i8; 2048]; 24],
             block_light: Vec::new(),
-            sky_y_mask: (1u64 << 24) - 1,
+            sky_y_mask: world_section_mask,
             block_y_mask: 0,
             empty_sky_y_mask: 0,
-            empty_block_y_mask: (1u64 << 24) - 1,
+            empty_block_y_mask: world_section_mask,
         }
     }
 
@@ -402,21 +424,25 @@ mod e91_tests {
         p::write_varint(&mut payload, 3u32);
         p::write_varint(&mut payload, (-2i32) as u32);
         write_bitset(&mut payload, 0); // no sky layers in the delta
-        write_bitset(&mut payload, 1u64 << 5); // one block layer (section 5)
+        let world_section_mask = (1u64 << 25) - 2; // official wire bits 1..=24
+        let padded_update_mask = 1 | (1u64 << 6) | (1u64 << 25); // lower pad, section 5, upper pad
+        write_bitset(&mut payload, padded_update_mask);
         write_bitset(&mut payload, 0);
-        write_bitset(&mut payload, ((1u64 << 24) - 1) & !(1u64 << 5));
+        write_bitset(&mut payload, world_section_mask & !(1u64 << 6));
         p::write_varint(&mut payload, 0);
-        p::write_varint(&mut payload, 1);
-        let mut layer = vec![0u8; 2048];
-        layer[10] = 0x0e; // cell index 20 = (y0<<8)|(z1<<4)|x4 → level 14
-        p::write_varint(&mut payload, 2048);
-        payload.extend_from_slice(&layer);
+        p::write_varint(&mut payload, 3); // two boundary padding layers plus section 5
+        for value in [15u8, 14u8, 3u8] {
+            let mut layer = vec![0u8; 2048];
+            layer[10] = value; // cell index 20 = (y0<<8)|(z1<<4)|x4
+            p::write_varint(&mut payload, 2048);
+            payload.extend_from_slice(&layer);
+        }
 
         let u = decode_light_update(&payload).expect("decode light_update");
         assert_eq!((u.x, u.z), (3, -2));
         assert_eq!(u.sky_y_mask, 0);
-        assert_eq!(u.block_y_mask, 1u64 << 5);
-        assert_eq!(u.block_light.len(), 1);
+        assert_eq!(u.block_y_mask, padded_update_mask);
+        assert_eq!(u.block_light.len(), 3, "both boundary padding layers are decoded");
         assert_eq!(u.block_light[0].len(), 2048);
 
         let mut world = World::new();
@@ -425,12 +451,14 @@ mod e91_tests {
         let c = world.chunk(3, -2).unwrap();
         // The delta deliberately carries no sky layers → keep the original 24.
         assert_eq!(c.sky_light.len(), 24);
-        assert_eq!(c.sky_y_mask, (1u64 << 24) - 1);
+        assert_eq!(c.sky_y_mask, world_section_mask);
         assert_eq!(c.block_light.len(), 1);
-        assert_eq!(c.block_y_mask, 1u64 << 5);
+        assert_eq!(c.block_y_mask, 1u64 << 6, "padding entries are not mapped to world sections");
+        assert_eq!(c.block_y_mask | c.empty_block_y_mask, world_section_mask);
         // Section 5's layer is layer 0; the lit nibble reads back as 14.
         assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[0], 4, 0, 1), 14);
         assert_eq!(crate::renderer::lighter::light_at(c, 5, 4, 0, 1), (0, 14));
+        assert_eq!(crate::renderer::lighter::light_at(c, 0, 4, 0, 1).1, 0, "lower pad is not section 0");
         // A section not in the mask has no block-light layer → 0.
         assert_eq!(crate::renderer::lighter::light_at(c, 6, 4, 0, 1), (0, 0));
     }
@@ -443,9 +471,9 @@ mod e91_tests {
         let mut l6 = vec![0i8; 2048];
         l5[0] = 0x0e; // section 5, cell 0 -> 14
         l6[0] = 0x09; // section 6, cell 0 -> 9
-        c.block_y_mask = (1u64 << 5) | (1u64 << 6);
+        c.block_y_mask = (1u64 << 6) | (1u64 << 7);
         c.block_light = vec![l5, l6];
-        c.empty_block_y_mask = ((1u64 << 24) - 1) & !c.block_y_mask;
+        c.empty_block_y_mask = ((1u64 << 25) - 2) & !c.block_y_mask;
         world.insert_chunk(c);
 
         // Vanilla-style filtered delta: only section 6 changed. Sections in
@@ -455,23 +483,43 @@ mod e91_tests {
         p::write_varint(&mut payload, 0);
         p::write_varint(&mut payload, 0);
         write_bitset(&mut payload, 0);
-        write_bitset(&mut payload, 1u64 << 6);
+        write_bitset(&mut payload, 1 | (1u64 << 7) | (1u64 << 25));
         write_bitset(&mut payload, 0);
         write_bitset(&mut payload, 0);
         p::write_varint(&mut payload, 0);
-        p::write_varint(&mut payload, 1);
-        let mut l6_new = vec![0i8; 2048];
-        l6_new[0] = 0x0c; // 12
-        p::write_varint(&mut payload, 2048);
-        payload.extend(l6_new.iter().map(|&b| b as u8));
+        p::write_varint(&mut payload, 3);
+        for value in [15u8, 12u8, 3u8] {
+            let mut layer = vec![0u8; 2048];
+            layer[0] = value;
+            p::write_varint(&mut payload, 2048);
+            payload.extend(layer);
+        }
         let u = decode_light_update(&payload).unwrap();
         assert!(world.apply_light_update(u));
         let c = world.chunk(0, 0).unwrap();
-        assert_eq!(c.block_y_mask, (1u64 << 5) | (1u64 << 6));
+        assert_eq!(c.block_y_mask, (1u64 << 6) | (1u64 << 7));
         assert_eq!(c.block_light.len(), 2);
         assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[0], 0, 0, 0), 14);
         assert_eq!(crate::renderer::lighter::data_layer_get(&c.block_light[1], 0, 0, 0), 12);
+        assert_eq!(crate::renderer::lighter::light_at(c, 5, 0, 0, 0).1, 14);
+        assert_eq!(crate::renderer::lighter::light_at(c, 6, 0, 0, 0).1, 12);
         assert_eq!(c.sky_light.len(), 24, "sky layers untouched by a block-only delta");
+
+        // An empty wire bit clears world section 5 without clearing section 6.
+        let mut clear = Vec::new();
+        p::write_varint(&mut clear, 0);
+        p::write_varint(&mut clear, 0);
+        write_bitset(&mut clear, 0);
+        write_bitset(&mut clear, 0);
+        write_bitset(&mut clear, 0);
+        write_bitset(&mut clear, 1u64 << 6);
+        p::write_varint(&mut clear, 0);
+        p::write_varint(&mut clear, 0);
+        assert!(world.apply_light_update(decode_light_update(&clear).unwrap()));
+        let c = world.chunk(0, 0).unwrap();
+        assert_eq!(c.block_y_mask, 1u64 << 7);
+        assert_eq!(crate::renderer::lighter::light_at(c, 5, 0, 0, 0).1, 0);
+        assert_eq!(crate::renderer::lighter::light_at(c, 6, 0, 0, 0).1, 12);
     }
 
     #[test]
@@ -809,6 +857,7 @@ fn read_bit_set(buf: &[u8], off: &mut usize) -> u64 {
 
 /// The `ClientboundLightUpdatePacketData` tail shared by CB 46 and CB 49:
 /// four little-endian BitSets followed by the sky / block `DataLayer` lists.
+/// Boundary bits 0/25 and their data layers remain in wire order for callers.
 fn read_light_layers(
     payload: &[u8],
     off: &mut usize,
@@ -876,7 +925,8 @@ pub fn decode_light_update(payload: &[u8]) -> Option<LightUpdate> {
 /// blockFilter)` only visits the sections named by the filter: a section that
 /// appears in **neither** `mask` nor `emptyMask` is unchanged and must be
 /// kept. `emptyMask` means the layer is genuinely all-zero
-/// (`DataLayer.isEmpty()`), so those sections are cleared.
+/// (`DataLayer.isEmpty()`), so those sections are cleared. Only world bits
+/// 1..=24 are merged; the two protocol boundary pads are consumed but dropped.
 fn merge_light_layers(
     old_mask: u64,
     old_layers: &[Vec<i8>],
@@ -886,32 +936,32 @@ fn merge_light_layers(
 ) -> (u64, u64, Vec<Vec<i8>>) {
     const SECTIONS: usize = 24;
     let mut by_section: Vec<Option<Vec<i8>>> = vec![None; SECTIONS];
-    let mut k = 0usize;
     for si in 0..SECTIONS {
-        if (old_mask >> si) & 1 == 1 {
+        let bit = 1u64 << (si + 1); // skip the lower padding bit before indexing layer arrays
+        if old_mask & bit != 0 {
+            let k = (old_mask & (bit - 1)).count_ones() as usize;
             if let Some(layer) = old_layers.get(k) {
                 by_section[si] = Some(layer.clone());
             }
-            k += 1;
         }
     }
-    let mut k = 0usize;
     for si in 0..SECTIONS {
-        if (new_mask >> si) & 1 == 1 {
+        let bit = 1u64 << (si + 1);
+        if new_mask & bit != 0 {
+            let k = (new_mask & (bit - 1)).count_ones() as usize;
             if let Some(layer) = new_layers.get(k) {
                 by_section[si] = Some(layer.clone());
             }
-            k += 1;
-        } else if (empty_mask >> si) & 1 == 1 {
+        } else if empty_mask & bit != 0 {
             by_section[si] = None;
         }
     }
-    let full = (1u64 << SECTIONS) - 1;
+    let full = (1u64 << (SECTIONS + 1)) - 2; // wire bits 1..=24; boundary padding is not world data
     let mut mask = 0u64;
     let mut layers = Vec::new();
     for (si, layer) in by_section.into_iter().enumerate() {
         if let Some(l) = layer {
-            mask |= 1u64 << si;
+            mask |= 1u64 << (si + 1);
             layers.push(l);
         }
     }
