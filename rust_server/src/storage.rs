@@ -14,7 +14,7 @@
 //!    `(x & 31) + (z & 31) * 32` (see `RegionFile.getOffset` / `anvil.rs`).
 //!  - `level.dat` is a **gzipped** named NBT compound read through
 //!    `LevelStorageSource.dataFile()` (`LevelStorageSource.java:303`); its
-//!    `Data` compound carries `DataVersion`, `LevelName`, `SpawnX/Y/Z`,
+//!    `Data` compound carries `DataVersion`, `LevelName`, native `spawn`,
 //!    `version` and `WorldGenSettings.seed`. The previous file is rolled to
 //!    `level.dat_old` on save (`LevelStorageSource` safe-save path).
 //!  - Autosave: `MinecraftServer.java:208` `AUTOSAVE_INTERVAL = 6000` ticks
@@ -41,11 +41,52 @@ pub const AUTOSAVE_TICKS: u64 = 6000;
 /// `RegionFileStorage` chunk coordinates are `chunkX >> 5`.
 const REGION_SHIFT: i32 = 5;
 
+/// Native `LevelData.RespawnData` shared world spawn record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedSpawn {
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl SharedSpawn {
+    fn validate_native_codec(&self) -> Result<(), String> {
+        let canonical = component_core::identifier::canonical(&self.dimension)
+            .map_err(|_| format!("invalid shared spawn dimension {:?}", self.dimension))?;
+        if canonical != self.dimension {
+            return Err(format!("shared spawn dimension must be canonical: {:?}", self.dimension));
+        }
+        if !self.yaw.is_finite() || !(-180.0..=180.0).contains(&self.yaw) {
+            return Err(format!("shared spawn yaw outside native RespawnData range: {}", self.yaw));
+        }
+        if !self.pitch.is_finite() || !(-90.0..=90.0).contains(&self.pitch) {
+            return Err(format!("shared spawn pitch outside native RespawnData range: {}", self.pitch));
+        }
+        Ok(())
+    }
+}
+
+impl Default for SharedSpawn {
+    fn default() -> Self {
+        Self {
+            dimension: "minecraft:overworld".to_string(),
+            x: 0,
+            y: 0,
+            z: 0,
+            yaw: 0.0,
+            pitch: 0.0,
+        }
+    }
+}
+
 /// `level.dat` fields the server actually needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LevelData {
     pub seed: i64,
-    pub spawn: (i32, i32),
+    pub shared_spawn: SharedSpawn,
     pub data_version: i32,
     /// E76: 时钟 `totalTicks`（单调递增，客户端取 mod 24000 当相位）。
     pub day_time: i64,
@@ -68,11 +109,11 @@ pub struct LevelData {
 
 impl Default for LevelData {
     /// What a fresh `Generating` level uses: the project's pinned seed 42 and
-    /// the vanilla default spawn column (0, 0).
+    /// the native default shared respawn record.
     fn default() -> Self {
         Self {
             seed: 42,
-            spawn: (0, 0),
+            shared_spawn: SharedSpawn::default(),
             data_version: chunk_nbt::DATA_VERSION_26_3,
             day_time: 0,
             game_time: 0,
@@ -107,14 +148,84 @@ pub fn chunk_slot(chunk_x: i32, chunk_z: i32) -> ChunkPos2D {
     ChunkPos2D { x: chunk_x & 31, z: chunk_z & 31 }
 }
 
+fn shared_spawn_to_nbt(spawn: &SharedSpawn) -> Result<Compound, String> {
+    spawn.validate_native_codec()?;
+    // RespawnData.CODEC -> GlobalPos.CODEC -> BlockPos.CODEC. NBT's native
+    // IntStream writer emits this exact three-element IntArrayTag shape.
+    let mut record = Compound::new();
+    record.put_string("dimension", &spawn.dimension);
+    record.put_int_array("pos", vec![spawn.x, spawn.y, spawn.z]);
+    record.put_float("yaw", spawn.yaw);
+    record.put_float("pitch", spawn.pitch);
+    Ok(record)
+}
+
+fn nbt_numeric_to_f32(tag: &Tag) -> Option<f32> {
+    // Native Codec.FLOAT asks NbtOps for a Number, then uses Number.floatValue.
+    Some(match tag {
+        Tag::Byte(value) => *value as f32,
+        Tag::Short(value) => *value as f32,
+        Tag::Int(value) => *value as f32,
+        Tag::Long(value) => *value as f32,
+        Tag::Float(value) => *value,
+        Tag::Double(value) => *value as f32,
+        _ => return None,
+    })
+}
+
+/// Java `Number.intValue`: floating values truncate toward zero and saturate
+/// outside the `i32` range; integral `long` values keep Java's low 32 bits.
+fn nbt_numeric_to_i32(tag: &Tag) -> Option<i32> {
+    Some(match tag {
+        Tag::Byte(value) => *value as i32,
+        Tag::Short(value) => *value as i32,
+        Tag::Int(value) => *value,
+        Tag::Long(value) => *value as i32,
+        Tag::Float(value) => *value as i32,
+        Tag::Double(value) => *value as i32,
+        _ => return None,
+    })
+}
+
+fn block_pos_from_nbt(tag: &Tag) -> Option<[i32; 3]> {
+    // NbtOps#getIntStream special-cases IntArrayTag; its CollectionTag fallback
+    // converts numeric members through DynamicOps#getIntStream/Number.intValue.
+    let values = match tag {
+        Tag::IntArray(values) => values.clone(),
+        Tag::ByteArray(values) => values.iter().map(|value| *value as i32).collect(),
+        Tag::LongArray(values) => values.iter().map(|value| *value as i32).collect(),
+        Tag::List(values) => values
+            .iter()
+            .map(nbt_numeric_to_i32)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let [x, y, z] = values.as_slice() else { return None };
+    Some([*x, *y, *z])
+}
+
+fn shared_spawn_from_nbt(tag: &Tag) -> Option<SharedSpawn> {
+    let Tag::Compound(record) = tag else { return None };
+    let dimension = component_core::identifier::canonical(record.get_string("dimension")?).ok()?;
+    let [x, y, z] = block_pos_from_nbt(record.get("pos")?)?;
+    let spawn = SharedSpawn {
+        dimension,
+        x,
+        y,
+        z,
+        yaw: nbt_numeric_to_f32(record.get("yaw")?)?,
+        pitch: nbt_numeric_to_f32(record.get("pitch")?)?,
+    };
+    spawn.validate_native_codec().ok()?;
+    Some(spawn)
+}
+
 /// The `Data` compound of `level.dat` (PrimaryLevelData.save).
-pub fn level_data_to_nbt(level: &LevelData) -> Compound {
+pub fn level_data_to_nbt(level: &LevelData) -> Result<Compound, String> {
     let mut data = Compound::new();
     data.put_int("DataVersion", level.data_version);
     data.put_string("LevelName", "world");
-    data.put_int("SpawnX", level.spawn.0);
-    data.put_int("SpawnY", 64);
-    data.put_int("SpawnZ", level.spawn.1);
+    data.put_compound("spawn", shared_spawn_to_nbt(&level.shared_spawn)?);
     data.put_int("version", LEVEL_VERSION);
     data.put_string("version_name", "26.3");
     // E76: 时钟与天气。**本仓自定键**（原版 26.3 用 `WorldClocks` 复合标签，
@@ -141,7 +252,7 @@ pub fn level_data_to_nbt(level: &LevelData) -> Compound {
     data.put_compound("WorldGenSettings", gen);
     let mut root = Compound::new();
     root.put_compound("Data", data);
-    root
+    Ok(root)
 }
 
 /// Inverse of `level_data_to_nbt`; every field is optional so a truncated or
@@ -172,8 +283,27 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
         },
         _ => true,
     };
-    if let (Some(x), Some(z)) = (data.get_int("SpawnX"), data.get_int("SpawnZ")) {
-        level.spawn = (x, z);
+    match data.get("spawn") {
+        // PrimaryLevelData.parse decodes the entire CODEC record and uses
+        // RespawnData.DEFAULT if the key is malformed. Do not mix legacy fields
+        // into a present-but-invalid modern record.
+        Some(tag) => {
+            if let Some(spawn) = shared_spawn_from_nbt(tag) {
+                level.shared_spawn = spawn;
+            }
+        }
+        None => {
+            // Compatibility with worlds written by this project before the
+            // native `Data.spawn` record existed.
+            if let (Some(x), Some(z)) = (data.get_int("SpawnX"), data.get_int("SpawnZ")) {
+                level.shared_spawn = SharedSpawn {
+                    x,
+                    y: data.get_int_or("SpawnY", 64),
+                    z,
+                    ..SharedSpawn::default()
+                };
+            }
+        }
     }
     match data.get("WorldGenSettings") {
         Some(Tag::Compound(gen)) => {
@@ -852,12 +982,14 @@ impl WorldStorage {
 
     /// Write `level.dat` (gzip) and roll the previous one to `level.dat_old`.
     pub fn save_level(&mut self) -> Result<(), String> {
+        // Validate and encode before rotating the previous file so an invalid
+        // shared RespawnData cannot destroy the last readable level.dat.
+        let root = level_data_to_nbt(&self.level)?;
+        let raw = nbt::to_bytes(&root, "");
         let path = self.level_path();
         if path.exists() {
             let _ = std::fs::rename(&path, self.root.join("level.dat_old"));
         }
-        let root = level_data_to_nbt(&self.level);
-        let raw = nbt::to_bytes(&root, "");
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
@@ -1237,6 +1369,14 @@ mod tests {
     use super::*;
     use crate::worldgen::{generate_chunk, AIR, HEIGHT, MIN_Y};
 
+    fn bytes_from_hex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -1252,14 +1392,220 @@ mod tests {
 
     #[test]
     fn level_dat_round_trip_keeps_seed_and_spawn() {
-        let level = LevelData { seed: 42, spawn: (3, -7), ..LevelData::default() };
-        let nbt = level_data_to_nbt(&level);
+        let level = LevelData {
+            seed: 42,
+            shared_spawn: SharedSpawn {
+                dimension: "minecraft:overworld".to_string(),
+                x: 3,
+                y: 79,
+                z: -7,
+                yaw: 15.0,
+                pitch: -4.5,
+            },
+            ..LevelData::default()
+        };
+        let nbt = level_data_to_nbt(&level).unwrap();
         assert_eq!(level_data_from_nbt(&nbt), level);
         // Vanilla shape: root has a `Data` compound with the seed nested.
         let Some(Tag::Compound(data)) = nbt.get("Data") else { panic!("no Data") };
         let Some(Tag::Compound(gen)) = data.get("WorldGenSettings") else { panic!("no settings") };
         assert_eq!(gen.get_long("seed"), Some(42));
         assert_eq!(data.get_int("version"), Some(LEVEL_VERSION));
+    }
+
+    #[test]
+    fn shared_spawn_reads_native_level_dat_codec_fixtures_and_emits_rust_nbt() {
+        // Exact copy of native_oracle/attempt_007/native_respawn_data_results.json
+        // (SHA-256 4b4bf159be7067870540e942cfb3eb9d97bc52bc3b2e0c9f910249b40262fab9).
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../work/alignment/mcx_20261127/build/spawn_contract_3r/native_fixture_copy/native_respawn_data_results.json"
+        ))
+        .expect("native RespawnData fixture JSON");
+        let cases = fixture["cases"].as_array().expect("fixture cases");
+
+        for case in cases {
+            let dimension = case["dimension"].as_str().expect("dimension").to_string();
+            let pos = case["block_pos_xyz"].as_array().expect("block_pos_xyz");
+            let expected = SharedSpawn {
+                dimension,
+                x: i32::try_from(pos[0].as_i64().expect("x")).unwrap(),
+                y: i32::try_from(pos[1].as_i64().expect("y")).unwrap(),
+                z: i32::try_from(pos[2].as_i64().expect("z")).unwrap(),
+                yaw: case["yaw"].as_f64().expect("yaw") as f32,
+                pitch: case["pitch"].as_f64().expect("pitch") as f32,
+            };
+            let native_bytes = bytes_from_hex(
+                case["world_nbt_uncompressed_hex"]
+                    .as_str()
+                    .expect("native NBT bytes"),
+            );
+            let (name, native_root) = nbt::from_bytes(&native_bytes).expect("native NBT fixture");
+            assert_eq!(name, "");
+            let parsed = level_data_from_nbt(&native_root);
+            assert_eq!(parsed.shared_spawn, expected);
+
+            let native_stream = bytes_from_hex(
+                case["stream_hex"].as_str().expect("native stream bytes"),
+            );
+            assert_eq!(
+                crate::game_login::encode_set_default_spawn_position(&parsed.shared_spawn),
+                native_stream,
+                "CB88 STREAM_CODEC bytes for {}",
+                case["case"].as_str().unwrap_or("unnamed")
+            );
+
+            let mut level = LevelData::default();
+            level.shared_spawn = expected.clone();
+            let rust_root = level_data_to_nbt(&level).expect("valid SharedSpawn");
+            let native_data = native_root
+                .get_compound("Data")
+                .expect("native Data compound");
+            let native_spawn = native_data.get_compound("spawn").expect("native spawn record");
+            let rust_data = rust_root.get_compound("Data").expect("Rust Data compound");
+            let rust_spawn = rust_data.get_compound("spawn").expect("Rust spawn record");
+            assert_eq!(rust_spawn, native_spawn);
+            assert!(rust_data.get("SpawnX").is_none());
+            assert!(rust_data.get("SpawnY").is_none());
+            assert!(rust_data.get("SpawnZ").is_none());
+
+            if expected.dimension == "minecraft:overworld" && expected.x == 12 {
+                let rust_level_dat = nbt::to_bytes(&rust_root, "");
+                let hex: String = rust_level_dat.iter().map(|byte| format!("{byte:02x}")).collect();
+                println!("MCX3R_SHARED_SPAWN_RUST_LEVEL_NBT_HEX={hex}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_spawn_uses_legacy_fields_only_when_native_key_is_absent() {
+        let mut data = Compound::new();
+        data.put_int("SpawnX", -41);
+        data.put_int("SpawnZ", 77);
+        let mut root = Compound::new();
+        root.put_compound("Data", data.clone());
+        let loaded = level_data_from_nbt(&root);
+        assert_eq!(
+            loaded.shared_spawn,
+            SharedSpawn { x: -41, y: 64, z: 77, ..SharedSpawn::default() }
+        );
+
+        data.put_int("SpawnY", 91);
+        root.put_compound("Data", data);
+        assert_eq!(level_data_from_nbt(&root).shared_spawn.y, 91);
+
+        let modern = SharedSpawn {
+            dimension: "minecraft:the_nether".to_string(),
+            x: 8,
+            y: 65,
+            z: -12,
+            yaw: 20.0,
+            pitch: 3.0,
+        };
+        let mut data = Compound::new();
+        data.put_int("SpawnX", 1000);
+        data.put_int("SpawnY", 64);
+        data.put_int("SpawnZ", 2000);
+        data.put_compound("spawn", shared_spawn_to_nbt(&modern).unwrap());
+        let mut root = Compound::new();
+        root.put_compound("Data", data);
+        assert_eq!(level_data_from_nbt(&root).shared_spawn, modern);
+    }
+
+    #[test]
+    fn native_respawn_codec_decode_edges_match_native_values_and_whole_defaults() {
+        // Exact copy of the locally pinned native edge capture; this runs the
+        // RespawnData.CODEC inputs through Rust NBT parsing, not PrimaryLevelData.parse.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../work/alignment/mcx_20261127/build/spawn_contract_3r/native_fixture_copy/decode_edges_attempt_001/native_respawn_decode_edges.json"
+        ))
+        .expect("native decode-edge fixture JSON");
+        let cases = fixture["cases"].as_array().expect("fixture cases");
+        assert_eq!(cases.len(), 14);
+        let mut successes = 0usize;
+        let mut defaults = 0usize;
+        for case in cases {
+            let native_bytes = bytes_from_hex(
+                case["nbt_uncompressed_hex"]
+                    .as_str()
+                    .expect("edge NBT bytes"),
+            );
+            let (name, native_root) = nbt::from_bytes(&native_bytes).expect("native edge NBT");
+            assert_eq!(name, "");
+            assert_eq!(case["nbt_io_readback_equals_input"], true);
+
+            let actual = level_data_from_nbt(&native_root).shared_spawn;
+            let expected = &case["result_or_default"];
+            let expected_spawn = SharedSpawn {
+                dimension: expected["dimension"].as_str().expect("dimension").to_string(),
+                x: i32::try_from(expected["x"].as_i64().expect("x")).unwrap(),
+                y: i32::try_from(expected["y"].as_i64().expect("y")).unwrap(),
+                z: i32::try_from(expected["z"].as_i64().expect("z")).unwrap(),
+                yaw: expected["yaw"].as_f64().expect("yaw") as f32,
+                pitch: expected["pitch"].as_f64().expect("pitch") as f32,
+            };
+            assert_eq!(actual, expected_spawn, "native decode edge {}", case["case"]);
+            assert_eq!(
+                actual.yaw.to_bits(),
+                u32::from_str_radix(expected["yaw_raw_f32_bits_hex"].as_str().unwrap(), 16).unwrap()
+            );
+            assert_eq!(
+                actual.pitch.to_bits(),
+                u32::from_str_radix(expected["pitch_raw_f32_bits_hex"].as_str().unwrap(), 16).unwrap()
+            );
+            let success = case["dataresult_success"].as_bool().unwrap();
+            assert_eq!(case["used_default_fallback"].as_bool().unwrap(), !success);
+            if success {
+                successes += 1;
+            } else {
+                defaults += 1;
+            }
+        }
+        assert_eq!((successes, defaults), (5, 9));
+    }
+
+    #[test]
+    fn malformed_native_spawn_does_not_fall_back_to_legacy_fields() {
+        let expected = SharedSpawn::default();
+
+        let mut data = Compound::new();
+        data.put_int("SpawnX", 123);
+        data.put_int("SpawnZ", 456);
+        data.put_int("spawn", 1); // Wrong root type: Native CODEC decode fails.
+        let mut root = Compound::new();
+        root.put_compound("Data", data);
+        assert_eq!(level_data_from_nbt(&root).shared_spawn, expected);
+    }
+
+    #[test]
+    fn shared_spawn_survives_level_dat_save_and_reopen() {
+        let dir = temp_dir("shared_spawn_round_trip");
+        let expected = SharedSpawn {
+            dimension: "minecraft:the_nether".to_string(),
+            x: -513,
+            y: 72,
+            z: 1025,
+            yaw: -90.0,
+            pitch: 35.5,
+        };
+        let mut storage = WorldStorage::open(&dir);
+        storage.level.shared_spawn = expected.clone();
+        storage.save_level().unwrap();
+        let reopened = WorldStorage::open(&dir);
+        assert_eq!(reopened.level.shared_spawn, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_shared_spawn_refuses_save_before_rotating_existing_level_dat() {
+        let dir = temp_dir("shared_spawn_reject_invalid");
+        let mut storage = WorldStorage::open(&dir);
+        let path = storage.level_path();
+        let before = std::fs::read(&path).expect("initial level.dat");
+        storage.level.shared_spawn.pitch = f32::INFINITY;
+        assert!(storage.save_level().unwrap_err().contains("pitch"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!dir.join("level.dat_old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// E135: the villager compound keeps the vanilla tag names
@@ -1319,7 +1665,7 @@ mod tests {
         let dir = temp_dir("nolevel");
         let storage = WorldStorage::open(&dir);
         assert_eq!(storage.level.seed, 42);
-        assert_eq!(storage.level.spawn, (0, 0));
+        assert_eq!(storage.level.shared_spawn, SharedSpawn::default());
         assert!(storage.level_path().ends_with("level.dat"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1574,7 +1920,7 @@ mod tests {
     fn e293_level_dat_game_type_round_trips_as_int() {
         // Written as TAG_Int, not byte: the vanilla key/type pair.
         let level = LevelData { game_type: 1, ..LevelData::default() };
-        let nbt = level_data_to_nbt(&level);
+        let nbt = level_data_to_nbt(&level).unwrap();
         let Some(Tag::Compound(data)) = nbt.get("Data") else { panic!("no Data") };
         assert_eq!(
             data.get_int("GameType"),
@@ -1586,7 +1932,7 @@ mod tests {
         // Every valid id round-trips.
         for id in 0u8..=3 {
             let l = LevelData { game_type: id, ..LevelData::default() };
-            assert_eq!(level_data_from_nbt(&level_data_to_nbt(&l)).game_type, id);
+            assert_eq!(level_data_from_nbt(&level_data_to_nbt(&l).unwrap()).game_type, id);
         }
 
         // Absent -> survival (0); a corrupt out-of-range value is clamped.
@@ -2084,7 +2430,7 @@ mod tests {
         level.rain_time = 4321;
         level.thunder_time = 987;
 
-        let root = level_data_to_nbt(&level);
+        let root = level_data_to_nbt(&level).unwrap();
         let Some(Tag::Compound(data)) = root.get("Data") else { panic!("Data compound") };
         assert_eq!(data.get_long("DayTime"), Some(24000 + 18000));
         assert_eq!(data.get_long("GameTime"), Some(123_456));

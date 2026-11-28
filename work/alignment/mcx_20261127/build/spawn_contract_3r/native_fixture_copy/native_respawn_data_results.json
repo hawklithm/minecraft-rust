@@ -1,0 +1,76 @@
+{
+  "oracle": "native LevelData.RespawnData CODEC and STREAM_CODEC",
+  "protocol": 777,
+  "native_respawn_class_source": "file:/D:/workspace/re_minecraft/work/client-26.3.jar",
+  "cases": [
+    {
+      "case": "DEFAULT",
+      "dimension": "minecraft:overworld",
+      "block_pos_xyz": [
+        0,
+        0,
+        0
+      ],
+      "yaw": 0.0,
+      "pitch": 0.0,
+      "record_to_string": "RespawnData[globalPos\u003dResourceKey[minecraft:dimension / minecraft:overworld] BlockPos{x\u003d0, y\u003d0, z\u003d0}, yaw\u003d0.0, pitch\u003d0.0]",
+      "codec_nbt_tag_class": "net.minecraft.nbt.CompoundTag",
+      "codec_nbt_snbt": "{dimension:\"minecraft:overworld\",pitch:0.0f,pos:[I;0,0,0],yaw:0.0f}",
+      "codec_roundtrip_equal": true,
+      "world_nbt_shape": "root:Data compound; Data:spawn codec compound",
+      "world_nbt_bytes": 98,
+      "world_nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f730000000300000000000000000000000005000570697463680000000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617700000000000000",
+      "world_nbt_roundtrip_equal": true,
+      "stream_bytes": 36,
+      "stream_hex": "136d696e6563726166743a6f766572776f726c6400000000000000000000000000000000",
+      "stream_roundtrip_equal": true,
+      "stream_unread_after_decode": 0
+    },
+    {
+      "case": "overworld_custom",
+      "dimension": "minecraft:overworld",
+      "block_pos_xyz": [
+        12,
+        96,
+        -34
+      ],
+      "yaw": 123.25,
+      "pitch": -17.5,
+      "record_to_string": "RespawnData[globalPos\u003dResourceKey[minecraft:dimension / minecraft:overworld] BlockPos{x\u003d12, y\u003d96, z\u003d-34}, yaw\u003d123.25, pitch\u003d-17.5]",
+      "codec_nbt_tag_class": "net.minecraft.nbt.CompoundTag",
+      "codec_nbt_snbt": "{dimension:\"minecraft:overworld\",pitch:-17.5f,pos:[I;12,96,-34],yaw:123.25f}",
+      "codec_roundtrip_equal": true,
+      "world_nbt_shape": "root:Data compound; Data:spawn codec compound",
+      "world_nbt_bytes": 98,
+      "world_nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c18c000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617742f68000000000",
+      "world_nbt_roundtrip_equal": true,
+      "stream_bytes": 36,
+      "stream_hex": "136d696e6563726166743a6f766572776f726c640000033ffffde06042f68000c18c0000",
+      "stream_roundtrip_equal": true,
+      "stream_unread_after_decode": 0
+    },
+    {
+      "case": "nether_custom",
+      "dimension": "minecraft:the_nether",
+      "block_pos_xyz": [
+        -513,
+        72,
+        1025
+      ],
+      "yaw": -90.0,
+      "pitch": 35.5,
+      "record_to_string": "RespawnData[globalPos\u003dResourceKey[minecraft:dimension / minecraft:the_nether] BlockPos{x\u003d-513, y\u003d72, z\u003d1025}, yaw\u003d-90.0, pitch\u003d35.5]",
+      "codec_nbt_tag_class": "net.minecraft.nbt.CompoundTag",
+      "codec_nbt_snbt": "{dimension:\"minecraft:the_nether\",pitch:35.5f,pos:[I;-513,72,1025],yaw:-90.0f}",
+      "codec_roundtrip_equal": true,
+      "world_nbt_shape": "root:Data compound; Data:spawn codec compound",
+      "world_nbt_bytes": 99,
+      "world_nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f7300000003fffffdff00000048000004010500057069746368420e000008000964696d656e73696f6e00146d696e6563726166743a7468655f6e6574686572050003796177c2b40000000000",
+      "world_nbt_roundtrip_equal": true,
+      "stream_bytes": 37,
+      "stream_hex": "146d696e6563726166743a7468655f6e6574686572ffff7fc000401048c2b40000420e0000",
+      "stream_roundtrip_equal": true,
+      "stream_unread_after_decode": 0
+    }
+  ]
+}

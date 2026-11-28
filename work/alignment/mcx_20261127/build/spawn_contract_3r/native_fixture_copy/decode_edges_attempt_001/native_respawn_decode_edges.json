@@ -1,0 +1,310 @@
+{
+  "oracle": "native LevelData.RespawnData.CODEC parse over NbtOps",
+  "protocol": 777,
+  "case_count": 14,
+  "cases": [
+    {
+      "case": "yaw_missing",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96,-34]}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027No key yaw in MapLike[{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96,-34]}]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 88,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c64000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pos_int_array_length_2",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96],yaw:12.5f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Input is not a list of 3 ints\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 94,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000020000000c000000600500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "dimension_invalid_identifier",
+      "input_spawn_snbt": "{dimension:\"minecraft:invalid dimension!\",pitch:-4.5f,pos:[I;12,96,-34],yaw:12.5f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Not a valid resource location: minecraft:invalid dimension! Non [a-z0-9/._-] character in path of location: minecraft:invalid dimension!\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 107,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e001c6d696e6563726166743a696e76616c69642064696d656e73696f6e2105000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "yaw_over_180",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96,-34],yaw:181.0f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value 181.0 outside of range [-180.0:180.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617743350000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pitch_over_90",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:91.0f,pos:[I;12,96,-34],yaw:12.5f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value 91.0 outside of range [-90.0:90.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde050005706974636842b6000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "yaw_nan",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96,-34],yaw:NaNf}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value NaN outside of range [-180.0:180.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c640500037961777fc00000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pitch_nan",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:NaNf,pos:[I;12,96,-34],yaw:12.5f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value NaN outside of range [-90.0:90.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde05000570697463687fc0000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "yaw_positive_infinity",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[I;12,96,-34],yaw:Infinityf}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value Infinity outside of range [-180.0:180.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c640500037961777f800000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pitch_positive_infinity",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:Infinityf,pos:[I;12,96,-34],yaw:12.5f}",
+      "dataresult_success": false,
+      "dataresult_value_present": false,
+      "dataresult_error": "DataResult.Error[\u0027Value Infinity outside of range [-90.0:90.0]\u0027]",
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "yaw": 0.0,
+        "yaw_raw_f32_bits_hex": "00000000",
+        "pitch": 0.0,
+        "pitch_raw_f32_bits_hex": "00000000"
+      },
+      "used_default_fallback": true,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde05000570697463687f80000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "inclusive_bounds_yaw_180_pitch_90",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:90.0f,pos:[I;12,96,-34],yaw:180.0f}",
+      "dataresult_success": true,
+      "dataresult_value_present": true,
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 12,
+        "y": 96,
+        "z": -34,
+        "yaw": 180.0,
+        "yaw_raw_f32_bits_hex": "43340000",
+        "pitch": 90.0,
+        "pitch_raw_f32_bits_hex": "42b40000"
+      },
+      "used_default_fallback": false,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde050005706974636842b4000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617743340000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "integer_angle_tags",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-30,pos:[I;12,96,-34],yaw:45}",
+      "dataresult_success": true,
+      "dataresult_value_present": true,
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 12,
+        "y": 96,
+        "z": -34,
+        "yaw": 45.0,
+        "yaw_raw_f32_bits_hex": "42340000",
+        "pitch": -30.0,
+        "pitch_raw_f32_bits_hex": "c1f00000"
+      },
+      "used_default_fallback": false,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 98,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0300057069746368ffffffe208000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c640300037961770000002d000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "default_namespace_dimension",
+      "input_spawn_snbt": "{dimension:\"overworld\",pitch:-4.5f,pos:[I;12,96,-34],yaw:12.5f}",
+      "dataresult_success": true,
+      "dataresult_value_present": true,
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 12,
+        "y": 96,
+        "z": -34,
+        "yaw": 12.5,
+        "yaw_raw_f32_bits_hex": "41480000",
+        "pitch": -4.5,
+        "pitch_raw_f32_bits_hex": "c0900000"
+      },
+      "used_default_fallback": false,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 88,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e0b0003706f73000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00096f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pos_list_int",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[12,96,-34],yaw:12.5f}",
+      "dataresult_success": true,
+      "dataresult_value_present": true,
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 12,
+        "y": 96,
+        "z": -34,
+        "yaw": 12.5,
+        "yaw_raw_f32_bits_hex": "41480000",
+        "pitch": -4.5,
+        "pitch_raw_f32_bits_hex": "c0900000"
+      },
+      "used_default_fallback": false,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 99,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e090003706f7303000000030000000c00000060ffffffde0500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    },
+    {
+      "case": "pos_list_double_fractional",
+      "input_spawn_snbt": "{dimension:\"minecraft:overworld\",pitch:-4.5f,pos:[12.5d,96.75d,-34.25d],yaw:12.5f}",
+      "dataresult_success": true,
+      "dataresult_value_present": true,
+      "result_or_default": {
+        "dimension": "minecraft:overworld",
+        "x": 12,
+        "y": 96,
+        "z": -34,
+        "yaw": 12.5,
+        "yaw_raw_f32_bits_hex": "41480000",
+        "pitch": -4.5,
+        "pitch_raw_f32_bits_hex": "c0900000"
+      },
+      "used_default_fallback": false,
+      "nbt_root_shape": "CompoundTag{Data:CompoundTag{spawn:\u003cinput CompoundTag\u003e}}",
+      "nbt_uncompressed_bytes": 111,
+      "nbt_uncompressed_hex": "0a00000a0004446174610a0005737061776e090003706f73060000000340290000000000004058300000000000c0412000000000000500057069746368c090000008000964696d656e73696f6e00136d696e6563726166743a6f766572776f726c6405000379617741480000000000",
+      "nbt_io_readback_equals_input": true
+    }
+  ]
+}

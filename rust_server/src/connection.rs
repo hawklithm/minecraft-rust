@@ -1601,8 +1601,18 @@ async fn configuration_stage(
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
                 let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
+                let shared_spawn = {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world
+                        .storage
+                        .as_ref()
+                        .map(|storage| storage.level.shared_spawn.clone())
+                        .unwrap_or_default()
+                };
+                let default_spawn_packet =
+                    crate::game_login::encode_set_default_spawn_position(&shared_spawn);
                 let _ = conn
-                    .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &crate::game_login::encode_set_default_spawn_position())
+                    .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &default_spawn_packet)
                     .await;
                 let player_info = encode_self_player_info(
                     login_uuid, player_name, initial_vitals.game_mode.id() as u32,

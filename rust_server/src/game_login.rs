@@ -142,12 +142,14 @@ pub fn encode_login(player_id: i32, seed: i64, game_mode: u8) -> Vec<u8> {
 }
 
 /// `set_default_spawn_position` first batch (CB id 88): a `LevelData.RespawnData`.
-pub fn encode_set_default_spawn_position() -> Vec<u8> {
+pub fn encode_set_default_spawn_position(spawn: &crate::storage::SharedSpawn) -> Vec<u8> {
     let mut b = Vec::new();
-    // GlobalPos: overworld at BlockPos(0,64,0).
-    write_global_pos(&mut b, "minecraft:overworld", 0, 64, 0);
-    write_f32(&mut b, 0.0); // yaw
-    write_f32(&mut b, 0.0); // pitch
+    // ResourceKey's stream codec writes its canonical ResourceLocation id.
+    let dimension = component_core::identifier::canonical(&spawn.dimension)
+        .expect("CB88 SharedSpawn dimension must be a valid identifier");
+    write_global_pos(&mut b, &dimension, spawn.x, spawn.y, spawn.z);
+    write_f32(&mut b, spawn.yaw);
+    write_f32(&mut b, spawn.pitch);
     b
 }
 
@@ -199,17 +201,17 @@ mod tests {
 
     #[test]
     fn spawn_position_is_globalpos_plus_two_floats() {
-        let b = encode_set_default_spawn_position();
+        let b = encode_set_default_spawn_position(&crate::storage::SharedSpawn::default());
         // [VarInt len + "minecraft:overworld"] [BlockPos 8B] [f32 yaw] [f32 pitch]
         assert_eq!(b.len(), 20 + 8 + 4 + 4);
         let mut off = 0usize;
         let dim = p::read_string(&b, &mut off);
         assert_eq!(dim, "minecraft:overworld");
-        // BlockPos(0,64,0).asLong() = 64 (Y 12 bits @0), raw BE long.
+        // Native RespawnData.DEFAULT is BlockPos.ZERO.
         let packed = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
         off += 8;
-        assert_eq!(packed, 64);
-        assert_eq!(crate::block_interaction::unpack_block_pos(packed), (0, 64, 0));
+        assert_eq!(packed, 0);
+        assert_eq!(crate::block_interaction::unpack_block_pos(packed), (0, 0, 0));
         let yaw = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
         off += 4;
         let pitch = f32::from_be_bytes(b[off..off + 4].try_into().unwrap());
