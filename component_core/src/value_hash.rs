@@ -4,11 +4,12 @@
 use crate::{component_ids::*, hash_ops as ops, EffectDetails, Error, Tag, Value, MAX_NBT_DEPTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReferenceRegistry { Enchantment, Potion, MobEffect, TrimMaterial, TrimPattern }
+pub enum ReferenceRegistry { Enchantment, Potion, MobEffect, TrimMaterial, TrimPattern, SoundEvent, ConsumeEffectType }
 impl ReferenceRegistry {
     fn key(self) -> &'static str { match self {
         Self::Enchantment => "minecraft:enchantment", Self::Potion => "minecraft:potion", Self::MobEffect => "minecraft:mob_effect",
         Self::TrimMaterial => "minecraft:trim_material", Self::TrimPattern => "minecraft:trim_pattern",
+        Self::SoundEvent => "minecraft:sound_event", Self::ConsumeEffectType => "minecraft:consume_effect_type",
     } }
 }
 pub trait RegistryNames {
@@ -104,13 +105,13 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
         (MAX_DAMAGE, Value::Int(value)) if *value > 0 => Ok(ops::int(*value)),
         (DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => Ok(ops::int(*value)),
         (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(ops::map(&[])),
+        (CONSUMABLE, Value::Consumable(value)) => {
+            // Hash the canonical native persistent view so every modeled field,
+            // including holder names and dispatched effects, participates.
+            ops::nbt(&value.encode_persistent(context)?)
+        }
         // FoodProperties: nutrition int, saturation float (hashed by its bits so the
         // hash is stable across platforms), canAlwaysEat bool.
-        (CONSUMABLE, Value::Consumable(c)) => Ok(ops::list(&[
-            ops::int(c.consume_seconds_bits as i32),
-            ops::int(c.animation as i32),
-            ops::int(c.has_consume_particles as i32),
-        ])),
         (FOOD, Value::Food(food)) => Ok(ops::list(&[
             ops::int(food.nutrition),
             ops::int(food.saturation_bits as i32),

@@ -8,7 +8,21 @@ use std::sync::Arc;
 mod builtin {
     include!("reference_names.rs");
 }
+mod sound_events {
+    include!("sound_event_names_26_3.rs");
+}
 pub use builtin::{MOB_EFFECT_NAMES, POTION_NAMES};
+// Native Java 26.3 registry order: consume_effect_type (census registry ids).
+const CONSUME_EFFECT_TYPE_NAMES: [&str; 5] = [
+    "minecraft:apply_effects",
+    "minecraft:remove_effects",
+    "minecraft:clear_all_effects",
+    "minecraft:teleport_randomly",
+    "minecraft:play_sound",
+];
+// The native `Consumable` default references GENERIC_EAT. The pinned 26.3
+// sound_event registry reports it at protocol id 702.
+const DEFAULT_CONSUME_SOUND: (u32, &str) = (702, "minecraft:entity.generic.eat");
 const MAX_ENTRIES: usize = 65536;
 const MAX_REGISTRIES: usize = 256;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -63,6 +77,14 @@ impl RegistryContext {
         match registry {
             "minecraft:potion" => POTION_NAMES.get(index).copied(),
             "minecraft:mob_effect" => MOB_EFFECT_NAMES.get(index).copied(),
+            "minecraft:consume_effect_type" => match self.tables.get(registry) {
+                Some(table) => table.entries.get(index).map(|entry| entry.name.as_ref()),
+                None => CONSUME_EFFECT_TYPE_NAMES.get(index).copied(),
+            },
+            "minecraft:sound_event" => match self.tables.get(registry) {
+                Some(table) => table.entries.get(index).map(|entry| entry.name.as_ref()),
+                None => sound_events::SOUND_EVENT_NAMES_26_3.get(index).copied(),
+            },
             _ => self
                 .tables
                 .get(registry)?
@@ -81,6 +103,14 @@ impl RegistryContext {
                 .iter()
                 .position(|v| *v == name)
                 .map(|v| v as u32),
+            "minecraft:consume_effect_type" => match self.tables.get(registry) {
+                Some(table) => table.ids.get(name).copied(),
+                None => CONSUME_EFFECT_TYPE_NAMES.iter().position(|v| *v == name).map(|v| v as u32),
+            },
+            "minecraft:sound_event" => match self.tables.get(registry) {
+                Some(table) => table.ids.get(name).copied(),
+                None => sound_events::SOUND_EVENT_NAMES_26_3.iter().position(|v| *v == name).map(|v| v as u32),
+            },
             _ => self.tables.get(registry)?.ids.get(name).copied(),
         }
     }
@@ -153,6 +183,8 @@ fn registry_key(registry: ReferenceRegistry) -> &'static str {
         ReferenceRegistry::MobEffect => "minecraft:mob_effect",
         ReferenceRegistry::TrimMaterial => "minecraft:trim_material",
         ReferenceRegistry::TrimPattern => "minecraft:trim_pattern",
+        ReferenceRegistry::SoundEvent => "minecraft:sound_event",
+        ReferenceRegistry::ConsumeEffectType => "minecraft:consume_effect_type",
     }
 }
 impl RegistryNames for RegistryContext {
@@ -163,5 +195,89 @@ impl RegistryNames for RegistryContext {
 impl RegistryIds for RegistryContext {
     fn id(&self, registry: ReferenceRegistry, name: &str) -> Option<u32> {
         self.id_by_registry(registry_key(registry), name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_frame(registry: &str, names: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        crate::varint(&mut bytes, registry.len() as u32);
+        bytes.extend_from_slice(registry.as_bytes());
+        crate::varint(&mut bytes, names.len() as u32);
+        for name in names {
+            crate::varint(&mut bytes, name.len() as u32);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0); // no registry entry metadata
+        }
+        bytes
+    }
+
+    #[test]
+    fn consumable_native_default_sound_and_effect_ids_match_26_3_registry() {
+        let context = RegistryContext::default();
+        assert_eq!(context.name_by_registry("minecraft:sound_event", DEFAULT_CONSUME_SOUND.0), Some(DEFAULT_CONSUME_SOUND.1));
+        assert_eq!(context.id_by_registry("minecraft:sound_event", DEFAULT_CONSUME_SOUND.1), Some(DEFAULT_CONSUME_SOUND.0));
+        for (id, name) in CONSUME_EFFECT_TYPE_NAMES.iter().enumerate() {
+            assert_eq!(context.name_by_registry("minecraft:consume_effect_type", id as u32), Some(*name));
+            assert_eq!(context.id_by_registry("minecraft:consume_effect_type", name), Some(id as u32));
+        }
+        assert_eq!(context.name_by_registry("minecraft:sound_event", 701), Some("minecraft:entity.generic.drink"));
+        assert_eq!(context.name_by_registry("minecraft:sound_event", 844), Some("minecraft:item.honey_bottle.drink"));
+        assert_eq!(context.id_by_registry("minecraft:sound_event", "minecraft:entity.generic.drink"), Some(701));
+        assert_eq!(context.id_by_registry("minecraft:sound_event", "minecraft:item.honey_bottle.drink"), Some(844));
+    }
+
+    #[test]
+    fn nondefault_honey_sound_persists_and_hashes_by_native_name() {
+        let context = RegistryContext::default();
+        let mut value = crate::Consumable::food_default();
+        value.animation = 2;
+        value.sound = crate::SoundEventHolder::Reference(844);
+        let tag = value.encode_persistent(&context).unwrap();
+        let restored = crate::Consumable::decode_persistent(&tag, &context).unwrap();
+        assert_eq!(restored, value);
+        let original_hash = crate::value_hash::hash(
+            crate::component_ids::CONSUMABLE,
+            &crate::Value::Consumable(value.clone()),
+            &context,
+        ).unwrap();
+        let restored_hash = crate::value_hash::hash(
+            crate::component_ids::CONSUMABLE,
+            &crate::Value::Consumable(restored),
+            &context,
+        ).unwrap();
+        assert_eq!(original_hash, restored_hash);
+        let mut different = value;
+        different.sound = crate::SoundEventHolder::Reference(701);
+        let different_hash = crate::value_hash::hash(
+            crate::component_ids::CONSUMABLE,
+            &crate::Value::Consumable(different),
+            &context,
+        ).unwrap();
+        assert_ne!(original_hash, different_hash);
+    }
+
+    #[test]
+    fn observed_registry_is_authoritative_over_builtin_fallbacks() {
+        let mut context = RegistryContext::default();
+        context.observe_registry_data(&registry_frame(
+            "minecraft:sound_event",
+            &["minecraft:item.honey_bottle.drink", "minecraft:entity.generic.drink"],
+        )).unwrap();
+        assert_eq!(context.name_by_registry("minecraft:sound_event", 0), Some("minecraft:item.honey_bottle.drink"));
+        assert_eq!(context.id_by_registry("minecraft:sound_event", "minecraft:item.honey_bottle.drink"), Some(0));
+        assert_eq!(context.name_by_registry("minecraft:sound_event", 844), None);
+        assert_eq!(context.id_by_registry("minecraft:sound_event", "minecraft:entity.generic.eat"), None);
+
+        context.observe_registry_data(&registry_frame(
+            "minecraft:consume_effect_type",
+            &["minecraft:play_sound"],
+        )).unwrap();
+        assert_eq!(context.name_by_registry("minecraft:consume_effect_type", 0), Some("minecraft:play_sound"));
+        assert_eq!(context.name_by_registry("minecraft:consume_effect_type", 4), None);
+        assert_eq!(context.id_by_registry("minecraft:consume_effect_type", "minecraft:apply_effects"), None);
     }
 }

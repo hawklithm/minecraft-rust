@@ -11384,6 +11384,7 @@ mod tests {
                 consume_seconds_bits: 0.5f32.to_bits(),
                 animation: 1,
                 has_consume_particles: true,
+                ..Consumable::food_default()
             }),
         );
         let food = crate::inventory::Stack::with_patch(apple, 3, patch);

@@ -81,8 +81,11 @@ impl Size {
         match (id, value) {
             (MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => self.varint(*value as u32),
             (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(()),
-    (FOOD, Value::Food(_)) => Ok(()),
-    (CONSUMABLE, Value::Consumable(_)) => Ok(()),
+            (FOOD, Value::Food(_)) => Ok(()),
+            (CONSUMABLE, Value::Consumable(value)) => {
+                let encoded = value.encode_wire_checked()?;
+                self.add(encoded.len())
+            }
             (RARITY, Value::Rarity(value)) if *value <= 3 => self.varint(*value),
             (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => self.nbt(tag),
             (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => self.nbt(tag),

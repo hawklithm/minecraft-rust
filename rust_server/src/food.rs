@@ -191,7 +191,8 @@ pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
 
 /// R04.4.1: the item-use duration in ticks for a stack that is being consumed.
 ///
-/// Native: `Consumable.ticks()` = `Mth.ceil(consumeSeconds * 20)`, defaulting to
+/// Native 26.3: `Consumable.consumeTicks()` multiplies as `f32` and converts to
+/// `i32` (JVM truncation toward zero), defaulting to
 /// `DEFAULT_CONSUME_SECONDS = 1.6f` (32 ticks).  A stack with a CONSUMABLE patch reports
 /// its own value.  Falls back to the food default when the component is absent.
 pub fn consume_ticks(stack: &crate::inventory::Stack) -> i32 {
@@ -525,8 +526,9 @@ mod tests {
             consume_seconds_bits: 0.5f32.to_bits(),
             animation: 1,
             has_consume_particles: true,
+            ..Consumable::food_default()
         };
-        assert_eq!(quick.use_ticks(), 10, "ceil(0.5 * 20) = 10");
+        assert_eq!(quick.use_ticks(), 10, "native float-to-int duration is 10 ticks");
         let mut patch = Patch::default();
         patch.set(CONSUMABLE, Value::Consumable(quick));
         let fast = crate::inventory::Stack::with_patch(apple, 1, patch);
@@ -541,8 +543,9 @@ mod tests {
             consume_seconds_bits: 3.2f32.to_bits(),
             animation: 2,
             has_consume_particles: false,
+            ..Consumable::food_default()
         };
-        assert_eq!(slow.use_ticks(), 64, "ceil(3.2 * 20) = 64");
+        assert_eq!(slow.use_ticks(), 64, "native float-to-int duration is 64 ticks");
         let mut patch2 = Patch::default();
         patch2.set(CONSUMABLE, Value::Consumable(slow));
         let slow_stack = crate::inventory::Stack::with_patch(apple, 1, patch2);

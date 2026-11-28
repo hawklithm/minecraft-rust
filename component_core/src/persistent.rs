@@ -93,6 +93,8 @@ fn reference(
             ReferenceRegistry::MobEffect => "minecraft:mob_effect",
             ReferenceRegistry::TrimMaterial => "minecraft:trim_material",
             ReferenceRegistry::TrimPattern => "minecraft:trim_pattern",
+            ReferenceRegistry::SoundEvent => "minecraft:sound_event",
+            ReferenceRegistry::ConsumeEffectType => "minecraft:consume_effect_type",
         },
         id,
     ))?;
@@ -293,13 +295,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
     Ok(match value {
         Value::Int(n) => Tag::Int(*n),
         Value::Unit => Tag::Compound(object()),
-        Value::Consumable(c) => {
-            let mut map = object();
-            map.insert(key("consume_seconds"), Tag::Float(c.consume_seconds_bits));
-            map.insert(key("animation"), Tag::Int(c.animation as i32));
-            map.insert(key("has_consume_particles"), Tag::Byte(c.has_consume_particles as i8));
-            Tag::Compound(map)
-        }
+        Value::Consumable(c) => c.encode_persistent(context)?,
         Value::Food(food) => {
             let mut map = object();
             map.insert(key("nutrition"), Tag::Int(food.nutrition));
@@ -385,36 +381,7 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
             fields(tag)?;
             Value::Unit
         }
-        CONSUMABLE => {
-            // The native record also has `sound` (registry holder) and
-            // `on_consume_effects` (dispatch list).  They are NOT modelled, so a record
-            // that carries them must be refused rather than silently truncated.
-            let f = fields(tag)?;
-            for required in ["consume_seconds", "animation", "has_consume_particles"] {
-                if !f.contains_key(&key(required)) {
-                    return Err(Error::Invalid);
-                }
-            }
-            if f.contains_key(&key("sound")) || f.contains_key(&key("on_consume_effects")) {
-                return Err(Error::Unsupported(CONSUMABLE));
-            }
-            if f.len() != 3 {
-                return Err(Error::Invalid);
-            }
-            let consume_seconds_bits = match f.get(&key("consume_seconds")) {
-                Some(Tag::Float(bits)) => *bits,
-                _ => return Err(Error::Invalid),
-            };
-            let animation = match f.get(&key("animation")) {
-                Some(Tag::Int(v)) if *v >= 0 => *v as u32,
-                _ => return Err(Error::Invalid),
-            };
-            let has_consume_particles = match f.get(&key("has_consume_particles")) {
-                Some(Tag::Byte(v)) => *v != 0,
-                _ => return Err(Error::Invalid),
-            };
-            Value::Consumable(Consumable { consume_seconds_bits, animation, has_consume_particles })
-        }
+        CONSUMABLE => Value::Consumable(Consumable::decode_persistent(tag, context)?),
         USE_COOLDOWN => {
             // UseCooldown.CODEC: `seconds` is POSITIVE_FLOAT and `cooldown_group`
             // is an optional Identifier.  Both are required to be well-formed.
