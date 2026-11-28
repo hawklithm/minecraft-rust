@@ -1398,7 +1398,7 @@ impl BlockWorld {
             return Err(error.clone());
         }
         let stored = match self.storage.as_mut() {
-            Some(storage) => storage.load_player_checked(name)?,
+            Some(storage) => storage.load_player_uuid_checked(&uuid)?,
             None => None,
         };
         let recipe_unlock_advancement_progress = self.storage.as_ref()
@@ -1523,10 +1523,9 @@ impl BlockWorld {
         Some(PlayerSessionCleanup { removed_entity, save_error })
     }
 
-    /// Load `playerdata/<name>.dat` **once** per session and seed both
-/// maps.
-    /// A player with no
-/// file (or no storage at all) gets the vanilla defaults.
+    /// Legacy name-keyed helper for tests/tools without a live session identity.
+    /// Login uses `prepare_player_session_state` and loads only by UUID.
+    /// A player with no legacy file (or no storage at all) gets vanilla defaults.
     pub fn prepare_player_storage(&mut self,key:u64,name:&str)->Result<(),String>{
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
         let previous=self.player_names.insert(key,name.into());
@@ -1546,13 +1545,19 @@ impl BlockWorld {
         if self.inventories.contains_key(&key) {
             return Ok(());
         }
-        let stored=match(self.player_names.get(&key),self.storage.as_mut()){
-            (Some(name),Some(storage))=>storage.load_player_checked(name)?,_=>None,
+        let active_session = self.player_session_tokens.contains_key(&key);
+        let player_uuid = self.player_uuids.get(&key).copied();
+        if active_session && player_uuid.is_none() {
+            return Err("active player session is missing its authenticated UUID".to_string());
+        }
+        let stored = match (player_uuid, self.player_names.get(&key), self.storage.as_mut()) {
+            (Some(uuid), _, Some(storage)) => storage.load_player_uuid_checked(&uuid)?,
+            (None, Some(name), Some(storage)) if !active_session => storage.load_player_checked(name)?,
+            (None, Some(_), Some(_)) => return Err("active player session is missing its UUID".to_string()),
+            _ => None,
         };
-        let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
-            self.player_names
-                .get(&key)
-                .map(|name| crate::crypt::offline_player_uuid(name))
+        let player_uuid = player_uuid.or_else(|| {
+            (!active_session).then(|| self.player_names.get(&key).map(|name| crate::crypt::offline_player_uuid(name))).flatten()
         });
         let recipe_unlock_advancement_progress = player_uuid
             .and_then(|uuid| {
@@ -3800,20 +3805,29 @@ impl BlockWorld {
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
         };
-        let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
+        let active_session = self.player_session_tokens.contains_key(&key);
+        let player_uuid = self.player_uuids.get(&key).copied();
+        if active_session && player_uuid.is_none() {
+            return Err("active player session is missing its authenticated UUID".to_string());
+        }
+        let legacy_advancement_uuid = if active_session { None } else {
             Some(crate::crypt::offline_player_uuid(&name))
-        });
+        };
         let recipe_unlock_advancement_progress = self
             .recipe_unlock_advancement_progress
             .get(&key)
             .cloned()
             .unwrap_or_default();
         let result = match self.storage.as_mut() {
-            Some(storage) => storage.save_player(&name, &stored),
+            Some(storage) => match player_uuid {
+                Some(uuid) => storage.save_player_uuid(&uuid, &stored),
+                None => storage.save_player(&name, &stored), // explicit legacy non-session utility
+            },
             None => return Ok(()),
         };
         result?;
-        if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), player_uuid) {
+        let advancement_uuid = player_uuid.or(legacy_advancement_uuid);
+        if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), advancement_uuid) {
             storage.save_recipe_advancement_progress(&uuid, &recipe_unlock_advancement_progress)?;
         }
         self.recipe_book_dirty.remove(&key);
@@ -5582,12 +5596,17 @@ impl BlockWorld {
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
 // player.
-        let players: Vec<(u64, String)> = self
+        let players: Vec<(u64, String, Option<[u8; 16]>, bool)> = self
             .player_names
             .iter()
-            .map(|(k, n)| (*k, n.clone()))
+            .map(|(key, name)| (
+                *key,
+                name.clone(),
+                self.player_uuids.get(key).copied(),
+                self.player_session_tokens.contains_key(key),
+            ))
             .collect();
-        for (key, name) in players {
+        for (key, name, player_uuid, active_session) in players {
             if let Some(inv) = self.inventories.get(&key) {
                 // E73: the same file also carries health / food / xp /
 // gamemode.
@@ -5595,9 +5614,10 @@ impl BlockWorld {
                 let rotation = self.player_rot.get(&key).copied();
                 let last_death = self.last_death_pos.get(&key).copied();
                 let pos = self.players.get(&key).copied();
-                storage.save_player(
-                    &name,
-                    &crate::storage::StoredPlayer {
+                if active_session && player_uuid.is_none() {
+                    return Err("active player session is missing its authenticated UUID".to_string());
+                }
+                let stored = crate::storage::StoredPlayer {
                         inventory: inv.clone(),
                         vitals,
                         active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
@@ -5607,12 +5627,16 @@ impl BlockWorld {
                         recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
                         recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
                         recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
-                    },
-                )?;
-                let player_uuid = self.player_uuids.get(&key).copied().or_else(|| {
-                    Some(crate::crypt::offline_player_uuid(&name))
+                    };
+                match player_uuid {
+                    Some(uuid) => storage.save_player_uuid(&uuid, &stored)?,
+                    None if !active_session => storage.save_player(&name, &stored)?,
+                    None => return Err("active player session is missing its authenticated UUID".to_string()),
+                }
+                let advancement_uuid = player_uuid.or_else(|| {
+                    (!active_session).then(|| crate::crypt::offline_player_uuid(&name))
                 });
-                if let Some(uuid) = player_uuid {
+                if let Some(uuid) = advancement_uuid {
                     let advancement_progress = self
                         .recipe_unlock_advancement_progress
                         .get(&key)
@@ -15291,13 +15315,14 @@ mod player_session_admission_tests {
         assert!(!world.player_uuids.contains_key(&key));
         assert!(!world.recipe_book_known.contains_key(&key));
 
-        let restored = world.prepare_player_session_state(uuid, "AdmissionPlayer").unwrap();
-        assert_eq!(restored.stored.pos, Some((4.5, 70.0, -2.5)));
-        world.commit_player_session_state(key, 72, "AdmissionPlayer", uuid, restored).unwrap();
-        assert!(!world.use_item_remaining.contains_key(&key), "reconnect does not resume an old use action");
-        assert!(!world.item_cooldowns.contains_key(&key), "non-persistent cooldowns do not cross player instances");
-        assert_eq!(world.player_session_tokens.get(&key), Some(&72));
-        world.leave_player_session(key, 72, true).expect("replacement cleanup");
+        let renamed_key = key + 1;
+        let restored = world.prepare_player_session_state(uuid, "AdmissionPlayerRenamed").unwrap();
+        assert_eq!(restored.stored.pos, Some((4.5, 70.0, -2.5)), "UUID storage survives a profile name change");
+        world.commit_player_session_state(renamed_key, 72, "AdmissionPlayerRenamed", uuid, restored).unwrap();
+        assert!(!world.use_item_remaining.contains_key(&renamed_key), "reconnect does not resume an old use action");
+        assert!(!world.item_cooldowns.contains_key(&renamed_key), "non-persistent cooldowns do not cross player instances");
+        assert_eq!(world.player_session_tokens.get(&renamed_key), Some(&72));
+        world.leave_player_session(renamed_key, 72, true).expect("replacement cleanup");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

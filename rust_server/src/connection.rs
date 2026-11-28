@@ -81,14 +81,6 @@ fn decode_login_hello(payload: &[u8]) -> Option<(String, [u8; 16])> {
     (uuid_end == payload.len()).then_some((name, uuid))
 }
 
-/// Playerdata is still keyed by a filename derived from the account name. Keep
-/// the existing safe subset until storage is keyed by UUID, separately from
-/// Native's broader `StringUtil.isValidPlayerName` check.
-fn legacy_storage_name_is_safe(name: &str) -> bool {
-    (3..=16).contains(&name.len())
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 fn is_login_ack_packet(packet: Option<(u32, Vec<u8>)>) -> bool {
     matches!(packet, Some((3, payload)) if payload.is_empty())
 }
@@ -159,17 +151,14 @@ mod login_packet_validation_tests {
         p::write_string(&mut punctuation_name, "ab!");
         punctuation_name.extend_from_slice(&uuid);
         assert_eq!(decode_login_hello(&punctuation_name), Some(("ab!".into(), uuid)));
-        assert!(!legacy_storage_name_is_safe("ab!"), "legacy name-based storage guard is separate");
         let mut empty_name = Vec::new();
         p::write_string(&mut empty_name, "");
         empty_name.extend_from_slice(&uuid);
         assert_eq!(decode_login_hello(&empty_name), Some(("".into(), uuid)));
-        assert!(!legacy_storage_name_is_safe(""));
         let mut control_name = Vec::new();
         p::write_string(&mut control_name, "ab\n");
         control_name.extend_from_slice(&uuid);
         assert_eq!(decode_login_hello(&control_name), None);
-        assert!(legacy_storage_name_is_safe("Alice_9"));
     }
 
     #[test]
@@ -1015,9 +1004,6 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     let Some((name, _client_profile_uuid)) = decode_login_hello(&packet.1) else {
         return Ok(());
     };
-    if !legacy_storage_name_is_safe(&name) {
-        return Ok(());
-    }
     let threshold = state.compression_threshold();
     let profile_uuid;
 
@@ -9090,9 +9076,11 @@ mod creative_inventory_packet_tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let stack = named_trapped_chest();
+        let uuid = crate::crypt::offline_player_uuid("CreativeSlotReconnect");
         {
             let mut world = crate::block_interaction::BlockWorld::with_storage_context(42, &dir, context.clone());
             world.register_player_name(PLAYER, "CreativeSlotReconnect");
+            world.player_uuids.insert(PLAYER, uuid);
             world.set_player_game_mode(PLAYER, crate::vitals::GameMode::Creative);
             let payload = packet(36, &stack);
             let (slot, decoded) = decode_creative_slot_request(&payload, context.as_ref()).unwrap();
@@ -9109,10 +9097,13 @@ mod creative_inventory_packet_tests {
             assert_eq!(synced.item, stack.item);
             assert_eq!(synced.count, 1);
             world.save_world().expect("save creative player inventory");
+            assert!(!dir.join("playerdata/CreativeSlotReconnect.dat").exists(),
+                "player state uses the UUID file even when the display name is unchanged");
         }
 
         let mut restored = crate::block_interaction::BlockWorld::with_storage_context(42, &dir, context);
         restored.register_player_name(PLAYER, "CreativeSlotReconnect");
+        restored.player_uuids.insert(PLAYER, uuid);
         assert_eq!(restored.join_inventory(PLAYER).slot(0), stack);
         assert_eq!(
             restored.player_vitals(PLAYER).unwrap().game_mode,

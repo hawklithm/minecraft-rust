@@ -1142,7 +1142,7 @@ impl WorldStorage {
     }
 
     // -----------------------------------------------------------------
-    // E72: PlayerDataStorage — `playerdata/<name>.dat`
+    // E72: PlayerDataStorage — UUID-keyed playerdata, plus isolated legacy name helpers.
     // -----------------------------------------------------------------
 
     /// `LevelResource.PLAYER_DATA_DIR`.
@@ -1154,45 +1154,123 @@ impl WorldStorage {
         self.playerdata_dir().join(format!("{name}.dat"))
     }
 
-    /// `PlayerDataStorage#save`: gzip NBT with a `.dat_old` rollback copy
-    /// (`PlayerDataStorage.java:36-50`). Vanilla keys the file by
-    /// `player.getStringUUID()`; this server runs offline-mode logins and has
-    /// no UUID, so the sanitised login name stands in (documented deviation).
-    pub fn save_player(&mut self, name: &str, player: &StoredPlayer) -> Result<(), String> {
-        if let Some(error)=self.player_load_errors.get(name){return Err(format!("refuse save after failed player load {name}: {error}"));}
+    fn player_uuid_path(&self, uuid: &[u8; 16]) -> PathBuf {
+        self.playerdata_dir().join(format!("{}.dat", uuid_to_string(uuid)))
+    }
+
+    fn player_load_key_for_uuid(uuid: &[u8; 16]) -> String {
+        format!("uuid:{}", uuid_to_string(uuid))
+    }
+
+    fn legacy_player_name_is_safe(name: &str) -> bool {
+        (3..=16).contains(&name.len())
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }
+
+    fn player_load_key_for_name(name: &str) -> String {
+        format!("name:{name}")
+    }
+
+    fn save_player_at(
+        &mut self,
+        identity: &str,
+        path: PathBuf,
+        rollback: PathBuf,
+        player: &StoredPlayer,
+    ) -> Result<(), String> {
+        if let Some(error) = self.player_load_errors.get(identity) {
+            return Err(format!("refuse save after failed player load {identity}: {error}"));
+        }
         let dir = self.playerdata_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        let root = player_data_to_nbt_with_context(player,self.component_context.as_ref())?;
-        let raw = crate::nbt::to_bytes_checked(&root, "").map_err(|e|format!("encode player NBT: {e:?}"))?;
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let root = player_data_to_nbt_with_context(player, self.component_context.as_ref())?;
+        let raw = crate::nbt::to_bytes_checked(&root, "")
+            .map_err(|e| format!("encode player NBT: {e:?}"))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
-        let path = self.player_path(name);
-        install_component_file(&path,&gz,Some(&self.playerdata_dir().join(format!("{name}.dat_old"))))?;
+        install_component_file(&path, &gz, Some(&rollback))?;
         self.players_saved += 1;
         Ok(())
     }
 
-    /// Test compatibility facade; production uses the checked Result boundary.
+    /// Compatibility API for old name-keyed tools and fixtures. Live sessions
+    /// use the UUID methods below; this method never participates in login.
+    pub fn save_player(&mut self, name: &str, player: &StoredPlayer) -> Result<(), String> {
+        if !Self::legacy_player_name_is_safe(name) {
+            return Err("legacy name-keyed player storage requires a safe account filename".into());
+        }
+        let path = self.player_path(name);
+        let rollback = self.playerdata_dir().join(format!("{name}.dat_old"));
+        self.save_player_at(&Self::player_load_key_for_name(name), path, rollback, player)
+    }
+
+    /// `PlayerDataStorage#save` for a real player identity.
+    pub fn save_player_uuid(
+        &mut self,
+        uuid: &[u8; 16],
+        player: &StoredPlayer,
+    ) -> Result<(), String> {
+        let id = uuid_to_string(uuid);
+        let path = self.player_uuid_path(uuid);
+        let rollback = self.playerdata_dir().join(format!("{id}.dat_old"));
+        self.save_player_at(&Self::player_load_key_for_uuid(uuid), path, rollback, player)
+    }
+
+    /// Test compatibility facade; production uses checked Result boundaries.
     #[cfg(test)]
-    pub fn load_player(&mut self,name:&str)->Option<StoredPlayer>{self.load_player_checked(name).expect("test player file")}
-    pub fn load_player_checked(&mut self,name:&str)->Result<Option<StoredPlayer>,String>{
-        let result=(||{
-            let path=self.player_path(name);
-            let raw=match std::fs::read(&path){Ok(bytes)=>bytes,Err(error)if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(error)=>return Err(format!("read {}: {error}",path.display()))};
-            let decoder=flate2::read::GzDecoder::new(&raw[..]);let mut buf=Vec::new();
-            std::io::Read::read_to_end(&mut std::io::Read::take(decoder,crate::nbt::DEFAULT_QUOTA+1),&mut buf).map_err(|e|format!("inflate {}: {e}",path.display()))?;
-            if buf.len()as u64>crate::nbt::DEFAULT_QUOTA{return Err(format!("player NBT exceeds component storage bound: {}",path.display()));}
-            let(_,root)=crate::nbt::from_bytes_utf16(&buf).map_err(|e|format!("parse {}: {e:?}",path.display()))?;
-            // A known file with unsupported state is never classified as a new player.
+    pub fn load_player(&mut self, name: &str) -> Option<StoredPlayer> {
+        self.load_player_checked(name).expect("test player file")
+    }
+
+    fn load_player_at(&mut self, identity: &str, path: PathBuf) -> Result<Option<StoredPlayer>, String> {
+        let result = (|| {
+            let raw = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("read {}: {error}", path.display())),
+            };
+            let decoder = flate2::read::GzDecoder::new(&raw[..]);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(decoder, crate::nbt::DEFAULT_QUOTA + 1),
+                &mut buf,
+            ).map_err(|e| format!("inflate {}: {e}", path.display()))?;
+            if buf.len() as u64 > crate::nbt::DEFAULT_QUOTA {
+                return Err(format!("player NBT exceeds component storage bound: {}", path.display()));
+            }
+            let (_, root) = crate::nbt::from_bytes_utf16(&buf)
+                .map_err(|e| format!("parse {}: {e:?}", path.display()))?;
             validate_player_inventory(&root)?;
-            let player=player_data_from_nbt_with_context(&root,self.component_context.as_ref())?;
-            for (_,stack)in player.inventory.entries(){crate::inventory::validate_persistent_stack(&stack)?;}
-            self.players_loaded+=1;Ok(Some(player))
+            let player = player_data_from_nbt_with_context(&root, self.component_context.as_ref())?;
+            for (_, stack) in player.inventory.entries() {
+                crate::inventory::validate_persistent_stack(&stack)?;
+            }
+            self.players_loaded += 1;
+            Ok(Some(player))
         })();
-        match &result{Err(error)=>{self.player_load_errors.insert(name.into(),error.clone());},Ok(_)=>{self.player_load_errors.remove(name);}}
+        match &result {
+            Err(error) => { self.player_load_errors.insert(identity.into(), error.clone()); }
+            Ok(_) => { self.player_load_errors.remove(identity); }
+        }
         result
+    }
+
+    /// Compatibility API for old name-keyed tools and fixtures.
+    pub fn load_player_checked(&mut self, name: &str) -> Result<Option<StoredPlayer>, String> {
+        if !Self::legacy_player_name_is_safe(name) {
+            return Err("legacy name-keyed player storage requires a safe account filename".into());
+        }
+        self.load_player_at(&Self::player_load_key_for_name(name), self.player_path(name))
+    }
+
+    /// Load the exact authenticated or offline-derived identity. It never
+    /// probes a same-name legacy file.
+    pub fn load_player_uuid_checked(
+        &mut self,
+        uuid: &[u8; 16],
+    ) -> Result<Option<StoredPlayer>, String> {
+        self.load_player_at(&Self::player_load_key_for_uuid(uuid), self.player_uuid_path(uuid))
     }
 
     fn advancements_path(&self, uuid: &[u8; 16]) -> PathBuf {
@@ -1957,6 +2035,46 @@ mod tests {
 
     fn item(name: &str) -> u32 {
         crate::items::item_registry().id_of(name).unwrap_or_else(|| panic!("{name}")) as u32
+    }
+
+    #[test]
+    fn uuid_playerdata_isolated_from_names_and_other_uuids() {
+        let dir = temp_dir("uuid_playerdata_identity");
+        let uuid_a = [0x11; 16];
+        let uuid_b = [0x22; 16];
+        let stone = item("stone");
+        let dirt = item("dirt");
+        let legacy_name_path = dir.join("playerdata/SharedName.dat");
+        {
+            let mut storage = WorldStorage::open(&dir);
+            let mut legacy = crate::inventory::PlayerInventory::new();
+            legacy.set_slot(0, crate::inventory::Stack::of(stone, 9));
+            storage.save_player("SharedName", &stored(legacy)).unwrap();
+            let legacy_before = std::fs::read(&legacy_name_path).unwrap();
+
+            let mut inventory_a = crate::inventory::PlayerInventory::new();
+            inventory_a.set_slot(0, crate::inventory::Stack::of(stone, 3));
+            storage.save_player_uuid(&uuid_a, &stored(inventory_a.clone())).unwrap();
+            storage.save_player_uuid(&uuid_a, &stored(inventory_a)).unwrap();
+            let mut inventory_b = crate::inventory::PlayerInventory::new();
+            inventory_b.set_slot(0, crate::inventory::Stack::of(dirt, 5));
+            storage.save_player_uuid(&uuid_b, &stored(inventory_b)).unwrap();
+
+            assert_eq!(storage.load_player_uuid_checked(&uuid_a).unwrap().unwrap().inventory.slot(0).count, 3);
+            assert_eq!(storage.load_player_uuid_checked(&uuid_b).unwrap().unwrap().inventory.slot(0).count, 5);
+            assert!(storage.load_player_uuid_checked(&[0x33; 16]).unwrap().is_none(),
+                "a different UUID must not discover a same-name legacy file");
+            assert_eq!(std::fs::read(&legacy_name_path).unwrap(), legacy_before,
+                "UUID writes must leave a legacy same-name file untouched");
+        }
+        assert!(legacy_name_path.exists(), "UUID saves leave legacy name files in place");
+        assert!(!dir.join("playerdata/SharedName.dat_old").exists(),
+            "UUID saves do not create or rotate legacy name backups");
+        assert!(dir.join(format!("playerdata/{}.dat", uuid_to_string(&uuid_a))).exists());
+        assert!(dir.join(format!("playerdata/{}.dat_old", uuid_to_string(&uuid_a))).exists(),
+            "the UUID path retains Native's same-identity rollback file");
+        assert!(dir.join(format!("playerdata/{}.dat", uuid_to_string(&uuid_b))).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R04.4.2: a two-player inventory ledger across a restart.  Each player's
