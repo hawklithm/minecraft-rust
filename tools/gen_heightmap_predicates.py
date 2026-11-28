@@ -58,6 +58,12 @@ def sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def is_native_server_jar(path: pathlib.Path) -> bool:
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+    return "net/minecraft/SharedConstants.class" in names and "net/minecraft/server/Bootstrap.class" in names
+
+
 def canonical_tag(value: str) -> tuple[str, str]:
     if ":" in value:
         return tuple(value.split(":", 1))
@@ -107,6 +113,7 @@ def resolve_tag(z: zipfile.ZipFile, tag: tuple[str, str], cache: dict, visiting:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--jar", type=pathlib.Path, default=ROOT / "work/server-libs/server-26.3.jar")
+    ap.add_argument("--libs-dir", type=pathlib.Path, default=ROOT / "work/server-libs", help="directory of non-server runtime dependency jars")
     ap.add_argument("--block-report", type=pathlib.Path, help="optional official block census JSON for name cross-check")
     ap.add_argument("--output", type=pathlib.Path, default=ROOT / "rust_server/data/heightmap_predicates_26_3.bin")
     ap.add_argument("--java", help="Java 25 executable; defaults to JAVA_HOME/bin or PATH")
@@ -150,7 +157,16 @@ def main() -> int:
     source = evidence / "NativeHeightmapStateExporter.java"
     tsv = evidence / "native_states.tsv"
     source.write_text(EXPORTER, encoding="utf-8")
-    cp = str(ROOT / "work/server-libs/*")
+    verified_jar = args.jar.resolve()
+    dependency_jars = []
+    for library in sorted(args.libs_dir.glob("*.jar")):
+        if library.resolve() == verified_jar or is_native_server_jar(library):
+            continue
+        dependency_jars.append(str(library.resolve()))
+    # Put the SHA-pinned jar first and omit every other Minecraft server jar,
+    # so --jar names the classes actually bootstrapped by javac/java.
+    classpath_entries = [str(verified_jar), *dependency_jars]
+    cp = os.pathsep.join(classpath_entries)
     compile_argv = [str(javac), "-classpath", cp, "-d", str(class_dir), str(source)]
     comp = subprocess.run(compile_argv, text=True, capture_output=True)
     (evidence / "javac.stdout.txt").write_text(comp.stdout, encoding="utf-8")
@@ -194,7 +210,7 @@ def main() -> int:
         "jar_version_json": version, "state_count": len(rows),
         "tag_counts": {"minecraft:blocks_motion_in_heightmap": len(block_tag), "minecraft:blocks_motion_in_heightmap_no_leaves": len(no_leaves_tag)},
         "inputs": {"jar": str(args.jar), "official_block_report": str(args.block_report) if args.block_report else None, "native_unique_block_keys": len(native_blocks), "tag_resources": ["data/minecraft/tags/block/blocks_motion_in_heightmap.json", "data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json", "nested references recursively resolved"]},
-        "exporter": {"java": str(java), "java_version": version_text.strip(), "javac": str(javac), "javac_version": compiler_text.strip(), "source": str(source), "source_sha256": sha256(source), "class_file_sha256": sha256(class_dir / "NativeHeightmapStateExporter.class"), "compile_argv": compile_argv, "compile_exit_code": comp.returncode, "run_argv": run_argv, "run_exit_code": run.returncode, "native_tsv_sha256": sha256(tsv)},
+        "exporter": {"java": str(java), "java_version": version_text.strip(), "javac": str(javac), "javac_version": compiler_text.strip(), "source": str(source), "source_sha256": sha256(source), "class_file_sha256": sha256(class_dir / "NativeHeightmapStateExporter.class"), "compile_argv": compile_argv, "compile_exit_code": comp.returncode, "run_argv": run_argv, "run_exit_code": run.returncode, "native_tsv_sha256": sha256(tsv), "classpath": {"verified_native_jar_first": str(verified_jar), "dependency_jars": dependency_jars}},
         "output": {"path": str(args.output), "sha256": sha256(args.output), "bytes": args.output.stat().st_size, "format": "HMP1 + u32be protocol + u32be state_count + one predicate bitfield per native state; bits 0=!air, 1=OCEAN_FLOOR tag, 2=MOTION_BLOCKING tag, 3=MOTION_BLOCKING_NO_LEAVES tag, 4=nonempty fluid"},
         "note": "Fixed built-in jar datapack only. Runtime datapack tag reloads/custom datapacks are outside this slice."
     }
