@@ -34,6 +34,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) static INPUT_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn trace_input_event(event: &str, details: std::fmt::Arguments<'_>) {
+    if std::env::var_os("MC_INPUT_TRACE").is_none() { return; }
+    let seq = INPUT_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!("[MC_INPUT_TRACE] seq={seq} epoch_ms={epoch_ms} event={event} {details}");
+}
+
 /// Degrees of turn per pixel of mouse motion. Bounded simplification of
 /// vanilla's `(0.6 * sens + 0.2)^3 * 8` curve at the default sensitivity
 /// (~0.15 deg/px at the sweet spot); not evidence-pinned, documented.
@@ -356,6 +368,10 @@ impl GameSession {
             (net.take_pending_player_position(), net.teleport_revision)
         };
         if let Some(position) = pending_position {
+            let before_pos = (self.player.position.x, self.player.position.y, self.player.position.z);
+            let before_velocity = (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z);
+            let before_rotation = (self.yaw, self.pitch);
+            let before_on_ground = self.player.on_ground;
             self.player.position = Vec3::new(position.pos.0, position.pos.1, position.pos.2);
             self.player.velocity = Vec3::new(
                 position.velocity.0,
@@ -365,10 +381,25 @@ impl GameSession {
             self.player.on_ground = false;
             self.yaw = position.yaw;
             self.pitch = position.pitch.clamp(-90.0, 90.0);
+            trace_input_event("server_position_apply", format_args!(
+                "tick={} revision={teleport_revision} pos={before_pos:?}->{:?} velocity={before_velocity:?}->{:?} rotation={before_rotation:?}->{:?} on_ground={before_on_ground}->false",
+                self.ticks,
+                (self.player.position.x, self.player.position.y, self.player.position.z),
+                (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z),
+                (self.yaw, self.pitch),
+            ));
         }
         let forward = (self.input.forward as i32 - self.input.back as i32) as f32;
         let strafe = (self.input.left as i32 - self.input.right as i32) as f32;
         self.player.sprinting = self.input.sprint && forward > 0.0;
+        let trace_input = std::env::var_os("MC_INPUT_TRACE").is_some();
+        let before_physics = trace_input.then(|| (
+            (self.player.position.x, self.player.position.y, self.player.position.z),
+            (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z),
+            self.player.on_ground,
+        ));
+        let held = (self.input.forward, self.input.back, self.input.left, self.input.right,
+            self.input.jump, self.input.sneak, self.input.sprint);
         let world = self.world.lock().unwrap();
         physics::tick(
             &mut self.player,
@@ -381,6 +412,21 @@ impl GameSession {
             self.input.sneak,
         );
         drop(world);
+        if let Some((before_pos, before_velocity, before_on_ground)) = before_physics {
+            let after_pos = (self.player.position.x, self.player.position.y, self.player.position.z);
+            let after_velocity = (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z);
+            let after_on_ground = self.player.on_ground;
+            if held.0 || held.1 || held.2 || held.3 || held.4 || held.5 || held.6
+                || before_pos != after_pos
+                || before_velocity != after_velocity
+                || before_on_ground != after_on_ground
+            {
+                trace_input_event("local_physics_tick", format_args!(
+                    "tick={} held=[forward={},back={},left={},right={},jump={},sneak={},sprint={}] pos={before_pos:?}->{after_pos:?} velocity={before_velocity:?}->{after_velocity:?} on_ground={before_on_ground}->{after_on_ground} rotation=({}, {})",
+                    self.ticks, held.0, held.1, held.2, held.3, held.4, held.5, held.6, self.yaw, self.pitch,
+                ));
+            }
+        }
         let snap = NetSnapshot {
             pos: (
                 self.player.position.x,

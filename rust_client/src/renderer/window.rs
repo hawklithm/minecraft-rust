@@ -1027,8 +1027,6 @@ fn queue_synthetic_use_item_on(
     session.queue_packet(packet.0, packet.1);
 }
 
-static INPUT_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 fn trace_input(
     enabled: bool,
     event: &str,
@@ -1040,7 +1038,7 @@ fn trace_input(
     details: std::fmt::Arguments<'_>,
 ) {
     if !enabled { return; }
-    let seq = INPUT_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let seq = crate::game::INPUT_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let epoch_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1049,6 +1047,52 @@ fn trace_input(
         "[MC_INPUT_TRACE] seq={seq} epoch_ms={epoch_ms} event={event} grabbed={grabbed} focused={focused:?} yaw={yaw:.3} pitch={pitch:.3} pending=({:.3},{:.3}) {details}",
         pending.0, pending.1,
     );
+}
+
+fn input_trace_key_label(key: PhysicalKey) -> &'static str {
+    match key {
+        PhysicalKey::Code(KeyCode::KeyW) => "KeyW",
+        PhysicalKey::Code(KeyCode::KeyA) => "KeyA",
+        PhysicalKey::Code(KeyCode::KeyS) => "KeyS",
+        PhysicalKey::Code(KeyCode::KeyD) => "KeyD",
+        PhysicalKey::Code(KeyCode::Space) => "Space",
+        PhysicalKey::Code(KeyCode::ShiftLeft) => "ShiftLeft",
+        PhysicalKey::Code(KeyCode::ShiftRight) => "ShiftRight",
+        PhysicalKey::Code(KeyCode::ControlLeft) => "ControlLeft",
+        PhysicalKey::Code(KeyCode::ControlRight) => "ControlRight",
+        PhysicalKey::Code(KeyCode::Escape) => "Escape",
+        PhysicalKey::Code(KeyCode::Enter) => "Enter",
+        PhysicalKey::Code(KeyCode::NumpadEnter) => "NumpadEnter",
+        PhysicalKey::Code(KeyCode::F3) => "F3",
+        PhysicalKey::Code(KeyCode::KeyE) => "KeyE",
+        PhysicalKey::Code(KeyCode::KeyT) => "KeyT",
+        PhysicalKey::Code(KeyCode::KeyQ) => "KeyQ",
+        PhysicalKey::Code(KeyCode::KeyV) => "KeyV",
+        PhysicalKey::Code(KeyCode::Digit1) => "Digit1",
+        PhysicalKey::Code(KeyCode::Digit2) => "Digit2",
+        PhysicalKey::Code(KeyCode::Digit3) => "Digit3",
+        PhysicalKey::Code(KeyCode::Digit4) => "Digit4",
+        PhysicalKey::Code(KeyCode::Digit5) => "Digit5",
+        PhysicalKey::Code(KeyCode::Digit6) => "Digit6",
+        PhysicalKey::Code(KeyCode::Digit7) => "Digit7",
+        PhysicalKey::Code(KeyCode::Digit8) => "Digit8",
+        PhysicalKey::Code(KeyCode::Digit9) => "Digit9",
+        PhysicalKey::Code(KeyCode::ArrowUp) => "ArrowUp",
+        PhysicalKey::Code(KeyCode::ArrowDown) => "ArrowDown",
+        PhysicalKey::Code(KeyCode::ArrowLeft) => "ArrowLeft",
+        PhysicalKey::Code(KeyCode::ArrowRight) => "ArrowRight",
+        PhysicalKey::Code(KeyCode::Tab) => "Tab",
+        PhysicalKey::Code(KeyCode::Backspace) => "Backspace",
+        PhysicalKey::Code(_) => "OtherKey",
+        PhysicalKey::Unidentified(_) => "Unidentified",
+    }
+}
+
+fn is_movement_trace_key(key: PhysicalKey) -> bool {
+    matches!(key,
+        PhysicalKey::Code(KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+            | KeyCode::Space | KeyCode::ShiftLeft | KeyCode::ShiftRight
+            | KeyCode::ControlLeft | KeyCode::ControlRight))
 }
 
 struct PlayApp {
@@ -2902,6 +2946,10 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::Focused(false) => {
                 self.input_focused = Some(false);
                 let control_before = self.control_held;
+                let shift_before = self.shift_held;
+                let held_before = (self.session.input.forward, self.session.input.back,
+                    self.session.input.left, self.session.input.right, self.session.input.jump,
+                    self.session.input.sneak, self.session.input.sprint);
                 trace_input(self.input_trace, "focus_changed", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("focused=false"));
@@ -2918,6 +2966,15 @@ impl ApplicationHandler for PlayApp {
                         None, 0, count, count);
                 }
                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+                let held_after = (self.session.input.forward, self.session.input.back,
+                    self.session.input.left, self.session.input.right, self.session.input.jump,
+                    self.session.input.sneak, self.session.input.sprint);
+                trace_input(self.input_trace, "focus_input_cleared", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("held_before=[forward={},back={},left={},right={},jump={},sneak={},sprint={}] held_after=[forward={},back={},left={},right={},jump={},sneak={},sprint={}] control={control_before}->{} shift={shift_before}->{}",
+                        held_before.0, held_before.1, held_before.2, held_before.3, held_before.4, held_before.5, held_before.6,
+                        held_after.0, held_after.1, held_after.2, held_after.3, held_after.4, held_after.5, held_after.6,
+                        self.control_held, self.shift_held));
                 if self.mouse_grabbed {
                     self.toggle_grab();
                 }
@@ -3040,10 +3097,10 @@ impl ApplicationHandler for PlayApp {
                     self.update_container_drag();
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput { device_id, state, button, .. } => {
                 trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
-                    format_args!("button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
+                    format_args!("device_id={device_id:?} button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
                 if self.hud.creative.open {
                     if state == ElementState::Pressed {
                         let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
@@ -3145,7 +3202,22 @@ impl ApplicationHandler for PlayApp {
                     self.toggle_grab();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { device_id, event, is_synthetic } => {
+                let input_route = if self.hud.chat_open { "chat" }
+                    else if self.hud.creative.open { "creative" }
+                    else if self.hud.paused { "menu" }
+                    else if self.app_state == crate::renderer::session_state::ApplicationState::Playing { "playing" }
+                    else { "non_playing" };
+                let held_before = (self.session.input.forward, self.session.input.back,
+                    self.session.input.left, self.session.input.right, self.session.input.jump,
+                    self.session.input.sneak, self.session.input.sprint);
+                trace_input(self.input_trace, "keyboard_input", self.mouse_grabbed, self.input_focused,
+                    self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                    format_args!("device_id={device_id:?} key={} state={:?} repeat={} synthetic={} route={} app={:?} paused={} chat={} creative={} menu_page={} control_held={} held=[forward={},back={},left={},right={},jump={},sneak={},sprint={}]",
+                        input_trace_key_label(event.physical_key), event.state, event.repeat, is_synthetic,
+                        input_route, self.app_state, self.hud.paused, self.hud.chat_open, self.hud.creative.open,
+                        self.hud.menu_page, self.control_held, held_before.0, held_before.1, held_before.2,
+                        held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
                 let control_before = self.control_held;
@@ -3577,6 +3649,18 @@ impl ApplicationHandler for PlayApp {
                     }
                     _ => {}
                 }
+                if is_movement_trace_key(event.physical_key) {
+                    let held_after = (self.session.input.forward, self.session.input.back,
+                        self.session.input.left, self.session.input.right, self.session.input.jump,
+                        self.session.input.sneak, self.session.input.sprint);
+                    trace_input(self.input_trace, "movement_key_applied", self.mouse_grabbed, self.input_focused,
+                        self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
+                        format_args!("device_id={device_id:?} key={} state={:?} repeat={} synthetic={} held_before=[forward={},back={},left={},right={},jump={},sneak={},sprint={}] held_after=[forward={},back={},left={},right={},jump={},sneak={},sprint={}]",
+                            input_trace_key_label(event.physical_key), event.state, event.repeat, is_synthetic,
+                            held_before.0, held_before.1, held_before.2, held_before.3, held_before.4, held_before.5,
+                            held_before.6, held_after.0, held_after.1, held_after.2, held_after.3, held_after.4,
+                            held_after.5, held_after.6));
+                }
             }
             _ => {}
         }
@@ -3585,7 +3669,7 @@ impl ApplicationHandler for PlayApp {
     fn device_event(
         &mut self,
         _elwt: &ActiveEventLoop,
-        _device_id: winit::event::DeviceId,
+        device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
@@ -3598,7 +3682,7 @@ impl ApplicationHandler for PlayApp {
             trace_input(self.input_trace, "device_mouse_motion", self.mouse_grabbed, self.input_focused,
                 self.session.yaw, self.session.pitch,
                 (self.session.input.mouse_dx, self.session.input.mouse_dy),
-                format_args!("accepted={accepted} delta=({dx:.3},{dy:.3}) pending_before=({:.3},{:.3})",
+                format_args!("device_id={device_id:?} accepted={accepted} delta=({dx:.3},{dy:.3}) pending_before=({:.3},{:.3})",
                     pending_before.0, pending_before.1));
         }
     }
