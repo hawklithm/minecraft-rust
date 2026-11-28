@@ -99,3 +99,56 @@ work/alignment/remaining_20261120/R13.1/**/item_icons.rgba
 
 # Complete raw bytes are retained locally and in the verified gzip archive.
 /work/alignment/mcx_20261127/T3_catalog3g_retry1/stderr.log
+
+# Raw logs/captures are local evidence, never published (user policy).
+*.log
+*.log.*
+*.jsonl
+*.out
+*.err
+*.raw
+*.stdout
+*.stderr
+*.stdout.*
+*.stderr.*
+*_stdout.txt
+*_stderr.txt
+*_log.txt
+*_logs.zip
+*_logs.tar.gz
+work/repo_hygiene_20261128/root_scratch_archive/0
+work/repo_hygiene_20261128/root_scratch_archive/101
+*.log.*
+*.raw
+*.stdout.*
+*.stderr.*
+*_stdout.*
+*_stderr.*
+*-stdout.*
+*-stderr.*
+*_log.txt
+*-log.txt
+log.txt
+logs.txt
+*_logs.zip
+*-logs.zip
+work/**/logs/
+work/**/*.dll
+work/**/*.jar
+work/**/*.o
+work/**/*.obj
+work/**/*.so
+work/**/*.a
+work/**/*.rmeta
+work/**/*.rlib
+work/**/mc_client
+work/**/rust_server
+work/**/rust_server_tests
+work/**/rust_client_tests
+
+# Exact legacy runtime-output paths retained locally.
+/work/alignment/mcx_20261127/build/C07creative_prediction_diagnosis/t3_stderr_tail_search.json
+/work/alignment/mcx_20261127/build/OFFLINE_UUID_IDENTITY_AUDIT_20261128/uuidutil_verbose/stderr.bin
+/work/alignment/mcx_20261127/build/OFFLINE_UUID_IDENTITY_AUDIT_20261128/uuidutil_verbose/stdout.bin
+/work/alignment/mcx_20261127/chest_render_diagnosis_20261127/production_probe/negative_3h_base/stdout.json
+/work/alignment/mcx_20261127/chest_render_diagnosis_20261127/production_probe/positive_chest_v1/stdout.json
