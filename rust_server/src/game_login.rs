@@ -8,18 +8,19 @@
 //!    [varint simulationDistance][bool reducedDebugInfo][bool showDeathScreen]
 //!    [bool doLimitedCrafting][CommonPlayerSpawnInfo][bool onlineMode]
 //!    [bool enforcesSecureChat]`.
-//!  - `CommonPlayerSpawnInfo`: `[DimensionType holder (varint id+1)]
+//!  - `CommonPlayerSpawnInfo`: `[DimensionType holder (raw registry varint)]
 //!    [ResourceKey<DIMENSION> identifier][long seed][GameType varint]
-//!    [Optional<GameType> varint, -1 empty][bool isDebug][bool isFlat]
+//!    [Optional<GameType> varint, 0 empty / id+1 present][bool isDebug][bool isFlat]
 //!    [Optional<GlobalPos>][int portalCooldown][int seaLevel]`.
 //!  - `set_default_spawn_position` (CB id 88) carries a `LevelData.RespawnData`:
 //!    `[GlobalPos][float yaw BE][float pitch BE]`.
 //!  - `player_info_update` (CB id 66) reuses the L5-504 entry codec
 //!    (`player_sync::encode_player_info_update`).
 //!
-//! Holder encoding (`ByteBufCodecs.holderRegistry`): a REFERENCE holder writes
-//! `registryId + 1` as a varint (overworld `minecraft:overworld` dimension type
-//! is id 0 → writes 1). `ResourceKey` is a length-prefixed identifier.
+//! `DimensionType.STREAM_CODEC` uses `holderRegistry`, which writes the raw
+//! registry id; the configured registry packet binds `minecraft:overworld` at id 0.
+//! `Optional<GameType>` uses `OPTIONAL_VAR_INT`: 0 means empty and id+1 means
+//! present. `ResourceKey` is a length-prefixed identifier.
 //! `BlockPos.STREAM_CODEC` = `FriendlyByteBuf.writeBlockPos` → `pos.asLong()`
 //! written as a **raw 8-byte BE long** (FriendlyByteBuf.java L299-310), with
 //! 26.3 bit widths X26@38 / Y12@0 / Z26@12 (BlockPos.java L55-61,119-122).
@@ -73,16 +74,16 @@ pub fn encode_common_player_spawn_info(
     last_death: Option<(i32, i32, i32)>,
 ) -> Vec<u8> {
     let mut c = Vec::new();
-    // DimensionType.STREAM_CODEC = holderRegistry(DIMENSION_TYPE): overworld
-    // holder id 0 → write 1.
-    p::write_varint(&mut c, 1);
+    // holderRegistry writes the raw DIMENSION_TYPE registry id; configured
+    // `work/registry_data/dimension_type.bin` has overworld at id 0.
+    p::write_varint(&mut c, 0);
     // ResourceKey<DIMENSION> = "minecraft:overworld".
     write_identifier(&mut c, "minecraft:overworld");
     write_i64(&mut c, seed);
     // GameType.STREAM_CODEC = varint ordinal.
     p::write_varint(&mut c, game_mode as u32);
-    // Optional<GameType> = empty → varint -1（没有"上一个模式"）。
-    p::write_varint(&mut c, u32::MAX);
+    // GameType.OPTIONAL_STREAM_CODEC: empty is varint 0; present is id + 1.
+    p::write_varint(&mut c, 0);
     write_bool(&mut c, false); // isDebug
     write_bool(&mut c, false); // isFlat
     // Optional<GlobalPos> lastDeathLocation
@@ -187,7 +188,7 @@ mod tests {
             assert_eq!(p::read_varint(bytes, &mut off), expected);
         }
         off += 3; // reducedDebugInfo, showDeathScreen, doLimitedCrafting
-        assert_eq!(p::read_varint(bytes, &mut off), 1); // overworld dimension type holder
+        assert_eq!(p::read_varint(bytes, &mut off), 0); // raw overworld holder id
         assert_eq!(p::read_string(bytes, &mut off), "minecraft:overworld");
         off += 8; // seed
         p::read_varint(bytes, &mut off)
@@ -197,6 +198,26 @@ mod tests {
     fn login_packet_carries_authoritative_survival_and_creative_modes() {
         assert_eq!(login_game_mode(&encode_login(1, 42, 0)), 0);
         assert_eq!(login_game_mode(&encode_login(1, 42, 1)), 1);
+    }
+
+    #[test]
+    fn common_spawn_info_uses_native_holder_and_optional_game_type_ids() {
+        let common = encode_common_player_spawn_info(42, 0, None);
+        let mut off = 0usize;
+        assert_eq!(p::read_varint(&common, &mut off), 0); // raw dimension holder id
+        assert_eq!(p::read_string(&common, &mut off), "minecraft:overworld");
+        off += 8; // seed
+        assert_eq!(p::read_varint(&common, &mut off), 0); // current GameType
+        assert_eq!(p::read_varint(&common, &mut off), 0); // Optional<GameType>::None
+        assert_eq!(&common[off..off + 3], &[0, 0, 0]); // isDebug, isFlat, no death pos
+        off += 3;
+        assert_eq!(p::read_varint(&common, &mut off), 0); // portal cooldown
+        assert_eq!(p::read_varint(&common, &mut off), 64); // sea level
+        assert_eq!(off, common.len());
+
+        let respawn = encode_respawn(42, 0, None, 0);
+        assert_eq!(&respawn[..common.len()], common.as_slice());
+        assert_eq!(respawn[common.len()], 0);
     }
 
     #[test]
