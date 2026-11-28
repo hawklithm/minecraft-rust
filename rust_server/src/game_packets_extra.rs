@@ -623,6 +623,32 @@ pub fn encode_disconnect(reason: &str) -> Vec<u8> {
     text_component(reason)
 }
 
+/// CB 32 disconnect with a translatable Component reason, used for vanilla
+/// disconnect keys. Keep `encode_disconnect`'s literal-component semantics for
+/// existing callers.
+pub fn encode_translatable_disconnect(translation_key: &str) -> Vec<u8> {
+    let mut component = crate::nbt::Compound::new();
+    component.put_string("translate", translation_key);
+    crate::nbt::to_bytes_unnamed(&component)
+}
+
+#[cfg(test)]
+mod translatable_disconnect_tests {
+    use super::{encode_disconnect, encode_translatable_disconnect};
+
+    #[test]
+    fn invalid_movement_reason_is_a_translatable_component() {
+        let key = "multiplayer.disconnect.invalid_player_movement";
+        let payload = encode_translatable_disconnect(key);
+        let component = crate::nbt::from_bytes_unnamed(&payload).unwrap();
+        assert_eq!(component.get_string_or("translate", ""), key);
+        assert_eq!(payload[0], crate::nbt::TAG_COMPOUND);
+
+        // Existing helper keeps emitting a literal component for its callers.
+        assert_eq!(encode_disconnect(key)[0], crate::nbt::TAG_STRING);
+    }
+}
+
 /// CB 62 `ping` (from `ClientboundPingPacket`): `[i32 id]`.
 pub fn encode_ping(id: i32) -> Vec<u8> {
     id.to_be_bytes().to_vec()
@@ -712,8 +738,7 @@ pub struct AttributeModifierWire<'a> {
 }
 
 /// One CB 134 attribute snapshot: `[Attribute holder][f64 base]
-/// [list modifiers]`. `attribute_id` is the ATTRIBUTE registry id (the encoder
-/// adds the +1 holder offset).
+/// [list modifiers]`. `attribute_id` is the raw ATTRIBUTE registry id.
 pub struct AttributeSnapshotWire<'a> {
     pub attribute_id: u32,
     pub base: f64,
@@ -722,6 +747,8 @@ pub struct AttributeSnapshotWire<'a> {
 
 /// CB 134 `update_attributes` (from `ClientboundUpdateAttributesPacket`):
 /// `[varint entityId][list(≤128) snapshots]`.
+/// `attribute_id` is the raw ATTRIBUTE registry id; Attribute.STREAM_CODEC
+/// uses `ByteBufCodecs.holderRegistry`, which writes `IdMap.getIdOrThrow`.
 pub fn encode_update_attributes(
     entity: u32,
     snapshots: &[AttributeSnapshotWire<'_>],
@@ -730,8 +757,7 @@ pub fn encode_update_attributes(
     p::write_varint(&mut out, entity);
     p::write_varint(&mut out, snapshots.len() as u32);
     for snapshot in snapshots {
-        // Attribute holder = registry id + 1 (holderRegistry, E103 rule).
-        p::write_varint(&mut out, snapshot.attribute_id.wrapping_add(1));
+        p::write_varint(&mut out, snapshot.attribute_id);
         out.extend_from_slice(&snapshot.base.to_be_bytes());
         p::write_varint(&mut out, snapshot.modifiers.len() as u32);
         for modifier in snapshot.modifiers {
@@ -746,7 +772,8 @@ pub fn encode_update_attributes(
 /// CB 135 `update_mob_effect` (from `ClientboundUpdateMobEffectPacket`):
 /// `[varint entityId][MobEffect holder][varint amplifier][varint duration]
 ///  [u8 flags]` — flags bit0 ambient / bit1 visible particles / bit2 show
-/// icon / bit8-blend (bit3).
+/// icon / bit8-blend (bit3). `effect_registry_id` is the raw MOB_EFFECT
+/// registry id; MobEffect.STREAM_CODEC also uses `holderRegistry`.
 pub fn encode_update_mob_effect(
     entity: u32,
     effect_registry_id: u32,
@@ -756,7 +783,7 @@ pub fn encode_update_mob_effect(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     p::write_varint(&mut out, entity);
-    p::write_varint(&mut out, effect_registry_id.wrapping_add(1));
+    p::write_varint(&mut out, effect_registry_id);
     p::write_varint(&mut out, amplifier);
     p::write_varint(&mut out, duration_ticks);
     out.push(flags);
@@ -767,7 +794,7 @@ pub fn encode_update_mob_effect(
 pub fn encode_remove_mob_effect(entity: u32, effect_registry_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(4);
     p::write_varint(&mut out, entity);
-    p::write_varint(&mut out, effect_registry_id.wrapping_add(1));
+    p::write_varint(&mut out, effect_registry_id);
     out
 }
 
@@ -2662,12 +2689,12 @@ mod tests {
         let mut c = Cursor { buf: &out, off: 0 };
         assert_eq!(c.varint(), 9); // entity
         assert_eq!(c.varint(), 2); // snapshot count
-        // snapshot 1: holder 17 (= 16+1), base 20, no modifiers.
-        assert_eq!(c.varint(), 17);
+        // snapshot 1: raw ATTRIBUTE registry id 16, base 20, no modifiers.
+        assert_eq!(c.varint(), 16);
         assert_eq!(c.f64(), 20.0);
         assert_eq!(c.varint(), 0);
-        // snapshot 2: holder 6, base 2, one modifier.
-        assert_eq!(c.varint(), 6);
+        // snapshot 2: raw ATTRIBUTE registry id 5, base 2, one modifier.
+        assert_eq!(c.varint(), 5);
         assert_eq!(c.f64(), 2.0);
         assert_eq!(c.varint(), 1);
         let mlen = c.varint() as usize;
@@ -2680,18 +2707,18 @@ mod tests {
 
     #[test]
     fn mob_effect_layouts() {
-        // update: entity + holder(+1) + amplifier + duration + flags.
+        // update: entity + raw MOB_EFFECT registry id + amplifier + duration + flags.
         let up = encode_update_mob_effect(7, 10, 1, 400, 1 | 2 | 4);
         let mut c = Cursor { buf: &up, off: 0 };
         assert_eq!(c.varint(), 7);
-        assert_eq!(c.varint(), 11);
+        assert_eq!(c.varint(), 10);
         assert_eq!(c.varint(), 1);
         assert_eq!(c.varint(), 400);
         assert_eq!(c.byte(), 7); // ambient | visible | show_icon
         assert_eq!(c.off, up.len());
-        // remove: entity + holder(+1).
+        // remove: entity + raw MOB_EFFECT registry id.
         let rm = encode_remove_mob_effect(7, 10);
-        assert_eq!(rm, [7, 11]);
+        assert_eq!(rm, [7, 10]);
     }
 
     #[test]
