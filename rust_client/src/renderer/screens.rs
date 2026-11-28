@@ -61,13 +61,21 @@ impl Widget {
 /// Build widgets aligned with the existing pause-menu panel. This lets the
 /// shared input model drive current menu rows before the renderer migration.
 pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOptions) -> Vec<Widget> {
+    pause_menu_widgets_scrolled(width, height, page, options, 0)
+}
+
+pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &ClientOptions, controls_page: usize) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;
     let row_y = height as f32 / 2.0 - if matches!(page, 1 | 3) { 146.0 } else { 76.0 };
-    let count = match page { 1 | 3 => 9, 2 => 3, _ => 4 };
+    let count = match page { 1 => 9, 3 => 10, 2 => 3, _ => 4 };
+    let controls_rows = 6;
+    let controls_count = 7 + super::options::ACTION_BINDING_COUNT;
+    let max_controls_page = controls_count.saturating_sub(1) / 6;
+    let controls_page = controls_page.min(max_controls_page);
     (0..count).map(|id| {
-        let bounds = Rect { x: row_x, y: row_y + id as f32 * 34.0, width: 316.0, height: 28.0 };
-        if page == 1 && id == 0 {
+        let bounds = Rect { x: row_x, y: row_y + id as f32 * if page == 3 { 32.0 } else { 34.0 }, width: 316.0, height: 28.0 };
+        let mut widget = if page == 1 && id == 0 {
             Widget::slider(id, bounds, 30.0, 110.0, options.fov_degrees)
         } else if page == 1 && id == 5 {
             Widget::slider(id, bounds, 0.0, 1.0, options.sensitivity)
@@ -75,9 +83,19 @@ pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOpt
             Widget::slider(id, bounds, 0.0, 1.0, options.master_volume)
         } else if page == 2 && id == 0 {
             Widget::text_field(id, bounds, "", 255)
+        } else if page == 3 && id < controls_rows {
+            Widget::button(id, bounds)
         } else {
             Widget::button(id, bounds)
+        };
+        if page == 3 && id < 6 {
+            widget.enabled = controls_page * 6 + id < controls_count;
+        } else if page == 3 && id == 6 {
+            widget.enabled = controls_page > 0;
+        } else if page == 3 && id == 7 {
+            widget.enabled = controls_page < max_controls_page;
         }
+        widget
     }).collect()
 }
 
@@ -327,7 +345,7 @@ mod tests {
         assert!(matches!(options[0].kind, WidgetKind::Slider { .. }));
         assert!(options[1].bounds.contains((400.0, 196.0)));
         let controls = pause_menu_widgets(800, 600, 3, &ClientOptions::default());
-        assert_eq!(controls.len(), 9);
+        assert_eq!(controls.len(), 10);
         assert!(controls[0].bounds.contains((400.0, 154.0)));
 
         let mut ui = ScreenManager::default();

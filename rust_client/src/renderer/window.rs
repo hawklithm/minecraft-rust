@@ -1013,6 +1013,7 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
         (1, 7) => {
             hud.menu_page = 3;
             hud.menu_index = 0;
+            hud.controls_page = 0;
             hud.key_capture = None;
             hud.screen_manager.push(crate::renderer::screens::ScreenId::Controls);
             (false, false)
@@ -1024,19 +1025,33 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.screen_manager.pop();
             (false, false)
         }
-        (3, 8) => {
+        (3, 9) => {
             hud.menu_page = 1;
             hud.menu_index = 7;
             hud.key_capture = None;
             hud.screen_manager.pop();
             (false, false)
         }
-        (3, 0..=6) => {
-            hud.key_capture = Some(hud.menu_index);
+        (3, 0..=5) => {
+            let binding_index = hud.controls_page.saturating_mul(6) + hud.menu_index;
+            if binding_index < 7 + crate::renderer::options::ACTION_BINDING_COUNT {
+                hud.key_capture = Some(binding_index);
+            }
+            (false, false)
+        }
+        (3, 6) => {
+            hud.controls_page = hud.controls_page.saturating_sub(1);
+            hud.menu_index = 6;
             (false, false)
         }
         (3, 7) => {
-            hud.client_options.reset_movement_bindings();
+            let total = 7 + crate::renderer::options::ACTION_BINDING_COUNT;
+            hud.controls_page = (hud.controls_page + 1).min((total - 1) / 6);
+            hud.menu_index = 7;
+            (false, false)
+        }
+        (3, 8) => {
+            hud.client_options.reset_all_bindings();
             hud.key_capture = None;
             (false, false)
         }
@@ -1078,8 +1093,63 @@ fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::rende
     if hud.menu_page == 2 {
         crate::renderer::screens::server_list_widgets_scrolled(width, height, hud.servers.servers.len(), hud.server_scroll)
     } else {
-        crate::renderer::screens::pause_menu_widgets(width, height, hud.menu_page, &hud.client_options)
+        crate::renderer::screens::pause_menu_widgets_scrolled(width, height, hud.menu_page, &hud.client_options, hud.controls_page)
     }
+}
+
+fn key_action_bound(options: &crate::renderer::options::ClientOptions, action_index: usize, key: winit::keyboard::KeyCode) -> bool {
+    options.action_bindings.get(action_index).copied().flatten()
+        == Some(crate::renderer::options::ActionBinding::Keyboard(key))
+}
+
+fn mouse_binding(button: winit::event::MouseButton) -> Option<crate::renderer::options::MouseBinding> {
+    use crate::renderer::options::MouseBinding;
+    match button {
+        winit::event::MouseButton::Left => Some(MouseBinding::Left),
+        winit::event::MouseButton::Right => Some(MouseBinding::Right),
+        winit::event::MouseButton::Middle => Some(MouseBinding::Middle),
+        winit::event::MouseButton::Back => Some(MouseBinding::Back),
+        winit::event::MouseButton::Forward => Some(MouseBinding::Forward),
+        winit::event::MouseButton::Other(index) => Some(MouseBinding::Other(index)),
+        _ => None,
+    }
+}
+
+fn mouse_action_bound(options: &crate::renderer::options::ClientOptions, action_index: usize, button: winit::event::MouseButton) -> bool {
+    mouse_binding(button).is_some_and(|button| options.action_bindings.get(action_index).copied().flatten()
+        == Some(crate::renderer::options::ActionBinding::Mouse(button)))
+}
+
+fn hotbar_slot_for_key(options: &crate::renderer::options::ClientOptions, key: winit::keyboard::KeyCode) -> Option<usize> {
+    (0..9).find(|slot| key_action_bound(options, 4 + slot, key))
+}
+
+fn hotbar_slot_for_mouse(options: &crate::renderer::options::ClientOptions, button: winit::event::MouseButton) -> Option<usize> {
+    let binding = mouse_binding(button)?;
+    (0..9).find(|slot| options.action_bindings[4 + slot]
+        == Some(crate::renderer::options::ActionBinding::Mouse(binding)))
+}
+
+fn apply_mouse_hotbar_binding(
+    options: &crate::renderer::options::ClientOptions,
+    button: winit::event::MouseButton,
+    selected_slot: &mut usize,
+) -> Option<usize> {
+    let slot = hotbar_slot_for_mouse(options, button)?;
+    *selected_slot = slot;
+    Some(slot)
+}
+
+fn record_key_attack_action(
+    options: &crate::renderer::options::ClientOptions,
+    key: winit::keyboard::KeyCode,
+    state: ElementState,
+    edges: &mut VecDeque<AttackEdge>,
+    held: &mut bool,
+) -> bool {
+    if !key_action_bound(options, 13, key) { return false; }
+    record_attack_edge(edges, held, state);
+    true
 }
 
 fn reveal_server_index(hud: &mut HudState, index: usize) {
@@ -1947,7 +2017,7 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_movement_binding_event, clear_movement_bindings, physical_binding_name};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, mouse_action_bound, physical_binding_name, record_key_attack_action, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::game::InputState;
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -1970,6 +2040,9 @@ mod menu_input_tests {
         activate_menu_item(&mut hud);
         assert_eq!(hud.key_capture, Some(2));
         hud.menu_index = 8;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.key_capture, None);
+        hud.menu_index = 9;
         activate_menu_item(&mut hud);
         assert_eq!(hud.menu_page, 1);
         hud.menu_index = 8;
@@ -2016,6 +2089,45 @@ mod menu_input_tests {
         assert!(input.forward && input.left, "duplicate bindings activate each matching action");
         apply_movement_binding_event(&mut input, &options.movement_key_bindings, Some(KeyCode::KeyI), false);
         assert!(!input.forward && !input.left, "release clears all actions sharing the key");
+    }
+
+    #[test]
+    fn action_binding_dispatch_uses_saved_keyboard_mouse_and_hotbar_assignments() {
+        let mut options = crate::renderer::options::ClientOptions::default();
+        assert!(key_action_bound(&options, 0, KeyCode::KeyE));
+        assert!(key_action_bound(&options, 1, KeyCode::KeyT));
+        assert_eq!(hotbar_slot_for_key(&options, KeyCode::Digit1), Some(0));
+        assert_eq!(hotbar_slot_for_key(&options, KeyCode::Digit9), Some(8));
+        assert!(mouse_action_bound(&options, 13, winit::event::MouseButton::Left));
+        assert!(mouse_action_bound(&options, 14, winit::event::MouseButton::Right));
+        assert!(mouse_action_bound(&options, 15, winit::event::MouseButton::Middle));
+
+        options.action_bindings[0] = Some(crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyI));
+        options.action_bindings[4] = Some(crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyV));
+        options.action_bindings[13] = Some(crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Right));
+        assert!(!key_action_bound(&options, 0, KeyCode::KeyE));
+        assert!(key_action_bound(&options, 0, KeyCode::KeyI));
+        assert_eq!(hotbar_slot_for_key(&options, KeyCode::KeyV), Some(0));
+        assert!(!mouse_action_bound(&options, 13, winit::event::MouseButton::Left));
+        assert!(mouse_action_bound(&options, 13, winit::event::MouseButton::Right));
+        options.action_bindings[4] = Some(crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Back));
+        assert_eq!(hotbar_slot_for_mouse(&options, winit::event::MouseButton::Back), Some(0));
+        let mut selected_slot = 5;
+        assert_eq!(apply_mouse_hotbar_binding(&options, winit::event::MouseButton::Back, &mut selected_slot), Some(0));
+        assert_eq!(selected_slot, 0, "the mouse binding updates the same selected-slot state consumed by gameplay");
+    }
+
+    #[test]
+    fn remapped_keyboard_attack_enqueues_press_and_release_edges() {
+        let mut options = crate::renderer::options::ClientOptions::default();
+        options.action_bindings[13] = Some(crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR));
+        let mut edges = std::collections::VecDeque::new();
+        let mut held = false;
+        assert!(record_key_attack_action(&options, KeyCode::KeyR, winit::event::ElementState::Pressed, &mut edges, &mut held));
+        assert!(held);
+        assert!(record_key_attack_action(&options, KeyCode::KeyR, winit::event::ElementState::Released, &mut edges, &mut held));
+        assert!(!held);
+        assert_eq!(edges, [AttackEdge::Pressed, AttackEdge::Released]);
     }
 }
 
@@ -2921,6 +3033,70 @@ impl PlayApp {
         true
     }
 
+    fn toggle_player_inventory(&mut self) {
+        let closed = self.close_inventory_window();
+        if closed {
+            self.hud.creative.close();
+            self.pending_container_press = None;
+            self.last_container_click = None;
+        } else {
+            if let Ok(mut inventory) = self.session.inventory.lock() {
+                inventory.open_player_inventory();
+            }
+            self.pending_container_press = None;
+            self.last_container_click = None;
+            if self.session.is_creative_mode() { self.hud.creative.open_search(); }
+            else { self.hud.creative.close(); }
+        }
+        self.session.input.clear_keys();
+        set_shift_key(&mut self.session.input, &mut self.shift_held, false);
+        let should_grab = closed;
+        if self.mouse_grabbed != should_grab { self.toggle_grab(); }
+    }
+
+    fn open_chat_input(&mut self) {
+        self.hud.chat_open = true;
+        self.hud.chat_input.clear();
+        self.chat_input_history.begin();
+        self.invalidate_chat_suggestions();
+    }
+
+    fn apply_hotbar_action(&mut self, slot: usize) {
+        let window_open = self.session.inventory.lock()
+            .map(|inventory| inventory.window.is_some()).unwrap_or(false);
+        if window_open {
+            self.handle_window_hotbar_swap(slot);
+        } else {
+            self.session.selected_slot = slot;
+            queue_set_carried_item(&mut self.session, slot);
+        }
+    }
+
+    fn queue_screenshot_request(&mut self) {
+        self.screenshot_request_id += 1;
+        let request_id = self.screenshot_request_id;
+        self.pending_screenshots.push_back(request_id);
+        eprintln!("[screenshot:{request_id}] request after_frame={}", self.frames_done);
+    }
+
+    fn use_current_target(&mut self) {
+        match self.pick_block(4.5) {
+            crate::renderer::picking::PickResult::Exact(hit) => self.send_use_item_on_hit(hit),
+            crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
+                crate::renderer::picking::report_legacy_once(state, quality);
+                if let Some((pos, face)) = self.legacy_raycast_block(4.5) {
+                    self.send_legacy_use_item_on(pos, face);
+                }
+            }
+            crate::renderer::picking::PickResult::Miss => {}
+        }
+    }
+
+    fn toggle_debug_overlay(&mut self) {
+        self.hud.show_f3 = !self.hud.show_f3;
+        self.debug_title = self.hud.show_f3;
+    }
+
     fn init_gpu(window: &Arc<Window>) -> Result<GpuState, String> {
         let ctx = vulkan_context_new(window).map_err(|e| format!("VulkanContext: {e:?}"))?;
         let transfer_src_supported = ctx
@@ -3550,8 +3726,64 @@ impl ApplicationHandler for PlayApp {
                 trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("device_id={device_id:?} button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
+                if self.hud.paused && self.hud.menu_page == 3 {
+                    if let Some(binding_index) = self.hud.key_capture {
+                        if state == ElementState::Pressed && binding_index >= 7 {
+                            if let Some(button) = mouse_binding(button) {
+                                if self.hud.client_options.set_binding(binding_index,
+                                    Some(crate::renderer::options::ActionBinding::Mouse(button))) {
+                                    self.hud.key_capture = None;
+                                    clear_movement_bindings(&mut self.session.input);
+                                    clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                if state == ElementState::Pressed && mouse_action_bound(&self.hud.client_options, 3, button) {
+                    self.queue_screenshot_request();
+                    return;
+                }
+                if state == ElementState::Pressed && mouse_action_bound(&self.hud.client_options, 16, button) {
+                    self.toggle_debug_overlay();
+                    return;
+                }
+                let action_context = self.app_state == crate::renderer::session_state::ApplicationState::Playing
+                    && !self.hud.paused && !self.hud.chat_open;
+                if state == ElementState::Pressed && action_context && mouse_action_bound(&self.hud.client_options, 0, button) {
+                    self.toggle_player_inventory();
+                    return;
+                }
+                if state == ElementState::Pressed && action_context && !self.hud.creative.open
+                    && mouse_action_bound(&self.hud.client_options, 1, button)
+                {
+                    ws.window.set_ime_allowed(true);
+                    self.open_chat_input();
+                    return;
+                }
+                if state == ElementState::Pressed && action_context && !self.hud.creative.open {
+                    if let Some(slot) = hotbar_slot_for_mouse(&self.hud.client_options, button) {
+                        let window_open = self.session.inventory.lock().map(|inv| inv.window.is_some()).unwrap_or(false);
+                        if !window_open {
+                            apply_mouse_hotbar_binding(&self.hud.client_options, button, &mut self.session.selected_slot);
+                            queue_set_carried_item(&mut self.session, slot);
+                        } else {
+                            self.apply_hotbar_action(slot);
+                        }
+                        return;
+                    }
+                    let window_open = self.session.inventory.lock().map(|inv| inv.window.is_some()).unwrap_or(false);
+                    if window_open && mouse_action_bound(&self.hud.client_options, 2, button) {
+                        self.handle_window_throw(self.control_held);
+                        return;
+                    }
+                }
                 if self.hud.creative.open {
-                    if state == ElementState::Pressed {
+                    if state == ElementState::Pressed && mouse_action_bound(&self.hud.client_options, 15, button) {
+                        let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                        self.handle_creative_click(winit::event::MouseButton::Middle, width, height);
+                    } else if state == ElementState::Pressed && matches!(button, winit::event::MouseButton::Left | winit::event::MouseButton::Right) {
                         let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
                         self.handle_creative_click(button, width, height);
                     }
@@ -3598,8 +3830,9 @@ impl ApplicationHandler for PlayApp {
                                     let previous_page = self.hud.menu_page;
                                     let selected = self.hud.menu_index;
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
-                                    if previous_page == 3 && selected == 7 {
+                                    if previous_page == 3 && selected == 8 {
                                         clear_movement_bindings(&mut self.session.input);
+                                        clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
                                     }
                                     if self.hud.menu_page == 2 {
                                         self.hud.server_runtime.sync(&self.hud.servers);
@@ -3629,23 +3862,16 @@ impl ApplicationHandler for PlayApp {
                         self.end_container_press();
                     }
                     return;
-                } else if state == ElementState::Pressed
-                    && matches!(button, winit::event::MouseButton::Right)
+                }
+                if state == ElementState::Pressed
+                    && mouse_action_bound(&self.hud.client_options, 14, button)
                     && self.mouse_grabbed
                 {
-                    // E68: right click = `use_item_on` (opens chests/hoppers).
-                    match self.pick_block(4.5) {
-                        crate::renderer::picking::PickResult::Exact(hit) => self.send_use_item_on_hit(hit),
-                        crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
-                            crate::renderer::picking::report_legacy_once(state, quality);
-                            if let Some((pos, face)) = self.legacy_raycast_block(4.5) {
-                                self.send_legacy_use_item_on(pos, face);
-                            }
-                        }
-                        crate::renderer::picking::PickResult::Miss => {}
-                    }
-                } else if should_record_block_attack_edge(
-                    button,
+                    // E68: mapped use action resolves the current block target.
+                    self.use_current_target();
+                }
+                if mouse_action_bound(&self.hud.client_options, 13, button) && should_record_block_attack_edge(
+                    winit::event::MouseButton::Left,
                     self.mouse_grabbed,
                     self.app_state == crate::renderer::session_state::ApplicationState::Playing,
                     self.hud.paused,
@@ -3684,25 +3910,29 @@ impl ApplicationHandler for PlayApp {
                             let replacement = if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                                 Some(None)
                             } else {
-                                physical_binding_name(event.physical_key).map(Some)
+                                physical_binding_name(event.physical_key)
+                                    .map(|key| Some(crate::renderer::options::ActionBinding::Keyboard(key)))
                             };
                             if let Some(replacement) = replacement {
-                                if action < self.hud.client_options.movement_key_bindings.len() {
-                                    self.hud.client_options.movement_key_bindings[action] = replacement;
+                                if self.hud.client_options.set_binding(action, replacement) {
+                                    self.hud.key_capture = None;
+                                    clear_movement_bindings(&mut self.session.input);
+                                    clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
                                 }
-                                self.hud.key_capture = None;
-                                clear_movement_bindings(&mut self.session.input);
                             }
                         }
                         // The captured stroke (including its release) never falls through to game actions.
                         return;
                     }
                 }
-                if pressed && !event.repeat && event.physical_key == PhysicalKey::Code(KeyCode::F2) {
-                    self.screenshot_request_id += 1;
-                    let request_id = self.screenshot_request_id;
-                    self.pending_screenshots.push_back(request_id);
-                    eprintln!("[screenshot:{request_id}] request after_frame={}", self.frames_done);
+                if pressed && !event.repeat && matches!(event.physical_key,
+                    PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 3, key)) {
+                    self.queue_screenshot_request();
+                    return;
+                }
+                if pressed && !event.repeat && matches!(event.physical_key,
+                    PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 16, key)) {
+                    self.toggle_debug_overlay();
                     return;
                 }
                 let control_before = self.control_held;
@@ -3805,13 +4035,22 @@ impl ApplicationHandler for PlayApp {
                 }
                 if self.hud.creative.open {
                     if pressed {
+                        if !event.repeat && matches!(event.physical_key, PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 15, key)) {
+                            let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                            self.handle_creative_click(winit::event::MouseButton::Middle,
+                                width, height);
+                            return;
+                        }
                         match event.physical_key {
-                            PhysicalKey::Code(KeyCode::KeyE) | PhysicalKey::Code(KeyCode::Escape) => {
+                            PhysicalKey::Code(KeyCode::Escape) => {
                                 self.close_inventory_window();
                                 self.hud.creative.close();
                                 self.session.input.clear_keys();
                                 set_shift_key(&mut self.session.input, &mut self.shift_held, false);
                                 if !self.mouse_grabbed { self.toggle_grab(); }
+                            }
+                            PhysicalKey::Code(key) if !event.repeat && key_action_bound(&self.hud.client_options, 0, key) => {
+                                self.toggle_player_inventory();
                             }
                             PhysicalKey::Code(KeyCode::Backspace) if self.hud.creative.search_focused => {
                                 self.hud.creative.backspace_search();
@@ -3938,8 +4177,9 @@ impl ApplicationHandler for PlayApp {
                                     let previous_page = self.hud.menu_page;
                                     let selected = self.hud.menu_index;
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
-                                    if previous_page == 3 && selected == 7 {
+                                    if previous_page == 3 && selected == 8 {
                                         clear_movement_bindings(&mut self.session.input);
+                                        clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
                                     }
                                     if self.hud.menu_page == 2 {
                                         self.hud.server_runtime.sync(&self.hud.servers);
@@ -3985,37 +4225,16 @@ impl ApplicationHandler for PlayApp {
                     }
                     return;
                 }
-                if pressed {
+                if pressed && !event.repeat {
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyE)
-                            if self.app_state == crate::renderer::session_state::ApplicationState::Playing => {
+                        PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 0, key)
+                            && self.app_state == crate::renderer::session_state::ApplicationState::Playing => {
                             let open_cid = self.session.inventory.lock().ok()
                                 .and_then(|inv| inv.window.as_ref().map(|window| window.container_id));
                             trace_input(self.input_trace, "inventory_key", self.mouse_grabbed, self.input_focused,
                                 self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                                 format_args!("key=E open_cid={open_cid:?}"));
-                            if self.close_inventory_window() {
-                                self.hud.creative.close();
-                                self.pending_container_press = None;
-                                self.last_container_click = None;
-                                self.session.input.clear_keys();
-                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
-                                if !self.mouse_grabbed { self.toggle_grab(); }
-                            } else {
-                                if let Ok(mut inventory) = self.session.inventory.lock() {
-                                    inventory.open_player_inventory();
-                                }
-                                self.pending_container_press = None;
-                                self.last_container_click = None;
-                                if self.session.is_creative_mode() {
-                                    self.hud.creative.open_search();
-                                } else {
-                                    self.hud.creative.close();
-                                }
-                                self.session.input.clear_keys();
-                                set_shift_key(&mut self.session.input, &mut self.shift_held, false);
-                                if self.mouse_grabbed { self.toggle_grab(); }
-                            }
+                            self.toggle_player_inventory();
                             return;
                         }
                         PhysicalKey::Code(KeyCode::Escape) => {
@@ -4042,45 +4261,44 @@ impl ApplicationHandler for PlayApp {
                             }
                             return;
                         }
-                        PhysicalKey::Code(KeyCode::F3) => {
-                            self.hud.show_f3 = !self.hud.show_f3;
-                            self.debug_title = self.hud.show_f3;
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyT) => {
-                            self.hud.chat_open = true;
+                        PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 1, key) => {
                             ws.window.set_ime_allowed(true);
-                            self.hud.chat_input.clear();
-                            self.chat_input_history.begin();
-                            self.invalidate_chat_suggestions();
+                            self.open_chat_input();
                             return;
                         }
                         _ => {}
                     }
                 }
-                if pressed {
+                let open_window = self.session.inventory.lock().map(|inventory| inventory.window.is_some()).unwrap_or(false);
+                let game_action_context = should_record_block_attack_edge(
+                    winit::event::MouseButton::Left,
+                    self.mouse_grabbed,
+                    self.app_state == crate::renderer::session_state::ApplicationState::Playing,
+                    self.hud.paused,
+                    self.hud.chat_open || self.hud.creative.open,
+                    open_window,
+                );
+                if game_action_context {
+                    if pressed && !event.repeat && matches!(event.physical_key, PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 14, key))
+                        && self.mouse_grabbed
+                    {
+                        self.use_current_target();
+                    }
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        record_key_attack_action(&self.hud.client_options, key, event.state,
+                            &mut self.pending_attack_edges, &mut self.left_down);
+                    }
+                }
+                if pressed && !event.repeat {
                     let hotbar_slot = match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Digit1) => Some(0),
-                        PhysicalKey::Code(KeyCode::Digit2) => Some(1),
-                        PhysicalKey::Code(KeyCode::Digit3) => Some(2),
-                        PhysicalKey::Code(KeyCode::Digit4) => Some(3),
-                        PhysicalKey::Code(KeyCode::Digit5) => Some(4),
-                        PhysicalKey::Code(KeyCode::Digit6) => Some(5),
-                        PhysicalKey::Code(KeyCode::Digit7) => Some(6),
-                        PhysicalKey::Code(KeyCode::Digit8) => Some(7),
-                        PhysicalKey::Code(KeyCode::Digit9) => Some(8),
+                        PhysicalKey::Code(key) => hotbar_slot_for_key(&self.hud.client_options, key),
                         _ => None,
                     };
                     if let Some(hotbar_slot) = hotbar_slot {
-                        let window_open = self.session.inventory.lock()
-                            .map(|inventory| inventory.window.is_some())
-                            .unwrap_or(false);
-                        if window_open {
-                            self.handle_window_hotbar_swap(hotbar_slot);
-                            return;
-                        }
+                        self.apply_hotbar_action(hotbar_slot);
+                        return;
                     }
-                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyQ) {
+                    if matches!(event.physical_key, PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 2, key)) {
                         let window_open = self.session.inventory.lock()
                             .map(|inventory| inventory.window.is_some())
                             .unwrap_or(false);
@@ -4090,44 +4308,7 @@ impl ApplicationHandler for PlayApp {
                         }
                     }
                 }
-                match event.physical_key {
-                    PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 0;
-                        queue_set_carried_item(&mut self.session, 0);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit2) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 1;
-                        queue_set_carried_item(&mut self.session, 1);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit3) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 2;
-                        queue_set_carried_item(&mut self.session, 2);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit4) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 3;
-                        queue_set_carried_item(&mut self.session, 3);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit5) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 4;
-                        queue_set_carried_item(&mut self.session, 4);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit6) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 5;
-                        queue_set_carried_item(&mut self.session, 5);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit7) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 6;
-                        queue_set_carried_item(&mut self.session, 6);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit8) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 7;
-                        queue_set_carried_item(&mut self.session, 7);
-                    }
-                    PhysicalKey::Code(KeyCode::Digit9) if event.state == ElementState::Pressed => {
-                        self.session.selected_slot = 8;
-                        queue_set_carried_item(&mut self.session, 8);
-                    }
-                    _ if event.state == ElementState::Pressed => {
+                if event.state == ElementState::Pressed {
                         // Escape / F3 handled on press only.
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Escape) => {
@@ -4137,11 +4318,8 @@ impl ApplicationHandler for PlayApp {
                                     elwt.exit();
                                 }
                             }
-                            PhysicalKey::Code(KeyCode::F3) => self.debug_title = !self.debug_title,
                             _ => {}
                         }
-                    }
-                    _ => {}
                 }
                 let bound_key = physical_binding_name(event.physical_key);
                 let movement_binding_applied = apply_movement_binding_event(

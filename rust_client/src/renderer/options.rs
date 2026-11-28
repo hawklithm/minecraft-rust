@@ -4,6 +4,32 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "device", content = "button", rename_all = "snake_case")]
+pub enum ActionBinding {
+    Keyboard(winit::keyboard::KeyCode),
+    Mouse(MouseBinding),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseBinding {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+    Other(u16),
+}
+
+pub const ACTION_BINDING_COUNT: usize = 17;
+pub const ACTION_NAMES: [&str; ACTION_BINDING_COUNT] = [
+    "INVENTORY", "CHAT", "CONTAINER DROP", "SCREENSHOT",
+    "HOTBAR 1", "HOTBAR 2", "HOTBAR 3", "HOTBAR 4", "HOTBAR 5",
+    "HOTBAR 6", "HOTBAR 7", "HOTBAR 8", "HOTBAR 9",
+    "ATTACK", "USE ITEM", "CREATIVE PICK", "DEBUG OVERLAY",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientOptions {
@@ -19,6 +45,8 @@ pub struct ClientOptions {
     /// Physical key codes serde-encoded by winit's stable enum variant names.
     #[serde(default = "default_movement_bindings", deserialize_with = "deserialize_movement_bindings")]
     pub movement_key_bindings: [Option<winit::keyboard::KeyCode>; 7],
+    #[serde(default = "default_action_bindings", deserialize_with = "deserialize_action_bindings")]
+    pub action_bindings: [Option<ActionBinding>; ACTION_BINDING_COUNT],
 }
 
 pub const MOVEMENT_ACTION_NAMES: [&str; 7] = ["FORWARD", "LEFT", "BACK", "RIGHT", "JUMP", "SNEAK", "SPRINT"];
@@ -26,6 +54,31 @@ pub const MOVEMENT_ACTION_NAMES: [&str; 7] = ["FORWARD", "LEFT", "BACK", "RIGHT"
 pub fn default_movement_bindings() -> [Option<winit::keyboard::KeyCode>; 7] {
     use winit::keyboard::KeyCode::*;
     [Some(KeyW), Some(KeyA), Some(KeyS), Some(KeyD), Some(Space), Some(ShiftLeft), Some(ControlLeft)]
+}
+
+pub fn default_action_bindings() -> [Option<ActionBinding>; ACTION_BINDING_COUNT] {
+    use winit::keyboard::KeyCode::*;
+    use ActionBinding::{Keyboard as K, Mouse as M};
+    use MouseBinding::{Left, Middle, Right};
+    [
+        Some(K(KeyE)), Some(K(KeyT)), Some(K(KeyQ)), Some(K(F2)),
+        Some(K(Digit1)), Some(K(Digit2)), Some(K(Digit3)), Some(K(Digit4)), Some(K(Digit5)),
+        Some(K(Digit6)), Some(K(Digit7)), Some(K(Digit8)), Some(K(Digit9)),
+        Some(M(Left)), Some(M(Right)), Some(M(Middle)), Some(K(F3)),
+    ]
+}
+
+fn deserialize_action_bindings<'de, D>(deserializer: D) -> Result<[Option<ActionBinding>; ACTION_BINDING_COUNT], D::Error>
+where D: serde::Deserializer<'de> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let defaults = default_action_bindings();
+    let mut bindings = defaults;
+    if let Some(entries) = value.as_array() {
+        for (index, entry) in entries.iter().enumerate().take(bindings.len()) {
+            bindings[index] = serde_json::from_value(entry.clone()).unwrap_or(defaults[index]);
+        }
+    }
+    Ok(bindings)
 }
 
 fn deserialize_movement_bindings<'de, D>(deserializer: D) -> Result<[Option<winit::keyboard::KeyCode>; 7], D::Error>
@@ -58,6 +111,19 @@ pub fn key_display_name(key: winit::keyboard::KeyCode) -> String {
     name.to_owned()
 }
 
+pub fn binding_display_name(binding: Option<ActionBinding>) -> String {
+    match binding {
+        Some(ActionBinding::Keyboard(key)) => key_display_name(key),
+        Some(ActionBinding::Mouse(MouseBinding::Left)) => "MOUSE LEFT".into(),
+        Some(ActionBinding::Mouse(MouseBinding::Right)) => "MOUSE RIGHT".into(),
+        Some(ActionBinding::Mouse(MouseBinding::Middle)) => "MOUSE MIDDLE".into(),
+        Some(ActionBinding::Mouse(MouseBinding::Back)) => "MOUSE BACK".into(),
+        Some(ActionBinding::Mouse(MouseBinding::Forward)) => "MOUSE FORWARD".into(),
+        Some(ActionBinding::Mouse(MouseBinding::Other(index))) => format!("MOUSE {index}"),
+        None => "UNBOUND".into(),
+    }
+}
+
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
@@ -69,6 +135,7 @@ impl Default for ClientOptions {
             sensitivity: 0.5,
             master_volume: 1.0,
             movement_key_bindings: default_movement_bindings(),
+            action_bindings: default_action_bindings(),
         }
     }
 }
@@ -94,6 +161,47 @@ impl ClientOptions {
 
     pub fn reset_movement_bindings(&mut self) {
         self.movement_key_bindings = default_movement_bindings();
+    }
+
+    pub fn reset_action_bindings(&mut self) {
+        self.action_bindings = default_action_bindings();
+    }
+
+    pub fn reset_all_bindings(&mut self) {
+        self.reset_movement_bindings();
+        self.reset_action_bindings();
+    }
+
+    pub fn binding_conflicts(&self, binding_index: usize) -> bool {
+        let Some(binding) = self.binding_at(binding_index) else { return false };
+        (0..7 + ACTION_BINDING_COUNT).any(|other| other != binding_index && self.binding_at(other) == Some(binding))
+    }
+
+    pub fn binding_at(&self, binding_index: usize) -> Option<ActionBinding> {
+        if binding_index < 7 {
+            self.movement_key_bindings[binding_index].map(ActionBinding::Keyboard)
+        } else {
+            self.action_bindings.get(binding_index - 7).copied().flatten()
+        }
+    }
+
+    pub fn set_binding(&mut self, binding_index: usize, value: Option<ActionBinding>) -> bool {
+        if binding_index < 7 {
+            match value {
+                Some(ActionBinding::Keyboard(key)) => { self.movement_key_bindings[binding_index] = Some(key); true },
+                None => { self.movement_key_bindings[binding_index] = None; true },
+                Some(ActionBinding::Mouse(_)) => false,
+            }
+        } else if let Some(binding) = self.action_bindings.get_mut(binding_index - 7) {
+            *binding = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn action_binding_conflicts(&self, index: usize) -> bool {
+        self.binding_conflicts(7 + index)
     }
 
     pub fn movement_binding_conflicts(&self, index: usize) -> bool {
@@ -140,7 +248,7 @@ pub fn options_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_movement_bindings, mouse_sensitivity_degrees_per_pixel, ClientOptions};
+    use super::{default_action_bindings, default_movement_bindings, mouse_sensitivity_degrees_per_pixel, ClientOptions};
     use std::fs;
     use std::path::PathBuf;
 
@@ -196,6 +304,7 @@ mod tests {
             sensitivity: f32::INFINITY,
             master_volume: -1.0,
             movement_key_bindings: default_movement_bindings(),
+            action_bindings: super::default_action_bindings(),
         }.sanitize();
         assert_eq!(options.fov_degrees, 70.0);
         assert_eq!(options.render_distance, 32);
@@ -230,6 +339,36 @@ mod tests {
         let invalid = ClientOptions::load(&path);
         assert_eq!(invalid.fov_degrees, 95.0);
         assert_eq!(invalid.movement_key_bindings[0], None);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse() {
+        let path = temp_options_path("action-bindings");
+        fs::write(&path, br#"{"fov_degrees":85.0,"movement_key_bindings":["KeyW","KeyA","KeyS","KeyD","Space","ShiftLeft","ControlLeft"]}"#).unwrap();
+        let mut options = ClientOptions::load(&path);
+        assert_eq!(options.fov_degrees, 85.0);
+        assert_eq!(options.movement_key_bindings, default_movement_bindings());
+        assert_eq!(options.action_bindings, default_action_bindings());
+        assert_eq!(options.action_bindings[16], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F3)));
+        options.action_bindings[0] = Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyW));
+        options.action_bindings[13] = Some(super::ActionBinding::Mouse(super::MouseBinding::Middle));
+        options.action_bindings[14] = Some(super::ActionBinding::Mouse(super::MouseBinding::Other(6)));
+        options.save(&path).unwrap();
+        let loaded = ClientOptions::load(&path);
+        assert_eq!(loaded.action_bindings, options.action_bindings);
+        assert!(loaded.binding_conflicts(7));
+        assert_eq!(super::binding_display_name(loaded.binding_at(20)), "MOUSE MIDDLE");
+        let mut previous = serde_json::to_value(default_action_bindings()).unwrap();
+        previous.as_array_mut().unwrap().pop(); // previous 16-action schema, before DEBUG OVERLAY
+        fs::write(&path, serde_json::json!({"action_bindings": previous}).to_string()).unwrap();
+        let migrated = ClientOptions::load(&path);
+        assert_eq!(migrated.action_bindings.len(), 17);
+        assert_eq!(migrated.action_bindings[16], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F3)));
+        let movement_before = migrated.movement_key_bindings[0];
+        let mut movement_only = migrated;
+        assert!(!movement_only.set_binding(0, Some(super::ActionBinding::Mouse(super::MouseBinding::Other(6)))));
+        assert_eq!(movement_only.movement_key_bindings[0], movement_before);
         let _ = fs::remove_file(path);
     }
 }

@@ -419,7 +419,8 @@ pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QU
 
 pub fn menu_item_count(page: u8) -> usize {
     match page {
-        1 | 3 => 9,
+        1 => 9,
+        3 => 10,
         2 => 3,
         _ => MENU_ITEMS.len(),
     }
@@ -464,6 +465,7 @@ pub struct HudState {
     pub menu_index: usize,
     /// Movement binding row waiting for its next physical keyboard input.
     pub key_capture: Option<usize>,
+    pub controls_page: usize,
     pub screen_manager: super::screens::ScreenManager,
     pub servers: super::servers::ServerList,
     pub server_runtime: super::servers::ServerListRuntime,
@@ -757,6 +759,7 @@ impl Default for HudState {
             menu_page: 0,
             menu_index: 0,
             key_capture: None,
+            controls_page: 0,
             screen_manager: super::screens::ScreenManager::default(),
             servers: super::servers::ServerList::default(),
             server_runtime: super::servers::ServerListRuntime::default(),
@@ -848,6 +851,20 @@ pub fn text_width(text: &str, scale: f32) -> f32 {
         return font.width(text) * scale;
     }
     text.lines().map(|line| line.chars().count()).max().unwrap_or(0) as f32 * 6.0 * scale
+}
+
+fn fit_text(text: &str, max_width: f32, scale: f32) -> String {
+    if text_width(text, scale) <= max_width { return text.to_owned(); }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if text_width(&candidate, scale) > max_width { break; }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 fn push_text(
@@ -1046,7 +1063,13 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             3 => "CONTROLS",
             _ => "GAME MENU",
         };
-        push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
+        if state.menu_page == 3 {
+            let page_count = (7 + super::options::ACTION_BINDING_COUNT).div_ceil(6);
+            push_text(&mut out, panel_x + 20.0, panel_y + 18.0,
+                &format!("{title}  {}/{}", state.controls_page + 1, page_count), 3.0, white, w, h);
+        } else {
+            push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
+        }
         let items: Vec<String> = match state.menu_page {
             1 => vec![
                 format!("FIELD OF VIEW {:.0}", state.fov_degrees),
@@ -1060,13 +1083,24 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 "BACK".into(),
             ],
             3 => {
-                let names = super::options::MOVEMENT_ACTION_NAMES;
-                (0..7).map(|index| {
-                    let binding = state.client_options.movement_key_bindings[index].map(super::options::key_display_name).unwrap_or_else(|| "UNBOUND".into());
-                    let conflict = if state.client_options.movement_binding_conflicts(index) { "  [CONFLICT]" } else { "" };
-                    let capturing = if state.key_capture == Some(index) { "  PRESS KEY" } else { "" };
-                    format!("{}: {}{}{}", names[index], binding, conflict, capturing)
-                }).chain(["RESET DEFAULTS".into(), "BACK".into()]).collect()
+                let total = 7 + super::options::ACTION_BINDING_COUNT;
+                let first = state.controls_page.saturating_mul(6).min(total.saturating_sub(1));
+                (0..6).map(|row| {
+                    let index = first + row;
+                    if index >= total { return String::new(); }
+                    let name = if index < 7 { super::options::MOVEMENT_ACTION_NAMES[index].to_owned() }
+                        else { super::options::ACTION_NAMES[index - 7].to_owned() };
+                    let binding = super::options::binding_display_name(state.client_options.binding_at(index));
+                    let conflict = if state.client_options.binding_conflicts(index) { " [CONFLICT]" } else { "" };
+                    let capturing = if state.key_capture == Some(index) {
+                        if index < 7 { "  PRESS KEY" } else { "  PRESS KEY/BUTTON" }
+                    } else { "" };
+                    format!("{name}: {binding}{conflict}{capturing}")
+                }).chain([
+                    format!("PREVIOUS PAGE  {}/{}", state.controls_page + 1, total.div_ceil(6)),
+                    format!("NEXT PAGE  {}/{}", state.controls_page + 1, total.div_ceil(6)),
+                    "RESET DEFAULTS".into(), "BACK".into(),
+                ]).collect()
             }
             2 => {
                 let name = state.screen_manager.text_value(0).unwrap_or("");
@@ -1104,7 +1138,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let widgets = if state.menu_page == 2 {
             super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll)
         } else {
-            super::screens::pause_menu_widgets(w, h, state.menu_page, &state.client_options)
+            super::screens::pause_menu_widgets_scrolled(w, h, state.menu_page, &state.client_options, state.controls_page)
         };
         for (i, item) in items.iter().enumerate() {
             let bounds = widgets.get(i).map(|widget| widget.bounds)
@@ -1116,7 +1150,8 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             }
             let text_scale = if wide_panel { 1.5 } else { 2.0 };
             let text_x = if wide_panel { bounds.x + 8.0 } else { panel_x + 20.0 };
-            push_text(&mut out, text_x, y, item, text_scale, white, w, h);
+            let shown = if state.menu_page == 3 { fit_text(item, bounds.width - 16.0, text_scale) } else { item.clone() };
+            push_text(&mut out, text_x, y, &shown, text_scale, white, w, h);
             if state.menu_page == 1 && matches!(i, 0 | 5 | 6) {
                 let track_left = bounds.x + 204.0;
                 let track_right = bounds.x + bounds.width - 12.0;
@@ -1138,10 +1173,12 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             push_text(&mut out, panel_x + 12.0, panel_y + 378.0,
                       "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK", 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
         } else {
-            let help = if state.menu_page == 3 { "ESC UNBINDS  RESET DEFAULTS" } else { "UP DOWN ENTER  ESC BACK" };
-            let help_y = if matches!(state.menu_page, 1 | 3) { panel_y + 384.0 } else { panel_y + 252.0 };
+            let help = if state.menu_page == 3 {
+                if state.key_capture.is_some() { "ESC: UNBIND" } else { "ENTER: BIND  ESC: BACK" }
+            } else { "UP DOWN ENTER  ESC BACK" };
+            let help_y = if state.menu_page == 3 { panel_y + 392.0 } else if state.menu_page == 1 { panel_y + 384.0 } else { panel_y + 252.0 };
             push_text(&mut out, panel_x + 20.0, help_y,
-                      help, 1.5, [0.75, 0.75, 0.75, 0.9], w, h);
+                      help, if state.menu_page == 3 { 1.0 } else { 1.5 }, [0.75, 0.75, 0.75, 0.9], w, h);
         }
     }
     out
