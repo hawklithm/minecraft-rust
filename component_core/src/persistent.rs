@@ -76,6 +76,7 @@ fn modeled(id: u32) -> bool {
             | REPAIR_COST
             | STORED_ENCHANTMENTS
             | POTION_CONTENTS
+            | POTION_DURATION_SCALE
             | DYED_COLOR
             | TRIM
             | FIREWORK_EXPLOSION
@@ -119,6 +120,27 @@ fn number(tag: &Tag) -> Result<i32, Error> {
         Tag::Double(v) => Ok(f64::from_bits(*v) as i32),
         _ => Err(Error::Invalid),
     }
+}
+
+// `Codec.FLOAT` reads through NbtOps.getNumberValue, so all six numeric NBT
+// scalar tags coerce through Number.floatValue rather than requiring TAG_Float.
+fn float_number(tag: &Tag) -> Result<f32, Error> {
+    match tag {
+        Tag::Byte(v) => Ok(*v as f32),
+        Tag::Short(v) => Ok(*v as f32),
+        Tag::Int(v) => Ok(*v as f32),
+        Tag::Long(v) => Ok(*v as f32),
+        Tag::Float(bits) => Ok(f32::from_bits(*bits)),
+        Tag::Double(bits) => Ok(f64::from_bits(*bits) as f32),
+        _ => Err(Error::Invalid),
+    }
+}
+
+// ExtraCodecs.floatRangeMinInclusiveWithMessage(0.0f, Float.MAX_VALUE, ...)
+// uses Float.compareTo. In particular, -0.0 compares below +0.0, NaN above
+// Float.MAX_VALUE, and either infinity is outside the closed range.
+fn valid_non_negative_float(value: f32) -> bool {
+    value.is_finite() && !value.is_sign_negative()
 }
 fn optional_number(map: &BTreeMap<Vec<u16>, Tag>, name: &str, default: i32) -> Result<i32, Error> {
     get(map, name)
@@ -294,6 +316,13 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
     value_hash::hash(id, value, context)?;
     Ok(match value {
         Value::Int(n) => Tag::Int(*n),
+        Value::Float(bits) => {
+            if id != POTION_DURATION_SCALE { return Err(Error::Invalid); }
+            let raw_bits = bits.to_bits();
+            let value = f32::from_bits(raw_bits);
+            if !valid_non_negative_float(value) { return Err(Error::Invalid); }
+            Tag::Float(raw_bits)
+        }
         Value::Unit => Tag::Compound(object()),
         Value::Consumable(c) => c.encode_persistent(context)?,
         Value::Food(food) => {
@@ -396,6 +425,11 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
                 None => None,
             };
             Value::UseCooldown(group, seconds)
+        }
+        POTION_DURATION_SCALE => {
+            let value = float_number(tag)?;
+            if !valid_non_negative_float(value) { return Err(Error::Invalid); }
+            Value::Float(crate::FloatBits::from_bits(value.to_bits()))
         }
         FOOD => {
             // Native FoodProperties.DIRECT_CODEC is a record codec, so the persistent

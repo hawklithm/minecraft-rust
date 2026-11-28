@@ -1691,8 +1691,81 @@ impl BlockWorld {
         }
     }
 
+    fn apply_potion_effect(&mut self, key: u64, effect_id: u32, details: &component_core::EffectDetails) {
+        let Some(effect) = crate::mob_effects::MOB_EFFECTS.by_id(effect_id as usize) else { return };
+        let instant_amount = |base: i32| {
+            let shifted = base.wrapping_shl(details.amplifier as u32);
+            // HealOrHarm.applyInstantaneousEffect: (int)(1.0d * (base << amp) + .5d).
+            // Rust's float-to-int cast has the same JVM saturation/NaN behavior.
+            (f64::from(shifted) + 0.5) as i32 as f32
+        };
+        match effect.path {
+            // PotionContents dispatches InstantaneousMobEffect immediately in
+            // the listener; it must not wait for the next LivingEntity tick.
+            "instant_health" => {
+                let amount = instant_amount(4);
+                if let Some(vitals) = self.vitals.get_mut(&key) { vitals.heal(amount); }
+            }
+            "instant_damage" => {
+                let Some(&entity_id) = self.player_entity_ids.get(&key) else { return };
+                let amount = instant_amount(6);
+                let source = crate::damage::DamageSource {
+                    type_name: "indirect_magic",
+                    cause_entity: Some(entity_id as i32),
+                    direct_entity: Some(entity_id as i32),
+                    cause_kind: crate::damage::DamageEntityKind::Player,
+                    position: None,
+                    bypasses_cooldown: false,
+                    no_knockback: false,
+                };
+                let _ = self.hurt_player(key, amount, &source);
+            }
+            "saturation" => {
+                if let Some(vitals) = self.vitals.get_mut(&key) {
+                    crate::food::eat(vitals, details.amplifier.wrapping_add(1), 1.0);
+                }
+            }
+            _ => self.apply_player_effect(key, &component_core::ConsumeEffectInstance {
+                effect: effect_id,
+                details: details.clone(),
+            }),
+        }
+    }
+
+    fn apply_potion_contents(&mut self, key: u64, stack: &crate::inventory::Stack) {
+        let Some(component_core::Value::Potion(contents)) = stack.effective_value(component_core::component_ids::POTION_CONTENTS) else { return };
+        let scale = match stack.effective_value(component_core::component_ids::POTION_DURATION_SCALE) {
+            Some(component_core::Value::Float(bits)) => f32::from_bits(bits.to_bits()),
+            _ => 1.0,
+        };
+        if let Some(potion_id) = contents.potion {
+            if let Some(effects) = crate::mob_effects::base_potion_effects(potion_id) {
+                for effect in effects {
+                    let details = component_core::EffectDetails {
+                        amplifier: effect.amplifier,
+                        duration: effect.duration,
+                        ambient: false,
+                        particles: true,
+                        icon: true,
+                        hidden: None,
+                    };
+                    let details = crate::mob_effects::with_scaled_duration(&details, scale);
+                    self.apply_potion_effect(key, effect.effect_id, &details);
+                }
+            }
+        }
+        for (effect_id, details) in &contents.effects {
+            let details = crate::mob_effects::with_scaled_duration(details, scale);
+            self.apply_potion_effect(key, *effect_id, &details);
+        }
+    }
+
     fn apply_consumable_effects(&mut self, key: u64, stack: &crate::inventory::Stack) {
         let Some(component_core::Value::Consumable(consumable)) = stack.effective_value(component_core::component_ids::CONSUMABLE) else { return };
+        // Native Consumable invokes its typed listeners before generic
+        // on_consume_effects; PotionContents is the listener that applies both
+        // the base potion and the ordered custom instances.
+        self.apply_potion_contents(key, stack);
         for consume_effect in &consumable.on_consume_effects {
             match consume_effect {
                 component_core::ConsumeEffect::ApplyEffects { effects, probability_bits } => {
@@ -11770,6 +11843,103 @@ mod tests {
         world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
         assert!(!world.consume_held_food(key, 0), "stone is not food");
         assert_eq!(world.inventories[&key].slot(0).count, 1);
+    }
+
+    #[test]
+    fn potion_contents_listener_applies_scaled_base_custom_and_instant_effects_on_completion() {
+        use component_core::component_ids::{POTION_CONTENTS, POTION_DURATION_SCALE};
+        use component_core::{EffectDetails, Patch, PotionContents, Value};
+
+        let potion = crate::items::item_registry().id_of("potion").unwrap() as u32;
+        let speed_id = crate::mob_effects::MOB_EFFECTS.id_of("speed").unwrap() as u32;
+        let regen_id = crate::mob_effects::MOB_EFFECTS.id_of("regeneration").unwrap() as u32;
+        let instant_health_id = crate::mob_effects::MOB_EFFECTS.id_of("instant_health").unwrap() as u32;
+        let potion_stack = |scale: Option<f32>| {
+            let mut patch = Patch::default();
+            patch.set(POTION_CONTENTS, Value::Potion(PotionContents {
+                potion: Some(13), // swiftness: speed I, 3600 ticks
+                color: Some(0x123456),
+                effects: vec![
+                    (speed_id, EffectDetails { amplifier: 1, duration: 20, ambient: false, particles: true, icon: true, hidden: None }),
+                    (regen_id, EffectDetails { amplifier: 0, duration: 200, ambient: false, particles: true, icon: true, hidden: None }),
+                    (instant_health_id, EffectDetails { amplifier: 0, duration: 1, ambient: false, particles: true, icon: true, hidden: None }),
+                ],
+                name: Some("named test potion".to_owned()),
+            }));
+            if let Some(scale) = scale {
+                patch.set(POTION_DURATION_SCALE, Value::Float(component_core::FloatBits::from_bits(scale.to_bits())));
+            } else {
+                // No scale is the native getOrDefault(1.0f) path. Potion has no
+                // prototype scale, so an explicit removal also resolves to 1.
+                patch.remove(POTION_DURATION_SCALE);
+            }
+            crate::inventory::Stack::with_patch(potion, 1, patch)
+        };
+        let drink = |world: &mut BlockWorld, key: u64, stack: crate::inventory::Stack| {
+            world.join_vitals(key);
+            world.vitals.get_mut(&key).unwrap().health = 10.0;
+            world.join_inventory(key).set_slot(0, stack);
+            world.join_player_entity(key);
+            assert!(world.start_using_item(key, 0), "potion use starts");
+            let mut complete = false;
+            for _ in 0..80 {
+                if world.tick_using_item(key) { complete = true; break; }
+            }
+            assert!(complete, "native potion use completes within its declared duration");
+        };
+
+        let mut world = BlockWorld::new(42);
+        world.natural_regen = false;
+        drink(&mut world, 1, potion_stack(Some(0.5)));
+        let active = &world.player_active_effects[&1];
+        let speed = active.get(speed_id).expect("base and custom speed are applied");
+        assert_eq!((speed.details.amplifier, speed.details.duration), (1, 10), "custom effect follows base and uses floor(20 * .5)");
+        assert_eq!(speed.details.hidden.as_deref().unwrap().duration, 1800, "stronger custom effect retains scaled base effect");
+        assert_eq!(active.get(regen_id).unwrap().details.duration, 100);
+        assert_eq!(world.vitals[&1].health, 14.0, "instant health is applied in the consume listener");
+        assert_eq!(world.inventories[&1].slot(0).count, 0, "effect listener runs before stack consumption");
+
+        // An explicit removal resolves the duration scale through the effective
+        // component lookup (the prototype has no scale), so the native default is 1.
+        drink(&mut world, 2, potion_stack(None));
+        let speed = world.player_active_effects[&2].get(speed_id).unwrap();
+        assert_eq!(speed.details.duration, 20);
+        assert_eq!(speed.details.hidden.as_deref().unwrap().duration, 3600);
+    }
+
+    #[test]
+    fn potion_instant_harm_keeps_player_source_through_damage_pipeline() {
+        use component_core::component_ids::POTION_CONTENTS;
+        use component_core::{EffectDetails, Patch, PotionContents, Value};
+        let potion = crate::items::item_registry().id_of("potion").unwrap() as u32;
+        let harm_id = crate::mob_effects::MOB_EFFECTS.id_of("instant_damage").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(POTION_CONTENTS, Value::Potion(PotionContents {
+            potion: None,
+            color: None,
+            effects: vec![(harm_id, EffectDetails {
+                amplifier: 0, duration: 1, ambient: false, particles: true, icon: true, hidden: None,
+            })],
+            name: None,
+        }));
+        let mut world = BlockWorld::new(43);
+        world.natural_regen = false;
+        world.join_vitals(9);
+        world.vitals.get_mut(&9).unwrap().health = 6.5;
+        world.join_inventory(9).set_slot(0, crate::inventory::Stack::with_patch(potion, 1, patch));
+        let entity_id = world.join_player_entity(9);
+        assert!(world.start_using_item(9, 0));
+        let mut complete = false;
+        for _ in 0..80 {
+            if world.tick_using_item(9) { complete = true; break; }
+        }
+        assert!(complete);
+        assert_eq!(world.vitals[&9].health, 0.5, "instant damage is routed through hurt_player without flooring health");
+        let hit = world.pending_damage.last().expect("damage event queued");
+        assert_eq!(hit.source.type_name, "indirect_magic");
+        assert_eq!(hit.source.cause_entity, Some(entity_id as i32));
+        assert_eq!(hit.source.direct_entity, Some(entity_id as i32));
+        assert_eq!(world.inventories[&9].slot(0).count, 0, "successful listener continues through ItemStack.consume");
     }
 
     /// E361: `use_item` is a timed action.  `startUsingItem` sets the stack's own

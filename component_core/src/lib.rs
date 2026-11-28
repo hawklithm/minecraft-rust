@@ -22,6 +22,28 @@ pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NBT_DEPTH: usize = 64;
 const MAX_NBT_NODES: usize = 65536;
 
+/// Raw FLOAT payload bits with Native `Float.equals/hashCode` semantics.
+/// Wire encoding keeps every input bit; equality canonicalizes NaN payloads
+/// and still distinguishes positive from negative zero.
+#[derive(Clone, Copy, Debug)]
+pub struct FloatBits(u32);
+
+impl FloatBits {
+    pub const fn from_bits(bits: u32) -> Self { Self(bits) }
+    pub const fn to_bits(self) -> u32 { self.0 }
+}
+
+pub(crate) fn java_float_to_int_bits(bits: u32) -> u32 {
+    if f32::from_bits(bits).is_nan() { 0x7fc0_0000 } else { bits }
+}
+
+impl PartialEq for FloatBits {
+    fn eq(&self, other: &Self) -> bool {
+        java_float_to_int_bits(self.0) == java_float_to_int_bits(other.0)
+    }
+}
+impl Eq for FloatBits {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
     Byte(i8), Short(i16), Int(i32), Long(i64), Float(u32), Double(u64),
@@ -54,7 +76,7 @@ pub(crate) fn nbt_double_bits(bits: u64) -> u64 { if bits == 0x8000_0000_0000_00
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
-    Int(i32), Unit, Rarity(u32), CustomData(Tag), Component(Tag),
+    Int(i32), Float(FloatBits), Unit, Rarity(u32), CustomData(Tag), Component(Tag),
     Lore(Vec<Tag>), Enchantments(BTreeMap<u32, u32>),
     Potion(PotionContents),
     Color(u32), Firework(FireworkExplosion), ArmorTrim(ArmorTrim),
@@ -300,6 +322,7 @@ impl<'a> Cursor<'a> {
                     };
                     Value::UseCooldown(group, seconds.to_bits())
                 }
+                POTION_DURATION_SCALE => Value::Float(FloatBits::from_bits(self.f32()?.to_bits())),
                 CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -462,6 +485,7 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                 if let Some(name) = &p.name { varint(out,name.len() as u32); out.extend(name.as_bytes()); }
             },
             Value::Color(color) => out.extend(color.to_be_bytes()),
+            Value::Float(bits) => out.extend(bits.to_bits().to_be_bytes()),
             Value::ArmorTrim(trim) => {
                 // `ByteBufCodecs.holder` writes `registryId + 1`; 0 is reserved
                 // for a direct holder, which this codec does not emit.
@@ -875,6 +899,16 @@ mod tests {
         let other = FoodProperties::new(6, 0.6, false);
         let h3 = value_hash::hash(FOOD, &Value::Food(other), &ctx).expect("hashable");
         assert_ne!(h1, h3, "canAlwaysEat must affect the hash");
+
+        // Checked stack sizing must count the complete native FOOD payload
+        // (VAR_INT + FLOAT + BOOL), matching the ordinary stack writer.
+        let stack = WireStack { item: Some(1), count: 1, patch };
+        let mut expected_stack = Vec::new();
+        write_stack(&mut expected_stack, &stack);
+        assert_eq!(encoded_stack_len(&stack, 2).unwrap(), expected_stack.len());
+        let mut checked_stack = Vec::new();
+        write_stack_checked(&mut checked_stack, &stack, 2).expect("checked FOOD stack output");
+        assert_eq!(checked_stack, expected_stack);
     }
 
     #[test]
@@ -897,6 +931,93 @@ mod tests {
         let mut checked = Vec::new();
         write_stack_checked(&mut checked, &WireStack { item: Some(1), count: 1, patch }, 2)
             .expect("checked native consumable output");
+    }
+
+    #[test]
+    fn potion_duration_scale_uses_native_float_codecs_hash_and_prototype_defaults() {
+        use crate::component_ids::POTION_DURATION_SCALE as SCALE;
+        use crate::persistent::{decode_patch, encode_patch};
+        let context = crate::registry_context::RegistryContext::default();
+        let scale = 0.5_f32.to_bits();
+
+        // Native network codec is raw FLOAT and keeps the following component aligned.
+        let wire = [2, 0, RARITY as u8, 1, SCALE as u8, 0x3f, 0x00, 0x00, 0x00];
+        let mut cursor = Cursor::new(&wire, 0);
+        let decoded = cursor.patch().expect("scale followed by rarity");
+        assert_eq!(cursor.remaining(), 0);
+        assert_eq!(decoded.added_value(SCALE), Some(&Value::Float(FloatBits::from_bits(scale))));
+        assert_eq!(decoded.added_value(RARITY), Some(&Value::Rarity(1)));
+        let mut roundtrip = Vec::new();
+        write_patch(&mut roundtrip, &decoded);
+        assert_eq!(roundtrip, wire);
+
+        // Persistent uses NON_NEGATIVE_FLOAT; effective patches can override/remove
+        // the actual built-in tipped/lingering defaults.
+        let tipped = crate::prototypes::item(1444).expect("26.3 tipped arrow prototype");
+        let lingering = crate::prototypes::item(1445).expect("26.3 lingering potion prototype");
+        let potion = crate::prototypes::item(1271).expect("26.3 potion prototype");
+        let splash = crate::prototypes::item(1442).expect("26.3 splash potion prototype");
+        assert_eq!(tipped.added_value(SCALE), Some(&Value::Float(FloatBits::from_bits(0.125_f32.to_bits()))));
+        assert_eq!(lingering.added_value(SCALE), Some(&Value::Float(FloatBits::from_bits(0.25_f32.to_bits()))));
+        assert_eq!(potion.added_value(SCALE), None);
+        assert_eq!(splash.added_value(SCALE), None);
+        assert_eq!(Patch::default().effective_from(SCALE, tipped), tipped.added_value(SCALE));
+        let mut override_scale = Patch::default();
+        override_scale.set(SCALE, Value::Float(FloatBits::from_bits(scale)));
+        assert_eq!(override_scale.effective_from(SCALE, tipped), Some(&Value::Float(FloatBits::from_bits(scale))));
+        let mut remove_scale = Patch::default();
+        remove_scale.remove(SCALE);
+        assert_eq!(remove_scale.effective_from(SCALE, tipped), None);
+
+        let mut patch = Patch::default();
+        patch.set(SCALE, Value::Float(FloatBits::from_bits(scale)));
+        let saved = encode_patch(&patch, &context).expect("valid persistent scale");
+        let restored = decode_patch(&saved, &context).expect("persistent scale roundtrip");
+        assert_eq!(restored.added_value(SCALE), Some(&Value::Float(FloatBits::from_bits(scale))));
+        let mut invalid = Patch::default();
+        invalid.set(SCALE, Value::Float(FloatBits::from_bits((-0.5_f32).to_bits())));
+        assert!(encode_patch(&invalid, &context).is_err(), "negative persistent scale is rejected");
+
+        for invalid_value in [-0.0_f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut invalid = Patch::default();
+            invalid.set(SCALE, Value::Float(FloatBits::from_bits(invalid_value.to_bits())));
+            assert!(encode_patch(&invalid, &context).is_err(), "persistent codec rejects {invalid_value:?}");
+        }
+
+        // NbtOps.getNumberValue feeds Codec.FLOAT, accepting every numeric NBT
+        // scalar. Codec validation then enforces Float.compareTo's closed range.
+        let decode_number = |value: Tag| {
+            let mut root = BTreeMap::new();
+            root.insert("minecraft:potion_duration_scale".encode_utf16().collect(), value);
+            decode_patch(&Tag::Compound(root), &context)
+        };
+        for native_number in [
+            Tag::Byte(2), Tag::Short(2), Tag::Int(2), Tag::Long(2),
+            Tag::Float(2.0_f32.to_bits()), Tag::Double(2.0_f64.to_bits()),
+        ] {
+            assert_eq!(decode_number(native_number).unwrap().added_value(SCALE),
+                Some(&Value::Float(FloatBits::from_bits(2.0_f32.to_bits()))));
+        }
+        for invalid_number in [
+            Tag::Int(-1), Tag::Float((-0.0_f32).to_bits()),
+            Tag::Float(f32::INFINITY.to_bits()), Tag::Double(f64::NAN.to_bits()),
+        ] {
+            assert!(decode_number(invalid_number).is_err(), "persistent decoder enforces native float range");
+        }
+
+        // Float.floatToIntBits canonicalizes NaNs but preserves negative zero.
+        let nan_a_value = Value::Float(FloatBits::from_bits(0x7fc0_0001));
+        let nan_b_value = Value::Float(FloatBits::from_bits(0x7fff_ffff));
+        assert_eq!(nan_a_value, nan_b_value);
+        let nan_a = crate::value_hash::hash(SCALE, &nan_a_value, &context).unwrap();
+        let nan_b = crate::value_hash::hash(SCALE, &nan_b_value, &context).unwrap();
+        assert_eq!(nan_a, nan_b);
+        let negative_zero_value = Value::Float(FloatBits::from_bits((-0.0_f32).to_bits()));
+        let positive_zero_value = Value::Float(FloatBits::from_bits(0.0_f32.to_bits()));
+        assert_ne!(negative_zero_value, positive_zero_value);
+        let negative_zero = crate::value_hash::hash(SCALE, &negative_zero_value, &context).unwrap();
+        let positive_zero = crate::value_hash::hash(SCALE, &positive_zero_value, &context).unwrap();
+        assert_ne!(negative_zero, positive_zero);
     }
 
 }

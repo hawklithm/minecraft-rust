@@ -117,6 +117,9 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             ops::int(food.saturation_bits as i32),
             ops::int(food.can_always_eat as i32),
         ])),
+        (POTION_DURATION_SCALE, Value::Float(bits)) => {
+            Ok(ops::int(crate::java_float_to_int_bits(bits.to_bits()) as i32))
+        }
         // UseCooldown: seconds float + Optional<Identifier> group.
         (USE_COOLDOWN, Value::UseCooldown(group, seconds)) => Ok(ops::list(&[
             ops::int(*seconds as i32),

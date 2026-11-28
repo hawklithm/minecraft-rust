@@ -1,7 +1,8 @@
 """Generate bounded modeled prototypes from an actual 26.3 Java codec export.
 
-Run PrototypeFixture.java under the same bootstrapped runtime first. This is a
-projection of the thirteen supported component codecs, not a complete Item map.
+Run work/PrototypeFixturePotionScale.java on the pinned server classpath first.
+The exported patch selects the component codecs consumed by component_core and
+is projected for every built-in item; it is not a complete DataComponentMap.
 """
 from pathlib import Path
 import argparse,json,hashlib

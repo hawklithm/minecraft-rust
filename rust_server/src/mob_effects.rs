@@ -60,6 +60,39 @@ pub struct MobEffect {
     pub attribute_modifier: Option<AttributeModifier>,
 }
 
+/// One effect in a built-in Java 26.3 Potion definition. The fields are copied
+/// from the actual Potions registry constructor arguments at their raw registry IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PotionEffectPrototype {
+    pub effect_id: u32,
+    pub duration: i32,
+    pub amplifier: i32,
+}
+
+mod potion_effects_data {
+    include!("potion_effects_data.rs");
+}
+
+/// Built-in Potion.getEffects() by raw 26.3 potion registry ID. `None` means
+/// the ID is outside the pinned built-in registry; callers still apply custom effects.
+pub fn base_potion_effects(potion_id: u32) -> Option<&'static [PotionEffectPrototype]> {
+    potion_effects_data::POTION_EFFECTS_26_3.get(potion_id as usize).copied()
+}
+
+/// `MobEffectInstance.withScaledDuration`: scale the visible duration only.
+/// Native leaves infinite/zero durations as-is, and copies nested hidden
+/// instances without mapping their durations.
+pub fn with_scaled_duration(details: &component_core::EffectDetails, scale: f32) -> component_core::EffectDetails {
+    let mut scaled = details.clone();
+    if scaled.duration != -1 && scaled.duration != 0 {
+        let product = (scaled.duration as f32) * scale;
+        // Mth.floor(float) is Math.floor((double)value) followed by Java d2i.
+        let floor = product.floor() as i32;
+        scaled.duration = floor.max(1);
+    }
+    scaled
+}
+
 #[derive(Debug, Clone)]
 pub struct MobEffectRegistry {
     registry: Registry<MobEffect>,
@@ -288,6 +321,44 @@ mod tests {
         let r = reg();
         let n = r.iter().filter(|(_, _, e)| e.attribute_modifier.is_some()).count();
         assert_eq!(n, 12);
+    }
+
+    #[test]
+    fn native_potion_registry_raw_ids_preserve_full_builtin_effect_details() {
+        let speed = base_potion_effects(13).unwrap(); // minecraft:swiftness
+        assert_eq!(speed, &[PotionEffectPrototype {
+            effect_id: MOB_EFFECTS.id_of("speed").unwrap() as u32,
+            duration: 3600,
+            amplifier: 0,
+        }]);
+        let turtle = base_potion_effects(19).unwrap(); // minecraft:turtle_master
+        assert_eq!(turtle.len(), 2);
+        assert_eq!(turtle[0].effect_id, MOB_EFFECTS.id_of("slowness").unwrap() as u32);
+        assert_eq!((turtle[0].duration, turtle[0].amplifier), (400, 3));
+        assert_eq!(turtle[1].effect_id, MOB_EFFECTS.id_of("resistance").unwrap() as u32);
+        assert_eq!((turtle[1].duration, turtle[1].amplifier), (400, 2));
+        let healing = base_potion_effects(24).unwrap();
+        assert_eq!(healing[0].effect_id, MOB_EFFECTS.id_of("instant_health").unwrap() as u32);
+        assert_eq!((healing[0].duration, healing[0].amplifier), (1, 0));
+        assert_eq!(base_potion_effects(46), None, "unknown raw IDs are not guessed as a built-in potion");
+    }
+
+    #[test]
+    fn native_potion_duration_scaling_preserves_special_and_hidden_durations() {
+        let details = component_core::EffectDetails {
+            amplifier: 2, duration: 3, ambient: true, particles: false, icon: true,
+            hidden: Some(Box::new(component_core::EffectDetails {
+                amplifier: 0, duration: 17, ambient: false, particles: true, icon: false, hidden: None,
+            })),
+        };
+        let half = with_scaled_duration(&details, 0.5);
+        assert_eq!(half.duration, 1, "floor(1.5) is clamped to at least one tick");
+        assert_eq!(half.hidden.as_deref().unwrap().duration, 17, "Native maps only the visible duration");
+        assert_eq!(with_scaled_duration(&details, 0.0).duration, 1);
+        let zero = component_core::EffectDetails { duration: 0, hidden: None, ..details.clone() };
+        assert_eq!(with_scaled_duration(&zero, 4.0).duration, 0);
+        let infinite = component_core::EffectDetails { duration: -1, hidden: None, ..details };
+        assert_eq!(with_scaled_duration(&infinite, 0.25).duration, -1);
     }
 
     #[test]
