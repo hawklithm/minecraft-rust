@@ -792,6 +792,11 @@ pub struct BlockWorld {
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
+    /// Runtime PlayerList latency, in milliseconds; not part of player storage.
+    player_latency_ms: std::collections::BTreeMap<u64, u32>,
+    /// PlayerList.tick broadcasts UPDATE_LATENCY every 601 global world ticks.
+    player_latency_tick_count: u16,
+    player_latency_update_due: bool,
     /// E154: currently equipped entity slots, keyed by EquipmentSlot wire id.
     /// Slot 7 is SADDLE in 26.3; stacks retain damage/components for pairing.
     pub entity_equipment: std::collections::BTreeMap<u32, std::collections::BTreeMap<u8, crate::inventory::Stack>>,
@@ -1072,6 +1077,9 @@ impl BlockWorld {
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
+            player_latency_ms: std::collections::BTreeMap::new(),
+            player_latency_tick_count: 0,
+            player_latency_update_due: false,
             entity_equipment: std::collections::BTreeMap::new(),
             player_camera_entities: std::collections::BTreeMap::new(),
             last_spawn_tick: None,
@@ -1198,6 +1206,7 @@ impl BlockWorld {
     /// E153: forget a disconnected player's entity id and remove stale tracking.
     pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
         let id = self.player_entity_ids.remove(&key)?;
+        self.player_latency_ms.remove(&key);
         self.entity_seen_by.remove(&id);
         self.player_camera_entities.remove(&key);
         self.player_active_effects.remove(&key);
@@ -1484,6 +1493,23 @@ impl BlockWorld {
     /// Current authoritative server abilities for CB65 construction.
     pub fn player_abilities(&self, key: u64) -> Option<crate::vitals::Abilities> {
         self.vitals.get(&key).map(crate::vitals::Vitals::abilities)
+    }
+
+    /// Current connection latency for PlayerInfo pairing/update packets.
+    /// A player without a completed KeepAlive sample reports Native's default 0.
+    pub fn player_latency_ms(&self, key: u64) -> u32 {
+        self.player_latency_ms.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Store a successful KeepAlive sample. This does not broadcast immediately;
+    /// PlayerList.tick emits periodic UPDATE_LATENCY snapshots.
+    pub fn set_player_latency_ms(&mut self, key: u64, latency_ms: u32) {
+        self.player_latency_ms.insert(key, latency_ms);
+    }
+
+    /// Take the global PlayerList latency broadcast marker after tick_world_at.
+    pub fn take_player_latency_update_due(&mut self) -> bool {
+        std::mem::take(&mut self.player_latency_update_due)
     }
 
     /// Apply the SB40 flying request when `mayFly` permits it. The request has
@@ -1826,6 +1852,11 @@ impl BlockWorld {
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
             self.clock.tick();
+            self.player_latency_tick_count += 1;
+            if self.player_latency_tick_count > 600 {
+                self.player_latency_tick_count = 0;
+                self.player_latency_update_due = true;
+            }
             self.tick_all_active_effects();
             // Entity status effects run before ServerPlayer's FoodData tick.
             self.tick_all_food();
@@ -3547,6 +3578,7 @@ impl BlockWorld {
     pub fn leave_inventory(&mut self, key: u64) {
         self.inventories.remove(&key);
         self.vitals.remove(&key);
+        self.player_latency_ms.remove(&key);
         self.player_active_effects.remove(&key);
         self.player_effect_tick_counts.remove(&key);
     }
@@ -14843,6 +14875,36 @@ mod server_abilities_world_tests {
         assert!(abilities.flying && abilities.may_fly && !abilities.instabuild && !abilities.may_build);
         assert_eq!(world.vitals[&key].movement_speed_base, f64::from(0.12_f32),
             "Native restoreFrom copies the movement attribute base even though Packed ability speeds are fresh");
+    }
+}
+
+#[cfg(test)]
+mod player_latency_tests {
+    use super::*;
+
+    #[test]
+    fn latency_is_runtime_state_and_broadcasts_after_601_global_ticks() {
+        let mut world = BlockWorld::new(82);
+        let key = 0x4c41_5445_4e43_5955;
+        world.join_vitals(key);
+        world.join_player_entity(key);
+        assert_eq!(world.player_latency_ms(key), 0);
+        world.set_player_latency_ms(key, 123);
+        assert_eq!(world.player_latency_ms(key), 123);
+
+        let start = std::time::Instant::now();
+        assert_eq!(world.tick_world_at(start), 0);
+        for tick in 1..=600_u64 {
+            assert_eq!(world.tick_world_at(start + std::time::Duration::from_millis(tick * 50)), 1);
+        }
+        assert!(!world.take_player_latency_update_due(), "PlayerList does not broadcast at 600 ticks");
+        assert_eq!(world.tick_world_at(start + std::time::Duration::from_millis(601 * 50)), 1);
+        assert!(world.take_player_latency_update_due(), "PlayerList broadcasts after tick 601");
+        assert!(!world.take_player_latency_update_due(), "the broadcast marker is consumed once");
+
+        world.leave_inventory(key);
+        world.leave_player_entity(key);
+        assert_eq!(world.player_latency_ms(key), 0, "disconnect clears the transient ping");
     }
 }
 

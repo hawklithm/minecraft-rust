@@ -19,10 +19,12 @@ use crate::game_packets_data::*;
 
 /// Configuration-phase ids (a **separate** space from the play ids; E90).
 /// `ConfigurationProtocols` clientbound: 0 cookie_request, 1 custom_payload,
-/// 3 finish_configuration, 4 keep_alive, 5 ping, 7 registry_data,
+/// 2 disconnect, 3 finish_configuration, 4 keep_alive, 5 ping, 7 registry_data,
 /// 13 update_enabled_features, 15 select_known_packs, 20 code_of_conduct.
 const CONFIG_CB_FINISH_CONFIGURATION: u32 = 3;
+const CONFIG_CB_DISCONNECT: u32 = 2;
 const CONFIG_CB_KEEP_ALIVE: u32 = 4;
+const CONFIG_SB_KEEP_ALIVE: u32 = 4;
 use crate::protocol as p;
 use crate::server::{ServerState, OUTDATED_CLIENT_THRESHOLD, PROTOCOL_VERSION, VERSION_NAME};
 use crate::crypt::Cfb8;
@@ -40,16 +42,69 @@ fn e153_trace(event: &str, detail: impl std::fmt::Display) {
     }
 }
 
-fn encode_self_player_info(uuid: [u8; 16], name: &str, game_mode: u32) -> Vec<u8> {
+fn keepalive_now_ms() -> i64 {
+    static SERVER_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    SERVER_START.get_or_init(std::time::Instant::now)
+        .elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+fn encode_self_player_info(uuid: [u8; 16], name: &str, game_mode: u32, latency: u32) -> Vec<u8> {
     let profile = crate::player_sync::PlayerProfile { name: name.to_owned(), properties: Vec::new() };
     let data = crate::player_sync::PlayerEntryData {
-        game_mode, listed: true, latency: 0, list_order: 0, show_hat: false,
+        game_mode, listed: true, latency, list_order: 0, show_hat: false,
     };
     crate::player_sync::encode_player_info_update(&[(
         u64::from_be_bytes(uuid[..8].try_into().unwrap()),
         u64::from_be_bytes(uuid[8..].try_into().unwrap()),
         &profile, data, None,
     )])
+}
+
+fn encode_player_latency_update(entries: &[([u8; 16], u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::player_sync::write_enum_set(&mut out, &[4]); // UPDATE_LATENCY only
+    p::write_varint(&mut out, entries.len() as u32);
+    for (uuid, latency) in entries {
+        out.extend_from_slice(uuid);
+        p::write_varint(&mut out, *latency);
+    }
+    out
+}
+
+fn keepalive_packet_for_phase(game_entered: bool, challenge: i64) -> (u32, Vec<u8>) {
+    let packet_id = if game_entered { CB_KEEP_ALIVE } else { CONFIG_CB_KEEP_ALIVE };
+    (packet_id, crate::game_packets_extra::encode_keep_alive(challenge))
+}
+
+#[cfg(test)]
+mod player_latency_update_tests {
+    use super::*;
+
+    #[test]
+    fn latency_update_packet_contains_only_update_latency() {
+        let uuid = [0xA5; 16];
+        let payload = encode_player_latency_update(&[(uuid, 42)]);
+        assert_eq!(payload[0], 1 << 4, "action set is UPDATE_LATENCY only");
+        assert_eq!(payload[1], 1, "one player entry");
+        assert_eq!(&payload[2..18], &uuid);
+        assert_eq!(&payload[18..], &[42]);
+    }
+}
+
+#[cfg(test)]
+mod keepalive_phase_packet_tests {
+    use super::*;
+
+    #[test]
+    fn challenge_uses_phase_packet_id_and_signed_big_endian_long() {
+        let challenge = -0x0102_0304_0506_0708i64;
+        let (config_id, config_payload) = keepalive_packet_for_phase(false, challenge);
+        let (play_id, play_payload) = keepalive_packet_for_phase(true, challenge);
+        assert_eq!(config_id, CONFIG_CB_KEEP_ALIVE);
+        assert_eq!(play_id, CB_KEEP_ALIVE);
+        assert_eq!(config_payload, challenge.to_be_bytes());
+        assert_eq!(play_payload, config_payload);
+    }
 }
 
 #[cfg(test)]
@@ -59,12 +114,13 @@ mod self_player_info_tests {
     #[test]
     fn self_player_info_uses_the_login_identity_used_by_chat() {
         let uuid = crypt::offline_player_uuid("Alice");
-        let payload = encode_self_player_info(uuid, "Alice", 1);
+        let payload = encode_self_player_info(uuid, "Alice", 1, 37);
         let mut off = 0;
         let entries = crate::player_sync::decode_player_info_update(&payload, &mut off);
         assert_eq!(off, payload.len());
         assert_eq!(entries.len(), 1);
-        let (msb, lsb, profile, _, _) = &entries[0];
+        let (msb, lsb, profile, data, _) = &entries[0];
+        assert_eq!(data.latency, 37);
         let info_uuid = [msb.to_be_bytes(), lsb.to_be_bytes()].concat();
         assert_eq!(info_uuid, uuid);
         assert_eq!(profile.name, "Alice");
@@ -1073,8 +1129,13 @@ async fn configuration_stage(
     // incoming `move_player_*` packets are decoded, integrated, and fed back
     // as a `teleport_entity` self-correction when the integrated position
     // drifts past the 0.05 tolerance (the server's canonical self-correction).
-    let mut keepalive_id: u64 = 0;
     let mut last_ka = std::time::Instant::now();
+    let mut keep_alive_state = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        crate::session::KeepAliveState::new(
+            keepalive_now_ms(), world.player_latency_ms(player_key) as i32,
+        )
+    };
     let mut game_entered = false;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
@@ -1097,10 +1158,6 @@ async fn configuration_stage(
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
     // E76: 每 20 tick（1 s）发一次空 map 的 set_time（原版 `tickCount % 20`）。
     let mut last_time_sync = std::time::Instant::now();
-    // E108: wall-clock timer for keep-alive. `game_time` is not usable as a
-    // trigger — `tick_world_at` catches up in steps of up to 4, so a
-    // `game_time % N == 0` window can be stepped straight over.
-    let mut last_keep_alive = std::time::Instant::now();
     // E141: CB 30 `debug_sample`（TICK_TIME）的 1 s 采样计时。
     let mut last_debug_sample = std::time::Instant::now();
     // Native listener state is connection-local and starts with its 60-tick
@@ -1109,6 +1166,21 @@ async fn configuration_stage(
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
+        }
+        match keep_alive_state.tick(keepalive_now_ms(), false) {
+            crate::session::KeepAliveTick::Send(challenge) => {
+                let (packet_id, payload) = keepalive_packet_for_phase(game_entered, challenge);
+                if conn.write_packet_plain(packet_id, &payload).await.is_err() {
+                    break;
+                }
+            }
+            crate::session::KeepAliveTick::Disconnect => {
+                let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
+                let packet_id = if game_entered { CB_DISCONNECT } else { CONFIG_CB_DISCONNECT };
+                let _ = conn.write_packet_plain(packet_id, &reason).await;
+                break;
+            }
+            crate::session::KeepAliveTick::Wait => {}
         }
         if let Some(error)=state.world.lock().unwrap_or_else(|e|e.into_inner()).component_storage_error.clone(){return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,error));}
         if game_entered {
@@ -1389,6 +1461,20 @@ async fn configuration_stage(
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.tick_world_at(std::time::Instant::now());
+                    if world.take_player_latency_update_due() {
+                        let latencies: Vec<([u8; 16], u32)> = world.player_entity_ids.keys()
+                            .filter_map(|key| Some((
+                                *world.player_uuids.get(key)?,
+                                world.player_latency_ms(*key),
+                            )))
+                            .collect();
+                        if !latencies.is_empty() {
+                            world.broadcast(
+                                CB_PLAYER_INFO_UPDATE,
+                                encode_player_latency_update(&latencies),
+                            );
+                        }
+                    }
                     let packet: Option<Vec<u8>> = match world.take_time_update() {
                         Some((game_time, total_ticks, rate)) => {
                             last_time_sync = std::time::Instant::now();
@@ -1532,19 +1618,6 @@ async fn configuration_stage(
                 for (_sub, packet_id, payload) in debug_packets {
                     let _ = conn.write_packet_plain(packet_id, &payload).await;
                 }
-                // E107/E108: keep-alive every ~5 s of wall clock. The vanilla
-                // client closes the connection after 15 s without one.
-                if last_keep_alive.elapsed().as_secs() >= 5 {
-                    last_keep_alive = std::time::Instant::now();
-                    let id = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let payload = crate::game_packets_extra::encode_keep_alive(id);
-                    let _ = conn
-                        .write_packet_plain(crate::game_packets_data::CB_KEEP_ALIVE, &payload)
-                        .await;
-                }
                 // E103: item entities spawned this tick (support loss drops) get
                 // CB 1 + CB 92 immediately; otherwise the client only notices
                 // them on the next entity sync.
@@ -1632,12 +1705,6 @@ async fn configuration_stage(
                 sync_menu_slot_changes(conn, &state, player_key).await;
                 sync_furnace_data(conn, &state, player_key).await;
             }
-        } else if last_ka.elapsed().as_secs() >= 15 {
-            last_ka = std::time::Instant::now();
-            // Configuration stage keepalive is **config id 4**, not the play id
-            // (`ConfigurationProtocols` has its own numbering — E90).
-            let _ = conn.write_packet_plain(CONFIG_CB_KEEP_ALIVE, &keepalive_id.to_le_bytes()).await;
-            keepalive_id += 1;
         }
         // wait for a client packet with a short timeout to keep the tick loop
         // advancing even when the client is idle.
@@ -1647,6 +1714,24 @@ async fn configuration_stage(
         )
         .await
         {
+            Ok(Ok(Some((CONFIG_SB_KEEP_ALIVE, payload)))) if !game_entered => {
+                let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
+                    break;
+                };
+                let now_ms = keepalive_now_ms();
+                match keep_alive_state.receive(now_ms, challenge, false) {
+                    crate::session::KeepAliveResponse::Accepted(latency) => {
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .set_player_latency_ms(player_key, latency as u32);
+                    }
+                    crate::session::KeepAliveResponse::Disconnect => {
+                        let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
+                        let _ = conn.write_packet_plain(CONFIG_CB_DISCONNECT, &reason).await;
+                        break;
+                    }
+                    crate::session::KeepAliveResponse::IgnoredOwner => {}
+                }
+            }
             Ok(Ok(Some((3, _)))) if !game_entered => {
                 // ServerboundFinishConfigurationPacket → game phase.  The
                 // clientbound finish_configuration was already sent when the
@@ -1655,12 +1740,12 @@ async fn configuration_stage(
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66). Bounded-but-structurally-correct
                 // overworld values; see game_login.rs + ledger E45.
-                let (initial_vitals, login_uuid) = {
+                let (initial_vitals, login_uuid, login_latency) = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.register_player_name(player_key, player_name);
                     let uuid = world.player_uuids.get(&player_key).copied()
                         .expect("login player UUID is registered before configuration");
-                    (*world.join_vitals(player_key), uuid)
+                    (*world.join_vitals(player_key), uuid, world.player_latency_ms(player_key))
                 };
                 let _ = conn.write_packet_plain(
                     CB_LOGIN,
@@ -1688,7 +1773,7 @@ async fn configuration_stage(
                     .write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION, &default_spawn_packet)
                     .await;
                 let player_info = encode_self_player_info(
-                    login_uuid, player_name, initial_vitals.game_mode.id() as u32,
+                    login_uuid, player_name, initial_vitals.game_mode.id() as u32, login_latency,
                 );
                 let _ = conn.write_packet_plain(CB_PLAYER_INFO_UPDATE, &player_info).await;
                 // R07.0: the player's inventory/state must exist *before* the
@@ -1949,6 +2034,25 @@ async fn configuration_stage(
                         .await;
                 }
                 game_entered = true;
+                keep_alive_state.reset_phase(keepalive_now_ms());
+            }
+            Ok(Ok(Some((SB_KEEP_ALIVE, payload)))) if game_entered => {
+                let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
+                    break;
+                };
+                let now_ms = keepalive_now_ms();
+                match keep_alive_state.receive(now_ms, challenge, false) {
+                    crate::session::KeepAliveResponse::Accepted(latency) => {
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .set_player_latency_ms(player_key, latency as u32);
+                    }
+                    crate::session::KeepAliveResponse::Disconnect => {
+                        let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
+                        let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
+                        break;
+                    }
+                    crate::session::KeepAliveResponse::IgnoredOwner => {}
+                }
             }
             Ok(Ok(Some((pid, payload)))) if game_entered && (SB_MOVE_PLAYER_POS..=SB_MOVE_PLAYER_STATUS_ONLY).contains(&pid) => {
                 // Decode and apply the Native invalid-value contract before
@@ -4074,7 +4178,7 @@ fn queue_player_entity_tracking(
             crate::player_sync::PlayerEntryData {
                 game_mode: 0,
                 listed: true,
-                latency: 0,
+                latency: world.player_latency_ms(subject_key),
                 list_order: 0,
                 show_hat: false,
             },

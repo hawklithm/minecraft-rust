@@ -15,6 +15,80 @@
 //! 13，收到 `player_position` 会回 0，区块批次结束会发 11。服务端不接就必须
 //! 靠"未知包静默丢弃"蒙混，一旦有状态依赖就会卡住。
 
+/// Native `ServerCommonPacketListenerImpl` keep-alive lifecycle.
+///
+/// Times are monotonic milliseconds supplied by the connection loop so this
+/// state can be tested without waiting on wall clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAliveState {
+    keep_alive_time_ms: i64,
+    pending_challenge: Option<i64>,
+    latency_ms: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAliveTick {
+    Wait,
+    Send(i64),
+    Disconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAliveResponse {
+    Accepted(i32),
+    IgnoredOwner,
+    Disconnect,
+}
+
+impl KeepAliveState {
+    pub const INTERVAL_MS: i64 = 15_000;
+
+    pub fn new(now_ms: i64, latency_ms: i32) -> Self {
+        Self { keep_alive_time_ms: now_ms, pending_challenge: None, latency_ms }
+    }
+
+    /// A new Native listener (configuration -> play) restarts its timer and
+    /// clears pending state while carrying latency through the cookie.
+    pub fn reset_phase(&mut self, now_ms: i64) {
+        self.keep_alive_time_ms = now_ms;
+        self.pending_challenge = None;
+    }
+
+    pub fn latency_ms(&self) -> i32 { self.latency_ms }
+
+    pub fn tick(&mut self, now_ms: i64, owner_exempt: bool) -> KeepAliveTick {
+        if owner_exempt || now_ms.wrapping_sub(self.keep_alive_time_ms) < Self::INTERVAL_MS {
+            return KeepAliveTick::Wait;
+        }
+        if self.pending_challenge.is_some() {
+            return KeepAliveTick::Disconnect;
+        }
+        self.keep_alive_time_ms = now_ms;
+        self.pending_challenge = Some(now_ms);
+        KeepAliveTick::Send(now_ms)
+    }
+
+    pub fn receive(&mut self, now_ms: i64, challenge: i64, owner_exempt: bool) -> KeepAliveResponse {
+        if self.pending_challenge == Some(challenge) {
+            let elapsed = now_ms.wrapping_sub(self.keep_alive_time_ms) as i32;
+            self.latency_ms = self.latency_ms.wrapping_mul(3).wrapping_add(elapsed) / 4;
+            self.pending_challenge = None;
+            KeepAliveResponse::Accepted(self.latency_ms)
+        } else if owner_exempt {
+            KeepAliveResponse::IgnoredOwner
+        } else {
+            KeepAliveResponse::Disconnect
+        }
+    }
+}
+
+/// Both configuration and play keep-alive packets carry exactly one network
+/// `long`; PacketDecoder rejects unread trailing bytes.
+pub fn decode_keep_alive_response(payload: &[u8]) -> Option<i64> {
+    let bytes: [u8; 8] = payload.try_into().ok()?;
+    Some(i64::from_be_bytes(bytes))
+}
+
 /// 先确认 varint 完整，再调 `protocol::read_varint`（后者越界会 panic）。
 fn varint_at(payload: &[u8], offset: &mut usize) -> Option<u32> {
     let mut n = 0usize;
@@ -339,6 +413,43 @@ mod tests {
         let c = SessionCounters::new();
         assert_eq!(c.last_teleport_ack, -1);
         assert_eq!(c.teleport_acks, 0);
+    }
+
+    #[test]
+    fn keepalive_challenges_timeout_match_exact_ids_and_smooth_latency() {
+        let mut s = KeepAliveState::new(0, 100);
+        assert_eq!(s.tick(14_999, false), KeepAliveTick::Wait);
+        assert_eq!(s.tick(15_000, false), KeepAliveTick::Send(15_000));
+        assert_eq!(s.receive(15_040, 14_999, false), KeepAliveResponse::Disconnect);
+        assert_eq!(s.receive(15_040, 15_000, false), KeepAliveResponse::Accepted(85));
+        assert_eq!(s.receive(15_041, 15_000, false), KeepAliveResponse::Disconnect,
+            "a duplicate response arrives with no pending challenge");
+
+        assert_eq!(s.tick(30_040, false), KeepAliveTick::Send(30_040));
+        assert_eq!(s.tick(45_039, false), KeepAliveTick::Wait);
+        assert_eq!(s.tick(45_040, false), KeepAliveTick::Disconnect,
+            "a second interval with an unanswered challenge disconnects");
+    }
+
+    #[test]
+    fn keepalive_phase_reset_clears_pending_and_retains_latency() {
+        let mut s = KeepAliveState::new(0, 120);
+        assert_eq!(s.tick(15_000, false), KeepAliveTick::Send(15_000));
+        s.reset_phase(16_000);
+        assert_eq!(s.latency_ms(), 120);
+        assert_eq!(s.tick(30_999, false), KeepAliveTick::Wait);
+        assert_eq!(s.tick(31_000, false), KeepAliveTick::Send(31_000));
+    }
+
+    #[test]
+    fn keepalive_owner_exemption_and_exact_big_endian_payload() {
+        let mut s = KeepAliveState::new(0, 0);
+        assert_eq!(s.tick(90_000, true), KeepAliveTick::Wait);
+        assert_eq!(s.receive(90_000, i64::MIN, true), KeepAliveResponse::IgnoredOwner);
+        assert_eq!(decode_keep_alive_response(&0x0102_0304_0506_0708i64.to_be_bytes()),
+            Some(0x0102_0304_0506_0708));
+        assert_eq!(decode_keep_alive_response(&[0; 7]), None);
+        assert_eq!(decode_keep_alive_response(&[0; 9]), None);
     }
 
     #[test]
