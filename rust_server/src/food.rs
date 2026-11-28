@@ -822,7 +822,8 @@ mod tests {
 
     #[test]
     fn creative_players_do_not_accumulate_exhaustion() {
-        let mut v = Vitals { game_mode: crate::vitals::GameMode::Creative, ..Vitals::default() };
+        let mut v = Vitals::default();
+        v.set_game_mode(crate::vitals::GameMode::Creative);
         cause_exhaustion(&mut v, 10.0);
         assert_eq!(v.exhaustion, 0.0, "abilities.invulnerable blocks it");
     }

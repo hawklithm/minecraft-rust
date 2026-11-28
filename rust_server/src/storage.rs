@@ -52,6 +52,61 @@ pub struct SharedSpawn {
     pub pitch: f32,
 }
 
+#[cfg(test)]
+mod abilities_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn native_packed_abilities_roundtrip_and_legacy_mode_defaults() {
+        let mut stored = StoredPlayer::default();
+        stored.vitals.set_game_mode(GameMode::Creative);
+        stored.vitals.abilities.flying = true;
+        stored.vitals.abilities.flying_speed = 0.08;
+        stored.vitals.abilities.walking_speed = 0.12;
+        // The saved GameType update is applied after Packed is read, restoring
+        // mode-controlled flags while keeping flying and both speed values.
+        stored.vitals.abilities.invulnerable = false;
+        stored.vitals.abilities.may_fly = false;
+        stored.vitals.abilities.instabuild = false;
+        stored.vitals.abilities.may_build = false;
+
+        let nbt = player_data_to_nbt(&stored);
+        let packed = match nbt.get("abilities") {
+            Some(Tag::Compound(compound)) => compound,
+            _ => panic!("Abilities.Packed root compound missing"),
+        };
+        assert_eq!(packed.get_bool("flying"), Some(true));
+        assert_eq!(packed.get_bool("invulnerable"), Some(false));
+        assert_eq!(packed.get_bool("mayfly"), Some(false));
+        assert_eq!(packed.get_bool("instabuild"), Some(false));
+        assert_eq!(packed.get_bool("mayBuild"), Some(false));
+        assert_eq!(float_or(packed, "flySpeed", 0.0), 0.08);
+        assert_eq!(float_or(packed, "walkSpeed", 0.0), 0.12);
+
+        let restored = player_data_from_nbt(&nbt);
+        assert_eq!(restored.vitals.game_mode, GameMode::Creative);
+        assert!(restored.vitals.abilities.invulnerable);
+        assert!(restored.vitals.abilities.may_fly);
+        assert!(restored.vitals.abilities.instabuild);
+        assert!(restored.vitals.abilities.may_build);
+        assert!(restored.vitals.abilities.flying);
+        assert_eq!(restored.vitals.abilities.flying_speed, 0.08);
+        assert_eq!(restored.vitals.abilities.walking_speed, 0.12);
+        assert_eq!(restored.vitals.movement_speed_base, f64::from(0.12_f32));
+
+        let mut legacy = crate::nbt::Compound::new();
+        legacy.put_int("playerGameType", GameMode::Spectator.id() as i32);
+        let restored_legacy = player_data_from_nbt(&legacy);
+        assert_eq!(restored_legacy.vitals.game_mode, GameMode::Spectator);
+        assert!(restored_legacy.vitals.abilities.flying);
+        assert!(restored_legacy.vitals.abilities.may_fly);
+        assert!(!restored_legacy.vitals.abilities.may_build);
+        assert_eq!(restored_legacy.vitals.abilities.flying_speed, crate::vitals::DEFAULT_FLYING_SPEED);
+        assert_eq!(restored_legacy.vitals.abilities.walking_speed, crate::vitals::DEFAULT_WALKING_SPEED);
+        assert_eq!(restored_legacy.vitals.movement_speed_base, f64::from(crate::vitals::DEFAULT_WALKING_SPEED));
+    }
+}
+
 impl SharedSpawn {
     fn validate_native_codec(&self) -> Result<(), String> {
         let canonical = component_core::identifier::canonical(&self.dimension)
@@ -587,7 +642,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
     // E73: vitals. Missing keys fall back to the vanilla defaults
     // (`FoodData.java:81-84`, `Health` 20, `XpLevel/XpTotal` 0).
     let default = Vitals::default();
-    let vitals = Vitals {
+    let mut vitals = Vitals {
         health: float_or(root, "Health", default.health).clamp(0.0, crate::vitals::MAX_HEALTH),
         food: int_or(root, "foodLevel", default.food).clamp(0, crate::vitals::MAX_FOOD),
         food_tick_timer: int_or(root, "foodTickTimer", default.food_tick_timer).max(0),
@@ -606,7 +661,36 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
             .ok()
             .and_then(|id: u8| GameMode::from_id(id))
             .unwrap_or(default.game_mode),
+        abilities: crate::vitals::Abilities::default(),
+        movement_speed_base: default.movement_speed_base,
     };
+    // Player.readAdditionalSaveData loads `Abilities.Packed` first; then
+    // ServerPlayer.readAdditionalSaveData applies the saved GameType, which
+    // overwrites mode-controlled flags while preserving Creative flying/speeds.
+    let packed_abilities = match root.get("abilities") {
+        Some(Tag::Compound(compound)) => Some(compound),
+        _ => None,
+    };
+    let default_abilities = crate::vitals::Abilities::default();
+    let saved_bool = |name: &str, fallback: bool| {
+        packed_abilities.and_then(|packed| packed.get_bool(name)).unwrap_or(fallback)
+    };
+    vitals.abilities = crate::vitals::Abilities {
+        invulnerable: saved_bool("invulnerable", default_abilities.invulnerable),
+        flying: saved_bool("flying", default_abilities.flying),
+        may_fly: saved_bool("mayfly", default_abilities.may_fly),
+        instabuild: saved_bool("instabuild", default_abilities.instabuild),
+        may_build: saved_bool("mayBuild", default_abilities.may_build),
+        flying_speed: packed_abilities.map_or(default_abilities.flying_speed, |packed| {
+            float_or(packed, "flySpeed", default_abilities.flying_speed)
+        }),
+        walking_speed: packed_abilities.map_or(default_abilities.walking_speed, |packed| {
+            float_or(packed, "walkSpeed", default_abilities.walking_speed)
+        }),
+    };
+    vitals.movement_speed_base = f64::from(vitals.abilities.walking_speed);
+    let saved_mode = vitals.game_mode;
+    vitals.set_game_mode(saved_mode);
     // E79: `Pos` / `Rotation` / `LastDeathLocation` —— 缺键就保持 None，
     // 由调用方回落到世界出生点（vanilla 读不到也是 ZERO，这里更保守）。
     let pos = match root.get("Pos") {
@@ -2566,7 +2650,7 @@ mod tests {
         // E73: ServerPlayer/LivingEntity/FoodData keys + the `abilities` packed
         // record (`Player.java:641-650`, `FoodData.java:88-91`,
         // `ServerPlayer.java:2163`, `Abilities.java:66-85`).
-        let vitals = Vitals {
+        let mut vitals = Vitals {
             health: 13.5,
             food: 17,
             saturation: 2.5,
@@ -2574,9 +2658,9 @@ mod tests {
             xp_progress: 0.25,
             xp_level: 7,
             xp_total: 120,
-            game_mode: GameMode::Creative,
             ..Vitals::default()
         };
+        vitals.set_game_mode(GameMode::Creative);
         let player = StoredPlayer {
             inventory: crate::inventory::PlayerInventory::new(),
             vitals,

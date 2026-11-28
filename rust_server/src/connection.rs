@@ -152,6 +152,61 @@ fn apply_creative_slot(
     Ok(CreativeSlotOutcome::SetInventorySlot(inventory_slot))
 }
 
+/// SB 40 carries only `Abilities#flying` in the byte's bit 1.
+fn decode_player_flying_request(payload: &[u8]) -> Option<bool> {
+    (payload.len() == 1).then(|| payload[0] & 0x02 != 0)
+}
+
+/// Remember the client-requested flying change without marking unrelated
+/// vitals as sent. Native does not answer SB 40 with a CB 65 packet.
+fn remember_client_flying_request(
+    last_sent: &mut Option<crate::vitals::Vitals>,
+    abilities: Option<crate::vitals::Abilities>,
+) {
+    if let (Some(last_sent), Some(abilities)) = (last_sent.as_mut(), abilities) {
+        last_sent.abilities.flying = abilities.flying;
+    }
+}
+
+#[cfg(test)]
+mod player_abilities_request_tests {
+    use super::*;
+
+    #[test]
+    fn serverbound_flight_updates_only_its_sync_baseline_without_echo() {
+        assert_eq!(decode_player_flying_request(&[0x02]), Some(true));
+        assert_eq!(decode_player_flying_request(&[0x00]), Some(false));
+        assert_eq!(decode_player_flying_request(&[]), None);
+        assert_eq!(decode_player_flying_request(&[0x02, 0x00]), None);
+
+        let mut last_sent = Some(crate::vitals::Vitals::default());
+        last_sent.as_mut().unwrap().abilities.may_fly = true;
+        let mut current = last_sent.unwrap();
+        current.abilities.flying = decode_player_flying_request(&[0x02]).unwrap();
+        current.health = 12.0;
+        current.food = 16;
+        current.xp_total = 9;
+        remember_client_flying_request(&mut last_sent, Some(current.abilities));
+
+        let baseline = last_sent.unwrap();
+        let ids: Vec<_> = crate::vitals::changed_packets(&baseline, &current)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!ids.contains(&crate::game_packets_data::CB_PLAYER_ABILITIES));
+        assert!(ids.contains(&crate::game_packets_data::CB_SET_HEALTH));
+        assert!(ids.contains(&crate::game_packets_data::CB_SET_EXPERIENCE));
+        assert!(baseline.abilities.flying);
+
+        let mut other_ability_changed = current;
+        other_ability_changed.abilities.instabuild = true;
+        assert!(crate::vitals::changed_packets(&baseline, &other_ability_changed)
+            .iter()
+            .any(|(id, _)| *id == crate::game_packets_data::CB_PLAYER_ABILITIES),
+            "a later real ability change must still produce CB 65");
+    }
+}
+
 pub struct GameConnection {
     stream: TcpStream,
     pending: Vec<u8>,
@@ -2576,6 +2631,20 @@ async fn configuration_stage(
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     w.session_counters.chunk_batch_acks += 1;
                     w.session_counters.desired_chunks_per_tick_x100 = (rate * 100.0) as u32;
+                }
+            }
+            Ok(Ok(Some((SB_PLAYER_ABILITIES, payload)))) if game_entered => {
+                let Some(requested_flying) = decode_player_flying_request(&payload) else {
+                    break;
+                };
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if world.request_player_flying(player_key, requested_flying) {
+                    // Native does not echo SB 40. Keep this one bit out of the
+                    // next changed-vitals comparison without swallowing other diffs.
+                    remember_client_flying_request(
+                        &mut last_sent_vitals,
+                        world.player_abilities(player_key),
+                    );
                 }
             }
             Ok(Ok(Some((SB_CLIENT_TICK_END, payload)))) if game_entered => {

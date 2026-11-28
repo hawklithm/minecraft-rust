@@ -103,8 +103,8 @@ impl GameMode {
         }
     }
 
-    /// `GameType#updatePlayerAbilities`：只有创造给 `instabuild`，创造/旁观给
-    /// `invulnerable + mayfly`，旁观再压掉 `mayBuild`（不能放方块）。
+    /// `GameType#updatePlayerAbilities`：创造开放建造/飞行，旁观强制飞行，
+    /// 冒险与旁观都因 `isBlockPlacingRestricted` 关闭 `mayBuild`。
     /// 来源：`GameType.java` 的 `updatePlayerAbilities(Abilities)`。
     pub fn abilities(self) -> Abilities {
         match self {
@@ -115,9 +115,13 @@ impl GameMode {
                 instabuild: true,
                 ..Abilities::default()
             },
-            GameMode::Adventure => Abilities::default(),
+            GameMode::Adventure => Abilities {
+                may_build: false,
+                ..Abilities::default()
+            },
             GameMode::Spectator => Abilities {
                 invulnerable: true,
+                flying: true,
                 may_fly: true,
                 may_build: false,
                 ..Abilities::default()
@@ -184,6 +188,12 @@ pub struct Vitals {
     pub xp_level: i32,
     pub xp_total: i32,
     pub game_mode: GameMode,
+    /// Runtime `Abilities.Packed` state. GameType transitions update these flags;
+    /// ordinary ability requests (for example SB40) can update `flying` directly.
+    pub abilities: Abilities,
+    /// `Attributes.MOVEMENT_SPEED` base. Packed `walkSpeed` initializes this on
+    /// load; `ServerPlayer.restoreFrom` copies the old attribute base on respawn.
+    pub movement_speed_base: f64,
     /// `AbsorptionAmount`（E74）：吸收伤害扣完才扣血。
     pub absorption: f32,
     /// `damageCooldownTime`（E74）：受击后 20 tick，>10 时只结算增量。
@@ -209,6 +219,8 @@ impl Default for Vitals {
             xp_level: 0,
             xp_total: 0,
             game_mode: GameMode::Survival,
+            abilities: Abilities::default(),
+            movement_speed_base: f64::from(DEFAULT_WALKING_SPEED),
             absorption: 0.0,
             damage_cooldown: 0.0,
             hurt_time: 0,
@@ -251,7 +263,7 @@ impl Vitals {
     }
 
     pub fn abilities(&self) -> Abilities {
-        self.game_mode.abilities()
+        self.abilities
     }
 
     pub fn is_dead(&self) -> bool {
@@ -282,7 +294,24 @@ impl Vitals {
     }
 
     pub fn set_game_mode(&mut self, mode: GameMode) {
+        let previous = self.abilities;
+        let mut next = mode.abilities();
+        if mode == GameMode::Creative {
+            next.flying = previous.flying;
+        }
+        next.flying_speed = previous.flying_speed;
+        next.walking_speed = previous.walking_speed;
         self.game_mode = mode;
+        self.abilities = next;
+    }
+
+    /// `ServerPlayer.restoreFrom` creates default abilities, then reapplies the
+    /// old player's game type. It does not copy the old ability speeds/flying bit.
+    pub fn reset_abilities_for_respawn(&mut self) {
+        let movement_speed_base = self.movement_speed_base;
+        self.abilities = Abilities::default();
+        self.set_game_mode(self.game_mode);
+        self.movement_speed_base = movement_speed_base;
     }
 
     /// `Player#giveExperiencePoints`（`Player.java`）——含正负进位循环。
@@ -365,7 +394,7 @@ pub fn changed_packets(previous: &Vitals, current: &Vitals) -> Vec<(u32, Vec<u8>
     let mut out = Vec::new();
     let prev_abilities = previous.abilities();
     let cur_abilities = current.abilities();
-    if prev_abilities != cur_abilities {
+        if prev_abilities != cur_abilities {
         out.push((crate::game_packets_data::CB_PLAYER_ABILITIES, encode_player_abilities(current)));
     }
     if previous.health != current.health
@@ -386,6 +415,12 @@ pub fn changed_packets(previous: &Vitals, current: &Vitals) -> Vec<(u32, Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vitals_in_mode(mode: GameMode) -> Vitals {
+        let mut vitals = Vitals::default();
+        vitals.set_game_mode(mode);
+        vitals
+    }
 
     fn f32_at(bytes: &[u8], off: usize) -> f32 {
         f32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
@@ -417,14 +452,41 @@ mod tests {
         let survival = Vitals::default();
         assert_eq!(encode_player_abilities(&survival)[0], 0);
 
-        let creative = Vitals { game_mode: GameMode::Creative, ..Vitals::default() };
+        let creative = vitals_in_mode(GameMode::Creative);
         // invulnerable(1) | canFly(4) | instabuild(8) = 13，flying 仍是 false
         assert_eq!(encode_player_abilities(&creative)[0], 13);
 
-        let spectator = Vitals { game_mode: GameMode::Spectator, ..Vitals::default() };
-        // invulnerable(1) | canFly(4) = 5
-        assert_eq!(encode_player_abilities(&spectator)[0], 5);
+        let spectator = vitals_in_mode(GameMode::Spectator);
+        // invulnerable(1) | flying(2) | canFly(4) = 7
+        assert_eq!(encode_player_abilities(&spectator)[0], 7);
         assert!(!spectator.abilities().may_build, "spectator cannot build");
+        assert!(!GameMode::Adventure.abilities().may_build, "adventure is block-placement restricted");
+    }
+
+    #[test]
+    fn native_game_type_updates_flags_and_preserves_creative_flying_and_speeds() {
+        let mut vitals = Vitals::default();
+        vitals.abilities.flying_speed = 0.08;
+        vitals.abilities.walking_speed = 0.12;
+        vitals.set_game_mode(GameMode::Creative);
+        assert!(vitals.abilities.invulnerable && vitals.abilities.may_fly && vitals.abilities.instabuild);
+        assert!(!vitals.abilities.flying);
+
+        vitals.abilities.flying = true;
+        vitals.set_game_mode(GameMode::Creative);
+        assert!(vitals.abilities.flying, "Native Creative update preserves the flying bit");
+        assert_eq!(vitals.abilities.flying_speed, 0.08);
+        assert_eq!(vitals.abilities.walking_speed, 0.12);
+
+        vitals.set_game_mode(GameMode::Spectator);
+        assert!(vitals.abilities.invulnerable && vitals.abilities.may_fly && vitals.abilities.flying);
+        assert!(!vitals.abilities.instabuild && !vitals.abilities.may_build);
+
+        vitals.set_game_mode(GameMode::Adventure);
+        assert!(!vitals.abilities.invulnerable && !vitals.abilities.may_fly && !vitals.abilities.flying);
+        assert!(!vitals.abilities.instabuild && !vitals.abilities.may_build);
+        vitals.set_game_mode(GameMode::Survival);
+        assert!(vitals.abilities.may_build);
     }
 
     #[test]
@@ -441,13 +503,13 @@ mod tests {
         assert!(!Vitals { health: 19.0, ..Vitals::default() }.is_client_default());
         assert!(!Vitals { xp_total: 1, ..Vitals::default() }.is_client_default());
         assert!(
-            !Vitals { game_mode: GameMode::Creative, ..Vitals::default() }.is_client_default()
+            !vitals_in_mode(GameMode::Creative).is_client_default()
         );
     }
 
     #[test]
     fn creative_and_spectator_ignore_damage() {
-        let mut creative = Vitals { game_mode: GameMode::Creative, ..Vitals::default() };
+        let mut creative = vitals_in_mode(GameMode::Creative);
         assert_eq!(creative.hurt(5.0), 0.0);
         assert_eq!(creative.health, MAX_HEALTH);
 
@@ -515,7 +577,8 @@ mod tests {
                    vec![crate::game_packets_data::CB_SET_EXPERIENCE]);
 
         // game mode only → abilities, and nothing else
-        let creative = Vitals { game_mode: GameMode::Creative, ..fresh };
+        let mut creative = fresh;
+        creative.set_game_mode(GameMode::Creative);
         let packets = changed_packets(&fresh, &creative);
         assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                    vec![crate::game_packets_data::CB_PLAYER_ABILITIES]);
@@ -525,12 +588,10 @@ mod tests {
         assert!(changed_packets(&hurt, &hurt).is_empty());
 
         // all three moved → abilities first, then health, then experience
-        let everything = Vitals {
-            health: 3.0,
-            xp_total: 9,
-            game_mode: GameMode::Creative,
-            ..fresh
-        };
+        let mut everything = fresh;
+        everything.health = 3.0;
+        everything.xp_total = 9;
+        everything.set_game_mode(GameMode::Creative);
         let ids: Vec<u32> = changed_packets(&fresh, &everything).into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![
             crate::game_packets_data::CB_PLAYER_ABILITIES,

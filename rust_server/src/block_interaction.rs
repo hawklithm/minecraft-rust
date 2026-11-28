@@ -1425,9 +1425,10 @@ impl BlockWorld {
                 // (`server.properties` `gamemode`, vanilla
                 // `LevelSettings.gameType`).  A returning player keeps whatever
                 // `playerGameType` was persisted.
-                crate::vitals::Vitals {
-                    game_mode: self.default_game_mode,
-                    ..crate::vitals::Vitals::default()
+                {
+                    let mut vitals = crate::vitals::Vitals::default();
+                    vitals.set_game_mode(self.default_game_mode);
+                    vitals
                 },
                 None,
                 None,
@@ -1480,6 +1481,21 @@ impl BlockWorld {
         self.vitals.get(&key).copied()
     }
 
+    /// Current authoritative server abilities for CB65 construction.
+    pub fn player_abilities(&self, key: u64) -> Option<crate::vitals::Abilities> {
+        self.vitals.get(&key).map(crate::vitals::Vitals::abilities)
+    }
+
+    /// Apply the SB40 flying request when `mayFly` permits it. The request has
+    /// no packet acknowledgement; callers use the result only to detect change.
+    pub fn request_player_flying(&mut self, key: u64, requested: bool) -> bool {
+        let Some(vitals) = self.vitals.get_mut(&key) else { return false };
+        let next = requested && vitals.abilities.may_fly;
+        if vitals.abilities.flying == next { return false; }
+        vitals.abilities.flying = next;
+        true
+    }
+
     /// Current status-effect pairing snapshot for a player or mob entity id.
     /// Payloads are packet bodies and can be appended to an entity's pairing list.
     pub fn active_effect_packets(&self, entity_id: u32) -> Vec<(u32, Vec<u8>)> {
@@ -1516,7 +1532,12 @@ impl BlockWorld {
         // Player attribute storage currently models movement speed only. Do
         // not send generic defaults for health/armor: that would erase the
         // player's factory base, equipment, and other live modifiers.
-        if !self.player_entity_ids.values().any(|&id| id == entity_id) { return Vec::new(); }
+        let Some(player_key) = self.player_entity_ids.iter()
+            .find_map(|(key, &id)| (id == entity_id).then_some(*key))
+        else { return Vec::new() };
+        let walking_speed_base = self.vitals.get(&player_key)
+            .map(|vitals| vitals.movement_speed_base)
+            .unwrap_or_else(|| f64::from(crate::vitals::DEFAULT_WALKING_SPEED));
         let mut targets = std::collections::BTreeSet::new();
         if let Some(changed) = changed_effects {
             for id in changed {
@@ -1566,7 +1587,7 @@ impl BlockWorld {
         let snapshots: Vec<AttributeSnapshotWire<'_>> = grouped.iter().zip(&modifiers).map(|((id, _), values)| {
             AttributeSnapshotWire {
                 attribute_id: *id as u32,
-                base: 0.10000000149011612,
+                base: walking_speed_base,
                 modifiers: values,
             }
         }).collect();
@@ -3413,6 +3434,7 @@ impl BlockWorld {
         vitals.damage_cooldown = 0.0;
         vitals.hurt_time = 0;
         vitals.last_hurt = 0.0;
+        vitals.reset_abilities_for_respawn();
         self.player_effect_tick_counts.insert(key, 0);
         // E75: respawn at the world spawn (death::WORLD_SPAWN), facing zero.
         self.players
@@ -12856,11 +12878,25 @@ mod tests {
                 amplifier: 0, duration: 500, ambient: true, particles: false, icon: false, hidden: None,
             })),
         };
+        let speed_id = crate::mob_effects::MOB_EFFECTS.id_of("speed").unwrap() as u32;
         {
             let mut world = BlockWorld::with_storage(42, &dir);
             world.prepare_player_storage(key, "EffectReturn").unwrap();
+            {
+                let vitals = world.vitals.get_mut(&key).unwrap();
+                vitals.abilities.walking_speed = 0.123;
+                vitals.movement_speed_base = f64::from(0.123_f32);
+            }
             world.player_active_effects.entry(key).or_default().apply(
                 crate::mob_effects::ActiveEffect { id: effect_id, details: details.clone() }
+            );
+            world.player_active_effects.entry(key).or_default().apply(
+                crate::mob_effects::ActiveEffect {
+                    id: speed_id,
+                    details: component_core::EffectDetails {
+                        amplifier: 0, duration: 240, ambient: false, particles: true, icon: true, hidden: None,
+                    },
+                }
             );
             world.save_player_state(key).unwrap();
             world.leave_inventory(key);
@@ -12869,6 +12905,15 @@ mod tests {
             world.tick_all_active_effects();
             world.join_player_state(key);
             assert_eq!(world.player_active_effects[&key].get(effect_id).unwrap().details, details);
+            assert_eq!(world.vitals[&key].abilities.walking_speed, 0.123);
+            assert_eq!(world.vitals[&key].movement_speed_base, f64::from(0.123_f32));
+            let entity_id = world.join_player_entity(key);
+            let attribute_packet = world.active_effect_packets(entity_id).into_iter()
+                .find(|(id, _)| *id == crate::game_packets_data::CB_UPDATE_ATTRIBUTES)
+                .expect("movement-speed effect sends an attribute snapshot");
+            let expected_base = f64::from(0.123_f32).to_be_bytes();
+            assert!(attribute_packet.1.windows(8).any(|window| window == expected_base.as_slice()),
+                "attribute packet body contains widened saved walkSpeed as the movement-speed base");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14747,6 +14792,57 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod server_abilities_world_tests {
+    use super::*;
+
+    #[test]
+    fn world_flight_requests_follow_mayfly_mode_updates_and_respawn_defaults() {
+        let mut world = BlockWorld::new(81);
+        let key = 0x4142_494c_4954_5955;
+        world.join_vitals(key);
+
+        assert!(!world.request_player_flying(key, true), "survival denies flight requests");
+        assert!(!world.player_abilities(key).unwrap().flying);
+        world.vitals.get_mut(&key).unwrap().abilities.flying = true;
+        assert!(world.request_player_flying(key, true), "Native clears flying when mayFly is false");
+        assert!(!world.player_abilities(key).unwrap().flying);
+
+        world.set_player_game_mode(key, crate::vitals::GameMode::Creative);
+        let abilities = world.player_abilities(key).unwrap();
+        assert!(abilities.may_fly && abilities.invulnerable && abilities.instabuild);
+        assert!(world.request_player_flying(key, true));
+        assert!(!world.request_player_flying(key, true), "unchanged request is not a change");
+        assert!(world.player_abilities(key).unwrap().flying);
+
+        world.set_player_game_mode(key, crate::vitals::GameMode::Adventure);
+        let abilities = world.player_abilities(key).unwrap();
+        assert!(!abilities.flying && !abilities.may_fly && !abilities.may_build);
+        assert!(!world.request_player_flying(key, true));
+
+        world.set_player_game_mode(key, crate::vitals::GameMode::Spectator);
+        assert!(world.player_abilities(key).unwrap().flying);
+        assert!(world.request_player_flying(key, false), "spectator may temporarily disable flying via SB40");
+        assert!(!world.player_abilities(key).unwrap().flying);
+        world.set_player_game_mode(key, crate::vitals::GameMode::Spectator);
+        assert!(world.player_abilities(key).unwrap().flying, "a GameType update re-enables spectator flight");
+
+        {
+            let abilities = &mut world.vitals.get_mut(&key).unwrap().abilities;
+            abilities.flying_speed = 0.08;
+            abilities.walking_speed = 0.12;
+        }
+        world.vitals.get_mut(&key).unwrap().movement_speed_base = f64::from(0.12_f32);
+        assert!(world.respawn_player(key));
+        let abilities = world.player_abilities(key).unwrap();
+        assert_eq!(abilities.flying_speed, crate::vitals::DEFAULT_FLYING_SPEED);
+        assert_eq!(abilities.walking_speed, crate::vitals::DEFAULT_WALKING_SPEED);
+        assert!(abilities.flying && abilities.may_fly && !abilities.instabuild && !abilities.may_build);
+        assert_eq!(world.vitals[&key].movement_speed_base, f64::from(0.12_f32),
+            "Native restoreFrom copies the movement attribute base even though Packed ability speeds are fresh");
     }
 }
 

@@ -945,7 +945,8 @@ mod tests {
     #[test]
     fn creative_and_spectator_are_immune() {
         for mode in [GameMode::Creative, GameMode::Spectator] {
-            let mut v = Vitals { game_mode: mode, ..Vitals::default() };
+            let mut v = Vitals::default();
+            v.set_game_mode(mode);
             let mut rng = Rng::new(8);
             assert!(apply(&mut v, &DamageSource::generic(None), &DamageContext::default(), 5.0, &mut rng).is_none());
             assert_eq!(v.health, MAX_HEALTH);
