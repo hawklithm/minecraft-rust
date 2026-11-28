@@ -23,3 +23,4 @@ pub mod options;
 pub mod servers;
 pub mod session_state;
 pub mod window;
+pub mod picking;

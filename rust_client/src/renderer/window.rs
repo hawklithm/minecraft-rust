@@ -977,7 +977,20 @@ fn dispatch_attack_edge(
     }
 }
 
-fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Vec<u8>) {
+fn use_item_on_packet(hit: crate::renderer::picking::BlockHit, sequence: u32) -> (u32, Vec<u8>) {
+    let [x, y, z] = hit.block;
+    let pos = (x, y, z);
+    let face = hit.face as u8;
+    use_item_on_packet_fields(pos, face, hit.world, hit.inside, sequence)
+}
+
+fn synthetic_use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Vec<u8>) {
+    use_item_on_packet_fields(pos, face, [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5], true, sequence)
+}
+
+fn use_item_on_packet_fields(
+    pos: (i32, i32, i32), face: u8, world_hit: [f64; 3], inside: bool, sequence: u32,
+) -> (u32, Vec<u8>) {
     let (x, y, z) = pos;
     // 26.3 BlockPos.asLong = Y12@0 | Z26@12 | X26@38, raw 8-byte BE long.
     let packed = ((x as i64 as u64 & 0x3FF_FFFF) << 38)
@@ -987,10 +1000,10 @@ fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Ve
     payload.push(0); // hand = MAIN_HAND
     payload.extend_from_slice(&packed.to_be_bytes());
     payload.push(face);
-    for value in [0.5f32, 0.5, 0.5] {
-        payload.extend_from_slice(&value.to_be_bytes());
+    for (world, block) in world_hit.into_iter().zip([x, y, z]) {
+        payload.extend_from_slice(&((world - block as f64) as f32).to_be_bytes());
     }
-    payload.push(1); // inside
+    payload.push(u8::from(inside));
     payload.push(0); // world border hit
     crate::protocol::write_varint(&mut payload, sequence);
     (crate::packet_ids::SB_USE_ITEM_ON, payload)
@@ -998,11 +1011,18 @@ fn use_item_on_packet(pos: (i32, i32, i32), face: u8, sequence: u32) -> (u32, Ve
 
 fn queue_use_item_on(
     session: &mut GameSession,
-    pos: (i32, i32, i32),
-    face: u8,
+    hit: crate::renderer::picking::BlockHit,
     next_prediction_sequence: &mut u32,
 ) {
-    let packet = use_item_on_packet(pos, face, *next_prediction_sequence);
+    let packet = use_item_on_packet(hit, *next_prediction_sequence);
+    *next_prediction_sequence += 1;
+    session.queue_packet(packet.0, packet.1);
+}
+
+fn queue_synthetic_use_item_on(
+    session: &mut GameSession, pos: (i32, i32, i32), face: u8, next_prediction_sequence: &mut u32,
+) {
+    let packet = synthetic_use_item_on_packet(pos, face, *next_prediction_sequence);
     *next_prediction_sequence += 1;
     session.queue_packet(packet.0, packet.1);
 }
@@ -1759,41 +1779,39 @@ impl PlayApp {
         true
     }
 
-    /// `Entity#getViewVector` → the first block within vanilla reach (4.5).
-    /// `Level#clip`: walk the ray in 0.05 steps and return the block that was
-    /// entered plus the face it was entered through.
-    fn raycast_block(&self, max_dist: f32) -> Option<((i32, i32, i32), u8)> {
+    /// Native OUTLINE pick, retaining the world-space point until packet encoding.
+    fn pick_block(&self, max_dist: f64) -> crate::renderer::picking::PickResult {
+        let dir = self.session.view_dir().map(f64::from);
+        let from = [self.session.player.position.x, self.session.player.position.y + 1.62, self.session.player.position.z];
+        let to = [from[0] + dir[0]*max_dist, from[1] + dir[1]*max_dist, from[2] + dir[2]*max_dist];
+        let Ok(world) = self.session.world.lock() else { return crate::renderer::picking::PickResult::Miss; };
+        let Ok(cache) = crate::renderer::picking::PickCache::embedded() else {
+            // The cache is validated at window initialization; reaching this branch means poisoned state.
+            return crate::renderer::picking::PickResult::Miss;
+        };
+        crate::renderer::picking::pick(cache, from, to, |x,y,z| world.block(x,y,z))
+    }
+
+    /// The old sampler is retained only for explicitly approximate cache rows.
+    /// shortcut: replace this path only after the missing world/context inputs are cached.
+    fn legacy_raycast_block(&self, max_dist: f64) -> Option<((i32, i32, i32), u8)> {
         let dir = self.session.view_dir();
-        let origin = (
-            self.session.player.position.x as f32,
-            self.session.player.position.y as f32 + 1.62,
-            self.session.player.position.z as f32,
-        );
+        let origin = (self.session.player.position.x as f32,
+            self.session.player.position.y as f32 + 1.62, self.session.player.position.z as f32);
         let world = self.session.world.lock().ok()?;
-        let mut last: Option<(i32, i32, i32)> = None;
+        let mut last = None;
         let mut t = 0.0f32;
-        while t <= max_dist {
-            let x = (origin.0 + dir[0] * t).floor() as i32;
-            let y = (origin.1 + dir[1] * t).floor() as i32;
-            let z = (origin.2 + dir[2] * t).floor() as i32;
-            let cur = (x, y, z);
+        while f64::from(t) <= max_dist {
+            let cur = ((origin.0 + dir[0]*t).floor() as i32,
+                (origin.1 + dir[1]*t).floor() as i32, (origin.2 + dir[2]*t).floor() as i32);
             if last != Some(cur) {
-                if let Some(id) = world.block(x, y, z) {
-                    // `ClipContext.Fluid.NONE`: water/lava do not stop the ray.
+                if let Some(id) = world.block(cur.0,cur.1,cur.2) {
                     if crate::mining::blocks_the_ray(id) {
-                        // Face = the axis we crossed most recently.
                         let face = match last {
-                            Some((px, py, pz)) => {
-                                if px != x {
-                                    if x > px { 4 } else { 5 } // WEST / EAST
-                                } else if py != y {
-                                    if y > py { 0 } else { 1 } // DOWN / UP
-                                } else if z > pz {
-                                    2
-                                } else {
-                                    3
-                                }
-                            }
+                            Some((px,py,pz)) if px != cur.0 => if cur.0 > px { 4 } else { 5 },
+                            Some((px,py,pz)) if py != cur.1 => if cur.1 > py { 0 } else { 1 },
+                            Some((_,_,pz)) if cur.2 > pz => 2,
+                            Some(_) => 3,
                             None => 1,
                         };
                         return Some((cur, face));
@@ -1806,10 +1824,29 @@ impl PlayApp {
         None
     }
 
+    fn raycast_block(&self, max_dist: f64) -> Option<((i32, i32, i32), u8)> {
+        match self.pick_block(max_dist) {
+            crate::renderer::picking::PickResult::Exact(hit) => Some(((hit.block[0],hit.block[1],hit.block[2]),hit.face as u8)),
+            crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
+                crate::renderer::picking::report_legacy_once(state, quality);
+                self.legacy_raycast_block(max_dist)
+            }
+            crate::renderer::picking::PickResult::Miss => None,
+        }
+    }
+
     /// SB 66 `use_item_on`: `[hand][BlockPos 8B][direction][3×f32][inside]
     /// [worldBorderHit][sequence]`.
-    fn send_use_item_on(&mut self, pos: (i32, i32, i32), face: u8) {
-        queue_use_item_on(&mut self.session, pos, face, &mut self.next_prediction_seq);
+    fn send_use_item_on_hit(&mut self, hit: crate::renderer::picking::BlockHit) {
+        queue_use_item_on(&mut self.session, hit, &mut self.next_prediction_seq);
+    }
+
+    fn send_legacy_use_item_on(&mut self, pos: (i32, i32, i32), face: u8) {
+        queue_synthetic_use_item_on(&mut self.session, pos, face, &mut self.next_prediction_seq);
+    }
+
+    fn send_debug_use_item_on_synthetic(&mut self, pos: (i32, i32, i32), face: u8) {
+        queue_synthetic_use_item_on(&mut self.session, pos, face, &mut self.next_prediction_seq);
     }
 
     fn process_attack_edges(&mut self) {
@@ -3082,8 +3119,15 @@ impl ApplicationHandler for PlayApp {
                     && self.mouse_grabbed
                 {
                     // E68: right click = `use_item_on` (opens chests/hoppers).
-                    if let Some((pos, face)) = self.raycast_block(4.5) {
-                        self.send_use_item_on(pos, face);
+                    match self.pick_block(4.5) {
+                        crate::renderer::picking::PickResult::Exact(hit) => self.send_use_item_on_hit(hit),
+                        crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
+                            crate::renderer::picking::report_legacy_once(state, quality);
+                            if let Some((pos, face)) = self.legacy_raycast_block(4.5) {
+                                self.send_legacy_use_item_on(pos, face);
+                            }
+                        }
+                        crate::renderer::picking::PickResult::Miss => {}
                     }
                 } else if should_record_block_attack_edge(
                     button,
@@ -3602,7 +3646,7 @@ impl ApplicationHandler for PlayApp {
         // E68 debug hook: one `use_item_on` once the world has streamed in.
         if let Some((pos, face)) = self.debug_click {
             if self.frames_done == self.debug_click_frame {
-                self.send_use_item_on(pos, face);
+                self.send_debug_use_item_on_synthetic(pos, face);
             }
         }
         // E68 debug hook: one real window click (hit-testing included).
@@ -3940,6 +3984,8 @@ pub fn run_windowed(
     player_name: String,
     online: bool,
 ) -> Result<RunStats, String> {
+    crate::renderer::picking::PickCache::embedded()
+        .map_err(|error| format!("pick cache initialization failed: {error}"))?;
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
     let options_path = options_path();
     let options = ClientOptions::load(&options_path);
@@ -4281,7 +4327,7 @@ mod container_cursor_grab_tests {
 mod serverbound_input_packet_tests {
     use super::{
         dispatch_attack_edge, queue_container_close, queue_player_action, queue_set_carried_item,
-        queue_use_item_on, use_item_on_packet, AttackEdge,
+        queue_use_item_on, synthetic_use_item_on_packet, AttackEdge,
     };
     use crate::game::GameSession;
     use crate::physics::Vec3;
@@ -4305,7 +4351,7 @@ mod serverbound_input_packet_tests {
             1,
             7,
         );
-        let (id, payload) = use_item_on_packet((1, 2, 3), 2, 8);
+        let (id, payload) = synthetic_use_item_on_packet((1, 2, 3), 2, 8);
         session.queue_packet(id, payload);
 
         let packets = session.net_state().lock().unwrap().drain_outbox();
@@ -4335,6 +4381,26 @@ mod serverbound_input_packet_tests {
     }
 
     #[test]
+    fn native_pick_flows_through_queue_and_use_item_on_codec_body() {
+        let cache = crate::renderer::picking::PickCache::embedded().expect("NPS1 cache validated");
+        let hit = match crate::renderer::picking::pick(
+            cache, [-3.5,66.62,-2.0], [-3.5,66.62,1.0],
+            |x,y,z| if (x,y,z)==(-4,66,-1) { Some(12975) } else { Some(0) },
+        ) {
+            crate::renderer::picking::PickResult::Exact(hit) => hit,
+            other => panic!("expected exact trapped-chest hit, got {other:?}"),
+        };
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut next_sequence = 17;
+        queue_use_item_on(&mut session, hit, &mut next_sequence);
+        assert_eq!(next_sequence, 18);
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, crate::packet_ids::SB_USE_ITEM_ON);
+        assert_eq!(hex::encode(&packets[0].1), "00ffffff3ffffff042023f0000003f1eb8523d800000000011");
+    }
+
+    #[test]
     fn dig_and_use_share_prediction_sequence_and_abort_does_not_advance_it() {
         let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
         let mut next_sequence = 1;
@@ -4351,7 +4417,10 @@ mod serverbound_input_packet_tests {
             AttackEdge::Pressed,
             Some(((1, 2, 3), 1)),
         );
-        queue_use_item_on(&mut session, (1, 2, 3), 2, &mut next_sequence);
+        queue_use_item_on(&mut session, crate::renderer::picking::BlockHit {
+            world: [1.5, 2.5, 3.5], block: [1,2,3],
+            face: crate::renderer::picking::Face::North, inside: false,
+        }, &mut next_sequence);
         // Changing targets sends native's non-predicted ABORT(seq=0), then START(seq=3).
         dispatch_attack_edge(
             &mut session,

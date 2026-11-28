@@ -1,0 +1,2780 @@
+{
+  "fluid_assertions": {
+    "state_count": 32,
+    "all_miss_under_fluid_none": true,
+    "water_state_count": 16,
+    "lava_state_count": 16
+  },
+  "cases": [
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -2.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_x_minus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "east",
+      "world_hit": [
+        1.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        -2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_x_plus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "down",
+      "world_hit": [
+        0.5,
+        0.0,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        -2.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        2.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_y_minus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "up",
+      "world_hit": [
+        0.5,
+        1.0,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        2.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        -2.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_y_plus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "north",
+      "world_hit": [
+        0.5,
+        0.5,
+        0.0
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        -2.0
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        0.5,
+        2.0
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_z_minus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "south",
+      "world_hit": [
+        0.5,
+        0.5,
+        1.0
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        2.0
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        0.5,
+        -2.0
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_z_plus_entry"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.5015,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_origin_inside"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        9.9999001E-4,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -1.0E-8,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        1.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_start_epsilon_outside"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_zero_length_inside"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        -1.5E-4,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        1.5E-4,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_short_below_shape_threshold"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -1.6E-4,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        1.6E-4,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_short_above_shape_threshold"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": true,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "outline": {
+        "face": "west",
+        "world_hit": [
+          0.0,
+          0.5,
+          0.5
+        ],
+        "hit_block_pos": [
+          0,
+          0,
+          0
+        ],
+        "inside": false,
+        "miss": false
+      },
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "dirt_interaction_override"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": true,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": null,
+      "inside": false,
+      "miss": true,
+      "outline": {
+        "face": null,
+        "world_hit": null,
+        "hit_block_pos": null,
+        "inside": false,
+        "miss": true
+      },
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        -1.0,
+        -1.0E-7,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        -1.0E-7,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "dirt_interaction_aabb_exact_lower_expanded_epsilon"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": true,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": null,
+      "inside": false,
+      "miss": true,
+      "outline": {
+        "face": null,
+        "world_hit": null,
+        "hit_block_pos": null,
+        "inside": false,
+        "miss": true
+      },
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        -1.0,
+        1.0000001,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        1.0000001,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "dirt_interaction_aabb_exact_upper_expanded_epsilon"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.001,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        1.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_exact_face_start_inward_x_zero"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        -4.0,
+        66.5,
+        -0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -6.0,
+        66.5,
+        -0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        -2.0,
+        66.5,
+        -0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_negative_coordinates"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        -4.0,
+        66.0,
+        -1.0
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -5.0,
+        65.0,
+        -2.0
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        -3.0,
+        67.0,
+        0.0
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_negative_corner_tie"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        1,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        -1.0,
+        1.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        2.0,
+        1.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_tangent_top_plane"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "north",
+      "world_hit": [
+        -3.5,
+        66.62,
+        -0.9375
+      ],
+      "block": "minecraft:trapped_chest",
+      "from": [
+        -3.5,
+        66.62,
+        -2.0
+      ],
+      "state": "Block{minecraft:trapped_chest}[facing=north,type=single,waterlogged=false]",
+      "state_id": 12975,
+      "to": [
+        -3.5,
+        66.62,
+        1.0
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "trapped_chest_north_inset"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        -3.9375,
+        66.62,
+        -0.5
+      ],
+      "block": "minecraft:trapped_chest",
+      "from": [
+        -6.0,
+        66.62,
+        -0.5
+      ],
+      "state": "Block{minecraft:trapped_chest}[facing=north,type=single,waterlogged=false]",
+      "state_id": 12975,
+      "to": [
+        -2.0,
+        66.62,
+        -0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "trapped_chest_side"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "north",
+      "world_hit": [
+        -3.5,
+        66.62,
+        -0.9375
+      ],
+      "block": "minecraft:trapped_chest",
+      "from": [
+        -3.5,
+        66.62,
+        -1.00000001
+      ],
+      "state": "Block{minecraft:trapped_chest}[facing=north,type=single,waterlogged=false]",
+      "state_id": 12975,
+      "to": [
+        -3.5,
+        66.62,
+        -0.8
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "trapped_chest_edge_epsilon"
+    },
+    {
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        -3.499,
+        66.5,
+        -0.5
+      ],
+      "block": "minecraft:trapped_chest",
+      "from": [
+        -3.5,
+        66.5,
+        -0.5
+      ],
+      "state": "Block{minecraft:trapped_chest}[facing=north,type=single,waterlogged=false]",
+      "state_id": 12975,
+      "to": [
+        -2.5,
+        66.5,
+        -0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "trapped_chest_origin_inside"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": true,
+      "block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "hit_block_pos": [
+        -4,
+        66,
+        -1
+      ],
+      "inside": false,
+      "miss": false,
+      "outline": {
+        "face": "north",
+        "world_hit": [
+          -3.5,
+          66.62,
+          -0.9375
+        ],
+        "hit_block_pos": [
+          -4,
+          66,
+          -1
+        ],
+        "inside": false,
+        "miss": false
+      },
+      "face": "north",
+      "world_hit": [
+        -3.5,
+        66.62,
+        -0.9375
+      ],
+      "block": "minecraft:trapped_chest",
+      "from": [
+        -3.5,
+        66.62,
+        -2.0
+      ],
+      "state": "Block{minecraft:trapped_chest}[facing=north,type=single,waterlogged=false]",
+      "state_id": 12975,
+      "to": [
+        -3.5,
+        66.62,
+        1.0
+      ],
+      "operation": "interaction_override",
+      "case": "trapped_chest_interaction_override"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.25,
+        0.5
+      ],
+      "block": "minecraft:stone_slab",
+      "from": [
+        -1.0,
+        0.25,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        2.0,
+        0.25,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "bottom_slab_lower_band"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:stone_slab",
+      "from": [
+        -1.0,
+        0.75,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        2.0,
+        0.75,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "bottom_slab_upper_band_miss"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "up",
+      "world_hit": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:stone_slab",
+      "from": [
+        0.5,
+        2.0,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        0.5,
+        -1.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "bottom_slab_top_down"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.501,
+        0.25,
+        0.5
+      ],
+      "block": "minecraft:stone_slab",
+      "from": [
+        0.5,
+        0.25,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        1.5,
+        0.25,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "bottom_slab_origin_inside"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        1,
+        1,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:stone_slab",
+      "from": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        1.0,
+        1.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "bottom_slab_corner_start_departing"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": true,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "outline": {
+        "face": "west",
+        "world_hit": [
+          0.0,
+          0.25,
+          0.5
+        ],
+        "hit_block_pos": [
+          0,
+          0,
+          0
+        ],
+        "inside": false,
+        "miss": false
+      },
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.25,
+        0.5
+      ],
+      "block": "minecraft:stone_slab",
+      "from": [
+        -1.0,
+        0.25,
+        0.5
+      ],
+      "state": "Block{minecraft:stone_slab}[type=bottom,waterlogged=false]",
+      "state_id": 15252,
+      "to": [
+        2.0,
+        0.25,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "bottom_slab_interaction_override"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:cauldron",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:cauldron}",
+      "state_id": 11194,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "cauldron_outer_wall"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.25,
+        0.5
+      ],
+      "block": "minecraft:cauldron",
+      "from": [
+        -1.0,
+        0.25,
+        0.5
+      ],
+      "state": "Block{minecraft:cauldron}",
+      "state_id": 11194,
+      "to": [
+        2.0,
+        0.25,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "cauldron_inner_horizontal"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "up",
+      "world_hit": [
+        0.5,
+        0.25,
+        0.5
+      ],
+      "block": "minecraft:cauldron",
+      "from": [
+        0.5,
+        2.0,
+        0.5
+      ],
+      "state": "Block{minecraft:cauldron}",
+      "state_id": 11194,
+      "to": [
+        0.5,
+        -1.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "cauldron_from_above_center"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": false,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "outline": {
+        "face": "west",
+        "world_hit": [
+          0.0,
+          0.5,
+          0.5
+        ],
+        "hit_block_pos": [
+          0,
+          0,
+          0
+        ],
+        "inside": false,
+        "miss": false
+      },
+      "face": "west",
+      "world_hit": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:cauldron",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:cauldron}",
+      "state_id": 11194,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "cauldron_override_outer_wall"
+    },
+    {
+      "outline_shape_empty": false,
+      "interaction_shape_empty": false,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "outline": {
+        "face": "west",
+        "world_hit": [
+          0.875,
+          0.975,
+          0.5
+        ],
+        "hit_block_pos": [
+          0,
+          0,
+          0
+        ],
+        "inside": false,
+        "miss": false
+      },
+      "face": "up",
+      "world_hit": [
+        0.875,
+        0.975,
+        0.5
+      ],
+      "block": "minecraft:composter",
+      "from": [
+        0.5,
+        1.2,
+        0.5
+      ],
+      "state": "Block{minecraft:composter}[level=0]",
+      "state_id": 25100,
+      "to": [
+        1.5,
+        0.6,
+        0.5
+      ],
+      "operation": "interaction_override",
+      "case": "composter_override_face_change_top_to_side"
+    },
+    {
+      "block_pos": [
+        0,
+        -64,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        -64,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "down",
+      "world_hit": [
+        0.5,
+        -64.0,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        -66.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        -62.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "world_min_y_edge_hit"
+    },
+    {
+      "block_pos": [
+        0,
+        -65,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        -63,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        -67.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        -63.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "world_below_min_y_air"
+    },
+    {
+      "block_pos": [
+        0,
+        319,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        319,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "up",
+      "world_hit": [
+        0.5,
+        320.0,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        322.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        317.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "world_max_y_edge_hit"
+    },
+    {
+      "block_pos": [
+        0,
+        320,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        317,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        322.0,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        317.0,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "world_above_max_y_air"
+    },
+    {
+      "block_pos": [
+        5,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        5,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        5.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "clip_endpoint_exact_world_x_5_0"
+    },
+    {
+      "block_pos": [
+        5,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        5,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        5.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        5.0000001,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "clip_target_face_at_4_5_reach"
+    },
+    {
+      "block_pos": [
+        5,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        4,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        4.9999999,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "clip_target_face_short_of_4_5"
+    },
+    {
+      "block_pos": [
+        6,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        6,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        6.0,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        6.5,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "clip_no_reach_cap_target_face_beyond_4_5"
+    },
+    {
+      "block_pos": [
+        30000000,
+        64,
+        30000000
+      ],
+      "hit_block_pos": [
+        30000000,
+        64,
+        30000000
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        3.0E7,
+        64.5,
+        3.00000005E7
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        2.9999998E7,
+        64.5,
+        3.00000005E7
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        3.0000002E7,
+        64.5,
+        3.00000005E7
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "positive_world_border_coordinate_30m"
+    },
+    {
+      "block_pos": [
+        -30000000,
+        64,
+        -30000000
+      ],
+      "hit_block_pos": [
+        -30000000,
+        64,
+        -30000000
+      ],
+      "inside": false,
+      "miss": false,
+      "face": "west",
+      "world_hit": [
+        -3.0E7,
+        64.5,
+        -2.99999995E7
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        -3.0000002E7,
+        64.5,
+        -2.99999995E7
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        -2.9999998E7,
+        64.5,
+        -2.99999995E7
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "negative_world_border_coordinate_30m"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "east",
+      "world_hit": [
+        0.999,
+        0.5,
+        0.5
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_shape_max_x_face_start_inward"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "down",
+      "world_hit": [
+        0.5,
+        0.501,
+        0.501
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        0.5,
+        1.5,
+        1.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_inside_yz_equal_delta_tie"
+    },
+    {
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        0,
+        0,
+        0
+      ],
+      "inside": true,
+      "miss": false,
+      "face": "down",
+      "world_hit": [
+        0.501,
+        0.501,
+        0.501
+      ],
+      "block": "minecraft:dirt",
+      "from": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:dirt}",
+      "state_id": 10,
+      "to": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "dirt_inside_xyz_equal_delta_tie"
+    }
+  ],
+  "native_assertions": {
+    "ray_past_face_endpoint_hits": true,
+    "short_below_1e_7_squared_miss": true,
+    "composter_override_changes_west_to_up": true,
+    "exact_world_x_5_0_endpoint_miss": true,
+    "short_above_1e_7_squared_hit": true
+  },
+  "fluid_level_cases": [
+    {
+      "fluid_level": 0,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=0]",
+      "state_id": 89,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_0"
+    },
+    {
+      "fluid_level": 1,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=1]",
+      "state_id": 90,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_1"
+    },
+    {
+      "fluid_level": 2,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=2]",
+      "state_id": 91,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_2"
+    },
+    {
+      "fluid_level": 3,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=3]",
+      "state_id": 92,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_3"
+    },
+    {
+      "fluid_level": 4,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=4]",
+      "state_id": 93,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_4"
+    },
+    {
+      "fluid_level": 5,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=5]",
+      "state_id": 94,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_5"
+    },
+    {
+      "fluid_level": 6,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=6]",
+      "state_id": 95,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_6"
+    },
+    {
+      "fluid_level": 7,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=7]",
+      "state_id": 96,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_7"
+    },
+    {
+      "fluid_level": 8,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=8]",
+      "state_id": 97,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_8"
+    },
+    {
+      "fluid_level": 9,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=9]",
+      "state_id": 98,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_9"
+    },
+    {
+      "fluid_level": 10,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=10]",
+      "state_id": 99,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_10"
+    },
+    {
+      "fluid_level": 11,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=11]",
+      "state_id": 100,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_11"
+    },
+    {
+      "fluid_level": 12,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=12]",
+      "state_id": 101,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_12"
+    },
+    {
+      "fluid_level": 13,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=13]",
+      "state_id": 102,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_13"
+    },
+    {
+      "fluid_level": 14,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=14]",
+      "state_id": 103,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_14"
+    },
+    {
+      "fluid_level": 15,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:water",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:water}[level=15]",
+      "state_id": 104,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "water_level_15"
+    },
+    {
+      "fluid_level": 0,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=0]",
+      "state_id": 105,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_0"
+    },
+    {
+      "fluid_level": 1,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=1]",
+      "state_id": 106,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_1"
+    },
+    {
+      "fluid_level": 2,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=2]",
+      "state_id": 107,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_2"
+    },
+    {
+      "fluid_level": 3,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=3]",
+      "state_id": 108,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_3"
+    },
+    {
+      "fluid_level": 4,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=4]",
+      "state_id": 109,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_4"
+    },
+    {
+      "fluid_level": 5,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=5]",
+      "state_id": 110,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_5"
+    },
+    {
+      "fluid_level": 6,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=6]",
+      "state_id": 111,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_6"
+    },
+    {
+      "fluid_level": 7,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=7]",
+      "state_id": 112,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_7"
+    },
+    {
+      "fluid_level": 8,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=8]",
+      "state_id": 113,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_8"
+    },
+    {
+      "fluid_level": 9,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=9]",
+      "state_id": 114,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_9"
+    },
+    {
+      "fluid_level": 10,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=10]",
+      "state_id": 115,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_10"
+    },
+    {
+      "fluid_level": 11,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=11]",
+      "state_id": 116,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_11"
+    },
+    {
+      "fluid_level": 12,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=12]",
+      "state_id": 117,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_12"
+    },
+    {
+      "fluid_level": 13,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=13]",
+      "state_id": 118,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_13"
+    },
+    {
+      "fluid_level": 14,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=14]",
+      "state_id": 119,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_14"
+    },
+    {
+      "fluid_level": 15,
+      "block_pos": [
+        0,
+        0,
+        0
+      ],
+      "hit_block_pos": [
+        2,
+        0,
+        0
+      ],
+      "inside": false,
+      "miss": true,
+      "face": null,
+      "world_hit": null,
+      "block": "minecraft:lava",
+      "from": [
+        -1.0,
+        0.5,
+        0.5
+      ],
+      "state": "Block{minecraft:lava}[level=15]",
+      "state_id": 120,
+      "to": [
+        2.0,
+        0.5,
+        0.5
+      ],
+      "operation": "clip_outline_fluid_none",
+      "case": "lava_level_15"
+    }
+  ],
+  "case_count": 79,
+  "semantics": "Pinned official BlockGetter.clip with Block.OUTLINE and Fluid.NONE; interaction_override invokes native BlockGetter.clipWithInteractionOverride.",
+  "world_fixture": {
+    "max_y_inclusive": 319,
+    "block_entities": false,
+    "min_y": -64,
+    "kind": "in-memory BlockGetter; only case target placed, all other positions air",
+    "height": 384
+  },
+  "inside_assertions": {
+    "bottom_slab_partial_box_inside": true,
+    "trapped_chest_partial_box_inside": true,
+    "dirt_max_x_face_start_inside": true,
+    "direction_tie_cases": {
+      "dirt_inside_xyz_equal_delta_tie": {
+        "direction_get_approximate_nearest": "up",
+        "actual_face": "down",
+        "delta": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "expected_opposite_face": "down",
+        "matches": true,
+        "inside": true
+      },
+      "dirt_inside_yz_equal_delta_tie": {
+        "direction_get_approximate_nearest": "up",
+        "actual_face": "down",
+        "delta": [
+          0.0,
+          1.0,
+          1.0
+        ],
+        "expected_opposite_face": "down",
+        "matches": true,
+        "inside": true
+      }
+    }
+  },
+  "version": "26.3"
+}
