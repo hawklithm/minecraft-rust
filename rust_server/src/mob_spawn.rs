@@ -832,8 +832,8 @@ fn is_valid_empty_spawn_block(
     world.block(pos) == Some(AIR)
 }
 
-/// `Level#noCollision(AABB)` for the mob box. State-local blocks use the
-/// verified native collision boxes; context-dependent states preserve this
+/// `Level#noCollision(AABB)` for the mob box. Cached and position-only blocks
+/// use verified native collision boxes; other contextual states preserve this
 /// caller's existing solid-block fallback until its entity/world context is
 /// modeled.
 fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
@@ -859,14 +859,15 @@ fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
             for z in min_z..=max_z {
                 let cell = (x, y, z);
                 let block_id = world.block(cell).unwrap_or(AIR);
-                if let Some(shape) = table.and_then(|t| t.state_local(world.state_at(cell))) {
+                if let Some(shape) = table.and_then(|t| t.shape_at(world.state_at(cell), [x, y, z])) {
+                    let offset = shape.offset();
                     for box_ in shape.boxes() {
-                        let bx0 = x as f64 + box_.min[0];
-                        let by0 = y as f64 + box_.min[1];
-                        let bz0 = z as f64 + box_.min[2];
-                        let bx1 = x as f64 + box_.max[0];
-                        let by1 = y as f64 + box_.max[1];
-                        let bz1 = z as f64 + box_.max[2];
+                        let bx0 = x as f64 + (box_.min[0] + offset[0]);
+                        let by0 = y as f64 + (box_.min[1] + offset[1]);
+                        let bz0 = z as f64 + (box_.min[2] + offset[2]);
+                        let bx1 = x as f64 + (box_.max[0] + offset[0]);
+                        let by1 = y as f64 + (box_.max[1] + offset[1]);
+                        let bz1 = z as f64 + (box_.max[2] + offset[2]);
                         if x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 && z0 < bz1 && z1 > bz0 {
                             return false;
                         }
@@ -993,6 +994,12 @@ mod tests {
         );
         assert!(no_collision(&world, (-1, 212, -1), 0.6, 1.8), "nonintersecting dynamic unit fallback must not reject a spawn");
         assert!(!no_collision(&world, (-1, 210, -1), 0.6, 1.8), "intersecting dynamic fallback still rejects a spawn");
+
+        world.get_or_generate(0, 0);
+        let bamboo = crate::block_interaction::block_registry().id_of("bamboo").unwrap() as u32;
+        assert!(world.set_block((0, 220, 0), bamboo));
+        assert!(no_collision(&world, (0, 220, 0), 0.1, 0.5), "thin mob at cell center misses the native shifted bamboo shape");
+        assert!(!no_collision(&world, (0, 220, 0), 0.6, 0.5), "wider mob overlaps the shifted bamboo shape");
     }
 
     fn force_biome(chunk: &mut WorldChunk, id: u32) {

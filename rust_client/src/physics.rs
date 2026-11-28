@@ -264,7 +264,7 @@ impl PlayerPhysics {
     }
 }
 
-/// Block collision scan using the native cached shape for each wire state id.
+/// Block collision scan using native state geometry at its owning BlockPos.
 /// Dynamic states deliberately retain the previous conservative unit-cube
 /// behavior until their world/entity collision context is available.
 pub fn block_aabbs(world: &World, region: &Aabb) -> Vec<Aabb> {
@@ -284,16 +284,16 @@ pub fn block_aabbs(world: &World, region: &Aabb) -> Vec<Aabb> {
         for y in y0..=y1 {
             for z in z0..=z1 {
                 if let Some(id) = world.block(x, y, z) {
-                    if let Some(shape) = table.and_then(|t| t.state_local(id)) {
+                    if let Some(shape) = table.and_then(|t| t.shape_at(id, [x, y, z])) {
                         let origin = Vec3::new(x as f64, y as f64, z as f64);
+                        let offset = shape.offset();
                         out.extend(shape.boxes().iter().map(|b| Aabb::new(
-                            origin.add(Vec3::new(b.min[0], b.min[1], b.min[2])),
-                            origin.add(Vec3::new(b.max[0], b.max[1], b.max[2])),
+                            origin.add(Vec3::new(b.min[0] + offset[0], b.min[1] + offset[1], b.min[2] + offset[2])),
+                            origin.add(Vec3::new(b.max[0] + offset[0], b.max[1] + offset[1], b.max[2] + offset[2])),
                         )).filter(|collider| collider.intersects(region)));
                     } else if id != AIR && id != WATER && id != LAVA {
-                        // ContextRequired states (currently bamboo, shulker
-                        // boxes, moving piston, pointed dripstone, powder snow,
-                        // scaffolding and sulfur spike) use the legacy collision
+                        // ContextRequired states (shulker boxes, moving piston,
+                        // powder snow and scaffolding) use the legacy collision
                         // policy. Their stored empty-context samples are never
                         // mistaken for exact runtime results.
                         let fallback = Aabb::block(x, y, z);
@@ -961,6 +961,12 @@ mod tests {
         assert_eq!(block_aabbs(&world, &upper_half).len(), 1, "state change selects the new native shape");
         assert!(world.set_block(0, 64, 0, 89)); // water state
         assert!(block_aabbs(&world, &lower_half).is_empty(), "native fluid state has empty collision");
+
+        assert!(world.set_block(0, 64, 0, 18_636));
+        let shifted_bamboo = Aabb::new(Vec3::new(0.18, 64.2, 0.18), Vec3::new(0.22, 64.4, 0.22));
+        let unshifted_center = Aabb::new(Vec3::new(0.48, 64.2, 0.48), Vec3::new(0.52, 64.4, 0.52));
+        assert_eq!(block_aabbs(&world, &shifted_bamboo).len(), 1);
+        assert!(block_aabbs(&world, &unshifted_center).is_empty(), "position-only bamboo is not a unit cube or centered outline");
 
         let mut negative = World::new();
         negative.insert_chunk(ChunkData {

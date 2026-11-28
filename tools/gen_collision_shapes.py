@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Export native Minecraft 26.3 collision shapes from the pinned server jar.
 
-Shapes and face-full bits come from BlockState collision APIs, never render
-models or pick geometry. Dynamic-shape owners are sampled with the same empty
-world/position/context used by vanilla's cache constructor and are explicitly
-marked as requiring a runtime context; consumers must not treat that sample as
-the contextual result.
+Shapes and origin face-full bits come from BlockState collision APIs, never
+render models or pick geometry. Verified position-only owners store base
+geometry plus XZ offset metadata. Other dynamic owners retain an empty-context
+sample that consumers must not treat as a contextual result.
 """
 from __future__ import annotations
 
@@ -41,6 +40,7 @@ import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 public final class NativeCollisionShapeExporter {
@@ -63,16 +63,25 @@ public final class NativeCollisionShapeExporter {
       if (dynamic) owners.add(BuiltInRegistries.BLOCK.getKey(b)+"\t"+b.getClass().getName()+"\t"+shapeOwner+"\t"+collisionOwner);
       for (BlockState s:b.getStateDefinition().getPossibleStates()) {
         // Static entries exactly use BlockStateBase.Cache's constructor inputs.
-        // Dynamic entries retain this same sample solely for diagnosis/fallback.
+        // Other dynamic entries retain this sample solely for diagnosis/fallback.
         VoxelShape shape=s.getCollisionShape(EmptyBlockGetter.INSTANCE,BlockPos.ZERO);
+        String key=BuiltInRegistries.BLOCK.getKey(b).toString();
+        // These three collision paths use only state geometry and getOffset(pos).
+        double maxH=key.equals("minecraft:bamboo")?0.25:
+          (key.equals("minecraft:pointed_dripstone")||key.equals("minecraft:sulfur_spike")?0.125:0.0);
+        boolean positionOnly=maxH!=0.0;
+        Vec3 originOffset=positionOnly?s.getOffset(BlockPos.ZERO):Vec3.ZERO;
+        if (positionOnly && (!dynamic || !s.hasOffsetFunction()
+            || originOffset.x!=-maxH || originOffset.y!=0.0 || originOffset.z!=-maxH))
+          throw new IllegalStateException("unexpected position-only collision contract: "+key);
         int faces=0;
         Direction[] dirs={Direction.DOWN,Direction.UP,Direction.NORTH,Direction.SOUTH,Direction.WEST,Direction.EAST};
         for (int i=0;i<dirs.length;i++) if (Block.isFaceFull(shape,dirs[i])) faces|=1<<i;
-        int flags=(dynamic?1:0)|(shape.isEmpty()?2:0)|(Block.isShapeFullBlock(shape)?4:0)|(faces<<3);
-        List<AABB> boxes=shape.toAabbs();
+        int flags=(dynamic?1:0)|(shape.isEmpty()?2:0)|(Block.isShapeFullBlock(shape)?4:0)|(faces<<3)|(positionOnly?512:0);
+        List<AABB> boxes=(positionOnly?shape.move(-originOffset.x,-originOffset.y,-originOffset.z):shape).toAabbs();
         StringBuilder row=new StringBuilder();
         row.append(Block.getId(s)).append('\t').append(BuiltInRegistries.BLOCK.getKey(b)).append('\t')
-          .append(flags).append('\t').append(boxes.size());
+          .append(flags).append('\t').append(Double.toHexString(maxH)).append('\t').append(boxes.size());
         for (AABB box:boxes) row.append('\t').append(Double.toHexString(box.minX)).append('\t').append(Double.toHexString(box.minY))
           .append('\t').append(Double.toHexString(box.minZ)).append('\t').append(Double.toHexString(box.maxX))
           .append('\t').append(Double.toHexString(box.maxY)).append('\t').append(Double.toHexString(box.maxZ));
@@ -165,18 +174,21 @@ def main() -> int:
     if run.returncode:
         raise SystemExit(f"java exporter failed {run.returncode}; see {evidence / 'java.stderr.txt'}")
 
-    payload = bytearray(b"VCS1" + struct.pack(">II", PROTOCOL, STATE_COUNT))
-    count, boxes_total, dynamic_count = 0, 0, 0
+    payload = bytearray(b"VCS2" + struct.pack(">II", PROTOCOL, STATE_COUNT))
+    count, boxes_total, dynamic_count, position_count = 0, 0, 0, 0
     for expected, line in enumerate(tsv.read_text(encoding="utf-8").splitlines()):
         fields = line.split("\t")
-        state_id, _block, flags, boxes = int(fields[0]), fields[1], int(fields[2]), int(fields[3])
-        if state_id != expected or len(fields) != 4 + boxes * 6 or boxes > 0xFFFF:
+        state_id, _block, flags = int(fields[0]), fields[1], int(fields[2])
+        max_h, boxes = float.fromhex(fields[3]), int(fields[4])
+        if state_id != expected or len(fields) != 5 + boxes * 6 or boxes > 0xFFFF:
             raise SystemExit(f"invalid native shape row {expected}: {line[:160]}")
         if bool(flags & 2) != (boxes == 0):
             raise SystemExit(f"empty flag/count mismatch for state {state_id}")
-        payload.extend(struct.pack(">HH", flags, boxes))
+        if (flags & 512 and (not flags & 1 or max_h not in (0.125, 0.25))) or (not flags & 512 and max_h != 0.0):
+            raise SystemExit(f"invalid positional metadata for state {state_id}")
+        payload.extend(struct.pack(">HHd", flags, boxes, max_h))
         for n in range(boxes):
-            bounds = tuple(float.fromhex(fields[4 + n * 6 + k]) for k in range(6))
+            bounds = tuple(float.fromhex(fields[5 + n * 6 + k]) for k in range(6))
             if not all(x == x and abs(x) != float("inf") for x in bounds):
                 raise SystemExit(f"non-finite bounds for state {state_id}")
             if any(bounds[i] > bounds[i + 3] for i in range(3)):
@@ -186,6 +198,7 @@ def main() -> int:
         count += 1
         boxes_total += boxes
         dynamic_count += bool(flags & 1)
+        position_count += bool(flags & 512)
     if count != STATE_COUNT:
         raise SystemExit(f"native state count {count}, expected {STATE_COUNT}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -194,6 +207,8 @@ def main() -> int:
         "version": "26.3", "protocol": PROTOCOL, "jar_sha256": jar_hash,
         "jar_version_json": version, "state_count": count, "collision_box_count": boxes_total,
         "dynamic_state_count": dynamic_count,
+        "position_only_state_count": position_count,
+        "runtime_context_state_count": dynamic_count - position_count,
         "dynamic_owner_count": len(owners_tsv.read_text(encoding="utf-8").splitlines()),
         "java": str(java), "java_version": jvt.strip(), "javac": str(javac), "javac_version": cvt.strip(),
         "source": str(source), "source_sha256": sha256(source),
@@ -202,8 +217,8 @@ def main() -> int:
         "classpath": {"verified_native_jar_first": str(verified_jar), "dependency_jars": dependency_jars},
         "compile_argv": compile_argv, "run_argv": run_argv,
         "output": {"path": str(args.output), "sha256": sha256(args.output), "bytes": len(payload),
-                   "format": "VCS1 + u32be protocol + u32be states + each state u16 flags/u16 AABB-count + six f64be coordinates per box; flags bit0 dynamic/context-required sample, bit1 empty, bit2 full-block, bits3..8 face-full DOWN/UP/NORTH/SOUTH/WEST/EAST"},
-        "sample": "Static entries are BlockStateBase.Cache's actual Block.getCollisionShape(state, EmptyBlockGetter, ZERO, CollisionContext.empty()) result. Dynamic entries use BlockState#getCollisionShape(EmptyBlockGetter, ZERO) sample and MUST NOT be treated as contextually exact.",
+                   "format": "VCS2 + u32be protocol + u32be states + each state u16 flags/u16 AABB-count/f64be max-horizontal-offset + six f64be coordinates per box; flags bit0 native dynamic, bit1 empty, bit2 full-block, bits3..8 origin sample face-full, bit9 position-only XZ"},
+        "sample": "Static entries use native cached collision. Position-only bamboo/pointed_dripstone/sulfur_spike entries store native collision with getOffset(ZERO) removed; runtime must apply the native XZ offset at the queried BlockPos. Other dynamic entries remain diagnostic empty-context samples requiring runtime context.",
         "dynamic_owners": str(owners_tsv),
     }
     (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
