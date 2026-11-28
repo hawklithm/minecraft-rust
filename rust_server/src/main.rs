@@ -300,11 +300,17 @@ async fn main() {
         .get("server-port")
         .and_then(|v| v.parse().ok())
         .unwrap_or(25565);
-    let server_addr: std::net::SocketAddr =
-        format!("0.0.0.0:{}", port).parse().unwrap();
+    let server_ip = state
+        .properties
+        .get("server-ip")
+        .map(String::as_str)
+        .unwrap_or("");
+    let server_addr = resolve_server_bind_addr(server_ip, port)
+        .expect("server-ip must resolve to a bind address");
     let listener = tokio::net::TcpListener::bind(server_addr)
         .await
         .expect("bind game port");
+    println!("Game listener bound to {}", server_addr);
     println!("Preparing spawn area");
     // R07.0: the log used to be printed without actually preparing the spawn
     // region. The first login therefore generated 5x5 chunks while holding
@@ -390,6 +396,48 @@ async fn run_game_listener(listener: tokio::net::TcpListener, state: Arc<ServerS
                 eprintln!("accept: {}", e);
             }
         }
+    }
+}
+
+/// Resolve the configured `server-ip`; an empty value retains Java's
+/// wildcard-listener default. Keep the resolved socket address explicit so a
+/// local fixture can bind loopback without changing machine firewall policy.
+fn resolve_server_bind_addr(
+    server_ip: &str,
+    port: u16,
+) -> std::io::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+
+    let host = if server_ip.trim().is_empty() {
+        "0.0.0.0"
+    } else {
+        server_ip.trim()
+    };
+    (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no bind address resolved"))
+}
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::resolve_server_bind_addr;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn empty_server_ip_keeps_the_wildcard_default() {
+        assert_eq!(
+            resolve_server_bind_addr("", 25993).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 25993),
+        );
+    }
+
+    #[test]
+    fn configured_loopback_ip_is_honored() {
+        assert_eq!(
+            resolve_server_bind_addr("127.0.0.1", 25993).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25993),
+        );
     }
 }
 

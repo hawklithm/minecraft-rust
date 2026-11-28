@@ -99,7 +99,7 @@ fn lava_jitter_for_orb(world_seed: u64, id: u32, age: u32) -> (f64, f64) {
 /// Clip one movement axis against the collision boxes currently
 /// exposed by the server world. Entity positions use the vanilla feet-center
 /// convention; experience orbs use their registered width and height.
-fn clip_axis_motion(
+pub(crate) fn clip_axis_motion(
     pos: (f64, f64, f64),
     axis: usize,
     delta: f64,
@@ -985,6 +985,7 @@ mod tests {
         assert!((orb.z - (0.5 + lava_vz)).abs() < 1.0e-9);
         assert!((orb.vy - LAVA_VERTICAL_VELOCITY * AIR_DRAG).abs() < 1.0e-9);
         assert!(lava_vx.abs() < 0.2 && lava_vz.abs() < 0.2);
+        assert_eq!(lava_jitter_for_orb(0, 96, 0), (lava_vx, lava_vz));
         assert_ne!(lava_jitter_for_orb(0, 96, 0), lava_jitter_for_orb(0, 96, 1));
     }
 

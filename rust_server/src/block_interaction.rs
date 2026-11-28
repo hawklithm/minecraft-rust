@@ -3510,8 +3510,98 @@ impl BlockWorld {
                         item.pos.2.floor() as i32))
                 .map(|id| crate::blocks::friction_of(&block_name_of(id)))
                 .unwrap_or(0.6);
-            let next_x = item.pos.0 + item.vx;
-            let next_z = item.pos.2 + item.vz;
+            // ItemEntity uses a 0.25 x 0.25 bounding box. Reuse the server's
+            // current collision-box projection (full cubes plus slab states)
+            // so horizontal motion stops at block sides instead of tunneling.
+            let collision_box = |x, y, z| {
+                let pos = (x, y, z);
+                let block = self.block(pos)?;
+                if !crate::worldgen::is_solid(block) {
+                    return None;
+                }
+                let name = crate::worldgen::block_name(block);
+                Some(crate::xp_orb::BlockCollisionBox::for_block_state(
+                    &name,
+                    self.state_at(pos),
+                ))
+            };
+            const ITEM_WIDTH: f64 = 0.25;
+            const ITEM_HEIGHT: f64 = 0.25;
+            let dx = crate::xp_orb::clip_axis_motion(
+                item.pos,
+                0,
+                item.vx,
+                ITEM_WIDTH,
+                ITEM_HEIGHT,
+                &collision_box,
+            );
+            let next_x = item.pos.0 + dx;
+            let dz = crate::xp_orb::clip_axis_motion(
+                (next_x, item.pos.1, item.pos.2),
+                2,
+                item.vz,
+                ITEM_WIDTH,
+                ITEM_HEIGHT,
+                &collision_box,
+            );
+            let next_z = item.pos.2 + dz;
+            let hit_x = (dx - item.vx).abs() > 1.0e-7;
+            let hit_z = (dz - item.vz).abs() > 1.0e-7;
+            // ItemEntity#tick checks fluid immersion before gravity. The local
+            // 26.3 oracle uses the overlapping fluid height and a strict > 0.1
+            // threshold; water wins when both fluid tags match.
+            const FLUID_MOVEMENT_THRESHOLD: f64 = 0.10000000149011612;
+            let fluid_height = |kind: crate::fluids::FluidKind| -> f64 {
+                let half_width = ITEM_WIDTH * 0.5;
+                let min_x = item.pos.0 - half_width;
+                let max_x = item.pos.0 + half_width;
+                let min_y = item.pos.1;
+                let max_y = min_y + ITEM_HEIGHT;
+                let min_z = item.pos.2 - half_width;
+                let max_z = item.pos.2 + half_width;
+                let mut overlap = 0.0f64;
+                for x in min_x.floor() as i32..=max_x.floor() as i32 {
+                    if max_x.min(x as f64 + 1.0) <= min_x.max(x as f64) {
+                        continue;
+                    }
+                    for y in min_y.floor() as i32..=max_y.floor() as i32 {
+                        for z in min_z.floor() as i32..=max_z.floor() as i32 {
+                            if max_z.min(z as f64 + 1.0) <= min_z.max(z as f64) {
+                                continue;
+                            }
+                            let pos = (x, y, z);
+                            let Some(state) = self
+                                .fluid_state(pos)
+                                .filter(|state| state.kind == kind)
+                            else {
+                                continue;
+                            };
+                            let above = self
+                                .fluid_state((x, y + 1, z))
+                                .is_some_and(|above| above.kind == kind);
+                            let surface = y as f64
+                                + f64::from(crate::fluids::fluid_height(
+                                    state.get_amount(),
+                                    above,
+                                ));
+                            overlap = overlap.max((surface.min(max_y) - min_y.max(y as f64)).max(0.0));
+                        }
+                    }
+                }
+                overlap
+            };
+            let water_height = fluid_height(crate::fluids::FluidKind::Water);
+            let lava_height = fluid_height(crate::fluids::FluidKind::Lava);
+            let fluid_drag = if water_height > FLUID_MOVEMENT_THRESHOLD {
+                Some(0.9900000095367432)
+            } else if lava_height > FLUID_MOVEMENT_THRESHOLD {
+                Some(0.949999988079071)
+            } else {
+                None
+            };
+            if item.on_ground && fluid_drag.is_some() {
+                item.on_ground = false;
+            }
             if item.on_ground {
                 // Resting item: no vertical integration, but horizontal motion
                 // still decays under ground friction.
@@ -3519,8 +3609,8 @@ impl BlockWorld {
                     || item.pos.2.floor() != next_z.floor();
                 item.pos.0 = next_x;
                 item.pos.2 = next_z;
-                item.vx *= block_friction * AIR_DRAG;
-                item.vz *= block_friction * AIR_DRAG;
+                item.vx = if hit_x { 0.0 } else { item.vx * block_friction * AIR_DRAG };
+                item.vz = if hit_z { 0.0 } else { item.vz * block_friction * AIR_DRAG };
                 let due =
                     interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
                 if due {
@@ -3531,35 +3621,40 @@ impl BlockWorld {
                 self.dropped_items.insert(id, item);
                 continue;
             }
-            item.vy = (item.vy - 0.04) * AIR_DRAG;
+            if let Some(drag) = fluid_drag {
+                item.vx *= drag;
+                if item.vy < 0.05999999865889549 {
+                    item.vy += 0.0005;
+                }
+                item.vz *= drag;
+            } else {
+                item.vy = (item.vy - 0.04) * AIR_DRAG;
+            }
             let next_y = prev_y + item.vy;
-            let next_x = item.pos.0 + item.vx;
-            let next_z = item.pos.2 + item.vz;
             // `ItemEntity#tick` `moved` compares the floor of the previous and
             // current position in all three axes.
             item.moved_this_tick = prev_y.floor() != next_y.floor()
                 || item.pos.0.floor() != next_x.floor()
                 || item.pos.2.floor() != next_z.floor();
+            item.pos.0 = next_x;
+            item.pos.2 = next_z;
             let (bx, bz) = (item.pos.0.floor() as i32, item.pos.2.floor() as i32);
             let foot = next_y.floor() as i32;
             let top = (foot + 1) as f64;
             let solid = self
                 .block((bx, foot, bz))
-                .map(|b| block_name_of(b) != "air")
-                .unwrap_or(false);
+                .is_some_and(crate::worldgen::is_solid);
             if item.vy < 0.0 && solid && prev_y >= top - 1e-9 {
                 item.pos.1 = top;
                 item.on_ground = true;
                 // `setDeltaMovement(movement.multiply(1, -0.5, 1))` on landing.
                 item.vy = -item.vy * 0.5;
-                item.vx *= block_friction * AIR_DRAG;
-                item.vz *= block_friction * AIR_DRAG;
+                item.vx = if hit_x { 0.0 } else { item.vx * block_friction * AIR_DRAG };
+                item.vz = if hit_z { 0.0 } else { item.vz * block_friction * AIR_DRAG };
             } else {
                 item.pos.1 = next_y;
-                item.pos.0 = next_x;
-                item.pos.2 = next_z;
-                item.vx *= AIR_DRAG;
-                item.vz *= AIR_DRAG;
+                item.vx = if hit_x { 0.0 } else { item.vx * AIR_DRAG };
+                item.vz = if hit_z { 0.0 } else { item.vz * AIR_DRAG };
             }
             // 只有到期 tick 才发 CB 50；中间 tick 的高度差累积到基准上。
             let due = interval == 1 || (interval != u32::MAX && item.sync_ticks % interval == 0);
@@ -11621,15 +11716,17 @@ mod tests {
         let stone = crate::worldgen::block_id("stone").expect("stone block");
 
         let mut world = BlockWorld::new(9997);
-        world.set_block((0, 63, 0), ice);
-        world.set_block((8, 63, 0), stone);
+        // Keep the friction fixture above generated terrain so the new side-
+        // collision check observes only the explicit test blocks.
+        world.set_block((0, 99, 0), ice);
+        world.set_block((8, 99, 0), stone);
 
-        let mut on_ice = DroppedItem::new(740, (0.5, 64.0, 0.5), apple, 1);
+        let mut on_ice = DroppedItem::new(740, (0.5, 100.0, 0.5), apple, 1);
         on_ice.vx = 1.0;
         on_ice.on_ground = true;
         on_ice.pickup_delay = 0;
         world.dropped_items.insert(740, on_ice);
-        let mut on_stone = DroppedItem::new(741, (8.5, 64.0, 0.5), apple, 1);
+        let mut on_stone = DroppedItem::new(741, (8.5, 100.0, 0.5), apple, 1);
         on_stone.vx = 1.0;
         on_stone.on_ground = true;
         on_stone.pickup_delay = 0;
@@ -11641,6 +11738,116 @@ mod tests {
         assert!((ice_vx - 0.98 * 0.98).abs() < 1e-9, "ice: {}", ice_vx);
         assert!((stone_vx - 0.98 * 0.6).abs() < 1e-9, "stone: {}", stone_vx);
         assert!(ice_vx > stone_vx, "ice must preserve more horizontal speed");
+    }
+
+    #[test]
+    fn dropped_item_horizontal_motion_clips_at_a_full_block_side() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let stone = crate::worldgen::block_id("stone").expect("stone block");
+        let mut world = BlockWorld::new(40126);
+        world.set_block((1, 64, 0), stone);
+
+        let mut item = DroppedItem::new(742, (0.5, 64.0, 0.5), apple, 1);
+        item.vx = 1.0;
+        item.on_ground = true;
+        item.pickup_delay = 0;
+        world.dropped_items.insert(742, item);
+
+        world.step_items();
+        let item = &world.dropped_items[&742];
+        // ITEM_WIDTH is 0.25, so its center stops 0.125 before the wall.
+        assert!((item.pos.0 - 0.875).abs() < 1.0e-9, "x={}", item.pos.0);
+        assert_eq!(item.vx, 0.0, "blocked axis velocity is cleared");
+    }
+
+    #[test]
+    fn dropped_item_uses_water_movement_before_gravity() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let water = crate::worldgen::WATER;
+        let mut world = BlockWorld::new(40127);
+        world.set_block((0, 64, 0), water);
+
+        let mut item = DroppedItem::new(743, (0.5, 64.0, 0.5), apple, 1);
+        item.vx = 0.1;
+        item.vy = 0.0;
+        item.on_ground = false;
+        world.dropped_items.insert(743, item);
+
+        world.step_items();
+        let item = &world.dropped_items[&743];
+        assert!((item.vx - 0.1 * 0.9900000095367432 * 0.98).abs() < 1.0e-9);
+        assert!((item.vy - 0.0005).abs() < 1.0e-9);
+        assert!((item.pos.1 - 64.0005).abs() < 1.0e-9);
+        assert!(!item.on_ground, "fluid must not support dropped items");
+    }
+
+    #[test]
+    fn dropped_item_uses_lava_drag_and_lava_does_not_support_it() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let lava = crate::worldgen::LAVA;
+        let mut world = BlockWorld::new(40128);
+        world.set_block((0, 64, 0), lava);
+
+        let mut item = DroppedItem::new(744, (0.5, 64.0, 0.5), apple, 1);
+        item.vx = 0.1;
+        item.vy = 0.0;
+        item.on_ground = false;
+        world.dropped_items.insert(744, item);
+
+        world.step_items();
+        let item = &world.dropped_items[&744];
+        assert!((item.vx - 0.1 * 0.949999988079071 * 0.98).abs() < 1.0e-9);
+        assert!((item.vy - 0.0005).abs() < 1.0e-9);
+        assert!((item.pos.1 - 64.0005).abs() < 1.0e-9);
+        assert!(!item.on_ground, "fluid must not support dropped items");
+    }
+
+    #[test]
+    fn dropped_item_detects_fluid_overlapping_its_bounding_box_edge() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let water = crate::worldgen::WATER;
+        let mut world = BlockWorld::new(40129);
+        world.set_block((1, 64, 0), water);
+
+        let mut item = DroppedItem::new(745, (0.9, 64.0, 0.5), apple, 1);
+        item.vy = 0.0;
+        item.on_ground = false;
+        world.dropped_items.insert(745, item);
+
+        world.step_items();
+        let item = &world.dropped_items[&745];
+        assert!((item.vy - 0.0005).abs() < 1.0e-9);
+        assert!((item.pos.1 - 64.0005).abs() < 1.0e-9);
+        assert!(!item.on_ground, "overlapping fluid must not support dropped items");
+    }
+
+    #[test]
+    fn dropped_item_leaves_grounded_path_when_submerged() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let water = crate::worldgen::WATER;
+        let mut world = BlockWorld::new(40130);
+        world.set_block((0, 64, 0), water);
+
+        let mut item = DroppedItem::new(746, (0.5, 64.0, 0.5), apple, 1);
+        item.vy = 0.0;
+        item.on_ground = true;
+        world.dropped_items.insert(746, item);
+
+        world.step_items();
+        let item = &world.dropped_items[&746];
+        assert!((item.vy - 0.0005).abs() < 1.0e-9);
+        assert!((item.pos.1 - 64.0005).abs() < 1.0e-9);
+        assert!(!item.on_ground, "fluid must wake a previously grounded item");
     }
 
     /// E391: a freshly spawned `ItemEntity` gets the native random horizontal

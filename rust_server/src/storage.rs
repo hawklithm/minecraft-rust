@@ -1685,6 +1685,44 @@ mod tests {
     }
 
     #[test]
+    fn experience_orb_sidecar_round_trips_persistent_fields_after_reopen() {
+        let dir = temp_dir("experience_orbs");
+        let storage = WorldStorage::open_with_seed(&dir, 42);
+        let mut orb = crate::xp_orb::ExperienceOrb::new(91, (1.25, 65.5, -3.75), 7);
+        orb.count = 3;
+        orb.age = 1234;
+        orb.vx = 0.125;
+        orb.vy = -0.25;
+        orb.vz = 0.5;
+        orb.on_ground = true;
+        orb.last_sent = (1.0, 65.0, -4.0);
+        orb.sync_ticks = 17;
+        let mut expired = crate::xp_orb::ExperienceOrb::new(92, (0.0, 65.0, 0.0), 1);
+        expired.age = crate::xp_orb::LIFETIME;
+
+        storage.save_experience_orbs(&[orb, expired]).expect("save XP orbs");
+        drop(storage);
+
+        let reopened = WorldStorage::open_with_seed(&dir, 999);
+        let saved = WorldStorage::load_experience_orbs(&dir);
+        assert_eq!(reopened.level.seed, 42);
+        assert_eq!(saved.len(), 1, "expired orbs are not persisted");
+        let persisted = saved[0];
+        assert_eq!(persisted.value, 7);
+        assert_eq!(persisted.count, 3);
+        assert_eq!(persisted.age, 1234);
+        assert_eq!(persisted.pos, (1.25, 65.5, -3.75));
+        assert_eq!(persisted.movement, (0.125, -0.25, 0.5));
+        assert!(persisted.on_ground);
+
+        let restored = persisted.into_runtime(501);
+        assert_eq!(restored.id, 501, "runtime ids are assigned on reload");
+        assert_eq!(restored.last_sent, persisted.pos);
+        assert_eq!(restored.sync_ticks, 0, "sync phase restarts with the entity");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn region_names_and_slots_match_vanilla() {
         assert_eq!(region_file_name(-1, 2), "r.-1.2.mca");
         assert_eq!(region_of(0, 0), (0, 0));

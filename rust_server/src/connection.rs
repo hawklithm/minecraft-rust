@@ -396,6 +396,23 @@ impl GameConnection {
     }
 
     async fn write_packet_plain(&mut self, id: u32, payload: &[u8]) -> Result<(), std::io::Error> {
+        if std::env::var_os("MC_DEBUG_INTERACT").is_some()
+            && matches!(id, 6 | 8 | 47 | 48 | 119)
+        {
+            let shown = payload.len().min(48);
+            let hex = payload[..shown]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join("");
+            println!(
+                "[interact] wire_out id={} len={} payload_hex={}{}",
+                id,
+                payload.len(),
+                hex,
+                if shown < payload.len() { "..." } else { "" },
+            );
+        }
         let mut inner = Vec::new();
         p::write_varint(&mut inner, id);
         inner.extend_from_slice(payload);
@@ -1811,6 +1828,7 @@ async fn configuration_stage(
                     spawn_rot.1,
                     crate::death::RELATIVE_NONE,
                 );
+                e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw={:.2} pitch={:.2} reason=spawn", player_key, teleport_id, spawn_pos.0, spawn_pos.1, spawn_pos.2, spawn_rot.0, spawn_rot.1));
                 let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
                 pending_teleport = Some(teleport_id);
                 // E399 (T2): `PlayerList#sendLevelInfo` also emits
@@ -1874,6 +1892,12 @@ async fn configuration_stage(
                 // self-correction if it drifts past tolerance.
                 let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
                 let (pos, on_ground, rot) = decode_move_player(pid, &payload);
+                let move_payload_hex = payload.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                e153_trace(
+                    "move_ground",
+                    format!("player={} packet={} on_ground={} has_position={} has_rotation={} payload_hex={}",
+                        player_key, pid, on_ground, pos.is_some(), rot.is_some(), move_payload_hex),
+                );
                 if let Some(p) = pos {
                     e153_trace("move_received", format!("player={} packet={} x={:.3} y={:.3} z={:.3}", player_key, pid, p.x, p.y, p.z));
                 }
@@ -1979,18 +2003,57 @@ async fn configuration_stage(
                 }
             }
             Ok(Ok(Some((crate::game_packets_data::SB_SET_CREATIVE_MODE_SLOT, payload)))) if game_entered => {
-                {
+                let (mode, request, result, authoritative) = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
                     let context = world.component_context.clone();
                     let request = decode_creative_slot_request(&payload, &context);
-                    match request {
-                        Ok((slot, stack)) => { let _ = apply_creative_slot(&mut world, player_key, slot, stack); }
-                        Err(_) => {}
-                    }
+                    let request_summary = request.as_ref().ok().map(|(slot, stack)| (
+                        *slot,
+                        stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize)),
+                        stack.count,
+                    ));
+                    let result = match request {
+                        Ok((slot, stack)) => apply_creative_slot(&mut world, player_key, slot, stack),
+                        Err(reason) => Err(reason),
+                    };
                     // Always return the authoritative player menu, including on
                     // rejected creative-only packets, so a client prediction is
                     // rolled back rather than left visible as a ghost stack.
-                    world.join_inventory(player_key).dirty = true;
+                    let inventory = world.join_inventory(player_key);
+                    inventory.dirty = true;
+                    let authoritative = request_summary.and_then(|(slot, _, _)| {
+                        crate::containers::player_menu_inventory_slot(slot)
+                            .map(|index| (index, inventory.slot(index)))
+                    });
+                    (mode, request_summary, result, authoritative)
+                };
+                if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
+                    let (slot, item, count) = request.unwrap_or((i16::MIN, None, 0));
+                    let item = item.unwrap_or("air");
+                    let outcome = match result {
+                        Ok(CreativeSlotOutcome::SetInventorySlot(index)) => format!("set:{index}"),
+                        Ok(CreativeSlotOutcome::Dropped(id)) => format!("drop:{id}"),
+                        Ok(CreativeSlotOutcome::EmptyDrop) => "empty-drop".to_string(),
+                        Err(reason) => format!("rejected:{reason}"),
+                    };
+                    let authority = authoritative.map(|(index, stack)| {
+                        let name = stack.item
+                            .and_then(|id| crate::items::item_registry().name_of(id as usize))
+                            .unwrap_or("air");
+                        format!("slot:{index},item:{name},count:{}", stack.count)
+                    }).unwrap_or_else(|| "slot:none".to_string());
+                    println!(
+                        "[interact] creative_slot player={} mode={} slot={} item={} count={} accepted={} outcome={} authoritative={}",
+                        player_key,
+                        mode.name(),
+                        slot,
+                        item,
+                        count,
+                        result.is_ok(),
+                        outcome,
+                        authority,
+                    );
                 }
                 sync_inventory(conn, &state, player_key).await;
             }
@@ -2000,12 +2063,37 @@ async fn configuration_stage(
                 // ack is coalesced into the next mode tick (vanilla
                 // ServerGamePacketListenerImpl.tick).
                 if let Some(action) = crate::block_interaction::decode_player_action(&payload) {
-                    let effects = {
+                    let (mode, before, after, effects) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        interaction.creative = world.player_vitals(player_key).unwrap_or_default().game_mode
-                            == crate::vitals::GameMode::Creative;
-                        interaction.handle_player_action(&mut world, action.clone())
+                        let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
+                        interaction.creative = mode == crate::vitals::GameMode::Creative;
+                        let before = world.block(action.pos);
+                        let effects = interaction.handle_player_action(&mut world, action.clone());
+                        let after = world.block(action.pos);
+                        (mode, before, after, effects)
                     };
+                    if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
+                        let describe = |id: Option<u32>| id.map_or_else(
+                            || "unloaded".to_string(),
+                            |id| format!("{}#{id}", crate::worldgen::block_name(id)),
+                        );
+                        let outcome = if before != after { "block-state-changed" } else { "no-block-state-change" };
+                        println!(
+                            "[interact] player_action player={} mode={} action={:?} pos={},{},{} direction={} sequence={} before={} after={} outcome={} effects={}",
+                            player_key,
+                            mode.name(),
+                            action.action,
+                            action.pos.0,
+                            action.pos.1,
+                            action.pos.2,
+                            action.direction,
+                            action.sequence,
+                            describe(before),
+                            describe(after),
+                            outcome,
+                            effects.len(),
+                        );
+                    }
                     send_effects(conn, &state, player_key, &effects).await;
                 }
             }
@@ -2018,10 +2106,32 @@ async fn configuration_stage(
                     // E67: a right-click on a chest/hopper opens its menu
                     // (`ChestBlock#useWithoutItem` → `ServerPlayer#openMenu`)
                     // instead of the placement path.
-                    let (opened, mode) = {
+                    let (opened, mode, clicked_before, target, target_before, selected_before) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
                         interaction.creative = mode == crate::vitals::GameMode::Creative;
+                        let clicked_before = world.block(hit.pos);
+                        let (dx, dy, dz) = match hit.direction {
+                            0 => (0, -1, 0),
+                            1 => (0, 1, 0),
+                            2 => (0, 0, -1),
+                            3 => (0, 0, 1),
+                            4 => (-1, 0, 0),
+                            5 => (1, 0, 0),
+                            _ => (0, 0, 0),
+                        };
+                        let replaceable = clicked_before.is_some_and(|id|
+                            id == crate::worldgen::AIR || crate::worldgen::is_fluid(id));
+                        let target = if replaceable {
+                            hit.pos
+                        } else {
+                            (hit.pos.0 + dx, hit.pos.1 + dy, hit.pos.2 + dz)
+                        };
+                        let target_before = world.block(target);
+                        let selected_before = world.inventories.get(&player_key).map(|inv| {
+                            let slot = inv.selected();
+                            (slot, inv.slot(slot))
+                        });
                         let kind = world
                             .block(hit.pos)
                             .map(|id| crate::worldgen::block_name(id))
@@ -2030,7 +2140,7 @@ async fn configuration_stage(
                                 crate::containers::MenuKind::of_block(&bare)
                             });
                         let opened = kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind));
-                        (opened, mode)
+                        (opened, mode, clicked_before, target, target_before, selected_before)
                     };
                     if let Some((container_id, kind)) = opened {
                         let payload = crate::containers::encode_open_screen(container_id, kind);
@@ -2047,11 +2157,64 @@ async fn configuration_stage(
                             sync_anvil_data(conn, &state, player_key).await;
                         }
                     } else {
-                        let effects = {
+                        let (effects, target_after, selected_after) = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             interaction.creative = mode == crate::vitals::GameMode::Creative;
-                            interaction.handle_use_item_on(&mut world, hit)
+                            let effects = interaction.handle_use_item_on(&mut world, hit);
+                            let target_after = world.block(target);
+                            let selected_after = world.inventories.get(&player_key).map(|inv| {
+                                let slot = inv.selected();
+                                (slot, inv.slot(slot))
+                            });
+                            (effects, target_after, selected_after)
                         };
+                        if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
+                            let describe_block = |id: Option<u32>| id.map_or_else(
+                                || "unloaded".to_string(),
+                                |id| format!("{}#{id}", crate::worldgen::block_name(id)),
+                            );
+                            let describe_stack = |selected: Option<(usize, crate::inventory::Stack)>| {
+                                selected.map_or_else(|| "slot:none".to_string(), |(slot, stack)| {
+                                    let item = stack.item
+                                        .and_then(|id| crate::items::item_registry().name_of(id as usize))
+                                        .unwrap_or("air");
+                                    format!("slot:{slot},item:{item},count:{}", stack.count)
+                                })
+                            };
+                            let outcome = if target_before != target_after {
+                                "block-state-changed"
+                            } else if selected_before != selected_after {
+                                "inventory-changed"
+                            } else {
+                                "no-state-change"
+                            };
+                            println!(
+                                "[interact] use_item_on player={} mode={} hand={} face={} hit={},{},{} click={:.3},{:.3},{:.3} inside={} world_border={} sequence={} clicked_before={} target={},{},{} target_before={} target_after={} selected_before={} selected_after={} outcome={} effects={}",
+                                player_key,
+                                mode.name(),
+                                hit.hand,
+                                hit.direction,
+                                hit.pos.0,
+                                hit.pos.1,
+                                hit.pos.2,
+                                hit.click.0,
+                                hit.click.1,
+                                hit.click.2,
+                                hit.inside,
+                                hit.world_border_hit,
+                                hit.sequence,
+                                describe_block(clicked_before),
+                                target.0,
+                                target.1,
+                                target.2,
+                                describe_block(target_before),
+                                describe_block(target_after),
+                                describe_stack(selected_before),
+                                describe_stack(selected_after),
+                                outcome,
+                                effects.len(),
+                            );
+                        }
                         send_effects(conn, &state, player_key, &effects).await;
                     }
                 }
@@ -2282,6 +2445,7 @@ async fn configuration_stage(
                             0.0,
                             crate::death::RELATIVE_NONE,
                         );
+                        e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw=0.00 pitch=0.00 reason=respawn", player_key, teleport_id, crate::death::WORLD_SPAWN.0, crate::death::WORLD_SPAWN.1, crate::death::WORLD_SPAWN.2));
                         let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
                         // E78: 等原版客户端的 SB 0 `accept_teleportation` 回执。
                         pending_teleport = Some(teleport_id);
@@ -2376,7 +2540,7 @@ async fn configuration_stage(
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。
             Ok(Ok(Some((SB_INTERACT, payload)))) if game_entered => {
-                if let Some((entity, _, _, _)) =
+                if let Some((entity, hand, loc, secondary)) =
                     crate::block_interaction::decode_interact(&payload)
                 {
                     let eid = entity.max(0) as u32;
@@ -2423,6 +2587,16 @@ async fn configuration_stage(
                         .unwrap_or("")
                         .to_string();
                     let mob_path = w.mob_path(eid).unwrap_or("").to_string();
+                    if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
+                        let item = held.item
+                            .and_then(|id| crate::items::item_registry().name_of(id as usize))
+                            .unwrap_or("air");
+                        println!(
+                            "[interact] entity_interact player={} target={} mob={} hand={} location={:.3},{:.3},{:.3} secondary={} selected_before={} item_before={} count_before={}",
+                            player_key, eid, mob_path, hand, loc.0, loc.1, loc.2, secondary,
+                            selected, item, held.count,
+                        );
+                    }
                     let player_uuid = w.player_uuids.get(&player_key).copied()
                         .unwrap_or(crypt::offline_player_uuid("Player"));
                     let tick = w.mob_ai.game_time;
@@ -2574,6 +2748,17 @@ async fn configuration_stage(
                                 }
                             }
                         }
+                    }
+                    if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
+                        let after = w.inventories.get(&player_key).map(|inv| inv.slot(selected))
+                            .unwrap_or(crate::inventory::Stack::EMPTY);
+                        let item = after.item
+                            .and_then(|id| crate::items::item_registry().name_of(id as usize))
+                            .unwrap_or("air");
+                        println!(
+                            "[interact] entity_interact_result player={} target={} mob={} selected_after={} item_after={} count_after={}",
+                            player_key, eid, mob_path, selected, item, after.count,
+                        );
                     }
                 }
             }
@@ -3854,6 +4039,7 @@ fn queue_spawn_outcome(
 ) {
     use crate::entity_packets::AddEntityPacket;
     for mob in &outcome.spawned {
+        e153_trace("entity_spawn", format!("entity={} type={} x={:.3} y={:.3} z={:.3}", mob.id, mob.entity_type, mob.x, mob.y, mob.z));
         let mut buf = Vec::new();
         AddEntityPacket {
             id: mob.id,
@@ -4647,6 +4833,7 @@ mod spawn_safety_tests {
         assert!(!is_safe_spawn_column(&world, 0, 0, top, mud));
     }
 }
+
 #[cfg(test)]
 mod chunk_block_entity_tests {
     use super::chunk_block_entity_infos;
@@ -4684,7 +4871,6 @@ mod chunk_block_entity_tests {
         assert!(chunk_block_entity_infos(&world, 0, 0).is_empty());
     }
 }
-
 #[cfg(test)]
 mod e153_player_entity_tests {
     use super::*;
