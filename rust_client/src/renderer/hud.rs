@@ -443,6 +443,7 @@ pub struct HudState {
     pub selected_slot: usize,
     pub health: f32,
     pub max_health: f32,
+    pub armor: f32,
     pub hunger: f32,
     pub max_hunger: f32,
     pub air: f32,
@@ -736,6 +737,7 @@ impl Default for HudState {
             selected_slot: 0,
             health: 20.0,
             max_health: 20.0,
+            armor: 0.0,
             hunger: 20.0,
             max_hunger: 20.0,
             air: 300.0,
@@ -953,6 +955,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
         let left_x = cx - bar_w / 2.0;
         let right_x = cx + bar_w / 2.0 - 10.0 * 20.0;
+        if state.armor > 0.0 {
+            push_bar(&mut out, left_x, bars_y - 11.0, 10, state.armor.min(20.0), 20.0,
+                     [0.72, 0.76, 0.82, 0.95], w, h);
+        }
         push_bar(&mut out, left_x, bars_y, 10, state.health, state.max_health,
                  [0.86, 0.12, 0.16, 0.95], w, h);
         push_bar(&mut out, right_x, bars_y, 10, state.hunger, state.max_hunger,

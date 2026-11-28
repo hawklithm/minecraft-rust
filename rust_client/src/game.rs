@@ -105,6 +105,109 @@ pub struct ExperienceState {
     pub total_experience: i32,
 }
 
+/// Connection-scoped survival values supplied by the authoritative server.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurvivalStatusState {
+    pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub air: i32,
+    pub armor: f32,
+    pub armor_base: f32,
+    pub max_health: f32,
+    pub max_health_base: f32,
+}
+impl Default for SurvivalStatusState {
+    fn default() -> Self { Self { health: 20.0, food: 20, saturation: 5.0, air: 300, armor: 0.0, armor_base: 0.0, max_health: 20.0, max_health_base: 20.0 } }
+}
+
+/// Native 26.3 CB 106: float health, VarInt food, float saturation.
+pub fn decode_set_health(payload: &[u8]) -> Option<(f32, i32, f32)> {
+    if payload.len() < 6 { return None; }
+    let health = f32::from_be_bytes(payload[0..4].try_into().ok()?);
+    let mut c = component_core::Cursor::new(payload, 4);
+    let food = c.varint().ok()? as i32;
+    let saturation = f32::from_be_bytes(payload.get(c.pos..c.pos.checked_add(4)?)?.try_into().ok()?);
+    if c.pos + 4 != payload.len() || !health.is_finite() || !saturation.is_finite() { return None; }
+    Some((health, food, saturation))
+}
+
+/// Native 26.3 CB 101 metadata: entity VarInt, entries (index byte, serializer
+/// VarInt, value), terminated by 0xff. Entity air is metadata index 1, INT serializer 1.
+pub fn decode_local_air_metadata(payload: &[u8], local_entity_id: i32) -> Option<i32> {
+    let mut c = component_core::Cursor::new(payload, 0);
+    if c.varint().ok()? as i32 != local_entity_id { return None; }
+    let mut found = None;
+    loop {
+        let index = *payload.get(c.pos)?; c.pos += 1;
+        if index == 0xff { break; }
+        let serializer = c.varint().ok()?;
+        if index == 0 && serializer == 0 { c.pos += 1; }
+        else if index == 1 && serializer == 1 {
+            found = Some(c.varint().ok()? as i32);
+            // Values after this entry are unrelated metadata and may use
+            // serializers with custom codecs; the target value is complete.
+            return found;
+        } else {
+            return None; // Unknown serializer sizes cannot be skipped safely.
+        }
+    }
+    (c.pos == payload.len()).then_some(found).flatten()
+}
+
+/// Decode native CB 134 snapshots for the player's armor (attribute 1) and
+/// max-health (attribute 23). Holder IDs are from the 26.3 attribute registry.
+pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option<(Option<(f32, f32)>, Option<(f32, f32)>)> {
+    let mut c = component_core::Cursor::new(payload, 0);
+    if c.varint().ok()? as i32 != local_id { return None; }
+    let count = c.varint().ok()?;
+    if count > 128 { return None; }
+    let mut armor = None; let mut max_health = None;
+    for _ in 0..count {
+        let id = c.varint().ok()?;
+        let base = f64::from_be_bytes(payload.get(c.pos..c.pos.checked_add(8)?)?.try_into().ok()?); c.pos += 8;
+        let n = c.varint().ok()?;
+        if n > 256 { return None; }
+        let mut add_values = Vec::new();
+        let mut base_multipliers = Vec::new();
+        let mut total_multipliers = Vec::new();
+        for _ in 0..n {
+            let len = c.varint().ok()? as usize;
+            c.pos = c.pos.checked_add(len)?;
+            let amount = f64::from_be_bytes(payload.get(c.pos..c.pos.checked_add(8)?)?.try_into().ok()?); c.pos += 8;
+            match c.varint().ok()? {
+                0 => add_values.push(amount),
+                1 => base_multipliers.push(amount),
+                2 => total_multipliers.push(amount),
+                _ => return None,
+            }
+        }
+        // AttributeInstance.calculateValue: ADD_VALUE changes the base first;
+        // ADD_MULTIPLIED_BASE multiplies that post-add value; TOTAL multiplies
+        // the current value sequentially. RangedAttribute then sanitizes.
+        let mut value = base;
+        for amount in add_values { value += amount; }
+        let post_add = value;
+        for amount in base_multipliers { value += post_add * amount; }
+        for amount in total_multipliers { value *= 1.0 + amount; }
+        if id == 1 {
+            armor = Some((sanitize_native_attribute(base, 0.0, 30.0) as f32, sanitize_native_attribute(value, 0.0, 30.0) as f32));
+        }
+        if id == 23 {
+            max_health = Some((sanitize_native_attribute(base, 1.0, 1024.0) as f32, sanitize_native_attribute(value, 1.0, 1024.0) as f32));
+        }
+    }
+    (c.pos == payload.len()).then_some((armor, max_health))
+}
+
+fn sanitize_native_attribute(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_nan() { min } else { value.clamp(min, max) }
+}
+
+/// Respawn packet's trailing byte is `dataToKeep`; native mask bits are
+/// KEEP_ATTRIBUTE_MODIFIERS=1 and KEEP_ENTITY_DATA=2.
+pub fn decode_respawn_data_to_keep(payload: &[u8]) -> Option<u8> { payload.last().copied() }
+
 /// Decode the 26.3 `ClientboundSetExperiencePacket` body (packet ID removed).
 /// Native wire order is `[f32 progress][VarInt level][VarInt total XP]`.
 pub fn decode_set_experience(payload: &[u8]) -> Option<ExperienceState> {
@@ -129,6 +232,7 @@ pub struct NetState {
     pending_player_position: Option<crate::client::PlayerPosition>,
     connection_generation: Option<u64>,
     experience: Option<ExperienceState>,
+    survival_status: SurvivalStatusState,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -190,6 +294,7 @@ impl Default for NetState {
             pending_player_position: None,
             connection_generation: None,
             experience: None,
+            survival_status: SurvivalStatusState::default(),
         }
     }
 }
@@ -198,6 +303,7 @@ impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
         self.experience = None;
+        self.survival_status = SurvivalStatusState::default();
     }
 
     fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
@@ -210,12 +316,48 @@ impl NetState {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
             self.experience = None;
+            self.survival_status = SurvivalStatusState::default();
         }
     }
 
     /// Latest authoritative experience packet for the active connection.
     pub fn experience(&self) -> Option<ExperienceState> {
         self.experience
+    }
+
+    pub fn survival_status(&self) -> SurvivalStatusState { self.survival_status }
+    fn update_survival_status(&mut self, generation: u64, status: SurvivalStatusState) {
+        if self.connection_generation == Some(generation) { self.survival_status = status; }
+    }
+    fn update_health_packet(&mut self, generation: u64, payload: &[u8]) {
+        if self.connection_generation != Some(generation) { return; }
+        if let Some((health, food, saturation)) = decode_set_health(payload) {
+            self.survival_status.health = health;
+            self.survival_status.food = food;
+            self.survival_status.saturation = saturation;
+        }
+    }
+    fn update_air(&mut self, generation: u64, air: i32) {
+        if self.connection_generation == Some(generation) { self.survival_status.air = air; }
+    }
+    fn apply_respawn_data_to_keep(&mut self, generation: u64, flags: u8) {
+        if self.connection_generation != Some(generation) { return; }
+        // ClientPacketListener.handleRespawn copies non-default entity metadata
+        // for bit 2 and all attribute values for bit 1. Food/saturation and XP
+        // are not copied there, so they reset with the newly constructed player.
+        if flags & 0x02 == 0 {
+            self.survival_status.health = 20.0;
+            self.survival_status.air = 300;
+        }
+        self.survival_status.food = 20;
+        self.survival_status.saturation = 5.0;
+        if flags & 0x01 == 0 {
+            // Native assignBaseValues copies the prior base while omitting its
+            // modifiers. Keep both facts so HUD values fall back to that base.
+            self.survival_status.armor = self.survival_status.armor_base;
+            self.survival_status.max_health = self.survival_status.max_health_base;
+        }
+        self.experience = None;
     }
 
     /// The latest published snapshot, if any.
@@ -598,6 +740,7 @@ fn spawn_net_thread_inner(
     if let Ok(mut state) = net.lock() {
         state.begin_connection_generation(generation);
     }
+    let local_player_entity_id = live.local_player_entity_id();
     inventory.lock().unwrap().registry_context=live.registry_context();
     std::thread::spawn(move || {
         struct NetThreadExit {
@@ -718,6 +861,33 @@ fn spawn_net_thread_inner(
                             CB_SET_EXPERIENCE => {
                                 if let Some(experience) = decode_set_experience(&payload) {
                                     net.lock().unwrap().update_experience(generation, experience);
+                                }
+                            }
+                            CB_SET_HEALTH => net.lock().unwrap().update_health_packet(generation, &payload),
+                            CB_SET_ENTITY_DATA => {
+                                if let Some(entity_id) = local_player_entity_id {
+                                    if let Some(air) = decode_local_air_metadata(&payload, entity_id) {
+                                        net.lock().unwrap().update_air(generation, air);
+                                    }
+                                }
+                            }
+                            CB_UPDATE_ATTRIBUTES => {
+                                if let Some(entity_id) = local_player_entity_id {
+                                    if let Some((armor, max_health)) = decode_local_survival_attributes(&payload, entity_id) {
+                                        if let Ok(mut net) = net.lock() {
+                                            let mut status = net.survival_status();
+                                            if let Some((base, value)) = armor { status.armor_base = base; status.armor = value; }
+                                            if let Some((base, value)) = max_health { status.max_health_base = base; status.max_health = value; }
+                                            net.update_survival_status(generation, status);
+                                        }
+                                    }
+                                }
+                            }
+                            CB_RESPAWN => {
+                                if let Some(flags) = decode_respawn_data_to_keep(&payload) {
+                                    if let Ok(mut state) = net.lock() {
+                                        state.apply_respawn_data_to_keep(generation, flags);
+                                    }
                                 }
                             }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
@@ -1275,5 +1445,93 @@ mod experience_state_tests {
         assert_eq!(state.experience(), Some(second), "old connection cleanup cannot clear new XP");
         state.clear_connection_generation(4);
         assert_eq!(state.experience(), None, "disconnect clears authoritative XP");
+    }
+
+    #[test]
+    fn native_survival_packets_decode_health_air_and_local_attributes() {
+        let mut health = 18.5f32.to_be_bytes().to_vec();
+        health.push(17); // food VarInt
+        health.extend_from_slice(&3.25f32.to_be_bytes());
+        assert_eq!(decode_set_health(&health), Some((18.5, 17, 3.25)));
+        assert_eq!(decode_set_health(&health[..8]), None);
+
+        // CB 101: entity 42, shared flags (index 0/BYTE), air (index 1/INT), terminator.
+        assert_eq!(decode_local_air_metadata(&[42, 0, 0, 0, 1, 1, 240, 1, 0xff], 42), Some(240));
+        assert_eq!(decode_local_air_metadata(&[42, 1, 1, 0xec, 0xff, 0xff, 0xff, 0x0f, 0xff], 42), Some(-20));
+        assert_eq!(decode_local_air_metadata(&[41, 1, 0xff], 42), None);
+        assert_eq!(decode_respawn_data_to_keep(&[0, 0, 3]), Some(3));
+
+        // CB 134: entity 42; armor id 1 / max_health id 23, both no modifiers.
+        let mut attrs = vec![42, 2, 1];
+        attrs.extend_from_slice(&5.0f64.to_be_bytes()); attrs.push(0);
+        attrs.push(23); attrs.extend_from_slice(&40.0f64.to_be_bytes()); attrs.push(0);
+        assert_eq!(decode_local_survival_attributes(&attrs, 42), Some((Some((5.0, 5.0)), Some((40.0, 40.0)))));
+        assert_eq!(decode_local_survival_attributes(&attrs, 41), None);
+
+        // Native operation order: (5 + 2), then add 50% of the post-add
+        // value, then multiply by (1 + 10%) = 11.55.
+        let mut modified = vec![42, 1, 1]; // entity, one attribute, armor
+        modified.extend_from_slice(&5.0f64.to_be_bytes());
+        modified.push(3);
+        for (amount, op) in [(2.0f64, 0u8), (0.5, 1), (0.1, 2)] {
+            modified.push(1); modified.push(b'x'); // packed modifier identifier
+            modified.extend_from_slice(&amount.to_be_bytes());
+            modified.push(op);
+        }
+        let (armor, max_health) = decode_local_survival_attributes(&modified, 42).unwrap();
+        let (base, effective) = armor.unwrap();
+        assert_eq!(base, 5.0);
+        assert!((effective - 11.55).abs() < 0.0001);
+        assert_eq!(max_health, None);
+
+        // Native RangedAttribute limits: armor [0,30], max_health [1,1024].
+        let mut extreme = vec![42, 2, 1];
+        extreme.extend_from_slice(&1000.0f64.to_be_bytes()); extreme.push(0);
+        extreme.push(23); extreme.extend_from_slice(&0.0f64.to_be_bytes()); extreme.push(0);
+        let (armor, max_health) = decode_local_survival_attributes(&extreme, 42).unwrap();
+        assert_eq!(armor, Some((30.0, 30.0)));
+        assert_eq!(max_health, Some((1.0, 1.0)));
+    }
+
+    #[test]
+    fn survival_status_is_connection_scoped_and_clears_on_respawn_disconnect() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(5);
+        state.update_health_packet(5, &[0x41, 0xa0, 0, 0, 20, 0x40, 0xa0, 0, 0]);
+        assert_eq!(state.survival_status().health, 20.0);
+        state.begin_connection_generation(6);
+        assert_eq!(state.survival_status(), SurvivalStatusState::default());
+        state.update_air(5, 0);
+        assert_eq!(state.survival_status().air, 300, "stale generation is ignored");
+        state.update_air(6, 0);
+        assert_eq!(state.survival_status().air, 0);
+        state.update_air(6, -20);
+        assert_eq!(state.survival_status().air, -20, "negative native drowning counter is retained");
+        state.clear_connection_generation(5);
+        assert_eq!(state.survival_status().air, -20, "old cleanup cannot clear current generation");
+        state.survival_status.armor = 11.55; // base 5 plus 3 native modifiers
+        state.survival_status.armor_base = 5.0;
+        state.survival_status.max_health = 40.0;
+        state.survival_status.max_health_base = 20.0;
+        state.survival_status.health = 6.5;
+        state.survival_status.food = 8;
+        state.survival_status.saturation = 1.0;
+        state.update_experience(6, ExperienceState { progress: 0.5, level: 2, total_experience: 12 });
+        state.apply_respawn_data_to_keep(6, 0x03);
+        assert_eq!(state.survival_status().air, -20);
+        assert_eq!(state.survival_status().health, 6.5);
+        assert!((state.survival_status().armor - 11.55).abs() < 0.0001);
+        assert_eq!(state.survival_status().max_health, 40.0);
+        assert_eq!(state.survival_status().food, 20);
+        assert_eq!(state.experience(), None);
+        state.apply_respawn_data_to_keep(6, 0);
+        assert_eq!(state.survival_status().armor, 5.0, "assignBaseValues keeps base but removes modifiers");
+        assert_eq!(state.survival_status().max_health, 20.0, "effective max health falls back to retained base");
+        assert_eq!(state.survival_status().armor_base, 5.0);
+        assert_eq!(state.survival_status().max_health_base, 20.0);
+        assert_eq!(state.survival_status().health, 20.0);
+        assert_eq!(state.survival_status().air, 300);
+        state.clear_connection_generation(6);
+        assert_eq!(state.survival_status(), SurvivalStatusState::default());
     }
 }

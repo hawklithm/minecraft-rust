@@ -2695,7 +2695,8 @@ impl PlayApp {
     /// E68: copy the shared inventory state into the HUD snapshot.
     /// Called before `self.state.as_mut()` so the borrows stay disjoint.
     fn sync_inventory_hud(&mut self) {
-        let experience = self.session.net_state().lock().ok().and_then(|net| net.experience());
+        let (experience, status) = self.session.net_state().lock().map(|net| (net.experience(), net.survival_status()))
+            .unwrap_or((None, crate::game::SurvivalStatusState::default()));
         let (hotbar, selected, panel, registry_context, server_container_id) = {
             let inv = match self.session.inventory.lock() {
                 Ok(inv) => inv,
@@ -2734,6 +2735,14 @@ impl PlayApp {
         self.last_server_container_id = server_container_id;
         self.hud.hotbar = hotbar;
         self.hud.experience = experience;
+        self.hud.health = status.health;
+        self.hud.max_health = status.max_health.max(1.0);
+        self.hud.armor = status.armor;
+        self.hud.hunger = status.food.clamp(0, 20) as f32;
+        self.hud.max_hunger = 20.0;
+        self.hud.air = status.air as f32;
+        self.hud.max_air = 300.0;
+        self.hud.show_survival_stats = self.session.shows_survival_hud();
         self.hud.registry_context = registry_context;
         self.hud.selected_slot = selected;
         self.session.selected_slot = selected;

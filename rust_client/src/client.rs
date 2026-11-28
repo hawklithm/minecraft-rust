@@ -41,6 +41,8 @@ pub struct ClientResult {
     pub compression_threshold: Option<i32>,
     pub login_uuid: Option<String>,
     pub login_name: Option<String>,
+    /// Entity ID from the native login packet, used to scope player metadata.
+    pub local_player_entity_id: Option<i32>,
     pub configuration_packets: Vec<u32>,
     pub registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
     pub configuration_error: Option<String>,
@@ -740,6 +742,7 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
         match id {
             CB_LOGIN => {
                 login_id = CB_LOGIN;
+                r.local_player_entity_id = payload.get(..4).map(|b| i32::from_be_bytes(b.try_into().unwrap()));
                 r.game_mode = decode_login_game_mode(&payload);
             }
             CB_GAME_EVENT => {
@@ -860,6 +863,7 @@ pub struct LiveClient {
     conn: Conn,
     player_position: Option<PlayerPosition>,
     registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
+    local_player_entity_id: Option<i32>,
 }
 
 impl LiveClient {
@@ -867,10 +871,12 @@ impl LiveClient {
         let (r, conn) = establish(host, port, name, online).await;
         let player_position = r.player_position;
         let registry_context=r.registry_context.clone();
-        (r, conn.map(|conn| LiveClient { conn, player_position,registry_context }))
+        let local_player_entity_id = r.local_player_entity_id;
+        (r, conn.map(|conn| LiveClient { conn, player_position,registry_context,local_player_entity_id }))
     }
 
     pub fn registry_context(&self)->std::sync::Arc<component_core::registry_context::RegistryContext>{self.registry_context.clone()}
+    pub fn local_player_entity_id(&self) -> Option<i32> { self.local_player_entity_id }
 
     /// SB 27 `move_player_pos_rot`:
     /// `[double x][double y][double z][float yRot][float xRot][byte flags]`,
@@ -1140,6 +1146,7 @@ mod tests {
             conn: live_conn(stream),
             player_position: None,
             registry_context: std::sync::Arc::default(),
+            local_player_entity_id: None,
         };
         let idle = live.poll_game_events_with_status(Duration::from_millis(5)).await;
         assert!(idle.events.is_empty());
@@ -1167,6 +1174,7 @@ mod tests {
             conn: live_conn(stream),
             player_position: None,
             registry_context: std::sync::Arc::default(),
+            local_player_entity_id: None,
         };
         let session = crate::game::GameSession::new(
             crate::world::World::new(),
@@ -1216,6 +1224,7 @@ mod tests {
                 conn: live_conn(stream),
                 player_position: None,
                 registry_context: std::sync::Arc::default(),
+                local_player_entity_id: None,
             };
             let session = crate::game::GameSession::new(
                 crate::world::World::new(),
@@ -1286,6 +1295,7 @@ mod tests {
         server.stream.shutdown().await.unwrap();
         let mut client = LiveClient {
             conn, player_position: None, registry_context: std::sync::Arc::default(),
+            local_player_entity_id: None,
         };
         let events = client.poll_game_events(Duration::from_millis(20)).await;
         assert_eq!(events.len(), 3);
