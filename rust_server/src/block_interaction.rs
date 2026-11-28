@@ -1760,6 +1760,29 @@ impl BlockWorld {
         }
     }
 
+    fn play_consumable_sound(&mut self, key: u64, holder: &component_core::SoundEventHolder) {
+        let Some(position) = self.players.get(&key).copied() else { return };
+        // Native calls Level.playSound(null, entity.blockPosition(), ...): use
+        // the block center and do not exclude the consuming player.
+        let block = (position.0.floor() as i32, position.1.floor() as i32, position.2.floor() as i32);
+        let sound_position = (block.0 as f64 + 0.5, block.1 as f64 + 0.5, block.2 as f64 + 0.5);
+        let seed = self.sound_seed_generator.next_long();
+        let Some((payload, range)) = crate::game_packets_extra::encode_consumable_sound_holder(
+            holder, &self.component_context, 7, sound_position, 1.0, 1.0, seed,
+        ) else { return };
+        let range_squared = range * range;
+        let recipients: Vec<u64> = self.broadcast_cursors.keys().copied().filter(|viewer| {
+            let Some(listener_pos) = self.players.get(viewer) else { return false };
+            let dx = sound_position.0 - listener_pos.0;
+            let dy = sound_position.1 - listener_pos.1;
+            let dz = sound_position.2 - listener_pos.2;
+            dx * dx + dy * dy + dz * dz < range_squared
+        }).collect();
+        for viewer in recipients {
+            self.send_to(viewer, crate::game_packets_data::CB_SOUND, payload.clone());
+        }
+    }
+
     fn apply_consumable_effects(&mut self, key: u64, stack: &crate::inventory::Stack) {
         let Some(component_core::Value::Consumable(consumable)) = stack.effective_value(component_core::component_ids::CONSUMABLE) else { return };
         // Native Consumable invokes its typed listeners before generic
@@ -1785,8 +1808,8 @@ impl BlockWorld {
                     }
                 }
                 component_core::ConsumeEffect::RemoveEffects(component_core::MobEffectHolderSet::Tag(_))
-                | component_core::ConsumeEffect::PlaySound(_)
                 | component_core::ConsumeEffect::TeleportRandomly { .. } => {}
+                component_core::ConsumeEffect::PlaySound(sound) => self.play_consumable_sound(key, sound),
             }
         }
     }
@@ -11945,6 +11968,69 @@ mod tests {
     /// E361: `use_item` is a timed action.  `startUsingItem` sets the stack's own
     /// `getUseDuration`, each world tick decrements, and eating happens only at
     /// zero.  Releasing early consumes nothing.
+    #[test]
+    fn consumable_play_sound_broadcasts_at_block_center_to_audible_players_including_source() {
+        let mut world = BlockWorld::new(3610);
+        for key in 1..=4 {
+            world.register_broadcast_listener(key);
+        }
+        world.set_player_pos(1, (0.2, 64.2, 0.2));
+        world.set_player_pos(2, (4.49, 64.5, 0.5)); // 3.99 blocks from block center
+        world.set_player_pos(3, (4.5, 64.5, 0.5)); // exactly the fixed range
+        // Listener 4 is active but has no world position, so it cannot receive a
+        // distance-limited sound.
+        world.sound_seed_generator = crate::sound_particle::SoundSeedGenerator::from_seed(0);
+
+        let holder = component_core::SoundEventHolder::Direct(component_core::SoundEventData {
+            location: "minecraft:test.consume".into(),
+            fixed_range_bits: Some(4.0f32.to_bits()),
+        });
+        let mut consumable = component_core::Consumable::food_default();
+        consumable.on_consume_effects.push(component_core::ConsumeEffect::PlaySound(holder.clone()));
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::CONSUMABLE, component_core::Value::Consumable(consumable));
+        let item = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let stack = crate::inventory::Stack::with_patch(item, 1, patch);
+        world.join_inventory(1).set_slot(0, stack.clone());
+        assert!(world.complete_consumable_use(1, 0, 0, stack));
+        assert!(world.inventories[&1].slot(0).is_empty(), "the sound was dispatched by a real completed use");
+
+        let mut expected_seed = crate::sound_particle::SoundSeedGenerator::from_seed(0);
+        let (expected, range) = crate::game_packets_extra::encode_consumable_sound_holder(
+            &holder, &world.component_context, 7, (0.5, 64.5, 0.5), 1.0, 1.0,
+            expected_seed.next_long(),
+        ).unwrap();
+        assert_eq!(range, 4.0);
+        assert_eq!(world.take_broadcast(1), vec![(crate::game_packets_data::CB_SOUND, expected.clone())]);
+        assert_eq!(world.take_broadcast(2), vec![(crate::game_packets_data::CB_SOUND, expected.clone())]);
+        assert!(world.take_broadcast(3).is_empty(), "Native range boundary is exclusive");
+        assert!(world.take_broadcast(4).is_empty(), "unknown listener positions are not guessed");
+        assert_eq!(world.sound_seed_generator.next_long(), expected_seed.next_long(),
+            "one world sound seed is consumed per PlaySound effect");
+
+        let mut off = 0;
+        assert_eq!(crate::protocol::read_varint(&expected, &mut off), 0, "direct holder marker");
+        let id_len = crate::protocol::read_varint(&expected, &mut off) as usize;
+        assert_eq!(&expected[off..off + id_len], b"minecraft:test.consume");
+        off += id_len;
+        assert_eq!(expected[off], 1, "direct holder has fixed range");
+        off += 1;
+        assert_eq!(f32::from_be_bytes(expected[off..off + 4].try_into().unwrap()), 4.0);
+        off += 4;
+        assert_eq!(crate::protocol::read_varint(&expected, &mut off), 7, "PLAYERS source");
+        for fixed in [4, 516, 4] {
+            assert_eq!(i32::from_be_bytes(expected[off..off + 4].try_into().unwrap()), fixed);
+            off += 4;
+        }
+        assert_eq!(f32::from_be_bytes(expected[off..off + 4].try_into().unwrap()), 1.0);
+        off += 4;
+        assert_eq!(f32::from_be_bytes(expected[off..off + 4].try_into().unwrap()), 1.0);
+        off += 4;
+        assert_eq!(i64::from_be_bytes(expected[off..off + 8].try_into().unwrap()), -4_962_768_465_676_381_896);
+        off += 8;
+        assert_eq!(off, expected.len());
+    }
+
     #[test]
     fn e361_use_item_completes_only_after_the_stack_duration() {
         use component_core::component_ids::{CONSUMABLE, FOOD};

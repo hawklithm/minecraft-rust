@@ -206,6 +206,66 @@ pub fn encode_sound(
     out
 }
 
+/// Encode a consumable PlaySound holder and return its Native broadcast range.
+/// Holder references use registry ID + 1; direct values use the holder codec's
+/// zero marker, identifier, and optional fixed range.
+pub fn encode_consumable_sound_holder(
+    holder: &component_core::SoundEventHolder,
+    registry: &component_core::registry_context::RegistryContext,
+    source: u32,
+    pos: (f64, f64, f64),
+    volume: f32,
+    pitch: f32,
+    seed: i64,
+) -> Option<(Vec<u8>, f64)> {
+    let (holder_bytes, fixed_range) = match holder {
+        component_core::SoundEventHolder::Reference(id) => {
+            registry.name_by_registry("minecraft:sound_event", *id)?;
+            let fixed_range = registry.entries("minecraft:sound_event")
+                .and_then(|entries| entries.get(*id as usize))
+                .and_then(|entry| entry.data.as_deref())
+                .and_then(|tag| match tag {
+                    component_core::Tag::Compound(fields) => fields.get(&"range".encode_utf16().collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .and_then(|tag| match tag {
+                    component_core::Tag::Float(bits) => Some(f32::from_bits(*bits)),
+                    component_core::Tag::Double(bits) => Some(f64::from_bits(*bits) as f32),
+                    _ => None,
+                });
+            let mut out = Vec::new();
+            p::write_varint(&mut out, id.checked_add(1)?);
+            (out, fixed_range)
+        }
+        component_core::SoundEventHolder::Direct(sound) => {
+            let mut out = Vec::new();
+            p::write_varint(&mut out, 0);
+            write_identifier(&mut out, &sound.location);
+            match sound.fixed_range_bits {
+                Some(bits) => {
+                    out.push(1);
+                    out.extend_from_slice(&bits.to_be_bytes());
+                }
+                None => out.push(0),
+            }
+            (out, sound.fixed_range_bits.map(f32::from_bits))
+        }
+    };
+    let mut out = holder_bytes;
+    p::write_varint(&mut out, source);
+    for coordinate in [pos.0, pos.1, pos.2] {
+        out.extend_from_slice(&((coordinate * 8.0) as i32).to_be_bytes());
+    }
+    out.extend_from_slice(&volume.to_be_bytes());
+    out.extend_from_slice(&pitch.to_be_bytes());
+    out.extend_from_slice(&seed.to_be_bytes());
+    // Native SoundEvent#getRange uses a fixed range verbatim when present;
+    // only variable-range events scale the default radius for volume > 1.
+    let range = fixed_range.map(f64::from)
+        .unwrap_or(if volume > 1.0 { 16.0 * f64::from(volume) } else { 16.0 });
+    Some((out, range))
+}
+
 /// CB 118 `sound_entity` (from `ClientboundSoundEntityPacket.write`):
 /// `[holder SoundEvent][varint source][varint entityId][f32 volume][f32 pitch]
 ///  [i64 seed]` — same as CB 119 but positioned by an entity id.
@@ -2282,6 +2342,31 @@ mod tests {
         assert_eq!(c.i32(), -12);
         assert_eq!(c.i32(), -512);
         assert_eq!(c.i32(), 0);
+    }
+
+    #[test]
+    fn consumable_sound_reference_uses_dynamic_registry_id_plus_one() {
+        let registry = component_core::registry_context::RegistryContext::default();
+        let holder = component_core::SoundEventHolder::Reference(702);
+        let (out, range) = encode_consumable_sound_holder(
+            &holder, &registry, 7, (0.5, 64.5, 0.5), 1.0, 1.0, 42,
+        ).unwrap();
+        let mut c = Cursor { buf: &out, off: 0 };
+        assert_eq!(c.varint(), 703);
+        assert_eq!(c.varint(), 7);
+        assert_eq!((c.i32(), c.i32(), c.i32()), (4, 516, 4));
+        assert_eq!((c.f32(), c.f32(), c.i64()), (1.0, 1.0, 42));
+        assert_eq!(c.off, out.len());
+        assert_eq!(range, 16.0);
+
+        let fixed = component_core::SoundEventHolder::Direct(component_core::SoundEventData {
+            location: "minecraft:test.fixed".into(),
+            fixed_range_bits: Some(4.0f32.to_bits()),
+        });
+        let (_, fixed_range) = encode_consumable_sound_holder(
+            &fixed, &registry, 7, (0.5, 64.5, 0.5), 2.0, 1.0, 43,
+        ).unwrap();
+        assert_eq!(fixed_range, 4.0, "fixed SoundEvent ranges do not scale with volume");
     }
 
     #[test]
