@@ -1040,10 +1040,6 @@ async fn configuration_stage(
     // E73: the vitals this connection has already been told about (`None` until
     // the first sync, so a returning player's restored state is pushed).
     let mut last_sent_vitals: Option<crate::vitals::Vitals> = None;
-    // E75: CB 68 `player_position` 的递增 teleport id。
-    let mut teleport_id: u32 = 0;
-    // E78: 已发出、还在等 SB 0 回执的 teleport id。
-    let mut pending_teleport: Option<u32> = None;
     // E76: 每 20 tick（1 s）发一次空 map 的 set_time（原版 `tickCount % 20`）。
     let mut last_time_sync = std::time::Instant::now();
     // E108: wall-clock timer for keep-alive. `game_time` is not usable as a
@@ -1052,6 +1048,9 @@ async fn configuration_stage(
     let mut last_keep_alive = std::time::Instant::now();
     // E141: CB 30 `debug_sample`（TICK_TIME）的 1 s 采样计时。
     let mut last_debug_sample = std::time::Instant::now();
+    // Native listener state is connection-local and starts with its 60-tick
+    // client-load timeout even though the protocol phase is already PLAY.
+    let mut movement_session = crate::session::MovementSessionState::new();
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -1061,6 +1060,7 @@ async fn configuration_stage(
             // 20 TPS tick clock.
             if last_ka.elapsed().as_millis() >= 50 {
                 last_ka = std::time::Instant::now();
+                movement_session.tick();
                 // E150: 补发进入视图的既有实体要在本 tick 的实体/掉落物更新之前处理，
                 // 让重入时序稳定；精确 chunk watcher 由上一轮 chunk 同步发布。
                 {
@@ -1395,6 +1395,7 @@ async fn configuration_stage(
                     // E75: `ServerPlayer#die` —— 死亡动画(CB 32) + 死亡消息(CB 111)
                     // + 整包掉落（CB 2 逐条）。重生等客户端发 SB 12。
                     if event.outcome.died {
+                        movement_session.mark_client_unloaded_after_death();
                         let payload = crate::death::encode_entity_event(
                             event.entity_id,
                             crate::death::ENTITY_EVENT_DEATH,
@@ -1819,18 +1820,26 @@ async fn configuration_stage(
                         .await?;
                     return Ok(());
                 };
-                teleport_id += 1;
+                // Match Native teleport ordering: resolve the authoritative
+                // player pose before queuing the position packet/ack target.
+                let spawn_vec = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
+                sim_player = Some(crate::simulation::SimPlayer::new(spawn_vec));
+                {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.set_player_pos(player_key, spawn_pos);
+                    world.set_player_rot(player_key, spawn_rot.0, spawn_rot.1);
+                }
+                let pending = movement_session.begin_teleport(spawn_pos, spawn_rot.0, spawn_rot.1);
                 let payload = crate::death::encode_player_position(
-                    teleport_id,
+                    pending.teleport_id,
                     spawn_pos,
                     (0.0, 0.0, 0.0),
                     spawn_rot.0,
                     spawn_rot.1,
                     crate::death::RELATIVE_NONE,
                 );
-                e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw={:.2} pitch={:.2} reason=spawn", player_key, teleport_id, spawn_pos.0, spawn_pos.1, spawn_pos.2, spawn_rot.0, spawn_rot.1));
+                e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw={:.2} pitch={:.2} reason=spawn", player_key, pending.teleport_id, spawn_pos.0, spawn_pos.1, spawn_pos.2, spawn_rot.0, spawn_rot.1));
                 let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
-                pending_teleport = Some(teleport_id);
                 // E399 (T2): `PlayerList#sendLevelInfo` also emits
                 // `game_event` (CB 39) with `LEVEL_CHUNKS_LOAD_START` (event 13,
                 // param 0). The real 26.3 client only leaves its
@@ -1847,14 +1856,14 @@ async fn configuration_stage(
                     )
                     .await;
                 let _ = spawn_rot;
-                // Seed the player's movement validator from the initial placement.
-                let pos = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
-                sim_player = Some(crate::simulation::SimPlayer::new(pos.clone()));
-                // S3 (E57): the natural-spawn rules measure against the
-                // player position (24-block exclusion, despawn distance).
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.set_player_pos(player_key, (pos.x, pos.y, pos.z));
+                // Replay the active status snapshot for the re-entering player.
+                // The regular tracker excludes the local player by design.
+                let own_effects = {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.active_effect_packets(player_entity_id)
+                };
+                for (packet_id, packet) in own_effects {
+                    let _ = conn.write_packet_plain(packet_id, &packet).await;
                 }
                 // E139: `server_data` (MOTD; 26.3 dropped the secure-chat flag).
                 let motd = state.motd();
@@ -1902,6 +1911,50 @@ async fn configuration_stage(
                         break;
                     }
                 };
+                if report.position.is_some() && !movement_session.receive_position() {
+                    let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                        "multiplayer.disconnect.invalid_player_movement",
+                    );
+                    let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
+                    break;
+                }
+                // `game_entered` only identifies the packet phase. Native also
+                // waits for the per-listener 60-tick client-load timer or the
+                // explicit SB_PLAYER_LOADED signal.
+                if !movement_session.has_client_loaded() {
+                    continue;
+                }
+                let current_rotation = {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.player_rot.get(&player_key).copied().unwrap_or((0.0, 0.0))
+                };
+                if let Some(resend) = movement_session.update_awaiting_teleport(
+                    current_rotation.0,
+                    current_rotation.1,
+                ) {
+                    if let Some(resend) = resend {
+                        let payload = crate::death::encode_player_position(
+                            resend.teleport_id,
+                            resend.target,
+                            (0.0, 0.0, 0.0),
+                            resend.yaw,
+                            resend.pitch,
+                            crate::death::RELATIVE_NONE,
+                        );
+                        let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
+                    }
+                    // Native still applies the incoming yaw/pitch while a
+                    // position teleport is pending, but never its position.
+                    if let Some((yaw, pitch)) = report.rotation {
+                        let yaw = crate::movement_packets::wrap_native_rotation(yaw);
+                        let pitch = crate::movement_packets::wrap_native_rotation(pitch);
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .set_player_rot(player_key, yaw, pitch);
+                    }
+                    // Native updateAwaitingTeleport suppresses ordinary move
+                    // admission while a current position id remains pending.
+                    continue;
+                }
                 let pos = report.position.map(crate::movement_packets::clamp_native_player_position);
                 let on_ground = report.on_ground;
                 let rot = report.rotation.map(|(yaw, pitch)| (
@@ -2456,19 +2509,26 @@ async fn configuration_stage(
                             crate::death::KEEP_NOTHING,
                         );
                         let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
-                        teleport_id += 1;
+                        movement_session.restart_client_load_timer_after_respawn();
+                        let target = crate::death::WORLD_SPAWN;
+                        let pending = movement_session.begin_teleport(target, 0.0, 0.0);
+                        let respawn_vec = Vec3::new(target.0, target.1, target.2);
+                        sim_player = Some(crate::simulation::SimPlayer::new(respawn_vec));
+                        {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.set_player_pos(player_key, target);
+                            world.set_player_rot(player_key, 0.0, 0.0);
+                        }
                         let payload = crate::death::encode_player_position(
-                            teleport_id,
-                            crate::death::WORLD_SPAWN,
+                            pending.teleport_id,
+                            target,
                             (0.0, 0.0, 0.0),
                             0.0,
                             0.0,
                             crate::death::RELATIVE_NONE,
                         );
-                        e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw=0.00 pitch=0.00 reason=respawn", player_key, teleport_id, crate::death::WORLD_SPAWN.0, crate::death::WORLD_SPAWN.1, crate::death::WORLD_SPAWN.2));
+                        e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw=0.00 pitch=0.00 reason=respawn", player_key, pending.teleport_id, target.0, target.1, target.2));
                         let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
-                        // E78: 等原版客户端的 SB 0 `accept_teleportation` 回执。
-                        pending_teleport = Some(teleport_id);
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
@@ -2480,15 +2540,33 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_ACCEPT_TELEPORTATION, payload)))) if game_entered => {
                 // `accept_teleportation` = [varint id][f64×3][f32×2]（26.3）
                 if let Some(ack) = crate::session::decode_accept_teleportation(&payload) {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.session_counters.teleport_acks += 1;
-                    w.session_counters.last_teleport_ack = ack.teleport_id as i32;
-                    // 只接受与我们最近一次 CB 68 匹配的回执，并用客户端确认的
-                    // 位姿作为服务端权威位置（vanilla 的 `handleAcceptTeleportation`）。
-                    if pending_teleport == Some(ack.teleport_id) {
-                        pending_teleport = None;
-                        w.set_player_pos(player_key, ack.pos);
-                        w.set_player_rot(player_key, ack.yaw, ack.pitch);
+                    {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.session_counters.teleport_acks += 1;
+                        w.session_counters.last_teleport_ack = ack.teleport_id as i32;
+                    }
+                    match movement_session.acknowledge(ack) {
+                        crate::session::TeleportAckResult::Stale => {}
+                        crate::session::TeleportAckResult::Invalid => {
+                            let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                                "multiplayer.disconnect.invalid_player_movement",
+                            );
+                            let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
+                            break;
+                        }
+                        crate::session::TeleportAckResult::Accepted(pending) => {
+                            // shortcut: keep the saved target until ack-reported
+                            // movement can use the full Native admission solver.
+                            let target = crate::movement_packets::clamp_native_player_position(
+                                Vec3::new(pending.target.0, pending.target.1, pending.target.2),
+                            );
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.set_player_pos(player_key, (target.x, target.y, target.z));
+                            // The player may have turned during the wait. Native
+                            // snaps position to the saved target but keeps its
+                            // current rotation before ack movement admission.
+                            sim_player = Some(crate::simulation::SimPlayer::new(target));
+                        }
                     }
                 }
             }
@@ -2500,8 +2578,10 @@ async fn configuration_stage(
                     w.session_counters.desired_chunks_per_tick_x100 = (rate * 100.0) as u32;
                 }
             }
-            Ok(Ok(Some((SB_CLIENT_TICK_END, _)))) if game_entered => {
+            Ok(Ok(Some((SB_CLIENT_TICK_END, payload)))) if game_entered => {
                 // `client_tick_end` = unit codec（空载荷），每 tick 一条。
+                if !payload.is_empty() { break; }
+                movement_session.client_tick_end();
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.client_tick_ends += 1;
             }
@@ -2537,8 +2617,10 @@ async fn configuration_stage(
                     }
                 }
             }
-            Ok(Ok(Some((SB_PLAYER_LOADED, _)))) if game_entered => {
+            Ok(Ok(Some((SB_PLAYER_LOADED, payload)))) if game_entered => {
                 // `player_loaded` = unit codec（进服后一条）。
+                if !payload.is_empty() { break; }
+                movement_session.mark_client_loaded();
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 w.session_counters.player_loaded += 1;
             }
@@ -3761,6 +3843,7 @@ fn queue_entity_tracking(
         if let Some(equipment) = encode_pairing_equipment(world, mob.id, None) {
             pairing_packets.push((CB_SET_EQUIPMENT, equipment));
         }
+        pairing_packets.extend(world.active_effect_packets(mob.id));
         tracked.push(TrackedAdd {
             id: mob.id,
             origin: mob.pos(),
@@ -3958,6 +4041,9 @@ fn queue_player_entity_tracking(
         }
         if let Some(equipment) = encode_pairing_equipment(world, id, Some(subject_key)) {
             world.send_to(viewer_key, CB_SET_EQUIPMENT, equipment);
+        }
+        for (packet_id, payload) in world.active_effect_packets(id) {
+            world.send_to(viewer_key, packet_id, payload);
         }
         e153_trace(
             "player_add_queued",

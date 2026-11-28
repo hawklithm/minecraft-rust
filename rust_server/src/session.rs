@@ -41,6 +41,162 @@ pub struct TeleportAck {
     pub pitch: f32,
 }
 
+/// Connection-owned gates and latest-position teleport state from
+/// `ServerGamePacketListenerImpl` (26.3). This is deliberately separate from
+/// `game_entered`: joining the play protocol does not mean the client has sent
+/// `player_loaded`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovementSessionState {
+    tick_count: u64,
+    client_loaded_timeout: i32,
+    waiting_for_respawn: bool,
+    received_position_this_tick: bool,
+    next_teleport_id: u32,
+    pending_teleport: Option<PendingPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingPosition {
+    pub teleport_id: u32,
+    /// Resolved server-authoritative destination, never taken from an ack.
+    pub target: (f64, f64, f64),
+    pub yaw: f32,
+    pub pitch: f32,
+    pub sent_tick: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionResend {
+    pub teleport_id: u32,
+    pub target: (f64, f64, f64),
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TeleportAckResult {
+    Stale,
+    Invalid,
+    Accepted(PendingPosition),
+}
+
+impl MovementSessionState {
+    /// Native constructor calls `restartClientLoadTimerAfterRespawn`.
+    pub fn new() -> Self {
+        Self {
+            tick_count: 0,
+            client_loaded_timeout: 60,
+            waiting_for_respawn: false,
+            received_position_this_tick: false,
+            next_teleport_id: 0,
+            pending_teleport: None,
+        }
+    }
+
+    pub fn tick_count(&self) -> u64 { self.tick_count }
+    pub fn has_client_loaded(&self) -> bool {
+        !self.waiting_for_respawn && self.client_loaded_timeout <= 0
+    }
+    pub fn pending_teleport(&self) -> Option<PendingPosition> { self.pending_teleport }
+
+    /// Returns false on a second position-bearing movement report before
+    /// `client_tick_end`, matching Native's per-client-tick guard.
+    pub fn receive_position(&mut self) -> bool {
+        if self.received_position_this_tick { return false; }
+        self.received_position_this_tick = true;
+        true
+    }
+
+    pub fn client_tick_end(&mut self) { self.received_position_this_tick = false; }
+    pub fn mark_client_loaded(&mut self) { self.client_loaded_timeout = 0; }
+    pub fn mark_client_unloaded_after_death(&mut self) { self.waiting_for_respawn = true; }
+    pub fn restart_client_load_timer_after_respawn(&mut self) {
+        self.waiting_for_respawn = false;
+        self.client_loaded_timeout = 60;
+    }
+
+    /// One Native server tick. The initial/respawn load timer counts down to 0.
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.saturating_add(1);
+        if self.client_loaded_timeout > 0 { self.client_loaded_timeout -= 1; }
+    }
+
+    fn allocate_teleport_id(&mut self) -> u32 {
+        let next = self.next_teleport_id.saturating_add(1);
+        self.next_teleport_id = if next >= i32::MAX as u32 {
+            0
+        } else {
+            next
+        };
+        self.next_teleport_id
+    }
+
+    pub fn begin_teleport(
+        &mut self,
+        target: (f64, f64, f64),
+        yaw: f32,
+        pitch: f32,
+    ) -> PendingPosition {
+        let pending = PendingPosition {
+            teleport_id: self.allocate_teleport_id(),
+            target,
+            yaw,
+            pitch,
+            sent_tick: self.tick_count,
+        };
+        self.pending_teleport = Some(pending);
+        pending
+    }
+
+    /// Native updateAwaitingTeleport: only a movement packet asks for an
+    /// update; after strictly more than 20 ticks resend the same target with
+    /// current server rotation and a newly allocated id. Every pending case
+    /// suppresses ordinary movement admission.
+    pub fn update_awaiting_teleport(
+        &mut self,
+        current_yaw: f32,
+        current_pitch: f32,
+    ) -> Option<Option<PositionResend>> {
+        let Some(old) = self.pending_teleport else { return None; };
+        if self.tick_count.saturating_sub(old.sent_tick) <= 20 {
+            return Some(None);
+        }
+        let pending = PendingPosition {
+            teleport_id: self.allocate_teleport_id(),
+            target: old.target,
+            yaw: current_yaw,
+            pitch: current_pitch,
+            sent_tick: self.tick_count,
+        };
+        self.pending_teleport = Some(pending);
+        Some(Some(PositionResend {
+            teleport_id: pending.teleport_id,
+            target: pending.target,
+            yaw: pending.yaw,
+            pitch: pending.pitch,
+        }))
+    }
+
+    /// Stale ids are ignored. Only a matching ack is value-checked and clears
+    /// the latest target; xyz infinities remain for the Native coordinate
+    /// clamp, while xyz NaN and non-finite angles disconnect.
+    pub fn acknowledge(&mut self, ack: TeleportAck) -> TeleportAckResult {
+        if self.next_teleport_id != ack.teleport_id { return TeleportAckResult::Stale; }
+        let Some(pending) = self.pending_teleport else { return TeleportAckResult::Invalid; };
+        if ack.pos.0.is_nan() || ack.pos.1.is_nan() || ack.pos.2.is_nan()
+            || !ack.yaw.is_finite() || !ack.pitch.is_finite()
+        {
+            return TeleportAckResult::Invalid;
+        }
+        self.pending_teleport = None;
+        TeleportAckResult::Accepted(pending)
+    }
+}
+
+impl Default for MovementSessionState {
+    fn default() -> Self { Self::new() }
+}
+
 /// 解码 SB 0。截断/空载荷返回 `None`。
 pub fn decode_accept_teleportation(payload: &[u8]) -> Option<TeleportAck> {
     let mut off = 0usize;
@@ -183,5 +339,72 @@ mod tests {
         let c = SessionCounters::new();
         assert_eq!(c.last_teleport_ack, -1);
         assert_eq!(c.teleport_acks, 0);
+    }
+
+    #[test]
+    fn loaded_and_one_position_per_client_tick_are_separate_gates() {
+        let mut s = MovementSessionState::new();
+        assert!(!s.has_client_loaded());
+        for _ in 0..59 { s.tick(); }
+        assert!(!s.has_client_loaded());
+        s.tick();
+        assert!(s.has_client_loaded());
+        assert!(s.receive_position());
+        assert!(!s.receive_position());
+        s.client_tick_end();
+        assert!(s.receive_position());
+        s.mark_client_loaded();
+        s.mark_client_unloaded_after_death();
+        assert!(!s.has_client_loaded());
+        s.restart_client_load_timer_after_respawn();
+        assert!(!s.has_client_loaded());
+        s.mark_client_loaded();
+        assert!(s.has_client_loaded());
+    }
+
+    #[test]
+    fn latest_teleport_id_owns_ack_and_resend_after_twenty_ticks() {
+        let mut s = MovementSessionState::new();
+        let first = s.begin_teleport((1.0, 64.0, 2.0), 30.0, 10.0);
+        let second = s.begin_teleport((9.0, 70.0, 8.0), 40.0, 5.0);
+        assert_eq!(second.teleport_id, first.teleport_id + 1);
+        assert_eq!(s.acknowledge(TeleportAck {
+            teleport_id: first.teleport_id, pos: first.target, yaw: first.yaw, pitch: first.pitch,
+        }), TeleportAckResult::Stale);
+        for _ in 0..20 { s.tick(); }
+        assert_eq!(s.update_awaiting_teleport(41.0, 4.0), Some(None));
+        s.tick();
+        let resent = s.update_awaiting_teleport(41.0, 4.0).flatten().unwrap();
+        assert_eq!(resent.target, second.target);
+        assert_eq!(resent.yaw, 41.0);
+        assert_eq!(resent.teleport_id, second.teleport_id + 1);
+        let accepted = s.acknowledge(TeleportAck {
+            teleport_id: resent.teleport_id,
+            pos: (f64::NAN, 70.0, 8.0),
+            yaw: resent.yaw,
+            pitch: resent.pitch,
+        });
+        assert_eq!(accepted, TeleportAckResult::Invalid);
+        assert_eq!(s.pending_teleport().unwrap().teleport_id, resent.teleport_id);
+        let expected = s.pending_teleport().unwrap();
+        let accepted = s.acknowledge(TeleportAck {
+            teleport_id: resent.teleport_id,
+            pos: resent.target,
+            yaw: resent.yaw,
+            pitch: resent.pitch,
+        });
+        assert_eq!(accepted, TeleportAckResult::Accepted(expected));
+        assert!(s.pending_teleport().is_none());
+        assert_eq!(s.acknowledge(TeleportAck {
+            teleport_id: resent.teleport_id,
+            pos: resent.target,
+            yaw: resent.yaw,
+            pitch: resent.pitch,
+        }), TeleportAckResult::Invalid, "latest id without a pending target is Native-invalid");
+
+        s.next_teleport_id = i32::MAX as u32 - 2;
+        assert_eq!(s.begin_teleport((0.0, 0.0, 0.0), 0.0, 0.0).teleport_id, i32::MAX as u32 - 1);
+        assert_eq!(s.begin_teleport((1.0, 0.0, 0.0), 0.0, 0.0).teleport_id, 0,
+            "Native increments, then wraps on Integer.MAX_VALUE, skipping that id");
     }
 }
