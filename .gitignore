@@ -145,6 +145,10 @@ work/**/mc_client
 work/**/rust_server
 work/**/rust_server_tests
 work/**/rust_client_tests
+*.pyc
+*.tmp
+*.pid
+*.bak
 
 # Exact legacy runtime-output paths retained locally.
 /work/alignment/mcx_20261127/build/C07creative_prediction_diagnosis/t3_stderr_tail_search.json
