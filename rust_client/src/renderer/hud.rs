@@ -326,6 +326,15 @@ fn push_quad(
     push_textured_quad(out,x0,y0,x1,y1,color,width,height,white,white);
 }
 
+fn push_in_game_backdrop(out: &mut (Vec<HudVertex>, Vec<u32>), width: u32, height: u32) {
+    let base = out.0.len();
+    push_quad(out, 0.0, 0.0, width as f32, height as f32,
+              [16.0 / 255.0, 16.0 / 255.0, 16.0 / 255.0, 192.0 / 255.0], width, height);
+    for vertex in &mut out.0[base + 2..base + 4] {
+        vertex.color[3] = 208.0 / 255.0;
+    }
+}
+
 fn push_textured_quad(out: &mut (Vec<HudVertex>, Vec<u32>),
     x0: f32, y0: f32, x1: f32, y1: f32, color: [f32;4], width: u32, height: u32,
     uv0: [f32;3], uv1: [f32;3]) {
@@ -1310,7 +1319,7 @@ fn draw_window(
 ) {
     let layout = crate::inventory::WindowLayout::for_menu(panel.menu_type, panel.container_slots, (w, h));
     let p = layout.panel;
-    push_quad(out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.20], w, h);
+    push_in_game_backdrop(out, w, h);
     let native_generic = crate::inventory::WindowLayout::is_native_generic_menu(
         panel.menu_type,
         panel.container_slots,
@@ -1719,8 +1728,7 @@ fn build_creative_inventory(width: u32, height: u32, state: &HudState) -> (Vec<H
     let layout = CreativeLayout::for_screen(width, height, state.client_options.gui_scale,
                                             state.creative.selected_tab == "minecraft:inventory");
     let s = layout.scale as f32;
-    let screen = (width as f32, height as f32);
-    push_quad(&mut out, 0.0, 0.0, screen.0, screen.1, [0.0, 0.0, 0.0, 0.58], width, height);
+    push_in_game_backdrop(&mut out, width, height);
     let panel = layout.panel;
     let Ok(catalog) = crate::creative_catalog::official() else {
         push_quad(&mut out, panel.x, panel.y, panel.x + panel.w, panel.y + panel.h,
