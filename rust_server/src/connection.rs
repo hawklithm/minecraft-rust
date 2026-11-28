@@ -1785,32 +1785,22 @@ async fn configuration_stage(
                 // position sync arrives. The reference capture (same-version
                 // vanilla server, one real client) shows id=73 as the 10th play
                 // packet, 61 bytes, teleport id 1.
-                let (spawn_pos, spawn_rot) = if let Some(pose) = restored_pose {
-                    (pose.0, pose.1)
-                } else {
-                    // T2 fix: vanilla `PlayerSpawnFinder` does not use a fixed
-                    // coordinate; it looks for a column whose surface is above
-                    // sea level with solid ground underneath, then places the
-                    // player one block above that surface. The previous
-                    // hardcoded `(8.0, 62.0, 8.0)` landed inside water for seed
-                    // 42 (that column's surface top is 44 and the water column
-                    // reaches y=62), so a fresh player fell forever.
-                    //
-                    // Oracle: the same-version vanilla 26.3 server on seed 42
-                    // writes spawn pos [-32, 71, 0] into `level.dat`.
-                    let chosen = {
-                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        find_player_spawn(&mut world)
-                    };
-                    let Some(chosen) = chosen else {
-                        let payload = crate::game_packets_extra::encode_disconnect(
-                            "No safe spawn position is available in this world.",
-                        );
-                        conn.write_packet_plain(crate::game_packets_data::CB_DISCONNECT, &payload)
-                            .await?;
-                        return Ok(());
-                    };
-                    ((chosen.0, chosen.1, chosen.2), (0.0, 0.0))
+                let initial_placement = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    select_initial_player_placement(
+                        &mut world,
+                        &shared_spawn,
+                        restored_pose,
+                        64,
+                    )
+                };
+                let Some((spawn_pos, spawn_rot)) = initial_placement else {
+                    let payload = crate::game_packets_extra::encode_disconnect(
+                        "No safe spawn position is available in this world.",
+                    );
+                    conn.write_packet_plain(crate::game_packets_data::CB_DISCONNECT, &payload)
+                        .await?;
+                    return Ok(());
                 };
                 teleport_id += 1;
                 let payload = crate::death::encode_player_position(
@@ -4375,17 +4365,30 @@ fn mob_uuid(id: u32) -> [u8; 16] {
     uuid
 }
 
-/// Find a conservative fresh-player spawn near the world origin.
-///
-/// This bounded approximation is deterministic, generates/caches chunks as
-/// needed, and does not edit terrain. It does not reproduce vanilla's search.
-fn find_player_spawn(world: &mut crate::block_interaction::BlockWorld) -> Option<(f64, f64, f64)> {
-    const SEARCH_RADIUS: i32 = 64;
-    find_player_spawn_with_radius(world, SEARCH_RADIUS)
+fn select_initial_player_placement(
+    world: &mut crate::block_interaction::BlockWorld,
+    shared_spawn: &crate::storage::SharedSpawn,
+    restored_pose: Option<((f64, f64, f64), (f32, f32))>,
+    search_radius: i32,
+) -> Option<((f64, f64, f64), (f32, f32))> {
+    if let Some(pose) = restored_pose {
+        return Some(pose);
+    }
+
+    // This consumer currently supports overworld placement only. Other
+    // dimensions retain the previous origin/zero-angle fallback behavior.
+    let (anchor, rotation) = if shared_spawn.dimension == "minecraft:overworld" {
+        ((shared_spawn.x, shared_spawn.z), (shared_spawn.yaw, shared_spawn.pitch))
+    } else {
+        ((0, 0), (0.0, 0.0))
+    };
+    find_player_spawn_with_radius_from(world, anchor, search_radius)
+        .map(|position| (position, rotation))
 }
 
-fn find_player_spawn_with_radius(
+fn find_player_spawn_with_radius_from(
     world: &mut crate::block_interaction::BlockWorld,
+    anchor: (i32, i32),
     search_radius: i32,
 ) -> Option<(f64, f64, f64)> {
     use crate::worldgen::{is_solid, MAX_Y, MIN_Y, SEA_LEVEL};
@@ -4402,8 +4405,8 @@ fn find_player_spawn_with_radius(
                 if radius > 0 && dx.abs() != radius && dz.abs() != radius {
                     continue;
                 }
-                let x = dx;
-                let z = dz;
+                let Some(x) = anchor.0.checked_add(dx) else { continue };
+                let Some(z) = anchor.1.checked_add(dz) else { continue };
                 // Only generate the chunk for this column; `get_or_generate` is
                 // deterministic from the world seed and reuses the cached chunk.
                 world.get_or_generate(x >> 4, z >> 4);
@@ -4491,10 +4494,28 @@ mod spawn_safety_tests {
         world
     }
 
+    fn install_safe_column(
+        world: &mut crate::block_interaction::BlockWorld,
+        x: i32,
+        z: i32,
+        top: i32,
+    ) {
+        world.get_or_generate(x >> 4, z >> 4);
+        for y in MIN_Y..crate::worldgen::MAX_Y {
+            world.set_block((x, y, z), AIR);
+        }
+        world.set_block((x, top, z), STONE);
+    }
+
     #[test]
     fn seed_42_spawn_has_full_support_and_clear_feet_and_head() {
         let mut world = crate::block_interaction::BlockWorld::new(42);
-        let spawn = find_player_spawn(&mut world).expect("seed 42 should have a safe candidate");
+        let spawn = select_initial_player_placement(
+            &mut world,
+            &crate::storage::SharedSpawn::default(),
+            None,
+            64,
+        ).expect("seed 42 should have a safe candidate").0;
         let (x, y, z) = (spawn.0.floor() as i32, spawn.1 as i32, spawn.2.floor() as i32);
         assert!(y > crate::worldgen::SEA_LEVEL);
         assert!(is_spawn_support_block(world.block((x, y - 1, z)).unwrap()));
@@ -4505,10 +4526,82 @@ mod spawn_safety_tests {
     }
 
     #[test]
+    fn initial_placement_uses_shared_non_origin_anchor_and_rotation() {
+        let mut world = column_world();
+        let (x, z) = (21, 17);
+        let top = crate::worldgen::SEA_LEVEL + 3;
+        install_safe_column(&mut world, x, z, top);
+        let shared = crate::storage::SharedSpawn {
+            dimension: "minecraft:overworld".to_owned(),
+            x,
+            y: -400,
+            z,
+            yaw: 37.5,
+            pitch: -12.25,
+        };
+
+        // At radius 0 the origin column is unsafe while the shared anchor is safe.
+        assert_eq!(select_initial_player_placement(
+            &mut world,
+            &crate::storage::SharedSpawn::default(),
+            None,
+            0,
+        ), None);
+        let (position, rotation) = select_initial_player_placement(
+            &mut world, &shared, None, 0,
+        ).expect("the safe shared-spawn column must be selected");
+        assert_eq!(position, (x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5));
+        assert_eq!(rotation, (shared.yaw, shared.pitch));
+    }
+
+    #[test]
+    fn initial_placement_preserves_restored_pose_before_shared_spawn() {
+        let mut world = column_world();
+        let shared = crate::storage::SharedSpawn {
+            dimension: "minecraft:the_nether".to_owned(),
+            x: 900,
+            y: 64,
+            z: -700,
+            yaw: 90.0,
+            pitch: 30.0,
+        };
+        let restored = ((123.25, 72.0, -45.5), (-91.0, 17.25));
+        assert_eq!(select_initial_player_placement(&mut world, &shared, Some(restored), 64), Some(restored));
+        assert!(world.chunks.len() <= 1, "restored pose must bypass first-placement search");
+    }
+
+    #[test]
+    fn initial_placement_rejects_when_shared_anchor_has_no_safe_column() {
+        let mut world = column_world();
+        let shared = crate::storage::SharedSpawn {
+            dimension: "minecraft:overworld".to_owned(),
+            x: 0,
+            y: 64,
+            z: 0,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        assert_eq!(select_initial_player_placement(
+            &mut world,
+            &shared,
+            None,
+            0,
+        ), None);
+    }
+
+    #[test]
     fn spawn_search_returns_none_when_no_safe_column_exists() {
         let mut world = column_world();
         world.set_block((0, MIN_Y, 0), STONE);
-        assert_eq!(find_player_spawn_with_radius(&mut world, 0), None);
+        assert_eq!(
+            select_initial_player_placement(
+                &mut world,
+                &crate::storage::SharedSpawn::default(),
+                None,
+                0,
+            ),
+            None,
+        );
     }
 
     #[test]
