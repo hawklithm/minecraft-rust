@@ -164,6 +164,36 @@ fn skip_login_string(bytes: &[u8], offset: &mut usize) -> Option<()> {
     Some(())
 }
 
+/// Parse 26.3 CommonPlayerSpawnInfo from its start offset. GameType's optional
+/// codec is OPTIONAL_VAR_INT: zero is None; Some(mode) is the raw mode id + 1.
+fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(GameMode, usize)> {
+    read_checked_varint(bytes, &mut offset)?; // DimensionType holder (raw registry ID)
+    skip_login_string(bytes, &mut offset)?; // dimension key
+    bytes.get(offset..offset.checked_add(8)?)?; // seed
+    offset += 8;
+    let mode = GameMode::from_id(read_checked_varint(bytes, &mut offset)?)?;
+    let previous_mode = read_checked_varint(bytes, &mut offset)?; // OPTIONAL_VAR_INT
+    if previous_mode != 0 && GameMode::from_id(previous_mode - 1).is_none() {
+        return None;
+    }
+    bytes.get(offset..offset.checked_add(2)?)?; // isDebug, isFlat
+    offset += 2;
+    let has_last_death = match *bytes.get(offset)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    offset += 1;
+    if has_last_death {
+        skip_login_string(bytes, &mut offset)?; // last-death dimension
+        bytes.get(offset..offset.checked_add(8)?)?; // packed BlockPos
+        offset += 8;
+    }
+    read_checked_varint(bytes, &mut offset)?; // portalCooldown
+    read_checked_varint(bytes, &mut offset)?; // seaLevel
+    Some((mode, offset))
+}
+
 /// Read GameType from 26.3 ClientboundLoginPacket.commonPlayerSpawnInfo.
 pub fn decode_login_game_mode(bytes: &[u8]) -> Option<GameMode> {
     let mut offset = 4; // ByteBufCodecs.INT player id
@@ -181,29 +211,20 @@ pub fn decode_login_game_mode(bytes: &[u8]) -> Option<GameMode> {
     }
     bytes.get(offset..offset + 3)?; // reducedDebugInfo, showDeathScreen, doLimitedCrafting
     offset += 3;
-    read_checked_varint(bytes, &mut offset)?; // DimensionType holder
-    skip_login_string(bytes, &mut offset)?; // dimension key
-    bytes.get(offset..offset.checked_add(8)?)?; // seed
-    offset += 8;
-    let mode = GameMode::from_id(read_checked_varint(bytes, &mut offset)?)?;
-    let previous_mode = read_checked_varint(bytes, &mut offset)?;
-    if previous_mode != u32::MAX && GameMode::from_id(previous_mode).is_none() {
-        return None;
-    }
-    bytes.get(offset..offset.checked_add(2)?)?; // isDebug, isFlat
-    offset += 2;
-    let has_last_death = *bytes.get(offset)? != 0;
-    offset += 1;
-    if has_last_death {
-        skip_login_string(bytes, &mut offset)?; // last-death dimension
-        bytes.get(offset..offset.checked_add(8)?)?; // packed BlockPos
-        offset += 8;
-    }
-    read_checked_varint(bytes, &mut offset)?; // portalCooldown
-    read_checked_varint(bytes, &mut offset)?; // seaLevel
+    let (mode, mut offset) = decode_common_player_spawn_info(bytes, offset)?;
     bytes.get(offset..offset.checked_add(2)?)?; // onlineMode, enforcesSecureChat
     offset += 2;
     (offset == bytes.len()).then_some(mode)
+}
+
+/// Decode the 26.3 ClientboundRespawnPacket body: CommonPlayerSpawnInfo followed
+/// by the dataToKeep byte. This deliberately parses the embedded game mode
+/// instead of depending on the previous login/mode-change packet.
+pub fn decode_respawn_spawn_info(bytes: &[u8]) -> Option<(GameMode, u8)> {
+    let (mode, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
+    let data_to_keep = *bytes.get(offset)?;
+    offset += 1;
+    (offset == bytes.len()).then_some((mode, data_to_keep))
 }
 
 /// Decode the official ClientboundGameEventPacket CHANGE_GAME_MODE event.
@@ -1032,7 +1053,7 @@ impl LiveClient {
 mod game_mode_tests {
     use super::*;
 
-    fn official_creative_login_fixture() -> Vec<u8> {
+    fn native_layout_creative_login_fixture() -> Vec<u8> {
         let hex: String = include_str!("../tests/fixtures/clientbound_login_creative_26_3.hex")
             .split_whitespace()
             .collect();
@@ -1040,8 +1061,8 @@ mod game_mode_tests {
     }
 
     #[test]
-    fn protocol_777_login_fixture_reads_official_creative_mode() {
-        let payload = official_creative_login_fixture();
+    fn protocol_777_login_fixture_reads_creative_mode() {
+        let payload = native_layout_creative_login_fixture();
         assert_eq!(decode_login_game_mode(&payload), Some(GameMode::Creative));
 
         let seed = payload.windows(8).position(|bytes| bytes == 42i64.to_be_bytes()).unwrap();

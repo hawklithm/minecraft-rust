@@ -280,16 +280,16 @@ async fn serve(port: u16, online: bool) {
     login.push(0);
     login.push(1);
     login.push(0);
-    p::write_varint(&mut login, 1); // dimension type holder id+1
+    p::write_varint(&mut login, 0); // Native DimensionType holder writes raw registry ID
     p::write_string(&mut login, "minecraft:overworld");
     login.extend_from_slice(&42i64.to_be_bytes()); // seed
     p::write_varint(&mut login, 0); // GameType SURVIVAL
-    p::write_varint(&mut login, u32::MAX); // Optional<GameType> empty
+    p::write_varint(&mut login, 0); // Native OPTIONAL_VAR_INT: None
     login.push(0);
     login.push(0);
     login.push(0); // Optional<GlobalPos> empty
-    login.extend_from_slice(&0i32.to_be_bytes());
-    login.extend_from_slice(&64i32.to_be_bytes());
+    p::write_varint(&mut login, 0); // portal cooldown
+    p::write_varint(&mut login, 64); // sea level
     login.push(0);
     login.push(0);
     write_frame(&mut stream, &mut enc_out, compressed, threshold, 46, &login).await;

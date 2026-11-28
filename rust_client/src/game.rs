@@ -22,7 +22,7 @@
 //! Mouse-look: yaw += dx * sensitivity, pitch += dy * sensitivity clamped to
 //! ±90°, pitch positive = looking down (vanilla `xRot` sign convention).
 
-use crate::client::{GameEvent, GameMode, LiveClient, PlayerAbilities};
+use crate::client::{decode_respawn_spawn_info, GameEvent, GameMode, LiveClient, PlayerAbilities};
 use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
@@ -257,7 +257,9 @@ fn sanitize_native_attribute(value: f64, min: f64, max: f64) -> f64 {
 
 /// Respawn packet's trailing byte is `dataToKeep`; native mask bits are
 /// KEEP_ATTRIBUTE_MODIFIERS=1 and KEEP_ENTITY_DATA=2.
-pub fn decode_respawn_data_to_keep(payload: &[u8]) -> Option<u8> { payload.last().copied() }
+pub fn decode_respawn_data_to_keep(payload: &[u8]) -> Option<u8> {
+    decode_respawn_spawn_info(payload).map(|(_, flags)| flags)
+}
 
 /// Decode the 26.3 `ClientboundSetExperiencePacket` body (packet ID removed).
 /// Native wire order is `[f32 progress][VarInt level][VarInt total XP]`.
@@ -311,13 +313,19 @@ impl PlayerModeState {
     fn rebuild_abilities_for_respawn(&mut self) {
         // Native constructs fresh defaults, then MultiPlayerGameMode.adjustPlayer
         // applies the current game mode. It does not wait for a later CB 65.
-        // shortcut: use the known mode until Respawn's embedded mode is decoded.
         let mut abilities = PlayerAbilities::default();
         if let Some(mode) = self.game_mode {
             abilities.apply_game_mode(mode);
         }
         self.abilities = Some(abilities);
         self.reset_jump_input = true;
+    }
+
+    fn apply_respawn_spawn_info(&mut self, payload: &[u8]) -> Option<u8> {
+        let (mode, flags) = decode_respawn_spawn_info(payload)?;
+        self.game_mode = Some(mode);
+        self.rebuild_abilities_for_respawn();
+        Some(flags)
     }
 }
 
@@ -806,6 +814,55 @@ mod player_mode_state_tests {
     }
 
     #[test]
+    fn native_respawn_body_embedded_mode_rebuilds_abilities_without_cb65() {
+        // Exact CommonPlayerSpawnInfo order from ClientboundRespawnPacket:
+        // dimension holder, dimension key, seed, GameType, previous GameType,
+        // debug/flat, optional death position, cooldown, sea level, dataToKeep.
+        let mut body = vec![0, 19]; // raw overworld dimension-type registry ID + identifier length
+        body.extend_from_slice(b"minecraft:overworld");
+        body.extend_from_slice(&42i64.to_be_bytes());
+        body.extend_from_slice(&[GameMode::Creative as u8, 4]); // current creative; Some(SPECTATOR) = id + 1
+        body.extend_from_slice(&[0, 0, 1]); // debug, flat, has last-death position
+        body.extend_from_slice(&[19]); // last-death dimension identifier length
+        body.extend_from_slice(b"minecraft:overworld");
+        body.extend_from_slice(&0i64.to_be_bytes()); // packed last-death BlockPos
+        body.extend_from_slice(&[0, 64, 2]); // portal cooldown, sea level, KEEP_ENTITY_DATA
+
+        let mut mode = PlayerModeState::default();
+        mode.game_mode = Some(GameMode::Survival); // deliberately differs from packet
+        mode.abilities = Some(PlayerAbilities { flags: 0x0f, flying_speed: 0.9, walking_speed: 0.8 });
+        let flags = mode.apply_respawn_spawn_info(&body).unwrap();
+        assert_eq!(flags, 0x02);
+        assert_eq!(mode.game_mode, Some(GameMode::Creative));
+        let abilities = mode.abilities.unwrap();
+        assert_eq!(abilities.flags & 0x0f, 0x0d);
+        assert!(abilities.may_fly() && !abilities.flying() && abilities.invulnerable());
+        assert!(abilities.instant_build());
+        assert_eq!((abilities.flying_speed, abilities.walking_speed), (0.05, 0.1));
+        assert!(mode.reset_jump_input);
+
+        let mut none_previous_mode = vec![0, 19];
+        none_previous_mode.extend_from_slice(b"minecraft:overworld");
+        none_previous_mode.extend_from_slice(&42i64.to_be_bytes());
+        none_previous_mode.extend_from_slice(&[GameMode::Spectator as u8, 0]); // OPTIONAL_VAR_INT None
+        none_previous_mode.extend_from_slice(&[0, 0, 0, 0, 64, 0]);
+        assert_eq!(crate::client::decode_respawn_spawn_info(&none_previous_mode),
+            Some((GameMode::Spectator, 0)), "Native OPTIONAL_VAR_INT encodes None as zero");
+
+        assert!(mode.apply_respawn_spawn_info(&body[..body.len() - 1]).is_none(), "truncated tail rejected");
+        let mut with_tail = body.clone();
+        with_tail.push(0);
+        assert!(mode.apply_respawn_spawn_info(&with_tail).is_none(), "unexpected trailing bytes rejected");
+        assert_eq!(mode.game_mode, Some(GameMode::Creative), "malformed packets do not partially mutate mode");
+
+        let login_hex: String = include_str!("../tests/fixtures/clientbound_login_creative_26_3.hex")
+            .split_whitespace().collect();
+        let login = hex::decode(login_hex).unwrap();
+        assert_eq!(crate::client::decode_login_game_mode(&login), Some(GameMode::Creative),
+            "the extracted CommonPlayerSpawnInfo parser remains shared with login");
+    }
+
+    #[test]
     fn native_flight_mode_lifecycle_adjusts_fresh_respawn_abilities_without_cb65() {
         let session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
         session.set_initial_player_state(Some(GameMode::Creative), None);
@@ -1170,11 +1227,12 @@ fn spawn_net_thread_inner(
                                 }
                             }
                             CB_RESPAWN => {
-                                if let Some(flags) = decode_respawn_data_to_keep(&payload) {
+                                let flags = player_mode.lock().ok()
+                                    .and_then(|mut mode| mode.apply_respawn_spawn_info(&payload));
+                                if let Some(flags) = flags {
                                     if let Ok(mut state) = net.lock() {
                                         state.apply_respawn_data_to_keep(generation, flags);
                                     }
-                                    player_mode.lock().unwrap().rebuild_abilities_for_respawn();
                                 }
                             }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
@@ -1746,7 +1804,7 @@ mod experience_state_tests {
         assert_eq!(decode_local_air_metadata(&[42, 0, 0, 0, 1, 1, 240, 1, 0xff], 42), Some(240));
         assert_eq!(decode_local_air_metadata(&[42, 1, 1, 0xec, 0xff, 0xff, 0xff, 0x0f, 0xff], 42), Some(-20));
         assert_eq!(decode_local_air_metadata(&[41, 1, 0xff], 42), None);
-        assert_eq!(decode_respawn_data_to_keep(&[0, 0, 3]), Some(3));
+        assert_eq!(decode_respawn_data_to_keep(&[0, 0, 3]), None, "a three-byte fragment is not a complete Native Respawn packet");
 
         // CB 134: entity 42, with Native raw registry IDs and modifier streams.
         fn append_attr(out: &mut Vec<u8>, id: u8, base: f64, mods: &[(&str, f64, u8)]) {
