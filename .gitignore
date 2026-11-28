@@ -77,3 +77,25 @@ __pycache__/
 # is just `git show HEAD:rust_server/src/block_interaction.rs` re-encoded to
 # UTF-16, so it is regenerable too.
 work/tmp_*
+
+# Local code index and ad-hoc root build output.
+/.codegraph/
+/*.log
+/chunk_wire.bin
+/0
+/101
+
+# Recreated by work/run_all_probes.py; keep local worlds for diagnosis.
+# Do not ignore all alignment/world/snapshot directories.
+work/**/test-runs/
+work/**/testrun/
+
+# Compiled tools and local frozen build outputs; manifests/sources stay in Git.
+work/**/*.exe
+work/**/*.pdb
+work/**/*.class
+work/alignment/evidence/A03/*_agent/*.jar
+work/alignment/remaining_20261120/R13.1/**/item_icons.rgba
+
+# Complete raw bytes are retained locally and in the verified gzip archive.
+/work/alignment/mcx_20261127/T3_catalog3g_retry1/stderr.log
