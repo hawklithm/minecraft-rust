@@ -4110,6 +4110,15 @@ impl BlockWorld {
         }
         let merchant = kind == crate::containers::MenuKind::Merchant;
         let anvil = kind == crate::containers::MenuKind::Anvil;
+        let persistent_container = matches!(
+            kind,
+            crate::containers::MenuKind::Chest | crate::containers::MenuKind::Hopper
+        );
+        let persistent_slots_before = if persistent_container {
+            self.block_entities.slots_of(pos)
+        } else {
+            None
+        };
         if anvil && click.slot == crate::containers::ANVIL_RESULT_SLOT {
             let inputs = self
                 .anvil_sessions
@@ -4322,7 +4331,13 @@ impl BlockWorld {
                 full_resync: stale_state,
             });
         }
-        self.block_entities.set_slots(pos, &slots);
+        let slots_changed = persistent_slots_before
+            .as_ref()
+            .is_some_and(|before| before != &slots);
+        let slots_saved = self.block_entities.set_slots(pos, &slots);
+        if persistent_container && slots_saved && slots_changed {
+            self.mark_chunk_dirty(pos.0 >> 4, pos.2 >> 4);
+        }
         inv.dirty = true;
         self.inventories.insert(key, inv);
         let inv = self.inventories.get(&key).expect("just inserted");
@@ -7631,6 +7646,108 @@ mod tests {
     fn e249_unknown_chunk_component_blocks_save_without_overwrite(){
         let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=generate_chunk(0,0,42);let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
         let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+
+    #[test]
+    fn e3t_persistent_chest_menu_transfer_survives_cold_chunk_load() {
+        use crate::containers::{Click, INPUT_PICKUP, MenuKind};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mcx_container_persistence_3t_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        assert!(!dir.exists(), "test storage path must be fresh: {}", dir.display());
+
+        let key = 3_000_000_003u64;
+        let pos = (4, 64, 4);
+        let chest_item = pm_item("trapped_chest");
+        let chest_block = crate::worldgen::block_id("trapped_chest").expect("block registry");
+
+        // Create and persist a real empty chest first. The initial save drains
+        // the chunk dirty set; the following menu operations use this same
+        // loaded WorldChunk until the second save.
+        let mut world = BlockWorld::with_storage(42, &dir);
+        assert!(world.set_block(pos, chest_block));
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(chest_item, 1));
+        world.open_container(key, pos, MenuKind::Chest);
+        world.save_world().expect("persist the initially empty chest");
+        assert!(world.dirty_chunks.is_empty(), "baseline save must clear dirty chunks");
+
+        // Verify the baseline on disk without reloading a chunk into `world`.
+        {
+            let mut storage = crate::storage::WorldStorage::open(&dir);
+            let saved = storage.load_chunk(0, 0).expect("baseline chunk on disk");
+            let be = saved
+                .block_entities
+                .iter()
+                .find(|be| (be.x, be.y, be.z) == pos)
+                .expect("persisted chest block entity");
+            let crate::nbt::Tag::List(items) = be.data.get("Items").expect("Items list") else {
+                panic!("chest Items must be a list");
+            };
+            assert!(items.is_empty(), "baseline chest must be empty");
+        }
+
+        let click = |world: &BlockWorld, slot: i16| {
+            let menu = world.open_menu(key).expect("chest menu remains open");
+            Click {
+                container_id: menu.container_id,
+                state_id: menu.state_id as u32,
+                slot,
+                button: 0,
+                input: INPUT_PICKUP,
+                changed_slots: Vec::new(),
+                carried: crate::inventory::Stack::EMPTY,
+                changed_hashed: Vec::new(),
+                carried_hashed: crate::containers::HashedStack::EMPTY,
+            }
+        };
+
+        // Exercise the ordinary menu path: hotbar menu slot 54 -> server cursor
+        // -> chest slot 0. This intentionally does not use console `put`.
+        let pickup = click(&world, 54);
+        assert!(matches!(
+            world.click_menu(key, &pickup),
+            Some(crate::containers::MenuClickResult::Applied { .. })
+        ));
+        assert_eq!(
+            world.open_menu(key).expect("menu after pickup").carried,
+            crate::inventory::Stack::of(chest_item, 1),
+            "server cursor receives the hotbar stack"
+        );
+        let deposit = click(&world, 0);
+        assert!(matches!(
+            world.click_menu(key, &deposit),
+            Some(crate::containers::MenuClickResult::Applied { .. })
+        ));
+        assert!(
+            world.open_menu(key).expect("menu after deposit").carried.is_empty(),
+            "server cursor is empty after deposit"
+        );
+        assert_eq!(
+            world.block_entities.slots_of(pos).expect("runtime chest")[0],
+            crate::block_entities::ItemStack::of(chest_item, 1),
+            "the live menu transfer changed chest slot 0"
+        );
+
+        // Save without inserting/reloading the chunk between the transfer and
+        // save: insertion itself marks a chunk dirty and would mask this case.
+        world.save_world().expect("second save after ordinary menu transfer");
+        drop(world);
+
+        let mut cold = BlockWorld::with_storage(42, &dir);
+        cold.get_or_generate(0, 0);
+        let cold_slots = cold.block_entities.slots_of(pos).expect("cold-loaded chest");
+        assert_eq!(
+            cold_slots[0],
+            crate::block_entities::ItemStack::of(chest_item, 1),
+            "ordinary menu slot changes must survive save and cold chunk load"
+        );
     }
 
     #[test]
