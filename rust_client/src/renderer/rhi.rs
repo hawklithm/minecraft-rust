@@ -187,6 +187,19 @@ fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
         .into_owned()
 }
 
+/// Swapchain image count from surface caps. `maxImageCount == 0` means "no
+/// upper limit" in Vulkan, not "zero images": clamping to it panicked with
+/// `min > max` on Mesa lavapipe (`max = 0`), so the unlimited case only keeps
+/// the minimum-two floor.
+fn swapchain_image_count(min_image_count: u32, max_image_count: u32) -> u32 {
+    let wanted = min_image_count.saturating_add(1).max(2);
+    match max_image_count {
+        0 => wanted,                  // unlimited: keep the two-image floor
+        m if m >= 2 => wanted.min(m), // normal cap
+        m => m,                       // driver's hard cap wins over the floor
+    }
+}
+
 /// C3-1 swapchain: images + image views + depth texture. Mirrors Pomme
 /// `Swapchain` (minus the GPU-allocator depth texture).
 pub struct Swapchain {
@@ -235,7 +248,7 @@ impl Swapchain {
             }
         };
 
-        let image_count = (caps.min_image_count + 1).clamp(2, caps.max_image_count);
+        let image_count = swapchain_image_count(caps.min_image_count, caps.max_image_count);
         // TransferSrc on swapchain images is needed by C4's exit screenshot
         // (copy the last presented frame to a readback buffer → PNG). Every
         // desktop GPU exposes it; if a surface doesn't, fall back to
@@ -444,6 +457,19 @@ pub fn create_render_pass(device: &vk::Device) -> Result<vk::RenderPass, vk::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `maxImageCount == 0` means unlimited in Vulkan. The old clamp panicked
+    /// (`min > max`, min = 2, max = 0) on Mesa lavapipe before the window ever
+    /// opened.
+    #[test]
+    fn swapchain_image_count_handles_unlimited_and_capped_maxima() {
+        assert_eq!(swapchain_image_count(2, 0), 3, "unlimited max keeps min+1");
+        assert_eq!(swapchain_image_count(3, 0), 4);
+        assert_eq!(swapchain_image_count(1, 0), 2, "floor stays at two");
+        assert_eq!(swapchain_image_count(2, 8), 3);
+        assert_eq!(swapchain_image_count(5, 3), 3, "cap below min+1 is honoured");
+        assert_eq!(swapchain_image_count(1, 1), 1, "driver hard cap wins");
+    }
 
     /// Headless probe: the loader enumerates at least one graphics physical device.
     #[test]
