@@ -1010,10 +1010,34 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.client_options.gui_scale = (hud.client_options.gui_scale + 1) % 5;
             (false, false)
         }
-        (1, 7) | (2, 2) => {
+        (1, 7) => {
+            hud.menu_page = 3;
+            hud.menu_index = 0;
+            hud.key_capture = None;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Controls);
+            (false, false)
+        }
+        (1, 8) | (2, 2) => {
             hud.menu_page = 0;
             hud.menu_index = 0;
+            hud.key_capture = None;
             hud.screen_manager.pop();
+            (false, false)
+        }
+        (3, 8) => {
+            hud.menu_page = 1;
+            hud.menu_index = 7;
+            hud.key_capture = None;
+            hud.screen_manager.pop();
+            (false, false)
+        }
+        (3, 0..=6) => {
+            hud.key_capture = Some(hud.menu_index);
+            (false, false)
+        }
+        (3, 7) => {
+            hud.client_options.reset_movement_bindings();
+            hud.key_capture = None;
             (false, false)
         }
         _ => (false, false),
@@ -1491,6 +1515,36 @@ fn set_shift_key(input: &mut crate::game::InputState, shift_held: &mut bool, pre
     *shift_held = pressed;
 }
 
+fn physical_binding_name(key: PhysicalKey) -> Option<KeyCode> {
+    match key {
+        PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
+fn apply_movement_binding_event(
+    input: &mut crate::game::InputState,
+    bindings: &[Option<KeyCode>; 7],
+    key_code: Option<KeyCode>,
+    pressed: bool,
+) -> bool {
+    let matches: [bool; 7] = std::array::from_fn(|index| {
+        key_code.is_some() && bindings[index] == key_code
+    });
+    if matches[0] { input.forward = pressed; }
+    if matches[1] { input.left = pressed; }
+    if matches[2] { input.back = pressed; }
+    if matches[3] { input.right = pressed; }
+    if matches[4] { input.jump = pressed; }
+    if matches[5] { input.sneak = pressed; }
+    if matches[6] { input.sprint = pressed; }
+    matches.into_iter().any(|matched| matched)
+}
+
+fn clear_movement_bindings(input: &mut crate::game::InputState) {
+    input.clear_keys();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttackEdge {
     Pressed,
@@ -1893,8 +1947,10 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option};
+    use super::{activate_menu_item, adjust_option, apply_movement_binding_event, clear_movement_bindings, physical_binding_name};
     use crate::renderer::hud::HudState;
+    use crate::game::InputState;
+    use winit::keyboard::{KeyCode, PhysicalKey};
 
     #[test]
     fn main_menu_navigation_opens_pages_and_resumes() {
@@ -1902,7 +1958,21 @@ mod menu_input_tests {
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.menu_page, 1);
         assert_eq!(hud.menu_index, 0);
+        hud.menu_index = 8;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.menu_page, 0);
+        hud.menu_index = 1;
+        activate_menu_item(&mut hud);
         hud.menu_index = 7;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 3);
+        hud.menu_index = 2;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.key_capture, Some(2));
+        hud.menu_index = 8;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 1);
+        hud.menu_index = 8;
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.menu_page, 0);
         hud.menu_index = 0;
@@ -1928,6 +1998,24 @@ mod menu_input_tests {
         hud.menu_index = 1;
         adjust_option(&mut hud, 1);
         assert_eq!(hud.client_options.render_distance, 9);
+    }
+
+    #[test]
+    fn remapped_movement_dispatch_releases_old_state_and_activates_duplicate_bindings() {
+        let mut options = crate::renderer::options::ClientOptions::default();
+        let mut input = InputState::default();
+        assert_eq!(physical_binding_name(PhysicalKey::Code(KeyCode::KeyW)), Some(KeyCode::KeyW));
+        assert!(apply_movement_binding_event(&mut input, &options.movement_key_bindings, Some(KeyCode::KeyW), true));
+        assert!(input.forward);
+
+        options.movement_key_bindings[0] = Some(KeyCode::KeyI);
+        clear_movement_bindings(&mut input);
+        assert!(!input.forward, "changing a held assignment must release its old action");
+        options.movement_key_bindings[1] = Some(KeyCode::KeyI);
+        assert!(apply_movement_binding_event(&mut input, &options.movement_key_bindings, Some(KeyCode::KeyI), true));
+        assert!(input.forward && input.left, "duplicate bindings activate each matching action");
+        apply_movement_binding_event(&mut input, &options.movement_key_bindings, Some(KeyCode::KeyI), false);
+        assert!(!input.forward && !input.left, "release clears all actions sharing the key");
     }
 }
 
@@ -3507,7 +3595,12 @@ impl ApplicationHandler for PlayApp {
                                         }
                                     }
                                 } else {
+                                    let previous_page = self.hud.menu_page;
+                                    let selected = self.hud.menu_index;
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if previous_page == 3 && selected == 7 {
+                                        clear_movement_bindings(&mut self.session.input);
+                                    }
                                     if self.hud.menu_page == 2 {
                                         self.hud.server_runtime.sync(&self.hud.servers);
                                         refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
@@ -3585,6 +3678,26 @@ impl ApplicationHandler for PlayApp {
                         held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                if self.hud.paused && self.hud.menu_page == 3 {
+                    if let Some(action) = self.hud.key_capture {
+                        if pressed && !event.repeat {
+                            let replacement = if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                                Some(None)
+                            } else {
+                                physical_binding_name(event.physical_key).map(Some)
+                            };
+                            if let Some(replacement) = replacement {
+                                if action < self.hud.client_options.movement_key_bindings.len() {
+                                    self.hud.client_options.movement_key_bindings[action] = replacement;
+                                }
+                                self.hud.key_capture = None;
+                                clear_movement_bindings(&mut self.session.input);
+                            }
+                        }
+                        // The captured stroke (including its release) never falls through to game actions.
+                        return;
+                    }
+                }
                 if pressed && !event.repeat && event.physical_key == PhysicalKey::Code(KeyCode::F2) {
                     self.screenshot_request_id += 1;
                     let request_id = self.screenshot_request_id;
@@ -3595,6 +3708,7 @@ impl ApplicationHandler for PlayApp {
                 let control_before = self.control_held;
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::ControlLeft) | PhysicalKey::Code(KeyCode::ControlRight) => self.control_held = pressed,
+                    PhysicalKey::Code(KeyCode::ShiftLeft) | PhysicalKey::Code(KeyCode::ShiftRight) => self.shift_held = pressed,
                     _ => {}
                 }
                 let address_list_trace = self.address_trace && self.hud.paused && self.hud.menu_page == 2;
@@ -3784,8 +3898,14 @@ impl ApplicationHandler for PlayApp {
                                         self.server_ping_worker.cancel_all();
                                         self.hud.delete_confirmation = None;
                                     }
-                                    self.hud.menu_page = 0;
-                                    self.hud.menu_index = 0;
+                                    if self.hud.menu_page == 3 {
+                                        self.hud.menu_page = 1;
+                                        self.hud.menu_index = 7;
+                                    } else {
+                                        self.hud.menu_page = 0;
+                                        self.hud.menu_index = 0;
+                                    }
+                                    self.hud.key_capture = None;
                                     self.hud.screen_manager.pop();
                                     if was_server_list { self.close_server_list_screen(); }
                                 } else {
@@ -3815,7 +3935,12 @@ impl ApplicationHandler for PlayApp {
                                         }
                                     }
                                 } else {
+                                    let previous_page = self.hud.menu_page;
+                                    let selected = self.hud.menu_index;
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
+                                    if previous_page == 3 && selected == 7 {
+                                        clear_movement_bindings(&mut self.session.input);
+                                    }
                                     if self.hud.menu_page == 2 {
                                         self.hud.server_runtime.sync(&self.hud.servers);
                                         refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
@@ -3965,23 +4090,7 @@ impl ApplicationHandler for PlayApp {
                         }
                     }
                 }
-                let inp = &mut self.session.input;
                 match event.physical_key {
-                    PhysicalKey::Code(KeyCode::KeyW) => inp.forward = event.state == ElementState::Pressed,
-                    PhysicalKey::Code(KeyCode::KeyS) => inp.back = event.state == ElementState::Pressed,
-                    PhysicalKey::Code(KeyCode::KeyA) => inp.left = event.state == ElementState::Pressed,
-                    PhysicalKey::Code(KeyCode::KeyD) => inp.right = event.state == ElementState::Pressed,
-                    PhysicalKey::Code(KeyCode::Space) => inp.jump = event.state == ElementState::Pressed,
-                    PhysicalKey::Code(KeyCode::ShiftLeft)
-                    | PhysicalKey::Code(KeyCode::ShiftRight) => {
-                        set_shift_key(
-                            &mut self.session.input,
-                            &mut self.shift_held,
-                            event.state == ElementState::Pressed,
-                        );
-                    }
-                    PhysicalKey::Code(KeyCode::ControlLeft)
-                    | PhysicalKey::Code(KeyCode::ControlRight) => inp.sprint = event.state == ElementState::Pressed,
                     PhysicalKey::Code(KeyCode::Digit1) if event.state == ElementState::Pressed => {
                         self.session.selected_slot = 0;
                         queue_set_carried_item(&mut self.session, 0);
@@ -4034,7 +4143,14 @@ impl ApplicationHandler for PlayApp {
                     }
                     _ => {}
                 }
-                if is_movement_trace_key(event.physical_key) {
+                let bound_key = physical_binding_name(event.physical_key);
+                let movement_binding_applied = apply_movement_binding_event(
+                    &mut self.session.input,
+                    &self.hud.client_options.movement_key_bindings,
+                    bound_key,
+                    pressed,
+                );
+                if movement_binding_applied || is_movement_trace_key(event.physical_key) {
                     let held_after = (self.session.input.forward, self.session.input.back,
                         self.session.input.left, self.session.input.right, self.session.input.jump,
                         self.session.input.sneak, self.session.input.sprint);
@@ -4203,7 +4319,7 @@ impl ApplicationHandler for PlayApp {
         if fov_changed {
             ws.hud_state.fov_degrees = self.hud.fov_degrees;
         }
-        ws.hud_state.client_options = self.hud.client_options;
+        ws.hud_state.client_options = self.hud.client_options.clone();
         let needs_mesh = fov_changed
             || self.session.world_dirty.swap(false, Ordering::Relaxed)
             || cam_chunk != ws.last_cam_chunk
@@ -4567,7 +4683,7 @@ pub fn run_windowed(
         hud: {
             let mut h = HudState::default();
             h.fov_degrees = options.fov_degrees;
-            h.client_options = options;
+            h.client_options = options.clone();
             h.servers = servers;
             h.server_runtime.sync(&h.servers);
             match std::env::var("MC_C4_HUD").as_deref() {

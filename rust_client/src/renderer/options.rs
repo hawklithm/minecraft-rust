@@ -16,6 +16,46 @@ pub struct ClientOptions {
     /// Vanilla's normalized slider value (0.0–1.0).
     pub sensitivity: f32,
     pub master_volume: f32,
+    /// Physical key codes serde-encoded by winit's stable enum variant names.
+    #[serde(default = "default_movement_bindings", deserialize_with = "deserialize_movement_bindings")]
+    pub movement_key_bindings: [Option<winit::keyboard::KeyCode>; 7],
+}
+
+pub const MOVEMENT_ACTION_NAMES: [&str; 7] = ["FORWARD", "LEFT", "BACK", "RIGHT", "JUMP", "SNEAK", "SPRINT"];
+
+pub fn default_movement_bindings() -> [Option<winit::keyboard::KeyCode>; 7] {
+    use winit::keyboard::KeyCode::*;
+    [Some(KeyW), Some(KeyA), Some(KeyS), Some(KeyD), Some(Space), Some(ShiftLeft), Some(ControlLeft)]
+}
+
+fn deserialize_movement_bindings<'de, D>(deserializer: D) -> Result<[Option<winit::keyboard::KeyCode>; 7], D::Error>
+where D: serde::Deserializer<'de> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut bindings = default_movement_bindings();
+    if let Some(entries) = value.as_array() {
+        for (index, entry) in entries.iter().enumerate().take(bindings.len()) {
+            bindings[index] = serde_json::from_value(entry.clone()).unwrap_or(None);
+        }
+    }
+    Ok(bindings)
+}
+
+pub fn key_display_name(key: winit::keyboard::KeyCode) -> String {
+    use winit::keyboard::KeyCode::*;
+    let name = match key {
+        KeyA => "A", KeyB => "B", KeyC => "C", KeyD => "D", KeyE => "E", KeyF => "F",
+        KeyG => "G", KeyH => "H", KeyI => "I", KeyJ => "J", KeyK => "K", KeyL => "L",
+        KeyM => "M", KeyN => "N", KeyO => "O", KeyP => "P", KeyQ => "Q", KeyR => "R",
+        KeyS => "S", KeyT => "T", KeyU => "U", KeyV => "V", KeyW => "W", KeyX => "X",
+        KeyY => "Y", KeyZ => "Z", Digit0 => "0", Digit1 => "1", Digit2 => "2", Digit3 => "3",
+        Digit4 => "4", Digit5 => "5", Digit6 => "6", Digit7 => "7", Digit8 => "8", Digit9 => "9",
+        Space => "SPACE", ShiftLeft => "LEFT SHIFT", ShiftRight => "RIGHT SHIFT",
+        ControlLeft => "LEFT CTRL", ControlRight => "RIGHT CTRL", AltLeft => "LEFT ALT", AltRight => "RIGHT ALT",
+        Enter => "ENTER", NumpadEnter => "NUMPAD ENTER", Escape => "ESCAPE", Tab => "TAB",
+        ArrowUp => "UP ARROW", ArrowDown => "DOWN ARROW", ArrowLeft => "LEFT ARROW", ArrowRight => "RIGHT ARROW",
+        _ => return format!("{key:?}").to_ascii_uppercase(),
+    };
+    name.to_owned()
 }
 
 impl Default for ClientOptions {
@@ -28,6 +68,7 @@ impl Default for ClientOptions {
             gui_scale: 0,
             sensitivity: 0.5,
             master_volume: 1.0,
+            movement_key_bindings: default_movement_bindings(),
         }
     }
 }
@@ -49,6 +90,15 @@ impl ClientOptions {
         self.sensitivity = bounded(self.sensitivity, 0.5, 0.0, 1.0);
         self.master_volume = bounded(self.master_volume, 1.0, 0.0, 1.0);
         self
+    }
+
+    pub fn reset_movement_bindings(&mut self) {
+        self.movement_key_bindings = default_movement_bindings();
+    }
+
+    pub fn movement_binding_conflicts(&self, index: usize) -> bool {
+        let Some(binding) = self.movement_key_bindings.get(index).and_then(Option::as_ref) else { return false };
+        self.movement_key_bindings.iter().enumerate().any(|(other, candidate)| other != index && candidate.as_ref() == Some(binding))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -90,7 +140,7 @@ pub fn options_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{mouse_sensitivity_degrees_per_pixel, ClientOptions};
+    use super::{default_movement_bindings, mouse_sensitivity_degrees_per_pixel, ClientOptions};
     use std::fs;
     use std::path::PathBuf;
 
@@ -145,6 +195,7 @@ mod tests {
             gui_scale: 255,
             sensitivity: f32::INFINITY,
             master_volume: -1.0,
+            movement_key_bindings: default_movement_bindings(),
         }.sanitize();
         assert_eq!(options.fov_degrees, 70.0);
         assert_eq!(options.render_distance, 32);
@@ -161,5 +212,24 @@ mod tests {
         assert!(mouse_sensitivity_degrees_per_pixel(0.0) < mouse_sensitivity_degrees_per_pixel(0.5));
         assert!(mouse_sensitivity_degrees_per_pixel(1.0) > mouse_sensitivity_degrees_per_pixel(0.5));
         assert_eq!(mouse_sensitivity_degrees_per_pixel(f32::NAN), 0.15);
+    }
+
+    #[test]
+    fn movement_bindings_have_native_defaults_round_trip_and_keep_legacy_defaults() {
+        let path = temp_options_path("movement-bindings");
+        let mut options = ClientOptions::default();
+        assert_eq!(options.movement_key_bindings, default_movement_bindings());
+        options.movement_key_bindings[0] = Some(winit::keyboard::KeyCode::KeyI);
+        options.movement_key_bindings[1] = Some(winit::keyboard::KeyCode::KeyI);
+        assert!(options.movement_binding_conflicts(0));
+        options.save(&path).unwrap();
+        assert_eq!(ClientOptions::load(&path), options);
+        fs::write(&path, br#"{"fov_degrees":85.0}"#).unwrap();
+        assert_eq!(ClientOptions::load(&path).movement_key_bindings, default_movement_bindings());
+        fs::write(&path, br#"{"fov_degrees":95.0,"movement_key_bindings":["not-a-key"]}"#).unwrap();
+        let invalid = ClientOptions::load(&path);
+        assert_eq!(invalid.fov_degrees, 95.0);
+        assert_eq!(invalid.movement_key_bindings[0], None);
+        let _ = fs::remove_file(path);
     }
 }

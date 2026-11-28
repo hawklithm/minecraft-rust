@@ -419,7 +419,7 @@ pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QU
 
 pub fn menu_item_count(page: u8) -> usize {
     match page {
-        1 => 8,
+        1 | 3 => 9,
         2 => 3,
         _ => MENU_ITEMS.len(),
     }
@@ -462,6 +462,8 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
+    /// Movement binding row waiting for its next physical keyboard input.
+    pub key_capture: Option<usize>,
     pub screen_manager: super::screens::ScreenManager,
     pub servers: super::servers::ServerList,
     pub server_runtime: super::servers::ServerListRuntime,
@@ -754,6 +756,7 @@ impl Default for HudState {
             paused: false,
             menu_page: 0,
             menu_index: 0,
+            key_capture: None,
             screen_manager: super::screens::ScreenManager::default(),
             servers: super::servers::ServerList::default(),
             server_runtime: super::servers::ServerListRuntime::default(),
@@ -1033,13 +1036,14 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let wide_panel = state.menu_page == 2;
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
         let panel_width = if wide_panel { 560.0 } else { 340.0 };
-        let panel_height = if state.menu_page == 1 { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
+        let panel_height = if matches!(state.menu_page, 1 | 3) { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
         let title = match state.menu_page {
             1 => "OPTIONS",
             2 => "SERVER LIST",
+            3 => "CONTROLS",
             _ => "GAME MENU",
         };
         push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
@@ -1052,8 +1056,18 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 format!("GUI SCALE {}", if state.client_options.gui_scale == 0 { "AUTO".into() } else { state.client_options.gui_scale.to_string() }),
                 format!("SENSITIVITY {:.0}%", state.client_options.sensitivity * 100.0),
                 format!("MASTER VOLUME {:.0}%", state.client_options.master_volume * 100.0),
+                "CONTROLS".into(),
                 "BACK".into(),
             ],
+            3 => {
+                let names = super::options::MOVEMENT_ACTION_NAMES;
+                (0..7).map(|index| {
+                    let binding = state.client_options.movement_key_bindings[index].map(super::options::key_display_name).unwrap_or_else(|| "UNBOUND".into());
+                    let conflict = if state.client_options.movement_binding_conflicts(index) { "  [CONFLICT]" } else { "" };
+                    let capturing = if state.key_capture == Some(index) { "  PRESS KEY" } else { "" };
+                    format!("{}: {}{}{}", names[index], binding, conflict, capturing)
+                }).chain(["RESET DEFAULTS".into(), "BACK".into()]).collect()
+            }
             2 => {
                 let name = state.screen_manager.text_value(0).unwrap_or("");
                 let address = state.screen_manager.text_value(1).unwrap_or("");
@@ -1124,8 +1138,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             push_text(&mut out, panel_x + 12.0, panel_y + 378.0,
                       "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK", 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
         } else {
-            push_text(&mut out, panel_x + 20.0, panel_y + 252.0,
-                      "UP DOWN ENTER  ESC BACK", 1.5, [0.75, 0.75, 0.75, 0.9], w, h);
+            let help = if state.menu_page == 3 { "ESC UNBINDS  RESET DEFAULTS" } else { "UP DOWN ENTER  ESC BACK" };
+            let help_y = if matches!(state.menu_page, 1 | 3) { panel_y + 384.0 } else { panel_y + 252.0 };
+            push_text(&mut out, panel_x + 20.0, help_y,
+                      help, 1.5, [0.75, 0.75, 0.75, 0.9], w, h);
         }
     }
     out
@@ -1161,7 +1177,6 @@ fn draw_experience_bar(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
         push_text(out, text_x, text_y, &label, scale, [0.50, 1.0, 0.13, 1.0], w, h);
     }
 }
-
 
 // ── E68: inventory + container window drawing ──────────────────────────────
 

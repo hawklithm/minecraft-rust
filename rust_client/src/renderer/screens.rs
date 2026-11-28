@@ -10,6 +10,7 @@ use super::options::ClientOptions;
 pub enum ScreenId {
     Pause,
     Options,
+    Controls,
     Servers,
 }
 
@@ -62,8 +63,8 @@ impl Widget {
 pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOptions) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;
-    let row_y = height as f32 / 2.0 - if page == 1 { 146.0 } else { 76.0 };
-    let count = match page { 1 => 8, 2 => 3, _ => 4 };
+    let row_y = height as f32 / 2.0 - if matches!(page, 1 | 3) { 146.0 } else { 76.0 };
+    let count = match page { 1 | 3 => 9, 2 => 3, _ => 4 };
     (0..count).map(|id| {
         let bounds = Rect { x: row_x, y: row_y + id as f32 * 34.0, width: 316.0, height: 28.0 };
         if page == 1 && id == 0 {
@@ -322,9 +323,12 @@ mod tests {
     #[test]
     fn menu_layout_drives_hitboxes_and_preserves_server_address_text() {
         let options = pause_menu_widgets(800, 600, 1, &ClientOptions::default());
-        assert_eq!(options.len(), 8);
+        assert_eq!(options.len(), 9);
         assert!(matches!(options[0].kind, WidgetKind::Slider { .. }));
         assert!(options[1].bounds.contains((400.0, 196.0)));
+        let controls = pause_menu_widgets(800, 600, 3, &ClientOptions::default());
+        assert_eq!(controls.len(), 9);
+        assert!(controls[0].bounds.contains((400.0, 154.0)));
 
         let mut ui = ScreenManager::default();
         let widgets = pause_menu_widgets(800, 600, 2, &ClientOptions::default());
