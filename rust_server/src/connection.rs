@@ -93,6 +93,50 @@ fn is_login_ack_packet(packet: Option<(u32, Vec<u8>)>) -> bool {
     matches!(packet, Some((3, payload)) if payload.is_empty())
 }
 
+async fn send_login_admission_disconnect(
+    conn: &mut GameConnection,
+    reason: &str,
+) -> Result<(), std::io::Error> {
+    let payload = crate::game_packets_extra::encode_translatable_disconnect(reason);
+    conn.write_packet_plain(0, &payload).await
+}
+
+/// Native checks capacity before kicking a duplicate UUID and waits for the
+/// previous player's completed removal before sending LoginFinished. The
+/// timeout is a wall-clock projection of 600 Native server ticks; exact tick
+/// scheduling remains a follow-up because this login path has no server-tick
+/// callback while awaiting the old connection.
+async fn pre_login_admission(
+    conn: &mut GameConnection,
+    state: &ServerState,
+    uuid: [u8; 16],
+) -> Result<bool, std::io::Error> {
+    let done = match state.pre_login_admission(uuid) {
+        Ok(done) => done,
+        Err(crate::session::AdmissionFailure::ServerFull) => {
+            send_login_admission_disconnect(conn, "multiplayer.disconnect.server_full").await?;
+            return Ok(false);
+        }
+        Err(_) => {
+            send_login_admission_disconnect(conn, "multiplayer.disconnect.duplicate_login").await?;
+            return Ok(false);
+        }
+    };
+    if let Some(mut done) = done {
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+            loop {
+                if *done.borrow_and_update() { return true; }
+                if done.changed().await.is_err() { return false; }
+            }
+        }).await.unwrap_or(false);
+        if !completed {
+            send_login_admission_disconnect(conn, "multiplayer.disconnect.slow_login").await?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod login_packet_validation_tests {
     use super::*;
@@ -1055,6 +1099,9 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
             Some(p) => parse_uuid(&p.uuid).unwrap_or_else(|| crypt::offline_player_uuid(&name)),
             None => crypt::offline_player_uuid(&name),
         };
+        if !pre_login_admission(conn, &state, profile_uuid).await? {
+            return Ok(());
+        }
         // compression (id 0x03) then finished (id 0x02), both encrypted
         if threshold >= 0 {
             let mut comp = Vec::new();
@@ -1077,6 +1124,9 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     } else {
         // offline: compression (0x03) then finished (0x02)
         profile_uuid = crypt::offline_player_uuid(&name);
+        if !pre_login_admission(conn, &state, profile_uuid).await? {
+            return Ok(());
+        }
         if threshold >= 0 {
             let mut comp = Vec::new();
             p::write_varint(&mut comp, threshold as u32);
@@ -1096,60 +1146,48 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     }
     // An unavailable configuration epoch must fail before registering a player.
     state.registry_snapshot.as_ref().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error.clone()))?;
-    {
-        let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
-        let key=player_key(&name);
-        // Storage preparation also restores UUID-keyed recipe progress.
-        let previous=world.player_uuids.insert(key,profile_uuid);
-        if let Err(error)=world.prepare_player_storage(key,&name){
-            if let Some(previous)=previous{world.player_uuids.insert(key,previous);}else{world.player_uuids.remove(&key);}
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,error));
-        }
-    }
-    // PlayerList.addPlayer: register the profile for the online count/sample.
-    state.register_player(&crate::server::GameProfile {
-        uuid: profile_uuid,
-        name: name.clone(),
-    });
-    // Configuration stage (documented approximation: brand + features + known
-    // packs, then a minimal registry sync; see FINDINGS_LEDGER.md E9).
     let player_key = player_key(&name);
-    let player_entity_id;
-    // E127: 记住登录玩家的真实 UUID（驯服 owner metadata 要写回 16 字节）。
-    // E142: 新会话的客户端没有旧航点，清掉上一会话的航点同步状态。
-    {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        world.register_player_name(player_key, &name);
-        player_entity_id = world.join_player_entity(player_key);
-        world.player_uuids.insert(player_key, profile_uuid);
-        world.clear_waypoints_for(player_key);
-        // E145: 从当前广播日志末尾开始收看世界级包。
-        world.register_broadcast_listener(player_key);
-        // E149: 初始 chunk 视图 = 出生区块（`send_chunk_batch` 的 5×5）。
-        world.set_player_chunk_view(player_key, (0, 0));
-    }
-    let result = configuration_stage(conn, state.clone(), player_key, player_entity_id, &name).await;
-    // E142: `ServerWaypointManager.removePlayer` —— 断线后其他客户端收到
-    // UNTRACK；本连接作为接收者的航点状态一并清理。
-    {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        world.remove_player_pos(player_key);
-        let seen = world.player_entity_ids.get(&player_key)
-            .map(|id| world.entity_seen_by.contains_key(id))
-            .unwrap_or(false);
-        if let Some(id) = world.leave_player_entity(player_key).filter(|_| seen) {
-            let mut payload = Vec::new();
-            p::write_varint(&mut payload, 1);
-            p::write_varint(&mut payload, id);
-            world.broadcast(CB_REMOVE_ENTITIES, payload);
+    let mut lease = state.new_player_session(profile_uuid, player_key);
+    let profile = crate::server::GameProfile { uuid: profile_uuid, name: name.clone() };
+    // Configuration and playerdata preparation remain connection-local until
+    // Native's final duplicate/capacity gate accepts the finish packet.
+    let result = configuration_stage(
+        conn,
+        state.clone(),
+        player_key,
+        &name,
+        profile_uuid,
+        &profile,
+        &mut lease,
+    ).await;
+    let cleanup = state.finish_player_session(&lease, |world, active| {
+        let viewers: Vec<u64> = if active {
+            world.player_entity_ids.keys().copied().filter(|key| *key != player_key).collect()
+        } else {
+            Vec::new()
+        };
+        world.leave_player_session(player_key, lease.token, active).map(|cleanup| {
+            if active {
+                let uuid = u128::from_be_bytes(lease.uuid);
+                let payload = crate::game_packets_extra::encode_player_info_remove(&[uuid]);
+                for viewer in viewers {
+                    world.send_to(viewer, crate::game_packets_data::CB_PLAYER_INFO_REMOVE, payload.clone());
+                }
+            }
+            if let Some(id) = cleanup.removed_entity {
+                let mut payload = Vec::new();
+                p::write_varint(&mut payload, 1);
+                p::write_varint(&mut payload, id);
+                world.broadcast(CB_REMOVE_ENTITIES, payload);
+            }
+            cleanup
+        })
+    });
+    if let Some(Some(cleanup)) = cleanup {
+        if let Some(error) = cleanup.save_error {
+            println!("[playerdata] save failed for {player_key}: {error}");
         }
-        world.clear_waypoints_for(player_key);
-        // E151: 断线下车。
-        world.clear_minecart_rider(player_key);
-        world.drop_broadcast_listener(player_key);
     }
-    // Connection dropped: PlayerList.disconnect.
-    state.remove_player(&name);
     result
 }
 
@@ -1158,8 +1196,10 @@ async fn configuration_stage(
     conn: &mut GameConnection,
     state: Arc<ServerState>,
     player_key: u64,
-    player_entity_id: u32,
     player_name: &str,
+    player_uuid: [u8; 16],
+    profile: &crate::server::GameProfile,
+    lease: &mut crate::session::PlayerSessionLease,
 ) -> Result<(), std::io::Error> {
     // S3 (E57): `spawn-monsters` / difficulty gate for the natural-spawn
     // categories (`ServerLevel.spawnEnemies`, L1719).
@@ -1196,6 +1236,14 @@ async fn configuration_stage(
     for payload in &snapshot.packets{conn.write_packet_plain(0x07,payload.as_ref()).await?;}
     if !snapshot.legacy{println!("[registry] replayed {} registry_data packets (epoch {:08x})",snapshot.packets.len(),snapshot.wire_crc32c);}
     if let Some(tags)=&snapshot.tags{conn.write_packet_plain(0x0E,tags.as_ref()).await?;println!("[registry] replayed update_tags ({} bytes)",tags.len());}
+    // Native PrepareSpawnTask starts after earlier configuration tasks and
+    // reads playerdata before JoinWorldTask sends finish_configuration. Keep
+    // the snapshot local until final admission; it must not touch World maps.
+    let mut prepared_player = Some({
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.prepare_player_session_state(player_uuid, player_name)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+    });
     // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
     // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
     // *then* waiting for the client's `ServerboundFinishConfigurationPacket`.
@@ -1231,6 +1279,7 @@ async fn configuration_stage(
         )
     };
     let mut game_entered = false;
+    let mut player_entity_id: Option<u32> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
     // E70: bound to this player so the runtime can read the selected hotbar
@@ -1258,6 +1307,13 @@ async fn configuration_stage(
     // client-load timeout even though the protocol phase is already PLAY.
     let mut movement_session = crate::session::MovementSessionState::new();
     loop {
+        if lease.take_kick().is_some() {
+            let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                "multiplayer.disconnect.duplicate_login",
+            );
+            let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
+            break;
+        }
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
@@ -1826,25 +1882,62 @@ async fn configuration_stage(
                     crate::session::KeepAliveResponse::IgnoredOwner => {}
                 }
             }
-            Ok(Ok(Some((3, _)))) if !game_entered => {
+            Ok(Ok(Some((3, payload)))) if !game_entered && payload.is_empty() => {
                 // ServerboundFinishConfigurationPacket → game phase.  The
                 // clientbound finish_configuration was already sent when the
                 // configuration stage ended (E90).
+                // Final admission is Native ordered: duplicate UUID first,
+                // then capacity; only the winner commits its prepared data.
+                let prepared = prepared_player.take().expect("one configuration finish per session");
+                let activation = state.activate_player_session(lease, profile, |world| {
+                    world.commit_player_session_state(
+                        player_key,
+                        lease.token,
+                        player_name,
+                        player_uuid,
+                        prepared,
+                    )?;
+                    world.register_player_name(player_key, player_name);
+                    let player_entity_id = world.join_player_entity(player_key);
+                    world.player_uuids.insert(player_key, player_uuid);
+                    world.clear_waypoints_for(player_key);
+                    // Start receiving world broadcasts only after the player is
+                    // admitted and has an entity in the shared World.
+                    world.register_broadcast_listener(player_key);
+                    world.set_player_chunk_view(player_key, (0, 0));
+                    let vitals = *world.join_vitals(player_key);
+                    let latency = world.player_latency_ms(player_key);
+                    Ok((vitals, player_uuid, latency, player_entity_id))
+                });
+                let (initial_vitals, login_uuid, login_latency, admitted_entity_id) = match activation {
+                    Ok(initial) => {
+                        initial
+                    }
+                    Err(crate::server::PlayerActivationError::Admission(error)) => {
+                        let reason = match error {
+                            crate::session::AdmissionFailure::ServerFull => "multiplayer.disconnect.server_full",
+                            crate::session::AdmissionFailure::DuplicateUuid
+                            | crate::session::AdmissionFailure::RuntimeKeyOccupied
+                            | crate::session::AdmissionFailure::StaleSession => "multiplayer.disconnect.duplicate_login",
+                        };
+                        let packet = crate::game_packets_extra::encode_translatable_disconnect(reason);
+                        let _ = conn.write_packet_plain(CB_DISCONNECT, &packet).await;
+                        break;
+                    }
+                    Err(crate::server::PlayerActivationError::World(error)) => {
+                        eprintln!("player session activation failed for {player_key}: {error}");
+                        break;
+                    }
+                };
+                player_entity_id = Some(admitted_entity_id);
                 // E45: the vanilla game-phase login first batch, sent before the
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66). Bounded-but-structurally-correct
                 // overworld values; see game_login.rs + ledger E45.
-                let (initial_vitals, login_uuid, login_latency) = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.register_player_name(player_key, player_name);
-                    let uuid = world.player_uuids.get(&player_key).copied()
-                        .expect("login player UUID is registered before configuration");
-                    (*world.join_vitals(player_key), uuid, world.player_latency_ms(player_key))
-                };
                 let _ = conn.write_packet_plain(
                     CB_LOGIN,
                     &crate::game_login::encode_login(
-                        player_entity_id as i32,
+                        admitted_entity_id as i32,
                         42,
                         initial_vitals.game_mode.id(),
                     ),
@@ -2094,7 +2187,7 @@ async fn configuration_stage(
                 // The regular tracker excludes the local player by design.
                 let own_effects = {
                     let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.active_effect_packets(player_entity_id)
+                    world.active_effect_packets(admitted_entity_id)
                 };
                 for (packet_id, packet) in own_effects {
                     let _ = conn.write_packet_plain(packet_id, &packet).await;
@@ -2130,6 +2223,7 @@ async fn configuration_stage(
                 game_entered = true;
                 keep_alive_state.reset_phase(keepalive_now_ms());
             }
+            Ok(Ok(Some((3, _)))) if !game_entered => break,
             Ok(Ok(Some((SB_KEEP_ALIVE, payload)))) if game_entered => {
                 let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
                     break;
@@ -2550,6 +2644,7 @@ async fn configuration_stage(
             // 26.3 把攻击从 `interact` 拆了出来（`ServerboundAttackPacket`），
             // `interact`(SB 23) 只剩右键交互语义。
             Ok(Ok(Some((SB_ATTACK, payload)))) if game_entered => {
+                let Some(player_entity_id) = player_entity_id else { continue };
                 let mut off = 0usize;
                 let target = if payload.is_empty() {
                     None
@@ -2910,6 +3005,7 @@ async fn configuration_stage(
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。
             Ok(Ok(Some((SB_INTERACT, payload)))) if game_entered => {
+                let Some(player_entity_id) = player_entity_id else { continue };
                 if let Some((entity, hand, loc, secondary)) =
                     crate::block_interaction::decode_interact(&payload)
                 {
@@ -3772,22 +3868,6 @@ async fn configuration_stage(
             Ok(Err(_)) => break,
             Err(_) => {} // tick timeout -> advance the 20 TPS clock
         }
-    }
-    {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        // E67: closing the connection closes any open container window and
-        // returns the carried stack to the inventory.
-        world.close_container(player_key);
-        // E72/E79: `PlayerList.remove` → `player.save` writes the inventory
-        // **and the current pose** to `playerdata/<name>.dat` before the
-        // session state is dropped. 顺序很重要：必须先 save 再 remove_player_pos，
-        // 否则 `Pos` 永远是 None（E79 实踩）。
-        match world.save_player_state(player_key) {
-            Ok(()) => {}
-            Err(e) => println!("[playerdata] save failed for {player_key}: {e}"),
-        }
-        world.remove_player_pos(player_key);
-        world.leave_inventory(player_key);
     }
     Ok(())
 }
@@ -8561,7 +8641,9 @@ mod r07_chunk_generation_tests {
         Arc::new(ServerState {
             registry_snapshot:Ok(registry_snapshot),
             properties: BTreeMap::new(), players_mutex: Mutex::new(Vec::new()),
-            max_players: 20, session_id: [0; 16], rsa_public, rsa_private,
+            admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
+            max_players: 20, operator_player_limit_bypass: std::collections::HashSet::new(),
+            session_id: [0; 16], rsa_public, rsa_private,
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),

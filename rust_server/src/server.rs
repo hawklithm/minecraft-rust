@@ -11,8 +11,52 @@ use crate::crypt;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+
+fn uuid_from_ops_json(value: &str) -> Option<[u8; 16]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
+        return None;
+    }
+    let mut compact = [0u8; 32];
+    let mut index = 0;
+    for (at, byte) in bytes.iter().copied().enumerate() {
+        if [8, 13, 18, 23].contains(&at) { continue; }
+        if !byte.is_ascii_hexdigit() { return None; }
+        compact[index] = byte;
+        index += 1;
+    }
+    let mut uuid = [0u8; 16];
+    for (i, pair) in compact.chunks_exact(2).enumerate() {
+        let hex = std::str::from_utf8(pair).ok()?;
+        uuid[i] = u8::from_str_radix(hex, 16).ok()?;
+    }
+    Some(uuid)
+}
+
+fn parse_ops_player_limit_bypass(raw: &str) -> HashSet<[u8; 16]> {
+    let Ok(entries) = serde_json::from_str::<serde_json::Value>(raw) else { return HashSet::new() };
+    let mut by_uuid = std::collections::HashMap::new();
+    for entry in entries.as_array().into_iter().flatten() {
+        if entry.get("name").and_then(serde_json::Value::as_str).is_none() { continue; }
+        let Some(uuid) = entry.get("uuid").and_then(serde_json::Value::as_str).and_then(uuid_from_ops_json) else {
+            continue;
+        };
+        let bypass = entry.get("bypassesPlayerLimit")
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
+        by_uuid.insert(uuid, bypass);
+    }
+    by_uuid.into_iter().filter_map(|(uuid, bypass)| bypass.then_some(uuid)).collect()
+}
+
+fn load_ops_player_limit_bypass() -> HashSet<[u8; 16]> {
+    let path = std::env::current_dir().unwrap_or_default().join("ops.json");
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_ops_player_limit_bypass(&raw),
+        Err(_) => HashSet::new(),
+    }
+}
 
 pub const VERSION_NAME: &str = "26.3";
 pub const PROTOCOL_VERSION: i32 = 777;
@@ -29,7 +73,13 @@ pub struct GameProfile {
 pub struct ServerState {
     pub properties: BTreeMap<String, String>,
     pub players_mutex: Mutex<Vec<GameProfile>>,
+    /// Serializes pre-login capacity/kick decisions, final admission and the
+    /// token-owned World commit/removal that publishes an online player.
+    pub(crate) admission_mutex: Mutex<crate::session::AdmissionRegistry>,
     pub max_players: u32,
+    /// Startup snapshot of `ops.json` UUIDs with `bypassesPlayerLimit=true`.
+    /// `/op` and `/deop` mutations are not implemented in this server slice.
+    pub(crate) operator_player_limit_bypass: HashSet<[u8; 16]>,
     pub session_id: [u8; 16],
     pub rsa_public: RsaPublicKey,
     pub rsa_private: RsaPrivateKey,
@@ -77,7 +127,9 @@ impl ServerState {
             registry_snapshot,
             properties,
             players_mutex: Mutex::new(Vec::new()),
+            admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
             max_players,
+            operator_player_limit_bypass: load_ops_player_limit_bypass(),
             session_id: crypt::random_session_uuid(),
             rsa_public: pub_key,
             rsa_private: priv_key,
@@ -109,20 +161,92 @@ impl ServerState {
         (self.player_count() as u32) >= self.max_players
     }
 
-    /// PlayerList.addPlayer (simplified): append the profile to the online list.
-    pub fn register_player(&self, profile: &GameProfile) {
-        // the online list lives behind the same Arc state; mutations go through
-        // a Mutex guard stored next to the profile vector.
-        if let Ok(mut guard) = self.players_mutex.lock() {
-            guard.push(profile.clone());
-        }
+    pub fn new_player_session(
+        &self,
+        uuid: [u8; 16],
+        runtime_key: u64,
+    ) -> crate::session::PlayerSessionLease {
+        self.admission_mutex
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .new_lease(uuid, runtime_key)
     }
 
-    /// PlayerList.disconnect (simplified): drop the player by name.
-    pub fn remove_player(&self, name: &str) {
-        if let Ok(mut guard) = self.players_mutex.lock() {
-            guard.retain(|p| p.name != name);
+    pub fn player_bypasses_limit(&self, uuid: &[u8; 16]) -> bool {
+        self.operator_player_limit_bypass.contains(uuid)
+    }
+
+    /// Match Native ordering: capacity first, then signal every active session
+    /// for this UUID and return a receiver for completed cleanup.
+    pub fn pre_login_admission(
+        &self,
+        uuid: [u8; 16],
+    ) -> Result<Option<tokio::sync::watch::Receiver<bool>>, crate::session::AdmissionFailure> {
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        admission.capacity_then_request_duplicate_disconnect(
+            uuid,
+            online.len(),
+            self.max_players,
+            self.player_bypasses_limit(&uuid),
+        )
+    }
+
+    /// Final configuration-finish admission. The lock order is admission ->
+    /// online profiles -> World for both activation and removal.
+    pub fn activate_player_session<T>(
+        &self,
+        lease: &crate::session::PlayerSessionLease,
+        profile: &GameProfile,
+        commit_world: impl FnOnce(&mut crate::block_interaction::BlockWorld) -> Result<T, String>,
+    ) -> Result<T, PlayerActivationError> {
+        if profile.uuid != lease.uuid {
+            return Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::StaleSession));
         }
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let mut online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        admission
+            .validate_activation(
+                lease,
+                online.len(),
+                self.max_players,
+                self.player_bypasses_limit(&lease.uuid),
+            )
+            .map_err(PlayerActivationError::Admission)?;
+        let mut world = self.world.lock().unwrap_or_else(|error| error.into_inner());
+        let committed = commit_world(&mut world).map_err(PlayerActivationError::World)?;
+        admission
+            .activate(lease)
+            .expect("validated admission cannot change while its mutex is held");
+        online.push(profile.clone());
+        Ok(committed)
+    }
+
+    /// Token-own the complete World cleanup, online-list removal and done
+    /// notification. A stale connection cannot remove a replacement session.
+    pub fn finish_player_session<T>(
+        &self,
+        lease: &crate::session::PlayerSessionLease,
+        cleanup_world: impl FnOnce(&mut crate::block_interaction::BlockWorld, bool) -> Option<T>,
+    ) -> Option<Option<T>> {
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        if !admission.owns_runtime_key(lease) {
+            lease.signal_done();
+            return None;
+        }
+        let mut online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let was_active = admission.is_active(lease);
+        let mut world = self.world.lock().unwrap_or_else(|error| error.into_inner());
+        let result = cleanup_world(&mut world, was_active);
+        if result.is_none() {
+            return None;
+        }
+        let removed_active = admission.release(lease);
+        if removed_active {
+            online.retain(|profile| profile.uuid != lease.uuid);
+        }
+        lease.signal_done();
+        Some(result)
     }
 
     /// buildPlayerStatus (MinecraftServer.java L1080+): sample up to 12 names from a
@@ -235,6 +359,12 @@ impl ServerState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlayerActivationError {
+    Admission(crate::session::AdmissionFailure),
+    World(String),
+}
+
 /// Mirrors `WorldOptions.parseSeed` for explicit server.properties values.
 /// Empty/absent values retain the repository's reproducible seed-42 default.
 fn parse_level_seed(value: Option<&str>) -> i64 {
@@ -277,6 +407,21 @@ mod tests {
         assert_eq!(parse_level_seed(Some("abc")), 96354); // Java String.hashCode
         assert_eq!(parse_level_seed(Some("  ")), 42);
         assert_eq!(parse_level_seed(None), 42);
+    }
+
+    #[test]
+    fn ops_json_parses_only_authenticated_uuid_limit_bypass_flags() {
+        let entries = r#"[
+            {"uuid":"00112233-4455-6677-8899-aabbccddeeff","name":"OperatorA","level":4,"bypassesPlayerLimit":true},
+            {"uuid":"ffeeddcc-bbaa-9988-7766-554433221100","name":"OperatorB","level":4,"bypassesPlayerLimit":true},
+            {"uuid":"ffeeddcc-bbaa-9988-7766-554433221100","name":"RenamedEntry","level":4,"bypassesPlayerLimit":false},
+            {"uuid":"10213243-5465-7687-98a9-bacbdcedfe0f","level":4,"bypassesPlayerLimit":true},
+            {"uuid":"not-a-uuid","name":"Malformed","level":4,"bypassesPlayerLimit":true}
+        ]"#;
+        let parsed = parse_ops_player_limit_bypass(entries);
+        assert_eq!(parsed, HashSet::from([[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]]));
+        assert!(parse_ops_player_limit_bypass("{}").is_empty());
     }
 
     #[test]

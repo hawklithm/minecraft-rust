@@ -15,6 +15,9 @@
 //! 13，收到 `player_position` 会回 0，区块批次结束会发 11。服务端不接就必须
 //! 靠"未知包静默丢弃"蒙混，一旦有状态依赖就会卡住。
 
+use std::collections::HashMap;
+use tokio::sync::watch;
+
 /// Native `ServerCommonPacketListenerImpl` keep-alive lifecycle.
 ///
 /// Times are monotonic milliseconds supplied by the connection loop so this
@@ -25,7 +28,6 @@ pub struct KeepAliveState {
     pending_challenge: Option<i64>,
     latency_ms: i32,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepAliveTick {
     Wait,
@@ -517,5 +519,223 @@ mod tests {
         assert_eq!(s.begin_teleport((0.0, 0.0, 0.0), 0.0, 0.0).teleport_id, i32::MAX as u32 - 1);
         assert_eq!(s.begin_teleport((1.0, 0.0, 0.0), 0.0, 0.0).teleport_id, 0,
             "Native increments, then wraps on Integer.MAX_VALUE, skipping that id");
+    }
+
+    #[test]
+    fn login_capacity_precedes_duplicate_kick_and_done_follows_release() {
+        let uuid = [7; 16];
+        let mut registry = AdmissionRegistry::default();
+        let mut lease = registry.new_lease(uuid, 41);
+        registry.validate_activation(&lease, 0, 2, false).unwrap();
+        registry.activate(&lease).unwrap();
+
+        assert_eq!(
+            registry.capacity_then_request_duplicate_disconnect(uuid, 1, 1, false).err(),
+            Some(AdmissionFailure::ServerFull),
+            "Native rejects a full server before signalling the matching old UUID"
+        );
+        assert_eq!(lease.take_kick(), None);
+        assert!(registry
+            .capacity_then_request_duplicate_disconnect(uuid, 1, 1, true)
+            .unwrap()
+            .is_some(), "an ops.json bypass flag admits past max before requesting the kick");
+
+        let mut done = registry
+            .capacity_then_request_duplicate_disconnect(uuid, 1, 2, false)
+            .unwrap()
+            .expect("matching active UUID receives the kick");
+        assert_eq!(lease.take_kick(), Some(SessionKickReason::DuplicateLogin));
+        assert!(!*done.borrow());
+        assert!(registry.release(&lease));
+        lease.signal_done();
+        assert!(done.has_changed().unwrap());
+        assert!(*done.borrow_and_update());
+    }
+
+    #[test]
+    fn final_admission_checks_duplicate_then_capacity_and_runtime_key() {
+        let mut registry = AdmissionRegistry::default();
+        let mut first = registry.new_lease([1; 16], 10);
+        let mut second_same_uuid = registry.new_lease([1; 16], 11);
+        let mut second_same_key = registry.new_lease([2; 16], 10);
+        registry.validate_activation(&second_same_key, 0, 2, false).unwrap();
+        registry.validate_activation(&first, 0, 1, false).unwrap();
+        registry.activate(&first).unwrap();
+
+        assert_eq!(
+            registry.validate_activation(&second_same_uuid, 1, 1, false),
+            Err(AdmissionFailure::DuplicateUuid),
+            "duplicate UUID check precedes the final capacity check"
+        );
+        assert_eq!(
+            registry.validate_activation(&second_same_key, 0, 2, false),
+            Err(AdmissionFailure::RuntimeKeyOccupied),
+            "the legacy name-key collision guard runs only at final admission"
+        );
+        assert!(!registry.release(&second_same_uuid));
+        assert!(!registry.release(&second_same_key));
+        assert!(registry.is_active(&first));
+        assert!(registry.release(&first));
+        first.signal_done();
+
+        let mut replacement = registry.new_lease([3; 16], 10);
+        registry.validate_activation(&replacement, 0, 1, false).unwrap();
+        registry.activate(&replacement).unwrap();
+        assert!(!registry.release(&first), "stale token cannot release the new key owner");
+        assert!(registry.is_active(&replacement));
+        assert!(registry.release(&replacement));
+        replacement.signal_done();
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKickReason {
+    DuplicateLogin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionFailure {
+    ServerFull,
+    DuplicateUuid,
+    RuntimeKeyOccupied,
+    StaleSession,
+}
+
+struct RuntimeKeyOwner {
+    uuid: [u8; 16],
+    token: u64,
+}
+
+struct ActivePlayerSession {
+    token: u64,
+    kick_tx: watch::Sender<Option<SessionKickReason>>,
+    done_tx: watch::Sender<bool>,
+}
+
+/// Per-connection ownership used while legacy World maps are still keyed by
+/// player name. The runtime-key claim is consumed by actual World setup and
+/// cleanup; it is not an online-player reservation.
+pub struct PlayerSessionLease {
+    pub uuid: [u8; 16],
+    pub runtime_key: u64,
+    pub token: u64,
+    kick_tx: watch::Sender<Option<SessionKickReason>>,
+    kick_rx: watch::Receiver<Option<SessionKickReason>>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl PlayerSessionLease {
+    pub fn take_kick(&mut self) -> Option<SessionKickReason> {
+        self.kick_rx.borrow_and_update().as_ref().copied()
+    }
+
+    pub fn signal_done(&self) {
+        self.done_tx.send_replace(true);
+    }
+}
+
+/// Server-side half of UUID admission and runtime-key ownership. Callers hold
+/// ServerState's admission mutex while checking capacity and changing online
+/// profiles, so those operations are linearized with session registration.
+pub struct AdmissionRegistry {
+    next_token: u64,
+    runtime_keys: HashMap<u64, RuntimeKeyOwner>,
+    active_by_uuid: HashMap<[u8; 16], ActivePlayerSession>,
+}
+
+impl Default for AdmissionRegistry {
+    fn default() -> Self {
+        Self { next_token: 1, runtime_keys: HashMap::new(), active_by_uuid: HashMap::new() }
+    }
+}
+
+impl AdmissionRegistry {
+    /// Allocate connection-local identity/channels only. Shared runtime-key
+    /// ownership begins in `activate`, alongside final admission and World commit.
+    pub fn new_lease(
+        &mut self,
+        uuid: [u8; 16],
+        runtime_key: u64,
+    ) -> PlayerSessionLease {
+        let token = self.next_token;
+        self.next_token = self.next_token.checked_add(1).expect("player session token exhausted");
+        let (kick_tx, kick_rx) = watch::channel(None);
+        let (done_tx, _done_rx) = watch::channel(false);
+        PlayerSessionLease { uuid, runtime_key, token, kick_tx, kick_rx, done_tx }
+    }
+
+    /// Native canPlayerLogin runs before duplicate disconnect. This method
+    /// preserves that order: a full server returns without signalling a kick.
+    pub fn capacity_then_request_duplicate_disconnect(
+        &mut self,
+        uuid: [u8; 16],
+        online_count: usize,
+        max_players: u32,
+        can_bypass_player_limit: bool,
+    ) -> Result<Option<watch::Receiver<bool>>, AdmissionFailure> {
+        if !can_bypass_player_limit && online_count as u64 >= u64::from(max_players) {
+            return Err(AdmissionFailure::ServerFull);
+        }
+        let Some(active) = self.active_by_uuid.get(&uuid) else { return Ok(None) };
+        let done_rx = active.done_tx.subscribe();
+        active.kick_tx.send_replace(Some(SessionKickReason::DuplicateLogin));
+        Ok(Some(done_rx))
+    }
+
+    pub fn validate_activation(
+        &self,
+        lease: &PlayerSessionLease,
+        online_count: usize,
+        max_players: u32,
+        can_bypass_player_limit: bool,
+    ) -> Result<(), AdmissionFailure> {
+        if self.active_by_uuid.contains_key(&lease.uuid) {
+            return Err(AdmissionFailure::DuplicateUuid);
+        }
+        if !can_bypass_player_limit && online_count as u64 >= u64::from(max_players) {
+            return Err(AdmissionFailure::ServerFull);
+        }
+        if self.runtime_keys.contains_key(&lease.runtime_key) {
+            return Err(AdmissionFailure::RuntimeKeyOccupied);
+        }
+        Ok(())
+    }
+
+    pub fn activate(&mut self, lease: &PlayerSessionLease) -> Result<(), AdmissionFailure> {
+        if self.active_by_uuid.contains_key(&lease.uuid) {
+            return Err(AdmissionFailure::DuplicateUuid);
+        }
+        if self.runtime_keys.contains_key(&lease.runtime_key) {
+            return Err(AdmissionFailure::RuntimeKeyOccupied);
+        }
+        self.runtime_keys.insert(lease.runtime_key, RuntimeKeyOwner { uuid: lease.uuid, token: lease.token });
+        self.active_by_uuid.insert(lease.uuid, ActivePlayerSession {
+            token: lease.token,
+            kick_tx: lease.kick_tx.clone(),
+            done_tx: lease.done_tx.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn owns_runtime_key(&self, lease: &PlayerSessionLease) -> bool {
+        self.runtime_keys.get(&lease.runtime_key)
+            .is_some_and(|owner| owner.uuid == lease.uuid && owner.token == lease.token)
+    }
+
+    pub fn is_active(&self, lease: &PlayerSessionLease) -> bool {
+        self.active_by_uuid.get(&lease.uuid).is_some_and(|session| session.token == lease.token)
+    }
+
+    /// Remove only state owned by this connection token. Returns whether the
+    /// online UUID entry was removed; callers remove its profile under the same
+    /// outer admission lock and signal `done` after World cleanup completes.
+    pub fn release(&mut self, lease: &PlayerSessionLease) -> bool {
+        if !self.owns_runtime_key(lease) { return false; }
+        self.runtime_keys.remove(&lease.runtime_key);
+        if self.active_by_uuid.get(&lease.uuid).is_some_and(|session| session.token == lease.token) {
+            self.active_by_uuid.remove(&lease.uuid);
+            true
+        } else {
+            false
+        }
     }
 }

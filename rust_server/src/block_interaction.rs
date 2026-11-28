@@ -749,6 +749,20 @@ pub struct ItemUseSnapshot {
     pub stack: crate::inventory::Stack,
 }
 
+/// Per-connection playerdata prepared during configuration without publishing
+/// it to shared World maps. The final admission gate consumes this snapshot.
+pub(crate) struct PreparedPlayerState {
+    name: String,
+    uuid: [u8; 16],
+    stored: crate::storage::StoredPlayer,
+    recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
+}
+
+pub(crate) struct PlayerSessionCleanup {
+    pub removed_entity: Option<u32>,
+    pub save_error: Option<String>,
+}
+
 pub struct BlockWorld {
     pub seed: u64,
     /// Deterministic RNG state for item-level randomness (currently the Unbreaking
@@ -996,6 +1010,8 @@ pub struct BlockWorld {
     pub tame_states: std::collections::BTreeMap<u32, crate::e127::TameState>,
     /// E127: player uuid (key = player_key) for owner metadata.
     pub player_uuids: std::collections::BTreeMap<u64, [u8; 16]>,
+    /// Active World-map ownership, paired with ServerState's session token.
+    player_session_tokens: std::collections::BTreeMap<u64, u64>,
     /// E127: selected offer index in the open trade window (SB 52).
     pub selected_trades: std::collections::BTreeMap<u64, u32>,
     /// E127: RCON `trade <id> <profession>` override.
@@ -1159,6 +1175,7 @@ impl BlockWorld {
             scoreboard: crate::scores::Scoreboard::default(),
             tame_states: std::collections::BTreeMap::new(),
             player_uuids: std::collections::BTreeMap::new(),
+            player_session_tokens: std::collections::BTreeMap::new(),
             selected_trades: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
@@ -1208,6 +1225,7 @@ impl BlockWorld {
         let id = self.player_entity_ids.remove(&key)?;
         self.player_latency_ms.remove(&key);
         self.entity_seen_by.remove(&id);
+        self.entity_equipment.remove(&id);
         self.player_camera_entities.remove(&key);
         self.player_active_effects.remove(&key);
         self.player_effect_tick_counts.remove(&key);
@@ -1366,6 +1384,143 @@ impl BlockWorld {
             self.recipe_book_dirty.insert(key);
         }
         changed
+    }
+
+    /// Prepare playerdata before configuration finish without changing any
+    /// shared player maps. The resulting snapshot is committed only after the
+    /// UUID/capacity admission gate accepts this connection.
+    pub(crate) fn prepare_player_session_state(
+        &mut self,
+        uuid: [u8; 16],
+        name: &str,
+    ) -> Result<PreparedPlayerState, String> {
+        if let Some(error) = &self.component_storage_error {
+            return Err(error.clone());
+        }
+        let stored = match self.storage.as_mut() {
+            Some(storage) => storage.load_player_checked(name)?,
+            None => None,
+        };
+        let recipe_unlock_advancement_progress = self.storage.as_ref()
+            .map(|storage| storage.load_recipe_advancement_progress(&uuid))
+            .unwrap_or_default();
+        let stored = stored.unwrap_or_else(|| {
+            let mut stored = crate::storage::StoredPlayer::default();
+            stored.vitals.set_game_mode(self.default_game_mode);
+            stored
+        });
+        Ok(PreparedPlayerState {
+            name: name.to_owned(),
+            uuid,
+            stored,
+            recipe_unlock_advancement_progress,
+        })
+    }
+
+    /// Atomically seed every persistent player map from an isolated snapshot.
+    /// All checks happen before the first shared-map mutation.
+    pub(crate) fn commit_player_session_state(
+        &mut self,
+        key: u64,
+        token: u64,
+        name: &str,
+        uuid: [u8; 16],
+        prepared: PreparedPlayerState,
+    ) -> Result<(), String> {
+        if prepared.name != name || prepared.uuid != uuid {
+            return Err("prepared player identity changed before commit".to_string());
+        }
+        if self.player_session_tokens.contains_key(&key)
+            || self.inventories.contains_key(&key)
+            || self.vitals.contains_key(&key)
+        {
+            return Err("runtime player key is already present in World".to_string());
+        }
+        let crate::storage::StoredPlayer {
+            inventory,
+            vitals,
+            active_effects,
+            recipe_book_known,
+            recipe_book_highlight,
+            recipe_book_settings,
+            pos,
+            rotation,
+            last_death,
+        } = prepared.stored;
+        self.player_session_tokens.insert(key, token);
+        self.player_names.insert(key, name.to_owned());
+        self.player_uuids.insert(key, uuid);
+        self.inventories.insert(key, inventory);
+        self.vitals.insert(key, vitals);
+        self.player_active_effects.insert(key, active_effects);
+        self.recipe_book_known.insert(key, recipe_book_known);
+        self.recipe_book_highlight.insert(key, recipe_book_highlight);
+        self.recipe_book_settings.insert(key, recipe_book_settings);
+        self.recipe_unlock_advancement_progress
+            .insert(key, prepared.recipe_unlock_advancement_progress);
+        if let Some(pos) = pos {
+            self.players.insert(key, pos);
+            self.restored_pose.insert(key, (pos, rotation.unwrap_or((0.0, 0.0))));
+        }
+        if let Some(rotation) = rotation {
+            self.player_rot.insert(key, rotation);
+        }
+        if let Some(last_death) = last_death {
+            self.last_death_pos.insert(key, last_death);
+        }
+        Ok(())
+    }
+
+    /// Save and remove all per-player World state only for the owning session
+    /// token. Returns `None` for a stale connection that no longer owns `key`.
+    pub(crate) fn leave_player_session(
+        &mut self,
+        key: u64,
+        token: u64,
+        save: bool,
+    ) -> Option<PlayerSessionCleanup> {
+        if self.player_session_tokens.get(&key).copied() != Some(token) {
+            return None;
+        }
+        self.close_container(key);
+        let save_error = if save { self.save_player_state(key).err() } else { None };
+        self.remove_player_pos(key);
+        self.leave_inventory(key);
+        self.player_rot.remove(&key);
+        self.restored_pose.remove(&key);
+        self.last_death_pos.remove(&key);
+        self.player_names.remove(&key);
+        self.player_uuids.remove(&key);
+        self.recipe_book_known.remove(&key);
+        self.recipe_book_highlight.remove(&key);
+        self.recipe_book_settings.remove(&key);
+        self.recipe_unlock_advancement_progress.remove(&key);
+        self.recipe_book_dirty.remove(&key);
+        self.use_item_remaining.remove(&key);
+        self.use_item_snapshot.remove(&key);
+        self.item_cooldowns.remove(&key);
+        self.cooldown_ticks.remove(&key);
+        self.attack_ticks.remove(&key);
+        self.player_take_xp_delay.remove(&key);
+        self.client_information.remove(&key);
+        self.debug_subscriptions.remove(&key);
+        self.crafting.remove(&key);
+        self.workbenches.remove(&key);
+        self.stonecutters.remove(&key);
+        self.anvil_sessions.remove(&key);
+        self.anvil_item_names.remove(&key);
+        self.selected_trades.remove(&key);
+        self.trading_with.remove(&key);
+        self.pending_damage.retain(|damage| damage.victim != key);
+        let seen = self.player_entity_ids.get(&key)
+            .map(|id| self.entity_seen_by.contains_key(id))
+            .unwrap_or(false);
+        let removed_entity = self.leave_player_entity(key).filter(|_| seen);
+        self.clear_waypoints_for(key);
+        self.clear_minecart_rider(key);
+        self.drop_broadcast_listener(key);
+        self.player_session_tokens.remove(&key);
+        Some(PlayerSessionCleanup { removed_entity, save_error })
     }
 
     /// Load `playerdata/<name>.dat` **once** per session and seed both
@@ -15080,6 +15235,70 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod player_session_admission_tests {
+    use super::*;
+
+    #[test]
+    fn playerdata_prepare_is_isolated_until_token_owned_commit_and_leave() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_player_session_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let uuid = crate::crypt::offline_player_uuid("AdmissionPlayer");
+        let key = 0xA11CE;
+        let mut world = BlockWorld::with_storage(42, &dir);
+
+        let prepared = world.prepare_player_session_state(uuid, "AdmissionPlayer").unwrap();
+        assert!(!world.inventories.contains_key(&key));
+        assert!(!world.vitals.contains_key(&key));
+        assert!(!world.player_uuids.contains_key(&key));
+        assert!(!world.player_session_tokens.contains_key(&key));
+
+        world.commit_player_session_state(key, 71, "AdmissionPlayer", uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (4.5, 70.0, -2.5));
+        world.use_item_remaining.insert(key, 19);
+        world.item_cooldowns.insert(key, std::collections::BTreeMap::from([
+            ("minecraft:potion".to_string(), (90, 40)),
+        ]));
+        world.cooldown_ticks.insert(key, 50);
+        world.attack_ticks.insert(key, 13);
+        world.player_rot.insert(key, (45.0, 10.0));
+        world.restored_pose.insert(key, ((4.5, 70.0, -2.5), (45.0, 10.0)));
+        assert_eq!(world.player_session_tokens.get(&key), Some(&71));
+        assert!(world.leave_player_session(key, 70, true).is_none(), "stale token cannot clean the owner");
+        assert!(world.inventories.contains_key(&key));
+
+        let cleaned = world.leave_player_session(key, 71, true).expect("owner cleanup");
+        assert!(cleaned.save_error.is_none());
+        assert!(!world.inventories.contains_key(&key));
+        assert!(!world.vitals.contains_key(&key));
+        assert!(!world.player_entity_ids.contains_key(&key));
+        assert!(!world.player_session_tokens.contains_key(&key));
+        assert!(!world.use_item_remaining.contains_key(&key));
+        assert!(!world.use_item_snapshot.contains_key(&key));
+        assert!(!world.item_cooldowns.contains_key(&key));
+        assert!(!world.cooldown_ticks.contains_key(&key));
+        assert!(!world.attack_ticks.contains_key(&key));
+        assert!(!world.player_rot.contains_key(&key));
+        assert!(!world.restored_pose.contains_key(&key));
+        assert!(!world.player_names.contains_key(&key));
+        assert!(!world.player_uuids.contains_key(&key));
+        assert!(!world.recipe_book_known.contains_key(&key));
+
+        let restored = world.prepare_player_session_state(uuid, "AdmissionPlayer").unwrap();
+        assert_eq!(restored.stored.pos, Some((4.5, 70.0, -2.5)));
+        world.commit_player_session_state(key, 72, "AdmissionPlayer", uuid, restored).unwrap();
+        assert!(!world.use_item_remaining.contains_key(&key), "reconnect does not resume an old use action");
+        assert!(!world.item_cooldowns.contains_key(&key), "non-persistent cooldowns do not cross player instances");
+        assert_eq!(world.player_session_tokens.get(&key), Some(&72));
+        world.leave_player_session(key, 72, true).expect("replacement cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
