@@ -288,6 +288,10 @@ pub struct PlayerPhysics {
     pub no_jump_delay: u32,
     pub crouching: bool,
     pub attributes: PlayerMovementAttributes,
+    pub abilities: crate::client::PlayerAbilities,
+    pub jump_was_held: bool,
+    pub jump_trigger_time: u8,
+    pub no_physics: bool,
 }
 
 impl PlayerPhysics {
@@ -304,6 +308,10 @@ impl PlayerPhysics {
             no_jump_delay: 0,
             crouching: false,
             attributes: PlayerMovementAttributes::default(),
+            abilities: crate::client::PlayerAbilities::default(),
+            jump_was_held: false,
+            jump_trigger_time: 0,
+            no_physics: false,
         }
     }
     /// Pose height (`Avatar.POSES`): 0.6 swimming, 1.5 crouching, 1.8 standing.
@@ -681,8 +689,15 @@ pub fn tick(
     jump_held: bool,
     sneak_held: bool,
 ) {
+    if p.flying() {
+        p.crouching = false;
+        p.swimming = false;
+        tick_flying(p, world, forward, strafe, yaw, jump_held, sneak_held);
+        p.jump_was_held = jump_held;
+        return;
+    }
     // Input flags first: the pose drives water state / eye height this tick.
-    p.crouching = sneak_held && !p.flying();
+    p.crouching = sneak_held;
     // LocalPlayer.modifyInput scales the normalized movement vector by the
     // SNEAKING_SPEED attribute while crouching/crawling. Normalize before the
     // scale so diagonal sneak input remains slower instead of being renormalized.
@@ -708,6 +723,7 @@ pub fn tick(
     } else {
         p.no_jump_delay = 0;
     }
+    p.jump_was_held = jump_held;
     // `Player#travel` L1342-1348：游泳时把垂直速度拉向视线方向。
     if p.swimming {
         let look_y = -((pitch * DEG_TO_RAD).sin()) as f64;
@@ -734,6 +750,53 @@ pub fn tick(
     } else {
         tick_land(p, world, forward, strafe, sin, cos);
     }
+}
+
+/// Native Player.travel flight branch: vertical key input is applied before
+/// travel, then the prior vertical velocity is restored with 0.6 damping.
+// shortcut: grounded flight uses the standard .6 friction constant rather than
+// querying the block below the player; special block friction and the complete
+// travel solver remain outside this slice.
+fn tick_flying(p: &mut PlayerPhysics, world: &World, mut forward: f32, mut strafe: f32,
+    yaw: f32, jump_held: bool, sneak_held: bool) {
+    let input_length = (forward * forward + strafe * strafe).sqrt();
+    if input_length > 1.0 { forward /= input_length; strafe /= input_length; }
+    let flying_speed = p.abilities.flying_speed;
+    let on_ground_at_start = p.on_ground;
+    let vertical = jump_held as i8 as f32 - sneak_held as i8 as f32;
+    p.velocity.y += (vertical * flying_speed * 3.0) as f64;
+    let vertical_after_input = p.velocity.y;
+    // Native Player.getFrictionInfluencedSpeed uses getSpeed() while grounded,
+    // and Abilities.flyingSpeed while airborne. The .6 standard block friction
+    // is at the <=.6 threshold, so the grounded value is the movement attribute.
+    let horizontal_speed = if on_ground_at_start {
+        movement_speed(&p.attributes, p.sprinting)
+    } else if p.sprinting {
+        flying_speed * 2.0
+    } else {
+        flying_speed
+    };
+    let (sin, cos) = yaw_sin_cos(yaw);
+    move_relative(p, forward, strafe, horizontal_speed, sin, cos);
+    let old_velocity = p.velocity;
+    let (resolved, on_ground) = if p.no_physics {
+        // Native spectator entities use Entity.noPhysics and bypass block
+        // collision rather than merely receiving creative flight abilities.
+        (p.velocity, false)
+    } else {
+        resolve_collision(
+            world, p.bounding_box(), p.velocity, p.attributes.step_height_for_collision(), p.on_ground)
+    };
+    p.position = p.position.add(resolved);
+    p.on_ground = on_ground;
+    let horizontal_drag = if on_ground_at_start {
+        (GROUND_FRICTION * HORIZONTAL_DRAG) as f64
+    } else {
+        HORIZONTAL_DRAG as f64
+    };
+    p.velocity.x = if !mth_equal(old_velocity.x, resolved.x) { 0.0 } else { resolved.x * horizontal_drag };
+    p.velocity.z = if !mth_equal(old_velocity.z, resolved.z) { 0.0 } else { resolved.z * horizontal_drag };
+    p.velocity.y = vertical_after_input * 0.6;
 }
 
 impl PlayerPhysics {
@@ -773,7 +836,14 @@ impl PlayerPhysics {
         if self.in_water { 1.0 } else { 0.0 }
     }
     pub fn flying(&self) -> bool {
-        false // creative/spectator flight not modeled (boundary)
+        self.abilities.flying()
+    }
+
+    /// Native LocalPlayer calls the ordinary ground jump when flight is
+    /// enabled while grounded, including the existing sprint impulse path.
+    pub fn jump_for_flight_transition(&mut self, yaw: f32) {
+        let (sin, cos) = yaw_sin_cos(yaw);
+        jump_from_ground(self, sin, cos);
     }
 }
 

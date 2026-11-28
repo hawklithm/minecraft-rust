@@ -101,8 +101,42 @@ pub struct PlayerAbilities {
 }
 
 impl PlayerAbilities {
+    pub fn invulnerable(self) -> bool {
+        self.flags & 0x01 != 0
+    }
+    pub fn flying(self) -> bool {
+        self.flags & 0x02 != 0
+    }
+    pub fn may_fly(self) -> bool {
+        self.flags & 0x04 != 0
+    }
     pub fn instant_build(self) -> bool {
         self.flags & 0x08 != 0
+    }
+
+    pub fn set_flying(&mut self, flying: bool) {
+        if flying { self.flags |= 0x02; } else { self.flags &= !0x02; }
+    }
+
+    /// Native GameType.updatePlayerAbilities adjusts fresh/current abilities
+    /// when a player enters a game mode. Speeds and unrelated future bits stay intact.
+    pub fn apply_game_mode(&mut self, mode: GameMode) {
+        match mode {
+            GameMode::Creative => self.flags |= 0x0d, // invulnerable, mayfly, instabuild; preserve flying
+            GameMode::Spectator => self.flags = (self.flags & !0x0f) | 0x07,
+            GameMode::Survival | GameMode::Adventure => self.flags &= !0x0f,
+        }
+    }
+
+    /// Native ServerboundPlayerAbilitiesPacket carries only the flying bit.
+    pub fn encode_serverbound(self) -> Vec<u8> {
+        vec![if self.flying() { 0x02 } else { 0x00 }]
+    }
+}
+
+impl Default for PlayerAbilities {
+    fn default() -> Self {
+        Self { flags: 0, flying_speed: 0.05, walking_speed: 0.1 }
     }
 }
 

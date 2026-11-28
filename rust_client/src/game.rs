@@ -291,15 +291,33 @@ pub struct NetState {
 pub struct PlayerModeState {
     pub game_mode: Option<GameMode>,
     pub abilities: Option<PlayerAbilities>,
+    reset_jump_input: bool,
 }
 
 impl PlayerModeState {
     fn apply(&mut self, event: GameEvent) {
         match event {
-            GameEvent::GameModeChanged(mode) => self.game_mode = Some(mode),
+            GameEvent::GameModeChanged(mode) => {
+                self.game_mode = Some(mode);
+                let mut abilities = self.abilities.unwrap_or_default();
+                abilities.apply_game_mode(mode);
+                self.abilities = Some(abilities);
+            }
             GameEvent::PlayerAbilities(abilities) => self.abilities = Some(abilities),
             _ => {}
         }
+    }
+
+    fn rebuild_abilities_for_respawn(&mut self) {
+        // Native constructs fresh defaults, then MultiPlayerGameMode.adjustPlayer
+        // applies the current game mode. It does not wait for a later CB 65.
+        // shortcut: use the known mode until Respawn's embedded mode is decoded.
+        let mut abilities = PlayerAbilities::default();
+        if let Some(mode) = self.game_mode {
+            abilities.apply_game_mode(mode);
+        }
+        self.abilities = Some(abilities);
+        self.reset_jump_input = true;
     }
 }
 
@@ -512,7 +530,14 @@ impl GameSession {
     ) {
         let mut state = self.player_mode.lock().unwrap();
         state.game_mode = game_mode;
-        state.abilities = abilities;
+        state.abilities = match (game_mode, abilities) {
+            (Some(mode), None) => {
+                let mut abilities = PlayerAbilities::default();
+                abilities.apply_game_mode(mode);
+                Some(abilities)
+            }
+            (_, abilities) => abilities,
+        };
     }
 
     pub fn is_creative_mode(&self) -> bool {
@@ -588,6 +613,28 @@ impl GameSession {
             (net.take_pending_player_position(), net.teleport_revision, net.movement_attributes())
         };
         self.player.attributes = movement_attributes;
+        let (game_mode, abilities, spectator_flight_sync, reset_jump_input) = {
+            let mut state = self.player_mode.lock().unwrap();
+            let mut abilities = state.abilities.unwrap_or_default();
+            let mut sync = false;
+            let reset_jump_input = state.reset_jump_input || state.abilities.is_none();
+            state.reset_jump_input = false;
+            if state.game_mode == Some(GameMode::Spectator) && abilities.may_fly() && !abilities.flying() {
+                abilities.set_flying(true);
+                state.abilities = Some(abilities);
+                sync = true;
+            }
+            (state.game_mode, state.abilities.unwrap_or(abilities), sync.then_some(abilities), reset_jump_input)
+        };
+        if reset_jump_input {
+            self.player.jump_trigger_time = 0;
+            self.player.jump_was_held = self.input.jump;
+        }
+        self.player.abilities = abilities;
+        self.player.no_physics = game_mode == Some(GameMode::Spectator);
+        if let Some(abilities) = spectator_flight_sync {
+            self.queue_packet(SB_PLAYER_ABILITIES, abilities.encode_serverbound());
+        }
         if let Some(position) = pending_position {
             let before_pos = (self.player.position.x, self.player.position.y, self.player.position.z);
             let before_velocity = (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z);
@@ -613,12 +660,34 @@ impl GameSession {
         let forward = (self.input.forward as i32 - self.input.back as i32) as f32;
         let strafe = (self.input.left as i32 - self.input.right as i32) as f32;
         self.player.sprinting = self.input.sprint && forward > 0.0;
+        let jump_edge = self.input.jump && !self.player.jump_was_held;
+        if self.player.jump_trigger_time > 0 {
+            self.player.jump_trigger_time -= 1;
+        }
+        let mut toggled_flight = false;
+        if self.player.abilities.may_fly() && game_mode != Some(GameMode::Spectator) && jump_edge {
+            if self.player.jump_trigger_time > 0 {
+                let mut abilities = self.player.abilities;
+                abilities.set_flying(!abilities.flying());
+                self.player.abilities = abilities;
+                self.player_mode.lock().unwrap().abilities = Some(abilities);
+                self.queue_packet(SB_PLAYER_ABILITIES, abilities.encode_serverbound());
+                toggled_flight = true;
+                if abilities.flying() && self.player.on_ground {
+                    self.player.jump_for_flight_transition(self.yaw);
+                }
+                self.player.jump_trigger_time = 0;
+            } else {
+                self.player.jump_trigger_time = 7;
+            }
+        }
         let trace_input = std::env::var_os("MC_INPUT_TRACE").is_some();
         let before_physics = trace_input.then(|| (
             (self.player.position.x, self.player.position.y, self.player.position.z),
             (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z),
             self.player.on_ground,
         ));
+        let jump_for_physics = self.input.jump && !(toggled_flight && !self.player.abilities.flying());
         let held = (self.input.forward, self.input.back, self.input.left, self.input.right,
             self.input.jump, self.input.sneak, self.input.sprint);
         let world = self.world.lock().unwrap();
@@ -629,10 +698,26 @@ impl GameSession {
             strafe,
             self.yaw,
             self.pitch,
-            self.input.jump,
+            jump_for_physics,
             self.input.sneak,
         );
+        // A flight toggle consumes Native's jump edge even when the ordinary
+        // ground-jump path is suppressed on the same tick.
+        self.player.jump_was_held = self.input.jump;
         drop(world);
+        if self.player.flying()
+            && self.player.on_ground
+            && self.player.abilities.may_fly()
+            && game_mode != Some(GameMode::Spectator)
+        {
+            // Native LocalPlayer exits flight immediately on landing and
+            // synchronizes the flying bit through onUpdateAbilities.
+            let mut abilities = self.player.abilities;
+            abilities.set_flying(false);
+            self.player.abilities = abilities;
+            self.player_mode.lock().unwrap().abilities = Some(abilities);
+            self.queue_packet(SB_PLAYER_ABILITIES, abilities.encode_serverbound());
+        }
         if let Some((before_pos, before_velocity, before_on_ground)) = before_physics {
             let after_pos = (self.player.position.x, self.player.position.y, self.player.position.z);
             let after_velocity = (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z);
@@ -718,6 +803,131 @@ mod player_mode_state_tests {
         );
         assert!(!unknown.is_creative_mode(), "abilities alone do not grant game mode");
         assert!(!unknown.shows_survival_hud());
+    }
+
+    #[test]
+    fn native_flight_mode_lifecycle_adjusts_fresh_respawn_abilities_without_cb65() {
+        let session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.set_initial_player_state(Some(GameMode::Creative), None);
+        {
+            let state = session.player_mode.lock().unwrap();
+            let abilities = state.abilities.unwrap();
+            assert!(abilities.may_fly() && abilities.instant_build() && abilities.invulnerable());
+            assert!(!abilities.flying());
+            assert_eq!((abilities.flying_speed, abilities.walking_speed), (0.05, 0.1));
+        }
+
+        {
+            let mut state = session.player_mode.lock().unwrap();
+            state.abilities = Some(PlayerAbilities { flags: 0x0f, flying_speed: 0.9, walking_speed: 0.8 });
+            state.rebuild_abilities_for_respawn(); // Native fresh LocalPlayer + current GameType adjustment
+            let abilities = state.abilities.unwrap();
+            assert_eq!(abilities.flags & 0x0f, 0x0d, "creative respawn does not copy old flying");
+            assert_eq!((abilities.flying_speed, abilities.walking_speed), (0.05, 0.1));
+            assert!(state.reset_jump_input);
+        }
+
+        session.apply_player_mode_event(GameEvent::GameModeChanged(GameMode::Spectator));
+        {
+            let state = session.player_mode.lock().unwrap();
+            let abilities = state.abilities.unwrap();
+            assert_eq!(abilities.flags & 0x0f, 0x07, "spectator immediately grants flight/invulnerability");
+            assert!(abilities.flying() && abilities.may_fly() && abilities.invulnerable());
+            assert!(!abilities.instant_build());
+        }
+
+        session.apply_player_mode_event(GameEvent::GameModeChanged(GameMode::Survival));
+        let abilities = session.player_mode.lock().unwrap().abilities.unwrap();
+        assert_eq!(abilities.flags & 0x0f, 0, "ordinary mode clears all four mode ability bits");
+    }
+
+    #[test]
+    fn creative_double_jump_predicts_flight_and_queues_native_ability_packet() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.set_initial_player_state(
+            Some(GameMode::Creative),
+            Some(PlayerAbilities { flags: 0x04, flying_speed: 0.05, walking_speed: 0.1 }),
+        );
+        session.player.on_ground = true;
+        session.input.jump = true;
+        session.tick(); // first press starts Native's double-tap window
+        assert!(!session.player.flying());
+        assert!(session.net.lock().unwrap().drain_outbox().is_empty());
+
+        session.input.jump = false;
+        session.tick();
+        session.input.jump = true;
+        session.tick();
+
+        assert!(session.player.flying());
+        assert!(session.player.velocity.y > 0.0);
+        assert_eq!(session.net.lock().unwrap().drain_outbox(), vec![(SB_PLAYER_ABILITIES, vec![0x02])]);
+    }
+
+    #[test]
+    fn spectator_mayfly_auto_enables_and_syncs_flight() {
+        let mut world = World::new();
+        world.insert_chunk(crate::world::ChunkData {
+            x: 0, z: 0,
+            sections: (0..24).map(|_| crate::world::SectionData {
+                blocks: vec![0; 4096], biomes: vec![0; 64],
+            }).collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        });
+        world.set_block(0, 64, 1, 1);
+        let mut session = GameSession::new(world, Vec3::new(0.5, 64.0, 0.5));
+        session.set_initial_player_state(
+            Some(GameMode::Spectator),
+            Some(PlayerAbilities { flags: 0x04, flying_speed: 0.05, walking_speed: 0.1 }),
+        );
+        session.player.velocity.z = 1.0;
+        session.tick();
+        assert!(session.player.flying());
+        assert!(session.player.position.z > 1.4, "spectator noPhysics passes through the wall");
+        assert_eq!(session.net.lock().unwrap().drain_outbox(), vec![(SB_PLAYER_ABILITIES, vec![0x02])]);
+    }
+
+    #[test]
+    fn native_flight_uses_abilities_speed_for_vertical_motion() {
+        let mut player = PlayerPhysics::new(Vec3::new(0.0, 64.0, 0.0));
+        player.abilities = PlayerAbilities { flags: 0x02, flying_speed: 0.05, walking_speed: 0.1 };
+        physics::tick(&mut player, &World::new(), 0.0, 0.0, 0.0, 0.0, true, false);
+        assert!((player.position.y - 64.15).abs() < 1e-6,
+            "jump contributes flyingSpeed * 3: position={} velocity={}", player.position.y, player.velocity.y);
+        assert!((player.velocity.y - 0.09).abs() < 1e-6,
+            "travel applies native 0.6 vertical damping: position={} velocity={}", player.position.y, player.velocity.y);
+
+        let mut grounded = PlayerPhysics::new(Vec3::new(0.0, 64.0, 0.0));
+        grounded.on_ground = true;
+        grounded.abilities = PlayerAbilities { flags: 0x02, flying_speed: 0.05, walking_speed: 0.1 };
+        physics::tick(&mut grounded, &World::new(), 1.0, 0.0, 0.0, 0.0, false, false);
+        assert!((grounded.position.z - 0.1).abs() < 1e-6,
+            "Native grounded flight uses Player.getSpeed instead of flyingSpeed");
+    }
+
+    #[test]
+    fn creative_flight_landing_disables_and_sends_ability_update() {
+        let mut world = World::new();
+        world.insert_chunk(crate::world::ChunkData {
+            x: 0, z: 0,
+            sections: (0..24).map(|_| crate::world::SectionData {
+                blocks: vec![0; 4096], biomes: vec![0; 64],
+            }).collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        });
+        world.set_block(0, 63, 0, 1);
+        let mut session = GameSession::new(world, Vec3::new(0.5, 64.05, 0.5));
+        session.set_initial_player_state(
+            Some(GameMode::Creative),
+            Some(PlayerAbilities { flags: 0x06, flying_speed: 0.05, walking_speed: 0.1 }),
+        );
+        session.player.velocity.y = -0.2;
+        session.tick();
+        assert!(session.player.on_ground);
+        assert!(!session.player.flying());
+        assert_eq!(session.net.lock().unwrap().drain_outbox(), vec![(SB_PLAYER_ABILITIES, vec![0x00])]);
     }
 }
 
@@ -964,6 +1174,7 @@ fn spawn_net_thread_inner(
                                     if let Ok(mut state) = net.lock() {
                                         state.apply_respawn_data_to_keep(generation, flags);
                                     }
+                                    player_mode.lock().unwrap().rebuild_abilities_for_respawn();
                                 }
                             }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
