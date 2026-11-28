@@ -48,6 +48,95 @@ fn keepalive_now_ms() -> i64 {
         .elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
+fn read_login_varint(payload: &[u8], offset: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for index in 0..5 {
+        let byte = *payload.get(*offset)?;
+        *offset += 1;
+        value |= u32::from(byte & 0x7F) << (index * 7);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Native ServerboundHelloPacket is exactly [UTF-8 name][UUID]; the handler
+/// authenticates the name and intentionally does not use the supplied UUID.
+fn decode_login_hello(payload: &[u8]) -> Option<(String, [u8; 16])> {
+    let mut offset = 0;
+    let name_len = read_login_varint(payload, &mut offset)? as usize;
+    if name_len > 48 {
+        return None;
+    }
+    let name_end = offset.checked_add(name_len)?;
+    let name = std::str::from_utf8(payload.get(offset..name_end)?).ok()?.to_owned();
+    let java_chars: Vec<u16> = name.encode_utf16().collect();
+    if java_chars.len() > 16 || java_chars.iter().any(|&c| c <= 32 || c >= 127) {
+        return None;
+    }
+    offset = name_end;
+    let uuid_end = offset.checked_add(16)?;
+    let uuid = payload.get(offset..uuid_end)?.try_into().ok()?;
+    (uuid_end == payload.len()).then_some((name, uuid))
+}
+
+/// Playerdata is still keyed by a filename derived from the account name. Keep
+/// the existing safe subset until storage is keyed by UUID, separately from
+/// Native's broader `StringUtil.isValidPlayerName` check.
+fn legacy_storage_name_is_safe(name: &str) -> bool {
+    (3..=16).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_login_ack_packet(packet: Option<(u32, Vec<u8>)>) -> bool {
+    matches!(packet, Some((3, payload)) if payload.is_empty())
+}
+
+#[cfg(test)]
+mod login_packet_validation_tests {
+    use super::*;
+
+    #[test]
+    fn login_hello_requires_valid_name_uuid_and_no_tail() {
+        let uuid = [0xA5; 16];
+        let mut payload = Vec::new();
+        p::write_string(&mut payload, "Alice");
+        payload.extend_from_slice(&uuid);
+        assert_eq!(decode_login_hello(&payload), Some(("Alice".into(), uuid)));
+
+        assert_eq!(decode_login_hello(&payload[..payload.len() - 1]), None, "truncated UUID");
+        let mut tailed = payload.clone();
+        tailed.push(0);
+        assert_eq!(decode_login_hello(&tailed), None, "Native PacketDecoder rejects tail bytes");
+        assert_eq!(decode_login_hello(&[0x80]), None, "unterminated name length");
+
+        let mut punctuation_name = Vec::new();
+        p::write_string(&mut punctuation_name, "ab!");
+        punctuation_name.extend_from_slice(&uuid);
+        assert_eq!(decode_login_hello(&punctuation_name), Some(("ab!".into(), uuid)));
+        assert!(!legacy_storage_name_is_safe("ab!"), "legacy name-based storage guard is separate");
+        let mut empty_name = Vec::new();
+        p::write_string(&mut empty_name, "");
+        empty_name.extend_from_slice(&uuid);
+        assert_eq!(decode_login_hello(&empty_name), Some(("".into(), uuid)));
+        assert!(!legacy_storage_name_is_safe(""));
+        let mut control_name = Vec::new();
+        p::write_string(&mut control_name, "ab\n");
+        control_name.extend_from_slice(&uuid);
+        assert_eq!(decode_login_hello(&control_name), None);
+        assert!(legacy_storage_name_is_safe("Alice_9"));
+    }
+
+    #[test]
+    fn login_ack_must_be_packet_three_with_unit_body() {
+        assert!(is_login_ack_packet(Some((3, Vec::new()))));
+        assert!(!is_login_ack_packet(Some((2, Vec::new()))));
+        assert!(!is_login_ack_packet(Some((3, vec![0]))));
+        assert!(!is_login_ack_packet(None));
+    }
+}
+
 fn encode_self_player_info(uuid: [u8; 16], name: &str, game_mode: u32, latency: u32) -> Vec<u8> {
     let profile = crate::player_sync::PlayerProfile { name: name.to_owned(), properties: Vec::new() };
     let data = crate::player_sync::PlayerEntryData {
@@ -879,10 +968,10 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     if packet.0 != 0 {
         return Ok(());
     }
-    let mut off = 0usize;
-    let name = p::read_string(&packet.1, &mut off);
-    // StringUtil.isValidPlayerName: [A-Za-z0-9_]{3,16}
-    if name.len() < 3 || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    let Some((name, _client_profile_uuid)) = decode_login_hello(&packet.1) else {
+        return Ok(());
+    };
+    if !legacy_storage_name_is_safe(&name) {
         return Ok(());
     }
     let threshold = state.compression_threshold();
@@ -980,8 +1069,11 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         p::write_varint(&mut finished, 0);
         finished.extend_from_slice(&state.session_id);
         conn.write_packet_plain(2, &finished).await?;
-        // wait for login acknowledged (id 0x03) over the encrypted channel
-        let _ = conn.read_packet_encrypted().await?;
+        // LoginFinished moves Native to PROTOCOL_SWITCHING; the next packet
+        // must be the unit login acknowledgement (id 3) before configuration.
+        if !is_login_ack_packet(conn.read_packet_encrypted().await?) {
+            return Ok(());
+        }
     } else {
         // offline: compression (0x03) then finished (0x02)
         profile_uuid = crypt::offline_player_uuid(&name);
@@ -998,7 +1090,9 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         p::write_varint(&mut finished, 0);
         finished.extend_from_slice(&state.session_id);
         conn.write_packet_plain(2, &finished).await?;
-        let _ = conn.read_packet_plain().await?; // acknowledged
+        if !is_login_ack_packet(conn.read_packet_plain().await?) {
+            return Ok(());
+        }
     }
     // An unavailable configuration epoch must fail before registering a player.
     state.registry_snapshot.as_ref().map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error.clone()))?;
