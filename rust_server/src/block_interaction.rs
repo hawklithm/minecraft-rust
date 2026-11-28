@@ -914,6 +914,8 @@ pub struct BlockWorld {
     pub vitals: std::collections::BTreeMap<u64, crate::vitals::Vitals>,
     /// `LivingEntity.activeEffects`, keyed by the same player session key.
     pub player_active_effects: std::collections::BTreeMap<u64, crate::mob_effects::ActiveEffects>,
+    /// `LivingEntity.tickCount` subset used by infinite-duration effect cadence.
+    pub player_effect_tick_counts: std::collections::BTreeMap<u64, u32>,
     pub mob_active_effects: std::collections::BTreeMap<u32, crate::mob_effects::ActiveEffects>,
     pub player_rot: std::collections::BTreeMap<u64, (f32, f32)>,
     /// E74: damage events waiting to be pushed to the owning connection
@@ -1111,6 +1113,7 @@ impl BlockWorld {
             player_names: std::collections::BTreeMap::new(),
             vitals: std::collections::BTreeMap::new(),
             player_active_effects: std::collections::BTreeMap::new(),
+            player_effect_tick_counts: std::collections::BTreeMap::new(),
             mob_active_effects: std::collections::BTreeMap::new(),
             player_rot: std::collections::BTreeMap::new(),
             pending_damage: Vec::new(),
@@ -1184,6 +1187,7 @@ impl BlockWorld {
     /// the same key within a session is idempotent; a reconnect gets a fresh id.
     pub fn join_player_entity(&mut self, key: u64) -> u32 {
         if let Some(&id) = self.player_entity_ids.get(&key) {
+            self.player_effect_tick_counts.entry(key).or_default();
             return id;
         }
         let id = self.take_entity_id();
@@ -1197,6 +1201,7 @@ impl BlockWorld {
         self.entity_seen_by.remove(&id);
         self.player_camera_entities.remove(&key);
         self.player_active_effects.remove(&key);
+        self.player_effect_tick_counts.remove(&key);
         Some(id)
     }
 
@@ -1800,9 +1805,9 @@ impl BlockWorld {
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
             self.clock.tick();
-            // E77: every player gets one FoodData#tick per world tick.
-            self.tick_all_food();
             self.tick_all_active_effects();
+            // Entity status effects run before ServerPlayer's FoodData tick.
+            self.tick_all_food();
             // E361: `LivingEntity#updateUsingItem` runs on the entity tick.
             self.tick_all_using_items();
             // E369: `ItemCooldowns#tick` runs on the player tick.
@@ -1863,6 +1868,22 @@ impl BlockWorld {
     }
 
     fn tick_all_active_effects(&mut self) {
+        let player_keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
+        let mut effect_ticks = Vec::new();
+        for key in player_keys {
+            let tick_count = self.player_effect_tick_counts.entry(key).or_default();
+            *tick_count = tick_count.wrapping_add(1);
+            if let Some(effects) = self.player_active_effects.get(&key) {
+                for effect in effects.iter() {
+                    effect_ticks.push((key, *tick_count, effect.id, effect.details.duration, effect.details.amplifier));
+                }
+            }
+        }
+        for (key, entity_tick_count, effect_id, duration, amplifier) in effect_ticks {
+            if self.vitals.get(&key).is_some_and(crate::vitals::Vitals::is_dead) { continue; }
+            self.apply_player_status_effect_tick(key, entity_tick_count, effect_id, duration, amplifier);
+        }
+
         let mut changes = Vec::new();
         for (&key, effects) in &mut self.player_active_effects {
             let Some(&entity_id) = self.player_entity_ids.get(&key) else { continue };
@@ -1883,6 +1904,61 @@ impl BlockWorld {
         }
         for (entity_id, effect_id, replacement) in changes {
             self.publish_effect_change(entity_id, effect_id, replacement.as_ref());
+        }
+    }
+
+    fn apply_player_status_effect_tick(
+        &mut self,
+        key: u64,
+        entity_tick_count: u32,
+        effect_id: u32,
+        duration: i32,
+        amplifier: i32,
+    ) {
+        if duration == 0 || (duration < 0 && duration != -1) { return; }
+        let Some(name) = crate::mob_effects::MOB_EFFECTS.by_id(effect_id as usize).map(|effect| effect.path) else { return };
+        let amplifier = amplifier.max(0);
+        let tick_time = if duration == -1 { entity_tick_count as i32 } else { duration };
+        let periodic = |base: i32| {
+            let interval = base.wrapping_shr(amplifier as u32);
+            interval <= 0 || tick_time % interval == 0
+        };
+        match name {
+            "regeneration" if periodic(50) => {
+                if let Some(vitals) = self.vitals.get_mut(&key) {
+                    if vitals.health < crate::vitals::MAX_HEALTH { vitals.heal(1.0); }
+                }
+            }
+            "poison" if periodic(25) => {
+                if self.vitals.get(&key).is_some_and(|vitals| vitals.health > 1.0) {
+                    let source = crate::damage::DamageSource::of_type("magic");
+                    self.hurt_player(key, 1.0, &source);
+                }
+            }
+            "wither" if periodic(40) => {
+                let source = crate::damage::DamageSource::of_type("wither");
+                self.hurt_player(key, 1.0, &source);
+            }
+            "hunger" => {
+                if let Some(vitals) = self.vitals.get_mut(&key) {
+                    crate::food::cause_exhaustion(vitals, 0.005 * (amplifier + 1) as f32);
+                }
+            }
+            "instant_health" if tick_time >= 1 => {
+                let amount = 4_i32.wrapping_shl(amplifier as u32).max(0) as f32;
+                if let Some(vitals) = self.vitals.get_mut(&key) { vitals.heal(amount); }
+            }
+            "instant_damage" if tick_time >= 1 => {
+                let amount = 6_i32.wrapping_shl(amplifier as u32) as f32;
+                let source = crate::damage::DamageSource::of_type("magic");
+                self.hurt_player(key, amount, &source);
+            }
+            "saturation" if tick_time >= 1 => {
+                if let Some(vitals) = self.vitals.get_mut(&key) {
+                    crate::food::eat(vitals, amplifier.saturating_add(1), 1.0);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3337,6 +3413,7 @@ impl BlockWorld {
         vitals.damage_cooldown = 0.0;
         vitals.hurt_time = 0;
         vitals.last_hurt = 0.0;
+        self.player_effect_tick_counts.insert(key, 0);
         // E75: respawn at the world spawn (death::WORLD_SPAWN), facing zero.
         self.players
             .insert(key, crate::death::WORLD_SPAWN);
@@ -3449,6 +3526,7 @@ impl BlockWorld {
         self.inventories.remove(&key);
         self.vitals.remove(&key);
         self.player_active_effects.remove(&key);
+        self.player_effect_tick_counts.remove(&key);
     }
 
     /// hotbar slot, `None`
@@ -12793,6 +12871,88 @@ mod tests {
             assert_eq!(world.player_active_effects[&key].get(effect_id).unwrap().details, details);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn install_effect(world: &mut BlockWorld, key: u64, name: &str, amplifier: i32, duration: i32) {
+        let id = crate::mob_effects::MOB_EFFECTS.id_of(name).unwrap() as u32;
+        world.player_active_effects.entry(key).or_default().apply(crate::mob_effects::ActiveEffect {
+            id,
+            details: component_core::EffectDetails {
+                amplifier, duration, ambient: false, particles: true, icon: true, hidden: None,
+            },
+        });
+    }
+
+    fn effect_player(world: &mut BlockWorld, key: u64, health: f32) {
+        world.join_vitals(key);
+        world.vitals.get_mut(&key).unwrap().health = health;
+        world.set_player_pos(key, (0.5, 64.0, 0.5));
+        world.join_player_entity(key);
+    }
+
+    fn next_world_tick(world: &mut BlockWorld, now: &mut std::time::Instant) {
+        *now += std::time::Duration::from_millis(50);
+        assert_eq!(world.tick_world_at(*now), 1);
+    }
+
+    #[test]
+    fn player_periodic_effects_use_duration_phase_entity_tick_count_and_native_poison_gate() {
+        let mut world = BlockWorld::new(42);
+        world.natural_regen = false;
+        effect_player(&mut world, 1, 14.0);
+        effect_player(&mut world, 2, 1.5);
+        effect_player(&mut world, 3, 1.0);
+        effect_player(&mut world, 4, 3.0);
+        install_effect(&mut world, 1, "regeneration", 0, 100);
+        install_effect(&mut world, 2, "poison", 0, 25);
+        install_effect(&mut world, 3, "poison", 0, 25);
+        install_effect(&mut world, 4, "wither", 0, 40);
+
+        let mut now = std::time::Instant::now();
+        assert_eq!(world.tick_world_at(now), 0);
+        next_world_tick(&mut world, &mut now);
+        assert_eq!(world.vitals[&1].health, 15.0, "finite regeneration uses duration 100 as the cadence input");
+        assert_eq!(world.vitals[&2].health, 0.5, "poison applies at health > 1, without flooring health");
+        assert_eq!(world.vitals[&3].health, 1.0, "poison does not apply at health <= 1");
+        assert_eq!(world.vitals[&4].health, 2.0, "wither applies a magic-style 1 point hit at duration 40");
+
+        let mut infinite = BlockWorld::new(43);
+        infinite.natural_regen = false;
+        effect_player(&mut infinite, 5, 14.0);
+        install_effect(&mut infinite, 5, "regeneration", 0, -1);
+        let mut tick = std::time::Instant::now();
+        assert_eq!(infinite.tick_world_at(tick), 0);
+        for _ in 0..49 { next_world_tick(&mut infinite, &mut tick); }
+        assert_eq!(infinite.vitals[&5].health, 14.0, "infinite duration cadence uses entity tickCount, not -1");
+        next_world_tick(&mut infinite, &mut tick);
+        assert_eq!(infinite.vitals[&5].health, 15.0);
+    }
+
+    #[test]
+    fn player_instant_effects_and_hunger_use_native_tick_consumers() {
+        let mut world = BlockWorld::new(44);
+        world.natural_regen = false;
+        effect_player(&mut world, 6, 10.0);
+        {
+            let vitals = world.vitals.get_mut(&6).unwrap();
+            vitals.food = 10;
+            vitals.saturation = 0.0;
+        }
+        install_effect(&mut world, 6, "instant_health", 0, 1);
+        install_effect(&mut world, 6, "instant_damage", 0, 1);
+        install_effect(&mut world, 6, "saturation", 1, 1);
+        install_effect(&mut world, 6, "hunger", 1, 2);
+
+        let mut now = std::time::Instant::now();
+        assert_eq!(world.tick_world_at(now), 0);
+        next_world_tick(&mut world, &mut now);
+        assert_eq!(world.vitals[&6].health, 8.0, "instant health heals 4, instant damage then hurts 6 through hurt_player");
+        assert_eq!(world.vitals[&6].food, 12, "Saturation amplifier I calls FoodData.eat(2, 1.0)");
+        assert_eq!(world.vitals[&6].saturation, 4.0);
+        assert!((world.vitals[&6].exhaustion - 0.01).abs() < 1e-7, "Hunger I adds 0.005 * 2 exhaustion each tick");
+        assert!(world.player_active_effects[&6].get(crate::mob_effects::MOB_EFFECTS.id_of("instant_health").unwrap() as u32).is_none(), "one tick instant effect expires after applying");
+        next_world_tick(&mut world, &mut now);
+        assert!((world.vitals[&6].exhaustion - 0.02).abs() < 1e-7);
     }
 
 }

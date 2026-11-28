@@ -162,8 +162,13 @@ impl ActiveEffects {
         let mut changes = Vec::new();
         for id in ids {
             let Some(effect) = self.0.get_mut(&id) else { continue };
+            if effect.details.duration <= 0 && effect.details.duration != -1 {
+                self.0.remove(&id);
+                changes.push((id, None));
+                continue;
+            }
             tick_details(&mut effect.details);
-            if effect.details.duration == 0 {
+            if effect.details.duration <= 0 && effect.details.duration != -1 {
                 if let Some(hidden) = effect.details.hidden.take() {
                     effect.details = *hidden;
                 } else {
@@ -172,7 +177,7 @@ impl ActiveEffects {
                     continue;
                 }
             }
-            if effect.details.duration == 0 {
+            if effect.details.duration <= 0 && effect.details.duration != -1 {
                 self.0.remove(&id);
                 changes.push((id, None));
                 continue;
@@ -321,5 +326,11 @@ mod tests {
         assert_eq!(active.get(0).unwrap().details.duration, -1);
         for _ in 0..130 { active.tick(); }
         assert_eq!(active.get(0).unwrap().details.duration, -1, "infinite effects remain active");
+
+        let mut expired = details(0, -2);
+        expired.hidden = Some(Box::new(details(0, 30)));
+        active.apply(ActiveEffect { id: 1, details: expired });
+        assert!(active.tick().contains(&(1, None)), "negative non-infinite durations expire");
+        assert!(active.get(1).is_none());
     }
 }
