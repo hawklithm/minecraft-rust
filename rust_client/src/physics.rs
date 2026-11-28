@@ -264,22 +264,40 @@ impl PlayerPhysics {
     }
 }
 
-/// Block collision scan: every non-air, non-fluid block in the cells overlapped
-/// by `region` produces its unit-cube Aabb (full-cube boundary, no special shapes).
+/// Block collision scan using the native cached shape for each wire state id.
+/// Dynamic states deliberately retain the previous conservative unit-cube
+/// behavior until their world/entity collision context is available.
 pub fn block_aabbs(world: &World, region: &Aabb) -> Vec<Aabb> {
-    let x0 = (region.min.x - EPSILON).floor() as i32;
-    let x1 = (region.max.x + EPSILON).floor() as i32;
-    let y0 = (region.min.y - EPSILON).floor() as i32;
-    let y1 = (region.max.y + EPSILON).floor() as i32;
-    let z0 = (region.min.z - EPSILON).floor() as i32;
-    let z1 = (region.max.z + EPSILON).floor() as i32;
+    let table = component_core::voxel::table().ok();
+    let max_offset = table.map(|t| t.max_offset()).unwrap_or([1.0; 3]);
+    let min_offset = table.map(|t| t.min_offset()).unwrap_or([0.0; 3]);
+    // A shape can extend outside its owner cell (oak fences reach 1.5 blocks
+    // high), so include source cells below/above the queried player region.
+    let x0 = (region.min.x - max_offset[0] - EPSILON).floor() as i32;
+    let x1 = (region.max.x - min_offset[0] + EPSILON).floor() as i32;
+    let y0 = (region.min.y - max_offset[1] - EPSILON).floor() as i32;
+    let y1 = (region.max.y - min_offset[1] + EPSILON).floor() as i32;
+    let z0 = (region.min.z - max_offset[2] - EPSILON).floor() as i32;
+    let z1 = (region.max.z - min_offset[2] + EPSILON).floor() as i32;
     let mut out = Vec::new();
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
                 if let Some(id) = world.block(x, y, z) {
-                    if id != AIR && id != WATER && id != LAVA {
-                        out.push(Aabb::block(x, y, z));
+                    if let Some(shape) = table.and_then(|t| t.state_local(id)) {
+                        let origin = Vec3::new(x as f64, y as f64, z as f64);
+                        out.extend(shape.boxes().iter().map(|b| Aabb::new(
+                            origin.add(Vec3::new(b.min[0], b.min[1], b.min[2])),
+                            origin.add(Vec3::new(b.max[0], b.max[1], b.max[2])),
+                        )).filter(|collider| collider.intersects(region)));
+                    } else if id != AIR && id != WATER && id != LAVA {
+                        // ContextRequired states (currently bamboo, shulker
+                        // boxes, moving piston, pointed dripstone, powder snow,
+                        // scaffolding and sulfur spike) use the legacy collision
+                        // policy. Their stored empty-context samples are never
+                        // mistaken for exact runtime results.
+                        let fallback = Aabb::block(x, y, z);
+                        if fallback.intersects(region) { out.push(fallback); }
                     }
                 }
             }
@@ -925,5 +943,36 @@ mod tests {
         }
         assert!(p.velocity.y < 0.0, "gravity did not build a fall velocity");
         assert!(p.position.y < y0, "did not fall over 5 ticks");
+    }
+
+    #[test]
+    fn native_collision_shapes_drive_client_queries_across_negative_coords_and_state_changes() {
+        let mut world = flat_world(-64, 0);
+        assert!(world.set_block(0, 64, 0, 15_251)); // native bottom stone_slab state
+        let upper_half = Aabb::new(Vec3::new(0.2, 64.6, 0.2), Vec3::new(0.8, 64.9, 0.8));
+        assert!(block_aabbs(&world, &upper_half).is_empty(), "bottom slab has no collision in its upper half");
+        let lower_half = Aabb::new(Vec3::new(0.2, 64.2, 0.2), Vec3::new(0.8, 64.4, 0.8));
+        let slab_boxes = block_aabbs(&world, &lower_half);
+        assert_eq!(slab_boxes.len(), 1);
+        assert_eq!(slab_boxes[0].min.y, 64.0);
+        assert_eq!(slab_boxes[0].max.y, 64.5);
+
+        assert!(world.set_block(0, 64, 0, 1)); // stone replaces the slab state
+        assert_eq!(block_aabbs(&world, &upper_half).len(), 1, "state change selects the new native shape");
+        assert!(world.set_block(0, 64, 0, 89)); // water state
+        assert!(block_aabbs(&world, &lower_half).is_empty(), "native fluid state has empty collision");
+
+        let mut negative = World::new();
+        negative.insert_chunk(ChunkData {
+            x: -1, z: -1,
+            sections: (0..24).map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] }).collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        });
+        assert!(negative.set_block(-1, 64, -1, 15_251));
+        let above_negative_slab = Aabb::new(Vec3::new(-0.8, 64.6, -0.8), Vec3::new(-0.2, 64.9, -0.2));
+        assert!(block_aabbs(&negative, &above_negative_slab).is_empty(), "negative owner cell is included in large-shape scan");
+        let touching_negative_slab = Aabb::new(Vec3::new(-0.8, 64.2, -0.8), Vec3::new(-0.2, 64.4, -0.2));
+        assert_eq!(block_aabbs(&negative, &touching_negative_slab).len(), 1);
     }
 }

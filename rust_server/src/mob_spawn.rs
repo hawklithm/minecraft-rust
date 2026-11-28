@@ -832,7 +832,10 @@ fn is_valid_empty_spawn_block(
     world.block(pos) == Some(AIR)
 }
 
-/// `Level#noCollision(AABB)` for the mob box (full-cube blocks only).
+/// `Level#noCollision(AABB)` for the mob box. State-local blocks use the
+/// verified native collision boxes; context-dependent states preserve this
+/// caller's existing solid-block fallback until its entity/world context is
+/// modeled.
 fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
     let x0 = pos.0 as f64 + 0.5 - width as f64 / 2.0;
     let x1 = pos.0 as f64 + 0.5 + width as f64 / 2.0;
@@ -840,16 +843,41 @@ fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
     let z1 = pos.2 as f64 + 0.5 + width as f64 / 2.0;
     let y0 = pos.1 as f64;
     let y1 = pos.1 as f64 + height as f64;
-    let min_x = x0.floor() as i32;
-    let max_x = (x1 - 1e-7).floor() as i32;
-    let min_z = z0.floor() as i32;
-    let max_z = (z1 - 1e-7).floor() as i32;
-    let min_y = y0.floor() as i32;
-    let max_y = (y1 - 1e-7).floor() as i32;
+    let table = component_core::voxel::table().ok();
+    let max_offset = table.map(|t| t.max_offset()).unwrap_or([1.0; 3]);
+    let min_offset = table.map(|t| t.min_offset()).unwrap_or([0.0; 3]);
+    // Include owner cells whose native collision shapes extend beyond their
+    // unit cell (for example fence rails reach 1.5 blocks above the ground).
+    let min_x = (x0 - max_offset[0] - 1e-7).floor() as i32;
+    let max_x = (x1 - min_offset[0] + 1e-7).floor() as i32;
+    let min_z = (z0 - max_offset[2] - 1e-7).floor() as i32;
+    let max_z = (z1 - min_offset[2] + 1e-7).floor() as i32;
+    let min_y = (y0 - max_offset[1] - 1e-7).floor() as i32;
+    let max_y = (y1 - min_offset[1] + 1e-7).floor() as i32;
     for x in min_x..=max_x {
         for y in min_y..=max_y {
             for z in min_z..=max_z {
-                if is_solid(world.block((x, y, z)).unwrap_or(AIR)) {
+                let cell = (x, y, z);
+                let block_id = world.block(cell).unwrap_or(AIR);
+                if let Some(shape) = table.and_then(|t| t.state_local(world.state_at(cell))) {
+                    for box_ in shape.boxes() {
+                        let bx0 = x as f64 + box_.min[0];
+                        let by0 = y as f64 + box_.min[1];
+                        let bz0 = z as f64 + box_.min[2];
+                        let bx1 = x as f64 + box_.max[0];
+                        let by1 = y as f64 + box_.max[1];
+                        let bz1 = z as f64 + box_.max[2];
+                        if x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 && z0 < bz1 && z1 > bz0 {
+                            return false;
+                        }
+                    }
+                } else if is_solid(block_id)
+                    && x0 < x as f64 + 1.0 && x1 > x as f64
+                    && y0 < y as f64 + 1.0 && y1 > y as f64
+                    && z0 < z as f64 + 1.0 && z1 > z as f64
+                {
+                    // Explicit context fallback: do not read the dynamic
+                    // state's context-free sample as if it were exact.
                     return false;
                 }
             }
@@ -918,6 +946,53 @@ mod tests {
         // the surface that is 0, i.e. dark enough for monsters.
         w.set_player_pos(1, (8.0, 62.0, 8.0));
         w
+    }
+
+    #[test]
+    fn native_collision_shape_no_collision_uses_state_id_and_large_shape_reach() {
+        let mut world = BlockWorld::new(7);
+        world.get_or_generate(-1, -1);
+        let slab = crate::block_interaction::block_registry()
+            .id_of("stone_slab")
+            .expect("native stone slab") as u32;
+        assert!(world.set_block_with_props(
+            (-1, 64, -1), slab, &[ ("type", "bottom"), ("waterlogged", "false") ],
+        ));
+        let bottom_slab = crate::state_props::state_id(
+            slab, &[("type", "bottom"), ("waterlogged", "false")],
+        ).expect("native bottom slab state");
+        assert_eq!(world.state_at((-1, 64, -1)), bottom_slab);
+        assert!(
+            no_collision(&world, (-1, 65, -1), 0.6, 1.8),
+            "a mob standing above the slab has no collision; scan still checks the cell below its feet",
+        );
+        assert!(
+            !no_collision(&world, (-1, 64, -1), 0.6, 1.8),
+            "a mob overlapping the bottom slab must collide",
+        );
+
+        let fence = crate::block_interaction::block_registry()
+            .id_of("oak_fence").expect("native fence") as u32;
+        assert!(world.set_block((-1, 200, -1), fence));
+        let fence_state = world.state_at((-1, 200, -1));
+        let fence_shape = component_core::voxel::table().unwrap().state_local(fence_state).unwrap();
+        assert_eq!(fence_shape.boxes().iter().map(|b| b.max[1]).fold(0.0, f64::max), 1.5);
+        assert!(
+            !no_collision(&world, (-1, 201, -1), 0.6, 1.8),
+            "the mob AABB intersects the fence top rail in the owner cell below its feet",
+        );
+
+        let shulker = crate::block_interaction::block_registry()
+            .id_of("shulker_box").expect("native shulker box") as u32;
+        assert!(is_solid(shulker), "legacy fallback test requires a solid dynamic block");
+        assert!(world.set_block((-1, 210, -1), shulker));
+        let shulker_state = world.state_at((-1, 210, -1));
+        assert_eq!(
+            component_core::voxel::table().unwrap().recorded(shulker_state).unwrap().context(),
+            component_core::voxel::ContextRequirement::RuntimeContext,
+        );
+        assert!(no_collision(&world, (-1, 212, -1), 0.6, 1.8), "nonintersecting dynamic unit fallback must not reject a spawn");
+        assert!(!no_collision(&world, (-1, 210, -1), 0.6, 1.8), "intersecting dynamic fallback still rejects a spawn");
     }
 
     fn force_biome(chunk: &mut WorldChunk, id: u32) {

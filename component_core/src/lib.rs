@@ -11,6 +11,7 @@ pub mod prototypes;
 pub mod identifier;
 pub mod registry_context;
 pub mod persistent;
+pub mod voxel;
 mod consumable;
 pub use consumable::{ConsumeEffect, ConsumeEffectInstance, MobEffectHolderSet, NativeConsumable as Consumable, SoundEventData, SoundEventHolder};
 pub use checked_output::{encoded_stack_len, write_nbt_checked, write_nbt_file_checked,
