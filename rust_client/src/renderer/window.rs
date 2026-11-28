@@ -4164,6 +4164,8 @@ impl ApplicationHandler for PlayApp {
             yaw_before, pitch_before, pending_before,
             format_args!("drained=({dx:.3},{dy:.3}) sensitivity={:.4}", self.options.sensitivity));
         self.session.apply_mouse_with_sensitivity(dx, dy, self.options.sensitivity);
+        self.session
+            .set_audio_master_volume(self.hud.client_options.master_volume);
         trace_input(self.input_trace, "mouse_apply_end", self.mouse_grabbed, self.input_focused,
             self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
             format_args!("applied=({dx:.3},{dy:.3}) yaw_before={yaw_before:.3} pitch_before={pitch_before:.3}"));

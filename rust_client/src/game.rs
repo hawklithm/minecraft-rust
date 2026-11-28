@@ -287,6 +287,8 @@ pub struct NetState {
     experience: Option<ExperienceState>,
     survival_status: SurvivalStatusState,
     movement_attributes: crate::physics::PlayerMovementAttributes,
+    audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
+    local_player_entity_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -354,6 +356,7 @@ pub struct GameSession {
     /// Server game mode and abilities, shared with inbound packets and UI gates.
     pub player_mode: Arc<Mutex<PlayerModeState>>,
     pub ticks: u64,
+    audio: crate::audio::AudioEngine,
 }
 
 /// Session tick rate: vanilla is 20 TPS and rust_server's game loop ticks at
@@ -374,6 +377,8 @@ impl Default for NetState {
             experience: None,
             survival_status: SurvivalStatusState::default(),
             movement_attributes: crate::physics::PlayerMovementAttributes::default(),
+            audio_commands: std::collections::VecDeque::new(),
+            local_player_entity_id: None,
         }
     }
 }
@@ -381,6 +386,8 @@ impl Default for NetState {
 impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
+        self.audio_commands.clear();
+        self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
         self.experience = None;
         self.survival_status = SurvivalStatusState::default();
         self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
@@ -395,6 +402,8 @@ impl NetState {
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
+            self.audio_commands.clear();
+            self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
             self.experience = None;
             self.survival_status = SurvivalStatusState::default();
             self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
@@ -495,6 +504,16 @@ impl NetState {
         self.outbox.drain(..).collect()
     }
 
+    fn queue_audio(&mut self, generation: u64, command: crate::audio::SoundCommand) -> bool {
+        if self.connection_generation != Some(generation) { return false; }
+        self.audio_commands.push_back(command);
+        true
+    }
+
+    fn drain_audio(&mut self) -> Vec<crate::audio::SoundCommand> {
+        self.audio_commands.drain(..).collect()
+    }
+
     fn take_pending_player_position(&mut self) -> Option<crate::client::PlayerPosition> {
         self.pending_player_position.take()
     }
@@ -526,6 +545,7 @@ impl GameSession {
             chat: Arc::new(Mutex::new(crate::chat::ChatHistory::default())),
             player_mode: Arc::new(Mutex::new(PlayerModeState::default())),
             ticks: 0,
+            audio: crate::audio::AudioEngine::default(),
         };
         session.reset_net_baseline();
         session
@@ -592,6 +612,10 @@ impl GameSession {
         }
     }
 
+    pub fn set_audio_master_volume(&mut self, value: f32) {
+        self.audio.set_master_volume(value);
+    }
+
     /// Apply mouse motion (pixels) to yaw/pitch. Called per render frame,
     /// not per tick (vanilla applies look per frame too).
     pub fn apply_mouse(&mut self, dx: f64, dy: f64) {
@@ -616,9 +640,21 @@ impl GameSession {
     /// forward/strafe input, sprint = Ctrl+W, integrate C2 physics against
     /// the shared world, publish the net snapshot.
     pub fn tick(&mut self) {
-        let (pending_position, teleport_revision, movement_attributes) = {
+        let (
+            pending_position,
+            teleport_revision,
+            movement_attributes,
+            audio_commands,
+            local_player_entity_id,
+        ) = {
             let mut net = self.net.lock().unwrap();
-            (net.take_pending_player_position(), net.teleport_revision, net.movement_attributes())
+            (
+                net.take_pending_player_position(),
+                net.teleport_revision,
+                net.movement_attributes(),
+                net.drain_audio(),
+                net.local_player_entity_id,
+            )
         };
         self.player.attributes = movement_attributes;
         let (game_mode, abilities, spectator_flight_sync, reset_jump_input) = {
@@ -713,6 +749,29 @@ impl GameSession {
         // ground-jump path is suppressed on the same tick.
         self.player.jump_was_held = self.input.jump;
         drop(world);
+        let local_player_position = [
+            self.player.position.x,
+            self.player.position.y,
+            self.player.position.z,
+        ];
+        let listener = [
+            local_player_position[0],
+            local_player_position[1] + self.player.eye_height(),
+            local_player_position[2],
+        ];
+        let entities = self.entities.lock().unwrap().entities.clone();
+        self.audio
+            .update_listener(listener, local_player_position, self.yaw, &entities, local_player_entity_id);
+        for command in audio_commands {
+            self.audio.consume(
+                command,
+                listener,
+                local_player_position,
+                self.yaw,
+                &entities,
+                local_player_entity_id,
+            );
+        }
         if self.player.flying()
             && self.player.on_ground
             && self.player.abilities.may_fly()
@@ -1087,7 +1146,11 @@ fn spawn_net_thread_inner(
         state.begin_connection_generation(generation);
     }
     let local_player_entity_id = live.local_player_entity_id();
-    inventory.lock().unwrap().registry_context=live.registry_context();
+    let registry_context = live.registry_context();
+    if let Ok(mut state) = net.lock() {
+        state.local_player_entity_id = local_player_entity_id;
+    }
+    inventory.lock().unwrap().registry_context = live.registry_context();
     std::thread::spawn(move || {
         struct NetThreadExit {
             generation: u64,
@@ -1204,6 +1267,21 @@ fn spawn_net_thread_inner(
                             reporter.reset(snapshot);
                         }
                         GameEvent::Packet { id, payload } => match id {
+                            CB_SOUND => {
+                                if let Some(command) = crate::audio::decode_sound(&payload, &registry_context) {
+                                    net.lock().unwrap().queue_audio(generation, command);
+                                }
+                            }
+                            CB_SOUND_ENTITY => {
+                                if let Some((_entity, command)) = crate::audio::decode_sound_entity(&payload, &registry_context) {
+                                    net.lock().unwrap().queue_audio(generation, command);
+                                }
+                            }
+                            CB_STOP_SOUND => {
+                                if let Some(command) = crate::audio::decode_stop_sound(&payload) {
+                                    net.lock().unwrap().queue_audio(generation, command);
+                                }
+                            }
                             CB_SET_EXPERIENCE => {
                                 if let Some(experience) = decode_set_experience(&payload) {
                                     net.lock().unwrap().update_experience(generation, experience);
@@ -1965,5 +2043,37 @@ mod experience_state_tests {
         }
         session.tick();
         assert_eq!(session.player.attributes, expected);
+    }
+
+    #[test]
+    fn audio_fifo_preserves_stop_under_pressure_and_connection_generation_boundaries() {
+        let play = |event: &str| crate::audio::SoundCommand::Play {
+            event: event.to_owned(),
+            category: crate::audio::SoundSource::Blocks,
+            position: Some([0.0, 0.0, 0.0]),
+            source_entity: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        };
+        let stop = crate::audio::SoundCommand::Stop { category: None, event: None };
+        let mut net = NetState::default();
+        net.begin_connection_generation(21);
+        assert_eq!(net.drain_audio(), vec![stop.clone()]);
+        for i in 0..600 { assert!(net.queue_audio(21, play(&format!("minecraft:step_{i}")))); }
+        assert!(net.queue_audio(21, stop.clone()));
+        let queued = net.drain_audio();
+        assert_eq!(queued.len(), 601);
+        assert_eq!(queued.last(), Some(&stop));
+
+        assert!(net.queue_audio(21, play("minecraft:old_generation")));
+        net.begin_connection_generation(22);
+        assert_eq!(net.drain_audio(), vec![stop.clone()], "reconnect replaces stale plays with an all-stop");
+        assert!(!net.queue_audio(21, play("minecraft:stale")));
+        assert!(net.queue_audio(22, play("minecraft:current")));
+        net.clear_connection_generation(21);
+        assert_eq!(net.drain_audio(), vec![play("minecraft:current")], "old worker cleanup cannot stop the new session");
+        net.clear_connection_generation(22);
+        assert_eq!(net.drain_audio(), vec![stop], "active voices receive a stop when the current connection ends");
     }
 }

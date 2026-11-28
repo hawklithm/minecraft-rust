@@ -27,6 +27,7 @@ pub mod physics;
 pub mod protocol;
 pub mod world;
 pub mod renderer;
+pub mod audio;
 
 // pyronyx 0.5 declares vkGetInstanceProcAddr as an external symbol but only
 // links the Windows Vulkan import library when VULKAN_SDK is set. Resolve the
