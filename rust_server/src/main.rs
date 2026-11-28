@@ -13,6 +13,7 @@
 mod blocks;
 mod blocks_data;
 mod worldgen;
+mod heightmap_predicates;
 mod density_dag;
 mod feature_placement;
 mod bundler;

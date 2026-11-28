@@ -624,28 +624,30 @@ pub fn send_to_client(h: HeightmapType) -> bool {
 
 /// `Heightmap.primeHeightmaps` (L103-140) + `SimpleBitStorage(9, 256)`.
 pub fn compute_heightmaps(sections: &[WorldSection]) -> Vec<(HeightmapType, Vec<i64>)> {
+    compute_heightmaps_with_state_overrides(sections, &std::collections::HashMap::new())
+}
+
+/// Same native heightmap scan, with the world's out-of-band block-state
+/// overrides applied by flattened chunk cell index `y*256 + z*16 + x`.
+pub fn compute_heightmaps_with_state_overrides(
+    sections: &[WorldSection],
+    state_overrides: &std::collections::HashMap<usize, u32>,
+) -> Vec<(HeightmapType, Vec<i64>)> {
     let mut raws: Vec<Vec<i64>> = HeightmapType::ALL
         .iter()
         .map(|_| vec![0i64; chunk_nbt::bit_storage_long_count(9, 256)])
         .collect();
-    let densities = vec![0f32; HEIGHT as usize];
     let values_per_long = 64usize / 9; // 7
 
     for lz in 0..16usize {
         for lx in 0..16usize {
-            let column: Vec<u32> = (0..HEIGHT as usize)
-                .map(|yi| sections[yi / 16].get(lx, yi % 16, lz))
-                .collect();
-            let not_air: Vec<bool> = column.iter().map(|id| *id != AIR).collect();
-            let solid: Vec<bool> = column.iter().map(|id| is_solid(*id)).collect();
-            // WORLD_SURFACE / MOTION_BLOCKING / MOTION_BLOCKING_NO_LEAVES all
-            // match non-air (fluids count for motion blocking).
-            let matches: [&Vec<bool>; 6] = [
-                &not_air, &not_air, &solid, &solid, &not_air, &not_air,
-            ];
+            let heights = height_values_for_column(|yi| {
+                let id = sections[yi / 16].get(lx, yi % 16, lz);
+                let cell = yi * 256 + lz * 16 + lx;
+                state_overrides.get(&cell).copied().unwrap_or_else(|| crate::block_states::state_of(id))
+            });
             for i in 0..HeightmapType::ALL.len() {
-                let height = heightmap_scan(MIN_Y, &densities, matches[i]);
-                let stored = (height - MIN_Y) as i64;
+                let stored = (heights[i] - MIN_Y) as i64;
                 let idx = lx + lz * 16;
                 let cell = idx / values_per_long;
                 let off = ((idx - cell * values_per_long) * 9) as u32;
@@ -654,6 +656,28 @@ pub fn compute_heightmaps(sections: &[WorldSection]) -> Vec<(HeightmapType, Vec<
         }
     }
     HeightmapType::ALL.iter().copied().zip(raws).collect()
+}
+
+fn height_values_for_column<F>(state_at: F) -> [i32; 6]
+where F: Fn(usize) -> u32 {
+    use crate::heightmap_predicates::Predicate as P;
+    let predicates = [P::NotAir, P::NotAir, P::OceanFloor, P::OceanFloor,
+        P::MotionBlocking, P::MotionBlockingNoLeaves];
+    let mut heights = [MIN_Y; 6];
+    let mut found = [false; 6];
+    for yi in (0..HEIGHT as usize).rev() {
+        let state = state_at(yi);
+        let mut all_found = true;
+        for i in 0..predicates.len() {
+            if !found[i] && crate::heightmap_predicates::matches(state, predicates[i]) {
+                heights[i] = MIN_Y + yi as i32 + 1;
+                found[i] = true;
+            }
+            all_found &= found[i];
+        }
+        if all_found { break; }
+    }
+    heights
 }
 
 fn unique_ids(values: &[u32]) -> Vec<u32> {
@@ -744,9 +768,36 @@ impl WorldChunk {
     /// S1 (E55): set one block in the chunk's sections and refresh the six
     /// heightmaps (vanilla updates heightmaps on every `setBlock`).
     pub fn set_block_in_section(&mut self, lx: usize, block_y: i32, lz: usize, id: u32) {
+        self.set_block_in_section_with_state_overrides(lx, block_y, lz, id, &[]);
+    }
+
+    pub fn set_block_in_section_with_state_overrides(
+        &mut self, lx: usize, block_y: i32, lz: usize, id: u32, state_overrides: &[Option<u32>],
+    ) {
         let yi = (block_y - MIN_Y) as usize;
         self.sections[yi / 16].set(lx, yi % 16, lz, id);
-        self.heightmaps = compute_heightmaps(&self.sections);
+        self.update_heightmap_column_with_state_overrides(lx, lz, state_overrides);
+    }
+
+    pub fn update_heightmap_column_with_state_overrides(
+        &mut self, lx: usize, lz: usize, state_overrides: &[Option<u32>],
+    ) {
+        assert!(state_overrides.is_empty() || state_overrides.len() == HEIGHT as usize);
+        let heights = height_values_for_column(|yi| {
+            let block = self.sections[yi / 16].get(lx, yi % 16, lz);
+            state_overrides.get(yi).copied().flatten()
+                .unwrap_or_else(|| crate::block_states::state_of(block))
+        });
+        let index = lx + lz * 16;
+        let cell = index / 7;
+        let shift = ((index % 7) * 9) as u32;
+        let mask = 0x1ffu64 << shift;
+        for (kind, data) in &mut self.heightmaps {
+            let height = heights[*kind as usize];
+            if let Some(value) = data.get_mut(cell) {
+                *value = ((*value as u64 & !mask) | (((height - MIN_Y) as u64 & 0x1ff) << shift)) as i64;
+            }
+        }
     }
 
     /// Palettes + counts for one section (NBT and wire share the values).
@@ -1136,6 +1187,76 @@ mod tests {
         ] {
             assert_eq!(reg.id_of(name), Some(id as usize), "block {name}");
         }
+    }
+
+    #[test]
+    fn native_heightmaps_use_tags_fluids_and_state_overrides() {
+        fn height(maps: &[(HeightmapType, Vec<i64>)], kind: HeightmapType) -> i32 {
+            let data = &maps.iter().find(|(h, _)| *h == kind).unwrap().1;
+            let i = 0usize; // x=0,z=0
+            MIN_Y + ((data[i / 7] as u64 >> ((i % 7) * 9)) & 511) as i32
+        }
+        fn put(sections: &mut [WorldSection], y: i32, id: u32) {
+            let yi = (y - MIN_Y) as usize;
+            sections[yi / 16].set(0, yi % 16, 0, id);
+        }
+        let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
+            .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8)).collect();
+        let grass = block_id("short_grass").unwrap();
+        let leaves = block_id("oak_leaves").unwrap();
+        let sign = block_id("oak_wall_sign").unwrap();
+        put(&mut sections, -60, STONE);
+        put(&mut sections, 5, grass);
+        put(&mut sections, 10, WATER);
+        put(&mut sections, 20, leaves);
+        put(&mut sections, 40, sign);
+
+        let default_maps = compute_heightmaps(&sections);
+        assert_eq!(height(&default_maps, HeightmapType::WorldSurface), 41);
+        assert_eq!(height(&default_maps, HeightmapType::OceanFloor), 21);
+        assert_eq!(height(&default_maps, HeightmapType::MotionBlocking), 21);
+        assert_eq!(height(&default_maps, HeightmapType::MotionBlockingNoLeaves), 11);
+
+        let y = 40;
+        let sign_state = crate::state_props::state_id_or_default(sign, &[("waterlogged", "true")]);
+        let index = ((y - MIN_Y) as usize) * 256;
+        let overrides = std::collections::HashMap::from([(index, sign_state)]);
+        let wet_maps = compute_heightmaps_with_state_overrides(&sections, &overrides);
+        assert_eq!(height(&wet_maps, HeightmapType::MotionBlocking), 41);
+        assert_eq!(height(&wet_maps, HeightmapType::MotionBlockingNoLeaves), 41);
+        assert_eq!(height(&wet_maps, HeightmapType::OceanFloor), 21);
+    }
+
+    #[test]
+    fn updating_neighbor_column_preserves_waterlogged_cell_sharing_packed_long() {
+        fn packed_height(chunk: &WorldChunk, kind: HeightmapType, x: usize, z: usize) -> i32 {
+            let data = &chunk.heightmaps.iter().find(|(h, _)| *h == kind).unwrap().1;
+            let i = x + z * 16;
+            MIN_Y + ((data[i / 7] as u64 >> ((i % 7) * 9)) & 511) as i32
+        }
+        let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
+            .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8)).collect();
+        let sign = block_id("oak_wall_sign").unwrap();
+        let yi = 100 - MIN_Y;
+        sections[yi as usize / 16].set(0, yi as usize % 16, 0, sign);
+        let wet = crate::state_props::state_id_or_default(sign, &[("waterlogged", "true")]);
+        let overrides = std::collections::HashMap::from([((yi as usize) * 256, wet)]);
+        let heightmaps = compute_heightmaps_with_state_overrides(&sections, &overrides);
+        let mut chunk = WorldChunk {
+            x: 0, z: 0, seed: 42, sections,
+            heightmaps,
+            block_entities: Vec::new(),
+        };
+        let before: Vec<i32> = HeightmapType::ALL.iter()
+            .map(|kind| packed_height(&chunk, *kind, 0, 0)).collect();
+        assert_eq!(packed_height(&chunk, HeightmapType::MotionBlocking, 0, 0), 101);
+
+        // x=0 and x=1 share packed long 0, but have separate 9-bit cells.
+        chunk.set_block_in_section(1, 120, 0, STONE);
+        let after: Vec<i32> = HeightmapType::ALL.iter()
+            .map(|kind| packed_height(&chunk, *kind, 0, 0)).collect();
+        assert_eq!(after, before, "neighbor update must preserve all six heights of column A");
+        assert_eq!(packed_height(&chunk, HeightmapType::WorldSurface, 1, 0), 121);
     }
 
     #[test]

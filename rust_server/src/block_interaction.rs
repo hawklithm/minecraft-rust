@@ -5024,6 +5024,13 @@ impl BlockWorld {
     ///
 /// world.
     pub fn set_block(&mut self, pos: Pos, id: u32) -> bool {
+        let (x, y, z) = pos;
+        if !(MIN_Y..MIN_Y + HEIGHT).contains(&y) {
+            return false;
+        }
+        // Clear a stale property override before the raw write updates this
+        // column, matching the successful setter's historical postcondition.
+        self.states.remove(&pos);
         if !self.set_block_raw(pos, id) {
             return false;
         }
@@ -5038,7 +5045,6 @@ impl BlockWorld {
             .schedule((sx, sy + 1, sz), 1, crate::block_ticks::TickPriority::Normal);
         // E97: a plain `set_block` returns to the default state, clearing any
         // property override.
-        self.states.remove(&pos);
         // E133: fences / panes / walls take their four connection
         // properties from the neighbours, so recompute on every change.
         self.refresh_connections(pos);
@@ -5091,11 +5097,31 @@ impl BlockWorld {
         if state != default {
             self.states.insert(pos, state);
         }
+        self.refresh_heightmap_column(pos.0, pos.2);
         // E98: tell the wire what was actually
 // placed (the resolved state, not
         // the block's default state).
         self.prop_broadcast.push((pos, self.state_at(pos)));
         true
+    }
+
+    /// Rebuild heightmaps with valid out-of-band native block-state overrides.
+    /// State overlays are keyed by world position; only overlays whose state
+    /// still belongs to the current block are passed through to the chunk.
+    fn refresh_heightmap_column(&mut self, x: i32, z: i32) {
+        let cx = x >> 4;
+        let cz = z >> 4;
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        let overrides: Vec<Option<u32>> = (0..HEIGHT as usize).map(|yi| {
+            let pos = (x, MIN_Y + yi as i32, z);
+            self.states.get(&pos).copied().filter(|state| {
+                self.block(pos).is_some_and(|id| crate::block_states::block_of_state(*state) == Some(id))
+            })
+        }).collect();
+        if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
+            chunk.update_heightmap_column_with_state_overrides(lx, lz, &overrides);
+        }
     }
 
     /// E98: drain the pending state-aware block
@@ -5480,6 +5506,9 @@ impl BlockWorld {
             self.states.insert(pos, new_state);
         } else {
             self.states.remove(&pos);
+        }
+        if crate::heightmap_predicates::changes_heightmap_predicates(old_state, new_state) {
+            self.refresh_heightmap_column(pos.0, pos.2);
         }
         self.prop_broadcast.push((pos, self.state_at(pos)));
     }
@@ -6120,7 +6149,8 @@ impl BlockWorld {
         let chunk = self.get_or_generate(cx, cz);
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
-        chunk.set_block_in_section(lx, y, lz, id);
+        let yi = (y - MIN_Y) as usize;
+        chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
         // Register persistent containers at placement, independently of menu
         // opening. Generated/loaded records and their contents stay intact.
         let persistent_container = match block_name_of(id) {
@@ -6148,6 +6178,7 @@ impl BlockWorld {
 // field. Recompute once per tick, not per write.
         self.light_dirty.insert((cx, cz));
         self.mark_sky_dirty_neighborhood(cx, cz);
+        self.refresh_heightmap_column(x, z);
         true
     }
 
@@ -12370,6 +12401,16 @@ mod tests {
         let after = w.chunks.get(&(0, 0)).unwrap().heightmaps.clone();
         assert_ne!(before, after, "heightmaps are recomputed on set_block");
         assert_eq!(w.block((8, 200, 8)).unwrap(), SAND);
+        let wall_sign = block_registry().id_of("oak_wall_sign").unwrap() as u32;
+        assert!(w.set_block_with_props((8, 250, 8), wall_sign, &[("waterlogged", "true")]));
+        let maps = &w.chunks.get(&(0, 0)).unwrap().heightmaps;
+        let packed_height = |kind| {
+            let data = &maps.iter().find(|(h, _)| *h == kind).unwrap().1;
+            let idx = 8 + 8 * 16;
+            ((data[idx / 7] as u64 >> ((idx % 7) * 9)) & 511) as i32 + MIN_Y
+        };
+        assert_eq!(packed_height(crate::chunk_status::HeightmapType::MotionBlocking), 251);
+        assert_eq!(packed_height(crate::chunk_status::HeightmapType::MotionBlockingNoLeaves), 251);
         // Out-of-world y is
         // rejected.
         // assert!(!w.set_block((8, 400, 8), SAND));
