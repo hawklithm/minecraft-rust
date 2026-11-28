@@ -912,6 +912,9 @@ pub struct BlockWorld {
     /// Loaded from `playerdata/<name>.dat` on the first join of a
 /// session.
     pub vitals: std::collections::BTreeMap<u64, crate::vitals::Vitals>,
+    /// `LivingEntity.activeEffects`, keyed by the same player session key.
+    pub player_active_effects: std::collections::BTreeMap<u64, crate::mob_effects::ActiveEffects>,
+    pub mob_active_effects: std::collections::BTreeMap<u32, crate::mob_effects::ActiveEffects>,
     pub player_rot: std::collections::BTreeMap<u64, (f32, f32)>,
     /// E74: damage events waiting to be pushed to the owning connection
     /// (`damage_event` CB 24 / `hurt_animation` CB 40 / `set_entity_motion` CB 92).
@@ -1107,6 +1110,8 @@ impl BlockWorld {
             next_container_id: 1,
             player_names: std::collections::BTreeMap::new(),
             vitals: std::collections::BTreeMap::new(),
+            player_active_effects: std::collections::BTreeMap::new(),
+            mob_active_effects: std::collections::BTreeMap::new(),
             player_rot: std::collections::BTreeMap::new(),
             pending_damage: Vec::new(),
             last_vitals_tick: None,
@@ -1191,6 +1196,7 @@ impl BlockWorld {
         let id = self.player_entity_ids.remove(&key)?;
         self.entity_seen_by.remove(&id);
         self.player_camera_entities.remove(&key);
+        self.player_active_effects.remove(&key);
         Some(id)
     }
 
@@ -1395,6 +1401,7 @@ impl BlockWorld {
             recipe_book_known,
             recipe_book_highlight,
             recipe_book_settings,
+            active_effects,
         ) = match stored {
             Some(player) => (
                 player.inventory,
@@ -1405,6 +1412,7 @@ impl BlockWorld {
                 player.recipe_book_known,
                 player.recipe_book_highlight,
                 player.recipe_book_settings,
+                player.active_effects,
             ),
             None => (
                 crate::inventory::PlayerInventory::default(),
@@ -1422,10 +1430,12 @@ impl BlockWorld {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                Default::default(),
             ),
         };
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
+        self.player_active_effects.insert(key, active_effects);
         self.recipe_book_known.insert(key, recipe_book_known);
         self.recipe_book_highlight.insert(key, recipe_book_highlight);
         self.recipe_book_settings.insert(key, recipe_book_settings);
@@ -1463,6 +1473,197 @@ impl BlockWorld {
 /// vitals (`None` before the first join).
     pub fn player_vitals(&self, key: u64) -> Option<crate::vitals::Vitals> {
         self.vitals.get(&key).copied()
+    }
+
+    /// Current status-effect pairing snapshot for a player or mob entity id.
+    /// Payloads are packet bodies and can be appended to an entity's pairing list.
+    pub fn active_effect_packets(&self, entity_id: u32) -> Vec<(u32, Vec<u8>)> {
+        let effects = self.player_entity_ids.iter().find_map(|(key, id)|
+            (*id == entity_id).then(|| self.player_active_effects.get(key))
+        ).flatten().or_else(|| self.mob_active_effects.get(&entity_id));
+        let Some(effects) = effects else { return Vec::new() };
+        let mut packets = Vec::new();
+        for effect in effects.iter() {
+            packets.push((
+                crate::game_packets_data::CB_UPDATE_MOB_EFFECT,
+                crate::game_packets_extra::encode_update_mob_effect(
+                    entity_id,
+                    effect.id,
+                    effect.details.amplifier.max(0) as u32,
+                    effect.details.duration as u32,
+                    u8::from(effect.details.ambient)
+                        | (u8::from(effect.details.particles) << 1)
+                        | (u8::from(effect.details.icon) << 2),
+                ),
+            ));
+        }
+        packets.extend(self.effect_attribute_packets(entity_id, effects, None));
+        packets
+    }
+
+    fn effect_attribute_packets(
+        &self,
+        entity_id: u32,
+        effects: &crate::mob_effects::ActiveEffects,
+        changed_effects: Option<&[u32]>,
+    ) -> Vec<(u32, Vec<u8>)> {
+        use crate::game_packets_extra::{AttributeModifierWire, AttributeSnapshotWire};
+        // Player attribute storage currently models movement speed only. Do
+        // not send generic defaults for health/armor: that would erase the
+        // player's factory base, equipment, and other live modifiers.
+        if !self.player_entity_ids.values().any(|&id| id == entity_id) { return Vec::new(); }
+        let mut targets = std::collections::BTreeSet::new();
+        if let Some(changed) = changed_effects {
+            for id in changed {
+                if crate::mob_effects::MOB_EFFECTS.by_id(*id as usize)
+                    .and_then(|definition| definition.attribute_modifier)
+                    .is_some_and(|modifier| modifier.attribute == "MOVEMENT_SPEED")
+                { targets.insert("movement_speed"); }
+            }
+        } else {
+            for effect in effects.iter() {
+                if crate::mob_effects::MOB_EFFECTS.by_id(effect.id as usize)
+                    .and_then(|definition| definition.attribute_modifier)
+                    .is_some_and(|modifier| modifier.attribute == "MOVEMENT_SPEED")
+                { targets.insert("movement_speed"); }
+            }
+        }
+        if targets.is_empty() { return Vec::new(); }
+        let mut grouped: std::collections::BTreeMap<usize, Vec<(String, f64, u32)>> = std::collections::BTreeMap::new();
+        for (id, (name, _, _, _)) in crate::attributes_data::ATTRIBUTE_DEFAULTS.iter().enumerate() {
+            if targets.contains(name) { grouped.entry(id).or_default(); }
+        }
+        for effect in effects.iter() {
+            let Some(definition) = crate::mob_effects::MOB_EFFECTS.by_id(effect.id as usize) else { continue };
+            let Some(modifier) = definition.attribute_modifier else { continue };
+            let attr_name = modifier.attribute.to_ascii_lowercase();
+            if !targets.contains(attr_name.as_str()) { continue; }
+            let Some((attribute_id, _)) = crate::attributes_data::ATTRIBUTE_DEFAULTS.iter()
+                .enumerate().find(|(_, (name, _, _, _))| *name == attr_name)
+            else { continue };
+            let operation = match modifier.operation {
+                crate::mob_effects::AttributeModifierOperation::AddValue => 0,
+                crate::mob_effects::AttributeModifierOperation::AddMultipliedBase => 1,
+                crate::mob_effects::AttributeModifierOperation::AddMultipliedTotal => 2,
+            };
+            grouped.entry(attribute_id).or_default().push((
+                format!("minecraft:{}", modifier.modifier_id),
+                modifier.amount as f64 * (effect.details.amplifier.max(0) as f64 + 1.0),
+                operation,
+            ));
+        }
+        if grouped.is_empty() { return Vec::new(); }
+        let modifiers: Vec<Vec<AttributeModifierWire<'_>>> = grouped.values().map(|entries| {
+            entries.iter().map(|(id, amount, operation)| AttributeModifierWire {
+                id, amount: *amount, operation: *operation,
+            }).collect()
+        }).collect();
+        let snapshots: Vec<AttributeSnapshotWire<'_>> = grouped.iter().zip(&modifiers).map(|((id, _), values)| {
+            AttributeSnapshotWire {
+                attribute_id: *id as u32,
+                base: 0.10000000149011612,
+                modifiers: values,
+            }
+        }).collect();
+        vec![(crate::game_packets_data::CB_UPDATE_ATTRIBUTES,
+            crate::game_packets_extra::encode_update_attributes(entity_id, &snapshots))]
+    }
+
+    /// Effective movement-speed attribute multiplier (`1.0` without modifiers).
+    /// The current admitted movement projection does not consume this value yet.
+    pub fn player_movement_speed_multiplier(&self, key: u64) -> f64 {
+        let Some(effects) = self.player_active_effects.get(&key) else { return 1.0 };
+        let mut multiplier = 1.0;
+        for effect in effects.iter() {
+            let Some(definition) = crate::mob_effects::MOB_EFFECTS.by_id(effect.id as usize) else { continue };
+            let Some(modifier) = definition.attribute_modifier else { continue };
+            if modifier.attribute == "MOVEMENT_SPEED"
+                && modifier.operation == crate::mob_effects::AttributeModifierOperation::AddMultipliedTotal
+            {
+                multiplier *= 1.0 + modifier.amount as f64 * (effect.details.amplifier.max(0) as f64 + 1.0);
+            }
+        }
+        multiplier.max(0.0)
+    }
+
+    fn publish_effect_change(&mut self, entity_id: u32, effect_id: u32, effect: Option<&crate::mob_effects::ActiveEffect>) {
+        let packet = match effect {
+            Some(effect) => (crate::game_packets_data::CB_UPDATE_MOB_EFFECT,
+                crate::game_packets_extra::encode_update_mob_effect(
+                    entity_id, effect.id, effect.details.amplifier as u32,
+                    effect.details.duration as u32,
+                    u8::from(effect.details.ambient) | (u8::from(effect.details.particles) << 1) | (u8::from(effect.details.icon) << 2),
+                )),
+            None => (crate::game_packets_data::CB_REMOVE_MOB_EFFECT,
+                crate::game_packets_extra::encode_remove_mob_effect(entity_id, effect_id)),
+        };
+        let player = self.player_entity_ids.iter().find_map(|(key, id)| (*id == entity_id).then_some(*key));
+        if let Some(key) = player { self.send_to(key, packet.0, packet.1.clone()); }
+        if let Some(origin) = player.and_then(|key| self.players.get(&key).copied())
+            .or_else(|| self.mobs.get(&entity_id).map(|mob| mob.pos()))
+        {
+            let range = self.mobs.get(&entity_id).and_then(|mob| crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize))
+                .map(|entity_type| entity_type.client_tracking_range as f64 * 16.0)
+                .unwrap_or(512.0);
+            self.broadcast_entity(packet.0, packet.1, origin, range);
+        }
+        let empty = crate::mob_effects::ActiveEffects::default();
+        let active = player.and_then(|key| self.player_active_effects.get(&key))
+            .or_else(|| self.mob_active_effects.get(&entity_id)).unwrap_or(&empty);
+        for (packet_id, payload) in self.effect_attribute_packets(entity_id, active, Some(&[effect_id])) {
+            if let Some(key) = player { self.send_to(key, packet_id, payload.clone()); }
+            if let Some(origin) = player.and_then(|key| self.players.get(&key).copied())
+                .or_else(|| self.mobs.get(&entity_id).map(|mob| mob.pos()))
+            {
+                self.broadcast_entity(packet_id, payload, origin, 512.0);
+            }
+        }
+    }
+
+    fn clear_player_active_effects(&mut self, key: u64) {
+        let removed = self.player_active_effects.remove(&key)
+            .map(|effects| effects.iter().map(|effect| effect.id).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Some(&entity_id) = self.player_entity_ids.get(&key) {
+            for effect_id in removed { self.publish_effect_change(entity_id, effect_id, None); }
+        }
+    }
+
+    fn apply_player_effect(&mut self, key: u64, instance: &component_core::ConsumeEffectInstance) {
+        if crate::mob_effects::MOB_EFFECTS.by_id(instance.effect as usize).is_none() { return; }
+        let Some(&entity_id) = self.player_entity_ids.get(&key) else { return };
+        let effects = self.player_active_effects.entry(key).or_default();
+        if effects.apply(crate::mob_effects::ActiveEffect { id: instance.effect, details: instance.details.clone() }) {
+            let current = self.player_active_effects.get(&key).and_then(|effects| effects.get(instance.effect)).cloned();
+            self.publish_effect_change(entity_id, instance.effect, current.as_ref());
+        }
+    }
+
+    fn apply_consumable_effects(&mut self, key: u64, stack: &crate::inventory::Stack) {
+        let Some(component_core::Value::Consumable(consumable)) = stack.effective_value(component_core::component_ids::CONSUMABLE) else { return };
+        for consume_effect in &consumable.on_consume_effects {
+            match consume_effect {
+                component_core::ConsumeEffect::ApplyEffects { effects, probability_bits } => {
+                    let probability = f32::from_bits(*probability_bits).clamp(0.0, 1.0);
+                    if !((self.next_item_random() as f32) < probability) { continue; }
+                    for effect in effects { self.apply_player_effect(key, effect); }
+                }
+                component_core::ConsumeEffect::ClearAllEffects => {
+                    self.clear_player_active_effects(key);
+                }
+                component_core::ConsumeEffect::RemoveEffects(component_core::MobEffectHolderSet::Direct(ids)) => {
+                    let entity_id = self.player_entity_ids.get(&key).copied();
+                    let effects = self.player_active_effects.entry(key).or_default();
+                    let removed: Vec<_> = ids.iter().copied().filter(|id| effects.remove(*id)).collect();
+                    if let Some(entity_id) = entity_id {
+                        for id in removed { self.publish_effect_change(entity_id, id, None); }
+                    }
+                }
+                component_core::ConsumeEffect::RemoveEffects(component_core::MobEffectHolderSet::Tag(_))
+                | component_core::ConsumeEffect::PlaySound(_)
+                | component_core::ConsumeEffect::TeleportRandomly { .. } => {}
+            }
+        }
     }
 
     /// On a real hit the outgoing packets are queued in `pending_damage`.
@@ -1569,7 +1770,9 @@ impl BlockWorld {
             armor,
             armor_toughness,
             enchantment_armor,
-            resistance: None,
+            resistance: self.player_active_effects.get(&key)
+                .and_then(|effects| effects.get(crate::mob_effects::MOB_EFFECTS.id_of("resistance")? as u32))
+                .map(|effect| effect.details.amplifier.max(0) as u32),
             knockback_resistance: knockback_resistance as f64,
             velocity: (0.0, 0.0, 0.0),
             yaw,
@@ -1583,6 +1786,7 @@ impl BlockWorld {
             source: source.clone(),
             outcome: outcome.clone(),
         });
+        if outcome.died { self.clear_player_active_effects(key); }
         Some(outcome)
     }
 
@@ -1598,6 +1802,7 @@ impl BlockWorld {
             self.clock.tick();
             // E77: every player gets one FoodData#tick per world tick.
             self.tick_all_food();
+            self.tick_all_active_effects();
             // E361: `LivingEntity#updateUsingItem` runs on the entity tick.
             self.tick_all_using_items();
             // E369: `ItemCooldowns#tick` runs on the player tick.
@@ -1654,6 +1859,30 @@ impl BlockWorld {
         let keys: Vec<u64> = self.vitals.keys().copied().collect();
         for key in keys {
             self.tick_player_food(key);
+        }
+    }
+
+    fn tick_all_active_effects(&mut self) {
+        let mut changes = Vec::new();
+        for (&key, effects) in &mut self.player_active_effects {
+            let Some(&entity_id) = self.player_entity_ids.get(&key) else { continue };
+            let before: std::collections::BTreeMap<_, _> = effects.iter().map(|e| (e.id, e.details.clone())).collect();
+            for (id, replacement) in effects.tick() {
+                if before.get(&id).map_or(true, |details| details.duration <= 1) {
+                    changes.push((entity_id, id, replacement));
+                }
+            }
+        }
+        for (&entity_id, effects) in &mut self.mob_active_effects {
+            let before: std::collections::BTreeMap<_, _> = effects.iter().map(|e| (e.id, e.details.clone())).collect();
+            for (effect_id, replacement) in effects.tick() {
+                if before.get(&effect_id).map_or(true, |details| details.duration <= 1) {
+                    changes.push((entity_id, effect_id, replacement));
+                }
+            }
+        }
+        for (entity_id, effect_id, replacement) in changes {
+            self.publish_effect_change(entity_id, effect_id, replacement.as_ref());
         }
     }
 
@@ -2854,6 +3083,7 @@ impl BlockWorld {
         }
         self.mobs.remove(&id);
         self.mob_vitals.remove(&id);
+        self.mob_active_effects.remove(&id);
         Some(MobHit { outcome, died: true, pos, path, drops, extended_drops })
     }
 
@@ -3052,6 +3282,8 @@ impl BlockWorld {
     }
 
     fn complete_consumable_use(&mut self, key: u64, hand: u32, slot: usize, held: crate::inventory::Stack) -> bool {
+        let Some(inventory) = self.inventories.get(&key) else { return false };
+        if (hand == 0 && inventory.selected() != slot) || inventory.slot(slot) != held { return false; }
         let vitals = self.join_vitals(key);
         // `ItemStack#consume(1, owner)` does not shrink for infinite materials
         // (creative), so the stack is returned unchanged.
@@ -3061,11 +3293,11 @@ impl BlockWorld {
         if !crate::food::apply_food_on_consume(vitals, &held) {
             return false;
         }
+        self.apply_consumable_effects(key, &held);
         let result = if infinite { held.clone() } else { held.with_count(held.count.saturating_sub(1)) };
         let Some(inv) = self.inventories.get_mut(&key) else {
             return false;
         };
-        if hand == 0 && inv.selected() != slot { return false; }
         inv.set_slot(slot, result);
         inv.dirty = true;
         // `ItemStack#finishUsingItem` applies USE_REMAINDER and USE_COOLDOWN
@@ -3109,6 +3341,7 @@ impl BlockWorld {
         self.players
             .insert(key, crate::death::WORLD_SPAWN);
         self.player_rot.insert(key, (0.0, 0.0));
+        self.clear_player_active_effects(key);
         true
     }
 
@@ -3178,6 +3411,7 @@ impl BlockWorld {
         let stored = crate::storage::StoredPlayer {
             inventory,
             vitals,
+            active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
             pos,
             rotation,
             last_death,
@@ -3214,6 +3448,7 @@ impl BlockWorld {
     pub fn leave_inventory(&mut self, key: u64) {
         self.inventories.remove(&key);
         self.vitals.remove(&key);
+        self.player_active_effects.remove(&key);
     }
 
     /// hotbar slot, `None`
@@ -4982,6 +5217,7 @@ impl BlockWorld {
                     &crate::storage::StoredPlayer {
                         inventory: inv.clone(),
                         vitals,
+                        active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
                         pos,
                         rotation,
                         last_death,
@@ -12525,6 +12761,38 @@ mod tests {
         let far = (1000, 64, 1000);
         let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, far, DIR_UP, 2));
         assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { .. } | Effect::SpawnItem { .. })));
+    }
+
+    #[test]
+    fn active_effects_save_before_leave_clear_and_restore_on_join() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_active_effect_leave_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let key = 0xA771;
+        let effect_id = crate::mob_effects::MOB_EFFECTS.id_of("resistance").unwrap() as u32;
+        let details = component_core::EffectDetails {
+            amplifier: 200, duration: 240, ambient: false, particles: true, icon: true,
+            hidden: Some(Box::new(component_core::EffectDetails {
+                amplifier: 0, duration: 500, ambient: true, particles: false, icon: false, hidden: None,
+            })),
+        };
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.prepare_player_storage(key, "EffectReturn").unwrap();
+            world.player_active_effects.entry(key).or_default().apply(
+                crate::mob_effects::ActiveEffect { id: effect_id, details: details.clone() }
+            );
+            world.save_player_state(key).unwrap();
+            world.leave_inventory(key);
+            world.leave_player_entity(key);
+            assert!(!world.player_active_effects.contains_key(&key));
+            world.tick_all_active_effects();
+            world.join_player_state(key);
+            assert_eq!(world.player_active_effects[&key].get(effect_id).unwrap().details, details);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

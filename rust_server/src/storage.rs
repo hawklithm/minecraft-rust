@@ -331,6 +331,7 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 pub struct StoredPlayer {
     pub inventory: crate::inventory::PlayerInventory,
     pub vitals: Vitals,
+    pub active_effects: crate::mob_effects::ActiveEffects,
     /// `ServerPlayer`'s `recipeBook.recipes` and `toBeDisplayed` sets.
     pub recipe_book_known: std::collections::BTreeSet<String>,
     pub recipe_book_highlight: std::collections::BTreeSet<String>,
@@ -379,6 +380,9 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
     }
     root.put_list("Inventory", list);
     root.put_int("SelectedItemSlot", inventory.selected() as i32);
+    if !player.active_effects.is_empty() {
+        root.put_list("active_effects", player.active_effects.iter().map(effect_to_nbt).collect::<Result<Vec<_>, _>>()?);
+    }
     // `ServerPlayer#addAdditionalSaveData` stores `ServerRecipeBook.Packed`
     // under `recipeBook`: `recipes`, `toBeDisplayed`, plus optional settings.
     let mut recipe_book = Compound::new();
@@ -484,6 +488,61 @@ fn recipe_book_bool(recipe_book: &Compound, key: &str) -> bool {
         Some(Tag::Byte(value)) => *value != 0,
         _ => false,
     }
+}
+
+fn effect_details_to_nbt(details: &component_core::EffectDetails) -> Compound {
+    let mut out = Compound::new();
+    out.put_byte("amplifier", details.amplifier as i8);
+    out.put_int("duration", details.duration);
+    out.put_bool("ambient", details.ambient);
+    out.put_bool("show_particles", details.particles);
+    out.put_bool("show_icon", details.icon);
+    if let Some(hidden) = &details.hidden {
+        out.put_compound("hidden_effect", effect_details_to_nbt(hidden));
+    }
+    out
+}
+
+fn effect_to_nbt(effect: &crate::mob_effects::ActiveEffect) -> Result<Tag, String> {
+    let name = crate::mob_effects::MOB_EFFECTS.by_id(effect.id as usize)
+        .ok_or_else(|| format!("unknown active mob effect id {}", effect.id))?;
+    let mut out = effect_details_to_nbt(&effect.details);
+    out.put_string("id", &format!("minecraft:{}", name.path));
+    Ok(Tag::Compound(out))
+}
+
+fn effect_details_from_nbt(tag: &Compound, id: u32) -> Result<component_core::EffectDetails, String> {
+    if let Some(name) = tag.get_string("id") {
+        let path = name.strip_prefix("minecraft:").ok_or("unsupported hidden effect namespace")?;
+        let found = crate::mob_effects::MOB_EFFECTS.id_of(path).ok_or_else(|| format!("unknown hidden effect {name}"))? as u32;
+        if found != id { return Err("hidden effect id differs from parent".into()); }
+    }
+    let hidden = tag.get_compound("hidden_effect").map(|hidden| effect_details_from_nbt(hidden, id).map(Box::new)).transpose()?;
+    Ok(component_core::EffectDetails {
+        amplifier: tag.get_byte("amplifier").unwrap_or(0) as u8 as i32,
+        duration: int_or(tag, "duration", 0),
+        ambient: tag.get_bool("ambient").unwrap_or(false),
+        particles: tag.get_bool("show_particles").unwrap_or(true),
+        icon: tag.get_bool("show_icon").unwrap_or(true),
+        hidden,
+    })
+}
+
+fn active_effects_from_nbt(root: &Compound) -> Result<crate::mob_effects::ActiveEffects, String> {
+    let mut effects = crate::mob_effects::ActiveEffects::default();
+    let Some(tag) = root.get("active_effects").or_else(|| root.get("ActiveEffects")) else { return Ok(effects) };
+    let Tag::List(values) = tag else { return Err("ActiveEffects must be a list".into()) };
+    for value in values {
+        let Tag::Compound(value) = value else { return Err("ActiveEffects entry must be a compound".into()) };
+        let name = value.get_string("id").ok_or("ActiveEffects entry is missing id")?;
+        let path = name.strip_prefix("minecraft:").ok_or("unsupported active effect namespace")?;
+        let id = crate::mob_effects::MOB_EFFECTS.id_of(path)
+            .ok_or_else(|| format!("unknown active effect {name}"))? as u32;
+        let details = effect_details_from_nbt(value, id)?;
+        if details.duration == 0 { continue; }
+        effects.apply(crate::mob_effects::ActiveEffect { id, details });
+    }
+    Ok(effects)
 }
 
 /// Inverse of [`player_data_to_nbt`]. A missing/corrupt list yields an empty
@@ -616,9 +675,11 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         } else {
             Default::default()
         };
+    let active_effects = active_effects_from_nbt(root)?;
     Ok(StoredPlayer {
         inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
         vitals,
+        active_effects,
         recipe_book_known,
         recipe_book_highlight,
         recipe_book_settings,
