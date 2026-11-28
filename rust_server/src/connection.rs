@@ -7468,7 +7468,7 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
             "boss_event remove".into()
         }
         "awardstats" => {
-            let payload = crate::game_packets_extra::encode_award_stats(&[(7, 3), (9, 1)]);
+            let payload = crate::game_packets_extra::encode_award_stats(&[(8, 1, 3), (8, 2, 1)]);
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             w.pending_client_packets
                 .push((crate::game_packets_data::CB_AWARD_STATS, payload));

@@ -1202,14 +1202,16 @@ pub fn encode_boss_event_remove(uuid: u128) -> Vec<u8> {
     out
 }
 
-/// CB 3 `award_stats`: `[varint count] + {varint statType, varint value}×n`
-/// — the `Stat.STREAM_CODEC` is a dispatch on STAT_TYPE; this encoder writes
-/// the custom-stat subset (varint value payloads). An empty map is legal.
-pub fn encode_award_stats(stats: &[(u32, u32)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + stats.len() * 4);
+/// CB 3 `award_stats`: `[varint count] +
+/// {varint statTypeRegistryId, varint statRegistryId, varint value}×n`.
+/// Both registry ids are raw `IdMap` ids from `Stat.STREAM_CODEC`'s
+/// `StatType.STREAM_CODEC` dispatch; values use VarInt. An empty map is legal.
+pub fn encode_award_stats(stats: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + stats.len() * 6);
     p::write_varint(&mut out, stats.len() as u32);
-    for (stat_type, value) in stats {
+    for (stat_type, stat, value) in stats {
         p::write_varint(&mut out, *stat_type);
+        p::write_varint(&mut out, *stat);
         p::write_varint(&mut out, *value);
     }
     out
@@ -2997,8 +2999,9 @@ mod tests {
     fn e116_stats_tag_lookat_layouts() {
         // award_stats: empty map.
         assert_eq!(encode_award_stats(&[]), [0]);
-        // two custom stats.
-        assert_eq!(encode_award_stats(&[(7, 3), (9, 1)]), [2, 7, 3, 9, 1]);
+        // Native registry bindings: custom type id 8; play_time id 1;
+        // total_world_time id 2. Each entry is type id, stat id, count.
+        assert_eq!(encode_award_stats(&[(8, 1, 3), (8, 2, 1)]), [2, 8, 1, 3, 8, 2, 1]);
         // tag_query: transaction + NBT string tag.
         let tq = encode_tag_query(5, "hello");
         let mut c = Cursor { buf: &tq, off: 0 };
