@@ -463,7 +463,10 @@ pub struct HudState {
     pub menu_index: usize,
     pub screen_manager: super::screens::ScreenManager,
     pub servers: super::servers::ServerList,
+    pub server_runtime: super::servers::ServerListRuntime,
     pub selected_server: Option<usize>,
+    pub delete_confirmation: Option<usize>,
+    pub server_scroll: usize,
     pub server_feedback: String,
     pub fov_degrees: f32,
     pub client_options: super::options::ClientOptions,
@@ -751,7 +754,10 @@ impl Default for HudState {
             menu_index: 0,
             screen_manager: super::screens::ScreenManager::default(),
             servers: super::servers::ServerList::default(),
+            server_runtime: super::servers::ServerListRuntime::default(),
             selected_server: None,
+            delete_confirmation: None,
+            server_scroll: 0,
             server_feedback: String::new(),
             fov_degrees: 70.0,
             client_options: super::options::ClientOptions::default(),
@@ -1021,7 +1027,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let wide_panel = state.menu_page == 2;
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
         let panel_width = if wide_panel { 560.0 } else { 340.0 };
-        let panel_height = if state.menu_page == 1 { 420.0 } else if wide_panel { 400.0 } else { 280.0 };
+        let panel_height = if state.menu_page == 1 { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
@@ -1045,23 +1051,38 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             2 => {
                 let name = state.screen_manager.text_value(0).unwrap_or("");
                 let address = state.screen_manager.text_value(1).unwrap_or("");
-                super::screens::server_list_widgets(w, h, state.servers.servers.len()).into_iter().map(|widget| match widget.id {
+                super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll).into_iter().map(|widget| match widget.id {
                     0 => format!("NAME  {}", if name.is_empty() { "<TYPE SERVER NAME>" } else { name }),
                     1 => format!("ADDRESS  {}", if address.is_empty() { "<TYPE HOST[:PORT]>" } else { address }),
                     2 => if state.selected_server.is_some() { "SAVE EDIT".into() } else { "ADD SERVER".into() },
-                    3 => "REMOVE".into(),
-                    4 => "PING".into(),
+                    3 => if state.selected_server.is_some() && state.delete_confirmation == state.selected_server { "CONFIRM REMOVE".into() } else { "REMOVE".into() },
+                    4 => if state.delete_confirmation.is_some() { "CANCEL".into() } else { "REFRESH ALL".into() },
                     5 => "CONNECT".into(),
-                    6 => "DISCONNECT".into(),
-                    7 => "BACK".into(),
-                    row_id => state.servers.servers.get(row_id.saturating_sub(1000))
-                        .map(|entry| format!("{}  |  {}", entry.name, entry.address)).unwrap_or_default(),
+                    6 => "MOVE UP".into(),
+                    7 => "MOVE DOWN".into(),
+                    8 => "DISCONNECT".into(),
+                    9 => "CANCEL REMOVE".into(),
+                    10 => "BACK".into(),
+                    row_id => {
+                        let index = row_id.saturating_sub(1000);
+                        state.servers.servers.get(index).map(|entry| {
+                            let status = match state.server_runtime.ping(index) {
+                                Some(super::servers::ServerRowPing::Pending) => "PINGING".to_owned(),
+                                Some(super::servers::ServerRowPing::Ready(status)) => format!("{} ms  {}/{}  {}", status.latency_ms,
+                                    status.players_online.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                                    status.players_max.map(|v| v.to_string()).unwrap_or_else(|| "?".into()), status.description),
+                                Some(super::servers::ServerRowPing::Failed(error)) => format!("FAILED: {error}"),
+                                None => "NOT PINGED".into(),
+                            };
+                            format!("{}  |  {}  |  {}", entry.name, entry.address, status)
+                        }).unwrap_or_default()
+                    },
                 }).collect()
             }
             _ => MENU_ITEMS.iter().map(|s| s.to_string()).collect(),
         };
         let widgets = if state.menu_page == 2 {
-            super::screens::server_list_widgets(w, h, state.servers.servers.len())
+            super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll)
         } else {
             super::screens::pause_menu_widgets(w, h, state.menu_page, &state.client_options)
         };
@@ -1093,7 +1114,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         }
         if wide_panel {
             let status = if state.server_feedback.is_empty() { "SELECT A SERVER OR ENTER DETAILS" } else { &state.server_feedback };
-            push_text(&mut out, panel_x + 12.0, panel_y + 358.0, status, 1.5, [0.95, 0.82, 0.55, 0.95], w, h);
+            push_text(&mut out, panel_x + 12.0, panel_y + 442.0, status, 1.5, [0.95, 0.82, 0.55, 0.95], w, h);
             push_text(&mut out, panel_x + 12.0, panel_y + 378.0,
                       "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK", 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
         } else {

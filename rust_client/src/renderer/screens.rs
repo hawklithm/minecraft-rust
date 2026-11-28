@@ -81,22 +81,27 @@ pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOpt
 }
 
 pub fn server_list_widgets(width: u32, height: u32, server_count: usize) -> Vec<Widget> {
+    server_list_widgets_scrolled(width, height, server_count, 0)
+}
+
+pub fn server_list_widgets_scrolled(width: u32, height: u32, server_count: usize, offset: usize) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
     let x = cx - 260.0;
+    let offset = offset.min(server_count.saturating_sub(6));
     let mut widgets = vec![
-        Widget::text_field(0, Rect { x, y: cy - 150.0, width: 520.0, height: 28.0 }, "", 64),
-        Widget::text_field(1, Rect { x, y: cy - 116.0, width: 520.0, height: 28.0 }, "", 255),
-        Widget::button(2, Rect { x, y: cy + 112.0, width: 80.0, height: 30.0 }),
-        Widget::button(3, Rect { x: x + 88.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
-        Widget::button(4, Rect { x: x + 176.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
-        Widget::button(5, Rect { x: x + 264.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
-        Widget::button(6, Rect { x: x + 352.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
-        Widget::button(7, Rect { x: x + 440.0, y: cy + 112.0, width: 80.0, height: 30.0 }),
+        Widget::text_field(0, Rect { x, y: cy - 158.0, width: 520.0, height: 28.0 }, "", 64),
+        Widget::text_field(1, Rect { x, y: cy - 124.0, width: 520.0, height: 28.0 }, "", 255),
     ];
-    widgets.extend((0..server_count.min(6)).map(|index| {
-        Widget::button(1000 + index, Rect { x, y: cy - 77.0 + index as f32 * 32.0, width: 520.0, height: 28.0 })
+    widgets.extend((offset..server_count.min(offset + 6)).enumerate().map(|(visible, index)| {
+        Widget::button(1000 + index, Rect { x, y: cy - 84.0 + visible as f32 * 28.0, width: 520.0, height: 26.0 })
     }));
+    widgets.extend((0..5).map(|index| Widget::button(2 + index, Rect {
+        x: x + index as f32 * 104.0, y: cy + 92.0, width: 98.0, height: 28.0,
+    })));
+    widgets.extend((0..4).map(|index| Widget::button(7 + index, Rect {
+        x: x + index as f32 * 131.0, y: cy + 126.0, width: 125.0, height: 28.0,
+    })));
     widgets
 }
 
@@ -333,11 +338,12 @@ mod tests {
     #[test]
     fn server_page_layout_exposes_name_address_actions_and_saved_rows() {
         let widgets = server_list_widgets(1024, 768, 8);
-        assert_eq!(widgets.len(), 14); // eight controls + six visible saved rows
+        assert_eq!(widgets.len(), 17); // nine controls + six visible saved rows + two fields
         assert!(matches!(widgets[0].kind, WidgetKind::TextField { .. }));
         assert!(matches!(widgets[1].kind, WidgetKind::TextField { .. }));
         assert!(widgets.iter().any(|widget| widget.id == 1005));
         assert!(!widgets.iter().any(|widget| widget.id == 1006));
+        assert!(widgets.iter().any(|widget| widget.id == 10));
         let mut manager = ScreenManager::default();
         manager.set_widgets(widgets);
         manager.set_focus(0);
@@ -345,5 +351,9 @@ mod tests {
         assert_eq!(manager.text_value(0), Some("Server name"));
         manager.set_text_value(0, "Edited");
         assert_eq!(manager.text_value(0), Some("Edited"));
+        let scrolled = server_list_widgets_scrolled(1024, 768, 10, 4);
+        assert!(scrolled.iter().any(|widget| widget.id == 1004));
+        assert!(scrolled.iter().any(|widget| widget.id == 1009));
+        assert!(!scrolled.iter().any(|widget| widget.id == 1003));
     }
 }

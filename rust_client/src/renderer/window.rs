@@ -1052,13 +1052,48 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
 
 fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::renderer::screens::Widget> {
     if hud.menu_page == 2 {
-        crate::renderer::screens::server_list_widgets(width, height, hud.servers.servers.len())
+        crate::renderer::screens::server_list_widgets_scrolled(width, height, hud.servers.servers.len(), hud.server_scroll)
     } else {
         crate::renderer::screens::pause_menu_widgets(width, height, hud.menu_page, &hud.client_options)
     }
 }
 
-fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, ping_result: &Arc<Mutex<Option<String>>>) {
+fn reveal_server_index(hud: &mut HudState, index: usize) {
+    let max_scroll = hud.servers.servers.len().saturating_sub(6);
+    hud.server_scroll = hud.server_scroll.min(max_scroll);
+    if index < hud.server_scroll { hud.server_scroll = index; }
+    else if index >= hud.server_scroll + 6 { hud.server_scroll = (index + 1 - 6).min(max_scroll); }
+}
+
+fn move_server_row_focus(hud: &mut HudState, direction: isize, width: u32, height: u32) -> bool {
+    if hud.menu_page != 2 { return false; }
+    let Some(focused) = hud.screen_manager.focus().filter(|id| *id >= 1000) else { return false };
+    let index = focused - 1000;
+    let next = if direction < 0 { index.checked_sub(1) } else { Some(index + 1) };
+    let Some(next) = next.filter(|index| *index < hud.servers.servers.len()) else { return true };
+    reveal_server_index(hud, next);
+    hud.screen_manager.set_widgets(widgets_for_menu(width, height, hud));
+    hud.screen_manager.set_focus(1000 + next);
+    hud.menu_index = 1000 + next;
+    true
+}
+
+fn refresh_all_server_pings(hud: &mut HudState, worker: &crate::renderer::servers::ServerPingWorker) {
+    hud.server_runtime.cancel_all();
+    worker.cancel_all();
+    hud.server_runtime.sync(&hud.servers);
+    let mut requests = Vec::new();
+    for (index, entry) in hud.servers.servers.iter().enumerate() {
+        let Some((row_id, request_id)) = hud.server_runtime.begin(index) else { continue };
+        match crate::renderer::servers::parse_address(&entry.address) {
+            Ok((host, port)) => requests.push(crate::renderer::servers::ServerPingRequest { row_id, request_id, host, port }),
+            Err(error) => { hud.server_runtime.apply(crate::renderer::servers::ServerPingCompletion { row_id, request_id, result: Err(error) }); }
+        }
+    }
+    worker.replace(requests);
+}
+
+fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, ping_worker: &crate::renderer::servers::ServerPingWorker) {
     match id {
         0 | 1 => {}
         2 => {
@@ -1070,6 +1105,9 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
             };
             match result {
                 Ok(()) => {
+                    hud.server_runtime.sync(&hud.servers);
+                    hud.server_scroll = hud.server_scroll.min(hud.servers.servers.len().saturating_sub(6));
+                    hud.delete_confirmation = None;
                     match hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
                         Ok(()) => {
                             hud.server_feedback = "SERVER SAVED".into();
@@ -1079,51 +1117,82 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
                         }
                         Err(error) => hud.server_feedback = format!("SAVE FAILED: {error}"),
                     }
+                    refresh_all_server_pings(hud, ping_worker);
                 }
                 Err(error) => hud.server_feedback = format!("INVALID SERVER: {error}"),
             }
         }
         3 => {
             if let Some(index) = hud.selected_server {
-                match hud.servers.remove(index) {
-                    Ok(_) => match hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
-                        Ok(()) => hud.server_feedback = "SERVER REMOVED".into(),
-                        Err(error) => hud.server_feedback = format!("SAVE FAILED: {error}"),
-                    },
-                    Err(error) => hud.server_feedback = error,
+                if hud.delete_confirmation == Some(index) {
+                    match hud.servers.remove(index) {
+                        Ok(_) => {
+                            hud.server_runtime.sync(&hud.servers);
+                            hud.server_scroll = hud.server_scroll.min(hud.servers.servers.len().saturating_sub(6));
+                            match hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
+                                Ok(()) => hud.server_feedback = "SERVER REMOVED".into(),
+                                Err(error) => hud.server_feedback = format!("SAVE FAILED: {error}"),
+                            }
+                        }
+                        Err(error) => hud.server_feedback = error,
+                    }
+                    hud.selected_server = None;
+                    hud.delete_confirmation = None;
+                    hud.screen_manager.set_text_value(0, "");
+                    hud.screen_manager.set_text_value(1, "");
+                    refresh_all_server_pings(hud, ping_worker);
+                } else {
+                    hud.delete_confirmation = Some(index);
+                    hud.server_feedback = "CONFIRM REMOVE OR CANCEL".into();
                 }
-                hud.selected_server = None;
-                hud.screen_manager.set_text_value(0, "");
-                hud.screen_manager.set_text_value(1, "");
             } else {
                 hud.server_feedback = "SELECT A SERVER FIRST".into();
             }
         }
         4 => {
-            let address = hud.screen_manager.text_value(1).unwrap_or("");
-            match crate::renderer::servers::parse_address(address) {
-                Ok((host, port)) => {
-                    hud.server_feedback = format!("PINGING {host}:{port}");
-                    let result = Arc::clone(ping_result);
-                    std::thread::spawn(move || {
-                        let message = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                            Ok(runtime) => match runtime.block_on(crate::renderer::servers::ping_server(&host, port, std::time::Duration::from_secs(5))) {
-                                Ok(status) => format!("{} | {:?} | {}/{} | {} ms", status.description,
-                                    status.version_name, status.players_online.unwrap_or_default(),
-                                    status.players_max.unwrap_or_default(), status.latency_ms),
-                                Err(error) => format!("PING FAILED: {error}"),
-                            },
-                            Err(error) => format!("PING FAILED: cannot start runtime: {error}"),
-                        };
-                        if let Ok(mut slot) = result.lock() { *slot = Some(message); }
-                    });
-                }
-                Err(error) => hud.server_feedback = format!("INVALID ADDRESS: {error}"),
+            if hud.delete_confirmation.is_some() {
+                hud.delete_confirmation = None;
+                hud.server_feedback = "REMOVE CANCELED".into();
+            } else {
+                refresh_all_server_pings(hud, ping_worker);
+                hud.server_feedback = format!("REFRESHING {} SERVERS", hud.servers.servers.len());
             }
         }
         5 => hud.server_feedback = "SELECT OR ENTER A SERVER ADDRESS".into(),
-        6 => hud.server_feedback = "DISCONNECTING".into(),
-        7 => {
+        6 => if let Some(index) = hud.selected_server {
+            match hud.servers.move_up(index) {
+                Ok(next) => {
+                    hud.server_runtime.sync(&hud.servers);
+                    hud.selected_server = Some(next);
+                    hud.delete_confirmation = None;
+                    reveal_server_index(hud, next);
+                    if let Err(error) = hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
+                        hud.server_feedback = format!("SAVE FAILED: {error}");
+                    }
+                }
+                Err(error) => hud.server_feedback = error,
+            }
+        } else { hud.server_feedback = "SELECT A SERVER FIRST".into() },
+        7 => if let Some(index) = hud.selected_server {
+            match hud.servers.move_down(index) {
+                Ok(next) => {
+                    hud.server_runtime.sync(&hud.servers);
+                    hud.selected_server = Some(next);
+                    hud.delete_confirmation = None;
+                    reveal_server_index(hud, next);
+                    if let Err(error) = hud.servers.save(&crate::renderer::servers::server_list_path(options_path)) {
+                        hud.server_feedback = format!("SAVE FAILED: {error}");
+                    }
+                }
+                Err(error) => hud.server_feedback = error,
+            }
+        } else { hud.server_feedback = "SELECT A SERVER FIRST".into() },
+        8 => hud.server_feedback = "DISCONNECTING".into(),
+        9 => { hud.delete_confirmation = None; hud.server_feedback = "REMOVE CANCELED".into(); }
+        10 => {
+            hud.server_runtime.cancel_all();
+            ping_worker.cancel_all();
+            hud.delete_confirmation = None;
             hud.menu_page = 0;
             hud.menu_index = 0;
             hud.screen_manager.pop();
@@ -1132,6 +1201,8 @@ fn activate_server_widget(hud: &mut HudState, options_path: &Path, id: usize, pi
             let index = row_id - 1000;
             if let Some(entry) = hud.servers.servers.get(index).cloned() {
                 hud.selected_server = Some(index);
+                hud.delete_confirmation = None;
+                reveal_server_index(hud, index);
                 hud.screen_manager.set_text_value(0, entry.name);
                 hud.screen_manager.set_text_value(1, entry.address);
                 hud.server_feedback = "SERVER SELECTED FOR EDIT".into();
@@ -1367,7 +1438,7 @@ struct PlayApp {
     hud: HudState,
     options: ClientOptions,
     options_path: PathBuf,
-    server_ping_result: Arc<Mutex<Option<String>>>,
+    server_ping_worker: crate::renderer::servers::ServerPingWorker,
     pending_connection: Option<PendingConnection>,
     retired_threads: Vec<JoinHandle<()>>,
     /// E68: cursor position in physical pixels (container window hit-testing).
@@ -1867,6 +1938,11 @@ impl PlayApp {
             eprintln!("rejected application state transition {:?} -> {:?}", self.app_state, next);
             return false;
         }
+        if self.hud.menu_page == 2 && next != crate::renderer::session_state::ApplicationState::ServerList {
+            self.hud.server_runtime.cancel_all();
+            self.server_ping_worker.cancel_all();
+            self.hud.delete_confirmation = None;
+        }
         self.app_state = next;
         if next != crate::renderer::session_state::ApplicationState::Playing {
             self.hud.creative.close();
@@ -1928,8 +2004,11 @@ impl PlayApp {
         if self.mouse_grabbed { self.toggle_grab(); }
         self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
         self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
+        self.hud.delete_confirmation = None;
+        self.hud.server_scroll = self.hud.server_scroll.min(self.hud.servers.servers.len().saturating_sub(6));
         self.hud.server_feedback = feedback;
         self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
+        refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
         self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
     }
 
@@ -1960,6 +2039,7 @@ impl PlayApp {
     }
 
     fn connect_to_server_list_selection(&mut self) {
+        self.hud.delete_confirmation = None;
         let address = self.hud.selected_server.and_then(|index| self.hud.servers.servers.get(index))
             .map(|server| server.address.clone())
             .or_else(|| self.hud.screen_manager.text_value(1).map(str::to_owned));
@@ -1982,10 +2062,14 @@ impl PlayApp {
         self.cancel_pending_connection(); self.hud.server_feedback = "CONNECTION CANCELLED".into();
         if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
             self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+            refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
         }
     }
 
     fn close_server_list_screen(&mut self) {
+        self.hud.server_runtime.cancel_all();
+        self.server_ping_worker.cancel_all();
+        self.hud.delete_confirmation = None;
         let next = if self.net_thread.is_some() && !self.stop_net.load(Ordering::Acquire) {
             crate::renderer::session_state::ApplicationState::Playing
         } else { crate::renderer::session_state::ApplicationState::Title };
@@ -2012,6 +2096,9 @@ impl PlayApp {
                 self.hud.server_feedback = format!("CONNECT FAILED: {error}");
                 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
                     self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
+                    if self.hud.menu_page == 2 {
+                        refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
+                    }
                 }
             }
             ConnectionResult::Connected(connection) => {
@@ -3264,6 +3351,15 @@ impl ApplicationHandler for PlayApp {
                     }
                     return;
                 }
+                if self.hud.paused && self.hud.menu_page == 2 {
+                    let max_scroll = self.hud.servers.servers.len().saturating_sub(6);
+                    if direction < 0.0 { self.hud.server_scroll = (self.hud.server_scroll + 1).min(max_scroll); }
+                    else if direction > 0.0 { self.hud.server_scroll = self.hud.server_scroll.saturating_sub(1); }
+                    let size = ws.window.inner_size();
+                    self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
+                    self.hud.screen_manager.pointer_move(self.cursor);
+                    return;
+                }
                 let max_scroll = self.hud.chat_lines.len().saturating_sub(8);
                 if direction > 0.0 { self.hud.chat_scroll = (self.hud.chat_scroll + 1).min(max_scroll); }
                 else if direction < 0.0 { self.hud.chat_scroll = self.hud.chat_scroll.saturating_sub(1); }
@@ -3394,16 +3490,20 @@ impl ApplicationHandler for PlayApp {
                                 if self.hud.menu_page == 2 {
                                     match index {
                                         5 => self.connect_to_server_list_selection(),
-                                        6 => self.disconnect_to_server_list(),
-                                        7 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
+                                        8 => self.disconnect_to_server_list(),
+                                        10 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
                                         _ => {
-                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
-                                            if index == 7 { self.close_server_list_screen(); }
+                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_worker);
+                                            if index == 10 { self.close_server_list_screen(); }
                                         }
                                     }
                                 } else {
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
-                                    if self.hud.menu_page == 2 { self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList); }
+                                    if self.hud.menu_page == 2 {
+                                        self.hud.server_runtime.sync(&self.hud.servers);
+                                        refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
+                                        self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+                                    }
                                     if resume { self.toggle_grab(); }
                                     if quit { elwt.exit(); }
                                 }
@@ -3626,12 +3726,16 @@ impl ApplicationHandler for PlayApp {
                         };
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
-                                self.hud.screen_manager.focus_next(true);
-                                self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + count - 1) % count);
+                                if !move_server_row_focus(&mut self.hud, -1, ws.window.inner_size().width, ws.window.inner_size().height) {
+                                    self.hud.screen_manager.focus_next(true);
+                                    self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + count - 1) % count);
+                                }
                             }
                             PhysicalKey::Code(KeyCode::ArrowDown) => {
-                                self.hud.screen_manager.focus_next(false);
-                                self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + 1) % count);
+                                if !move_server_row_focus(&mut self.hud, 1, ws.window.inner_size().width, ws.window.inner_size().height) {
+                                    self.hud.screen_manager.focus_next(false);
+                                    self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + 1) % count);
+                                }
                             }
                             PhysicalKey::Code(KeyCode::Tab) => {
                                 self.hud.screen_manager.focus_next(false);
@@ -3666,6 +3770,11 @@ impl ApplicationHandler for PlayApp {
                                     self.cancel_connection_to_server_list();
                                 } else if self.hud.menu_page != 0 {
                                     let was_server_list = self.hud.menu_page == 2;
+                                    if was_server_list {
+                                        self.hud.server_runtime.cancel_all();
+                                        self.server_ping_worker.cancel_all();
+                                        self.hud.delete_confirmation = None;
+                                    }
                                     self.hud.menu_page = 0;
                                     self.hud.menu_index = 0;
                                     self.hud.screen_manager.pop();
@@ -3689,16 +3798,20 @@ impl ApplicationHandler for PlayApp {
                                     let index = self.hud.menu_index;
                                     match index {
                                         5 => self.connect_to_server_list_selection(),
-                                        6 => self.disconnect_to_server_list(),
-                                        7 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
+                                        8 => self.disconnect_to_server_list(),
+                                        10 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting => self.cancel_connection_to_server_list(),
                                         _ => {
-                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_result);
-                                            if index == 7 { self.close_server_list_screen(); }
+                                            activate_server_widget(&mut self.hud, &self.options_path, index, &self.server_ping_worker);
+                                            if index == 10 { self.close_server_list_screen(); }
                                         }
                                     }
                                 } else {
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
-                                    if self.hud.menu_page == 2 { self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList); }
+                                    if self.hud.menu_page == 2 {
+                                        self.hud.server_runtime.sync(&self.hud.servers);
+                                        refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
+                                        self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+                                    }
                                     if resume { self.toggle_grab(); }
                                     if quit { elwt.exit(); }
                                 }
@@ -3957,8 +4070,8 @@ impl ApplicationHandler for PlayApp {
         if let Some(ws) = self.state.as_ref() {
             ws.window.set_ime_allowed(self.hud.chat_open || (self.hud.creative.open && self.hud.creative.search_focused));
         }
-        let ping_feedback = self.server_ping_result.lock().ok().and_then(|mut result| result.take());
-        if let Some(feedback) = ping_feedback { self.hud.server_feedback = feedback; }
+        let ping_results = self.server_ping_worker.completions.lock().map(|mut results| std::mem::take(&mut *results)).unwrap_or_default();
+        for result in ping_results { self.hud.server_runtime.apply(result); }
         if let Some((yaw, pitch)) = self.debug_look {
             self.session.yaw = yaw;
             self.session.pitch = pitch;
@@ -4445,6 +4558,7 @@ pub fn run_windowed(
             h.fov_degrees = options.fov_degrees;
             h.client_options = options;
             h.servers = servers;
+            h.server_runtime.sync(&h.servers);
             match std::env::var("MC_C4_HUD").as_deref() {
                 Ok("1") => {
                     h.show_f3 = true;
@@ -4479,7 +4593,7 @@ pub fn run_windowed(
         },
         options,
         options_path,
-        server_ping_result: Arc::new(Mutex::new(None)),
+        server_ping_worker: crate::renderer::servers::ServerPingWorker::new(),
         pending_connection: None,
         retired_threads: Vec::new(),
         stop_net,
@@ -4490,6 +4604,9 @@ pub fn run_windowed(
         net_thread,
         fatal_error: None,
     };
+    if app.hud.menu_page == 2 {
+        refresh_all_server_pings(&mut app.hud, &app.server_ping_worker);
+    }
     event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
     finish_window_run(app.stats, app.fatal_error)
 }

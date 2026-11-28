@@ -65,6 +65,20 @@ impl ServerList {
         if index >= self.servers.len() { return Err("server entry does not exist".into()); }
         Ok(self.servers.remove(index))
     }
+
+    pub fn move_up(&mut self, index: usize) -> Result<usize, String> {
+        if index >= self.servers.len() { return Err("server entry does not exist".into()); }
+        let next = index.saturating_sub(1);
+        self.servers.swap(index, next);
+        Ok(next)
+    }
+
+    pub fn move_down(&mut self, index: usize) -> Result<usize, String> {
+        if index >= self.servers.len() { return Err("server entry does not exist".into()); }
+        let next = (index + 1).min(self.servers.len() - 1);
+        self.servers.swap(index, next);
+        Ok(next)
+    }
 }
 
 /// Parse the address syntax used by multiplayer entries. Bare hosts and IPs
@@ -122,6 +136,167 @@ pub struct ServerPingStatus {
     pub players_online: Option<i64>,
     pub players_max: Option<i64>,
     pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerRowPing {
+    Pending,
+    Ready(ServerPingStatus),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerRowRuntime {
+    entry: ServerEntry,
+    row_id: u64,
+    request_id: u64,
+    ping: Option<ServerRowPing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPingCompletion {
+    pub row_id: u64,
+    pub request_id: u64,
+    pub result: Result<ServerPingStatus, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerListRuntime {
+    rows: Vec<ServerRowRuntime>,
+    next_row_id: u64,
+}
+
+impl ServerListRuntime {
+    pub fn sync(&mut self, list: &ServerList) {
+        let mut old = std::mem::take(&mut self.rows);
+        let mut next_row_id = self.next_row_id;
+        self.rows = list.servers.iter().map(|entry| {
+            if let Some(index) = old.iter().position(|row| row.entry == *entry) {
+                old.remove(index)
+            } else {
+                let row_id = next_row_id;
+                next_row_id = next_row_id.wrapping_add(1);
+                ServerRowRuntime { entry: entry.clone(), row_id, request_id: 0, ping: None }
+            }
+        }).collect();
+        self.next_row_id = next_row_id;
+    }
+
+    pub fn begin(&mut self, index: usize) -> Option<(u64, u64)> {
+        let row = self.rows.get_mut(index)?;
+        row.request_id = row.request_id.wrapping_add(1);
+        row.ping = Some(ServerRowPing::Pending);
+        Some((row.row_id, row.request_id))
+    }
+
+    pub fn cancel(&mut self, index: usize) -> bool {
+        let Some(row) = self.rows.get_mut(index) else { return false };
+        row.request_id = row.request_id.wrapping_add(1);
+        row.ping = None;
+        true
+    }
+
+    pub fn cancel_all(&mut self) {
+        for row in &mut self.rows {
+            row.request_id = row.request_id.wrapping_add(1);
+            if matches!(row.ping, Some(ServerRowPing::Pending)) { row.ping = None; }
+        }
+    }
+
+    pub fn apply(&mut self, completion: ServerPingCompletion) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.row_id == completion.row_id) else { return false };
+        if row.request_id != completion.request_id { return false; }
+        row.ping = Some(match completion.result {
+            Ok(status) => ServerRowPing::Ready(status),
+            Err(error) => ServerRowPing::Failed(error),
+        });
+        true
+    }
+
+    pub fn ping(&self, index: usize) -> Option<&ServerRowPing> {
+        self.rows.get(index)?.ping.as_ref()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerPingRequest {
+    pub row_id: u64,
+    pub request_id: u64,
+    pub host: String,
+    pub port: u16,
+}
+
+enum ServerPingCommand { Replace(Vec<ServerPingRequest>), CancelAll, Shutdown }
+
+pub struct ServerPingWorker {
+    commands: std::sync::mpsc::SyncSender<ServerPingCommand>,
+    pub completions: std::sync::Arc<std::sync::Mutex<Vec<ServerPingCompletion>>>,
+}
+
+impl ServerPingWorker {
+    pub fn new() -> Self {
+        let (commands, receiver) = std::sync::mpsc::sync_channel(1);
+        let completions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = std::sync::Arc::clone(&completions);
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            runtime.block_on(async move {
+                use std::collections::VecDeque;
+                use tokio::task::JoinSet;
+                let mut queued = VecDeque::<ServerPingRequest>::new();
+                let mut tasks = JoinSet::new();
+                loop {
+                    let mut shutdown = false;
+                    while let Ok(command) = receiver.try_recv() {
+                        match command {
+                            ServerPingCommand::Replace(requests) => {
+                                tasks.abort_all();
+                                while tasks.join_next().await.is_some() {}
+                                queued = requests.into();
+                            }
+                            ServerPingCommand::CancelAll => {
+                                tasks.abort_all();
+                                while tasks.join_next().await.is_some() {}
+                                queued.clear();
+                            }
+                            ServerPingCommand::Shutdown => { shutdown = true; break; }
+                        }
+                    }
+                    if shutdown { break; }
+                    while tasks.len() < 5 {
+                        let Some(request) = queued.pop_front() else { break };
+                        tasks.spawn(async move {
+                            let result = ping_server(&request.host, request.port, Duration::from_secs(5)).await;
+                            ServerPingCompletion { row_id: request.row_id, request_id: request.request_id, result }
+                        });
+                    }
+                    if !tasks.is_empty() {
+                        tokio::select! {
+                            joined = tasks.join_next() => if let Some(Ok(completion)) = joined {
+                                if let Ok(mut results) = output.lock() { results.push(completion); }
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            });
+        });
+        Self { commands, completions }
+    }
+
+    pub fn replace(&self, requests: Vec<ServerPingRequest>) {
+        let _ = self.commands.send(ServerPingCommand::Replace(requests));
+    }
+
+    pub fn cancel_all(&self) {
+        let _ = self.commands.send(ServerPingCommand::CancelAll);
+    }
+}
+
+impl Drop for ServerPingWorker {
+    fn drop(&mut self) { let _ = self.commands.send(ServerPingCommand::Shutdown); }
 }
 
 /// Query the 26.3 status protocol, including the echo ping used for latency.
@@ -248,6 +423,10 @@ mod tests {
     fn server_list_add_edit_remove_and_persists() {
         let mut list = ServerList::default();
         assert_eq!(list.add(" local ", "localhost").unwrap(), 0);
+        list.add("Remote", "example.org").unwrap();
+        assert_eq!(list.move_down(0).unwrap(), 1);
+        assert_eq!(list.servers[1].name, "local");
+        assert_eq!(list.move_up(1).unwrap(), 0);
         list.edit(0, "Local test", "127.0.0.1:25566").unwrap();
         let path = std::env::temp_dir().join(format!("re_minecraft_servers_{}.json", std::process::id()));
         list.save(&path).unwrap();
@@ -255,6 +434,53 @@ mod tests {
         assert_eq!(list.remove(0).unwrap().address, "127.0.0.1:25566");
         assert!(list.edit(9, "missing", "localhost").is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn row_ping_results_keep_row_ownership_and_discard_canceled_or_stale_work() {
+        let mut list = ServerList::default();
+        list.add("A", "localhost:25565").unwrap();
+        list.add("B", "localhost:25566").unwrap();
+        let mut runtime = ServerListRuntime::default();
+        runtime.sync(&list);
+        let (a_row, a_req) = runtime.begin(0).unwrap();
+        let (b_row, b_req) = runtime.begin(1).unwrap();
+        assert!(runtime.apply(ServerPingCompletion { row_id: b_row, request_id: b_req, result: Err("offline".into()) }));
+        assert_eq!(runtime.ping(1), Some(&ServerRowPing::Failed("offline".into())));
+        assert_eq!(runtime.ping(0), Some(&ServerRowPing::Pending));
+        assert!(runtime.cancel(0));
+        assert!(!runtime.apply(ServerPingCompletion { row_id: a_row, request_id: a_req, result: Err("late".into()) }));
+
+        let (a_row, stale_req) = runtime.begin(0).unwrap();
+        let (_, current_req) = runtime.begin(0).unwrap();
+        assert!(!runtime.apply(ServerPingCompletion { row_id: a_row, request_id: stale_req, result: Err("superseded".into()) }));
+        assert!(runtime.apply(ServerPingCompletion { row_id: a_row, request_id: current_req, result: Err("current".into()) }));
+        assert_eq!(runtime.ping(0), Some(&ServerRowPing::Failed("current".into())));
+
+        list.move_down(0).unwrap();
+        runtime.sync(&list);
+        assert_eq!(runtime.ping(1), Some(&ServerRowPing::Failed("current".into())));
+        list.remove(1).unwrap();
+        runtime.sync(&list);
+        assert!(!runtime.apply(ServerPingCompletion { row_id: a_row, request_id: current_req, result: Err("removed".into()) }));
+    }
+
+    #[test]
+    fn ping_worker_batch_returns_tagged_local_failure() {
+        let worker = ServerPingWorker::new();
+        worker.replace(vec![ServerPingRequest { row_id: 41, request_id: 7, host: "127.0.0.1".into(), port: 0 }]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(mut results) = worker.completions.lock() {
+                if let Some(result) = results.pop() {
+                    assert_eq!((result.row_id, result.request_id), (41, 7));
+                    assert!(result.result.is_err());
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "worker did not complete local closed-port probe");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
