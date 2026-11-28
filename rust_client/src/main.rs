@@ -9,6 +9,7 @@
 //!                                                       #   render offscreen
 //!                                                       #   and save a PNG
 //!   mc_client --play [--frames N] <host> <port> <name>  # C4 windowed session
+//!   mc_client --menu [--frames N] <host> <port> <name>  # server list, connect on click
 //!
 //! `--render` is C3-4's end-to-end acceptance: it decodes every CB 42 payload
 //! into `World`, meshes it (greedy meshing + sky light + procedural atlas) and
@@ -28,6 +29,7 @@ fn main() {
     let mut online = false;
     let mut render = false;
     let mut play = false;
+    let mut menu_first = false;
     let mut frames: Option<u64> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
@@ -36,6 +38,7 @@ fn main() {
             "--online" => online = true,
             "--render" => render = true,
             "--play" => play = true,
+            "--menu" => menu_first = true,
             "--frames" => {
                 i += 1;
                 frames = args.get(i).and_then(|v| v.parse().ok());
@@ -49,12 +52,16 @@ fn main() {
         i += 1;
     }
     if pos.len() < 3 {
-        eprintln!("Usage: mc_client [--render] [--online] <host> <port> <name>");
+        eprintln!("Usage: mc_client [--render|--play|--menu] [--online] [--frames N] <host> <port> <name>");
         std::process::exit(2);
     }
     let host = pos[0].clone();
     let port: u16 = pos[1].parse().unwrap_or(25765); // default to rust_server's port
     let name = pos[2].clone();
+    if menu_first {
+        run_menu_first(&host, port, &name, online, frames);
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     if play {
         run_play(&host, port, &name, online, &rt, frames);
@@ -218,6 +225,8 @@ fn run_play(
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| Path::new("work/c4_render.png").to_path_buf()),
         ),
+        menu_first: false,
+        initial_server_address: None,
     };
     match mc_client::renderer::window::run_windowed(
         session,
@@ -225,7 +234,7 @@ fn run_play(
         stop.clone(),
         net_packets.clone(),
         chunks_streamed.clone(),
-        net_thread,
+        Some(net_thread),
         name.to_owned(),
         online,
     ) {
@@ -239,6 +248,43 @@ fn run_play(
         }
         Err(e) => {
             eprintln!("play failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_menu_first(host: &str, port: u16, name: &str, online: bool, frames: Option<u64>) {
+    let session = mc_client::game::GameSession::new(
+        mc_client::world::World::new(),
+        mc_client::physics::Vec3::new(8.5, 88.0, 8.5),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let net_packets = Arc::new(AtomicU64::new(0));
+    let chunks_streamed = Arc::new(AtomicU64::new(0));
+    let cfg = mc_client::renderer::window::PlayConfig {
+        width: 1024,
+        height: 768,
+        frames,
+        screenshot_path: std::env::var_os("MC_SHOT").map(std::path::PathBuf::from),
+        menu_first: true,
+        initial_server_address: Some(format!("{host}:{port}")),
+    };
+    match mc_client::renderer::window::run_windowed(
+        session,
+        cfg,
+        stop,
+        net_packets.clone(),
+        chunks_streamed.clone(),
+        None,
+        name.to_owned(),
+        online,
+    ) {
+        Ok(stats) => {
+            println!("gpu                    : {}", stats.gpu_name);
+            println!("frames presented       : {}", stats.frames_presented);
+        }
+        Err(error) => {
+            eprintln!("menu-first client failed: {error}");
             std::process::exit(1);
         }
     }

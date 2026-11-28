@@ -39,9 +39,11 @@ use crate::renderer::hud::{
 use crate::renderer::options::{options_path, ClientOptions};
 use crate::renderer::pipeline::BlockPipeline;
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
+use pyronyx::khr::surface::SurfacePhysicalDevice;
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
 use pyronyx::vk;
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +56,67 @@ use std::time::Instant;
 /// geometry is overwritten in place; see `GpuState::update_hud`.
 pub const HUD_VBO_CAPACITY: u64 = 1 << 20;
 pub const HUD_IBO_CAPACITY: u64 = 1 << 18;
+
+static F2_SCREENSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn f2_screenshot_directory() -> PathBuf {
+    match std::env::var_os("MC_SHOT") {
+        Some(path) => PathBuf::from(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        None => PathBuf::from("screenshots"),
+    }
+}
+
+fn reserve_f2_screenshot(directory: &Path, request_id: u64, frame_id: u64) -> Result<(PathBuf, File), String> {
+    fs::create_dir_all(directory).map_err(|e| format!("create screenshot directory {}: {e}", directory.display()))?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for _ in 0..1000 {
+        let sequence = F2_SCREENSHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("mc-f2-{timestamp}-{}-{request_id}-{frame_id}-{sequence}.png", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create screenshot {}: {error}", path.display())),
+        }
+    }
+    Err("could not allocate a unique F2 screenshot path".into())
+}
+
+fn write_f2_screenshot(
+    directory: &Path,
+    request_id: u64,
+    frame_id: u64,
+    image: image::RgbaImage,
+) -> Result<(PathBuf, usize), String> {
+    let clear = [
+        (CLEAR_COLOR[0] * 255.0) as u8,
+        (CLEAR_COLOR[1] * 255.0) as u8,
+        (CLEAR_COLOR[2] * 255.0) as u8,
+    ];
+    let painted = image.as_raw().chunks_exact(4).filter(|px| {
+        (px[0] as i32 - clear[0] as i32).abs() > 6
+            || (px[1] as i32 - clear[1] as i32).abs() > 6
+            || (px[2] as i32 - clear[2] as i32).abs() > 6
+    }).count();
+    let (path, file) = reserve_f2_screenshot(directory, request_id, frame_id)?;
+    let mut writer = std::io::BufWriter::new(file);
+    let result = image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut writer, image::ImageFormat::Png)
+        .map_err(|e| format!("save png: {e}"))
+        .and_then(|()| std::io::Write::flush(&mut writer).map_err(|e| format!("flush png: {e}")));
+    drop(writer);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok((path, painted))
+}
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, WindowEvent};
@@ -71,6 +134,10 @@ pub struct PlayConfig {
     pub frames: Option<u64>,
     /// Where to save the last presented frame on exit.
     pub screenshot_path: Option<PathBuf>,
+    /// Start at the server list without opening a network connection.
+    pub menu_first: bool,
+    /// Address prefilled in the existing server-list screen.
+    pub initial_server_address: Option<String>,
 }
 
 impl Default for PlayConfig {
@@ -80,6 +147,8 @@ impl Default for PlayConfig {
             height: 768,
             frames: None,
             screenshot_path: None,
+            menu_first: false,
+            initial_server_address: None,
         }
     }
 }
@@ -100,6 +169,7 @@ struct GpuState {
     window: Arc<Window>,
     ctx: VulkanContext,
     swapchain: Swapchain,
+    transfer_src_supported: bool,
     render_pass: vk::RenderPass,
     block: BlockPipeline,
     /// E124: 流体用的透明管线（alpha 混合、不写深度）。
@@ -226,6 +296,16 @@ impl GpuState {
         let size = self.window.inner_size();
         vk_res(self.ctx.device.wait_idle(), "device wait idle before swapchain teardown")?;
         self.teardown_swapchain();
+        self.transfer_src_supported = false;
+        let transfer_src_supported = match self.ctx.physical_device.get_surface_capabilities(self.ctx.surface) {
+            Ok(caps) => caps.supported_usage_flags.contains(vk::ImageUsageFlags::TransferSrc),
+            Err(error) => {
+                let msg = format!("recreate surface capabilities: {error:?}");
+                self.surface_lost = Some(msg.clone());
+                self.last_presented_index = None;
+                return Err(msg);
+            }
+        };
         // Nothing below can succeed once the surface is gone, and the old
         // swapchain handle is already destroyed: record it so the exit path
         // skips the screenshot instead of reading a dead swapchain.
@@ -238,6 +318,7 @@ impl GpuState {
                 return Err(msg);
             }
         };
+        self.transfer_src_supported = transfer_src_supported;
         self.block = BlockPipeline::new(
             &self.ctx.device,
             self.render_pass,
@@ -404,7 +485,11 @@ impl GpuState {
     }
 
     /// Record + submit + present one frame. `cam` is the session camera.
-    fn render_frame(&mut self, session: &GameSession) -> Result<bool, String> {
+    fn render_frame(
+        &mut self,
+        session: &GameSession,
+        capture_requested: bool,
+    ) -> Result<(bool, Option<image::RgbaImage>, Option<String>), String> {
         let device = &self.ctx.device;
         let dbg = std::env::var("MC_C4_DEBUG").is_ok();
         if dbg {
@@ -418,10 +503,13 @@ impl GpuState {
             .acquire_next_image(self.swapchain.handle, u64::MAX, self.image_available, vk::Fence::null())
             .map_err(|e| format!("acquire_next_image: {e:?}"))?;
         let index = acquired.value;
-        self.last_presented_index = Some(index);
+        self.last_presented_index = None;
         if dbg {
             eprintln!("[c4debug] render: acquired image {index}");
         }
+        let width = self.swapchain.extent.width;
+        let height = self.swapchain.extent.height;
+        let readback_size = width as u64 * height as u64 * 4;
 
         // camera UBO
         let cam = session_camera(session, self.hud_state.fov_degrees);
@@ -494,10 +582,106 @@ impl GpuState {
             }
         }
         self.cmd.end_render_pass();
-        vk_res(self.cmd.end(), "cmd.end")?;
+        let mut capture_readback = None;
+        let mut capture_error = None;
+        if capture_requested && !self.transfer_src_supported {
+            capture_error = Some("surface does not support swapchain transfer-source usage".into());
+        } else if capture_requested {
+            let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+            match make_buffer(
+                &self.ctx.device,
+                &self.ctx.physical_device,
+                readback_size,
+                vk::BufferUsageFlags::TransferDst,
+                host,
+            ) {
+                Ok((buffer, memory)) => {
+                    self.cmd.pipeline_barrier(
+                        vk::PipelineStageFlags::ColorAttachmentOutput,
+                        vk::PipelineStageFlags::Transfer,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier {
+                            src_access_mask: vk::AccessFlags::ColorAttachmentWrite,
+                            dst_access_mask: vk::AccessFlags::TransferRead,
+                            old_layout: vk::ImageLayout::PresentSrcKHR,
+                            new_layout: vk::ImageLayout::TransferSrcOptimal,
+                            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                            image: self.swapchain.images[index as usize],
+                            subresource_range: vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::Color,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            ..Default::default()
+                        }],
+                    );
+                    self.cmd.copy_image_to_buffer(
+                        self.swapchain.images[index as usize],
+                        vk::ImageLayout::TransferSrcOptimal,
+                        buffer,
+                        &[vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::Color,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                            image_extent: vk::Extent3D { width, height, depth: 1 },
+                            ..Default::default()
+                        }],
+                    );
+                    self.cmd.pipeline_barrier(
+                        vk::PipelineStageFlags::Transfer,
+                        vk::PipelineStageFlags::BottomOfPipe,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier {
+                            src_access_mask: vk::AccessFlags::TransferRead,
+                            dst_access_mask: vk::AccessFlags::empty(),
+                            old_layout: vk::ImageLayout::TransferSrcOptimal,
+                            new_layout: vk::ImageLayout::PresentSrcKHR,
+                            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                            image: self.swapchain.images[index as usize],
+                            subresource_range: vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::Color,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            ..Default::default()
+                        }],
+                    );
+                    capture_readback = Some((buffer, memory));
+                }
+                Err(error) => capture_error = Some(format!("readback buffer: {error}")),
+            }
+        }
+        if let Err(error) = vk_res(self.cmd.end(), "cmd.end") {
+            if let Some((buffer, memory)) = capture_readback {
+                unsafe { device.destroy_buffer(buffer, None); device.free_memory(memory, None); }
+            }
+            return Err(error);
+        }
 
         // submit
-        vk_res(device.reset_fences(&[self.fence]), "reset fence")?;
+        if let Err(error) = vk_res(device.reset_fences(&[self.fence]), "reset fence") {
+            if let Some((buffer, memory)) = capture_readback {
+                unsafe { device.destroy_buffer(buffer, None); device.free_memory(memory, None); }
+            }
+            return Err(error);
+        }
         let waits = [self.image_available];
         let stages = [vk::PipelineStageFlags::ColorAttachmentOutput];
         let signals = [self.render_finished];
@@ -512,9 +696,43 @@ impl GpuState {
             command_buffers: handles.as_ptr(),
             ..Default::default()
         };
-        vk_res(self.ctx.present_queue.submit(&[submit], self.fence), "submit")?;
+        if let Err(error) = vk_res(self.ctx.present_queue.submit(&[submit], self.fence), "submit") {
+            if let Some((buffer, memory)) = capture_readback {
+                unsafe { device.destroy_buffer(buffer, None); device.free_memory(memory, None); }
+            }
+            return Err(error);
+        }
         if dbg {
             eprintln!("[c4debug] render: submitted");
+        }
+
+        let mut captured = None;
+        if let Some((buffer, memory)) = capture_readback {
+            match device.wait_for_fences(&[self.fence], true, u64::MAX) {
+                Ok(()) => match device.map_memory(memory, 0, readback_size, vk::MemoryMapFlags::empty()) {
+                    Ok(ptr) => {
+                        let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), readback_size as usize) };
+                        let mut rgba = vec![0; readback_size as usize];
+                        let swapchain_bgra = self.swapchain.format.format == vk::Format::B8G8R8A8Unorm;
+                        for pixel in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                            let (src, dst) = pixel;
+                            dst[0] = src[if swapchain_bgra { 2 } else { 0 }];
+                            dst[1] = src[1];
+                            dst[2] = src[if swapchain_bgra { 0 } else { 2 }];
+                            dst[3] = src[3];
+                        }
+                        device.unmap_memory(memory);
+                        captured = image::RgbaImage::from_raw(width, height, rgba);
+                        if captured.is_none() { capture_error = Some("screenshot buffer size mismatch".into()); }
+                    }
+                    Err(error) => capture_error = Some(format!("map screenshot readback: {error:?}")),
+                },
+                Err(error) => capture_error = Some(format!("wait screenshot readback: {error:?}")),
+            }
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
         }
 
         // present
@@ -535,12 +753,14 @@ impl GpuState {
                 }
                 if acquired.suboptimal {
                     self.recreate()?;
+                    return Ok((false, None, capture_error));
                 }
-                Ok(true)
+                self.last_presented_index = Some(index);
+                Ok((true, captured, capture_error))
             }
             Err(vk::Error::SuboptimalKHR) | Err(vk::Error::OutOfDateKHR) => {
                 self.recreate()?;
-                Ok(true)
+                Ok((false, None, capture_error))
             }
             Err(e) => Err(format!("present: {e:?}")),
         }
@@ -627,6 +847,30 @@ impl GpuState {
                 ..Default::default()
             }],
         );
+        cmd.pipeline_barrier(
+            vk::PipelineStageFlags::Transfer,
+            vk::PipelineStageFlags::BottomOfPipe,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TransferRead,
+                dst_access_mask: vk::AccessFlags::empty(),
+                old_layout: vk::ImageLayout::TransferSrcOptimal,
+                new_layout: vk::ImageLayout::PresentSrcKHR,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: self.swapchain.images[index as usize],
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::Color,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            }],
+        );
         vk_res(cmd.end(), "screenshot cmd.end")?;
         let fence = vk_res(
             self.ctx
@@ -658,6 +902,7 @@ impl GpuState {
         )?;
         let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), readback_size as usize) };
         let mut rgba = vec![0u8; readback_size as usize];
+        let swapchain_bgra = self.swapchain.format.format == vk::Format::B8G8R8A8Unorm;
         // E123: swapchain 图像的第 0 行就是画面顶部（投影 +Y 向上），
         // 不需要再翻转行序 —— 这一行原先的镜像会把屏幕上的颠倒"修"进 PNG。
         for y in 0..height {
@@ -665,9 +910,9 @@ impl GpuState {
             for x in 0..width {
                 let s = ((src_y * width + x) * 4) as usize;
                 let d = ((y * width + x) * 4) as usize;
-                rgba[d] = bgra[s + 2];
+                rgba[d] = bgra[s + if swapchain_bgra { 2 } else { 0 }];
                 rgba[d + 1] = bgra[s + 1];
-                rgba[d + 2] = bgra[s];
+                rgba[d + 2] = bgra[s + if swapchain_bgra { 0 } else { 2 }];
                 rgba[d + 3] = bgra[s + 3];
             }
         }
@@ -685,7 +930,7 @@ impl GpuState {
                     || (px[2] as i32 - clear[2] as i32).abs() > 6
             })
             .count();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
         }
         let img = image::RgbaImage::from_raw(width, height, rgba)
@@ -1116,6 +1361,8 @@ struct PlayApp {
     fps_mark: Instant,
     fps: u64,
     stats: RunStats,
+    screenshot_request_id: u64,
+    pending_screenshots: VecDeque<u64>,
     /// C4-2 (E61): in-frame HUD state (F3 / chat / menus / bars).
     hud: HudState,
     options: ClientOptions,
@@ -2492,6 +2739,12 @@ impl PlayApp {
 
     fn init_gpu(window: &Arc<Window>) -> Result<GpuState, String> {
         let ctx = vulkan_context_new(window).map_err(|e| format!("VulkanContext: {e:?}"))?;
+        let transfer_src_supported = ctx
+            .physical_device
+            .get_surface_capabilities(ctx.surface)
+            .map_err(|e| format!("surface capabilities: {e:?}"))?
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TransferSrc);
         let swapchain = Swapchain::new(&ctx, window.inner_size().width.max(1), window.inner_size().height.max(1))
             .map_err(|e| format!("Swapchain: {e:?}"))?;
         let render_pass = create_render_pass(&ctx.device).map_err(|e| format!("render pass: {e:?}"))?;
@@ -2824,6 +3077,7 @@ impl PlayApp {
             window: window.clone(),
             ctx,
             swapchain,
+            transfer_src_supported,
             render_pass,
             block,
             block_fluid,
@@ -2920,7 +3174,9 @@ impl ApplicationHandler for PlayApp {
         }
         self.last_tick = Instant::now();
         self.fps_mark = Instant::now();
-        self.toggle_grab();
+        if !self.cfg.menu_first {
+            self.toggle_grab();
+        }
     }
 
     fn window_event(&mut self, elwt: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
@@ -3220,6 +3476,13 @@ impl ApplicationHandler for PlayApp {
                         held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                if pressed && !event.repeat && event.physical_key == PhysicalKey::Code(KeyCode::F2) {
+                    self.screenshot_request_id += 1;
+                    let request_id = self.screenshot_request_id;
+                    self.pending_screenshots.push_back(request_id);
+                    eprintln!("[screenshot:{request_id}] request after_frame={}", self.frames_done);
+                    return;
+                }
                 let control_before = self.control_held;
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::ControlLeft) | PhysicalKey::Code(KeyCode::ControlRight) => self.control_held = pressed,
@@ -3878,14 +4141,34 @@ impl ApplicationHandler for PlayApp {
             return;
         }
 
-        match ws.render_frame(&self.session) {
-            Ok(_) => {}
+        let capture_requested = !self.pending_screenshots.is_empty();
+        let (presented, capture, capture_error) = match ws.render_frame(&self.session, capture_requested) {
+            Ok(result) => result,
             Err(e) => {
                 let message = format!("frame failed: {e}");
                 eprintln!("{message}");
                 self.fatal_error.get_or_insert(message);
                 elwt.exit();
                 return;
+            }
+        };
+        if presented {
+            if let Some(request_id) = self.pending_screenshots.front().copied() {
+                let frame_id = self.frames_done + 1;
+                if let Some(index) = ws.last_presented_index {
+                    eprintln!("[screenshot:{request_id}] present frame={frame_id} image={index}");
+                    self.pending_screenshots.pop_front();
+                    match (capture, capture_error) {
+                        (Some(image), None) => match write_f2_screenshot(
+                            &f2_screenshot_directory(), request_id, frame_id, image,
+                        ) {
+                            Ok((path, painted)) => eprintln!("[screenshot:{request_id}] complete frame={frame_id} image={index} path={} painted={painted}", path.display()),
+                            Err(error) => eprintln!("[screenshot:{request_id}] failed frame={frame_id} image={index}: {error}"),
+                        },
+                        (_, Some(error)) => eprintln!("[screenshot:{request_id}] failed frame={frame_id} image={index}: {error}"),
+                        _ => eprintln!("[screenshot:{request_id}] failed frame={frame_id} image={index}: readback produced no image"),
+                    }
+                }
             }
         }
         if std::env::var("MC_C4_DEBUG").is_ok() && self.frames_done < 10 {
@@ -3900,14 +4183,15 @@ impl ApplicationHandler for PlayApp {
             );
         }
 
-        self.frames_done += 1;
-        self.stats.frames_presented = self.frames_done;
-        self.stats.session_ticks = self.session.ticks;
-        self.stats.swapchain_recreations = self.recreations;
-        self.stats.gpu_name = ws.ctx.gpu_name.clone();
-
-        self.fps_counter += 1;
-        if self.debug_title && self.fps_mark.elapsed().as_millis() >= 500 {
+        if presented {
+            self.frames_done += 1;
+            self.stats.frames_presented = self.frames_done;
+            self.stats.session_ticks = self.session.ticks;
+            self.stats.swapchain_recreations = self.recreations;
+            self.stats.gpu_name = ws.ctx.gpu_name.clone();
+            self.fps_counter += 1;
+        }
+        if presented && self.debug_title && self.fps_mark.elapsed().as_millis() >= 500 {
             self.fps = self.fps_counter * 1000 / self.fps_mark.elapsed().as_millis().max(1) as u64;
             self.fps_counter = 0;
             self.fps_mark = Instant::now();
@@ -3925,7 +4209,8 @@ impl ApplicationHandler for PlayApp {
             ws.window.set_title(&title);
         }
 
-        if let Some(target) = self.cfg.frames {
+        if presented {
+          if let Some(target) = self.cfg.frames {
             // mid-run readback diagnosis: capture right after present on
             // frame 10, plus an offscreen replay of the same camera, to tell
             // apart "swapchain readback broken" from "draws broken".
@@ -3948,6 +4233,7 @@ impl ApplicationHandler for PlayApp {
                 elwt.exit();
                 return;
             }
+          }
         }
         ws.window.request_redraw();
     }
@@ -4064,7 +4350,7 @@ pub fn run_windowed(
     stop_net: Arc<AtomicBool>,
     net_packets: Arc<std::sync::atomic::AtomicU64>,
     chunks_streamed: Arc<std::sync::atomic::AtomicU64>,
-    net_thread: JoinHandle<()>,
+    net_thread: Option<JoinHandle<()>>,
     player_name: String,
     online: bool,
 ) -> Result<RunStats, String> {
@@ -4074,9 +4360,17 @@ pub fn run_windowed(
     let options_path = options_path();
     let options = ClientOptions::load(&options_path);
     let servers = crate::renderer::servers::ServerList::load(&crate::renderer::servers::server_list_path(&options_path));
+    let menu_first = cfg.menu_first;
+    let initial_server_address = cfg.initial_server_address.clone();
+    let initial_width = cfg.width;
+    let initial_height = cfg.height;
     let mut app = PlayApp {
         session,
-        app_state: crate::renderer::session_state::ApplicationState::Playing,
+        app_state: if menu_first {
+            crate::renderer::session_state::ApplicationState::ServerList
+        } else {
+            crate::renderer::session_state::ApplicationState::Playing
+        },
         player_name,
         online,
         cfg,
@@ -4142,6 +4436,8 @@ pub fn run_windowed(
         fps_mark: Instant::now(),
         fps: 0,
         stats: RunStats::default(),
+        screenshot_request_id: 0,
+        pending_screenshots: VecDeque::new(),
         // `MC_C4_HUD=1` / `=menu` renders the C4-2 overlays for screenshot
         // acceptance; default sessions keep the vanilla-style minimal HUD.
         hud: {
@@ -4164,6 +4460,21 @@ pub fn run_windowed(
                 Ok("chat") => { h.chat_open = true; h.chat_input = "HELLO WORLD".into(); }
                 _ => {}
             }
+            if menu_first {
+                h.paused = true;
+                h.menu_page = 2;
+                h.menu_index = 5;
+                h.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
+                h.screen_manager.set_widgets(crate::renderer::screens::server_list_widgets(
+                    initial_width,
+                    initial_height,
+                    h.servers.servers.len(),
+                ));
+                if let Some(address) = initial_server_address {
+                    h.screen_manager.set_text_value(1, address);
+                }
+                h.screen_manager.set_focus(1);
+            }
             h
         },
         options,
@@ -4176,7 +4487,7 @@ pub fn run_windowed(
         net_terminal: None,
         net_packets,
         chunks_streamed,
-        net_thread: Some(net_thread),
+        net_thread,
         fatal_error: None,
     };
     event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
@@ -4529,5 +4840,31 @@ mod serverbound_input_packet_tests {
         assert_eq!(packets[3].1.last(), Some(&0));
         assert_eq!(packets[4].1.last(), Some(&3));
         assert_eq!(next_sequence, 4);
+    }
+}
+
+#[cfg(test)]
+mod f2_screenshot_tests {
+    use super::write_f2_screenshot;
+
+    #[test]
+    fn f2_screenshots_are_flushed_and_never_replace_an_older_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "mc-f2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+        let (first, painted) = write_f2_screenshot(&directory, 4, 9, pixels.clone()).unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+        let (second, _) = write_f2_screenshot(&directory, 4, 9, pixels).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        assert!(first_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(painted, 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
