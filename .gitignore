@@ -149,6 +149,7 @@ work/**/rust_client_tests
 *.tmp
 *.pid
 *.bak
+/work/alignment/mcx_20261127/build/sky_update_3n/wsl_v2_audit/baseline_bins/rust_server_3n_wsl_v2
 
 # Exact legacy runtime-output paths retained locally.
 /work/alignment/mcx_20261127/build/C07creative_prediction_diagnosis/t3_stderr_tail_search.json
