@@ -742,6 +742,13 @@ impl FeedOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemUseSnapshot {
+    pub hand: u32,
+    pub inventory_slot: usize,
+    pub stack: crate::inventory::Stack,
+}
+
 pub struct BlockWorld {
     pub seed: u64,
     /// Deterministic RNG state for item-level randomness (currently the Unbreaking
@@ -968,9 +975,9 @@ pub struct BlockWorld {
     pub item_cooldowns: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, (u64, u64)>>,
     /// E369: `ItemCooldowns#tickCount` per player.
     pub cooldown_ticks: std::collections::BTreeMap<u64, u64>,
-    /// E365: the stack a `use_item` action started with, for
-    /// `completeUsingItem`'s "same stack in hand" re-check.
-    pub use_item_snapshot: std::collections::BTreeMap<u64, crate::inventory::Stack>,
+    /// The current stack in the used hand. `updatingUsingItem` refreshes this
+    /// after each same-item check; completion still compares the exact stack.
+    pub use_item_snapshot: std::collections::BTreeMap<u64, ItemUseSnapshot>,
     /// E77: world difficulty (hunger + starvation thresholds).
     pub difficulty: crate::food::Difficulty,
     /// E77: `GameRules.NATURAL_HEALTH_REGENERATION` (default true).
@@ -2872,22 +2879,22 @@ impl BlockWorld {
         crate::damage::attack_strength_scale_f32(ticks as f32, delay)
     }
 
-    /// `LivingEntity#startUsingItem`: begin a use action with the stack's own
-    /// `getUseDuration` (CONSUMABLE component or the 1.6s food default).  Returns
-    /// false when a use is already in progress or the held stack is not edible.
+    /// `Consumable#startConsuming`: begin use in the requested hand, or consume
+    /// immediately when `consumeTicks() <= 0`.
     pub fn start_using_item(&mut self, key: u64, hand: u32) -> bool {
-        if hand != 0 || self.use_item_remaining.contains_key(&key) {
+        if hand > 1 || self.use_item_remaining.contains_key(&key) {
             return false;
         }
-        let held = {
+        let (slot, held) = {
             let inv = self.join_inventory(key);
-            inv.slot(inv.selected())
+            let slot = if hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+            (slot, inv.slot(slot))
         };
         if held.is_empty() {
             return false;
         }
-        // Only consumables with FOOD can complete; other use paths are separate.
-        if !crate::food::is_edible_stack(&held) {
+        if !matches!(held.effective_value(component_core::component_ids::CONSUMABLE),
+            Some(component_core::Value::Consumable(_))) {
             return false;
         }
         // `ServerPlayerGameMode#useItem` returns PASS while the stack is cooling.
@@ -2895,40 +2902,64 @@ impl BlockWorld {
             return false;
         }
         let vitals = self.join_vitals(key);
-        if !crate::food::can_eat(vitals, crate::food::stack_can_always_eat(&held)) {
+        if !crate::food::can_consume(vitals, &held) {
             return false;
         }
-        self.use_item_remaining
-            .insert(key, crate::food::consume_ticks(&held).max(1));
-        self.use_item_snapshot.insert(key, held);
+        let ticks = crate::food::consume_ticks(&held);
+        if ticks <= 0 {
+            self.complete_consumable_use(key, hand, slot, held);
+            return true;
+        }
+        self.use_item_remaining.insert(key, ticks);
+        self.use_item_snapshot.insert(key, ItemUseSnapshot { hand, inventory_slot: slot, stack: held });
         true
     }
 
     /// `LivingEntity#updateUsingItem`: decrement, and complete at zero.  Returns
     /// true when a use completed on this tick.
     pub fn tick_using_item(&mut self, key: u64) -> bool {
-        let Some(remaining) = self.use_item_remaining.get_mut(&key) else {
+        let Some(remaining) = self.use_item_remaining.get(&key).copied() else {
             return false;
         };
-        *remaining -= 1;
-        if *remaining > 0 {
+        let Some(started) = self.use_item_snapshot.get(&key).cloned() else {
+            self.use_item_remaining.remove(&key);
+            return false;
+        };
+        // `LivingEntity#updatingUsingItem` runs before updateUsingItem each tick.
+        // `ItemStack.isSameItem` compares only the registered item, then refreshes
+        // the captured use stack from the current hand. A different item cancels
+        // immediately; same-item count/component changes remain the live use stack.
+        let (current_slot, current_stack) = {
+            let inv = self.join_inventory(key);
+            let slot = if started.hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+            (slot, inv.slot(slot))
+        };
+        if current_stack.is_empty() || current_stack.item != started.stack.item {
+            self.use_item_remaining.remove(&key);
+            self.use_item_snapshot.remove(&key);
+            return false;
+        }
+        let snapshot = ItemUseSnapshot { hand: started.hand, inventory_slot: current_slot, stack: current_stack };
+        self.use_item_snapshot.insert(key, snapshot.clone());
+        let remaining = remaining - 1;
+        if remaining > 0 {
+            self.use_item_remaining.insert(key, remaining);
             return false;
         }
         self.use_item_remaining.remove(&key);
         // `completeUsingItem` re-reads the used hand and aborts when it no longer
         // holds the stack the action started with.
+        self.use_item_snapshot.remove(&key);
         let still_held = {
             let inv = self.join_inventory(key);
-            let held = inv.slot(inv.selected());
-            self.use_item_snapshot
-                .get(&key)
-                .is_some_and(|started| started == &held)
+            let hand_still_uses_slot = snapshot.hand == 1
+                || (snapshot.hand == 0 && inv.selected() == snapshot.inventory_slot);
+            hand_still_uses_slot && inv.slot(snapshot.inventory_slot) == snapshot.stack
         };
-        self.use_item_snapshot.remove(&key);
         if !still_held {
             return false;
         }
-        self.consume_held_food(key, 0)
+        self.complete_consumable_use(key, snapshot.hand, snapshot.inventory_slot, snapshot.stack)
     }
 
     /// `LivingEntity#releaseUsingItem`/`stopUsingItem`: cancelling before
@@ -3000,39 +3031,46 @@ impl BlockWorld {
         }
     }
 
-    /// Consume one held food stack through the component-aware `FoodData#eat`
-    /// path.  Returns false for a non-food item, a full player, or a non-main
-    /// hand (off-hand eating is a separate native path not modelled here).
+    /// Complete an immediate use of the requested hand, when the stack's
+    /// Consumable component has a non-positive duration.
     pub fn consume_held_food(&mut self, key: u64, hand: u32) -> bool {
-        if hand != 0 {
+        if hand > 1 {
             return false;
         }
-        let held = {
+        let (slot, held) = {
             let inv = self.join_inventory(key);
-            inv.slot(inv.selected())
+            let slot = if hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+            (slot, inv.slot(slot))
         };
         if held.is_empty() {
             return false;
         }
+        if !matches!(held.effective_value(component_core::component_ids::CONSUMABLE),
+            Some(component_core::Value::Consumable(_))) { return false; }
+        if !crate::food::can_consume(self.join_vitals(key), &held) { return false; }
+        self.complete_consumable_use(key, hand, slot, held)
+    }
+
+    fn complete_consumable_use(&mut self, key: u64, hand: u32, slot: usize, held: crate::inventory::Stack) -> bool {
         let vitals = self.join_vitals(key);
         // `ItemStack#consume(1, owner)` does not shrink for infinite materials
         // (creative), so the stack is returned unchanged.
         let infinite = vitals.abilities().instabuild;
-        if !crate::food::eat_stack(vitals, &held) {
+        // Native checks FOOD admission when use starts. Hunger may change during
+        // the timed action; completion still applies FOOD unconditionally.
+        if !crate::food::apply_food_on_consume(vitals, &held) {
             return false;
         }
-        // `ItemStack#applyAfterUseComponentSideEffects` applies USE_COOLDOWN to
-        // the *used* stack before it is consumed.
-        self.apply_use_cooldown(key, &held);
-        if infinite {
-            return true;
-        }
+        let result = if infinite { held.clone() } else { held.with_count(held.count.saturating_sub(1)) };
         let Some(inv) = self.inventories.get_mut(&key) else {
             return false;
         };
-        let selected = inv.selected();
-        inv.set_slot(selected, held.with_count(held.count.saturating_sub(1)));
+        if hand == 0 && inv.selected() != slot { return false; }
+        inv.set_slot(slot, result);
         inv.dirty = true;
+        // `ItemStack#finishUsingItem` applies USE_REMAINDER and USE_COOLDOWN
+        // after the item's `finishUsingItem` (which runs Consumable#onConsume).
+        self.apply_use_cooldown(key, &held);
         true
     }
 
@@ -11426,11 +11464,60 @@ mod tests {
         assert_eq!(world.inventories[&key].slot(0).count, 2, "cancel consumed nothing");
         assert!(!world.stop_using_item(key), "no use to stop");
 
-        // Off-hand and non-food are refused at start.
-        assert!(!world.start_using_item(key, 1), "off-hand is not modelled");
+        // An empty off-hand and a non-consumable stone are refused.
+        assert!(!world.start_using_item(key, 1), "an empty off-hand has no consumable");
         let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
         world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
         assert!(!world.start_using_item(key, 0), "stone is not edible");
+    }
+
+    #[test]
+    fn consumable_without_food_uses_offhand_and_zero_ticks_complete_immediately() {
+        use component_core::component_ids::CONSUMABLE;
+        use component_core::{Consumable, Patch, Value};
+
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(CONSUMABLE, Value::Consumable(Consumable {
+            consume_seconds_bits: 0.0f32.to_bits(),
+            ..Consumable::food_default()
+        }));
+        let instant = crate::inventory::Stack::with_patch(stone, 2, patch);
+        let mut world = BlockWorld::new(9913);
+        let key = 193u64;
+        world.join_vitals(key);
+        world.join_inventory(key).set_slot(crate::inventory::SLOT_OFFHAND, instant);
+
+        assert!(world.start_using_item(key, 1), "zero ticks finish in the initiating hand");
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
+        assert_eq!(world.player_vitals(key).unwrap().food, crate::vitals::MAX_FOOD);
+    }
+
+    #[test]
+    fn timed_offhand_use_keeps_its_hand_slot_when_hotbar_selection_changes() {
+        use component_core::component_ids::CONSUMABLE;
+        use component_core::{Consumable, Patch, Value};
+
+        let item = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(CONSUMABLE, Value::Consumable(Consumable {
+            consume_seconds_bits: 0.1f32.to_bits(), // 2 native ticks.
+            ..Consumable::food_default()
+        }));
+        let stack = crate::inventory::Stack::with_patch(item, 2, patch);
+        let (key, offhand) = (194u64, crate::inventory::SLOT_OFFHAND);
+        let mut world = BlockWorld::new(9914);
+        world.join_vitals(key);
+        world.join_inventory(key).set_slot(offhand, stack.clone());
+
+        assert!(world.start_using_item(key, 1));
+        assert_eq!(world.use_item_remaining_ticks(key), Some(2));
+        world.join_inventory(key).set_selected(4);
+        assert!(!world.tick_using_item(key));
+        assert!(world.tick_using_item(key));
+        assert_eq!(world.inventories[&key].slot(offhand), stack.with_count(1));
+        assert_eq!(world.use_item_remaining_ticks(key), None);
     }
 
     /// E363: `ItemStack#consume(1, owner)` skips the shrink when the user has
@@ -11464,8 +11551,8 @@ mod tests {
         assert_eq!(world.inventories[&key2].slot(0).count, 2);
     }
 
-    /// E365: `completeUsingItem` aborts when the hand no longer holds the stack
-    /// the action started with (e.g. switching hotbar slots mid-eat).
+    /// `LivingEntity#updatingUsingItem` cancels as soon as the active hand holds
+    /// a different item; same-item hand changes refresh the current-use stack.
     #[test]
     fn e365_switching_slots_mid_use_cancels_without_consuming() {
         let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
@@ -11482,10 +11569,7 @@ mod tests {
         assert_eq!(world.use_item_remaining_ticks(key), Some(32));
 
         world.join_inventory(key).set_selected(1);
-        for _ in 0..31 {
-            assert!(!world.tick_using_item(key));
-        }
-        assert!(!world.tick_using_item(key), "the changed stack cancels completion");
+        assert!(!world.tick_using_item(key), "the changed item cancels on the next entity tick");
         assert_eq!(world.use_item_remaining_ticks(key), None);
         assert_eq!(world.inventories[&key].slot(0).count, 2, "apple untouched");
         assert_eq!(world.inventories[&key].slot(1).count, 2, "bread untouched");

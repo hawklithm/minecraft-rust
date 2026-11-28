@@ -2533,8 +2533,9 @@ async fn configuration_stage(
                     0
                 };
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                // E361: `LivingEntity#startUsingItem` — eating is a timed use
-                // action; completion happens in the world tick, not here.
+                // SB_USE_ITEM's InteractionHand ordinal is passed through to
+                // `Consumable#startConsuming`; positive durations complete in
+                // the world tick and non-positive durations complete now.
                 w.start_using_item(player_key, hand);
             }
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；

@@ -197,7 +197,7 @@ pub fn eat_item(vitals: &mut Vitals, item: u32) -> bool {
 /// its own value.  Falls back to the food default when the component is absent.
 pub fn consume_ticks(stack: &crate::inventory::Stack) -> i32 {
     match stack.effective_value(component_core::component_ids::CONSUMABLE) {
-        Some(component_core::Value::Consumable(c)) => c.use_ticks().max(1),
+        Some(component_core::Value::Consumable(c)) => c.use_ticks(),
         _ => component_core::Consumable::food_default().use_ticks(),
     }
 }
@@ -220,6 +220,30 @@ pub fn eat_stack(vitals: &mut Vitals, stack: &crate::inventory::Stack) -> bool {
         return true;
     }
     eat_item(vitals, item)
+}
+
+/// `Consumable#canConsume`: FOOD is an admission rule only when the effective
+/// component is present. A non-food CONSUMABLE (for example a potion) does not
+/// require hunger capacity.
+pub fn can_consume(vitals: &Vitals, stack: &crate::inventory::Stack) -> bool {
+    match stack.effective_value(component_core::component_ids::FOOD) {
+        Some(component_core::Value::Food(food)) => can_eat(vitals, food.can_always_eat),
+        _ => true,
+    }
+}
+
+/// Apply the optional FOOD listener without rechecking start-use admission.
+/// A consumable without FOOD completes without changing hunger.
+pub fn apply_food_on_consume(vitals: &mut Vitals, stack: &crate::inventory::Stack) -> bool {
+    match stack.effective_value(component_core::component_ids::FOOD) {
+        Some(component_core::Value::Food(food)) => {
+            eat_properties(vitals, food.nutrition, food.saturation());
+            true
+        }
+        // A removed or absent FOOD component has no nutrition listener. In
+        // particular, do not resurrect a static Foods.java default here.
+        _ => true,
+    }
 }
 
 /// `Player#canEat(boolean canAlwaysEat)`:
