@@ -1,0 +1,16 @@
+[
+  {
+    "item": 1270,
+    "count": 1,
+    "persistent_snbt": "{id:\"minecraft:glass_bottle\"}",
+    "wire_hex": "010019f609010000",
+    "hash_crc32c": -1613294730
+  },
+  {
+    "item": 1270,
+    "count": 2,
+    "persistent_snbt": "{components:{\"!minecraft:unbreakable\":{},\"minecraft:custom_name\":\"nested remainder\"},count:2,id:\"minecraft:glass_bottle\"}",
+    "wire_hex": "010019f609020101060800106e65737465642072656d61696e64657204",
+    "hash_crc32c": 1548106056
+  }
+]

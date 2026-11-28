@@ -100,6 +100,11 @@ fn details(value: &EffectDetails, depth: usize) -> Result<Vec<(u32, u32)>, Error
 }
 
 pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Result<u32, Error> {
+    hash_at(component, value, context, 0)
+}
+
+pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryNames, depth: usize) -> Result<u32, Error> {
+    if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
     match (component, value) {
         (MAX_STACK_SIZE, Value::Int(value)) if (1..=99).contains(value) => Ok(ops::int(*value)),
         (MAX_DAMAGE, Value::Int(value)) if *value > 0 => Ok(ops::int(*value)),
@@ -109,6 +114,12 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             // Hash the canonical native persistent view so every modeled field,
             // including holder names and dispatched effects, participates.
             ops::nbt(&value.encode_persistent(context)?)
+        }
+        (USE_REMAINDER, Value::UseRemainder(template)) => {
+            // Native `HashedPatchMap` invokes the component codec under
+            // `HashOps.CRC32C_INSTANCE`; UseRemainder's codec xmaps directly
+            // through its `convertInto` accessor to ItemStackTemplate.CODEC.
+            ops::nbt(&crate::persistent::encode_use_remainder_tag(template, context, depth + 1)?)
         }
         // FoodProperties: nutrition int, saturation float (hashed by its bits so the
         // hash is stable across platforms), canAlwaysEat bool.
@@ -121,13 +132,9 @@ pub fn hash(component: u32, value: &Value, context: &impl RegistryNames) -> Resu
             Ok(ops::int(crate::java_float_to_int_bits(bits.to_bits()) as i32))
         }
         // UseCooldown: seconds float + Optional<Identifier> group.
-        (USE_COOLDOWN, Value::UseCooldown(group, seconds)) => Ok(ops::list(&[
-            ops::int(*seconds as i32),
-            match group {
-                Some(group) => text(group),
-                None => ops::empty(),
-            },
-        ])),
+        (USE_COOLDOWN, Value::UseCooldown(group, seconds)) => {
+            ops::nbt(&crate::persistent::encode_use_cooldown_tag(group, *seconds)?)
+        }
         (RARITY, Value::Rarity(value)) if *value <= 3 => Ok(text(["common", "uncommon", "rare", "epic"][*value as usize])),
         (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => ops::nbt(tag),
         (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => {

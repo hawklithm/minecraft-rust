@@ -3620,6 +3620,31 @@ impl BlockWorld {
             .insert(group, (now + ticks, ticks));
     }
 
+    fn create_remainder_stack(template: &component_core::ItemStackTemplate) -> Option<crate::inventory::Stack> {
+        let count = u32::try_from(template.count).ok()?;
+        let prototype = component_core::prototypes::item(template.item)?;
+        // ItemStackTemplate.create() applies the patch to the prototype, and
+        // PatchedDataComponentMap.asPatch() removes entries that equal defaults.
+        let mut patch = template.components.clone();
+        patch.added.retain(|id, value| prototype.added_value(*id) != Some(value.as_ref()));
+        patch.removed.retain(|id| prototype.added_value(*id).is_some());
+        let stack = crate::inventory::Stack::with_patch(template.item, count, patch);
+        // ItemStackTemplate.create() performs strict component validation and
+        // rejects a count over the stack's effective MAX_STACK_SIZE.
+        if stack.is_empty() || count > stack.max_stack_size()
+            || (stack.effective_value(component_core::component_ids::MAX_DAMAGE).is_some()
+                && stack.max_stack_size() > 1) {
+            return None;
+        }
+        let wire = component_core::WireStack {
+            item: stack.item,
+            count: stack.count,
+            patch: crate::inventory::component_patch(&stack),
+        };
+        component_core::encoded_stack_len(&wire, component_core::prototypes::ITEM_KEYS.len() as u32).ok()?;
+        Some(stack)
+    }
+
     /// `ItemCooldowns#isOnCooldown`.
     pub fn item_on_cooldown(&self, key: u64, stack: &crate::inventory::Stack) -> bool {
         let Some(group) = Self::cooldown_group(stack) else { return false };
@@ -3666,6 +3691,18 @@ impl BlockWorld {
     }
 
     fn complete_consumable_use(&mut self, key: u64, hand: u32, slot: usize, held: crate::inventory::Stack) -> bool {
+        self.complete_consumable_use_with_listener(key, hand, slot, held,
+            |world, stack| world.apply_consumable_effects(key, stack))
+    }
+
+    fn complete_consumable_use_with_listener(
+        &mut self,
+        key: u64,
+        hand: u32,
+        slot: usize,
+        held: crate::inventory::Stack,
+        listener: impl FnOnce(&mut Self, &crate::inventory::Stack),
+    ) -> bool {
         let Some(inventory) = self.inventories.get(&key) else { return false };
         if (hand == 0 && inventory.selected() != slot) || inventory.slot(slot) != held { return false; }
         let vitals = self.join_vitals(key);
@@ -3677,15 +3714,39 @@ impl BlockWorld {
         if !crate::food::apply_food_on_consume(vitals, &held) {
             return false;
         }
-        self.apply_consumable_effects(key, &held);
+        listener(self, &held);
         let result = if infinite { held.clone() } else { held.with_count(held.count.saturating_sub(1)) };
-        let Some(inv) = self.inventories.get_mut(&key) else {
-            return false;
-        };
-        inv.set_slot(slot, result);
-        inv.dirty = true;
-        // `ItemStack#finishUsingItem` applies USE_REMAINDER and USE_COOLDOWN
-        // after the item's `finishUsingItem` (which runs Consumable#onConsume).
+        // A listener can hurt/kill the user and mutate inventory. Do not write
+        // the pre-listener snapshot back over that newer state.
+        let slot_still_matches = self.inventories.get(&key)
+            .is_some_and(|inv| inv.slot(slot) == held);
+        if slot_still_matches {
+            let remainder = if !infinite && result.count() < held.count() {
+                match held.effective_value(component_core::component_ids::USE_REMAINDER) {
+                    Some(component_core::Value::UseRemainder(template)) => Self::create_remainder_stack(template),
+                    _ => None,
+                }
+            } else { None };
+            let result_is_empty = result.is_empty();
+            let leftover = if let Some(inv) = self.inventories.get_mut(&key) {
+                inv.set_slot(slot, if result_is_empty { remainder.clone().unwrap_or(result) } else { result });
+                inv.dirty = true;
+                if !result_is_empty {
+                    remainder.as_ref().map(|remainder| inv.add_stack(remainder.clone()))
+                } else { None }
+            } else { None };
+            if let (Some(remainder), Some(leftover)) = (remainder, leftover) {
+                if leftover > 0 {
+                    let leftover = remainder.with_count(leftover);
+                    if self.drop_from_player(key, leftover.clone(), false, false).is_none() {
+                        let pos = self.players.get(&key).copied().unwrap_or((0.0, 0.0, 0.0));
+                        self.spawn_scattered_drop(pos, leftover);
+                    }
+                }
+            }
+        }
+        // Native applies cooldown from the pre-use stack after remainder
+        // conversion, even when the returned hand stack changed.
         self.apply_use_cooldown(key, &held);
         true
     }
@@ -12295,6 +12356,77 @@ mod tests {
         assert_eq!(world.use_item_remaining_ticks(key), None);
         assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
         assert_eq!(world.player_vitals(key).unwrap().food, crate::vitals::MAX_FOOD);
+    }
+
+    #[test]
+    fn completed_use_applies_template_remainder_with_patch_to_inventory_or_drop() {
+        use component_core::component_ids::{CUSTOM_NAME, USE_REMAINDER};
+        use component_core::{ItemStackTemplate, Patch, Tag, Value};
+
+        let stone = pm_item("stone");
+        let sword = pm_item("diamond_sword");
+        let bottle = pm_item("glass_bottle");
+        let make_held = || {
+            let mut template_patch = Patch::default();
+            template_patch.set(CUSTOM_NAME, Value::Component(Tag::literal("tagged bottle")));
+            let mut patch = Patch::default();
+            patch.set(USE_REMAINDER, Value::UseRemainder(ItemStackTemplate {
+                item: bottle, count: 1, components: template_patch,
+            }));
+            crate::inventory::Stack::with_patch(stone, 2, patch)
+        };
+
+        // One remaining consumed stack unit stays in hand; the complete named
+        // template stack is inserted into the first empty slot.
+        let mut world = BlockWorld::new(99701);
+        let key = 0x5252;
+        world.join_vitals(key);
+        world.players.insert(key, (12.0, 64.0, -4.0));
+        let held = make_held();
+        world.join_inventory(key).set_slot(0, held.clone());
+        assert!(world.complete_consumable_use(key, 0, 0, held));
+        assert_eq!(world.inventories[&key].slot(0).count, 1);
+        let inserted = world.inventories[&key].slot(1);
+        assert_eq!(inserted.item, Some(bottle));
+        assert_eq!(inserted.count, 1);
+        assert_eq!(inserted.effective_value(CUSTOM_NAME), Some(&Value::Component(Tag::literal("tagged bottle"))));
+
+        // A full 36-slot inventory spills the exact remaining Stack through
+        // Player#drop, preserving the template's custom-name patch.
+        let mut full = BlockWorld::new(99702);
+        let key = 0x5253;
+        full.join_vitals(key);
+        full.players.insert(key, (3.0, 70.0, 9.0));
+        {
+            let inv = full.join_inventory(key);
+            inv.set_slot(0, make_held());
+            for slot in 1..crate::inventory::MAIN_SLOT_COUNT {
+                inv.set_slot(slot, crate::inventory::Stack::of(sword, 1));
+            }
+        }
+        let held = full.inventories[&key].slot(0);
+        assert!(full.complete_consumable_use(key, 0, 0, held));
+        assert_eq!(full.inventories[&key].slot(0).count, 1);
+        let dropped = full.dropped_items.values().next().expect("overflow remainder drop");
+        assert_eq!(dropped.stack.item, Some(bottle));
+        assert_eq!(dropped.stack.count, 1);
+        assert_eq!(dropped.stack.effective_value(CUSTOM_NAME), Some(&Value::Component(Tag::literal("tagged bottle"))));
+        assert_eq!(dropped.pickup_delay, crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS);
+    }
+
+    #[test]
+    fn completed_use_does_not_overwrite_inventory_changed_by_listener() {
+        let mut world = BlockWorld::new(99703);
+        let key = 0x5254;
+        world.join_vitals(key);
+        let held = crate::inventory::Stack::of(pm_item("stone"), 2);
+        let listener_result = crate::inventory::Stack::of(pm_item("dirt"), 1);
+        world.join_inventory(key).set_slot(0, held.clone());
+        assert!(world.complete_consumable_use_with_listener(key, 0, 0, held, |world, _| {
+            // Models a listener-side inventory mutation such as death cleanup.
+            world.inventories.get_mut(&key).unwrap().set_slot(0, listener_result.clone());
+        }));
+        assert_eq!(world.inventories[&key].slot(0), listener_result);
     }
 
     #[test]

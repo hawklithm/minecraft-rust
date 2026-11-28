@@ -18,7 +18,7 @@ fn all_official_modeled_item_defaults_match_and_reencode() {
         if id!=0{let mut offset=0;let read=component_core::read_stack(&out,&mut offset,1658).unwrap();assert_eq!(read.patch,*actual);assert_eq!(offset,out.len());}
     }
     assert_eq!(rows.as_array().unwrap().len(),1658);
-    assert_eq!(seen,BTreeSet::from([MAX_STACK_SIZE,MAX_DAMAGE,DAMAGE,ITEM_NAME,LORE,RARITY,ENCHANTMENTS,REPAIR_COST,FOOD,CONSUMABLE,POTION_CONTENTS,POTION_DURATION_SCALE,STORED_ENCHANTMENTS]));
+    assert_eq!(seen,BTreeSet::from([MAX_STACK_SIZE,MAX_DAMAGE,DAMAGE,ITEM_NAME,LORE,RARITY,ENCHANTMENTS,REPAIR_COST,FOOD,CONSUMABLE,USE_REMAINDER,USE_COOLDOWN,POTION_CONTENTS,POTION_DURATION_SCALE,STORED_ENCHANTMENTS]));
     assert!(prototypes::item(1658).is_none());assert!(prototypes::item(u32::MAX).is_none());
 }
 
@@ -35,7 +35,7 @@ fn actual_runtime_patch_normalization_cases_and_override_isolation(){
         assert_eq!(patch.added.is_empty()&&patch.removed.is_empty(),row["normalized_empty"].as_bool().unwrap(),"{row}");
         assert_eq!(patch.effective_from(id,defaults).is_some(),!row["remove"].as_bool().unwrap()&&row["default_present"].as_bool().unwrap());
     }
-    assert_eq!(rows.as_array().unwrap().len(),224);
+    assert_eq!(rows.as_array().unwrap().len(),252);
     let stone=prototypes::item(1).unwrap();let mut a=Patch::default();a.set(MAX_STACK_SIZE,Value::Int(16));a.set(CUSTOM_NAME,Value::Component(Tag::literal("owned")));a.remove(ITEM_NAME);
     a.normalize(stone);assert_eq!(a.effective_from(MAX_STACK_SIZE,stone),Some(&Value::Int(16)));assert!(a.effective_from(ITEM_NAME,stone).is_none());
     let b=a.clone();a.set(MAX_STACK_SIZE,Value::Int(64));a.normalize(stone);

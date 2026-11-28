@@ -77,7 +77,8 @@ impl Size {
         if let Some(hidden) = &value.hidden { self.details(hidden, depth + 1)?; }
         Ok(())
     }
-    fn value(&mut self, id: u32, value: &Value) -> Result<(), Error> {
+    fn value(&mut self, id: u32, value: &Value, depth: usize) -> Result<(), Error> {
+        if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
         match (id, value) {
             (MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => self.varint(*value as u32),
             (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(()),
@@ -89,6 +90,21 @@ impl Size {
             (CONSUMABLE, Value::Consumable(value)) => {
                 let encoded = value.encode_wire_checked()?;
                 self.add(encoded.len())
+            }
+            (USE_REMAINDER, Value::UseRemainder(template)) => self.template(template, depth + 1),
+            (USE_COOLDOWN, Value::UseCooldown(group, _seconds)) => {
+                // Native STREAM_CODEC carries an unconstrained raw FLOAT; the
+                // persistent CODEC separately enforces POSITIVE_FLOAT.
+                self.add(5)?;
+                if let Some(group) = group {
+                    if group.len() > 32767 * 3 || group.encode_utf16().count() > 32767
+                        || crate::identifier::canonical(group).as_deref() != Ok(group.as_str()) {
+                        return Err(Error::Invalid);
+                    }
+                    self.varint(group.len() as u32)?;
+                    self.add(group.len())?;
+                }
+                Ok(())
             }
             (RARITY, Value::Rarity(value)) if *value <= 3 => self.varint(*value),
             (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => self.nbt(tag),
@@ -136,17 +152,27 @@ impl Size {
                 for colors in [&value.colors, &value.fade_colors] { self.varint(colors.len() as u32)?; self.add(colors.len().checked_mul(4).ok_or(Error::Limit)?)?; }
                 self.add(2)
             }
-            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | USE_REMAINDER | USE_COOLDOWN | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
             _ => Err(Error::Unsupported(id)),
         }
     }
-    fn patch(&mut self, patch: &Patch) -> Result<(), Error> {
+    fn template(&mut self, template: &crate::ItemStackTemplate, depth: usize) -> Result<(), Error> {
+        if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
+        if template.item == 0 || template.item as usize >= crate::prototypes::ITEM_KEYS.len() || template.count == 0 {
+            return Err(Error::Invalid);
+        }
+        self.varint(template.item)?;
+        self.varint(template.count as u32)?;
+        self.patch(&template.components, depth)
+    }
+    fn patch(&mut self, patch: &Patch, depth: usize) -> Result<(), Error> {
+        if depth > MAX_NBT_DEPTH { return Err(Error::Limit); }
         if patch.added.len() + patch.removed.len() > COMPONENT_COUNT as usize { return Err(Error::Limit); }
         self.varint(patch.added.len() as u32)?; self.varint(patch.removed.len() as u32)?;
         for (id, value) in &patch.added {
             if *id >= COMPONENT_COUNT { return Err(Error::Invalid); }
             if patch.removed.contains(id) { return Err(Error::Duplicate(*id)); }
-            self.varint(*id)?; self.value(*id, value)?;
+            self.varint(*id)?; self.value(*id, value, depth)?;
         }
         for id in &patch.removed {
             if *id >= COMPONENT_COUNT { return Err(Error::Invalid); }
@@ -161,7 +187,7 @@ pub fn encoded_stack_len(stack: &WireStack, item_count: u32) -> Result<usize, Er
     let id = stack.item.unwrap();
     if stack.count > i32::MAX as u32 || id > i32::MAX as u32 || id >= item_count { return Err(Error::Invalid); }
     let mut size = Size::default();
-    size.varint(stack.count)?; size.varint(id)?; size.patch(&stack.patch)?;
+    size.varint(stack.count)?; size.varint(id)?; size.patch(&stack.patch, 0)?;
     Ok(size.bytes)
 }
 

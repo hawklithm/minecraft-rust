@@ -67,6 +67,7 @@ fn modeled(id: u32) -> bool {
         | INTANGIBLE_PROJECTILE
         | FOOD
         | CONSUMABLE
+            | USE_REMAINDER
             | USE_COOLDOWN
             | CUSTOM_NAME
             | ITEM_NAME
@@ -290,7 +291,84 @@ fn canonical_text(tag: &Tag, id: u32, depth: usize) -> Result<Tag, Error> {
         _ => Err(Error::Invalid),
     }
 }
-fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<Tag, Error> {
+#[derive(Default)]
+struct EncodeBudget { nodes: usize }
+impl EncodeBudget {
+    fn add(&mut self, nodes: usize) -> Result<(), Error> {
+        self.nodes = self.nodes.checked_add(nodes).ok_or(Error::Limit)?;
+        if self.nodes > crate::MAX_NBT_NODES { return Err(Error::Limit); }
+        Ok(())
+    }
+}
+
+fn encode_template_tag_with_budget(
+    template: &crate::ItemStackTemplate,
+    context: &impl RegistryNames,
+    depth: usize,
+    budget: &mut EncodeBudget,
+) -> Result<Tag, Error> {
+    if depth > crate::MAX_NBT_DEPTH { return Err(Error::Limit); }
+    if template.item == 0 || template.item as usize >= crate::prototypes::ITEM_KEYS.len()
+        || !(1..=99).contains(&template.count) {
+        return Err(Error::Invalid);
+    }
+    budget.add(1 + usize::from(template.count != 1) + usize::from(
+        !template.components.added.is_empty() || !template.components.removed.is_empty(),
+    ))?;
+    let mut map = object();
+    put(&mut map, "id", Tag::literal(crate::prototypes::ITEM_KEYS[template.item as usize]));
+    if template.count != 1 { put(&mut map, "count", Tag::Int(template.count)); }
+    if !template.components.added.is_empty() || !template.components.removed.is_empty() {
+        put(&mut map, "components", encode_patch_depth_with_budget(&template.components, context, depth + 1, budget)?);
+    }
+    Ok(Tag::Compound(map))
+}
+
+pub(crate) fn encode_use_remainder_tag(
+    template: &crate::ItemStackTemplate,
+    context: &impl RegistryNames,
+    depth: usize,
+) -> Result<Tag, Error> {
+    let mut budget = EncodeBudget::default();
+    encode_template_tag_with_budget(template, context, depth, &mut budget)
+}
+
+pub(crate) fn encode_use_cooldown_tag(group: &Option<String>, seconds: u32) -> Result<Tag, Error> {
+    let seconds_value = f32::from_bits(seconds);
+    if !seconds_value.is_finite() || seconds_value <= 0.0 { return Err(Error::Invalid); }
+    let mut map = object();
+    put(&mut map, "seconds", Tag::Float(seconds));
+    if let Some(group) = group { put(&mut map, "cooldown_group", Tag::literal(&identifier(group)?)); }
+    Ok(Tag::Compound(map))
+}
+
+fn decode_template_tag(
+    tag: &Tag,
+    context: &impl RegistryIds,
+    depth: usize,
+) -> Result<crate::ItemStackTemplate, Error> {
+    if depth > crate::MAX_NBT_DEPTH { return Err(Error::Limit); }
+    if let Tag::String(value) = tag {
+        let name = identifier(&String::from_utf16(value).map_err(|_| Error::Invalid)?)?;
+        let item = crate::prototypes::ITEM_KEYS.iter().position(|candidate| *candidate == name)
+            .ok_or(Error::Invalid)? as u32;
+        if item == 0 { return Err(Error::Invalid); }
+        return Ok(crate::ItemStackTemplate { item, count: 1, components: Patch::default() });
+    }
+    let fields = fields(tag)?;
+    let name = match fields.get(&key("id")) { Some(value) => identifier(&text(value)?)?, None => return Err(Error::Invalid) };
+    let item = crate::prototypes::ITEM_KEYS.iter().position(|candidate| *candidate == name)
+        .ok_or(Error::Invalid)? as u32;
+    let count = match fields.get(&key("count")) { Some(value) => number(value)?, None => 1 };
+    if item == 0 || !(1..=99).contains(&count) { return Err(Error::Invalid); }
+    let components = match fields.get(&key("components")) {
+        Some(value) => decode_patch_depth(value, context, depth + 1)?,
+        None => Patch::default(),
+    };
+    Ok(crate::ItemStackTemplate { item, count, components })
+}
+
+fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usize, budget: &mut EncodeBudget) -> Result<Tag, Error> {
     let normalized;
     let value = match value {
         Value::Component(tag) => {
@@ -313,7 +391,12 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
         }
         _ => value,
     };
-    value_hash::hash(id, value, context)?;
+    // A nested template is validated and traversed once by its encoder. Calling
+    // hash_at here would recursively serialize the same patch again at every
+    // level (quadratic for a chain, exponential for a branching template).
+    if id != USE_REMAINDER || !matches!(value, Value::UseRemainder(_)) {
+        value_hash::hash_at(id, value, context, depth)?;
+    }
     Ok(match value {
         Value::Int(n) => Tag::Int(*n),
         Value::Float(bits) => {
@@ -333,13 +416,9 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
             Tag::Compound(map)
         }
         Value::UseCooldown(group, seconds) => {
-            let mut map = object();
-            map.insert(key("seconds"), Tag::Float(*seconds));
-            if let Some(group) = group {
-                map.insert(key("cooldown_group"), Tag::literal(group));
-            }
-            Tag::Compound(map)
+            encode_use_cooldown_tag(group, *seconds)?
         }
+        Value::UseRemainder(template) => encode_template_tag_with_budget(template, context, depth + 1, budget)?,
         Value::Rarity(n) => Tag::literal(["common", "uncommon", "rare", "epic"][*n as usize]),
         Value::CustomData(tag) | Value::Component(tag) => tag.clone(),
         Value::Lore(lines) => Tag::list(lines.clone()),
@@ -403,7 +482,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames) -> Result<
         }
     })
 }
-fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value, Error> {
+fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds, depth: usize) -> Result<Value, Error> {
     let value = match id {
         MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => Value::Int(number(tag)?),
         UNBREAKABLE | INTANGIBLE_PROJECTILE => {
@@ -411,15 +490,14 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
             Value::Unit
         }
         CONSUMABLE => Value::Consumable(Consumable::decode_persistent(tag, context)?),
+        USE_REMAINDER => Value::UseRemainder(decode_template_tag(tag, context, depth + 1)?),
         USE_COOLDOWN => {
             // UseCooldown.CODEC: `seconds` is POSITIVE_FLOAT and `cooldown_group`
             // is an optional Identifier.  Both are required to be well-formed.
             let f = fields(tag)?;
-            let seconds = match f.get(&key("seconds")) {
-                Some(Tag::Float(bits)) if f32::from_bits(*bits).is_finite()
-                    && f32::from_bits(*bits) > 0.0 => *bits,
-                _ => return Err(Error::Invalid),
-            };
+            let seconds_value = float_number(f.get(&key("seconds")).ok_or(Error::Invalid)?)?;
+            if !seconds_value.is_finite() || seconds_value <= 0.0 { return Err(Error::Invalid); }
+            let seconds = seconds_value.to_bits();
             let group = match f.get(&key("cooldown_group")) {
                 Some(tag) => Some(identifier(&text(tag)?)?),
                 None => None,
@@ -561,9 +639,17 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds) -> Result<Value,
     Ok(value)
 }
 pub fn encode_patch(patch: &Patch, context: &impl RegistryNames) -> Result<Tag, Error> {
+    let mut budget = EncodeBudget::default();
+    let tag = encode_patch_depth_with_budget(patch, context, 0, &mut budget)?;
+    crate::write_nbt_file_checked(&mut Vec::new(), &tag)?;
+    Ok(tag)
+}
+fn encode_patch_depth_with_budget(patch: &Patch, context: &impl RegistryNames, depth: usize, budget: &mut EncodeBudget) -> Result<Tag, Error> {
+    if depth > crate::MAX_NBT_DEPTH { return Err(Error::Limit); }
     if patch.added.len() + patch.removed.len() > crate::COMPONENT_COUNT as usize {
         return Err(Error::Limit);
     }
+    budget.add(1 + patch.added.len() + patch.removed.len())?;
     let mut map = object();
     for (&id, value) in &patch.added {
         if !modeled(id) {
@@ -575,7 +661,7 @@ pub fn encode_patch(patch: &Patch, context: &impl RegistryNames) -> Result<Tag, 
         put(
             &mut map,
             &format!("minecraft:{}", COMPONENT_PATHS[id as usize]),
-            encode_value(id, value, context)?,
+            encode_value(id, value, context, depth, budget)?,
         );
     }
     for &id in &patch.removed {
@@ -588,13 +674,15 @@ pub fn encode_patch(patch: &Patch, context: &impl RegistryNames) -> Result<Tag, 
             Tag::Compound(object()),
         );
     }
-    let tag = Tag::Compound(map);
-    crate::write_nbt_file_checked(&mut Vec::new(), &tag)?;
-    Ok(tag)
+    Ok(Tag::Compound(map))
 }
 pub fn decode_patch(tag: &Tag, context: &impl RegistryIds) -> Result<Patch, Error> {
     // Preflight before cloning any user-owned values or entering semantic recursion.
     crate::write_nbt_file_checked(&mut Vec::new(), tag)?;
+    decode_patch_depth(tag, context, 0)
+}
+fn decode_patch_depth(tag: &Tag, context: &impl RegistryIds, depth: usize) -> Result<Patch, Error> {
+    if depth > crate::MAX_NBT_DEPTH { return Err(Error::Limit); }
     let map = fields(tag)?;
     if map.len() > crate::COMPONENT_COUNT as usize {
         return Err(Error::Limit);
@@ -618,7 +706,7 @@ pub fn decode_patch(tag: &Tag, context: &impl RegistryIds) -> Result<Patch, Erro
             fields(tag)?;
             patch.remove(id);
         } else {
-            patch.set(id, decode_value(id, tag, context)?);
+            patch.set(id, decode_value(id, tag, context, depth)?);
         }
     }
     Ok(patch)
