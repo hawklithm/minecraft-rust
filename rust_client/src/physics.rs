@@ -1,14 +1,9 @@
 //! Player / entity movement physics (C2), ported from Pomme's `physics/`
-//! (aabb.rs + collision.rs + movement.rs) but with **26.3 movement-model
-//! constants** (rust_server/src/player_physics.rs + attributes_data.rs, see
-//! work/FINDINGS_LEDGER.md E29): movement_speed 0.7 (26.3 rebased from 0.1),
-//! jump_strength 0.42, gravity 0.08, step_height 0.6. Pomme's own
-//! `MOVEMENT_SPEED_ATTRIBUTE = 0.1` is the pre-1.21.6 default; the 26.3
-//! movement model is per-tick impulse with friction_modifier, and the
-//! `movement_speed` attribute is now 0.7. The integration (tick_land /
-//! tick_water / move_relative / friction_influenced_speed / jump_from_ground)
-//! is the vanilla movement math and is version-agnostic, so it ports directly;
-//! only the `movement_speed` input changes to 0.7.
+//! (aabb.rs + collision.rs + movement.rs) with live local-player attributes.
+//! The generic 26.3 movement_speed registry default is .7, but
+//! Player.createAttributes overrides it to widened float(.1); physics retains
+//! that Player base until CB 134 supplies current base/modifier state. Gravity,
+//! jump, sneak speed and step height likewise consume player attribute values.
 //!
 //! Boundaries (documented, honest):
 //!  - Block collision scan is **full-cube**: every non-air block produces the
@@ -27,11 +22,11 @@ use crate::world::World;
 // From rust_server/src/attributes_data.rs ATTRIBUTE_DEFAULTS (E29). The client
 // re-declares these independently; the unit tests pin them equal to the
 // server-side values (same physical constants, not shared code).
-pub const MOVEMENT_SPEED: f64 = 0.7; // attribute default, f32(0.1)→f64 widening NOT applied; 26.3 is 0.7
-pub const SPRINT_SPEED_MODIFIER: f64 = 0.3;
+pub const PLAYER_MOVEMENT_SPEED: f64 = 0.10000000149011612; // Player.createAttributes overrides generic .7 with widened float(.1)
+pub const SPRINT_SPEED_MODIFIER: f64 = 0.30000001192092896; // LivingEntity SPEED_MODIFIER_SPRINTING, ADD_MULTIPLIED_TOTAL
 pub const SNEAKING_SPEED: f32 = 0.3;
 pub const GRAVITY: f64 = 0.08; // attribute default
-pub const JUMP_STRENGTH: f32 = 0.42; // attribute default (f32(0.42))
+pub const JUMP_STRENGTH: f64 = 0.41999998688697815; // generic Player/LivingEntity attribute default
 pub const STEP_HEIGHT: f32 = 0.6; // attribute default (f64, cast to f32 by maxUpStep)
 pub const SAFE_FALL_DISTANCE: f64 = 3.0;
 // Vanilla Player/LivingEntity travel math (Pomme movement.rs, version-agnostic):
@@ -56,6 +51,79 @@ const AIR_DRAG_H: f64 = 0.91;
 const GROUND_FRICTION: f32 = 0.6; // standard block movement_friction (vanilla 0.6f)
 const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 const PLAYER_HALF_WIDTH: f64 = 0.3;
+
+/// Native 26.3 attribute values retained from the server snapshot. `base` is
+/// needed because respawn may copy base values while dropping modifiers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttributeValue {
+    pub base: f64,
+    pub effective: f64,
+}
+
+/// Attribute inputs with active consumers in this physics slice. Creative
+/// flight uses packet abilities rather than the generic FLYING_SPEED attribute.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerMovementAttributes {
+    pub movement_speed: AttributeValue,
+    pub movement_speed_without_sprint: f64,
+    pub sprint_modifier: Option<f64>,
+    pub gravity: AttributeValue,
+    pub jump_strength: AttributeValue,
+    pub sneaking_speed: AttributeValue,
+    pub step_height: AttributeValue,
+}
+
+impl Default for PlayerMovementAttributes {
+    fn default() -> Self {
+        let speed = PLAYER_MOVEMENT_SPEED;
+        let gravity = GRAVITY;
+        let jump = JUMP_STRENGTH;
+        let sneak = SNEAKING_SPEED as f64;
+        let step = STEP_HEIGHT as f64;
+        Self {
+            movement_speed: AttributeValue { base: speed, effective: speed },
+            movement_speed_without_sprint: speed,
+            sprint_modifier: None,
+            gravity: AttributeValue { base: gravity, effective: gravity },
+            jump_strength: AttributeValue { base: jump, effective: jump },
+            sneaking_speed: AttributeValue { base: sneak, effective: sneak },
+            step_height: AttributeValue { base: step, effective: step },
+        }
+    }
+}
+
+impl PlayerMovementAttributes {
+    /// `ClientPacketListener` assignBaseValues path: all modifier effects are
+    /// discarded while each old attribute base is copied to the new player.
+    pub fn restore_base_values(&mut self) {
+        self.movement_speed.effective = sanitize_attribute(self.movement_speed.base, 0.0, 1024.0);
+        self.movement_speed_without_sprint = sanitize_attribute(self.movement_speed.base, 0.0, 1024.0);
+        self.sprint_modifier = None;
+        self.gravity.effective = sanitize_attribute(self.gravity.base, -1.0, 1.0);
+        self.jump_strength.effective = sanitize_attribute(self.jump_strength.base, 0.0, 32.0);
+        self.sneaking_speed.effective = sanitize_attribute(self.sneaking_speed.base, 0.0, 1.0);
+        self.step_height.effective = sanitize_attribute(self.step_height.base, 0.0, 10.0);
+    }
+
+    // shortcut: CB134's effective sprint modifier is split from the snapshot
+    // and re-applied from local sprint input each tick. Native uses an
+    // AttributeInstance modifier lifecycle (remove/add transient modifier) and
+    // server overwrite timing; that prediction/overwrite model remains partial.
+    pub fn movement_speed_for(&self, sprinting: bool) -> f32 {
+        let mut speed = self.movement_speed_without_sprint;
+        if sprinting {
+            speed *= 1.0 + self.sprint_modifier.unwrap_or(SPRINT_SPEED_MODIFIER);
+        }
+        speed.clamp(0.0, 1024.0) as f32
+    }
+
+    fn step_height_for_collision(&self) -> f64 { self.step_height.effective as f32 as f64 }
+}
+
+fn sanitize_attribute(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_nan() { min } else { value.clamp(min, max) }
+}
+
 pub const STANDING_HEIGHT: f64 = 1.8;
 pub const CROUCH_HEIGHT: f64 = 1.5;
 // Avatar.POSES（`Avatar.java:23`，26.3）：
@@ -219,6 +287,7 @@ pub struct PlayerPhysics {
     pub fall_distance: f64,
     pub no_jump_delay: u32,
     pub crouching: bool,
+    pub attributes: PlayerMovementAttributes,
 }
 
 impl PlayerPhysics {
@@ -234,6 +303,7 @@ impl PlayerPhysics {
             fall_distance: 0.0,
             no_jump_delay: 0,
             crouching: false,
+            attributes: PlayerMovementAttributes::default(),
         }
     }
     /// Pose height (`Avatar.POSES`): 0.6 swimming, 1.5 crouching, 1.8 standing.
@@ -487,8 +557,8 @@ fn yaw_sin_cos(yaw_degrees: f32) -> (f32, f32) {
 
 /// `LivingEntity.aiStep` jump: ground or shallow-fluid jump.
 fn jump_from_ground(p: &mut PlayerPhysics, sin: f32, cos: f32) {
-    let jump_velocity = JUMP_STRENGTH * 1.0; // block_jump_factor default 1.0 (boundary)
-    p.velocity.y = (jump_velocity as f64).max(p.velocity.y);
+    let jump_velocity = p.attributes.jump_strength.effective as f32 as f64;
+    p.velocity.y = jump_velocity.max(p.velocity.y);
     if p.sprinting {
         p.velocity.x += (-sin as f64) * SPRINT_JUMP_BOOST;
         p.velocity.z += (cos as f64) * SPRINT_JUMP_BOOST;
@@ -506,19 +576,19 @@ fn tick_land(
 ) {
     let on_ground_at_start = p.on_ground;
     let block_friction = if on_ground_at_start { GROUND_FRICTION } else { 1.0 };
-    let speed = movement_speed(p.sprinting);
+    let speed = movement_speed(&p.attributes, p.sprinting);
     let accel = friction_influenced_speed(speed, on_ground_at_start, false, p.sprinting, block_friction);
     move_relative(p, forward, strafe, accel, sin, cos);
     // collision
     let aabb = p.bounding_box();
     let (resolved, on_ground) =
-        resolve_collision(world, aabb, p.velocity, STEP_HEIGHT as f64, p.on_ground);
+        resolve_collision(world, aabb, p.velocity, p.attributes.step_height_for_collision(), p.on_ground);
     let collided_x = !mth_equal(p.velocity.x, resolved.x);
     let collided_z = !mth_equal(p.velocity.z, resolved.z);
     p.position = p.position.add(resolved);
     p.on_ground = on_ground;
     // gravity + vertical drag (before horizontal drag)
-    p.velocity.y -= GRAVITY;
+    p.velocity.y -= p.attributes.gravity.effective;
     p.velocity.y *= VERTICAL_DRAG as f64;
     let h = if on_ground_at_start {
         (GROUND_FRICTION * HORIZONTAL_DRAG) as f64
@@ -561,7 +631,7 @@ fn tick_water(
     move_relative(p, forward, strafe, WATER_ACCELERATION, sin, cos);
     let aabb = p.bounding_box();
     let (resolved, on_ground) =
-        resolve_collision(world, aabb, p.velocity, STEP_HEIGHT as f64, p.on_ground);
+        resolve_collision(world, aabb, p.velocity, p.attributes.step_height_for_collision(), p.on_ground);
     let collided_x = !mth_equal(p.velocity.x, resolved.x);
     let collided_z = !mth_equal(p.velocity.z, resolved.z);
     p.position = p.position.add(resolved);
@@ -570,10 +640,10 @@ fn tick_water(
     p.velocity.x *= slow as f64;
     p.velocity.y *= WATER_VERTICAL_DRAG as f64;
     p.velocity.z *= slow as f64;
-    p.velocity.y = water_falling_adjusted_y(p.velocity.y, GRAVITY, is_falling, p.sprinting);
+    p.velocity.y = water_falling_adjusted_y(p.velocity.y, p.attributes.gravity.effective, is_falling, p.sprinting);
     // jump out of fluid on horizontal collision
     if collided_x || collided_z {
-        let y_off = p.velocity.y + STEP_HEIGHT as f64 - p.position.y + old_y;
+        let y_off = p.velocity.y + p.attributes.step_height_for_collision() - p.position.y + old_y;
         let probe = aabb.offset(Vec3::new(p.velocity.x, y_off, p.velocity.z));
         if no_collision(world, &probe) {
             p.velocity.y = 0.3_f32 as f64;
@@ -593,13 +663,9 @@ fn tick_water(
     let _ = saved_vy;
 }
 
-/// The movement speed input (vanilla `Player.getSpeed`): base 0.7, ×1.3 sprinting.
-pub fn movement_speed(sprinting: bool) -> f32 {
-    let mut speed = MOVEMENT_SPEED as f32;
-    if sprinting {
-        speed *= (1.0 + SPRINT_SPEED_MODIFIER) as f32;
-    }
-    speed
+/// The movement speed input (vanilla `Player.getSpeed`) from current player attributes.
+pub fn movement_speed(attributes: &PlayerMovementAttributes, sprinting: bool) -> f32 {
+    attributes.movement_speed_for(sprinting)
 }
 
 /// The full per-tick player physics step (vanilla `Player.tick` +
@@ -608,8 +674,8 @@ pub fn movement_speed(sprinting: bool) -> f32 {
 pub fn tick(
     p: &mut PlayerPhysics,
     world: &World,
-    forward: f32,
-    strafe: f32,
+    mut forward: f32,
+    mut strafe: f32,
     yaw: f32,
     pitch: f32,
     jump_held: bool,
@@ -617,6 +683,15 @@ pub fn tick(
 ) {
     // Input flags first: the pose drives water state / eye height this tick.
     p.crouching = sneak_held && !p.flying();
+    // LocalPlayer.modifyInput scales the normalized movement vector by the
+    // SNEAKING_SPEED attribute while crouching/crawling. Normalize before the
+    // scale so diagonal sneak input remains slower instead of being renormalized.
+    let input_length = (forward * forward + strafe * strafe).sqrt();
+    if input_length > 1.0 { forward /= input_length; strafe /= input_length; }
+    if p.crouching {
+        forward *= p.attributes.sneaking_speed.effective as f32;
+        strafe *= p.attributes.sneaking_speed.effective as f32;
+    }
     p.update_water_state(world);
     if p.no_jump_delay > 0 {
         p.no_jump_delay -= 1;
@@ -863,18 +938,47 @@ mod tests {
     fn movement_constants_match_26_3() {
         // Pin the client's constants to the server's 26.3 values (E29): the
         // client re-declares them independently, these assert they agree.
-        assert_eq!(MOVEMENT_SPEED, 0.7);
+        assert_eq!(PLAYER_MOVEMENT_SPEED, 0.10000000149011612);
         assert_eq!(GRAVITY, 0.08);
-        assert!((JUMP_STRENGTH - 0.42).abs() < 1e-6);
+        assert_eq!(JUMP_STRENGTH, 0.41999998688697815);
         assert!((STEP_HEIGHT - 0.6).abs() < 1e-6);
         assert_eq!(SAFE_FALL_DISTANCE, 3.0);
     }
 
     #[test]
     fn movement_speed_sprint_factor() {
-        // vanilla: 0.7 base, ×1.3 sprinting (0.3 modifier)
-        assert!((movement_speed(false) - 0.7).abs() < 1e-6);
-        assert!((movement_speed(true) - 0.7 * 1.3).abs() < 1e-6);
+        // Native player base is .1 (generic registry .7); sprint is a separate
+        // ADD_MULTIPLIED_TOTAL modifier, not a global travel-speed factor.
+        let attributes = PlayerMovementAttributes::default();
+        assert!((movement_speed(&attributes, false) - 0.1).abs() < 1e-6);
+        assert!((movement_speed(&attributes, true) - 0.13).abs() < 1e-6);
+    }
+
+    #[test]
+    fn movement_attributes_reach_speed_sneak_jump_and_gravity_consumers() {
+        let mut attributes = PlayerMovementAttributes::default();
+        attributes.movement_speed = AttributeValue { base: 0.1, effective: 0.39 };
+        attributes.movement_speed_without_sprint = 0.3;
+        attributes.sprint_modifier = Some(0.3);
+        assert!((movement_speed(&attributes, false) - 0.3).abs() < 1e-6);
+        assert!((movement_speed(&attributes, true) - 0.39).abs() < 1e-6);
+
+        let world = World::new();
+        let mut sneaking = PlayerPhysics::new(Vec3::new(0.0, 64.0, 0.0));
+        sneaking.attributes = attributes;
+        sneaking.attributes.sneaking_speed.effective = 0.25;
+        tick(&mut sneaking, &world, 1.0, 0.0, 0.0, 0.0, false, true);
+        assert!(sneaking.crouching);
+        assert!((sneaking.velocity.z - 0.00455).abs() < 1e-6,
+            "sneak attribute scales the normalized input before acceleration");
+
+        let mut p = PlayerPhysics::new(Vec3::new(0.0, 64.0, 0.0));
+        p.on_ground = true;
+        p.attributes.jump_strength.effective = 0.7;
+        p.attributes.gravity.effective = 0.05;
+        tick(&mut p, &world, 0.0, 0.0, 0.0, 0.0, true, false);
+        assert!((p.velocity.y - (0.7 - 0.05) * 0.98).abs() < 1e-6,
+            "jump strength sets launch velocity and attribute gravity applies during travel");
     }
 
     #[test]

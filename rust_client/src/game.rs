@@ -155,49 +155,100 @@ pub fn decode_local_air_metadata(payload: &[u8], local_entity_id: i32) -> Option
     (c.pos == payload.len()).then_some(found).flatten()
 }
 
-/// Decode native CB 134 snapshots for the player's armor (attribute 1) and
-/// max-health (attribute 23). Holder IDs are from the 26.3 attribute registry.
-pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option<(Option<(f32, f32)>, Option<(f32, f32)>)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MovementSpeedAttribute {
+    pub value: crate::physics::AttributeValue,
+    pub effective_without_sprint: f64,
+    pub sprint_modifier: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DecodedLocalAttributes {
+    pub armor: Option<crate::physics::AttributeValue>,
+    pub max_health: Option<crate::physics::AttributeValue>,
+    pub movement_speed: Option<MovementSpeedAttribute>,
+    pub gravity: Option<crate::physics::AttributeValue>,
+    pub jump_strength: Option<crate::physics::AttributeValue>,
+    pub sneaking_speed: Option<crate::physics::AttributeValue>,
+    pub step_height: Option<crate::physics::AttributeValue>,
+}
+
+/// Decode native CB 134 local-player snapshots. IDs are protocol-777 raw
+/// attribute registry IDs from the native 26.3 registry census.
+pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option<DecodedLocalAttributes> {
     let mut c = component_core::Cursor::new(payload, 0);
     if c.varint().ok()? as i32 != local_id { return None; }
     let count = c.varint().ok()?;
     if count > 128 { return None; }
-    let mut armor = None; let mut max_health = None;
+    let mut decoded = DecodedLocalAttributes::default();
     for _ in 0..count {
         let id = c.varint().ok()?;
         let base = f64::from_be_bytes(payload.get(c.pos..c.pos.checked_add(8)?)?.try_into().ok()?); c.pos += 8;
         let n = c.varint().ok()?;
         if n > 256 { return None; }
-        let mut add_values = Vec::new();
-        let mut base_multipliers = Vec::new();
-        let mut total_multipliers = Vec::new();
+        let mut modifiers: Vec<(String, f64, u32)> = Vec::new();
         for _ in 0..n {
             let len = c.varint().ok()? as usize;
-            c.pos = c.pos.checked_add(len)?;
+            let end = c.pos.checked_add(len)?;
+            let modifier_id = std::str::from_utf8(payload.get(c.pos..end)?).ok()?.to_owned();
+            c.pos = end;
             let amount = f64::from_be_bytes(payload.get(c.pos..c.pos.checked_add(8)?)?.try_into().ok()?); c.pos += 8;
-            match c.varint().ok()? {
-                0 => add_values.push(amount),
-                1 => base_multipliers.push(amount),
-                2 => total_multipliers.push(amount),
-                _ => return None,
+            let operation = c.varint().ok()?;
+            if operation > 2 { return None; }
+            modifiers.push((modifier_id, amount, operation));
+        }
+        let (min, max) = match id {
+            1 => (0.0, 30.0),       // armor
+            18 => (-1.0, 1.0),      // gravity
+            19 => (0.0, 32.0),      // jump_strength
+            23 => (1.0, 1024.0),    // max_health
+            26 => (0.0, 1024.0),    // movement_speed
+            31 => (0.0, 1.0),       // sneaking_speed
+            33 => (0.0, 10.0),      // step_height
+            _ => continue,
+        };
+        // Native AttributeInstance retains the raw base and calculates all
+        // modifiers from it; only getValue() applies RangedAttribute sanitizing.
+        let effective = calculate_attribute_value(base, &modifiers, false);
+        let value = crate::physics::AttributeValue { base, effective: sanitize_native_attribute(effective, min, max) };
+        match id {
+            1 => decoded.armor = Some(value),
+            18 => decoded.gravity = Some(value),
+            19 => decoded.jump_strength = Some(value),
+            23 => decoded.max_health = Some(value),
+            26 => {
+                let without_sprint = calculate_attribute_value(base, &modifiers, true);
+                let sprint_modifier = modifiers.iter().find_map(|(modifier_id, amount, operation)|
+                    (modifier_id == "minecraft:sprinting" && *operation == 2).then_some(*amount));
+                decoded.movement_speed = Some(MovementSpeedAttribute {
+                    value,
+                    effective_without_sprint: sanitize_native_attribute(without_sprint, min, max),
+                    sprint_modifier,
+                });
             }
-        }
-        // AttributeInstance.calculateValue: ADD_VALUE changes the base first;
-        // ADD_MULTIPLIED_BASE multiplies that post-add value; TOTAL multiplies
-        // the current value sequentially. RangedAttribute then sanitizes.
-        let mut value = base;
-        for amount in add_values { value += amount; }
-        let post_add = value;
-        for amount in base_multipliers { value += post_add * amount; }
-        for amount in total_multipliers { value *= 1.0 + amount; }
-        if id == 1 {
-            armor = Some((sanitize_native_attribute(base, 0.0, 30.0) as f32, sanitize_native_attribute(value, 0.0, 30.0) as f32));
-        }
-        if id == 23 {
-            max_health = Some((sanitize_native_attribute(base, 1.0, 1024.0) as f32, sanitize_native_attribute(value, 1.0, 1024.0) as f32));
+            31 => decoded.sneaking_speed = Some(value),
+            33 => decoded.step_height = Some(value),
+            _ => {}
         }
     }
-    (c.pos == payload.len()).then_some((armor, max_health))
+    (c.pos == payload.len()).then_some(decoded)
+}
+
+/// Native AttributeInstance.calculateValue: add values, apply each base
+/// modifier to the post-add value, then apply each total modifier in order.
+fn calculate_attribute_value(base: f64, modifiers: &[(String, f64, u32)], skip_sprint: bool) -> f64 {
+    let mut value = base;
+    for (id, amount, op) in modifiers {
+        if *op == 0 && !(skip_sprint && id == "minecraft:sprinting") { value += amount; }
+    }
+    let post_add = value;
+    for (id, amount, op) in modifiers {
+        if *op == 1 && !(skip_sprint && id == "minecraft:sprinting") { value += post_add * amount; }
+    }
+    for (id, amount, op) in modifiers {
+        if *op == 2 && !(skip_sprint && id == "minecraft:sprinting") { value *= 1.0 + amount; }
+    }
+    value
 }
 
 fn sanitize_native_attribute(value: f64, min: f64, max: f64) -> f64 {
@@ -233,6 +284,7 @@ pub struct NetState {
     connection_generation: Option<u64>,
     experience: Option<ExperienceState>,
     survival_status: SurvivalStatusState,
+    movement_attributes: crate::physics::PlayerMovementAttributes,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -295,6 +347,7 @@ impl Default for NetState {
             connection_generation: None,
             experience: None,
             survival_status: SurvivalStatusState::default(),
+            movement_attributes: crate::physics::PlayerMovementAttributes::default(),
         }
     }
 }
@@ -304,6 +357,7 @@ impl NetState {
         self.connection_generation = Some(generation);
         self.experience = None;
         self.survival_status = SurvivalStatusState::default();
+        self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
     }
 
     fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
@@ -317,6 +371,7 @@ impl NetState {
             self.connection_generation = None;
             self.experience = None;
             self.survival_status = SurvivalStatusState::default();
+            self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
         }
     }
 
@@ -326,8 +381,30 @@ impl NetState {
     }
 
     pub fn survival_status(&self) -> SurvivalStatusState { self.survival_status }
-    fn update_survival_status(&mut self, generation: u64, status: SurvivalStatusState) {
-        if self.connection_generation == Some(generation) { self.survival_status = status; }
+    pub fn movement_attributes(&self) -> crate::physics::PlayerMovementAttributes { self.movement_attributes }
+    fn update_local_attributes(&mut self, generation: u64, decoded: DecodedLocalAttributes) {
+        if self.connection_generation != Some(generation) { return; }
+        let mut status = self.survival_status;
+        let mut movement = self.movement_attributes;
+        if let Some(value) = decoded.armor {
+            status.armor_base = value.base as f32;
+            status.armor = value.effective as f32;
+        }
+        if let Some(value) = decoded.max_health {
+            status.max_health_base = value.base as f32;
+            status.max_health = value.effective as f32;
+        }
+        if let Some(value) = decoded.movement_speed {
+            movement.movement_speed = value.value;
+            movement.movement_speed_without_sprint = value.effective_without_sprint;
+            movement.sprint_modifier = value.sprint_modifier;
+        }
+        if let Some(value) = decoded.gravity { movement.gravity = value; }
+        if let Some(value) = decoded.jump_strength { movement.jump_strength = value; }
+        if let Some(value) = decoded.sneaking_speed { movement.sneaking_speed = value; }
+        if let Some(value) = decoded.step_height { movement.step_height = value; }
+        self.survival_status = status;
+        self.movement_attributes = movement;
     }
     fn update_health_packet(&mut self, generation: u64, payload: &[u8]) {
         if self.connection_generation != Some(generation) { return; }
@@ -354,8 +431,9 @@ impl NetState {
         if flags & 0x01 == 0 {
             // Native assignBaseValues copies the prior base while omitting its
             // modifiers. Keep both facts so HUD values fall back to that base.
-            self.survival_status.armor = self.survival_status.armor_base;
-            self.survival_status.max_health = self.survival_status.max_health_base;
+            self.survival_status.armor = sanitize_native_attribute(self.survival_status.armor_base as f64, 0.0, 30.0) as f32;
+            self.survival_status.max_health = sanitize_native_attribute(self.survival_status.max_health_base as f64, 1.0, 1024.0) as f32;
+            self.movement_attributes.restore_base_values();
         }
         self.experience = None;
     }
@@ -505,10 +583,11 @@ impl GameSession {
     /// forward/strafe input, sprint = Ctrl+W, integrate C2 physics against
     /// the shared world, publish the net snapshot.
     pub fn tick(&mut self) {
-        let (pending_position, teleport_revision) = {
+        let (pending_position, teleport_revision, movement_attributes) = {
             let mut net = self.net.lock().unwrap();
-            (net.take_pending_player_position(), net.teleport_revision)
+            (net.take_pending_player_position(), net.teleport_revision, net.movement_attributes())
         };
+        self.player.attributes = movement_attributes;
         if let Some(position) = pending_position {
             let before_pos = (self.player.position.x, self.player.position.y, self.player.position.z);
             let before_velocity = (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z);
@@ -873,12 +952,9 @@ fn spawn_net_thread_inner(
                             }
                             CB_UPDATE_ATTRIBUTES => {
                                 if let Some(entity_id) = local_player_entity_id {
-                                    if let Some((armor, max_health)) = decode_local_survival_attributes(&payload, entity_id) {
+                                    if let Some(decoded) = decode_local_survival_attributes(&payload, entity_id) {
                                         if let Ok(mut net) = net.lock() {
-                                            let mut status = net.survival_status();
-                                            if let Some((base, value)) = armor { status.armor_base = base; status.armor = value; }
-                                            if let Some((base, value)) = max_health { status.max_health_base = base; status.max_health = value; }
-                                            net.update_survival_status(generation, status);
+                                            net.update_local_attributes(generation, decoded);
                                         }
                                     }
                                 }
@@ -1461,36 +1537,72 @@ mod experience_state_tests {
         assert_eq!(decode_local_air_metadata(&[41, 1, 0xff], 42), None);
         assert_eq!(decode_respawn_data_to_keep(&[0, 0, 3]), Some(3));
 
-        // CB 134: entity 42; armor id 1 / max_health id 23, both no modifiers.
-        let mut attrs = vec![42, 2, 1];
-        attrs.extend_from_slice(&5.0f64.to_be_bytes()); attrs.push(0);
-        attrs.push(23); attrs.extend_from_slice(&40.0f64.to_be_bytes()); attrs.push(0);
-        assert_eq!(decode_local_survival_attributes(&attrs, 42), Some((Some((5.0, 5.0)), Some((40.0, 40.0)))));
+        // CB 134: entity 42, with Native raw registry IDs and modifier streams.
+        fn append_attr(out: &mut Vec<u8>, id: u8, base: f64, mods: &[(&str, f64, u8)]) {
+            out.push(id); out.extend_from_slice(&base.to_be_bytes()); out.push(mods.len() as u8);
+            for (modifier_id, amount, operation) in mods {
+                out.push(modifier_id.len() as u8); out.extend_from_slice(modifier_id.as_bytes());
+                out.extend_from_slice(&amount.to_be_bytes()); out.push(*operation);
+            }
+        }
+        let sprint = 0.30000001192092896;
+        let mut attrs = vec![42, 7];
+        append_attr(&mut attrs, 1, 5.0, &[]); // armor
+        append_attr(&mut attrs, 23, 40.0, &[]); // max health
+        append_attr(&mut attrs, 26, 0.10000000149011612, &[
+            ("minecraft:speed", 0.2, 0), ("minecraft:sprinting", sprint, 2),
+        ]);
+        append_attr(&mut attrs, 18, 0.08, &[("minecraft:gravity_adjust", -0.03, 0)]);
+        append_attr(&mut attrs, 19, 0.41999998688697815, &[("minecraft:jump_adjust", 0.1, 0)]);
+        append_attr(&mut attrs, 31, 0.3, &[("minecraft:sneak_adjust", 0.2, 0)]);
+        append_attr(&mut attrs, 33, 0.6, &[("minecraft:step_adjust", 0.4, 0)]);
+        let decoded = decode_local_survival_attributes(&attrs, 42).unwrap();
+        assert_eq!(decoded.armor, Some(crate::physics::AttributeValue { base: 5.0, effective: 5.0 }));
+        assert_eq!(decoded.max_health, Some(crate::physics::AttributeValue { base: 40.0, effective: 40.0 }));
+        let speed = decoded.movement_speed.unwrap();
+        assert_eq!(speed.value.base, 0.10000000149011612);
+        assert!((speed.value.effective - 0.3900000059604645).abs() < 0.000001);
+        assert!((speed.effective_without_sprint - 0.3000000014901161).abs() < 0.000001);
+        assert_eq!(speed.sprint_modifier, Some(sprint));
+        assert!((decoded.gravity.unwrap().effective - 0.05).abs() < 0.000001);
+        assert!((decoded.jump_strength.unwrap().effective - 0.5199999868869782).abs() < 0.000001);
+        assert!((decoded.sneaking_speed.unwrap().effective - 0.5).abs() < 0.000001);
+        assert!((decoded.step_height.unwrap().effective - 1.0).abs() < 0.000001);
         assert_eq!(decode_local_survival_attributes(&attrs, 41), None);
 
         // Native operation order: (5 + 2), then add 50% of the post-add
         // value, then multiply by (1 + 10%) = 11.55.
-        let mut modified = vec![42, 1, 1]; // entity, one attribute, armor
-        modified.extend_from_slice(&5.0f64.to_be_bytes());
-        modified.push(3);
+        let mut modified_attrs = vec![42, 1, 1];
+        modified_attrs.extend_from_slice(&5.0f64.to_be_bytes());
+        modified_attrs.push(3);
         for (amount, op) in [(2.0f64, 0u8), (0.5, 1), (0.1, 2)] {
-            modified.push(1); modified.push(b'x'); // packed modifier identifier
-            modified.extend_from_slice(&amount.to_be_bytes());
-            modified.push(op);
+            modified_attrs.push(1); modified_attrs.push(b'x');
+            modified_attrs.extend_from_slice(&amount.to_be_bytes()); modified_attrs.push(op);
         }
-        let (armor, max_health) = decode_local_survival_attributes(&modified, 42).unwrap();
-        let (base, effective) = armor.unwrap();
-        assert_eq!(base, 5.0);
-        assert!((effective - 11.55).abs() < 0.0001);
-        assert_eq!(max_health, None);
+        let decoded = decode_local_survival_attributes(&modified_attrs, 42).unwrap();
+        let armor = decoded.armor.unwrap();
+        assert_eq!(armor.base, 5.0);
+        assert!((armor.effective - 11.55).abs() < 0.0001);
 
         // Native RangedAttribute limits: armor [0,30], max_health [1,1024].
         let mut extreme = vec![42, 2, 1];
         extreme.extend_from_slice(&1000.0f64.to_be_bytes()); extreme.push(0);
         extreme.push(23); extreme.extend_from_slice(&0.0f64.to_be_bytes()); extreme.push(0);
-        let (armor, max_health) = decode_local_survival_attributes(&extreme, 42).unwrap();
-        assert_eq!(armor, Some((30.0, 30.0)));
-        assert_eq!(max_health, Some((1.0, 1.0)));
+        let decoded = decode_local_survival_attributes(&extreme, 42).unwrap();
+        assert_eq!(decoded.armor.unwrap().effective, 30.0);
+        assert_eq!(decoded.max_health.unwrap().effective, 1.0);
+
+        // Native modifiers use the unclamped raw base; sanitize only the
+        // resulting value. A negative additive modifier brings armor back in range.
+        let mut raw_base = vec![42, 1, 1];
+        raw_base.extend_from_slice(&40.0f64.to_be_bytes());
+        raw_base.push(1);
+        raw_base.push(1); raw_base.push(b'x');
+        raw_base.extend_from_slice(&(-20.0f64).to_be_bytes()); raw_base.push(0);
+        let decoded = decode_local_survival_attributes(&raw_base, 42).unwrap();
+        let armor = decoded.armor.unwrap();
+        assert_eq!(armor.base, 40.0);
+        assert_eq!(armor.effective, 20.0);
     }
 
     #[test]
@@ -1516,6 +1628,15 @@ mod experience_state_tests {
         state.survival_status.health = 6.5;
         state.survival_status.food = 8;
         state.survival_status.saturation = 1.0;
+        state.movement_attributes = crate::physics::PlayerMovementAttributes {
+            movement_speed: crate::physics::AttributeValue { base: 0.1, effective: 0.39 },
+            movement_speed_without_sprint: 0.3,
+            sprint_modifier: Some(0.3),
+            gravity: crate::physics::AttributeValue { base: 0.08, effective: 0.05 },
+            jump_strength: crate::physics::AttributeValue { base: 0.42, effective: 0.52 },
+            sneaking_speed: crate::physics::AttributeValue { base: 0.3, effective: 0.5 },
+            step_height: crate::physics::AttributeValue { base: 0.6, effective: 1.0 },
+        };
         state.update_experience(6, ExperienceState { progress: 0.5, level: 2, total_experience: 12 });
         state.apply_respawn_data_to_keep(6, 0x03);
         assert_eq!(state.survival_status().air, -20);
@@ -1524,6 +1645,8 @@ mod experience_state_tests {
         assert_eq!(state.survival_status().max_health, 40.0);
         assert_eq!(state.survival_status().food, 20);
         assert_eq!(state.experience(), None);
+        assert_eq!(state.movement_attributes().movement_speed.effective, 0.39, "keep modifier bit retains movement modifiers");
+        assert_eq!(state.movement_attributes().step_height.effective, 1.0);
         state.apply_respawn_data_to_keep(6, 0);
         assert_eq!(state.survival_status().armor, 5.0, "assignBaseValues keeps base but removes modifiers");
         assert_eq!(state.survival_status().max_health, 20.0, "effective max health falls back to retained base");
@@ -1531,7 +1654,47 @@ mod experience_state_tests {
         assert_eq!(state.survival_status().max_health_base, 20.0);
         assert_eq!(state.survival_status().health, 20.0);
         assert_eq!(state.survival_status().air, 300);
+        let movement = state.movement_attributes();
+        assert_eq!(movement.movement_speed.effective, movement.movement_speed.base);
+        assert_eq!(movement.movement_speed_without_sprint, movement.movement_speed.base);
+        assert_eq!(movement.sprint_modifier, None);
+        assert_eq!(movement.gravity.effective, movement.gravity.base);
+        assert_eq!(movement.jump_strength.effective, movement.jump_strength.base);
+        assert_eq!(movement.sneaking_speed.effective, movement.sneaking_speed.base);
+        assert_eq!(movement.step_height.effective, movement.step_height.base);
         state.clear_connection_generation(6);
         assert_eq!(state.survival_status(), SurvivalStatusState::default());
+    }
+
+    #[test]
+    fn active_connection_attributes_reach_player_physics_on_session_tick() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let expected = crate::physics::PlayerMovementAttributes {
+            movement_speed: crate::physics::AttributeValue { base: 0.1, effective: 0.39 },
+            movement_speed_without_sprint: 0.3,
+            sprint_modifier: Some(0.3),
+            gravity: crate::physics::AttributeValue { base: 0.08, effective: 0.05 },
+            jump_strength: crate::physics::AttributeValue { base: 0.42, effective: 0.6 },
+            sneaking_speed: crate::physics::AttributeValue { base: 0.3, effective: 0.5 },
+            step_height: crate::physics::AttributeValue { base: 0.6, effective: 1.0 },
+        };
+        {
+            let mut net = session.net.lock().unwrap();
+            net.begin_connection_generation(12);
+            net.update_local_attributes(12, DecodedLocalAttributes {
+                movement_speed: Some(MovementSpeedAttribute {
+                    value: expected.movement_speed,
+                    effective_without_sprint: expected.movement_speed_without_sprint,
+                    sprint_modifier: expected.sprint_modifier,
+                }),
+                gravity: Some(expected.gravity),
+                jump_strength: Some(expected.jump_strength),
+                sneaking_speed: Some(expected.sneaking_speed),
+                step_height: Some(expected.step_height),
+                ..DecodedLocalAttributes::default()
+            });
+        }
+        session.tick();
+        assert_eq!(session.player.attributes, expected);
     }
 }
