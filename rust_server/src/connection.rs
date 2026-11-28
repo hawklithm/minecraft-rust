@@ -1887,16 +1887,36 @@ async fn configuration_stage(
                 game_entered = true;
             }
             Ok(Ok(Some((pid, payload)))) if game_entered && (SB_MOVE_PLAYER_POS..=SB_MOVE_PLAYER_STATUS_ONLY).contains(&pid) => {
+                // Decode and apply the Native invalid-value contract before
+                // touching simulation, rotation, world position, or visibility.
+                let report = match decode_move_player(pid, &payload) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        e153_trace("move_rejected", format!("player={} packet={} error={:?}", player_key, pid, error));
+                        let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                            "multiplayer.disconnect.invalid_player_movement",
+                        );
+                        // A failed disconnect write must still reach the common
+                        // save/leave cleanup below the receive loop.
+                        let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
+                        break;
+                    }
+                };
+                let pos = report.position.map(crate::movement_packets::clamp_native_player_position);
+                let on_ground = report.on_ground;
+                let rot = report.rotation.map(|(yaw, pitch)| (
+                    crate::movement_packets::wrap_native_rotation(yaw),
+                    crate::movement_packets::wrap_native_rotation(pitch),
+                ));
                 // Serverbound move_player_* (L5-504). Integrate the reported
                 // position and let the next tick emit a teleport_entity
                 // self-correction if it drifts past tolerance.
                 let player = sim_player.get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
-                let (pos, on_ground, rot) = decode_move_player(pid, &payload);
                 let move_payload_hex = payload.iter().map(|b| format!("{b:02x}")).collect::<String>();
                 e153_trace(
                     "move_ground",
-                    format!("player={} packet={} on_ground={} has_position={} has_rotation={} payload_hex={}",
-                        player_key, pid, on_ground, pos.is_some(), rot.is_some(), move_payload_hex),
+                    format!("player={} packet={} on_ground={} horizontal_collision={} has_position={} has_rotation={} payload_hex={}",
+                        player_key, pid, on_ground, report.horizontal_collision, pos.is_some(), rot.is_some(), move_payload_hex),
                 );
                 if let Some(p) = pos {
                     e153_trace("move_received", format!("player={} packet={} x={:.3} y={:.3} z={:.3}", player_key, pid, p.x, p.y, p.z));
@@ -5089,32 +5109,14 @@ async fn send_effects(
 }
 
 /// Dispatch a serverbound `move_player_*` packet (serverbound ids 26–29) to
-/// the L5 decoders. Returns the reported position (absent for rot-only /
-/// status-only variants), the on-ground flag and the reported `(yRot, xRot)`
-/// (absent for the pos-only variant) — E74 needs the yaw for CB 40's `hurtDir`.
-fn decode_move_player(id: u32, payload: &[u8]) -> (Option<Vec3>, bool, Option<(f32, f32)>) {
-    let mut off = 0;
-    match id {
-        SB_MOVE_PLAYER_POS => {
-            let (p, og, _) = crate::movement_packets::decode_move_player_pos(payload, &mut off);
-            (Some(p), og, None)
-        }
-        SB_MOVE_PLAYER_POS_ROT => {
-            let (p, y_rot, x_rot, og, _) =
-                crate::movement_packets::decode_move_player_pos_rot(payload, &mut off);
-            (Some(p), og, Some((y_rot, x_rot)))
-        }
-        SB_MOVE_PLAYER_ROT => {
-            let (y_rot, x_rot, og, _) =
-                crate::movement_packets::decode_move_player_rot(payload, &mut off);
-            (None, og, Some((y_rot, x_rot)))
-        }
-        SB_MOVE_PLAYER_STATUS_ONLY => {
-            let (og, _) = crate::movement_packets::decode_move_player_status_only(payload, &mut off);
-            (None, og, None)
-        }
-        _ => (None, false, None),
-    }
+/// the L5 decoders. Also validates the Native invalid-value contract; position
+/// (absent for rot-only/status-only) and rotation (absent for pos-only) remain
+/// independently optional, and E74 consumes yaw for CB 40's `hurtDir`.
+fn decode_move_player(
+    id: u32,
+    payload: &[u8],
+) -> Result<crate::movement_packets::MovePlayerReport, crate::movement_packets::MovePlayerDecodeError> {
+    crate::movement_packets::decode_move_player_checked(id, payload)
 }
 
 async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {

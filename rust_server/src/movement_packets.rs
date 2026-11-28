@@ -290,6 +290,97 @@ pub fn decode_move_player_status_only(buf: &[u8], off: &mut usize) -> (bool, boo
     (f & 1 != 0, f & 2 != 0)
 }
 
+/// Checked serverbound movement packet projection. The flag byte uses the
+/// 26.3 layout: bit 0 on-ground, bit 1 horizontal-collision; other bits are
+/// ignored just as the packet accessors ignore them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MovePlayerReport {
+    pub position: Option<Vec3>,
+    pub rotation: Option<(f32, f32)>, // (yRot, xRot)
+    pub on_ground: bool,
+    pub horizontal_collision: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovePlayerDecodeError {
+    UnknownPacket,
+    Truncated,
+    TrailingBytes,
+    InvalidValues,
+}
+
+/// Decode the four protocol-777 movement packet bodies without panicking on a
+/// short payload. Native `containsInvalidValues` rejects xyz NaN and non-finite
+/// rotations; position infinities are intentionally retained for the native
+/// coordinate clamps below.
+pub fn decode_move_player_checked(
+    packet_id: u32,
+    buf: &[u8],
+) -> Result<MovePlayerReport, MovePlayerDecodeError> {
+    use crate::game_packets_data::{
+        SB_MOVE_PLAYER_POS, SB_MOVE_PLAYER_POS_ROT, SB_MOVE_PLAYER_ROT,
+        SB_MOVE_PLAYER_STATUS_ONLY,
+    };
+
+    let mut off = 0;
+    let report = match packet_id {
+        SB_MOVE_PLAYER_POS => {
+            if buf.len() < 25 { return Err(MovePlayerDecodeError::Truncated); }
+            if buf.len() > 25 { return Err(MovePlayerDecodeError::TrailingBytes); }
+            let (position, on_ground, horizontal_collision) = decode_move_player_pos(buf, &mut off);
+            MovePlayerReport { position: Some(position), rotation: None, on_ground, horizontal_collision }
+        }
+        SB_MOVE_PLAYER_POS_ROT => {
+            if buf.len() < 33 { return Err(MovePlayerDecodeError::Truncated); }
+            if buf.len() > 33 { return Err(MovePlayerDecodeError::TrailingBytes); }
+            let (position, yaw, pitch, on_ground, horizontal_collision) =
+                decode_move_player_pos_rot(buf, &mut off);
+            MovePlayerReport { position: Some(position), rotation: Some((yaw, pitch)), on_ground, horizontal_collision }
+        }
+        SB_MOVE_PLAYER_ROT => {
+            if buf.len() < 9 { return Err(MovePlayerDecodeError::Truncated); }
+            if buf.len() > 9 { return Err(MovePlayerDecodeError::TrailingBytes); }
+            let (yaw, pitch, on_ground, horizontal_collision) = decode_move_player_rot(buf, &mut off);
+            MovePlayerReport { position: None, rotation: Some((yaw, pitch)), on_ground, horizontal_collision }
+        }
+        SB_MOVE_PLAYER_STATUS_ONLY => {
+            if buf.is_empty() { return Err(MovePlayerDecodeError::Truncated); }
+            if buf.len() > 1 { return Err(MovePlayerDecodeError::TrailingBytes); }
+            let (on_ground, horizontal_collision) = decode_move_player_status_only(buf, &mut off);
+            MovePlayerReport { position: None, rotation: None, on_ground, horizontal_collision }
+        }
+        _ => return Err(MovePlayerDecodeError::UnknownPacket),
+    };
+
+    if report.position.as_ref().is_some_and(|p| p.x.is_nan() || p.y.is_nan() || p.z.is_nan())
+        || report.rotation.is_some_and(|(yaw, pitch)| !yaw.is_finite() || !pitch.is_finite())
+    {
+        return Err(MovePlayerDecodeError::InvalidValues);
+    }
+    Ok(report)
+}
+
+/// ServerGamePacketListenerImpl.handlePlayerPositionChange coordinate clamps.
+pub fn clamp_native_player_position(position: Vec3) -> Vec3 {
+    Vec3::new(
+        position.x.clamp(-30_000_000.0, 30_000_000.0),
+        position.y.clamp(-20_000_000.0, 20_000_000.0),
+        position.z.clamp(-30_000_000.0, 30_000_000.0),
+    )
+}
+
+/// Mth.wrapDegrees used before native movement handling.
+pub fn wrap_native_rotation(degrees: f32) -> f32 {
+    let mut wrapped = degrees % 360.0;
+    if wrapped >= 180.0 {
+        wrapped -= 360.0;
+    }
+    if wrapped < -180.0 {
+        wrapped += 360.0;
+    }
+    wrapped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +517,45 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0], (1.0, 2.0, 3.0));
         assert_eq!(steps[1], (1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn checked_serverbound_reports_preserve_777_layout_and_native_values_contract() {
+        use crate::game_packets_data::{SB_MOVE_PLAYER_POS, SB_MOVE_PLAYER_POS_ROT, SB_MOVE_PLAYER_ROT, SB_MOVE_PLAYER_STATUS_ONLY};
+        let pos = Vec3::new(f64::INFINITY, f64::NEG_INFINITY, 7.0);
+        let report = decode_move_player_checked(SB_MOVE_PLAYER_POS, &encode_move_player_pos(&pos, pack_move_flags(true, true))).unwrap();
+        assert_eq!(report.position, Some(pos));
+        assert!(report.on_ground && report.horizontal_collision);
+        assert_eq!(clamp_native_player_position(pos), Vec3::new(30_000_000.0, -20_000_000.0, 7.0));
+
+        let both = encode_move_player_pos_rot(&Vec3::new(1.0, 2.0, 3.0), 540.0, -181.0, 0);
+        let report = decode_move_player_checked(SB_MOVE_PLAYER_POS_ROT, &both).unwrap();
+        assert_eq!(report.position, Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(report.rotation, Some((540.0, -181.0)));
+        assert_eq!(wrap_native_rotation(540.0), -180.0);
+        assert_eq!(wrap_native_rotation(-181.0), 179.0);
+
+        let rot = decode_move_player_checked(SB_MOVE_PLAYER_ROT, &encode_move_player_rot(90.0, 30.0, pack_move_flags(false, true))).unwrap();
+        assert_eq!(rot.position, None);
+        assert_eq!(rot.rotation, Some((90.0, 30.0)));
+        let status = decode_move_player_checked(SB_MOVE_PLAYER_STATUS_ONLY, &encode_move_player_status_only(pack_move_flags(true, false))).unwrap();
+        assert_eq!((status.position, status.rotation, status.on_ground), (None, None, true));
+    }
+
+    #[test]
+    fn checked_serverbound_rejects_truncation_nan_and_nonfinite_angles() {
+        use crate::game_packets_data::{SB_MOVE_PLAYER_POS, SB_MOVE_PLAYER_POS_ROT, SB_MOVE_PLAYER_ROT, SB_MOVE_PLAYER_STATUS_ONLY};
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_POS, &[0; 24]), Err(MovePlayerDecodeError::Truncated));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_STATUS_ONLY, &[]), Err(MovePlayerDecodeError::Truncated));
+        let mut padded = encode_move_player_pos(&Vec3::new(1.0, 2.0, 3.0), 0);
+        padded.push(0);
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_POS, &padded), Err(MovePlayerDecodeError::TrailingBytes));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_POS_ROT, &[0; 34]), Err(MovePlayerDecodeError::TrailingBytes));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_ROT, &[0; 10]), Err(MovePlayerDecodeError::TrailingBytes));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_STATUS_ONLY, &[0, 0]), Err(MovePlayerDecodeError::TrailingBytes));
+        let nan_position = Vec3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_POS, &encode_move_player_pos(&nan_position, 0)), Err(MovePlayerDecodeError::InvalidValues));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_ROT, &encode_move_player_rot(f32::INFINITY, 0.0, 0)), Err(MovePlayerDecodeError::InvalidValues));
+        assert_eq!(decode_move_player_checked(SB_MOVE_PLAYER_POS_ROT, &encode_move_player_pos_rot(&Vec3::new(0.0, 0.0, 0.0), 0.0, f32::NAN, 0)), Err(MovePlayerDecodeError::InvalidValues));
     }
 }
