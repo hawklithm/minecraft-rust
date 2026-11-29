@@ -954,6 +954,11 @@ pub struct BlockWorld {
     /// R04.2d3: furnace state changes without a matching chunk mutation need
     /// their own autosave gate.
     furnaces_dirty: bool,
+    pub brewing_stands: std::collections::BTreeMap<
+        crate::brewing::BrewingStandKey,
+        crate::brewing::BrewingStandRuntime,
+    >,
+    brewing_stands_dirty: bool,
     /// `Player.takeXpDelay` — an orb can only be collected every 2 ticks.
     pub player_take_xp_delay: std::collections::BTreeMap<u64, u32>,
     /// E66: wall clock of the last global pickup
@@ -1192,6 +1197,8 @@ impl BlockWorld {
             xp_orbs: std::collections::BTreeMap::new(),
             xp_orbs_dirty: false,
             furnaces_dirty: false,
+            brewing_stands: std::collections::BTreeMap::new(),
+            brewing_stands_dirty: false,
             player_take_xp_delay: std::collections::BTreeMap::new(),
             last_pickup_tick: None,
             menus: std::collections::BTreeMap::new(),
@@ -2532,6 +2539,7 @@ impl BlockWorld {
             // E369: `ItemCooldowns#tick` runs on the player tick.
             self.tick_all_item_cooldowns();
             self.tick_all_furnaces();
+            self.tick_all_brewing_stands();
             // R04.2d1: `ServerLevel.tick` also ticks every experience orb
             // (motion, merge scan, pickup) on the same 20 Hz step.
             self.tick_xp_orbs();
@@ -2972,6 +2980,84 @@ impl BlockWorld {
 
     pub fn take_furnace_data(&mut self) -> Vec<(u32, u16, u16)> {
         std::mem::take(&mut self.pending_furnace_data)
+    }
+
+    fn tick_all_brewing_stands(&mut self) {
+        let mut remainders = Vec::new();
+        let mut bottle_updates = Vec::new();
+        let mut stands = std::mem::take(&mut self.brewing_stands);
+        for (key, stand) in &mut stands {
+            let chunk = (key.pos.0.div_euclid(16), key.pos.2.div_euclid(16));
+            if !self.chunks.contains_key(&chunk) {
+                continue;
+            }
+            let event = stand.tick();
+            if event.state_changed || event.slots_changed {
+                self.brewing_stands_dirty = true;
+            }
+            let mut props = crate::state_props::state_values(self.state_at(key.pos))
+                .map(|(_, values)| values)
+                .unwrap_or_default();
+            let mut changed = false;
+            for index in 0..3 {
+                let name = format!("has_bottle_{index}");
+                let value = if stand.menu_stack(index as i16).unwrap_or(crate::inventory::Stack::EMPTY).is_empty() {
+                    "false"
+                } else {
+                    "true"
+                };
+                if let Some((_, current)) = props.iter_mut().find(|(prop, _)| prop == &name) {
+                    if *current != value {
+                        *current = value;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Some(block_id) = crate::block_states::block_of_state(self.state_at(key.pos)) {
+                    if let Some(state) = crate::state_props::state_id(block_id, &props) {
+                        bottle_updates.push((key.pos, state));
+                    }
+                }
+            }
+            if let Some(stack) = event.remainder {
+                remainders.push((key.pos, stack));
+            }
+            for stack in event.extra_remainders {
+                remainders.push((key.pos, stack));
+            }
+            if event.brewing_sound {
+                let payload = crate::game_packets_extra::encode_level_event(
+                    crate::brewing::LEVEL_EVENT_BREWING_STAND_BREW as i32,
+                    key.pos,
+                    0,
+                    false,
+                );
+                self.broadcast_entity(
+                    crate::game_packets_data::CB_LEVEL_EVENT,
+                    payload,
+                    (key.pos.0 as f64, key.pos.1 as f64, key.pos.2 as f64),
+                    64.0,
+                );
+            }
+        }
+        self.brewing_stands = stands;
+        for (pos, stack) in remainders {
+            if !stack.is_empty() {
+                self.pop_resource(pos, stack);
+            }
+        }
+        for (pos, state) in bottle_updates {
+            let old_state = self.state_at(pos);
+            if state == crate::block_states::state_of(self.block(pos).unwrap_or(0)) {
+                self.states.remove(&pos);
+            } else {
+                self.states.insert(pos, state);
+            }
+            self.note_light_state_change(pos, old_state, state);
+            self.prop_broadcast.push((pos, state));
+            self.notify_block_change(pos);
+        }
     }
 
     /// R04.2c: resolve the stove an RCON/debug command targeting `key` refers
@@ -3415,6 +3501,93 @@ impl BlockWorld {
             prediction_ok,
             stale_state,
         })
+    }
+
+    /// R04.5: apply one click to the shared `BrewingStandMenu` runtime.
+    pub fn click_brewing_stand(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id, mut carried, mut drag, stand_key) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::BrewingStand {
+                return None;
+            }
+            (
+                menu.container_id,
+                menu.state_id,
+                menu.carried.clone(),
+                menu.quick_craft.clone(),
+                crate::brewing::BrewingStandKey::new(menu.pos),
+            )
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::BREWING_STAND_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::BrewingStand),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let (updates, dropped, applied) = {
+            let rt = self.brewing_stands.entry(stand_key)
+                .or_insert_with(crate::brewing::BrewingStandRuntime::new);
+            let inv = self.inventories.entry(key).or_default();
+            let effect = {
+                let mut view = BrewingStandMenuView { rt, inv };
+                crate::containers::apply_click_with_drag(&mut view, &mut carried, &mut drag, click)
+            };
+            let mut updates = Vec::with_capacity(effect.changed.len());
+            {
+                let view = BrewingStandMenuView { rt, inv };
+                for slot in &effect.changed {
+                    updates.push((*slot, crate::containers::SlotAccess::get(&view, *slot)));
+                }
+            }
+            let applied = !effect.changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                inv.dirty = true;
+                self.brewing_stands_dirty = true;
+            }
+            (updates, effect.dropped, applied)
+        };
+        if let Some(menu) = self.menus.get_mut(&key) {
+            menu.carried = carried.clone();
+            menu.quick_craft = drag;
+            if applied {
+                menu.state_id = (menu.state_id + 1) & 0x7fff;
+            }
+        }
+        self.spawn_menu_drops(key, &dropped);
+        let state_id = self.menus.get(&key).map(|menu| menu.state_id).unwrap_or(state_id);
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+            self.component_context.as_ref(),
+        );
+        Some(PlayerMenuOutcome {
+            state_id,
+            updates,
+            carried,
+            dropped,
+            awarded_recipes: Vec::new(),
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    pub fn brewing_properties(&self, key: u64) -> [u16; 4] {
+        self.menus.get(&key)
+            .filter(|menu| menu.kind == crate::containers::MenuKind::BrewingStand)
+            .and_then(|menu| self.brewing_stands.get(&crate::brewing::BrewingStandKey::new(menu.pos)))
+            .map(|stand| stand.properties())
+            .unwrap_or([0; 4])
     }
 
     /// `AbstractFurnaceBlockEntity#getRecipesToAwardAndPopExperience`.
@@ -5538,6 +5711,10 @@ impl BlockWorld {
             self.furnaces
                 .entry(fkey)
                 .or_insert_with(|| crate::furnace::FurnaceRuntime::new(kind.cooking_kind()));
+        } else if kind == crate::containers::MenuKind::BrewingStand {
+            self.brewing_stands
+                .entry(crate::brewing::BrewingStandKey::new(pos))
+                .or_insert_with(crate::brewing::BrewingStandRuntime::new);
         } else if kind == crate::containers::MenuKind::Stonecutter {
             // R04.3a: no block entity; a fresh session starts empty with the
             // first recipe to be chosen when the ingredient is placed.
@@ -5649,6 +5826,14 @@ impl BlockWorld {
                 rt.fuel.clone(),
                 rt.output.clone(),
             ]
+        } else if kind == crate::containers::MenuKind::BrewingStand {
+            let rt = self.brewing_stands
+                .get(&crate::brewing::BrewingStandKey::new(pos))
+                .cloned()
+                .unwrap_or_else(crate::brewing::BrewingStandRuntime::new);
+            (0..crate::containers::BREWING_STAND_SLOTS as i16)
+                .filter_map(|slot| rt.menu_stack(slot))
+                .collect()
         } else if kind == crate::containers::MenuKind::Stonecutter {
             let rt = self.stonecutters.entry(key).or_default().clone();
             carried = rt.carried;
@@ -5732,6 +5917,14 @@ impl BlockWorld {
                 rt.fuel.clone(),
                 rt.output.clone(),
             ]
+        } else if kind == crate::containers::MenuKind::BrewingStand {
+            let rt = self.brewing_stands
+                .get(&crate::brewing::BrewingStandKey::new(pos))
+                .cloned()
+                .unwrap_or_else(crate::brewing::BrewingStandRuntime::new);
+            (0..crate::containers::BREWING_STAND_SLOTS as i16)
+                .filter_map(|slot| rt.menu_stack(slot))
+                .collect()
         } else if kind == crate::containers::MenuKind::Merchant {
             self.merchant_slots.get(&(pos.0 as u32)).cloned().unwrap_or_default()
         } else {
@@ -6385,6 +6578,10 @@ impl BlockWorld {
             Ok(entries)=>for(fkey,runtime)in entries{world.furnaces.insert(fkey,runtime);},
             Err(error)=>{eprintln!("component storage: {error}");world.component_storage_error=Some(error);}
         }
+        match crate::storage::WorldStorage::load_brewing_stands_checked(storage.root(),world.component_context.as_ref()){
+            Ok(entries)=>for(key,runtime)in entries{world.brewing_stands.insert(key,runtime);},
+            Err(error)=>{eprintln!("component storage: {error}");world.component_storage_error=Some(error);}
+        }
         // E135: bring back the villagers with their VillagerData / Xp / Offers.
         // Entity ids are reassigned here, exactly like vanilla assigns fresh
         // ids when a chunk's `Entities` list is loaded.
@@ -6688,6 +6885,11 @@ impl BlockWorld {
             .iter()
             .map(|(key, runtime)| (*key, runtime.clone()))
             .collect();
+        let brewing_entries: Vec<_> = self
+            .brewing_stands
+            .iter()
+            .map(|(key, runtime)| (*key, runtime.clone()))
+            .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move. Computed before
@@ -6715,6 +6917,8 @@ impl BlockWorld {
         storage.save_state_overrides(&overrides)?;
         storage.save_furnaces(&furnace_entries)?;
         self.furnaces_dirty = false;
+        storage.save_brewing_stands(&brewing_entries)?;
+        self.brewing_stands_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
         self.xp_orbs_dirty = false;
         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
@@ -6883,6 +7087,7 @@ impl BlockWorld {
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
                 && !self.furnaces_dirty
+                && !self.brewing_stands_dirty
                 && self.recipe_book_dirty.is_empty()
                 && self.player_stats_persistence_dirty.is_empty())
         {
@@ -8990,6 +9195,22 @@ impl BlockWorld {
         true
     }
 
+    /// R04.5: `BrewingStandBlockEntity#preRemoveSideEffects` drops all five slots.
+    pub fn drop_brewing_stand_contents(&mut self, pos: Pos) -> bool {
+        let key = crate::brewing::BrewingStandKey::new(pos);
+        let Some(runtime) = self.brewing_stands.remove(&key) else {
+            return false;
+        };
+        self.brewing_stands_dirty = true;
+        for slot in 0..crate::containers::BREWING_STAND_SLOTS as i16 {
+            let stack = runtime.menu_stack(slot).unwrap_or(crate::inventory::Stack::EMPTY);
+            if !stack.is_empty() {
+                self.pop_resource(pos, stack);
+            }
+        }
+        true
+    }
+
     /// Remove the block entity at
     /// pos (vanilla `Level.removeBlock` ->
     /// `level.removeBlockEntity`), returning whether one was
@@ -8997,7 +9218,7 @@ impl BlockWorld {
     pub fn remove_block_entity(&mut self, pos: Pos) -> bool {
         let (x, y, z) = pos;
         let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
-            return self.drop_furnace_contents(pos);
+            return self.drop_furnace_contents(pos) || self.drop_brewing_stand_contents(pos);
         };
         let before = chunk.block_entities.len();
         chunk.block_entities.retain(|be| !(be.x == x && be.y == y && be.z == z));
@@ -9008,7 +9229,8 @@ impl BlockWorld {
             self.block_entities.remove(pos);
         }
         let furnace_removed = self.drop_furnace_contents(pos);
-        removed || furnace_removed
+        let brewing_removed = self.drop_brewing_stand_contents(pos);
+        removed || furnace_removed || brewing_removed
     }
 
     /// Take and increment the next item-entity
@@ -11793,6 +12015,19 @@ mod tests {
         crate::items::item_registry().id_of(name).expect(name) as u32
     }
 
+    fn pm_water_potion() -> crate::inventory::Stack {
+        use component_core::component_ids::POTION_CONTENTS;
+        use component_core::{Patch, PotionContents, Value};
+        let mut patch = Patch::default();
+        patch.set(POTION_CONTENTS, Value::Potion(PotionContents {
+            potion: Some(0),
+            color: None,
+            effects: Vec::new(),
+            name: None,
+        }));
+        crate::inventory::Stack::with_patch(pm_item("potion"), 1, patch)
+    }
+
     /// A container-0 click that carries no client prediction, stamped with the
     /// current server state id (what a well-behaved client would echo).
     fn pm_click(
@@ -13039,6 +13274,173 @@ mod tests {
         (0..count)
             .map(|_| crate::inventory::read_stack(payload, &mut off).expect("menu stack"))
             .collect()
+    }
+
+    #[test]
+    fn r045_brewing_potion_slots_cap_placement_and_quick_move_at_one() {
+        let mut world = BlockWorld::new(4500);
+        let player = 80u64;
+        let pos: Pos = (13, 64, 13);
+        world.join_inventory(player).set_slot(0, crate::inventory::Stack::of(pm_item("glass_bottle"), 64));
+        world.open_container(player, pos, crate::containers::MenuKind::BrewingStand);
+
+        world.click_brewing_stand(player, &furnace_click(&world, player, 32, 0, crate::containers::INPUT_PICKUP));
+        world.click_brewing_stand(player, &furnace_click(&world, player, crate::brewing::SLOT_POTION_START, 0, crate::containers::INPUT_PICKUP));
+        let stand = &world.brewing_stands[&crate::brewing::BrewingStandKey::new(pos)];
+        assert_eq!(stand.menu_stack(crate::brewing::SLOT_POTION_START).unwrap().count(), 1);
+        assert_eq!(world.open_menu(player).unwrap().carried.count(), 63);
+
+        world.click_brewing_stand(player, &furnace_click(&world, player, crate::brewing::SLOT_POTION_START, 0, crate::containers::INPUT_PICKUP));
+        world.click_brewing_stand(player, &furnace_click(&world, player, 32, 0, crate::containers::INPUT_PICKUP));
+        world.brewing_stands
+            .get_mut(&crate::brewing::BrewingStandKey::new(pos))
+            .unwrap()
+            .set_slot(crate::brewing::SLOT_POTION_START, crate::inventory::Stack::EMPTY);
+        world.join_inventory(player).set_slot(0, crate::inventory::Stack::of(pm_item("glass_bottle"), 64));
+        world.click_brewing_stand(player, &furnace_click(&world, player, 32, 0, crate::containers::INPUT_QUICK_MOVE));
+        let stand = &world.brewing_stands[&crate::brewing::BrewingStandKey::new(pos)];
+        assert_eq!(stand.menu_stack(crate::brewing::SLOT_POTION_START).unwrap().count(), 1);
+        assert_eq!(stand.menu_stack(1).unwrap().count(), 1);
+        assert_eq!(stand.menu_stack(2).unwrap().count(), 1);
+        assert_eq!(world.inventories[&player].slot(0).count(), 61);
+    }
+
+    #[test]
+    fn r045_brewing_fuel_quick_move_stops_before_ingredient_when_fuel_accepts_items() {
+        let mut world = BlockWorld::new(4500);
+        let player = 80u64;
+        let pos: Pos = (13, 64, 13);
+        world.open_container(player, pos, crate::containers::MenuKind::BrewingStand);
+        world.brewing_stands
+            .get_mut(&crate::brewing::BrewingStandKey::new(pos))
+            .unwrap()
+            .set_slot(crate::brewing::SLOT_FUEL, crate::inventory::Stack::of(pm_item("blaze_powder"), 10));
+        world.join_inventory(player).set_slot(
+            0,
+            crate::inventory::Stack::of(pm_item("blaze_powder"), 64),
+        );
+        world.click_brewing_stand(player, &furnace_click(&world, player, 32, 0, crate::containers::INPUT_QUICK_MOVE));
+        let stand = &world.brewing_stands[&crate::brewing::BrewingStandKey::new(pos)];
+        assert_eq!(stand.menu_stack(crate::brewing::SLOT_FUEL).unwrap().count(), 64);
+        assert!(stand.menu_stack(crate::brewing::SLOT_INGREDIENT).unwrap().is_empty());
+        assert_eq!(world.inventories[&player].slot(0).count(), 10);
+    }
+
+    #[test]
+    fn r045_brewing_menu_uses_native_slot_order_and_shared_runtime() {
+        let mut world = BlockWorld::new(4501);
+        world.chunks.insert(
+            (0, 0),
+            crate::worldgen::generate_chunk_bounded(0, 0, 4501),
+        );
+        let player = 81u64;
+        let other = 82u64;
+        let pos: Pos = (14, 64, 14);
+        let water = pm_water_potion();
+        let wart = pm_item("nether_wart");
+        let blaze = pm_item("blaze_powder");
+        let inv = world.join_inventory(player);
+        inv.set_slot(0, water.clone());
+        inv.set_slot(1, crate::inventory::Stack::of(wart, 1));
+        inv.set_slot(2, crate::inventory::Stack::of(blaze, 1));
+        world.join_inventory(other);
+        let first = world.open_container(player, pos, crate::containers::MenuKind::BrewingStand);
+        let second = world.open_container(other, pos, crate::containers::MenuKind::BrewingStand);
+        assert_ne!(first, second);
+        assert_eq!(world.open_menu(player).unwrap().kind.menu_type(), crate::containers::MENU_BREWING_STAND);
+        for (source, target) in [
+            (32, crate::brewing::SLOT_POTION_START),
+            (33, crate::brewing::SLOT_INGREDIENT),
+            (34, crate::brewing::SLOT_FUEL),
+        ] {
+            let click = furnace_click(&world, player, source, 0, crate::containers::INPUT_PICKUP);
+            world.click_brewing_stand(player, &click).expect("pick up player stack");
+            let click = furnace_click(&world, player, target, 0, crate::containers::INPUT_PICKUP);
+            world.click_brewing_stand(player, &click).expect("place brewing stack");
+        }
+        let payload = world.menu_content_payload(other).expect("shared menu contents");
+        let slots = decode_menu_stacks(&payload);
+        assert_eq!(slots[crate::brewing::SLOT_POTION_START as usize], water);
+        assert_eq!(slots[crate::brewing::SLOT_INGREDIENT as usize], crate::inventory::Stack::of(wart, 1));
+        assert_eq!(slots[crate::brewing::SLOT_FUEL as usize], crate::inventory::Stack::of(blaze, 1));
+        assert_eq!(world.brewing_properties(player), world.brewing_properties(other));
+        world.register_broadcast_listener(player);
+        world.register_broadcast_listener(other);
+        world.set_player_chunk_view(player, (0, 0));
+        world.set_player_chunk_view(other, (0, 0));
+        world.set_player_pos(player, (pos.0 as f64, pos.1 as f64, pos.2 as f64));
+        world.set_player_pos(other, (pos.0 as f64 + 128.0, pos.1 as f64, pos.2 as f64));
+        world.take_broadcast(player);
+        world.take_broadcast(other);
+        for _ in 0..=crate::brewing::BREWING_TICKS {
+            world.tick_all_brewing_stands();
+        }
+        assert!(world.take_broadcast(player).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LEVEL_EVENT
+        }));
+        assert!(!world.take_broadcast(other).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LEVEL_EVENT
+        }));
+        let stand = &world.brewing_stands[&crate::brewing::BrewingStandKey::new(pos)];
+        assert!(stand.menu_stack(crate::brewing::SLOT_INGREDIENT).unwrap().is_empty());
+        let output = stand.menu_stack(crate::brewing::SLOT_POTION_START).unwrap();
+        assert_eq!(output.item, Some(pm_item("potion")));
+        assert_ne!(output, water);
+        assert!(world.brewing_stands_dirty);
+    }
+
+    #[test]
+    fn r045_brewing_does_not_tick_in_unloaded_chunks() {
+        let mut world = BlockWorld::new(4501);
+        let pos: Pos = (14, 64, 14);
+        let mut stand = crate::brewing::BrewingStandRuntime::new();
+        assert!(stand.set_slot(crate::brewing::SLOT_POTION_START, pm_water_potion()));
+        assert!(stand.set_slot(
+            crate::brewing::SLOT_INGREDIENT,
+            crate::inventory::Stack::of(pm_item("nether_wart"), 1),
+        ));
+        assert!(stand.set_slot(
+            crate::brewing::SLOT_FUEL,
+            crate::inventory::Stack::of(pm_item("blaze_powder"), 1),
+        ));
+        world.brewing_stands.insert(crate::brewing::BrewingStandKey::new(pos), stand);
+        world.tick_all_brewing_stands();
+        let stand = &world.brewing_stands[&crate::brewing::BrewingStandKey::new(pos)];
+        assert_eq!(stand.brew_time, 0);
+        assert_eq!(stand.fuel, 0);
+        assert_eq!(stand.menu_stack(crate::brewing::SLOT_FUEL).unwrap().count(), 1);
+        assert!(!world.brewing_stands_dirty);
+    }
+
+    #[test]
+    fn r045_brewing_progress_and_components_survive_world_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc_brewing_restart_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pos: Pos = (15, 64, 15);
+        let key = crate::brewing::BrewingStandKey::new(pos);
+        let expected;
+        {
+            let mut world = BlockWorld::with_storage(4502, &dir);
+            let mut stand = crate::brewing::BrewingStandRuntime::new();
+            assert!(stand.set_slot(crate::brewing::SLOT_POTION_START, pm_water_potion()));
+            assert!(stand.set_slot(crate::brewing::SLOT_INGREDIENT, crate::inventory::Stack::of(pm_item("nether_wart"), 1)));
+            assert!(stand.set_slot(crate::brewing::SLOT_FUEL, crate::inventory::Stack::of(pm_item("blaze_powder"), 1)));
+            for _ in 0..137 {
+                stand.tick();
+            }
+            expected = stand.clone();
+            world.brewing_stands.insert(key, stand);
+            world.save_world().expect("save brewing sidecar");
+        }
+        {
+            let world = BlockWorld::with_storage(4502, &dir);
+            assert_eq!(world.brewing_stands.get(&key), Some(&expected));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18060,6 +18462,118 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
                 }
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> {
+        Self::menu_slot_of_inventory(inv_slot)
+    }
+
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack {
+        self.inv.slot(inv_slot)
+    }
+
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+struct BrewingStandMenuView<'a> {
+    rt: &'a mut crate::brewing::BrewingStandRuntime,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl BrewingStandMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        crate::containers::MenuKind::BrewingStand.player_inventory_slot(menu_slot)
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        crate::containers::MenuKind::BrewingStand.menu_slot_of_inventory(inv_slot)
+    }
+
+    fn player_stack(&self, menu_slot: i16) -> crate::inventory::Stack {
+        Self::inventory_slot(menu_slot)
+            .map(|slot| self.inv.slot(slot))
+            .unwrap_or(crate::inventory::Stack::EMPTY)
+    }
+}
+
+impl crate::containers::SlotAccess for BrewingStandMenuView<'_> {
+    fn slot_count(&self) -> i16 {
+        crate::containers::BREWING_STAND_SLOTS as i16 + 36
+    }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        if (0..crate::containers::BREWING_STAND_SLOTS as i16).contains(&menu_slot) {
+            self.rt.menu_stack(menu_slot).unwrap_or(crate::inventory::Stack::EMPTY)
+        } else {
+            self.player_stack(menu_slot)
+        }
+    }
+
+    fn max_stack_size(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> u32 {
+        if menu_slot < crate::containers::BREWING_STAND_SLOTS as i16 {
+            self.rt.max_stack_size(menu_slot, stack).unwrap_or(0)
+        } else {
+            stack.max_stack_size()
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        if (0..crate::containers::BREWING_STAND_SLOTS as i16).contains(&menu_slot) {
+            self.rt.set_slot(menu_slot, stack);
+        } else if let Some(slot) = Self::inventory_slot(menu_slot) {
+            self.inv.set_slot(slot, stack);
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() {
+            return false;
+        }
+        if menu_slot < crate::containers::BREWING_STAND_SLOTS as i16 {
+            self.rt.can_place_item(menu_slot, stack)
+        } else {
+            true
+        }
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        menu_slot >= 0 && menu_slot < self.slot_count()
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = crate::containers::BREWING_STAND_SLOTS as i16..self.slot_count();
+        if (0..crate::containers::BREWING_STAND_SLOTS as i16).contains(&from) {
+            return player.collect();
+        }
+        if !(crate::containers::BREWING_STAND_SLOTS as i16..self.slot_count()).contains(&from) {
+            return Vec::new();
+        }
+        let stack = self.player_stack(from);
+        if stack.is_empty() {
+            return Vec::new();
+        }
+        if self.rt.can_place_item(crate::brewing::SLOT_FUEL, &stack) {
+            let fuel = self.rt.menu_stack(crate::brewing::SLOT_FUEL).unwrap();
+            let can_merge = fuel.is_empty()
+                || (fuel.same_item(&stack)
+                    && fuel.count() < self.rt.max_stack_size(crate::brewing::SLOT_FUEL, &fuel).unwrap());
+            if can_merge {
+                return vec![crate::brewing::SLOT_FUEL];
+            }
+        }
+        if self.rt.can_place_item(crate::brewing::SLOT_INGREDIENT, &stack) {
+            vec![crate::brewing::SLOT_INGREDIENT]
+        } else if (0..=crate::brewing::SLOT_POTION_END).any(|slot| {
+            self.rt.can_place_item(slot, &stack)
+        }) {
+            (crate::brewing::SLOT_POTION_START..=crate::brewing::SLOT_POTION_END).collect()
+        } else if (crate::containers::BREWING_STAND_SLOTS as i16..32).contains(&from) {
+            (32..self.slot_count()).collect()
+        } else {
+            (crate::containers::BREWING_STAND_SLOTS as i16..32).collect()
         }
     }
 
