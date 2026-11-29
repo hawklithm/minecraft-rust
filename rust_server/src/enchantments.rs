@@ -85,6 +85,8 @@ pub const PROJECTILE_PROTECTION_ID: usize = 4;
 pub const EFFICIENCY_ID: usize = 20;
 /// `Enchantments.SILK_TOUCH` id in the data-registry order (`enchantments_data.rs` row 21).
 pub const SILK_TOUCH_ID: usize = 21;
+/// `Enchantments.FORTUNE` id in the data-registry order.
+pub const FORTUNE_ID: usize = 23;
 
 /// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
 ///
@@ -222,6 +224,15 @@ pub fn has_silk_touch(stack: &crate::inventory::Stack) -> bool {
             levels.get(&(SILK_TOUCH_ID as u32)).copied().unwrap_or(0) >= 1
         }
         _ => false,
+    }
+}
+
+pub fn fortune_level(stack: &crate::inventory::Stack) -> u32 {
+    match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => {
+            levels.get(&(FORTUNE_ID as u32)).copied().unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 
@@ -429,6 +440,20 @@ mod tests {
         };
         assert!(!has_silk_touch(&enchanted(0)));
         assert!(has_silk_touch(&enchanted(1)));
+    }
+
+    #[test]
+    fn fortune_reads_the_real_stack_component() {
+        use component_core::{Patch, Value};
+        let pick = crate::items::item_registry().id_of("diamond_pickaxe").unwrap() as u32;
+        assert_eq!(fortune_level(&crate::inventory::Stack::of(pick, 1)), 0);
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(FORTUNE_ID as u32, 3);
+        levels.insert(EFFICIENCY_ID as u32, 5);
+        let mut patch = Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, Value::Enchantments(levels));
+        assert_eq!(fortune_level(&crate::inventory::Stack::with_patch(pick, 1, patch)), 3);
+        assert_eq!(reg().by_id(FORTUNE_ID).map(|e| e.path), Some("fortune"));
     }
 
     /// E335: Efficiency's LevelsSquared(added 1.0) = L² + 1, from efficiency.json.

@@ -185,16 +185,6 @@ fn dir_normal(dir: u8) -> Pos {
 
 /// E99: `Direction` name used by state
 /// properties (`facing`/`axis`/...).
-fn bare_block_form(block_name: &str) -> String {
-    if let Some(rest) = block_name.strip_prefix("wall_") {
-        rest.to_string()
-    } else if let Some((head, tail)) = block_name.split_once("_wall_") {
-        format!("{head}_{tail}")
-    } else {
-        block_name.to_string()
-    }
-}
-
 fn dir_name(dir: u8) -> Option<&'static str> {
     match dir {
         DIR_DOWN => Some("down"),
@@ -791,6 +781,9 @@ pub struct BlockWorld {
     /// Deterministic RNG state for item-level randomness (currently the Unbreaking
     /// durability roll).  Kept on the world so a given seed reproduces the same wear.
     pub item_rng: u64,
+    /// `Level.random` fallback for loot tables without a `random_sequence`.
+    pub loot_rng: crate::core::Xoroshiro128PlusPlus,
+    pub random_sequences: crate::random_sequences::RandomSequences,
     /// `server.properties` `gamemode`, applied to a player that has no stored
     /// `playerGameType` yet (R03.1).  Vanilla's `PlayerList` seeds a new
     /// `ServerPlayer` from `LevelSettings.gameType`, which is derived from this
@@ -1145,6 +1138,8 @@ impl BlockWorld {
         BlockWorld {
             seed,
             item_rng: 0x9E37_79B9_7F4A_7C15 ^ seed,
+            loot_rng: crate::core::Xoroshiro128PlusPlus::new(seed as i64),
+            random_sequences: crate::random_sequences::RandomSequences::default(),
             default_game_mode: crate::vitals::GameMode::Survival,
             component_context: std::sync::Arc::new(component_core::registry_context::RegistryContext::default()),
             component_storage_error:None,
@@ -6402,6 +6397,44 @@ impl BlockWorld {
 /// directory. The stored `level.dat` seed
     /// wins over the argument so a restarted server regenerates the same
 /// world.
+    fn block_loot_random(&mut self, block_name: &str) -> &mut dyn crate::loot_tables::LootRandom {
+        let sequence = crate::loot_tables_data::table_for(block_name)
+            .and_then(crate::loot_tables::table_random_sequence);
+        let seed = self.seed as i64;
+        match sequence {
+            Some(id) => self.random_sequences.get(&id, seed),
+            None => &mut self.loot_rng,
+        }
+    }
+
+    fn block_drops_at(
+        &mut self,
+        name: &'static str,
+        state_id: u32,
+        pos: Pos,
+        silk: bool,
+        fortune: u32,
+        can_harvest: bool,
+        has_this_entity: bool,
+        tool_name: Option<&'static str>,
+    ) -> Option<Vec<BlockDrop>> {
+        let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
+        let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
+        let rng = self.block_loot_random(name);
+        block_drops_with_neighbors(
+            name,
+            state_id,
+            silk,
+            fortune,
+            can_harvest,
+            has_this_entity,
+            tool_name,
+            above,
+            below,
+            rng,
+        )
+    }
+
     pub fn with_storage(seed: u64, dir: impl AsRef<std::path::Path>) -> Self {
         Self::with_storage_context(seed,dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default()))
     }
@@ -6414,10 +6447,14 @@ impl BlockWorld {
         let weather_path = crate::clock_saved_data::WeatherSavedData::sidecar_path(dir);
         let rules_path = crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(dir);
         let border_path = crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(dir);
+        let random_sequences_path = crate::random_sequences::RandomSequences::sidecar_path(dir);
+        let random_sequences_on_disk = crate::random_sequences::RandomSequences::read(&random_sequences_path)?;
         let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
         let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
         let rules_on_disk = crate::game_rules_saved_data::GameRulesSavedData::read(&rules_path)?;
         let border_on_disk = crate::world_border_saved_data::WorldBorderSavedData::read(&border_path)?;
+        let random_sequences = random_sequences_on_disk
+            .unwrap_or_else(crate::random_sequences::RandomSequences::default);
         let weather_sidecar_present = weather_on_disk.is_some();
         let rules_sidecar_present = rules_on_disk.is_some();
         let mut clock_saved_data = clocks_on_disk.unwrap_or_else(crate::clock_saved_data::WorldClocksSavedData::fresh);
@@ -6441,6 +6478,7 @@ impl BlockWorld {
         weather_saved_data.validate_writable()?;
         game_rules.validate_writable()?;
         border_saved_data.validate_writable()?;
+        random_sequences.validate_writable()?;
         let clock_from_sidecar = clock_saved_data.clock(crate::clock_saved_data::OVERWORLD_CLOCK)?;
         if let Some(clock) = clock_from_sidecar {
             // Native `Codec.FLOAT` accepts NaN, but a runtime clock cannot hold a
@@ -6460,6 +6498,8 @@ impl BlockWorld {
         let mut storage = crate::storage::WorldStorage::try_open_with_seed(dir, seed as i64)?;
         storage.component_context=world.component_context.clone();
         world.seed = storage.level.seed as u64;
+        world.loot_rng = crate::core::Xoroshiro128PlusPlus::new(world.seed as i64);
+        world.random_sequences = random_sequences;
         // R03.1: a stored `GameType` is the world's default for new players.
         world.default_game_mode =
             crate::vitals::GameMode::from_id(storage.level.game_type).unwrap_or_default();
@@ -6995,6 +7035,12 @@ impl BlockWorld {
         self.clock_saved_data.validate_writable()?;
         self.weather_saved_data.validate_writable()?;
         self.game_rules.validate_writable()?;
+        if self.random_sequences.is_dirty() {
+            self.random_sequences.save(
+                &crate::random_sequences::RandomSequences::sidecar_path(&world_dir),
+            )?;
+            self.random_sequences.clear_dirty();
+        }
         self.clock_saved_data.save(
             &crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&world_dir),
         )?;
@@ -7786,19 +7832,23 @@ impl BlockWorld {
             }
             // vanish with
 // it.
+            let state_id = self.state_at(pos);
             if self.set_block(pos, 0) {
-                // E102: `Block#dropResources(state, level, pos)` with the default
-                //
-// parameters (no silk touch, harvestable). Blocks whose loot
-                // table is not modelled fall back to "drops itself", which is
                 let name = block_name_of(id);
-                let drops: Vec<(String, u32)> = match block_drops(name, false, true) {
-                    Some(v) => v.into_iter().map(|d| (d.item.to_string(), d.count)).collect(),
-                    None if !matches!(name, "air" | "water" | "lava" | "bedrock") => {
-                        vec![(bare_block_form(name), 1)]
-                    }
-                    None => Vec::new(),
-                };
+                let drops: Vec<(String, u32)> = self.block_drops_at(
+                    name,
+                    state_id,
+                    pos,
+                    false,
+                    0,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.item.to_string(), d.count))
+                .collect();
                 if !drops.is_empty() {
                     let (bx, by, bz) = pos;
                     let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
@@ -9527,50 +9577,111 @@ pub struct BlockDrop {
 /// enchanted tool). Returns None when nothing
 /// drops (unbreakable / noLootTable
 /// / tool-gated).
-pub fn block_drops(block_name: &'static str, silk: bool, can_harvest: bool) -> Option<Vec<BlockDrop>> {
-    // Fluids never drop; bedrock is noLootTable; air is air.
-    if matches!(block_name, "air" | "water" | "lava" | "bedrock") {
+pub fn block_drops_with_random(
+    block_name: &'static str,
+    state_id: u32,
+    silk: bool,
+    fortune: u32,
+    can_harvest: bool,
+    has_this_entity: bool,
+    tool_name: Option<&'static str>,
+    rng: &mut dyn crate::loot_tables::LootRandom,
+) -> Option<Vec<BlockDrop>> {
+    if matches!(block_name, "air" | "water" | "lava" | "bedrock") || !can_harvest {
         return None;
     }
-    if !can_harvest {
-        return None;
-    }
-    // Data-driven evaluation from pinned native JSON for the covered subset.
-    // The RNG seed is derived from the block name for deterministic drops;
-    // vanilla uses level random (no explicit seed for block breaking).
-    let seed = block_name.bytes().fold(0i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64));
-    let ctx = crate::loot_tables::LootContext {
-        seed,
-        luck: 0,
-        silk_touch: silk,
-        fortune: 0,
-    };
-    if let Some(json) = crate::loot_tables_data::table_for(block_name) {
-        let drops = crate::loot_tables::evaluate(json, &ctx);
-        // BlockDrop uses &'static str; all pinned item names are static table
-        // entries. Map them back through the table's pinned names.
-        let mut out = Vec::with_capacity(drops.len());
-        for (item, count) in drops {
-            if let Some(drop) = pinned_drop_name(&item) {
-                out.push(BlockDrop { item: drop, count });
-            }
-        }
-        return Some(out);
-    }
-    // Outside the pinned subset: no drop (documented boundary).
-    None
+    block_drops_with_neighbors(
+        block_name,
+        state_id,
+        silk,
+        fortune,
+        can_harvest,
+        has_this_entity,
+        tool_name,
+        None,
+        None,
+        rng,
+    )
 }
 
-/// Map a bare item name emitted by the evaluator back to a `&'static str`.
-/// Pinned vanilla item names are all static; this table lists the observed
-/// outputs of the pinned block-loot subset.
-fn pinned_drop_name(item: &str) -> Option<&'static str> {
-    const NAMES: &[&str] = &[
-        "stone", "cobblestone", "deepslate", "cobbled_deepslate", "grass_block",
-        "dirt", "sand", "oak_log", "gravel", "flint", "coal", "raw_iron",
-        "coal_ore", "iron_ore",
-    ];
-    NAMES.iter().copied().find(|n| *n == item)
+fn block_drops_with_neighbors(
+    block_name: &'static str,
+    state_id: u32,
+    silk: bool,
+    fortune: u32,
+    can_harvest: bool,
+    has_this_entity: bool,
+    tool_name: Option<&'static str>,
+    above: Option<crate::loot_tables::BlockProbe>,
+    below: Option<crate::loot_tables::BlockProbe>,
+    rng: &mut dyn crate::loot_tables::LootRandom,
+) -> Option<Vec<BlockDrop>> {
+    if matches!(block_name, "air" | "water" | "lava" | "bedrock") || !can_harvest {
+        return None;
+    }
+    let json = crate::loot_tables_data::table_for(block_name)?;
+    let properties = crate::state_props::state_values(state_id)
+        .map(|(_, values)| values)
+        .unwrap_or_default();
+    let ctx = crate::loot_tables::LootContext {
+        seed: 0,
+        luck: 0,
+        silk_touch: silk,
+        fortune: fortune.min(i32::MAX as u32) as i32,
+        tool_present: tool_name.is_some(),
+        tool_name,
+        can_shear: tool_name == Some("shears"),
+        can_harvest,
+        explosion_radius: None,
+        block_name: Some(block_name),
+        block_properties: properties,
+        has_this_entity,
+        above,
+        below,
+    };
+    let evaluation = crate::loot_tables::evaluate_with_random_status(json, &ctx, rng);
+    if !evaluation.complete {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(evaluation.drops.len());
+    for (item, count) in evaluation.drops {
+        if count == 0 {
+            continue;
+        }
+        let Some(drop) = crate::items_data::ITEM_DATA.iter().find(|(name, _, _, _)| *name == item) else {
+            return Some(Vec::new());
+        };
+        out.push(BlockDrop { item: drop.0, count });
+    }
+    Some(out)
+}
+
+fn block_probe(world: &BlockWorld, pos: Pos) -> Option<crate::loot_tables::BlockProbe> {
+    let id = world.block(pos)?;
+    let name = block_name_of(id);
+    Some(crate::loot_tables::BlockProbe {
+        name,
+        properties: crate::state_props::state_values(world.state_at(pos))
+            .map(|(_, values)| values)
+            .unwrap_or_default(),
+    })
+}
+
+/// Deterministic unit-test entry with an isolated random stream.
+pub fn block_drops(block_name: &'static str, silk: bool, can_harvest: bool) -> Option<Vec<BlockDrop>> {
+    let state_id = crate::worldgen::block_id(block_name)
+        .map(crate::block_states::state_of)
+        .unwrap_or(0);
+    block_drops_with_random(
+        block_name,
+        state_id,
+        silk,
+        0,
+        can_harvest,
+        true,
+        None,
+        &mut crate::core::LegacyRandom::new(42),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -9630,6 +9741,7 @@ pub struct PlayerInteraction {
 /// stack (E70).
     pub can_harvest_override: Option<bool>,
     pub silk_touch: bool,
+    pub fortune: u32,
     /// E70: the selected hotbar stack, pinned by
 /// tests. `None` means "read it
     /// from `world.inventories[player_key]`".
@@ -9651,6 +9763,7 @@ impl PlayerInteraction {
             creative: false,
             can_harvest_override: None,
             silk_touch: false,
+            fortune: 0,
             held_override: None,
             player_key: None,
         }
@@ -9697,6 +9810,7 @@ impl PlayerInteraction {
         let level = stack.as_ref().map(|s| crate::enchantments::efficiency_level(s)).unwrap_or(0);
         self.mining_efficiency = crate::enchantments::mining_efficiency(level);
         self.silk_touch = stack.as_ref().map(|s| crate::enchantments::has_silk_touch(s)).unwrap_or(false);
+        self.fortune = stack.as_ref().map(|s| crate::enchantments::fortune_level(s)).unwrap_or(0);
     }
 
     /// `Player#hasCorrectToolForDrops` (E70 replaced the hard-coded
@@ -10023,7 +10137,16 @@ impl PlayerInteraction {
                     world.hurt_held_tool(key, per_block);
                 }
             }
-            if let Some(drops) = block_drops(name, self.silk_touch, self.can_harvest(held, name)) {
+            if let Some(drops) = world.block_drops_at(
+                name,
+                state_id,
+                pos,
+                self.silk_touch,
+                self.fortune,
+                self.can_harvest(held, name),
+                true,
+                held,
+            ) {
                 let (bx, by, bz) = pos;
                 for d in drops {
                     let entity_id = world.take_entity_id();
@@ -10849,6 +10972,161 @@ mod tests {
         assert_eq!(block_drops("stone", false, false), None);
         assert_eq!(block_drops("bedrock", false, true), None);
         assert_eq!(block_drops("diamonds", false, true), None);
+    }
+
+    #[test]
+    fn production_mining_reads_fortune_from_the_held_stack_and_advances_its_native_sequence() {
+        use component_core::{Patch, Value};
+        let key = 91;
+        let mut world = BlockWorld::new(777);
+        world.get_or_generate(0, 0);
+        let pick = item_id_of("diamond_pickaxe").unwrap() as u32;
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(crate::enchantments::FORTUNE_ID as u32, 3);
+        let mut patch = Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, Value::Enchantments(levels));
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::with_patch(pick, 1, patch));
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.refresh_held_enchantments(&world);
+        assert_eq!(interaction.fortune, 3);
+
+        let level_before = world.loot_rng.state();
+        let sequence_before = world
+            .random_sequences
+            .get("minecraft:blocks/diamond_ore", world.seed as i64)
+            .state();
+        let mut saw_bonus = false;
+        for x in 0..24 {
+            let pos = (x, 70, 0);
+            world.set_block(pos, crate::worldgen::block_id("diamond_ore").unwrap());
+            let effects = interaction.destroy_block(&mut world, pos);
+            for effect in effects {
+                if let Effect::SpawnItem { item: "diamond", count, .. } = effect {
+                    assert!((1..=4).contains(&count), "Fortune III ore bonus must be 1..=4");
+                    saw_bonus |= count > 1;
+                }
+            }
+        }
+        assert!(saw_bonus, "a real Fortune III stack must be able to increase ore drops");
+        assert_ne!(
+            world
+                .random_sequences
+                .get("minecraft:blocks/diamond_ore", world.seed as i64)
+                .state(),
+            sequence_before,
+            "the table's persistent sequence must advance"
+        );
+        assert_eq!(world.loot_rng.state(), level_before, "Level.random is not this table's source");
+
+        let level_before = world.loot_rng.state();
+        world.block_loot_random("not_a_native_block").next_float();
+        assert_ne!(world.loot_rng.state(), level_before, "a table without a sequence uses Level.random");
+    }
+
+    #[test]
+    fn block_loot_sequence_continues_after_save_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_loot_sequence_reopen_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let pos = (3, 70, 3);
+        let ore = crate::worldgen::block_id("diamond_ore").unwrap();
+        let mut interaction = PlayerInteraction::new();
+        interaction.held_override = Some("diamond_pickaxe");
+        interaction.fortune = 3;
+
+        let mut world = BlockWorld::with_storage(777, &dir);
+        world.get_or_generate(0, 0);
+        world.set_block(pos, ore);
+        let first = interaction.destroy_block(&mut world, pos);
+        world.save_world().unwrap();
+        assert!(crate::random_sequences::RandomSequences::sidecar_path(&dir).is_file());
+        assert!(!world.random_sequences.is_dirty());
+
+        let mut reopened = BlockWorld::with_storage(777, &dir);
+        reopened.get_or_generate(0, 0);
+        reopened.set_block(pos, ore);
+        let second = interaction.destroy_block(&mut reopened, pos);
+        let count = |effects: Vec<Effect>| {
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::SpawnItem { item: "diamond", count, .. } => Some(count),
+                _ => None,
+            })
+        };
+        count(first).expect("first ore drop");
+        let second_count = count(second).expect("continued ore drop");
+        let mut saved = crate::random_sequences::RandomSequences::read(
+            &crate::random_sequences::RandomSequences::sidecar_path(&dir),
+        ).unwrap().unwrap();
+        let ore_id = crate::worldgen::block_id("diamond_ore").unwrap();
+        let state_id = crate::block_states::state_of(ore_id);
+        let expected = block_drops_with_random(
+            "diamond_ore",
+            state_id,
+            false,
+            3,
+            true,
+            true,
+            Some("diamond_pickaxe"),
+            saved.get("minecraft:blocks/diamond_ore", 777),
+        ).unwrap().into_iter().find(|drop| drop.item == "diamond").unwrap().count;
+        assert_eq!(second_count, expected, "reopen must restore the next sequence state");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn support_loss_has_no_tool_context_or_self_drop_fallback() {
+        let mut world = BlockWorld::new(777);
+        world.get_or_generate(0, 0);
+        let pos = (5, 70, 5);
+        world.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::block_id("dirt").unwrap());
+        world.set_block(pos, crate::worldgen::block_id("short_grass").unwrap());
+        world.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::AIR);
+        assert!(world.tick_block_ticks().iter().any(|(p, _)| *p == pos));
+        assert_eq!(world.block(pos), Some(crate::worldgen::AIR));
+        assert!(world.dropped_items.is_empty(), "natural support loss has no tool or entity and must not fabricate seeds");
+    }
+
+    #[test]
+    fn state_dependent_native_drops_use_the_removed_state_and_held_tool() {
+        let ore = crate::worldgen::block_id("redstone_ore").unwrap();
+        let lit = crate::state_props::state_id(ore, &[("lit", "true")]).unwrap();
+        let mut rng = crate::core::LegacyRandom::new(42);
+        assert_eq!(
+            block_drops_with_random("redstone_ore", lit, true, 0, true, true, Some("diamond_pickaxe"), &mut rng),
+            Some(vec![BlockDrop { item: "redstone_ore", count: 1 }])
+        );
+        let drops = block_drops_with_random(
+            "redstone_ore", lit, false, 0, true, true, Some("diamond_pickaxe"), &mut rng,
+        ).unwrap();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].item, "redstone");
+        assert!((4..=5).contains(&drops[0].count));
+    }
+
+    #[test]
+    fn production_tall_grass_requires_the_other_half_and_shears_drop_two() {
+        let mut world = BlockWorld::new(777);
+        world.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("tall_grass").unwrap();
+        let lower = (5, 70, 5);
+        let upper = (5, 71, 5);
+        let mut interaction = PlayerInteraction::new();
+        interaction.held_override = Some("shears");
+
+        world.set_block_with_props(lower, grass, &[("half", "lower")]);
+        let isolated = interaction.destroy_block(&mut world, lower);
+        assert!(!isolated.iter().any(|effect| matches!(effect, Effect::SpawnItem { .. })));
+
+        world.set_block_with_props(lower, grass, &[("half", "lower")]);
+        world.set_block_with_props(upper, grass, &[("half", "upper")]);
+        let effects = interaction.destroy_block(&mut world, lower);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SpawnItem { item: "short_grass", count: 2, .. }
+        )));
     }
 
     #[test]
@@ -14955,7 +15233,10 @@ mod tests {
         assert_eq!(speed.details.hidden.as_deref().unwrap().duration, 1800, "stronger custom effect retains scaled base effect");
         assert_eq!(active.get(regen_id).unwrap().details.duration, 100);
         assert_eq!(world.vitals[&1].health, 14.0, "instant health is applied in the consume listener");
-        assert_eq!(world.inventories[&1].slot(0).count, 0, "effect listener runs before stack consumption");
+        let remainder = world.inventories[&1].slot(0);
+        assert_eq!(remainder.item, Some(crate::items::item_registry().id_of("glass_bottle").unwrap() as u32),
+            "effect listener runs before consumption and the native use remainder replaces the potion");
+        assert_eq!(remainder.count, 1);
 
         // An explicit removal resolves the duration scale through the effective
         // component lookup (the prototype has no scale), so the native default is 1.
@@ -14997,7 +15278,10 @@ mod tests {
         assert_eq!(hit.source.type_name, "indirect_magic");
         assert_eq!(hit.source.cause_entity, Some(entity_id as i32));
         assert_eq!(hit.source.direct_entity, Some(entity_id as i32));
-        assert_eq!(world.inventories[&9].slot(0).count, 0, "successful listener continues through ItemStack.consume");
+        let remainder = world.inventories[&9].slot(0);
+        assert_eq!(remainder.item, Some(crate::items::item_registry().id_of("glass_bottle").unwrap() as u32),
+            "successful listener continues through ItemStack.consume and applies USE_REMAINDER");
+        assert_eq!(remainder.count, 1);
     }
 
     /// E361: `use_item` is a timed action.  `startUsingItem` sets the stack's own
@@ -17746,17 +18030,19 @@ mod e71_tests {
     }
 
     #[test]
-    fn wall_forms_drop_their_standing_counterpart() {        assert_eq!(bare_block_form("wall_torch"), "torch");
-        assert_eq!(bare_block_form("soul_wall_torch"), "soul_torch");
-        assert_eq!(bare_block_form("redstone_wall_torch"), "redstone_torch");
-        assert_eq!(bare_block_form("oak_wall_sign"), "oak_sign");
-        assert_eq!(bare_block_form("oak_wall_hanging_sign"), "oak_hanging_sign");
-        assert_eq!(bare_block_form("white_wall_banner"), "white_banner");
-        // Blocks that are not a wall form are returned
-        // untouched.
-        // assert_eq!(bare_block_form("torch"), "torch");
-        // assert_eq!(bare_block_form("short_grass"), "short_grass");
+    fn wall_forms_drop_their_standing_counterpart() {
+        for (wall, item) in [
+            ("wall_torch", "torch"),
+            ("soul_wall_torch", "soul_torch"),
+            ("redstone_wall_torch", "redstone_torch"),
+            ("oak_wall_sign", "oak_sign"),
+            ("oak_wall_hanging_sign", "oak_hanging_sign"),
+            ("white_wall_banner", "white_banner"),
+        ] {
+            let drops = block_drops(wall, false, true).unwrap();
+            assert!(drops.contains(&BlockDrop { item, count: 1 }), "{wall}: {drops:?}");
         }
+    }
 
     #[test]
     fn complete_props_fills_the_waterlogged_default() {

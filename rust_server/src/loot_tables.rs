@@ -64,7 +64,49 @@ pub fn entity_loot_table(entity_path: &str) -> String {
 // the condition/function set used by the pinned block-loot subset.
 // ---------------------------------------------------------------------------
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::{BTreeMap, VecDeque};
+
+pub trait LootRandom {
+    fn next_float(&mut self) -> f32;
+    fn next_int_bounded(&mut self, bound: i32) -> i32;
+    fn next_double(&mut self) -> f64;
+}
+
+impl LootRandom for crate::core::Xoroshiro128PlusPlus {
+    fn next_float(&mut self) -> f32 {
+        crate::core::Xoroshiro128PlusPlus::next_float(self)
+    }
+
+    fn next_int_bounded(&mut self, bound: i32) -> i32 {
+        crate::core::Xoroshiro128PlusPlus::next_int_bounded(self, bound)
+    }
+
+    fn next_double(&mut self) -> f64 {
+        crate::core::Xoroshiro128PlusPlus::next_double(self)
+    }
+}
+
+impl LootRandom for crate::core::LegacyRandom {
+    fn next_float(&mut self) -> f32 {
+        crate::core::LegacyRandom::next_float(self)
+    }
+
+    fn next_int_bounded(&mut self, bound: i32) -> i32 {
+        crate::core::LegacyRandom::next_int_bounded(self, bound)
+    }
+
+    fn next_double(&mut self) -> f64 {
+        crate::core::LegacyRandom::next_double(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockProbe {
+    pub name: &'static str,
+    pub properties: Vec<(&'static str, &'static str)>,
+}
 
 /// A loot-context's observable inputs (`LootContextParamSets.BLOCK`).
 #[derive(Debug, Clone, Default)]
@@ -75,22 +117,118 @@ pub struct LootContext {
     pub silk_touch: bool,
     /// Fortune level (projection of `match_tool` with fortune enchantment).
     pub fortune: i32,
+    pub tool_present: bool,
+    pub tool_name: Option<&'static str>,
+    pub can_shear: bool,
+    pub can_harvest: bool,
+    pub has_this_entity: bool,
+    pub explosion_radius: Option<f32>,
+    pub block_name: Option<&'static str>,
+    pub block_properties: Vec<(&'static str, &'static str)>,
+    pub above: Option<BlockProbe>,
+    pub below: Option<BlockProbe>,
+}
+
+#[derive(Debug, Clone)]
+struct EvalState {
+    complete: bool,
+}
+
+impl EvalState {
+    fn new() -> Self {
+        Self { complete: true }
+    }
+
+    fn unsupported(&mut self) {
+        self.complete = false;
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum NumProvider {
     Const(i32),
-    Typed { #[serde(rename = "type")] kind: String },
+    Typed {
+        #[serde(rename = "type")] kind: String,
+        min: Option<Box<NumProvider>>,
+        max: Option<Box<NumProvider>>,
+        n: Option<Box<NumProvider>>,
+        p: Option<f32>,
+        #[serde(flatten)] extra: JsonMap<String, JsonValue>,
+    },
 }
 
 impl NumProvider {
-    fn get(&self) -> i32 {
+    fn get(&self, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> Option<i32> {
         match self {
-            NumProvider::Const(v) => *v,
-            NumProvider::Typed { .. } => 1, // typed providers not in the pinned subset
+            NumProvider::Const(v) => Some(*v),
+            NumProvider::Typed { kind, min, max, n, p, extra } => {
+                if !extra.is_empty() {
+                    state.unsupported();
+                    return None;
+                }
+                let value = match kind.rsplit(':').next().unwrap_or(kind) {
+                    "uniform" => {
+                        let (Some(min), Some(max)) = (min.as_deref(), max.as_deref()) else {
+                            state.unsupported();
+                            return None;
+                        };
+                        let min = min.get(rng, state)?;
+                        let max = max.get(rng, state)?;
+                        if min >= max {
+                            min
+                        } else {
+                            let bound = max.wrapping_sub(min).wrapping_add(1);
+                            if bound <= 0 {
+                                state.unsupported();
+                                return None;
+                            }
+                            min.wrapping_add(rng.next_int_bounded(bound))
+                        }
+                    }
+                    "binomial" => {
+                        let (Some(n), Some(p)) = (n.as_deref(), *p) else {
+                            state.unsupported();
+                            return None;
+                        };
+                        let n = n.get(rng, state)?;
+                        let mut count = 0;
+                        for _ in 0..n {
+                            if rng.next_float() < p {
+                                count += 1;
+                            }
+                        }
+                        count
+                    }
+                    _ => {
+                        state.unsupported();
+                        return None;
+                    }
+                };
+                Some(value)
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum StringList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringList {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            StringList::One(value) => bare_name(value) == bare_name(name),
+            StringList::Many(values) => values.iter().any(|value| bare_name(value) == bare_name(name)),
+        }
+    }
+}
+
+fn bare_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,74 +241,472 @@ enum Condition {
         #[serde(default)] terms: Vec<Condition>,
         #[serde(default)] term: Option<Box<Condition>>,
         #[serde(default)] chance: Option<f32>,
+        #[serde(default)] looting_chance: Option<f32>,
+        #[serde(default)] unenchanted_chance: Option<f32>,
         #[serde(default)] chances: Vec<f32>,
         #[serde(default)] enchantment: Option<String>,
+        #[serde(default)] predicate: Option<JsonValue>,
+        #[serde(default)] blocks: Option<StringList>,
+        #[serde(default)] state: BTreeMap<String, String>,
+        #[serde(default)] properties: BTreeMap<String, String>,
+        #[serde(default)] property: Option<String>,
+        #[serde(default)] value: Option<JsonValue>,
+        #[serde(default)] entity: Option<String>,
+        #[serde(default, rename = "enchanted_chance")] enchanted_chance: Option<JsonValue>,
+        #[serde(default, rename = "offsetY")] offset_y: Option<i32>,
+        #[serde(flatten)] extra: JsonMap<String, JsonValue>,
     },
 }
 
 impl Condition {
-    fn matches(&self, ctx: &LootContext, rng: &mut crate::core::LegacyRandom) -> bool {
+    /// Returns `(matches, supported)`; an unknown condition never matches, even
+    /// when nested under `inverted`.
+    fn matches(&self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> (bool, bool) {
+        let result = self.matches_inner(ctx, rng, state);
+        if !result.1 {
+            state.unsupported();
+        }
+        result
+    }
+
+    fn matches_inner(&self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> (bool, bool) {
         match self {
-            Condition::Named(name) => {
-                if name.ends_with("can_silk_touch") {
-                    ctx.silk_touch
-                } else {
-                    // `minecraft:survives_explosion` is always true for digging.
-                    true
+            Condition::Named(name) => match name.rsplit('/').next().unwrap_or(name) {
+                "can_silk_touch" => (ctx.silk_touch, true),
+                "can_shear" => (ctx.can_shear, true),
+                _ => (false, false),
+            },
+            Condition::Typed { kind, terms, term, chance, looting_chance, unenchanted_chance,
+                chances, enchantment, predicate, blocks, state: block_state, properties,
+                property, value, entity, enchanted_chance, offset_y, extra } => {
+                if !extra.is_empty() {
+                    return (false, false);
                 }
-            }
-            Condition::Typed { kind, terms, term, chance, chances, enchantment } => {
-                let bare = kind.rsplit(':').next().unwrap_or(kind);
-                match bare {
-                    "all_of" => terms.iter().all(|c| c.matches(ctx, rng)),
-                    "any_of" => terms.iter().any(|c| c.matches(ctx, rng)),
-                    "inverted" => term.as_ref().map_or(false, |c| !c.matches(ctx, rng)),
-                    "survives_explosion" => true, // no EXPLOSION_RADIUS in block digging
-                    "random_chance" => rng.next_float() < chance.unwrap_or(0.0),
-                    "table_bonus" => {
-                        let level = if enchantment.as_deref().map_or(false, |e| e.ends_with("fortune")) {
-                            ctx.fortune
-                        } else { 0 };
-                        if chances.is_empty() { return false; }
-                        let idx = (level as usize).min(chances.len() - 1);
-                        rng.next_float() < chances[idx]
+                match kind.rsplit(':').next().unwrap_or(kind) {
+                    "all_of" => {
+                        for condition in terms {
+                            let (matched, supported) = condition.matches(ctx, rng, state);
+                            if !supported { return (false, false); }
+                            if !matched { return (false, true); }
+                        }
+                        (true, true)
                     }
-                    _ => true,
+                    "any_of" => {
+                        let mut complete = true;
+                        for condition in terms {
+                            let (matched, supported) = condition.matches(ctx, rng, state);
+                            if !supported { complete = false; }
+                            if matched { return (true, complete); }
+                        }
+                        (false, complete)
+                    }
+                    "inverted" => {
+                        let Some(term) = term else { return (false, false); };
+                        let (matched, supported) = term.matches(ctx, rng, state);
+                        if supported { (!matched, true) } else { (false, false) }
+                    }
+                    "survives_explosion" => {
+                        let matched = match ctx.explosion_radius {
+                            None => true,
+                            Some(radius) => rng.next_float() <= 1.0 / radius,
+                        };
+                        (matched, true)
+                    }
+                    "random_chance" => {
+                        let Some(chance) = chance.filter(|v| v.is_finite()) else { return (false, false); };
+                        (rng.next_float() < chance, true)
+                    }
+                    "random_chance_with_looting" => {
+                        if enchantment.as_deref().is_some_and(|e| bare_name(e) != "fortune") {
+                            return (false, false);
+                        }
+                        let chance = if let Some(looting_chance) = looting_chance {
+                            chance.map(|base| base + looting_chance * ctx.fortune as f32)
+                        } else if chances.is_empty() {
+                            None
+                        } else {
+                            Some(chances[(ctx.fortune as usize).min(chances.len() - 1)])
+                        };
+                        let Some(chance) = chance.filter(|v| v.is_finite()) else { return (false, false); };
+                        (rng.next_float() < chance, true)
+                    }
+                    "random_chance_with_enchanted_bonus" => {
+                        if enchantment.as_deref().is_some_and(|e| bare_name(e) != "fortune") {
+                            return (false, false);
+                        }
+                        if ctx.fortune <= 0 {
+                            let Some(chance) = unenchanted_chance.filter(|v| v.is_finite()) else { return (false, false); };
+                            (rng.next_float() < chance, true)
+                        } else {
+                            let Some(chance) = enchanted_chance.as_ref().and_then(|v| v.as_f64())
+                                .map(|v| v as f32).filter(|v| v.is_finite()) else { return (false, false); };
+                            (rng.next_float() < chance, true)
+                        }
+                    }
+                    "table_bonus" => {
+                        if enchantment.as_deref().is_none_or(|e| bare_name(e) != "fortune") || chances.is_empty() {
+                            return (false, false);
+                        }
+                        let chance = chances[(ctx.fortune as usize).min(chances.len() - 1)];
+                        if !chance.is_finite() { return (false, false); }
+                        (rng.next_float() < chance, true)
+                    }
+                    "location_check" => location_check(
+                        predicate.as_ref(),
+                        offset_y.unwrap_or(0),
+                        ctx,
+                    ),
+                    "match_tool" => match_tool(predicate.as_ref(), ctx),
+                    "has_property" => {
+                        if !properties.is_empty() {
+                            return (properties.iter().all(|(key, value)| {
+                                ctx.block_properties.iter().any(|(candidate, actual)| candidate == key && actual == value)
+                            }), true);
+                        }
+                        let (Some(property), Some(value)) = (property, value) else { return (false, true); };
+                        let Some(actual) = ctx.block_properties.iter().find(|(key, _)| key == property) else {
+                            return (false, true);
+                        };
+                        let expected = value.as_str().map(str::to_string).or_else(|| {
+                            value.as_bool().map(|v| v.to_string()).or_else(|| value.as_i64().map(|v| v.to_string()))
+                        });
+                        (expected.as_deref() == Some(actual.1), true)
+                    }
+                    "entity_properties" => {
+                        if extra.keys().any(|key| key != "type" && key != "entity" && key != "predicate")
+                            || entity.as_deref() != Some("this")
+                        {
+                            return (false, false);
+                        }
+                        let Some(predicate) = predicate else { return (false, false) };
+                        let Some(predicate) = predicate.as_object() else { return (false, false) };
+                        if !predicate.is_empty() {
+                            return (false, false);
+                        }
+                        (ctx.has_this_entity, true)
+                    }
+                    "match_block" => {
+                        if extra.keys().any(|key| key != "type" && key != "blocks" && key != "state") {
+                            return (false, false);
+                        }
+                        let Some(blocks) = blocks else { return (false, false); };
+                        let matched = ctx.block_name.is_some_and(|name| blocks.contains(name))
+                            && block_state.iter().all(|(key, value)| {
+                                ctx.block_properties.iter().any(|(candidate, actual)| candidate == key && actual == value)
+                            });
+                        (matched, true)
+                    }
+                    _ => (false, false),
                 }
             }
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+fn location_check(predicate: Option<&JsonValue>, offset_y: i32, ctx: &LootContext) -> (bool, bool) {
+    let Some(predicate) = predicate.as_ref().and_then(|value| value.as_object()) else {
+        return (false, false);
+    };
+    if predicate.len() != 1 {
+        return (false, false);
+    }
+    let Some(block) = predicate.get("block").and_then(JsonValue::as_object) else {
+        return (false, false);
+    };
+    if block.keys().any(|key| key != "blocks" && key != "state") {
+        return (false, false);
+    }
+    let Ok(blocks) = serde_json::from_value::<StringList>(
+        block.get("blocks").cloned().unwrap_or_else(|| JsonValue::Null),
+    ) else {
+        return (false, false);
+    };
+    let Ok(expected_state) = serde_json::from_value::<BTreeMap<String, String>>(
+        block.get("state").cloned().unwrap_or_else(|| JsonValue::Object(JsonMap::new())),
+    ) else {
+        return (false, false);
+    };
+    let current = ctx.block_name.map(|name| BlockProbe {
+        name,
+        properties: ctx.block_properties.clone(),
+    });
+    let probe = match offset_y {
+        0 => current.as_ref(),
+        1 => ctx.above.as_ref(),
+        -1 => ctx.below.as_ref(),
+        _ => return (false, false),
+    };
+    let Some(probe) = probe else { return (false, true) };
+    (
+        blocks.contains(probe.name)
+            && expected_state.iter().all(|(key, value)| {
+                probe.properties.iter().any(|(actual_key, actual)| actual_key == key && actual == value)
+            }),
+        true,
+    )
+}
+
+fn match_tool(predicate: Option<&JsonValue>, ctx: &LootContext) -> (bool, bool) {
+    if !ctx.tool_present {
+        return (false, true);
+    }
+    let Some(predicate) = predicate else { return (true, true); };
+    let Some(predicate) = predicate.as_object() else { return (false, false); };
+    if predicate.keys().any(|key| key != "enchantments" && key != "components" && key != "items") {
+        return (false, false);
+    }
+    let mut matched = true;
+    if let Some(items) = predicate.get("items") {
+        if let Some(tag) = items.as_str().and_then(|value| value.strip_prefix('#')) {
+            if tag != "minecraft:cluster_max_harvestables" {
+                return (false, false);
+            }
+            if !ctx.can_harvest {
+                return (false, true);
+            }
+        } else {
+            let Ok(items) = serde_json::from_value::<StringList>(items.clone()) else {
+                return (false, false);
+            };
+            matched &= ctx.tool_name.is_some_and(|name| items.contains(name));
+        }
+    }
+    if let Some(enchantments) = predicate.get("enchantments") {
+        let (value, supported) = match_enchantments(enchantments, ctx);
+        if !supported { return (false, false); }
+        matched &= value;
+    }
+    if let Some(components) = predicate.get("components") {
+        let Some(components) = components.as_object() else { return (false, false); };
+        if components.len() != 1 { return (false, false); }
+        let Some(enchantments) = components.get("minecraft:enchantments") else { return (false, false); };
+        let (value, supported) = match_enchantments(enchantments, ctx);
+        if !supported { return (false, false); }
+        matched &= value;
+    }
+    (matched, true)
+}
+
+fn match_enchantments(value: &JsonValue, ctx: &LootContext) -> (bool, bool) {
+    let Some(requirements) = value.as_array() else { return (false, false); };
+    for requirement in requirements {
+        let Some(requirement) = requirement.as_object() else { return (false, false); };
+        if requirement.keys().any(|key| key != "enchantments" && key != "levels") {
+            return (false, false);
+        }
+        let Some(enchantment) = requirement.get("enchantments").and_then(JsonValue::as_str) else {
+            return (false, false);
+        };
+        let level = match bare_name(enchantment) {
+            "fortune" => ctx.fortune,
+            "silk_touch" => i32::from(ctx.silk_touch),
+            _ => return (false, false),
+        };
+        if level <= 0 { return (false, true); }
+        let Some(levels) = requirement.get("levels").and_then(JsonValue::as_object) else { return (false, false); };
+        if levels.keys().any(|key| key != "min" && key != "max") { return (false, false); }
+        let min = match levels.get("min") { Some(v) => v.as_i64(), None => Some(i64::MIN) };
+        let max = match levels.get("max") { Some(v) => v.as_i64(), None => Some(i64::MAX) };
+        let (Some(min), Some(max)) = (min, max) else { return (false, false); };
+        if (level as i64) < min || (level as i64) > max { return (false, true); }
+    }
+    (!requirements.is_empty(), true)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct IntLimit {
+    min: Option<NumProvider>,
+    max: Option<NumProvider>,
+}
+
+#[derive(Debug, Clone)]
 enum Function {
-    Typed {
-        #[serde(rename = "type")] kind: String,
-        #[serde(default)] count: Option<NumProvider>,
-        #[serde(default)] functions: Vec<Function>,
-    },
+    Typed(TypedFunction),
     Array(Vec<Function>),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct TypedFunction {
+    #[serde(rename = "type")] kind: String,
+    #[serde(default)] condition: Option<Condition>,
+    #[serde(default)] count: Option<NumProvider>,
+    #[serde(default)] functions: Vec<Function>,
+    #[serde(default)] enchantment: Option<String>,
+    #[serde(default)] formula: Option<String>,
+    #[serde(default)] parameters: Option<JsonValue>,
+    #[serde(default)] limit: Option<IntLimit>,
+    #[serde(default)] add: Option<bool>,
+    #[serde(default)] source: Option<String>,
+    #[serde(default)] include: Vec<String>,
+    #[serde(default)] exclude: Vec<String>,
+    #[serde(default)] block: Option<String>,
+    #[serde(default)] properties: Vec<String>,
+    #[serde(flatten)] extra: JsonMap<String, JsonValue>,
+}
+
+impl<'de> Deserialize<'de> for Function {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = JsonValue::deserialize(deserializer)?;
+        if value.is_array() {
+            serde_json::from_value(value).map(Self::Array).map_err(serde::de::Error::custom)
+        } else {
+            serde_json::from_value(value).map(Self::Typed).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawItem {
+    name: String,
+    count: i32,
+}
+
+#[derive(Debug, Clone)]
+struct PendingItem {
+    name: String,
+    functions: Vec<Function>,
+    weight: i32,
+    quality: i32,
+}
+
+impl PendingItem {
+    fn effective_weight(&self, luck: i32) -> i32 {
+        ((self.weight as f32 + self.quality as f32 * luck as f32).floor() as i32).max(0)
+    }
+
+    fn apply(self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> RawItem {
+        let mut item = RawItem { name: self.name, count: 1 };
+        Function::apply_all(&self.functions, std::slice::from_mut(&mut item), ctx, rng, state);
+        item
+    }
+}
+
 impl Function {
-    fn apply(&self, count: u32, ctx: &LootContext, rng: &mut crate::core::LegacyRandom) -> u32 {
-        match self {
-            Function::Array(fs) => fs.iter().fold(count, |c, f| f.apply(c, ctx, rng)),
-            Function::Typed { kind, count: provider, functions } => {
-                let bare = kind.rsplit(':').next().unwrap_or(kind);
-                match bare {
-                    "sequence" => functions.iter().fold(count, |c, f| f.apply(c, ctx, rng)),
-                    "set_count" | "apply_bonus" => {
-                        let base = provider.as_ref().map_or(count as i32, |p| p.get());
-                        let bonus = if bare == "apply_bonus" && ctx.fortune > 0 {
-                            // ore_drops: bonus = floor((fortune + 1) / 2) via nextInt(fortune+1)
-                            rng.next_int_bounded(ctx.fortune + 1) / 2
-                        } else { 0 };
-                        (base.max(0) + bonus) as u32
-                    }
-                    _ => count, // explosion_decay etc. are no-ops without explosion radius
+    fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
+        for function in functions {
+            for item in items.iter_mut() {
+                item.count = function.apply(item.count, ctx, rng, state);
+            }
+        }
+    }
+
+    fn apply(&self, count: i32, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> i32 {
+        if let Function::Array(functions) = self {
+            let mut item = RawItem { name: String::new(), count };
+            Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
+            return item.count;
+        }
+        let Function::Typed(TypedFunction { kind, condition, count: provider, functions, enchantment,
+            formula, parameters, limit, add, source, include, exclude, block, properties, extra }) = self else {
+            unreachable!()
+        };
+        if !extra.is_empty() {
+            state.unsupported();
+            return count;
+        }
+        if let Some(condition) = condition {
+            let (matched, supported) = condition.matches(ctx, rng, state);
+            if !supported || !matched { return count; }
+        }
+        match kind.rsplit(':').next().unwrap_or(kind) {
+            "copy_components" => {
+                if source.as_deref() != Some("block_entity") || (!include.is_empty() && !exclude.is_empty()) {
+                    state.unsupported();
                 }
+                count
+            }
+            "copy_state" => {
+                if block.is_none() || properties.is_empty() {
+                    state.unsupported();
+                }
+                count
+            }
+            "sequence" => {
+                let mut item = RawItem { name: String::new(), count };
+                Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
+                item.count
+            }
+            "set_count" => {
+                let Some(provider) = provider else { state.unsupported(); return count; };
+                let Some(value) = provider.get(rng, state) else { return count; };
+                (if add.unwrap_or(false) { count.wrapping_add(value) } else { value }).max(0)
+            }
+            "apply_bonus" => {
+                if enchantment.as_deref().is_none_or(|e| bare_name(e) != "fortune") {
+                    state.unsupported();
+                    return count;
+                }
+                let Some(formula) = formula else { state.unsupported(); return count; };
+                match bare_name(formula) {
+                    "ore_drops" => {
+                        if parameters.as_ref().is_some_and(|p| p.as_object().is_some_and(|p| !p.is_empty())) {
+                            state.unsupported();
+                            return count;
+                        }
+                        if ctx.fortune > 0 {
+                            count.wrapping_mul(rng.next_int_bounded(ctx.fortune + 2).max(1))
+                        } else {
+                            count
+                        }
+                    }
+                    "uniform_bonus_count" => {
+                        let Some(multiplier) = parameters.as_ref().and_then(|p| p.get("bonusMultiplier"))
+                            .and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+                            state.unsupported();
+                            return count;
+                        };
+                        count.wrapping_add(rng.next_int_bounded(multiplier.wrapping_mul(ctx.fortune).wrapping_add(1)))
+                    }
+                    "binomial_with_bonus_count" => {
+                        let Some(parameters) = parameters.as_ref().and_then(JsonValue::as_object) else {
+                            state.unsupported();
+                            return count;
+                        };
+                        if parameters.len() != 2 { state.unsupported(); return count; }
+                        let Some(extra) = parameters.get("extra").and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+                            state.unsupported(); return count;
+                        };
+                        let Some(probability) = parameters.get("probability").and_then(JsonValue::as_f64).map(|v| v as f32)
+                            .filter(|v| v.is_finite()) else { state.unsupported(); return count; };
+                        let mut count = count;
+                        for _ in 0..ctx.fortune.wrapping_add(extra) {
+                            if rng.next_float() < probability { count = count.wrapping_add(1); }
+                        }
+                        count
+                    }
+                    _ => {
+                        state.unsupported();
+                        count
+                    }
+                }
+            }
+            "explosion_decay" => {
+                let Some(radius) = ctx.explosion_radius else { return count; };
+                let chance = 1.0 / radius;
+                let mut remaining = 0;
+                for _ in 0..count {
+                    if rng.next_float() <= chance { remaining += 1; }
+                }
+                remaining
+            }
+            "limit_count" => {
+                let Some(limit) = limit else { state.unsupported(); return count; };
+                let min = match &limit.min {
+                    Some(provider) => provider.get(rng, state),
+                    None => Some(i32::MIN),
+                };
+                let max = match &limit.max {
+                    Some(provider) => provider.get(rng, state),
+                    None => Some(i32::MAX),
+                };
+                match (min, max) {
+                    (Some(min), Some(max)) => count.max(min).min(max),
+                    _ => count,
+                }
+            }
+            _ => {
+                state.unsupported();
+                count
             }
         }
     }
@@ -183,82 +719,190 @@ struct Entry {
     #[serde(default)] children: Vec<Entry>,
     #[serde(default)] condition: Option<Condition>,
     #[serde(default)] modifier: Option<Function>,
-    #[serde(default)] weight: i32,
+    #[serde(default = "default_weight")] weight: i32,
     #[serde(default)] quality: i32,
+    #[serde(flatten)] extra: JsonMap<String, JsonValue>,
+}
+
+fn default_weight() -> i32 {
+    1
 }
 
 impl Entry {
-    fn emit(&self, out: &mut Vec<(String, u32)>, ctx: &LootContext, rng: &mut crate::core::LegacyRandom) {
-        let bare = self.kind.rsplit(':').next().unwrap_or(&self.kind);
-        match bare {
-            "item" => {
-                if let Some(name) = &self.name {
-                    let bare_name = name.rsplit(':').next().unwrap_or(name).to_string();
-                    let mut count = 1u32;
-                    if let Some(f) = &self.modifier { count = f.apply(count, ctx, rng); }
-                    out.push((bare_name, count));
-                }
-            }
-            "alternatives" | "sequence" | "group" => {
-                for child in &self.children {
-                    if child.condition.as_ref().map_or(true, |c| c.matches(ctx, rng)) {
-                        child.emit(out, ctx, rng);
-                        if bare == "alternatives" { break; }
-                    }
-                }
-            }
-            _ => {}
+    fn expand(&self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> (bool, Vec<PendingItem>) {
+        if !self.extra.is_empty() {
+            state.unsupported();
         }
+        if let Some(condition) = &self.condition {
+            let (matched, _) = condition.matches(ctx, rng, state);
+            if !matched { return (false, Vec::new()); }
+        }
+        let (expanded, mut items) = self.expand_raw(ctx, rng, state);
+        if expanded {
+            if let Some(modifier) = self.modifier.clone() {
+                for item in &mut items {
+                    item.functions.push(modifier.clone());
+                }
+            }
+        }
+        (expanded, items)
     }
 
-    fn effective_weight(&self, luck: i32) -> i32 {
-        let w = if self.weight == 0 { 1 } else { self.weight };
-        (w + self.quality * luck).max(0)
+    fn expand_raw(&self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> (bool, Vec<PendingItem>) {
+        match self.kind.rsplit(':').next().unwrap_or(&self.kind) {
+            "item" => {
+                let Some(name) = &self.name else {
+                    state.unsupported();
+                    return (false, Vec::new());
+                };
+                (true, vec![PendingItem {
+                    name: bare_name(name).to_string(),
+                    functions: Vec::new(),
+                    weight: self.weight,
+                    quality: self.quality,
+                }])
+            }
+            "empty" => (true, Vec::new()),
+            "alternatives" => {
+                for child in &self.children {
+                    let (expanded, items) = child.expand(ctx, rng, state);
+                    if expanded { return (true, items); }
+                }
+                (false, Vec::new())
+            }
+            "sequence" => {
+                let mut items = Vec::new();
+                for child in &self.children {
+                    let (expanded, child_items) = child.expand(ctx, rng, state);
+                    if !expanded { return (false, Vec::new()); }
+                    items.extend(child_items);
+                }
+                (true, items)
+            }
+            "group" => {
+                let mut items = Vec::new();
+                for child in &self.children {
+                    let (_, child_items) = child.expand(ctx, rng, state);
+                    items.extend(child_items);
+                }
+                (true, items)
+            }
+            _ => {
+                state.unsupported();
+                (false, Vec::new())
+            }
+        }
     }
+}
+
+fn select_weighted(entries: &[&Entry], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState)
+    -> Vec<PendingItem>
+{
+    let mut candidates = Vec::new();
+    let mut total = 0i32;
+    for entry in entries {
+        let (_, items) = entry.expand(ctx, rng, state);
+        for item in items {
+            let weight = item.effective_weight(ctx.luck);
+            if weight > 0 {
+                total = total.saturating_add(weight);
+                candidates.push((weight, item));
+            }
+        }
+    }
+    if candidates.is_empty() { return Vec::new(); }
+    if candidates.len() == 1 {
+        return vec![candidates.pop().expect("one candidate").1];
+    }
+    let mut pick = rng.next_int_bounded(total);
+    for (weight, item) in candidates {
+        pick -= weight;
+        if pick < 0 { return vec![item]; }
+    }
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct Pool {
-    entries: Vec<Entry>,
+    #[serde(default)] entries: Vec<Entry>,
     #[serde(default)] condition: Option<Condition>,
+    #[serde(default)] modifier: Option<Function>,
     rolls: NumProvider,
+    #[serde(flatten)] extra: JsonMap<String, JsonValue>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct Table {
+    #[serde(rename = "type", default = "block_table_type")] kind: String,
     #[serde(default)] pools: Vec<Pool>,
+    #[serde(default)] modifier: Option<Function>,
+    #[serde(default)] random_sequence: Option<String>,
+    #[serde(flatten)] extra: JsonMap<String, JsonValue>,
 }
 
-/// Evaluate a pinned loot-table JSON with the given context, following the
-/// native pool/entry/weight flow (`LootTable.java:90-134`, `LootPool.java:59-100`).
-pub fn evaluate(json: &str, ctx: &LootContext) -> Vec<(String, u32)> {
+fn block_table_type() -> String {
+    "minecraft:block".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LootEvaluation {
+    pub drops: Vec<(String, u32)>,
+    /// False when a table used a structure outside the evaluator's supported
+    /// subset. Callers must not treat those drops as a complete native result.
+    pub complete: bool,
+}
+
+pub fn evaluate_with_random_status(json: &str, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized)) -> LootEvaluation {
     let table: Table = match serde_json::from_str(json) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
+        Ok(table) => table,
+        Err(_) => return LootEvaluation::default(),
     };
-    let mut rng = crate::core::LegacyRandom::new(ctx.seed);
-    let mut out = Vec::new();
+    let mut state = EvalState::new();
+    if table.kind != "minecraft:block" || !table.extra.is_empty() {
+        state.unsupported();
+    }
+    let mut items = Vec::new();
     for pool in &table.pools {
-        if pool.condition.as_ref().map_or(false, |c| !c.matches(ctx, &mut rng)) { continue; }
-        let rolls = pool.rolls.get().max(0) as usize;
+        if !pool.extra.is_empty() {
+            state.unsupported();
+        }
+        if let Some(condition) = &pool.condition {
+            let (matched, _) = condition.matches(ctx, rng, &mut state);
+            if !matched { continue; }
+        }
+        let Some(rolls) = pool.rolls.get(rng, &mut state).map(|v| v.max(0) as usize) else { continue; };
         for _ in 0..rolls {
-            let candidates: Vec<&Entry> = pool.entries.iter()
-                .filter(|e| e.condition.as_ref().map_or(true, |c| c.matches(ctx, &mut rng)))
-                .collect();
-            let total: i32 = candidates.iter().map(|e| e.effective_weight(ctx.luck)).sum();
-            if total <= 0 || candidates.is_empty() { continue; }
-            if candidates.len() == 1 {
-                candidates[0].emit(&mut out, ctx, &mut rng);
-            } else {
-                let mut pick = rng.next_int_bounded(total);
-                for entry in &candidates {
-                    pick -= entry.effective_weight(ctx.luck);
-                    if pick < 0 { entry.emit(&mut out, ctx, &mut rng); break; }
+            let entries = pool.entries.iter().collect::<Vec<_>>();
+            for mut pending in select_weighted(&entries, ctx, rng, &mut state) {
+                if let Some(modifier) = pool.modifier.clone() {
+                    pending.functions.push(modifier);
                 }
+                items.push(pending.apply(ctx, rng, &mut state));
             }
         }
     }
-    out
+    if let Some(modifier) = &table.modifier {
+        for item in &mut items {
+            item.count = modifier.apply(item.count, ctx, rng, &mut state);
+        }
+    }
+    let drops = items.into_iter().map(|item| (item.name, item.count.max(0) as u32)).collect();
+    LootEvaluation { drops, complete: state.complete }
+}
+
+pub fn table_random_sequence(json: &str) -> Option<String> {
+    let table: Table = serde_json::from_str(json).ok()?;
+    table.random_sequence
+}
+
+/// Evaluate with the caller's live random source.
+pub fn evaluate_with_random(json: &str, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized)) -> Vec<(String, u32)> {
+    evaluate_with_random_status(json, ctx, rng).drops
+}
+
+/// Deterministic test wrapper; production must use `evaluate_with_random`.
+pub fn evaluate(json: &str, ctx: &LootContext) -> Vec<(String, u32)> {
+    evaluate_with_random(json, ctx, &mut crate::core::LegacyRandom::new(ctx.seed))
 }
 
 #[cfg(test)]
@@ -266,6 +910,38 @@ mod tests {
     use super::*;
     use crate::blocks::BlockRegistry;
     use crate::entity_types::EntityRegistry;
+
+    #[derive(Default)]
+    struct ScriptedRandom {
+        floats: VecDeque<f32>,
+        ints: VecDeque<i32>,
+        bounds: Vec<i32>,
+        float_calls: usize,
+    }
+
+    impl LootRandom for ScriptedRandom {
+        fn next_float(&mut self) -> f32 {
+            self.float_calls += 1;
+            self.floats.pop_front().unwrap_or(0.0)
+        }
+
+        fn next_int_bounded(&mut self, bound: i32) -> i32 {
+            self.bounds.push(bound);
+            self.ints.pop_front().unwrap_or(0)
+        }
+
+        fn next_double(&mut self) -> f64 {
+            panic!("loot evaluation must not request next_double")
+        }
+    }
+
+    fn table(entry: &str) -> String {
+        format!(r#"{{"pools":[{{"rolls":1,"entries":[{entry}]}}]}}"#)
+    }
+
+    fn item(name: &str) -> String {
+        format!(r#"{{"type":"minecraft:item","name":"minecraft:{name}"}}"#)
+    }
 
     #[test]
     fn builtin_set_size() {
@@ -293,15 +969,12 @@ mod tests {
 
     #[test]
     fn evaluate_pinned_block_tables_matches_native_drop_semantics() {
-        let ctx = |silk, fortune| LootContext { seed: 42, luck: 0, silk_touch: silk, fortune };
-        // stone: silk -> stone, otherwise cobblestone.
+        let ctx = |silk, fortune| LootContext { seed: 42, luck: 0, silk_touch: silk, fortune, ..Default::default() };
         let stone = crate::loot_tables_data::table_for("stone").unwrap();
         assert_eq!(evaluate(stone, &ctx(true, 0)), vec![("stone".to_string(), 1)]);
         assert_eq!(evaluate(stone, &ctx(false, 0)), vec![("cobblestone".to_string(), 1)]);
-        // grass_block -> dirt without silk.
         let grass = crate::loot_tables_data::table_for("grass_block").unwrap();
         assert_eq!(evaluate(grass, &ctx(false, 0)), vec![("dirt".to_string(), 1)]);
-        // dirt / oak_log always drop themselves.
         for name in ["dirt", "sand", "oak_log", "cobblestone", "cobbled_deepslate"] {
             let table = crate::loot_tables_data::table_for(name).unwrap();
             assert_eq!(evaluate(table, &ctx(false, 0)), vec![(name.to_string(), 1)], "{name}");
@@ -311,24 +984,403 @@ mod tests {
     #[test]
     fn evaluate_fortune_bonus_on_ore_uses_the_context_tool_level() {
         let coal = crate::loot_tables_data::table_for("coal_ore").unwrap();
-        let base = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: false, fortune: 0 });
+        let base = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: false, fortune: 0, ..Default::default() });
         assert_eq!(base, vec![("coal".to_string(), 1)]);
-        let lucky = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: false, fortune: 3 });
+        let lucky = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: false, fortune: 3, ..Default::default() });
         assert!(lucky.iter().any(|(item, count)| item == "coal" && *count >= 1),
             "fortune increases or preserves the coal count: {lucky:?}");
-        let silk = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: true, fortune: 0 });
+        let silk = evaluate(coal, &LootContext { seed: 7, luck: 0, silk_touch: true, fortune: 0, ..Default::default() });
         assert_eq!(silk, vec![("coal_ore".to_string(), 1)]);
     }
 
     #[test]
+    fn pinned_block_tables_evaluate_without_unsupported_paths_in_common_contexts() {
+        let contexts = [
+            LootContext { seed: 42, tool_present: true, tool_name: Some("wooden_pickaxe"), can_harvest: true, has_this_entity: true, ..Default::default() },
+            LootContext { seed: 42, silk_touch: true, tool_present: true, tool_name: Some("diamond_pickaxe"), can_harvest: true, has_this_entity: true, ..Default::default() },
+            LootContext { seed: 42, fortune: 3, tool_present: true, tool_name: Some("diamond_pickaxe"), can_harvest: true, has_this_entity: true, ..Default::default() },
+        ];
+        let mut unsupported = Vec::new();
+        for (name, _) in crate::loot_tables_data::BLOCK_LOOT_JSON {
+            let Some(json) = crate::loot_tables_data::table_for(name) else { continue };
+            for ctx in &contexts {
+                let result = evaluate_with_random_status(json, ctx, &mut crate::core::LegacyRandom::new(ctx.seed));
+                if !result.complete {
+                    unsupported.push(format!("{name} (silk={}, fortune={})", ctx.silk_touch, ctx.fortune));
+                }
+            }
+        }
+        assert!(unsupported.is_empty(), "unsupported native block loot paths: {}", unsupported.join(", "));
+    }
+
+    #[test]
     fn block_drop_tables_exist_in_builtins_or_jar() {
-        // Every built-in chest/gameplay location is a valid datapack path;
-        // cross-check the blocks/ convention against the block registry:
         let blocks = BlockRegistry::builtin();
         assert_eq!(block_loot_table("oak_log"), "minecraft:blocks/oak_log");
-        assert!(blocks.by_id(0).is_some()); // registry alive
+        assert!(blocks.by_id(0).is_some());
         let entities = EntityRegistry::builtin();
         assert_eq!(entity_loot_table("skeleton"), "minecraft:entities/skeleton");
-        assert!(entities.by_id(118).is_some()); // skeleton = 118
+        assert!(entities.by_id(118).is_some());
+    }
+
+    #[test]
+    fn real_xoroshiro_consumption_matches_native_long_stream() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":[{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":0,"max":3}}]}"#);
+        let mut rng = crate::core::Xoroshiro128PlusPlus::new(42);
+        let parsed = serde_json::from_str::<Table>(&json);
+        assert!(parsed.is_ok(), "uniform modifier decode failed: {:?}", parsed.err());
+        let initial = rng.state();
+        let drops = evaluate_with_random(&json, &LootContext::default(), &mut rng);
+        assert_ne!(rng.state(), initial, "uniform modifier must advance the supplied random source");
+        let mut expected = crate::core::Xoroshiro128PlusPlus::new(42);
+        let after_evaluation = rng.state();
+        let first = expected.next_long() as u64;
+        assert_eq!(first, 13_750_795_694_971_935_007u64);
+        assert_eq!(after_evaluation, expected.state(), "evaluation must consume exactly one long");
+        let second = expected.next_long() as u64;
+        assert_eq!(second, 7_341_713_790_291_473_579u64);
+        assert_eq!(drops, vec![("stone".to_string(), ((first as u32 as u64 * 4) >> 32) as u32)]);
+        assert_eq!(rng.next_long() as u64, second);
+        assert_eq!(expected.next_long() as u64, 10_904_010_558_988_233_405u64);
+    }
+
+    #[test]
+    fn deterministic_wrapper_uses_the_supplied_legacy_seed() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:binomial","n":4,"p":0.5}}}"#);
+        let ctx = LootContext { seed: 99, ..Default::default() };
+        let expected = evaluate_with_random(&json, &ctx, &mut crate::core::LegacyRandom::new(99));
+        assert_eq!(evaluate(&json, &ctx), expected);
+        assert_eq!(expected[0].1, 2);
+    }
+
+    #[test]
+    fn uniform_is_inclusive_and_equal_bounds_do_not_consume_randomness() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":-2,"max":2}}}"#);
+        let mut rng = ScriptedRandom { ints: VecDeque::from([2]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 0)]);
+        assert_eq!(rng.bounds, vec![5]);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":3,"max":3}}}"#);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 3)]);
+        assert!(rng.bounds.is_empty());
+    }
+
+    #[test]
+    fn binomial_samples_one_float_per_trial() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:melon","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:binomial","n":3,"p":0.5}}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.1, 0.9, 0.2]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("melon".to_string(), 2)]);
+        assert_eq!(rng.float_calls, 3);
+    }
+
+    #[test]
+    fn ore_drops_multiplies_the_count_by_next_int_fortune_plus_two() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:coal","modifier":[{"type":"minecraft:set_count","count":4},{"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune","formula":"minecraft:ore_drops"}]}"#);
+        let mut rng = ScriptedRandom { ints: VecDeque::from([0]), ..Default::default() };
+        let ctx = LootContext { fortune: 3, ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("coal".to_string(), 4)]);
+        assert_eq!(rng.bounds, vec![5]);
+        let mut rng = ScriptedRandom { ints: VecDeque::from([4]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("coal".to_string(), 16)]);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("coal".to_string(), 4)]);
+        assert!(rng.bounds.is_empty());
+    }
+
+    #[test]
+    fn uniform_bonus_count_consumes_a_bounded_draw_even_without_fortune() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:berries","modifier":[{"type":"minecraft:set_count","count":2},{"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune","formula":"minecraft:uniform_bonus_count","parameters":{"bonusMultiplier":3}}]}"#);
+        let mut rng = ScriptedRandom { ints: VecDeque::from([5]), ..Default::default() };
+        let ctx = LootContext { fortune: 2, ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("berries".to_string(), 7)]);
+        assert_eq!(rng.bounds, vec![7]);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("berries".to_string(), 2)]);
+        assert_eq!(rng.bounds, vec![1]);
+    }
+
+    #[test]
+    fn gravel_table_bonus_uses_fortune_index_and_fallback() {
+        let gravel = crate::loot_tables_data::table_for("gravel").unwrap();
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.5]), ..Default::default() };
+        let ctx = LootContext { fortune: 3, ..Default::default() };
+        assert_eq!(evaluate_with_random(gravel, &ctx, &mut rng), vec![("flint".to_string(), 1)]);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.5]), ..Default::default() };
+        let ctx = LootContext::default();
+        assert_eq!(evaluate_with_random(gravel, &ctx, &mut rng), vec![("gravel".to_string(), 1)]);
+        let mut rng = ScriptedRandom::default();
+        let ctx = LootContext { silk_touch: true, tool_present: true, ..Default::default() };
+        assert_eq!(evaluate_with_random(gravel, &ctx, &mut rng), vec![("gravel".to_string(), 1)]);
+        assert_eq!(rng.float_calls, 0);
+    }
+
+    #[test]
+    fn group_draws_independently_for_each_pool_roll() {
+        let json = r#"{"pools":[{"rolls":2,"entries":[{"type":"minecraft:group","children":[{"type":"minecraft:item","name":"minecraft:a","weight":1},{"type":"minecraft:item","name":"minecraft:b","weight":1}]}]}]}"#;
+        let mut rng = ScriptedRandom { ints: VecDeque::from([0, 1]), ..Default::default() };
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+        assert_eq!(rng.bounds, vec![2, 2]);
+    }
+
+    #[test]
+    fn zero_weight_is_disabled_and_single_candidate_consumes_no_draw() {
+        let json = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:disabled","weight":0},{"type":"minecraft:item","name":"minecraft:enabled"}]}]}"#;
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("enabled".to_string(), 1)]);
+        assert!(rng.bounds.is_empty());
+
+        let json = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:alternatives","children":[{"type":"minecraft:item","name":"minecraft:disabled","weight":0},{"type":"minecraft:item","name":"minecraft:unreachable"}]},{"type":"minecraft:item","name":"minecraft:enabled"}]}]}"#;
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("enabled".to_string(), 1)]);
+        assert!(rng.bounds.is_empty());
+    }
+
+    #[test]
+    fn composite_modifiers_run_after_descendant_modifiers() {
+        let json = table(r#"{"type":"minecraft:alternatives","modifier":[{"type":"minecraft:set_count","count":10,"add":true}],"children":[{"type":"minecraft:item","name":"minecraft:stone","modifier":[{"type":"minecraft:set_count","count":2},{"type":"minecraft:set_count","count":3,"add":true}]}]}"#);
+        let parsed = serde_json::from_str::<Table>(&json);
+        assert!(parsed.is_ok(), "composite modifier decode failed: {:?}", parsed.err());
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 15)]);
+    }
+
+    #[test]
+    fn group_expands_every_leaf_before_the_pool_selects() {
+        let json = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:group","weight":100,"children":[{"type":"minecraft:item","name":"minecraft:a","weight":1},{"type":"minecraft:item","name":"minecraft:b","weight":9}]},{"type":"minecraft:item","name":"minecraft:c","weight":1}]}]}"#;
+        let mut rng = ScriptedRandom { ints: VecDeque::from([9]), ..Default::default() };
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("b".to_string(), 1)]);
+        assert_eq!(rng.bounds, vec![11]);
+    }
+
+    #[test]
+    fn alternatives_choose_the_first_success_regardless_of_child_weights() {
+        let json = table(r#"{"type":"minecraft:alternatives","children":[{"type":"minecraft:item","name":"minecraft:first","weight":0},{"type":"minecraft:item","name":"minecraft:second","weight":100}]}"#);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), Vec::new());
+        assert!(rng.bounds.is_empty());
+    }
+
+    #[test]
+    fn native_item_modifiers_run_only_after_weighted_selection() {
+        let json = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:a","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":0,"max":4}}},{"type":"minecraft:item","name":"minecraft:b","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":0,"max":4}}}]}]}"#;
+        let mut rng = ScriptedRandom { ints: VecDeque::from([1, 0]), ..Default::default() };
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("b".to_string(), 0)]);
+        assert_eq!(rng.bounds, vec![2, 5]);
+    }
+
+    #[test]
+    fn alternatives_and_sequence_consume_conditions_in_order() {
+        let json = table(r#"{"type":"minecraft:alternatives","children":[{"type":"minecraft:item","name":"minecraft:a","condition":{"type":"minecraft:random_chance","chance":0.5}},{"type":"minecraft:item","name":"minecraft:b","condition":{"type":"minecraft:random_chance","chance":0.5}},{"type":"minecraft:item","name":"minecraft:c","condition":{"type":"minecraft:random_chance","chance":0.5}}]}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.8, 0.2]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("b".to_string(), 1)]);
+        assert_eq!(rng.float_calls, 2);
+        let json = table(r#"{"type":"minecraft:sequence","children":[{"type":"minecraft:item","name":"minecraft:a","condition":{"type":"minecraft:random_chance","chance":0.5}},{"type":"minecraft:item","name":"minecraft:b","condition":{"type":"minecraft:random_chance","chance":0.5}}]}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.8]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), Vec::new());
+        assert_eq!(rng.float_calls, 1);
+    }
+
+    #[test]
+    fn empty_entry_is_a_successful_empty_alternative() {
+        let json = table(r#"{"type":"minecraft:alternatives","children":[{"type":"minecraft:empty"},{"type":"minecraft:item","name":"minecraft:unreachable"}]}"#);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), Vec::new());
+    }
+
+    #[test]
+    fn explosion_decay_rolls_once_per_item_and_survival_uses_inverse_radius() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":[{"type":"minecraft:set_count","count":3},{"type":"minecraft:explosion_decay"}]}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.5, 0.6, 0.2]), ..Default::default() };
+        let ctx = LootContext { explosion_radius: Some(2.0), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("stone".to_string(), 2)]);
+        assert_eq!(rng.float_calls, 3);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 3)]);
+        assert_eq!(rng.float_calls, 0);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","condition":{"type":"minecraft:survives_explosion"}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.5]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("stone".to_string(), 1)]);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.51]), ..Default::default() };
+        assert!(evaluate_with_random(&json, &ctx, &mut rng).is_empty());
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.49]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("stone".to_string(), 1)]);
+    }
+
+    #[test]
+    fn limit_count_clamps_after_negative_random_counts() {
+        let json = crate::loot_tables_data::table_for("brown_mushroom_block").unwrap();
+        let mut rng = ScriptedRandom { ints: VecDeque::from([0]), ..Default::default() };
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("brown_mushroom".to_string(), 0)]);
+        assert_eq!(rng.bounds, vec![9]);
+    }
+
+    #[test]
+    fn match_tool_supports_only_explicit_enchantment_requirements() {
+        let fortune = table(r#"{"type":"minecraft:item","name":"minecraft:ore","condition":{"type":"minecraft:match_tool","predicate":{"enchantments":[{"enchantments":"minecraft:fortune","levels":{"min":2}}]}}}"#);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&fortune, &LootContext { fortune: 1, tool_present: true, ..Default::default() }, &mut rng), Vec::new());
+        assert_eq!(evaluate_with_random(&fortune, &LootContext { fortune: 2, tool_present: true, ..Default::default() }, &mut rng), vec![("ore".to_string(), 1)]);
+        let silk = table(r#"{"type":"minecraft:item","name":"minecraft:stone","condition":{"type":"minecraft:match_tool","predicate":{"components":{"minecraft:enchantments":[{"enchantments":"minecraft:silk_touch","levels":{"min":1}}]}}}}"#);
+        assert_eq!(evaluate_with_random(&silk, &LootContext { silk_touch: true, tool_present: true, ..Default::default() }, &mut rng), vec![("stone".to_string(), 1)]);
+        assert_eq!(evaluate_with_random(&silk, &LootContext::default(), &mut rng), Vec::new());
+    }
+
+    #[test]
+    fn block_properties_support_has_property_and_match_block() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:wheat","condition":{"type":"minecraft:has_property","property":"age","value":"7"}}"#);
+        let mut rng = ScriptedRandom::default();
+        let ctx = LootContext { block_name: Some("minecraft:wheat"), block_properties: vec![("age", "7")], ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("wheat".to_string(), 1)]);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:wheat","condition":{"type":"minecraft:match_block","blocks":"minecraft:wheat","state":{"age":"7"}}}"#);
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("wheat".to_string(), 1)]);
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), Vec::new());
+    }
+
+    #[test]
+    fn entity_properties_empty_this_predicate_uses_the_loot_context() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:snow","condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{}}}"#);
+        let absent = evaluate_with_random_status(&json, &LootContext::default(), &mut ScriptedRandom::default());
+        assert!(absent.drops.is_empty());
+        assert!(absent.complete);
+        let present = LootContext { has_this_entity: true, ..Default::default() };
+        let result = evaluate_with_random_status(&json, &present, &mut ScriptedRandom::default());
+        assert_eq!(result.drops, vec![("snow".to_string(), 1)]);
+        assert!(result.complete);
+    }
+
+    #[test]
+    fn unknown_entity_properties_predicates_fail_closed() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:snow","condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:slime"}}}"#);
+        let ctx = LootContext { has_this_entity: true, ..Default::default() };
+        let result = evaluate_with_random_status(&json, &ctx, &mut ScriptedRandom::default());
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+    }
+
+    #[test]
+    fn random_chance_with_looting_uses_the_fortune_indexed_chance() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:drop","condition":{"type":"minecraft:random_chance_with_looting","chances":[0.1,0.5,1.0]}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.75]), ..Default::default() };
+        let ctx = LootContext { fortune: 2, ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("drop".to_string(), 1)]);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.75]), ..Default::default() };
+        assert!(evaluate_with_random(&json, &LootContext::default(), &mut rng).is_empty());
+    }
+
+    #[test]
+    fn pool_rolls_use_the_random_number_provider() {
+        let json = r#"{"pools":[{"rolls":{"type":"minecraft:uniform","min":1,"max":3},"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#;
+        let mut rng = ScriptedRandom { ints: VecDeque::from([2]), ..Default::default() };
+        assert_eq!(evaluate_with_random(json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 1), ("stone".to_string(), 1), ("stone".to_string(), 1)]);
+        assert_eq!(rng.bounds, vec![3]);
+    }
+
+    #[test]
+    fn function_sequences_and_conditions_apply_in_order() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:sequence","functions":[{"type":"minecraft:set_count","count":2},{"type":"minecraft:set_count","count":{"type":"minecraft:binomial","n":2,"p":1.0},"add":true,"condition":{"type":"minecraft:survives_explosion"}}]}}"#);
+        let mut rng = ScriptedRandom::default();
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 4)]);
+        assert_eq!(rng.float_calls, 2);
+    }
+
+    #[test]
+    fn binomial_bonus_adds_one_success_per_fortune_round() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:beetroot","modifier":{"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune","formula":"minecraft:binomial_with_bonus_count","parameters":{"extra":3,"probability":0.5}}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.1, 0.9, 0.2, 0.8, 0.3]), ..Default::default() };
+        let ctx = LootContext { fortune: 2, ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("beetroot".to_string(), 4)]);
+        assert_eq!(rng.float_calls, 5);
+    }
+
+    #[test]
+    fn composite_conditions_short_circuit_in_native_order() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","condition":{"type":"minecraft:all_of","terms":[{"type":"minecraft:inverted","term":"minecraft:tool/can_silk_touch"},{"type":"minecraft:any_of","terms":[{"type":"minecraft:random_chance","chance":0.5},"minecraft:tool/can_silk_touch"]}]}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.2]), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 1)]);
+        assert_eq!(rng.float_calls, 1);
+        let mut rng = ScriptedRandom::default();
+        assert!(evaluate_with_random(&json, &LootContext { silk_touch: true, ..Default::default() }, &mut rng).is_empty());
+        assert_eq!(rng.float_calls, 0);
+    }
+
+    #[test]
+    fn unknown_conditions_and_entries_fail_closed() {
+        let mut rng = ScriptedRandom::default();
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:bad","condition":{"type":"minecraft:unknown"}}"#);
+        let result = evaluate_with_random_status(&json, &LootContext::default(), &mut rng);
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:bad","condition":{"type":"minecraft:inverted","term":{"type":"minecraft:unknown"}}}"#);
+        let result = evaluate_with_random_status(&json, &LootContext::default(), &mut rng);
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:partial","condition":{"type":"minecraft:any_of","terms":[{"type":"minecraft:unknown"},"minecraft:tool/can_silk_touch"]}}"#);
+        let result = evaluate_with_random_status(&json, &LootContext { silk_touch: true, ..Default::default() }, &mut rng);
+        assert_eq!(result.drops, vec![("partial".to_string(), 1)]);
+        assert!(!result.complete);
+        let json = table(r#"{"type":"minecraft:unknown","name":"minecraft:bad"}"#);
+        let result = evaluate_with_random_status(&json, &LootContext::default(), &mut rng);
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+        let result = evaluate_with_random_status("not json", &LootContext::default(), &mut rng);
+        assert!(!result.complete);
+        assert!(result.drops.is_empty());
+    }
+
+    #[test]
+    fn unknown_providers_and_functions_do_not_invent_counts_or_drops() {
+        let mut rng = ScriptedRandom::default();
+        let json = r#"{"pools":[{"rolls":{"type":"minecraft:unknown"},"entries":[{"type":"minecraft:item","name":"minecraft:bad"}]}]}"#;
+        let result = evaluate_with_random_status(json, &LootContext::default(), &mut rng);
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":[{"type":"minecraft:set_count","count":2},{"type":"minecraft:unknown"}]}"#);
+        let result = evaluate_with_random_status(&json, &LootContext::default(), &mut rng);
+        assert_eq!(result.drops, vec![("stone".to_string(), 2)]);
+        assert!(!result.complete);
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:unknown"}}}"#);
+        let result = evaluate_with_random_status(&json, &LootContext::default(), &mut rng);
+        assert_eq!(result.drops, vec![("stone".to_string(), 1)]);
+        assert!(!result.complete);
+    }
+
+    #[test]
+    fn unknown_tool_predicates_fail_closed() {
+        let json = table(r##"{"type":"minecraft:item","name":"minecraft:amethyst_shard","condition":{"type":"minecraft:match_tool","predicate":{"items":"#minecraft:unknown"}}}"##);
+        let result = evaluate_with_random_status(&json, &LootContext { tool_present: true, can_harvest: true, ..Default::default() }, &mut ScriptedRandom::default());
+        assert!(result.drops.is_empty());
+        assert!(!result.complete);
+    }
+
+    #[test]
+    fn native_location_check_requires_the_matching_other_half() {
+        let json = crate::loot_tables_data::table_for("tall_grass").unwrap();
+        let ctx = LootContext {
+            tool_present: true,
+            tool_name: Some("shears"),
+            can_shear: true,
+            block_name: Some("tall_grass"),
+            block_properties: vec![("half", "lower")],
+            above: Some(BlockProbe {
+                name: "tall_grass",
+                properties: vec![("half", "upper")],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_with_random(json, &ctx, &mut ScriptedRandom::default()), vec![("short_grass".to_string(), 2)]);
+        assert!(evaluate_with_random(
+            json,
+            &LootContext { above: None, ..ctx },
+            &mut ScriptedRandom::default(),
+        ).is_empty());
+    }
+
+    #[test]
+    fn shear_and_cluster_tool_predicates_use_the_held_tool() {
+        let shears = table(r#"{"type":"minecraft:item","name":"minecraft:fern","condition":"minecraft:tool/can_shear"}"#);
+        assert_eq!(evaluate(&shears, &LootContext { can_shear: true, ..Default::default() }), vec![("fern".to_string(), 1)]);
+        let cluster = crate::loot_tables_data::table_for("amethyst_cluster").unwrap();
+        let drops = evaluate(cluster, &LootContext { seed: 42, tool_present: true, tool_name: Some("diamond_pickaxe"), can_harvest: true, ..Default::default() });
+        assert_eq!(drops, vec![("amethyst_shard".to_string(), 4)]);
     }
 }
