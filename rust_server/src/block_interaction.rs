@@ -8047,6 +8047,23 @@ impl BlockWorld {
         Some(entity_id)
     }
 
+    /// Native `ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND`:
+    /// exchange the selected hotbar slot and offhand as complete stacks, then
+    /// unconditionally cancel any active item use.
+    pub fn swap_player_mainhand_with_offhand(&mut self, key: u64) -> bool {
+        let Some(inventory) = self.inventories.get_mut(&key) else {
+            self.stop_using_item(key);
+            return false;
+        };
+        let selected = inventory.selected();
+        let main_hand = inventory.slot(selected);
+        let off_hand = inventory.slot(crate::inventory::SLOT_OFFHAND);
+        inventory.set_slot(crate::inventory::SLOT_OFFHAND, main_hand);
+        inventory.set_slot(selected, off_hand);
+        self.stop_using_item(key);
+        true
+    }
+
     /// `Level#getRandom().nextInt/nextFloat` source for experience orbs.
     /// xorshift64* keeps it cheap, deterministic per world seed and
     /// independent from the weather/spawn RNGs.
@@ -8353,8 +8370,17 @@ impl PlayerInteraction {
                     }
                 }
             }
-            // Swap and stab have their own Native listeners; not part of this slice.
-            Action::SwapItemWithOffhand | Action::Stab => {}
+            Action::SwapItemWithOffhand => {
+                if let Some(key) = self.player_key {
+                    if world.player_vitals(key).map(|v| v.game_mode)
+                        != Some(crate::vitals::GameMode::Spectator)
+                    {
+                        world.swap_player_mainhand_with_offhand(key);
+                    }
+                }
+            }
+            // Stab has its own Native listener and remains unsupported.
+            Action::Stab => {}
         }
         effects
     }
@@ -14393,6 +14419,32 @@ mod e66_tests {
         assert_eq!(world.drop_selected_item_from_player(key, false), None);
         assert!(world.dropped_items.is_empty());
         assert!(world.take_player_stats_update(key).is_empty());
+    }
+
+    #[test]
+    fn spectator_swap_does_not_mutate_hands_or_cancel_active_use() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Spectator);
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let main = crate::inventory::Stack::of(apple, 1);
+        let off = crate::inventory::Stack::of(paper, 2);
+        {
+            let inventory = world.inventories.get_mut(&key).unwrap();
+            inventory.set_slot(0, main.clone());
+            inventory.set_slot(crate::inventory::SLOT_OFFHAND, off.clone());
+        }
+        world.use_item_remaining.insert(key, 12);
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        interaction.handle_player_action(
+            &mut world,
+            drop_action(Action::SwapItemWithOffhand, 1),
+        );
+        assert_eq!(world.inventories[&key].slot(0), main);
+        assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND), off);
+        assert_eq!(world.use_item_remaining_ticks(key), Some(12));
     }
 
     #[test]

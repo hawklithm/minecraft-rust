@@ -5054,22 +5054,84 @@ fn dispatch_player_action_payload(
     let packet = crate::block_interaction::decode_player_action(payload)?;
     let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
     interaction.creative = mode == crate::vitals::GameMode::Creative;
-    let before = world.block(packet.pos);
+    let swap_hands = packet.action == crate::block_interaction::Action::SwapItemWithOffhand
+        && mode != crate::vitals::GameMode::Spectator;
+    let block_action = matches!(
+        packet.action,
+        crate::block_interaction::Action::StartDestroyBlock
+            | crate::block_interaction::Action::ChangeDestroyDirection
+            | crate::block_interaction::Action::AbortDestroyBlock
+            | crate::block_interaction::Action::StopDestroyBlock
+    );
+    let before = block_action.then(|| world.block(packet.pos)).flatten();
+    let hands_before = swap_hands.then(|| {
+        world.inventories.get(&player_key).map(|inventory| (
+            inventory.slot(inventory.selected()),
+            inventory.slot(crate::inventory::SLOT_OFFHAND),
+        ))
+    }).flatten();
     let effects = interaction.handle_player_action(world, packet.clone());
-    let after = world.block(packet.pos);
+    let hands_changed = hands_before.is_some_and(|before| {
+        world.inventories.get(&player_key).is_some_and(|inventory| {
+            (inventory.slot(inventory.selected()), inventory.slot(crate::inventory::SLOT_OFFHAND)) != before
+        })
+    });
+    if hands_changed {
+        queue_player_hands_equipment_update(world, player_key);
+    }
+    let after = block_action.then(|| world.block(packet.pos)).flatten();
     Some(PlayerActionDispatch { packet, mode, before, after, effects })
+}
+
+/// Native ServerEntity equipment changes go to currently tracking viewers.
+/// Both hand entries are explicit so an empty hand clears stale client state;
+/// the acting player's inventory is corrected by the normal SB action sync.
+fn queue_player_hands_equipment_update(
+    world: &mut crate::block_interaction::BlockWorld,
+    subject_key: u64,
+) {
+    let Some(entity_id) = world.player_entity_ids.get(&subject_key).copied() else { return };
+    let Some(inventory) = world.inventories.get(&subject_key) else { return };
+    let mut payload = Vec::new();
+    p::write_varint(&mut payload, entity_id);
+    payload.push(0x80); // MAINHAND; OFFHAND follows.
+    crate::inventory::write_stack(&mut payload, &inventory.held());
+    payload.push(5); // OFFHAND.
+    crate::inventory::write_stack(&mut payload, &inventory.slot(crate::inventory::SLOT_OFFHAND));
+    let viewers: Vec<u64> = world.player_entity_ids.keys().copied()
+        .filter(|&viewer| viewer != subject_key && world.is_entity_seen_by(entity_id, viewer))
+        .collect();
+    for viewer in viewers {
+        world.send_to(viewer, CB_SET_EQUIPMENT, payload.clone());
+    }
 }
 
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
 
-    fn drop_payload(action: u8) -> Vec<u8> {
+    fn player_action_payload(action: u8) -> Vec<u8> {
         let mut payload = vec![action];
         payload.extend_from_slice(&[0; 8]); // packed block position
         payload.push(0); // direction
         payload.push(1); // sequence
         payload
+    }
+
+    fn hand_entries(payload: &[u8]) -> (u32, Vec<(u8, crate::inventory::Stack)>) {
+        let mut offset = 0;
+        let entity_id = p::read_varint(payload, &mut offset);
+        let mut entries = Vec::new();
+        loop {
+            let slot = payload[offset];
+            offset += 1;
+            let more = slot & 0x80 != 0;
+            let stack = crate::inventory::read_stack(payload, &mut offset).unwrap();
+            entries.push((slot & 0x7f, stack));
+            if !more { break; }
+        }
+        assert_eq!(offset, payload.len());
+        (entity_id, entries)
     }
 
     #[test]
@@ -5092,7 +5154,7 @@ mod player_action_drop_dispatch_tests {
             &mut interaction,
             key,
             false,
-            &drop_payload(5),
+            &player_action_payload(5),
         )
         .is_none());
         assert_eq!(world.inventories[&key].slot(0), stack);
@@ -5103,7 +5165,7 @@ mod player_action_drop_dispatch_tests {
             &mut interaction,
             key,
             true,
-            &drop_payload(5),
+            &player_action_payload(5),
         )
         .expect("loaded client dispatches the decoded DropItem action");
         assert_eq!(dispatch.packet.action, crate::block_interaction::Action::DropItem);
@@ -5112,6 +5174,130 @@ mod player_action_drop_dispatch_tests {
         let dropped = world.dropped_items.values().next().unwrap();
         assert_eq!(dropped.stack, stack.with_count(1));
         assert_eq!(dropped.pickup_delay, crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS);
+    }
+
+    #[test]
+    fn player_action_swap_corrects_inventory_cancels_use_and_updates_tracking_peers() {
+        let key = 0xF01;
+        let viewer = 0xF02;
+        let untracked = 0xF03;
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key).food = 19;
+        world.set_player_pos(key, (8.0, 62.0, 8.0));
+        let mut main = crate::inventory::Stack::of(apple, 1);
+        main.set_custom_name(crate::inventory::ItemName::from_anvil_request("main hand").unwrap());
+        let mut off = crate::inventory::Stack::of(paper, 3);
+        off.set_custom_name(crate::inventory::ItemName::from_anvil_request("off hand").unwrap());
+        {
+            let inventory = world.join_inventory(key);
+            inventory.set_slot(0, main.clone());
+            inventory.set_slot(crate::inventory::SLOT_OFFHAND, off.clone());
+            inventory.dirty = false;
+        }
+        assert!(world.start_using_item(key, 0), "the main hand is actively usable");
+        let subject_entity = world.join_player_entity(key);
+        world.join_player_entity(viewer);
+        world.join_player_entity(untracked);
+        world.set_entity_seen_by(subject_entity, viewer, true);
+        world.register_broadcast_listener(viewer);
+        world.register_broadcast_listener(untracked);
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        let dispatch = dispatch_player_action_payload(
+            &mut world,
+            &mut interaction,
+            key,
+            true,
+            &player_action_payload(7),
+        ).expect("loaded player action is dispatched");
+
+        assert_eq!(dispatch.packet.action, crate::block_interaction::Action::SwapItemWithOffhand);
+        assert!(dispatch.effects.is_empty(), "Native swap does not acknowledge a sequence");
+        assert!(dispatch.before.is_none() && dispatch.after.is_none(), "F's zero BlockPos is ignored");
+        assert_eq!(world.inventories[&key].slot(0), off);
+        assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND), main);
+        assert!(world.inventories[&key].dirty, "normal action path will send authoritative inventory content");
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        assert!(!world.use_item_snapshot.contains_key(&key));
+
+        let packets = world.take_broadcast(viewer);
+        let equipment = packets.iter().find(|(id, _)| *id == CB_SET_EQUIPMENT)
+            .expect("tracked viewer gets updated hands");
+        assert_eq!(hand_entries(&equipment.1), (subject_entity, vec![(0, off), (5, main)]));
+        assert!(world.take_broadcast(untracked).iter().all(|(id, _)| *id != CB_SET_EQUIPMENT));
+    }
+
+    #[test]
+    fn player_action_swap_sends_empty_hand_entries_to_clear_and_restore_equipment() {
+        let key = 0xF21;
+        let viewer = 0xF22;
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut main = crate::inventory::Stack::of(apple, 1);
+        main.set_custom_name(crate::inventory::ItemName::from_anvil_request("named apple").unwrap());
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key);
+        {
+            let inventory = world.join_inventory(key);
+            inventory.set_slot(0, main.clone());
+            inventory.dirty = false;
+        }
+        let entity_id = world.join_player_entity(key);
+        world.join_player_entity(viewer);
+        world.set_entity_seen_by(entity_id, viewer, true);
+        world.register_broadcast_listener(viewer);
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        for expected in [
+            vec![(0, crate::inventory::Stack::EMPTY), (5, main.clone())],
+            vec![(0, main.clone()), (5, crate::inventory::Stack::EMPTY)],
+        ] {
+            assert!(dispatch_player_action_payload(
+                &mut world, &mut interaction, key, true, &player_action_payload(7),
+            ).is_some());
+            let equipment = world.take_broadcast(viewer).into_iter()
+                .find(|(id, _)| *id == CB_SET_EQUIPMENT)
+                .expect("both swaps update the tracked equipment");
+            assert_eq!(hand_entries(&equipment.1), (entity_id, expected));
+        }
+    }
+
+    #[test]
+    fn player_action_swap_of_equal_hands_still_cancels_use_without_peer_update() {
+        let key = 0xF11;
+        let viewer = 0xF12;
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let stack = crate::inventory::Stack::of(apple, 1);
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key).food = 19;
+        world.join_inventory(key).set_slot(0, stack.clone());
+        world.inventories.get_mut(&key).unwrap()
+            .set_slot(crate::inventory::SLOT_OFFHAND, stack);
+        assert!(world.start_using_item(key, 0));
+        let subject_entity = world.join_player_entity(key);
+        world.join_player_entity(viewer);
+        world.set_entity_seen_by(subject_entity, viewer, true);
+        world.register_broadcast_listener(viewer);
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        let dispatch = dispatch_player_action_payload(
+            &mut world,
+            &mut interaction,
+            key,
+            true,
+            &player_action_payload(7),
+        ).expect("loaded player action is dispatched");
+
+        assert!(dispatch.effects.is_empty());
+        assert_eq!(world.use_item_remaining_ticks(key), None,
+            "Native stops use even when both hand stacks compare equal");
+        assert!(!world.use_item_snapshot.contains_key(&key));
+        assert!(world.take_broadcast(viewer).iter().all(|(id, _)| *id != CB_SET_EQUIPMENT),
+            "unchanged hands do not create an equipment update");
     }
 }
 
