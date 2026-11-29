@@ -171,6 +171,8 @@ pub struct DecodedLocalAttributes {
     pub jump_strength: Option<crate::physics::AttributeValue>,
     pub sneaking_speed: Option<crate::physics::AttributeValue>,
     pub step_height: Option<crate::physics::AttributeValue>,
+    pub camera_distance: Option<crate::physics::AttributeValue>,
+    pub scale: Option<crate::physics::AttributeValue>,
 }
 
 /// Decode native CB 134 local-player snapshots. IDs are protocol-777 raw
@@ -205,6 +207,8 @@ pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option
             26 => (0.0, 1024.0),    // movement_speed
             31 => (0.0, 1.0),       // sneaking_speed
             33 => (0.0, 10.0),      // step_height
+            11 => (0.0, 32.0),      // camera_distance
+            30 => (0.0625, 16.0),   // scale
             _ => continue,
         };
         // Native AttributeInstance retains the raw base and calculates all
@@ -228,6 +232,8 @@ pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option
             }
             31 => decoded.sneaking_speed = Some(value),
             33 => decoded.step_height = Some(value),
+            11 => decoded.camera_distance = Some(value),
+            30 => decoded.scale = Some(value),
             _ => {}
         }
     }
@@ -287,6 +293,8 @@ pub struct NetState {
     experience: Option<ExperienceState>,
     survival_status: SurvivalStatusState,
     movement_attributes: crate::physics::PlayerMovementAttributes,
+    camera_distance: crate::physics::AttributeValue,
+    scale: crate::physics::AttributeValue,
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
 }
@@ -337,6 +345,10 @@ pub struct GameSession {
     pub player: PlayerPhysics,
     pub yaw: f32,
     pub pitch: f32,
+    pub camera_type: CameraType,
+    previous_position: Vec3,
+    eye_height_old: f64,
+    eye_height_current: f64,
     pub input: InputState,
     /// Selected hotbar slot (0..8) for the HUD.
     pub selected_slot: usize,
@@ -359,6 +371,9 @@ pub struct GameSession {
     audio: crate::audio::AudioEngine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraType { #[default] FirstPerson, ThirdPersonBack, ThirdPersonFront }
+
 /// Session tick rate: vanilla is 20 TPS and rust_server's game loop ticks at
 /// 20 TPS, so the client integrates physics at the same fixed rate.
 pub const SESSION_TPS: u64 = 20;
@@ -377,6 +392,8 @@ impl Default for NetState {
             experience: None,
             survival_status: SurvivalStatusState::default(),
             movement_attributes: crate::physics::PlayerMovementAttributes::default(),
+            camera_distance: crate::physics::AttributeValue { base: 4.0, effective: 4.0 },
+            scale: crate::physics::AttributeValue { base: 1.0, effective: 1.0 },
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
         }
@@ -391,6 +408,8 @@ impl NetState {
         self.experience = None;
         self.survival_status = SurvivalStatusState::default();
         self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
+        self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
+        self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
     }
 
     fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
@@ -407,6 +426,8 @@ impl NetState {
             self.experience = None;
             self.survival_status = SurvivalStatusState::default();
             self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
+            self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
+            self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
         }
     }
 
@@ -438,6 +459,8 @@ impl NetState {
         if let Some(value) = decoded.jump_strength { movement.jump_strength = value; }
         if let Some(value) = decoded.sneaking_speed { movement.sneaking_speed = value; }
         if let Some(value) = decoded.step_height { movement.step_height = value; }
+        if let Some(value) = decoded.camera_distance { self.camera_distance = value; }
+        if let Some(value) = decoded.scale { self.scale = value; }
         self.survival_status = status;
         self.movement_attributes = movement;
     }
@@ -469,6 +492,8 @@ impl NetState {
             self.survival_status.armor = sanitize_native_attribute(self.survival_status.armor_base as f64, 0.0, 30.0) as f32;
             self.survival_status.max_health = sanitize_native_attribute(self.survival_status.max_health_base as f64, 1.0, 1024.0) as f32;
             self.movement_attributes.restore_base_values();
+            self.camera_distance.effective = sanitize_native_attribute(self.camera_distance.base, 0.0, 32.0);
+            self.scale.effective = sanitize_native_attribute(self.scale.base, 0.0625, 16.0);
         }
         self.experience = None;
     }
@@ -534,6 +559,10 @@ impl GameSession {
             // = straight down, -90 = straight up — see the view_dir pin), so
             // +35 tilts the view onto the terrain below the fall path.
             pitch: 35.0,
+            camera_type: CameraType::FirstPerson,
+            previous_position: spawn,
+            eye_height_old: 1.62,
+            eye_height_current: 1.62,
             input: InputState::default(),
             selected_slot: 0,
             net,
@@ -588,6 +617,7 @@ impl GameSession {
     /// Refresh the pre-thread report baseline after applying the server's
     /// authoritative login pose.
     pub fn reset_net_baseline(&mut self) {
+        self.previous_position = self.player.position;
         let snapshot = NetSnapshot {
             pos: (
                 self.player.position.x,
@@ -640,6 +670,7 @@ impl GameSession {
     /// forward/strafe input, sprint = Ctrl+W, integrate C2 physics against
     /// the shared world, publish the net snapshot.
     pub fn tick(&mut self) {
+        self.previous_position = self.player.position;
         let (
             pending_position,
             teleport_revision,
@@ -685,6 +716,7 @@ impl GameSession {
             let before_rotation = (self.yaw, self.pitch);
             let before_on_ground = self.player.on_ground;
             self.player.position = Vec3::new(position.pos.0, position.pos.1, position.pos.2);
+            self.previous_position = self.player.position;
             self.player.velocity = Vec3::new(
                 position.velocity.0,
                 position.velocity.1,
@@ -817,6 +849,7 @@ impl GameSession {
             net.publish(snap);
         }
         drop(net);
+        self.tick_camera_eye_height();
         self.ticks += 1;
     }
 
@@ -825,14 +858,93 @@ impl GameSession {
     /// looking along the view direction. `frame.rs`'s `Camera` is eye/target
     /// based, so the target is eye + dir.
     pub fn camera_eye_target(&self) -> ([f32; 3], [f32; 3]) {
-        let eye = [
-            self.player.position.x as f32,
-            (self.player.position.y + self.player.eye_height()) as f32,
-            self.player.position.z as f32,
-        ];
-        let dir = self.view_dir();
-        let target = [eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]];
-        (eye, target)
+        self.camera_pose(1.0, None)
+    }
+
+    pub fn cycle_camera_type(&mut self) {
+        self.camera_type = match self.camera_type {
+            CameraType::FirstPerson => CameraType::ThirdPersonBack,
+            CameraType::ThirdPersonBack => CameraType::ThirdPersonFront,
+            CameraType::ThirdPersonFront => CameraType::FirstPerson,
+        };
+    }
+
+    /// Advance Native Camera.tick's half-step eye-height smoothing per 20 TPS client tick.
+    fn tick_camera_eye_height(&mut self) {
+        self.eye_height_old = self.eye_height_current;
+        let scale = self.net.lock().map(|net| net.scale.effective as f32).unwrap_or(1.0);
+        let target = f64::from((self.player.eye_height() as f32) * scale);
+        self.eye_height_current += (target - self.eye_height_current) * 0.5;
+    }
+
+    pub fn camera_pose(&self, partial_tick: f32, world: Option<&World>) -> ([f32; 3], [f32; 3]) {
+        let t = partial_tick.clamp(0.0, 1.0) as f64;
+        let lerp = |a: f64, b: f64| a + (b-a)*t;
+        let pos = [lerp(self.previous_position.x, self.player.position.x),
+            lerp(self.previous_position.y, self.player.position.y),
+            lerp(self.previous_position.z, self.player.position.z)];
+        let scale = self.net.lock().map(|net| net.scale.effective as f32).unwrap_or(1.0);
+        let eye_h = lerp(self.eye_height_old, self.eye_height_current);
+        let mut eye = [pos[0], pos[1] + eye_h, pos[2]];
+        let mut view_yaw = self.yaw;
+        let mut view_pitch = self.pitch;
+        if self.camera_type == CameraType::ThirdPersonFront {
+            view_yaw = (view_yaw + 180.0).rem_euclid(360.0);
+            view_pitch = -view_pitch;
+        }
+        let direction = view_vector(view_yaw, view_pitch);
+        if self.camera_type != CameraType::FirstPerson {
+            let camera_distance = self.net.lock().map(|net| net.camera_distance.effective as f32).unwrap_or(4.0);
+            let requested = f64::from(camera_distance * scale);
+            let distance = world.map(|w| crate::renderer::visual_shapes::clip_distance(w, eye, direction.map(f64::from), requested))
+                .unwrap_or(requested);
+            eye = [eye[0] - direction[0] as f64 * distance,
+                eye[1] - direction[1] as f64 * distance,
+                eye[2] - direction[2] as f64 * distance];
+        }
+        let target = [eye[0] as f32 + direction[0], eye[1] as f32 + direction[1], eye[2] as f32 + direction[2]];
+        (eye.map(|value| value as f32), target)
+    }
+}
+
+fn view_vector(yaw: f32, pitch: f32) -> [f32; 3] {
+    let (y,p) = (yaw.to_radians(), pitch.to_radians());
+    [-y.sin()*p.cos(), -p.sin(), y.cos()*p.cos()]
+}
+
+#[cfg(test)]
+mod camera_mode_tests {
+    use super::*;
+
+    #[test]
+    fn perspective_cycles_and_consumes_authoritative_camera_attributes() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.yaw = 0.0;
+        session.pitch = 0.0;
+        let first = session.camera_pose(1.0, None).0;
+        assert!((first[2] - 0.0).abs() < 1e-6);
+        session.cycle_camera_type();
+        let back_default = session.camera_pose(1.0, None).0;
+        assert!((back_default[2] + 4.0).abs() < 1e-6);
+        session.cycle_camera_type();
+        let front_default = session.camera_pose(1.0, None).0;
+        assert!((front_default[2] - 4.0).abs() < 1e-6);
+
+        let mut payload = vec![7, 2, 11];
+        payload.extend_from_slice(&6.0f64.to_be_bytes());
+        payload.push(0); // no modifiers
+        payload.push(30);
+        payload.extend_from_slice(&2.0f64.to_be_bytes());
+        payload.push(0);
+        let decoded = decode_local_survival_attributes(&payload, 7).unwrap();
+        let mut net = session.net.lock().unwrap();
+        net.begin_connection_generation(9);
+        net.update_local_attributes(9, decoded);
+        drop(net);
+        session.cycle_camera_type(); // First person
+        session.cycle_camera_type(); // Rear third person
+        let scaled = session.camera_pose(1.0, None).0;
+        assert!((scaled[2] + 12.0).abs() < 1e-6, "Native scale*camera_distance applies to the live camera: {scaled:?}");
     }
 }
 

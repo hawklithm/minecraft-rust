@@ -218,6 +218,7 @@ struct GpuState {
     hud_state: HudState,
     // runtime
     last_cam_chunk: (i32, i32),
+    last_camera_angles: Option<(f32, f32)>,
     last_presented_index: Option<u32>,
     /// Set when the surface went away (WSLg compositor restart, GPU reset).
     /// The swapchain and its images are already destroyed at that point, so the
@@ -340,12 +341,12 @@ impl GpuState {
     }
 
     /// Rebuild the world mesh + vertex/index buffers from the session world.
-    fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32) -> Result<(), String> {
+    fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32, partial_tick: f32) -> Result<(), String> {
         vk_res(
             self.ctx.device.wait_for_fences(&[self.fence], true, u64::MAX),
             "wait fence before mesh buffer replacement",
         )?;
-        let cam = session_camera(session, fov_degrees);
+        let cam = session_camera(session, fov_degrees, partial_tick);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         // C4-3: append live entity geometry to the world mesh in the same
         // buffer pair (the single block draw call renders both).
@@ -489,6 +490,7 @@ impl GpuState {
         &mut self,
         session: &GameSession,
         capture_requested: bool,
+        partial_tick: f32,
     ) -> Result<(bool, Option<image::RgbaImage>, Option<String>), String> {
         let device = &self.ctx.device;
         let dbg = std::env::var("MC_C4_DEBUG").is_ok();
@@ -512,7 +514,7 @@ impl GpuState {
         let readback_size = width as u64 * height as u64 * 4;
 
         // camera UBO
-        let cam = session_camera(session, self.hud_state.fov_degrees);
+        let cam = session_camera(session, self.hud_state.fov_degrees, partial_tick);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
         let ubo_data = camera_ubo_bytes(&cam, aspect);
         upload_host(device, self.ubo_mem, &ubo_data)?;
@@ -955,8 +957,13 @@ fn waits2_ptr(signals: &[vk::Semaphore]) -> *const vk::Semaphore {
 }
 
 /// The session's FPS camera (frame.rs's eye/target `Camera`, vanilla FOV 70).
-fn session_camera(session: &GameSession, fov_degrees: f32) -> Camera {
-    let (eye, target) = session.camera_eye_target();
+fn session_camera(session: &GameSession, fov_degrees: f32, partial_tick: f32) -> Camera {
+    let (eye, target) = if session.camera_type == crate::game::CameraType::FirstPerson {
+        session.camera_pose(partial_tick, None)
+    } else {
+        let world = session.world.lock().unwrap();
+        session.camera_pose(partial_tick, Some(&world))
+    };
     Camera {
         eye,
         target,
@@ -1507,6 +1514,8 @@ fn is_movement_trace_key(key: PhysicalKey) -> bool {
 
 struct PlayApp {
     session: GameSession,
+    /// Runtime-only Native options value; survives session replacement without persistence.
+    camera_type: crate::game::CameraType,
     app_state: crate::renderer::session_state::ApplicationState,
     player_name: String,
     online: bool,
@@ -2178,6 +2187,7 @@ impl PlayApp {
 
     fn clear_session_state(&mut self) {
         self.session = GameSession::new(crate::world::World::new(), crate::physics::Vec3::new(8.5, 88.0, 8.5));
+        self.session.camera_type = self.camera_type;
         self.hud.hotbar = vec![None; 9];
         self.hud.window = None;
         self.hud.chat_lines.clear(); self.hud.chat_suggestions.clear(); self.hud.chat_input.clear();
@@ -2186,6 +2196,12 @@ impl PlayApp {
         clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
         self.mining_target = None; self.mining_pending_break = None;
         self.invalidate_chat_suggestions();
+    }
+
+    fn cycle_camera_type(&mut self) {
+        self.session.cycle_camera_type();
+        self.camera_type = self.session.camera_type;
+        self.session.world_dirty.store(true, Ordering::Release);
     }
 
     fn cancel_pending_connection(&mut self) {
@@ -2310,7 +2326,9 @@ impl PlayApp {
                     connection.stop.store(true, Ordering::Release); self.retired_threads.push(connection.net_thread); return;
                 }
                 self.active_connection_generation = connection.generation;
-                self.session = connection.session; self.stop_net = connection.stop;
+                self.session = connection.session;
+                self.session.camera_type = self.camera_type;
+                self.stop_net = connection.stop;
                 self.next_prediction_seq = 1;
                 self.net_terminal = Some(connection.terminal);
                 self.net_packets = connection.packets; self.chunks_streamed = connection.chunks;
@@ -3481,6 +3499,7 @@ impl PlayApp {
             hud_slot: 0,
             hud_state: HudState::default(),
             last_cam_chunk: (i32::MAX, i32::MAX),
+            last_camera_angles: None,
             last_presented_index: None,
             surface_lost: None,
         })
@@ -3514,7 +3533,7 @@ impl ApplicationHandler for PlayApp {
                     elwt.exit();
                     return;
                 }
-                if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
+                if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, 1.0) {
                     let message = format!("initial mesh failed: {e}");
                     eprintln!("{message}");
                     self.fatal_error.get_or_insert(message);
@@ -3753,6 +3772,12 @@ impl ApplicationHandler for PlayApp {
                 }
                 let action_context = self.app_state == crate::renderer::session_state::ApplicationState::Playing
                     && !self.hud.paused && !self.hud.chat_open;
+                let no_container = !self.session.inventory.lock().map(|inv| inv.window.is_some()).unwrap_or(false);
+                if state == ElementState::Pressed && action_context && no_container
+                    && mouse_action_bound(&self.hud.client_options, 17, button) {
+                    self.cycle_camera_type();
+                    return;
+                }
                 if state == ElementState::Pressed && action_context && mouse_action_bound(&self.hud.client_options, 0, button) {
                     self.toggle_player_inventory();
                     return;
@@ -3935,6 +3960,13 @@ impl ApplicationHandler for PlayApp {
                 if pressed && !event.repeat && matches!(event.physical_key,
                     PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 16, key)) {
                     self.toggle_debug_overlay();
+                    return;
+                }
+                if pressed && !event.repeat && self.app_state == crate::renderer::session_state::ApplicationState::Playing
+                    && !self.hud.paused && !self.hud.chat_open && !self.hud.creative.open
+                    && !self.session.inventory.lock().map(|inv| inv.window.is_some()).unwrap_or(false)
+                    && matches!(event.physical_key, PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 17, key)) {
+                    self.cycle_camera_type();
                     return;
                 }
                 let control_before = self.control_held;
@@ -4472,12 +4504,19 @@ impl ApplicationHandler for PlayApp {
             self.session.tick();
             self.tick_accum_ms -= TICK_MS as f64;
         }
+        let partial_tick = (self.tick_accum_ms / TICK_MS as f64) as f32;
 
         // remesh when the world changed or the camera crossed a chunk border
-        let cam_chunk = (
-            (self.session.player.position.x / 16.0).floor() as i32,
-            (self.session.player.position.z / 16.0).floor() as i32,
-        );
+        let camera = session_camera(&self.session, self.hud.fov_degrees, partial_tick);
+        let cam_chunk = ((camera.eye[0] / 16.0).floor() as i32,
+            (camera.eye[2] / 16.0).floor() as i32);
+        let camera_angles = if self.session.camera_type == crate::game::CameraType::ThirdPersonFront {
+            ((self.session.yaw + 180.0).rem_euclid(360.0), -self.session.pitch)
+        } else { (self.session.yaw, self.session.pitch) };
+        let camera_view_changed = ws.last_camera_angles.map(|(yaw, pitch)| {
+            let yaw_delta = ((camera_angles.0 - yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
+            yaw_delta >= 12.0 || (camera_angles.1 - pitch).abs() >= 12.0
+        }).unwrap_or(true);
         // C4-3: entity motion is throttled to one remesh per 10 frames so a
         // 20 Hz CB 50 stream cannot force greedy meshing of the whole region
         // on every tick.
@@ -4503,9 +4542,10 @@ impl ApplicationHandler for PlayApp {
         let needs_mesh = fov_changed
             || self.session.world_dirty.swap(false, Ordering::Relaxed)
             || cam_chunk != ws.last_cam_chunk
+            || camera_view_changed
             || entity_due;
         if needs_mesh {
-            if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees) {
+            if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, partial_tick) {
                 let message = format!("mesh rebuild failed: {e}");
                 eprintln!("{message}");
                 self.fatal_error.get_or_insert(message);
@@ -4513,6 +4553,7 @@ impl ApplicationHandler for PlayApp {
                 return;
             }
             ws.last_cam_chunk = cam_chunk;
+            ws.last_camera_angles = Some(camera_angles);
         }
 
         // C4-2 HUD: refresh the in-frame debug text every frame and upload
@@ -4562,7 +4603,7 @@ impl ApplicationHandler for PlayApp {
         }
 
         let capture_requested = !self.pending_screenshots.is_empty();
-        let (presented, capture, capture_error) = match ws.render_frame(&self.session, capture_requested) {
+        let (presented, capture, capture_error) = match ws.render_frame(&self.session, capture_requested, partial_tick) {
             Ok(result) => result,
             Err(e) => {
                 let message = format!("frame failed: {e}");
@@ -4641,7 +4682,7 @@ impl ApplicationHandler for PlayApp {
                         Err(e) => eprintln!("[c4debug] frame10 readback failed: {e}"),
                     }
                 }
-                let cam = session_camera(&self.session, self.hud.fov_degrees);
+                let cam = session_camera(&self.session, self.hud.fov_degrees, partial_tick);
                 let aspect = ws.swapchain.extent.width as f32 / ws.swapchain.extent.height as f32;
                 let (mesh, _) = collect_world_mesh(&self.session.world.lock().unwrap(), &cam, aspect);
                 match crate::renderer::frame::render_rgba(&mesh.vertices, &mesh.indices, 256, 192, &cam) {
@@ -4665,8 +4706,8 @@ impl ApplicationHandler for PlayApp {
         // E123 诊断：`MC_LIGHT_DEBUG=1` 打印相机所在列的方块与光照，
         // 用来解释"垂直向下看一片黑"到底是几何缺失还是 tint≈0。
         if std::env::var("MC_LIGHT_DEBUG").is_ok() {
+            let cam = session_camera(&self.session, self.hud.fov_degrees, 1.0);
             let world = self.session.world.lock().unwrap();
-                let cam = session_camera(&self.session, self.hud.fov_degrees);
             let (cx, cz) = (
                 (cam.eye[0] / 16.0).floor() as i32,
                 (cam.eye[2] / 16.0).floor() as i32,
@@ -4784,8 +4825,10 @@ pub fn run_windowed(
     let initial_server_address = cfg.initial_server_address.clone();
     let initial_width = cfg.width;
     let initial_height = cfg.height;
+    let camera_type = session.camera_type;
     let mut app = PlayApp {
         session,
+        camera_type,
         app_state: if menu_first {
             crate::renderer::session_state::ApplicationState::ServerList
         } else {

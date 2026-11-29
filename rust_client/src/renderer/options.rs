@@ -22,12 +22,12 @@ pub enum MouseBinding {
     Other(u16),
 }
 
-pub const ACTION_BINDING_COUNT: usize = 17;
+pub const ACTION_BINDING_COUNT: usize = 18;
 pub const ACTION_NAMES: [&str; ACTION_BINDING_COUNT] = [
     "INVENTORY", "CHAT", "CONTAINER DROP", "SCREENSHOT",
     "HOTBAR 1", "HOTBAR 2", "HOTBAR 3", "HOTBAR 4", "HOTBAR 5",
     "HOTBAR 6", "HOTBAR 7", "HOTBAR 8", "HOTBAR 9",
-    "ATTACK", "USE ITEM", "CREATIVE PICK", "DEBUG OVERLAY",
+    "ATTACK", "USE ITEM", "CREATIVE PICK", "DEBUG OVERLAY", "TOGGLE PERSPECTIVE",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ pub fn default_action_bindings() -> [Option<ActionBinding>; ACTION_BINDING_COUNT
         Some(K(KeyE)), Some(K(KeyT)), Some(K(KeyQ)), Some(K(F2)),
         Some(K(Digit1)), Some(K(Digit2)), Some(K(Digit3)), Some(K(Digit4)), Some(K(Digit5)),
         Some(K(Digit6)), Some(K(Digit7)), Some(K(Digit8)), Some(K(Digit9)),
-        Some(M(Left)), Some(M(Right)), Some(M(Middle)), Some(K(F3)),
+        Some(M(Left)), Some(M(Right)), Some(M(Middle)), Some(K(F3)), Some(K(F5)),
     ]
 }
 
@@ -360,11 +360,12 @@ mod tests {
         assert!(loaded.binding_conflicts(7));
         assert_eq!(super::binding_display_name(loaded.binding_at(20)), "MOUSE MIDDLE");
         let mut previous = serde_json::to_value(default_action_bindings()).unwrap();
-        previous.as_array_mut().unwrap().pop(); // previous 16-action schema, before DEBUG OVERLAY
+        previous.as_array_mut().unwrap().truncate(16); // prior schema before DEBUG OVERLAY and TOGGLE PERSPECTIVE
         fs::write(&path, serde_json::json!({"action_bindings": previous}).to_string()).unwrap();
         let migrated = ClientOptions::load(&path);
-        assert_eq!(migrated.action_bindings.len(), 17);
+        assert_eq!(migrated.action_bindings.len(), 18);
         assert_eq!(migrated.action_bindings[16], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F3)));
+        assert_eq!(migrated.action_bindings[17], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F5)));
         let movement_before = migrated.movement_key_bindings[0];
         let mut movement_only = migrated;
         assert!(!movement_only.set_binding(0, Some(super::ActionBinding::Mouse(super::MouseBinding::Other(6)))));
