@@ -56,6 +56,10 @@ fn component(name: &str) -> Result<u32, Error> {
         .map(|i| i as u32)
         .ok_or(Error::Invalid)
 }
+pub fn raw_component(id: u32) -> bool {
+    matches!(id, BLOCK_ENTITY_DATA | PROFILE | NOTE_BLOCK_SOUND | BANNER_PATTERNS | POT_DECORATIONS
+        | CONTAINER | BLOCK_STATE | BEES | LOCK | CONTAINER_LOOT)
+}
 fn modeled(id: u32) -> bool {
     matches!(
         id,
@@ -81,7 +85,7 @@ fn modeled(id: u32) -> bool {
             | DYED_COLOR
             | TRIM
             | FIREWORK_EXPLOSION
-    )
+    ) || raw_component(id)
 }
 fn reference(
     context: &impl RegistryNames,
@@ -373,7 +377,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usi
     let value = match value {
         Value::Component(tag) => {
             crate::hash_ops::nbt(tag)?;
-            normalized = Value::Component(canonical_text(tag, id, 0)?);
+            normalized = Value::Component(if raw_component(id) { tag.clone() } else { canonical_text(tag, id, 0)? });
             &normalized
         }
         Value::Lore(lines) => {
@@ -532,6 +536,10 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds, depth: usize) ->
             Value::CustomData(tag.clone())
         }
         CUSTOM_NAME | ITEM_NAME => Value::Component(canonical_text(tag, id, 0)?),
+        _ if raw_component(id) => {
+            crate::write_nbt_file_checked(&mut Vec::new(), tag)?;
+            Value::Component(tag.clone())
+        }
         LORE => {
             let Tag::List(_, lines) = tag else {
                 return Err(Error::Invalid);

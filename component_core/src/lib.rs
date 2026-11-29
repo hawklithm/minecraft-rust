@@ -276,7 +276,7 @@ impl<'a> Cursor<'a> {
                     } else { value };
                     values.push(value);
                 }
-                Tag::list(values)
+                Tag::List(list_kind(&values), values)
             },
             10 => { let mut fields = BTreeMap::new();
                 loop { let ty = self.byte()?; if ty == 0 { break; }
@@ -303,6 +303,10 @@ impl<'a> Cursor<'a> {
             if patch.added.contains_key(&id) { return Err(Error::Duplicate(id)); }
             let value = match id {
                 CUSTOM_DATA => { let tag = self.nbt()?; if tag.kind() != 10 { return Err(Error::Invalid); } Value::CustomData(tag) },
+                CUSTOM_NAME | ITEM_NAME => { let tag = self.nbt()?; Value::Component(tag) },
+                CONTAINER | BLOCK_STATE | BLOCK_ENTITY_DATA | BEES | BANNER_PATTERNS | POT_DECORATIONS | PROFILE | NOTE_BLOCK_SOUND | LOCK | CONTAINER_LOOT => {
+                    Value::Component(self.nbt()?)
+                }
                 MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
                     if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
                 UNBREAKABLE | INTANGIBLE_PROJECTILE => Value::Unit,
@@ -349,7 +353,6 @@ impl<'a> Cursor<'a> {
                     Value::UseCooldown(group, seconds.to_bits())
                 }
                 POTION_DURATION_SCALE => Value::Float(FloatBits::from_bits(self.f32()?.to_bits())),
-                CUSTOM_NAME | ITEM_NAME => Value::Component(self.nbt()?),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
                 RARITY => { let n = self.varint()?; if n > 3 { return Err(Error::Invalid); } Value::Rarity(n) },
@@ -480,8 +483,9 @@ fn tag_payload_mode(out: &mut Vec<u8>, tag: &Tag, file: bool) {
         },
         Tag::String(s) => mutf8(out,s),
         Tag::Bytes(v) => { out.extend((v.len() as i32).to_be_bytes()); out.extend(v); },
-        Tag::List(_,v) => {
-            let kind = list_kind(v); out.push(kind); out.extend((v.len() as i32).to_be_bytes());
+        Tag::List(_, v) => {
+            let kind = list_kind(v);
+            out.push(kind); out.extend((v.len() as i32).to_be_bytes());
             for value in v {
                 if kind == 10 && needs_list_wrapper(value) {
                     out.push(value.kind()); mutf8(out, &[]);
@@ -1061,6 +1065,37 @@ mod tests {
         let mut checked = Vec::new();
         write_stack_checked(&mut checked, &WireStack { item: Some(1), count: 1, patch }, 2)
             .expect("checked native consumable output");
+    }
+
+    #[test]
+    fn raw_block_entity_components_round_trip_through_persistent_and_wire_forms() {
+        use crate::component_ids::{BANNER_PATTERNS, BEES, BLOCK_STATE, CONTAINER, CONTAINER_LOOT, LOCK};
+        use crate::persistent::{decode_patch, encode_patch};
+        let context = crate::registry_context::RegistryContext::default();
+        let mut item = BTreeMap::new();
+        item.insert("id".encode_utf16().collect(), Tag::literal("minecraft:diamond"));
+        item.insert("count".encode_utf16().collect(), Tag::Int(2));
+        let mut state = BTreeMap::new();
+        state.insert("honey_level".encode_utf16().collect(), Tag::literal("4"));
+        let mut patch = Patch::default();
+        patch.set(CONTAINER, Value::Component(Tag::list(vec![Tag::Compound(item)])));
+        patch.set(BLOCK_STATE, Value::Component(Tag::Compound(state)));
+        patch.set(LOCK, Value::Component(Tag::literal("key")));
+        patch.set(BEES, Value::Component(Tag::list(Vec::new())));
+        patch.set(CONTAINER_LOOT, Value::Component(Tag::Compound(BTreeMap::from([
+            ("loot_table".encode_utf16().collect(), Tag::literal("minecraft:chests/simple_dungeon")),
+            ("seed".encode_utf16().collect(), Tag::Long(-7)),
+        ]))));
+        patch.set(BANNER_PATTERNS, Value::Component(Tag::list(Vec::new())));
+        let saved = encode_patch(&patch, &context).unwrap();
+        assert_eq!(decode_patch(&saved, &context).unwrap(), patch);
+        let mut wire = Vec::new();
+        write_patch(&mut wire, &patch);
+        assert_eq!(Cursor::new(&wire, 0).patch().unwrap(), patch);
+        let mut checked = Vec::new();
+        let stack = WireStack { item: Some(1), count: 1, patch };
+        write_stack_checked(&mut checked, &stack, 2).unwrap();
+        assert_eq!(encoded_stack_len(&stack, 2).unwrap(), checked.len());
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl Size {
                 self.add(5)?;
                 let encoded_kind = crate::list_kind(values);
                 for value in values {
-                    if *kind != 10 && value.kind() != *kind { return Err(Error::Invalid); }
+                    if !values.is_empty() && *kind != 10 && value.kind() != *kind { return Err(Error::Invalid); }
                     if encoded_kind == 10 && crate::needs_list_wrapper(value) {
                         self.nodes += 1;
                         if depth + 1 > MAX_NBT_DEPTH || self.nodes > MAX_NBT_NODES { return Err(Error::Limit); }
@@ -109,6 +109,7 @@ impl Size {
             (RARITY, Value::Rarity(value)) if *value <= 3 => self.varint(*value),
             (CUSTOM_DATA, Value::CustomData(tag @ Tag::Compound(_))) => self.nbt(tag),
             (CUSTOM_NAME | ITEM_NAME, Value::Component(tag)) => self.nbt(tag),
+            (CONTAINER | BLOCK_STATE | BLOCK_ENTITY_DATA | BEES | BANNER_PATTERNS | POT_DECORATIONS | PROFILE | NOTE_BLOCK_SOUND | LOCK | CONTAINER_LOOT, Value::Component(tag)) => self.nbt(tag),
             (LORE, Value::Lore(lines)) => {
                 if lines.len() > 256 { return Err(Error::Limit); }
                 self.varint(lines.len() as u32)?;

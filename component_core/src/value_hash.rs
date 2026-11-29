@@ -141,6 +141,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             ops::nbt(tag)?; // Bound the entire owned tree before semantic recursion.
             literal_component(tag, component, 0)
         }
+        (_, Value::Component(tag)) if crate::persistent::raw_component(component) => ops::nbt(tag),
         (LORE, Value::Lore(lines)) => {
             if lines.len() > 256 { return Err(Error::Limit); }
             ops::nbt_many(lines)?;
