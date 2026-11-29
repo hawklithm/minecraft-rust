@@ -110,6 +110,7 @@ mod stonecutting_data;
 mod armor_data;
 mod damage_tags_data;
 mod furnace;
+mod brewing;
 mod xp_orb;
 mod climate;
 mod biome_registry;

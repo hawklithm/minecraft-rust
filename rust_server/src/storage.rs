@@ -1869,6 +1869,32 @@ impl WorldStorage {
         crate::furnace::furnaces_from_nbt_with_context(&root,context)
     }
 
+    pub fn save_brewing_stands(
+        &self,
+        entries: &[(crate::brewing::BrewingStandKey, crate::brewing::BrewingStandRuntime)],
+    ) -> Result<(), String> {
+        let root = crate::brewing::brewing_to_nbt_with_context(entries, self.component_context.as_ref())?;
+        let raw = nbt::to_bytes_checked(&root, "")
+            .map_err(|error| format!("encode brewing stand NBT: {error:?}"))?;
+        let path = self.root().join("brewing_stands.nbt");
+        install_component_file(&path, &raw, Some(&self.root().join("brewing_stands.nbt_old")))
+    }
+
+    pub fn load_brewing_stands_checked(
+        root: &Path,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Vec<(crate::brewing::BrewingStandKey, crate::brewing::BrewingStandRuntime)>, String> {
+        let path = root.join("brewing_stands.nbt");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        let (_, root) = nbt::from_bytes_utf16(&bytes)
+            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
+        crate::brewing::brewing_from_nbt_with_context(&root, context)
+    }
+
     /// Persist the live experience-orb slice using vanilla entity field names.
     /// R22d will move these entities into the world entity region files.
     pub fn save_experience_orbs(
