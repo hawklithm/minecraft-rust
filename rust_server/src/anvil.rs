@@ -272,6 +272,41 @@ impl RegionFile {
         true
     }
 
+    /// Whether the slot points to an external `.mcc` payload, with malformed
+    /// offsets and stubs reported instead of treated as absent.
+    pub fn has_external_chunk(&self, pos: ChunkPos2D) -> Result<bool, String> {
+        let offset = self.offsets[self.offset_index(pos)];
+        if offset == 0 {
+            return Ok(false);
+        }
+        let start = sector_number(offset) as usize;
+        let count = num_sectors(offset) as usize;
+        let end = start.checked_add(count).ok_or("chunk sector range overflows")?;
+        if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+            return Err(format!("invalid chunk sector range {start}..{end}"));
+        }
+        if end - RESERVED_SECTORS > self.sectors.len() {
+            return Err(format!("chunk sector range {start}..{end} is truncated"));
+        }
+        let first = &self.sectors[start - RESERVED_SECTORS];
+        let length = i32::from_be_bytes(first[0..4].try_into().unwrap());
+        if length < 1 {
+            return Err(format!("invalid chunk record length {length}"));
+        }
+        let version_byte = first[4];
+        if version_byte & EXTERNAL_STREAM_FLAG == 0 {
+            return Ok(false);
+        }
+        if length != 1 {
+            return Err(format!("external chunk stub has invalid length {length}"));
+        }
+        let version = version_byte & !EXTERNAL_STREAM_FLAG;
+        if !matches!(version, VERSION_GZIP | VERSION_DEFLATE | VERSION_NONE | VERSION_LZ4) {
+            return Err(format!("unsupported external chunk version {version}"));
+        }
+        Ok(true)
+    }
+
     fn version_byte(&self, v: u32) -> u8 {
         // read from the record header in the sector store
         let sn = sector_number(v) as usize;
@@ -701,6 +736,25 @@ mod tests {
         rf.sectors[0][0..4].copy_from_slice(&1i32.to_be_bytes());
         rf.sectors[0][4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
         assert!(rf.read_chunk_checked(position).is_err(), "missing external payload must fail");
+    }
+
+    #[test]
+    fn external_marker_query_distinguishes_empty_inline_and_external_slots() {
+        let position = pos(1, 2);
+        let mut rf = RegionFile::new(VERSION_DEFLATE);
+        assert_eq!(rf.has_external_chunk(position), Ok(false));
+
+        rf.write_chunk(position, b"inline").unwrap();
+        assert_eq!(rf.has_external_chunk(position), Ok(false));
+
+        let index = rf.offset_index(position);
+        let sector = sector_number(rf.offsets[index]) as usize - RESERVED_SECTORS;
+        rf.sectors[sector][0..4].copy_from_slice(&1i32.to_be_bytes());
+        rf.sectors[sector][4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
+        assert_eq!(rf.has_external_chunk(position), Ok(true));
+
+        rf.sectors[sector][0..4].copy_from_slice(&2i32.to_be_bytes());
+        assert!(rf.has_external_chunk(position).is_err(), "malformed external stub must fail");
     }
 
     #[test]

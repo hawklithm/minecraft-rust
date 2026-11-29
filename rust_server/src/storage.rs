@@ -1580,7 +1580,7 @@ impl WorldStorage {
             }
             Err(error) => return Err(format!("read region {}: {error}", path.display())),
         };
-        let rf = RegionFile::from_file_bytes_checked(bytes, DEFAULT_VERSION)
+        let mut rf = RegionFile::from_file_bytes_checked(bytes, DEFAULT_VERSION)
             .map_err(|error| format!("decode region {}: {error}", path.display()))?;
         for (index, offset) in rf.offsets.iter().copied().enumerate() {
             if offset == 0 { continue; }
@@ -1589,8 +1589,22 @@ impl WorldStorage {
             let chunk_x = region.0 * 32 + local_x;
             let chunk_z = region.1 * 32 + local_z;
             let pos = ChunkPos2D { x: local_x, z: local_z };
+            let is_external = rf.has_external_chunk(pos).map_err(|error| {
+                format!("inspect chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+            })?;
+            if is_external {
+                let external_path = region_dir(&self.root)
+                    .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+                let external_bytes = std::fs::read(&external_path).map_err(|error| {
+                    format!("read external chunk {}: {error}", external_path.display())
+                })?;
+                // RegionFile keys its in-memory sidecars by in-region slot;
+                // the on-disk filename uses absolute chunk coordinates.
+                rf.external.insert((local_x, local_z), external_bytes);
+            }
             let (_version, raw) = rf.read_chunk_checked(pos).map_err(|error| {
-                format!("read chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+                let kind = if is_external { "external chunk" } else { "chunk" };
+                format!("read {kind} ({chunk_x},{chunk_z}) in {}: {error}", path.display())
             })?.ok_or_else(|| format!("region {} has a non-empty header slot ({local_x},{local_z}) with no chunk record", path.display()))?;
             let compound = chunk_nbt::chunk_from_bytes(&raw)
                 .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}) in {}: {error:?}", path.display()))?;
@@ -1618,12 +1632,20 @@ impl WorldStorage {
             .ok_or_else(|| format!("region {region:?} was not cached after validation"))
     }
 
-    /// Stored chunk or `None` only when its validated region has no record.
-    pub fn load_chunk_checked(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<WorldChunk>, String> {
+    /// Stored chunk plus its storage mode, or `None` only when its validated
+    /// region has no record.
+    pub fn load_chunk_checked_with_source(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Option<(WorldChunk, bool)>, String> {
         let region = region_of(chunk_x, chunk_z);
         let slot = chunk_slot(chunk_x, chunk_z);
         let path = self.region_path(region);
         let rf = self.region_mut(region)?;
+        let external = rf.has_external_chunk(slot).map_err(|error| {
+            format!("inspect chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })?;
         let Some((_version, raw)) = rf.read_chunk_checked(slot).map_err(|error| {
             format!("read chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
         })? else { return Ok(None) };
@@ -1632,7 +1654,12 @@ impl WorldStorage {
         let chunk = WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64)
             .map_err(|error| format!("decode chunk ({chunk_x},{chunk_z}): {error}"))?;
         self.chunks_loaded += 1;
-        Ok(Some(chunk))
+        Ok(Some((chunk, external)))
+    }
+
+    pub fn load_chunk_checked(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<WorldChunk>, String> {
+        self.load_chunk_checked_with_source(chunk_x, chunk_z)
+            .map(|loaded| loaded.map(|(chunk, _external)| chunk))
     }
 
     /// Compatibility facade for existing tests/callers. Production loading
@@ -1647,7 +1674,11 @@ impl WorldStorage {
         let region = region_of(chunk.x, chunk.z);
         let slot = chunk_slot(chunk.x, chunk.z);
         let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
-        self.region_mut(region)?.write_inline_chunk(slot, &raw)?;
+        let file = self.region_mut(region)?;
+        if file.has_external_chunk(slot)? {
+            return Err(format!("saving existing external chunk ({},{}) is not yet supported", chunk.x, chunk.z));
+        }
+        file.write_inline_chunk(slot, &raw)?;
         self.dirty.insert(region, ());
         self.chunks_saved += 1;
         Ok(())
@@ -1664,7 +1695,7 @@ impl WorldStorage {
             let bytes = self.regions.get(&region)
                 .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?
                 .to_file_bytes();
-            std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+            install_component_file(&path, &bytes, None)?;
         }
         self.dirty.clear();
         self.flushes += 1;
@@ -1830,6 +1861,49 @@ mod tests {
                 .unwrap_or(0)
         ));
         p
+    }
+
+    fn external_test_payload(x: i32, z: i32) -> Vec<u8> {
+        let chunk = generate_chunk(x, z, 42);
+        external_payload(&chunk)
+    }
+
+    fn external_payload(chunk: &WorldChunk) -> Vec<u8> {
+        let mut nbt = chunk.to_full_chunk_nbt();
+        // Deterministic high-entropy padding forces the compressed record past
+        // the one MiB inline threshold while staying under the NBT parser quota.
+        let mut state = 0x91E1_0DA5u32;
+        let padding = (0..1_100_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8 as i8
+            })
+            .collect();
+        nbt.put_byte_array("external_test_padding", padding);
+        chunk_nbt::chunk_bytes(&nbt)
+    }
+
+    fn install_external_record(
+        storage: &WorldStorage,
+        chunk_x: i32,
+        chunk_z: i32,
+        payload: &[u8],
+        sidecar: Option<&[u8]>,
+    ) -> (PathBuf, PathBuf, Vec<u8>) {
+        let region = region_of(chunk_x, chunk_z);
+        let slot = chunk_slot(chunk_x, chunk_z);
+        let mut file = RegionFile::new(crate::anvil::VERSION_DEFLATE);
+        file.write_chunk(slot, payload).expect("external record fixture");
+        assert_eq!(file.has_external_chunk(slot), Ok(true));
+        let compressed = file.external[&(slot.x, slot.z)].clone();
+        let region_path = storage.region_path(region);
+        std::fs::write(&region_path, file.to_file_bytes()).unwrap();
+        let external_path = region_dir(storage.root())
+            .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+        if let Some(bytes) = sidecar {
+            std::fs::write(&external_path, bytes).unwrap();
+        }
+        (region_path, external_path, compressed)
     }
 
     #[test]
@@ -2232,6 +2306,190 @@ mod tests {
         assert!(storage.save_chunk(&generate_chunk(0, 0, 42)).is_err());
         storage.flush().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_chunk_loads_from_native_sidecar_and_survives_reopen() {
+        let dir = temp_dir("external_chunk_round_trip");
+        let mut storage = WorldStorage::open(&dir);
+        let (region_path, sidecar_path, sidecar) = install_external_record(
+            &storage, 2, 3, &external_test_payload(2, 3), None,
+        );
+        std::fs::write(&sidecar_path, &sidecar).unwrap();
+
+        let loaded = storage.load_chunk_checked(2, 3).unwrap().expect("external chunk");
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let loaded = reopened.load_chunk_checked(2, 3).unwrap().expect("external chunk after reopen");
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
+        assert!(region_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_chunk_filename_uses_absolute_negative_coordinates() {
+        let dir = temp_dir("external_negative_coordinates");
+        let mut storage = WorldStorage::open(&dir);
+        let (_, path, bytes) = install_external_record(
+            &storage, -33, -2, &external_test_payload(-33, -2), None,
+        );
+        assert!(path.ends_with("c.-33.-2.mcc"));
+        std::fs::write(&path, &bytes).unwrap();
+        let chunk = storage.load_chunk_checked(-33, -2).unwrap().unwrap();
+        assert_eq!((chunk.x, chunk.z), (-33, -2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_or_corrupt_external_payload_fails_closed_without_replacement() {
+        for corrupt in [false, true] {
+            let tag = if corrupt { "corrupt" } else { "missing" };
+            let dir = temp_dir(&format!("external_payload_{tag}"));
+            let mut storage = WorldStorage::open(&dir);
+            let payload = external_test_payload(2, 3);
+            let (region_path, sidecar_path, _) = install_external_record(
+                &storage, 2, 3, &payload, corrupt.then_some(&[0x13, 0x37, 0x00][..]),
+            );
+            let original_region = std::fs::read(&region_path).unwrap();
+
+            let error = storage.load_chunk_checked(2, 3).unwrap_err();
+            assert!(error.contains("external chunk"), "{error}");
+            assert!(storage.save_chunk(&generate_chunk(0, 0, 42)).is_err());
+            storage.flush().unwrap();
+            assert_eq!(std::fs::read(&region_path).unwrap(), original_region);
+            if corrupt {
+                assert_eq!(std::fs::read(&sidecar_path).unwrap(), [0x13, 0x37, 0x00]);
+            } else {
+                assert!(!sidecar_path.exists());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn saving_an_unrelated_inline_chunk_preserves_external_bytes() {
+        let dir = temp_dir("external_sidecar_preserved");
+        let mut storage = WorldStorage::open(&dir);
+        let payload = external_test_payload(2, 3);
+        let (region_path, sidecar_path, sidecar) = install_external_record(
+            &storage, 2, 3, &payload, None,
+        );
+        std::fs::write(&sidecar_path, &sidecar).unwrap();
+
+        let loaded = storage.load_chunk_checked(2, 3).unwrap().unwrap();
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        assert!(storage.save_chunk(&loaded).unwrap_err().contains("existing external chunk"));
+        storage.save_chunk(&generate_chunk(0, 0, 42)).unwrap();
+        storage.flush().unwrap();
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let external = reopened.load_chunk_checked(2, 3).unwrap().unwrap();
+        let inline = reopened.load_chunk_checked(0, 0).unwrap().unwrap();
+        assert_eq!((external.x, external.z), (2, 3));
+        assert_eq!((inline.x, inline.z), (0, 0));
+        assert!(region_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_world_noop_save_preserves_external_region_and_sidecar() {
+        let dir = temp_dir("block_world_external_noop");
+        let mut storage = WorldStorage::open(&dir);
+        let mut external_chunk = generate_chunk(2, 3, 42);
+        for section in &mut external_chunk.sections {
+            section.sky_light.data.fill(0);
+        }
+        let payload = external_payload(&external_chunk);
+        let (region_path, sidecar_path, sidecar) = install_external_record(
+            &storage, 2, 3, &payload, None,
+        );
+        std::fs::write(&sidecar_path, &sidecar).unwrap();
+        let region_before = std::fs::read(&region_path).unwrap();
+        drop(storage);
+
+        let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
+        assert_eq!(world.try_chunk_generation_seed_if_missing(2, 3).unwrap(), None);
+        assert!(world.chunks[&(2, 3)].sections.iter()
+            .all(|section| section.sky_light.data.iter().all(|&light| light == 0)));
+        world.save_world().expect("loading and light recomputation alone must save");
+        assert!(world.chunks[&(2, 3)].sections.iter()
+            .any(|section| section.sky_light.data.iter().any(|&light| light != 0)),
+            "save recomputes runtime sky light for the loaded external chunk");
+
+        assert_eq!(std::fs::read(&region_path).unwrap(), region_before);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_world_external_content_edit_is_rejected_without_disk_changes() {
+        let dir = temp_dir("block_world_external_edit");
+        let mut storage = WorldStorage::open(&dir);
+        let payload = external_test_payload(2, 3);
+        let (region_path, sidecar_path, sidecar) = install_external_record(
+            &storage, 2, 3, &payload, None,
+        );
+        std::fs::write(&sidecar_path, &sidecar).unwrap();
+        let region_before = std::fs::read(&region_path).unwrap();
+        drop(storage);
+
+        let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
+        assert_eq!(world.try_chunk_generation_seed_if_missing(2, 3).unwrap(), None);
+        let changed = (2 * 16 + 1, 64, 3 * 16 + 1);
+        assert!(world.set_block(changed, crate::worldgen::STONE));
+        assert_eq!(world.block(changed), Some(crate::worldgen::STONE));
+        let error = world.save_world().expect_err("external content edits must not be discarded");
+        assert!(error.contains("external chunk"), "{error}");
+        assert_eq!(std::fs::read(&region_path).unwrap(), region_before);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_external_sized_world_chunk_write_is_rejected() {
+        let dir = temp_dir("external_sized_write_rejected");
+        let mut storage = WorldStorage::open(&dir);
+        let mut chunk = generate_chunk(0, 0, 42);
+        let mut data = Compound::new();
+        let mut state = 0x5A17_2B31u32;
+        let padding = (0..1_100_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8 as i8
+            })
+            .collect();
+        data.put_byte_array("payload", padding);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 1, y: 64, z: 1, id: "minecraft:chest".into(), data,
+        });
+
+        let error = storage.save_chunk(&chunk).unwrap_err();
+        assert!(error.contains("external storage"), "{error}");
+        storage.flush().unwrap();
+        assert!(!storage.region_path(region_of(0, 0)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_atomic_region_install_leaves_existing_target_tree_untouched() {
+        let dir = temp_dir("region_install_failure");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&generate_chunk(0, 0, 42)).unwrap();
+        let region_path = storage.region_path(region_of(0, 0));
+        std::fs::create_dir(&region_path).unwrap();
+        let marker = region_path.join("original-region-marker");
+        let original = b"keep existing target contents";
+        std::fs::write(&marker, original).unwrap();
+
+        assert!(storage.flush().is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), original);
+        assert!(region_path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

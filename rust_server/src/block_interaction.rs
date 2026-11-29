@@ -905,6 +905,10 @@ pub struct BlockWorld {
 /// persistence. `None` keeps the world purely in memory (the
     /// unit tests and any caller that does not want disk I/O).
     pub storage: Option<crate::storage::WorldStorage>,
+    /// Coordinates whose source record lives in an immutable external `.mcc`
+    /// sidecar. Light-only recalculation is runtime state and must not enqueue
+    /// these chunks for persistence; actual edits still do and fail explicitly.
+    external_chunks: std::collections::BTreeSet<(i32, i32)>,
     /// E65: chunks whose blocks changed since the last `save_world`.
 /// dirty_chunks: std::collections::BTreeSet<(i32, i32)>,
     ///
@@ -1147,6 +1151,7 @@ impl BlockWorld {
             last_projectile_tick: None,
             last_minecart_tick: None,
             storage: None,
+            external_chunks: std::collections::BTreeSet::new(),
             dirty_chunks: std::collections::BTreeSet::new(),
             light_dirty: std::collections::BTreeSet::new(),
             sky_dirty: std::collections::BTreeSet::new(),
@@ -5891,7 +5896,7 @@ impl BlockWorld {
 /// generation (and is queued
 /// for saving so the
     /// Insert a loaded or generated chunk and restore its block-entity state.
-    fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk) {
+    fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk, dirty_on_insert: bool) {
         self.chunks.insert((cx, cz), chunk);
         self.mark_sky_dirty_neighborhood(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
@@ -5909,7 +5914,9 @@ impl BlockWorld {
             );
             self.block_entities.set_slots(pos, &slots);
         }
-        self.dirty_chunks.insert((cx, cz));
+        if dirty_on_insert {
+            self.dirty_chunks.insert((cx, cz));
+        }
     }
 
     /// Load a persisted chunk if present, otherwise return the seed needed to
@@ -5924,18 +5931,20 @@ impl BlockWorld {
         if self.chunks.contains_key(&(cx, cz)) {
             return Ok(None);
         }
-        let stored = match self.storage.as_mut() {
-            Some(storage) => match storage.load_chunk_checked(cx, cz) {
-                Ok(chunk) => chunk,
+        let (stored, external) = match self.storage.as_mut() {
+            Some(storage) => match storage.load_chunk_checked_with_source(cx, cz) {
+                Ok(Some((chunk, external))) => (Some(chunk), external),
+                Ok(None) => (None, false),
                 Err(error) => {
                     self.component_storage_error = Some(error.clone());
                     return Err(error);
                 }
             },
-            None => None,
+            None => (None, false),
         };
         if let Some(stored) = stored {
-            self.insert_chunk(cx, cz, stored);
+            if external { self.external_chunks.insert((cx, cz)); }
+            self.insert_chunk(cx, cz, stored, false);
             Ok(None)
         } else {
             Ok(Some(self.seed))
@@ -5952,7 +5961,7 @@ impl BlockWorld {
         chunk: WorldChunk,
     ) {
         if !self.chunks.contains_key(&(cx, cz)) {
-            self.insert_chunk(cx, cz, chunk);
+            self.insert_chunk(cx, cz, chunk, true);
         }
     }
 
@@ -7435,7 +7444,9 @@ impl BlockWorld {
             debug_assert_eq!(update.block_y_mask & update.empty_block_y_mask, 0);
             debug_assert_eq!((update.sky_y_mask | update.empty_sky_y_mask) & !wire_mask, 0);
             debug_assert_eq!((update.block_y_mask | update.empty_block_y_mask) & !wire_mask, 0);
-            self.dirty_chunks.insert(pos);
+            if !self.external_chunks.contains(&pos) {
+                self.dirty_chunks.insert(pos);
+            }
             out.push((pos.0, pos.1, update));
         }
         out
@@ -8866,7 +8877,7 @@ mod tests {
     #[test]
     fn inserted_stale_chunk_is_settled_before_chunk_payload_and_delta_is_kept() {
         let mut world = BlockWorld::new(42);
-        world.insert_chunk(0, 0, empty_light_chunk(0, 0));
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
         assert!(world.sky_dirty.contains(&(0, 0)));
 
         world.settle_light_before_chunk_send();
@@ -8899,7 +8910,7 @@ mod tests {
         let mut world = BlockWorld::new(42);
         for cx in -1..=2 {
             for cz in -1..=1 {
-                world.insert_chunk(cx, cz, empty_light_chunk(cx, cz));
+                world.insert_chunk(cx, cz, empty_light_chunk(cx, cz), true);
             }
         }
         let roof_y = 66;

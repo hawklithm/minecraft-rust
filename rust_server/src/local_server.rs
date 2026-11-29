@@ -173,9 +173,9 @@ impl LocalServerHandle {
                 effective_commands,
                 effective_difficulty_locked,
             ).map_err(LocalServerError::Initialization)?;
-            world.save_world().map_err(LocalServerError::Initialization)?;
             world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS)
                 .map_err(LocalServerError::Initialization)?;
+            world.save_world().map_err(LocalServerError::Initialization)?;
         }
 
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
@@ -311,6 +311,25 @@ mod tests {
         assert!(!reopened.allow_commands);
         assert!(reopened.difficulty_locked);
         assert_eq!(reopened.seed, 41);
+        let _ = std::fs::remove_dir_all(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_spawn_region_fails_before_saving_existing_world() {
+        let world_dir = temp_world("corrupt_spawn");
+        let storage = WorldStorage::open_with_seed(&world_dir, 41);
+        drop(storage);
+        let level_path = world_dir.join("level.dat");
+        let before_level = std::fs::read(&level_path).unwrap();
+        let region_path = world_dir.join("region/r.-1.-1.mca");
+        std::fs::write(&region_path, b"damaged region").unwrap();
+        let sidecar_path = world_dir.join("state_overrides.bin");
+        std::fs::write(&sidecar_path, b"retain sidecar").unwrap();
+        let result = LocalServerHandle::start(config(world_dir.clone())).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&level_path).unwrap(), before_level);
+        assert_eq!(std::fs::read(&region_path).unwrap(), b"damaged region");
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), b"retain sidecar");
         let _ = std::fs::remove_dir_all(&world_dir);
     }
 
