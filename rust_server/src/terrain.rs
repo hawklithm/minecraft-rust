@@ -25,7 +25,7 @@
 //!    pipeline (this module fixes only the rules surface).
 
 /// Dimension geometry + environment (dimension/*.json, embedded jar).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DimensionProfile {
     pub min_y: i32,
     pub height: i32,

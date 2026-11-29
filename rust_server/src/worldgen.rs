@@ -278,8 +278,8 @@ fn vanilla_vertical_gradient(
 }
 
 /// Vanilla `verticalGradient("bedrock_floor", bottom, aboveBottom(5))`.
-fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
-    vanilla_vertical_gradient(seed_factory, x, y, z, MIN_Y, MIN_Y + 5)
+fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32, bottom: i32) -> bool {
+    vanilla_vertical_gradient(seed_factory, x, y, z, bottom, bottom + 5)
 }
 
 /// Vanilla `verticalGradient("deepslate", absolute(0), absolute(8))`.
@@ -287,9 +287,9 @@ fn vanilla_deepslate_gradient(seed_factory: (i64, i64), x: i32, y: i32, z: i32) 
     vanilla_vertical_gradient(seed_factory, x, y, z, 0, 8)
 }
 
-fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool) -> u32 {
-    let top = top_y.unwrap_or(MIN_Y);
-    if underwater || top < SEA_LEVEL - 2 {
+fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool, bottom: i32, sea_level: i32) -> u32 {
+    let top = top_y.unwrap_or(bottom);
+    if underwater || top < sea_level - 2 {
         BIOME_OCEAN
     } else if temperature > 0.45 {
         BIOME_DESERT
@@ -390,9 +390,19 @@ pub struct WorldChunk {
 /// `overworld/temperature` on a single 16×1×16 plane (its `y_scale` is 0).
 /// Material rules, aquifer, heightmaps and serializers are unchanged.
 pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    generate_chunk_with_profile(chunk_x, chunk_z, seed, DimensionProfile::OVERWORLD)
+}
+
+pub fn generate_chunk_with_profile(
+    chunk_x: i32,
+    chunk_z: i32,
+    seed: u64,
+    profile: DimensionProfile,
+) -> WorldChunk {
+    assert_eq!(profile, DimensionProfile::OVERWORLD, "only the Native overworld profile is executable");
     let vanilla = VanillaDensity::new(seed as i64).expect("density datapack must compile");
     let volume = crate::density_dag::DensityVolume::blocks(
-        16, HEIGHT, 16, chunk_x * 16, MIN_Y, chunk_z * 16,
+        16, profile.height, 16, chunk_x * 16, profile.min_y, chunk_z * 16,
     ).expect("valid chunk volume");
     let densities = vanilla.world
         .sample_volume_router("final_density", &volume)
@@ -406,21 +416,19 @@ pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
         .sample_volume(temperature_root, &climate_volume)
         .expect("temperature volume must evaluate")
         .into_iter().map(f64::from).collect();
-    // E46: resolve each 4×4×4 cell's biome from the vanilla 6-root climate
-    // lookup (Climate.Sampler.sample at block coords, quart = cell corner).
-    // The climate volume is 4×96×4 cells (step 4), one value per cell.
-    let climate_grid = resolve_biomes(&vanilla, chunk_x, chunk_z);
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures, &climate_grid)
+    let climate_grid = resolve_biomes(&vanilla, chunk_x, chunk_z, profile);
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, profile, &densities, &temperatures, &climate_grid)
 }
 
 /// Sample the six climate roots over the 4×96×4 cell grid and resolve each
 /// cell to a vanilla biome name via `climate::BiomeClimate`. Returns 1536
 /// names indexed `((yq << 2) | zq) << 2 | xq` per section (4×4×4 cells).
-fn resolve_biomes(vanilla: &VanillaDensity, chunk_x: i32, chunk_z: i32) -> Vec<String> {
+fn resolve_biomes(vanilla: &VanillaDensity, chunk_x: i32, chunk_z: i32, profile: DimensionProfile) -> Vec<String> {
     use crate::climate::BiomeClimate;
     let climate = BiomeClimate::new();
+    let cells_y = profile.height / 4;
     let cell_volume = crate::density_dag::DensityVolume::new(
-        4, HEIGHT / 4, 4, chunk_x * 16, MIN_Y, chunk_z * 16, 4, 4, 4,
+        4, cells_y, 4, chunk_x * 16, profile.min_y, chunk_z * 16, 4, 4, 4,
     ).expect("valid climate cell volume");
     let temperature = vanilla.world.sample_volume_router("temperature", &cell_volume)
         .expect("temperature volume must evaluate");
@@ -469,7 +477,7 @@ pub fn generate_chunk_bounded(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChu
     // passes an all-plains climate grid — the wire biome palette is not part of
     // the bounded-vs-DAG block regression (see ledger E42/E46).
     let climate_grid = vec!["plains".to_string(); SECTION_COUNT * 64];
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, &densities, &temperatures, &climate_grid)
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, DimensionProfile::OVERWORLD, &densities, &temperatures, &climate_grid)
 }
 
 /// Shared two-pass placement: density → substance (doFill) → material rules
@@ -478,20 +486,25 @@ fn generate_chunk_from_densities(
     chunk_x: i32,
     chunk_z: i32,
     seed: u64,
+    profile: DimensionProfile,
     densities: &[f32],
     temperatures: &[f64],
     climate_grid: &[String],
 ) -> WorldChunk {
-    let volume = crate::density_dag::DensityVolume::blocks(16, HEIGHT, 16, 0, 0, 0)
+    let min_y = profile.min_y;
+    let height = profile.height;
+    let section_count = profile.sections() as usize;
+    let sea_level = profile.sea_level;
+    let volume = crate::density_dag::DensityVolume::blocks(16, height, 16, 0, 0, 0)
         .expect("valid chunk volume");
     assert_eq!(densities.len(), volume.size(), "density volume must cover the chunk");
     assert_eq!(temperatures.len(), 256, "climate plane must cover 256 columns");
-    assert_eq!(climate_grid.len(), SECTION_COUNT * 64, "climate grid must cover 1536 cells");
-    let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
-        .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
+    assert_eq!(climate_grid.len(), section_count * 64, "climate grid must cover all cells");
+    let mut sections: Vec<WorldSection> = (0..section_count)
+        .map(|i| WorldSection::empty((i as i32 + min_y / 16) as i8))
         .collect();
     let mut biome_map = [[BIOME_PLAINS; 16]; 16];
-    let mut top_solid = [[MIN_Y - 1; 16]; 16];
+    let mut top_solid = [[min_y - 1; 16]; 16];
     let bedrock_floor_factory = material_rule_random_factory(seed as i64, "minecraft:bedrock_floor");
     let deepslate_factory = material_rule_random_factory(seed as i64, "minecraft:deepslate");
 
@@ -499,11 +512,11 @@ fn generate_chunk_from_densities(
         for lx in 0..16usize {
             let wx = chunk_x * 16 + lx as i32;
             let wz = chunk_z * 16 + lz as i32;
-            let mut column = vec![AIR; HEIGHT as usize];
+            let mut column = vec![AIR; height as usize];
 
             // ---- Pass 1: NoiseBasedChunkGenerator.doFill (L446-470) ----
-            for yi in 0..HEIGHT as usize {
-                let by = MIN_Y + yi as i32;
+            for yi in 0..height as usize {
+                let by = min_y + yi as i32;
                 let density = densities[volume.index_unchecked(lx as i32, yi as i32, lz as i32)];
                 column[yi] = if is_solid_density(density) {
                     STONE // null substance → settings.defaultBlock()
@@ -511,7 +524,7 @@ fn generate_chunk_from_densities(
                     // Aquifer.createDisabled → FluidPicker.computeFluid().at(y)
                     if by < LAVA_LEVEL {
                         LAVA
-                    } else if by < SEA_LEVEL {
+                    } else if by < sea_level {
                         WATER
                     } else {
                         AIR
@@ -520,8 +533,8 @@ fn generate_chunk_from_densities(
             }
 
             // ---- Pass 2a: underground / bedrock_floor material rules ----
-            for yi in 0..HEIGHT as usize {
-                let by = MIN_Y + yi as i32;
+            for yi in 0..height as usize {
+                let by = min_y + yi as i32;
                 if column[yi] == STONE {
                     if vanilla_deepslate_gradient(deepslate_factory, wx, by, wz) {
                         column[yi] = DEEPSLATE;
@@ -529,27 +542,27 @@ fn generate_chunk_from_densities(
                 }
             }
             for yi in 0..=5usize {
-                let by = MIN_Y + yi as i32;
-                if vanilla_bedrock_floor(bedrock_floor_factory, wx, by, wz) {
+                let by = min_y + yi as i32;
+                if vanilla_bedrock_floor(bedrock_floor_factory, wx, by, wz, min_y) {
                     column[yi] = BEDROCK;
                 }
             }
 
             // ---- Pass 2b: surface rules (default biome surface) ----
             let mut top: Option<usize> = None;
-            for yi in (0..HEIGHT as usize).rev() {
+            for yi in (0..height as usize).rev() {
                 if is_solid(column[yi]) {
                     top = Some(yi);
                     break;
                 }
             }
-            let top_y = top.map(|t| MIN_Y + t as i32);
-            let underwater = top_y.map_or(false, |y| y < SEA_LEVEL)
-                || (top_y.map_or(false, |y| y < SEA_LEVEL - 1)
-                    && top.map_or(false, |t| t + 1 < HEIGHT as usize && column[t + 1] == WATER));
-            let biome = classify_biome(temperatures[lx + lz * 16], top_y, underwater);
+            let top_y = top.map(|t| min_y + t as i32);
+            let underwater = top_y.map_or(false, |y| y < sea_level)
+                || (top_y.map_or(false, |y| y < sea_level - 1)
+                    && top.map_or(false, |t| t + 1 < height as usize && column[t + 1] == WATER));
+            let biome = classify_biome(temperatures[lx + lz * 16], top_y, underwater, min_y, sea_level);
             biome_map[lx][lz] = biome;
-            top_solid[lx][lz] = top_y.unwrap_or(MIN_Y - 1);
+            top_solid[lx][lz] = top_y.unwrap_or(min_y - 1);
 
             if let Some(t) = top {
                 let surface_id = match biome {
@@ -568,8 +581,8 @@ fn generate_chunk_from_densities(
             }
 
             // ---- Write column into sections (+ bounded sky light) ----
-            for yi in 0..HEIGHT as usize {
-                let by = MIN_Y + yi as i32;
+            for yi in 0..height as usize {
+                let by = min_y + yi as i32;
                 let si = yi / 16;
                 let ly = yi % 16;
                 let id = column[yi];
@@ -1731,7 +1744,7 @@ mod tests {
             for x in 0..16 {
                 for y in MIN_Y..MIN_Y + 6 {
                     writer.write_all(&[u8::from(vanilla_bedrock_floor(
-                        factory, x, y, z,
+                        factory, x, y, z, MIN_Y,
                     ))]).unwrap();
                 }
             }

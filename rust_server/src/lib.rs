@@ -56,6 +56,7 @@ mod anvil;
 mod chunk_nbt;
 mod storage;
 mod world_gen_saved_data;
+mod worldgen_plan;
 mod clock_saved_data;
 mod game_rules_saved_data;
 mod world_border_saved_data;

@@ -131,7 +131,7 @@ impl WorldGenSavedData {
         &self.root
     }
 
-    fn from_root(root: Compound, raw_nbt: Vec<u8>) -> Result<Self, String> {
+    pub(crate) fn from_root(root: Compound, raw_nbt: Vec<u8>) -> Result<Self, String> {
         let value = Self { root, raw_nbt };
         value.validate()?;
         Ok(value)
