@@ -3725,6 +3725,20 @@ impl BlockWorld {
             },
         };
         self.game_rules.set(&key, new_value)?;
+        // 原生 `GameRules#set` 对每个规则都调用 `server.onGameRuleChanged`；
+        // 这里只同步已有真实消费者的规则。流体源转换由 `FluidRuntime`
+        // 实现，但此前从未从规则表写入，改规则不会影响液体行为。
+        if matches!(
+            key.as_str(),
+            "minecraft:water_source_conversion" | "minecraft:lava_source_conversion"
+        ) {
+            let on = matches!(new_value, crate::game_rules_saved_data::RuleValue::Bool(true));
+            if key == "minecraft:water_source_conversion" {
+                self.fluid.water_source_conversion = on;
+            } else {
+                self.fluid.lava_source_conversion = on;
+            }
+        }
         // 原生 `MinecraftServer#onGameRuleChanged`：`ADVANCE_TIME` 变化后广播
         // 一次完整时钟同步，让客户端的 rate 立刻跟上（`MinecraftServer.java:2159-2161`）。
         if key == "minecraft:advance_time" {
@@ -6208,6 +6222,33 @@ impl BlockWorld {
         world.clock_saved_data = clock_saved_data;
         world.weather_saved_data = weather_saved_data;
         world.game_rules = game_rules;
+        // Runtime consumers must be re-applied from the loaded rule table:
+        // their defaults are Native's, but a saved world may have overridden
+        // any of them. Previously these only took effect after the next
+        // `/gamerule` write in the same session.
+        for (key, target) in [
+            ("minecraft:water_source_conversion", 0usize),
+            ("minecraft:lava_source_conversion", 1usize),
+        ] {
+            if let Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(on))) =
+                world.game_rules.get(key)
+            {
+                match target {
+                    0 => world.fluid.water_source_conversion = on,
+                    _ => world.fluid.lava_source_conversion = on,
+                }
+            }
+        }
+        if let Ok(Some(crate::game_rules_saved_data::RuleValue::Int(speed))) =
+            world.game_rules.get("minecraft:random_tick_speed")
+        {
+            world.crops.random_tick_speed = speed.max(0) as u32;
+        }
+        if let Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(on))) =
+            world.game_rules.get("minecraft:locator_bar")
+        {
+            world.locator_bar = on;
+        }
         world.difficulty = crate::food::Difficulty::from_id(storage.level.difficulty as u8)
             .unwrap_or(crate::food::Difficulty::Normal);
         world.natural_regen = storage.level.natural_regen;
@@ -9721,7 +9762,7 @@ mod tests {
         assert_eq!(reopened.game_rules.get("minecraft:advance_weather").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
         assert_eq!(reopened.game_rules.get("minecraft:random_tick_speed").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Int(7)));
         assert!(!reopened.natural_regen,"the native rule wins over level.dat on reopen");
-        assert_eq!(reopened.crops.random_tick_speed,3,"the crop consumer is not restored from the sidecar yet");
+        assert_eq!(reopened.crops.random_tick_speed,7,"the crop consumer is restored from the sidecar");
         let _=std::fs::remove_dir_all(&dir);
     }
 
@@ -9879,6 +9920,27 @@ mod tests {
         // Clamping pulls a far player back inside.
         let (x,z)=world.border_clamp(500.0,-500.0);
         assert!(world.border_contains(x,z));
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fluid_conversion_rules_reach_the_runtime_and_survive_a_cold_reopen(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_fluid_rules_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4270,&dir);
+        // Native defaults: water converts to a source, lava does not.
+        assert!(world.fluid.can_convert_to_source(crate::fluids::FluidKind::Water));
+        assert!(!world.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava));
+
+        // Writing the rules must reach the already-implemented fluid runtime.
+        world.apply_game_rule("water_source_conversion",Some("false")).unwrap();
+        world.apply_game_rule("lava_source_conversion",Some("true")).unwrap();
+        assert!(!world.fluid.can_convert_to_source(crate::fluids::FluidKind::Water));
+        assert!(world.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava));
+
+        world.save_world().unwrap();
+        let reopened=BlockWorld::with_storage(4270,&dir);
+        assert!(!reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Water),"the water rule is restored on reopen");
+        assert!(reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava),"the lava rule is restored on reopen");
         let _=std::fs::remove_dir_all(&dir);
     }
 
