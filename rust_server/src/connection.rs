@@ -7309,44 +7309,28 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                     lines.push(format!("rotate -> yaw {yaw} pitch {pitch} (CB 69)"));
                 }
                 "gamerule" => {
-                    // `gamerule [name [true|false]]` —— 只支持 E77 接进来的两条。
+                    // Native `data/minecraft/game_rules.dat` 是权威值；命令只读写
+                    // 这一张表，两个已有消费者（自然回血、randomTickSpeed）
+                    // 由 `apply_game_rule` 一并同步。
                     let name = parts.get(1).copied().unwrap_or("");
-                    let value = parts.get(2).map(|v| v.eq_ignore_ascii_case("true"));
-                    match (name, value) {
-                        ("naturalRegeneration", Some(on)) => {
-                            w.natural_regen = on;
-                            lines.push(format!("naturalRegeneration = {on}"));
+                    if name.is_empty() {
+                        // 原生 `gamerule` 无参数时列出全部规则。
+                        let mut all: Vec<(String, String)> = w
+                            .game_rules
+                            .entries()
+                            .into_iter()
+                            .map(|(key, value)| (key, value.as_wire_string()))
+                            .collect();
+                        all.sort();
+                        for (key, value) in all {
+                            lines.push(format!("{key} = {value}"));
                         }
-                        ("naturalRegeneration", None) => {
-                            lines.push(format!("naturalRegeneration = {}", w.natural_regen));
+                    } else {
+                        match w.apply_game_rule(name, parts.get(2).copied()) {
+                            Ok(Some(value)) => lines.push(format!("{name} = {value}")),
+                            Ok(None) => lines.push(format!("unknown gamerule: {name}")),
+                            Err(error) => lines.push(error),
                         }
-                        // E96: `gamerule randomTickSpeed <n>` — 作物生长采样次数/段。
-                        ("randomTickSpeed", _) => {
-                            if let Some(raw) = parts.get(2) {
-                                let speed = raw.parse::<u32>().unwrap_or(3);
-                                w.crops.random_tick_speed = speed;
-                                lines.push(format!("randomTickSpeed = {speed}"));
-                            } else {
-                                lines.push(format!(
-                                    "randomTickSpeed = {}",
-                                    w.crops.random_tick_speed
-                                ));
-                            }
-                        }
-                        ("", _) => lines.push(format!(
-                            "naturalRegeneration = {} | difficulty = {}",
-                            w.natural_regen,
-                            w.difficulty.name()
-                        )),
-                        // E142: `GameRules.LOCATOR_BAR`（CB 141 的总开关）。
-                        ("locatorBar" | "locator_bar", Some(on)) => {
-                            w.locator_bar = on;
-                            lines.push(format!("locatorBar = {on}"));
-                        }
-                        ("locatorBar" | "locator_bar", None) => {
-                            lines.push(format!("locatorBar = {}", w.locator_bar));
-                        }
-                        _ => lines.push(format!("unknown gamerule: {name}")),
                     }
                 }
                 "food" => {
@@ -8250,16 +8234,18 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
         // defaults are overridden by the world's live rule state.
         "gamerules_sync" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            // The world's Native rule map is authoritative; the pinned registry
+            // table only supplies rules the world has not stored yet.
             let mut rules: Vec<(String, String)> =
                 crate::game_rule_data::GAME_RULE_DEFAULTS
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect();
-            // Live overrides for the rules the world actually tracks. The
-            // natural-regeneration key is the 26.3 name (see gamerules.tsv).
-            for (key, value) in rules.iter_mut() {
-                if key == "minecraft:natural_health_regeneration" {
-                    *value = w.natural_regen.to_string();
+            for (key, value) in w.game_rules.entries() {
+                if let Some(slot) = rules.iter_mut().find(|(k, _)| *k == key) {
+                    slot.1 = value.as_wire_string();
+                } else {
+                    rules.push((key, value.as_wire_string()));
                 }
             }
             let borrowed: Vec<(&str, &str)> =

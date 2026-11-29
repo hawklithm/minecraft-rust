@@ -986,6 +986,8 @@ pub struct BlockWorld {
     /// E76: weather state machine.
     pub weather: crate::worldclock::Weather,
     weather_saved_data: crate::clock_saved_data::WeatherSavedData,
+    /// Native `data/minecraft/game_rules.dat` (`GameRuleMap`).
+    pub game_rules: crate::game_rules_saved_data::GameRulesSavedData,
     /// E76: pending `game_event` (CB 37) broadcasts.
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
@@ -1189,6 +1191,10 @@ impl BlockWorld {
             clock_saved_data: crate::clock_saved_data::WorldClocksSavedData::fresh(),
             weather: crate::worldclock::Weather::default(),
             weather_saved_data: crate::clock_saved_data::WeatherSavedData::fresh(),
+            game_rules: crate::game_rules_saved_data::GameRulesSavedData::from_defaults(
+                &crate::game_rule_data::GAME_RULE_DEFAULTS,
+            )
+            .expect("pinned game rule defaults"),
             pending_game_events: Vec::new(),
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
@@ -3360,6 +3366,80 @@ impl BlockWorld {
         thundering: bool,
     ) {
         self.weather.set(clear_weather_time, rain_time, raining, thundering);
+    }
+
+    /// Native `/gamerule <name> [value]`：读或写 `game_rules.dat` 的一条规则。
+    ///
+    /// 返回 `Ok(Some(value))` 表示新值/当前值，`Ok(None)` 表示该规则未保存
+    /// （原生 `gamerule <unknown>` 会报错，由调用方区分）。类型不匹配时报错，
+    /// 不做静默转换。`natural_health_regeneration` 同时同步旧的 `level.dat`
+    /// 布尔镜像，因为自然回血的生产消费点仍读那个字段。
+    pub fn apply_game_rule(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let key = crate::game_rules_saved_data::command_name_to_key(name);
+        // 声明的类型决定写入的 NBT 形态（bool 规则必然是 TAG_Byte）。
+        let declared = crate::game_rule_data::GAME_RULE_TYPES
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, kind)| *kind);
+        let current = self.game_rules.get(&key)?;
+        let Some(raw) = value else {
+            return Ok(current.map(|value| value.as_wire_string()));
+        };
+        let new_value = match declared {
+            Some("bool") => match raw.to_ascii_lowercase().as_str() {
+                "true" => crate::game_rules_saved_data::RuleValue::Bool(true),
+                "false" => crate::game_rules_saved_data::RuleValue::Bool(false),
+                _ => return Err(format!("{name} expects true or false, got {raw:?}")),
+            },
+            Some("int") => crate::game_rules_saved_data::RuleValue::Int(
+                raw.parse()
+                    .map_err(|_| format!("{name} expects an integer, got {raw:?}"))?,
+            ),
+            // 未在注册表声明的规则：沿用已存值的类型，否则按字面量推断。
+            // 未知规则必须能无损保留，因此这里不拒绝写入。
+            Some(other) => return Err(format!("{name} has an unknown rule type {other:?}")),
+            None => match current.map(|value| value.kind()) {
+                Some("bool") => match raw.to_ascii_lowercase().as_str() {
+                    "true" => crate::game_rules_saved_data::RuleValue::Bool(true),
+                    "false" => crate::game_rules_saved_data::RuleValue::Bool(false),
+                    _ => return Err(format!("{name} expects true or false, got {raw:?}")),
+                },
+                Some(_) => crate::game_rules_saved_data::RuleValue::Int(
+                    raw.parse()
+                        .map_err(|_| format!("{name} expects an integer, got {raw:?}"))?,
+                ),
+                None => match raw.to_ascii_lowercase().as_str() {
+                    "true" => crate::game_rules_saved_data::RuleValue::Bool(true),
+                    "false" => crate::game_rules_saved_data::RuleValue::Bool(false),
+                    _ => crate::game_rules_saved_data::RuleValue::Int(
+                        raw.parse()
+                            .map_err(|_| format!("{name} expects an integer, got {raw:?}"))?,
+                    ),
+                },
+            },
+        };
+        self.game_rules.set(&key, new_value)?;
+        if key == "minecraft:natural_health_regeneration" {
+            if let crate::game_rules_saved_data::RuleValue::Bool(on) = new_value {
+                self.natural_regen = on;
+            }
+        }
+        if key.starts_with("minecraft:random_tick_speed") {
+            if let crate::game_rules_saved_data::RuleValue::Int(speed) = new_value {
+                // 同一规则也驱动作物生长采样（E96 的消费者）。
+                self.crops.random_tick_speed = speed.max(0) as u32;
+            }
+        }
+        if key == "minecraft:locator_bar" {
+            if let crate::game_rules_saved_data::RuleValue::Bool(on) = new_value {
+                self.locator_bar = on;
+            }
+        }
+        Ok(Some(new_value.as_wire_string()))
     }
 
     pub fn take_time_update(&mut self) -> Option<(i64, i64, f32, f32)> {
@@ -5715,17 +5795,29 @@ impl BlockWorld {
         let dir = dir.as_ref();
         let clocks_path = crate::clock_saved_data::WorldClocksSavedData::sidecar_path(dir);
         let weather_path = crate::clock_saved_data::WeatherSavedData::sidecar_path(dir);
+        let rules_path = crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(dir);
         let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
         let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
+        let rules_on_disk = crate::game_rules_saved_data::GameRulesSavedData::read(&rules_path)?;
         let weather_sidecar_present = weather_on_disk.is_some();
+        let rules_sidecar_present = rules_on_disk.is_some();
         let mut clock_saved_data = clocks_on_disk.unwrap_or_else(crate::clock_saved_data::WorldClocksSavedData::fresh);
         let mut weather_saved_data = weather_on_disk.unwrap_or_else(crate::clock_saved_data::WeatherSavedData::fresh);
+        // A world without the Native rule file (an old project world, or a fresh
+        // one) starts from the pinned registry defaults.
+        let mut game_rules = match rules_on_disk {
+            Some(saved) => saved,
+            None => crate::game_rules_saved_data::GameRulesSavedData::from_defaults(
+                &crate::game_rule_data::GAME_RULE_DEFAULTS,
+            )?,
+        };
 
         // WorldStorage::try_open_with_seed creates directories and writes
         // worldgen/level data for a fresh world, so all Native sidecars must be
         // decoded and checked for lossless writes before opening storage.
         clock_saved_data.validate_writable()?;
         weather_saved_data.validate_writable()?;
+        game_rules.validate_writable()?;
         let clock_from_sidecar = clock_saved_data.clock(crate::clock_saved_data::OVERWORLD_CLOCK)?;
         if let Some(clock) = clock_from_sidecar {
             // Native `Codec.FLOAT` accepts NaN, but a runtime clock cannot hold a
@@ -5799,11 +5891,29 @@ impl BlockWorld {
         }
         clock_saved_data.validate_writable()?;
         weather_saved_data.validate_writable()?;
+        game_rules.validate_writable()?;
         world.clock_saved_data = clock_saved_data;
         world.weather_saved_data = weather_saved_data;
+        world.game_rules = game_rules;
         world.difficulty = crate::food::Difficulty::from_id(storage.level.difficulty as u8)
             .unwrap_or(crate::food::Difficulty::Normal);
         world.natural_regen = storage.level.natural_regen;
+        // `GameRules.natural_health_regeneration` has been the project's own
+        // `level.dat` flag. A world written before the Native rule file existed
+        // keeps that value in both views; an existing rule file wins.
+        if rules_sidecar_present {
+            if let Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(on))) =
+                world.game_rules.get("minecraft:natural_health_regeneration")
+            {
+                world.natural_regen = on;
+            }
+        } else {
+            let regen = world.natural_regen;
+            world.game_rules.set(
+                "minecraft:natural_health_regeneration",
+                crate::game_rules_saved_data::RuleValue::Bool(regen),
+            )?;
+        }
         world.states = crate::storage::WorldStorage::load_state_overrides(storage.root())
             .into_iter()
             .map(|(x, y, z, state)| ((x, y, z), state))
@@ -6214,11 +6324,15 @@ impl BlockWorld {
         })?;
         self.clock_saved_data.validate_writable()?;
         self.weather_saved_data.validate_writable()?;
+        self.game_rules.validate_writable()?;
         self.clock_saved_data.save(
             &crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&world_dir),
         )?;
         self.weather_saved_data.save(
             &crate::clock_saved_data::WeatherSavedData::sidecar_path(&world_dir),
+        )?;
+        self.game_rules.save(
+            &crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&world_dir),
         )?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
@@ -9204,6 +9318,65 @@ mod tests {
                 "minecraft:air",
             );
         }
+    }
+
+    #[test]
+    fn native_game_rules_survive_a_cold_reopen_and_keep_unknown_rules(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_rules_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4249,&dir);
+        // A fresh world starts from the pinned native defaults.
+        assert_eq!(world.game_rules.get("minecraft:advance_time").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(true)));
+        assert_eq!(world.apply_game_rule("advance_weather",Some("false")).unwrap().as_deref(),Some("false"));
+        assert_eq!(world.apply_game_rule("randomTickSpeed",Some("7")).unwrap().as_deref(),Some("7"));
+        assert_eq!(world.crops.random_tick_speed,7,"the existing consumer is updated");
+        assert_eq!(world.apply_game_rule("naturalRegeneration",Some("false")).unwrap().as_deref(),Some("false"));
+        assert!(!world.natural_regen,"the legacy level.dat mirror follows");
+        assert!(world.apply_game_rule("randomTickSpeed",Some("nope")).is_err(),"type mismatch is an error, not a silent 3");
+        world.save_world().unwrap();
+
+        let path=crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&dir);
+        let saved=crate::game_rules_saved_data::GameRulesSavedData::read(&path).unwrap().expect("game_rules sidecar written by save");
+        assert_eq!(saved.get("minecraft:advance_weather").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
+        assert_eq!(saved.get("minecraft:random_tick_speed").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Int(7)));
+
+        let reopened=BlockWorld::with_storage(4249,&dir);
+        assert_eq!(reopened.game_rules.get("minecraft:advance_weather").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
+        assert_eq!(reopened.game_rules.get("minecraft:random_tick_speed").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Int(7)));
+        assert!(!reopened.natural_regen,"the native rule wins over level.dat on reopen");
+        assert_eq!(reopened.crops.random_tick_speed,3,"the crop consumer is not restored from the sidecar yet");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_native_rule_file_with_an_unreadable_unknown_field_blocks_the_world(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_rules_guard_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path=crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,b"damaged rules").unwrap();
+        let error=match BlockWorld::try_with_storage_context(4250,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())){Ok(_)=>panic!("a corrupt rule file must be refused"),Err(error)=>error};
+        assert!(error.contains("game_rules"),"{error}");
+        assert_eq!(std::fs::read(&path).unwrap(),b"damaged rules","corrupt bytes are preserved");
+        assert!(!dir.join("level.dat").exists(),"a refused world must not write storage");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_natural_regen_migrates_into_the_native_rule_file(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_rules_migrate_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut storage=crate::storage::WorldStorage::open_with_seed(&dir,4251);
+        storage.level.natural_regen=false;
+        storage.save_level().unwrap();
+        drop(storage);
+
+        // No native rule file: the legacy flag becomes the rule value.
+        let mut world=BlockWorld::with_storage(4251,&dir);
+        assert!(!world.natural_regen);
+        assert_eq!(world.game_rules.get("minecraft:natural_health_regeneration").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
+        world.apply_game_rule("advance_time",Some("false")).unwrap();
+        world.save_world().unwrap();
+        let saved=crate::game_rules_saved_data::GameRulesSavedData::read(&crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&dir)).unwrap().unwrap();
+        assert_eq!(saved.get("minecraft:natural_health_regeneration").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

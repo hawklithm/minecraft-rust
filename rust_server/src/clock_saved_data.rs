@@ -637,7 +637,7 @@ fn validate_nbt_consumed(bytes: &[u8], saved_kind: &str) -> Result<Option<String
 const CANONICAL_F32_NAN: u32 = 0x7fc0_0000;
 const CANONICAL_F64_NAN: u64 = 0x7ff8_0000_0000_0000;
 
-fn float_bits_loss(bits: u32) -> Option<&'static str> {
+pub(crate) fn float_bits_loss(bits: u32) -> Option<&'static str> {
     let value = f32::from_bits(bits);
     if value.is_nan() {
         (bits != CANONICAL_F32_NAN)
@@ -649,7 +649,7 @@ fn float_bits_loss(bits: u32) -> Option<&'static str> {
     }
 }
 
-fn double_bits_loss(bits: u64) -> Option<&'static str> {
+pub(crate) fn double_bits_loss(bits: u64) -> Option<&'static str> {
     let value = f64::from_bits(bits);
     if value.is_nan() {
         (bits != CANONICAL_F64_NAN)

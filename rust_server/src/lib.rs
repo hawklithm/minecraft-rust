@@ -54,6 +54,7 @@ mod chunk_nbt;
 mod storage;
 mod world_gen_saved_data;
 mod clock_saved_data;
+mod game_rules_saved_data;
 mod noise;
 mod density;
 mod structure_types;
