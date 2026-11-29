@@ -763,6 +763,15 @@ pub(crate) struct PlayerSessionCleanup {
     pub save_error: Option<String>,
 }
 
+/// One successfully resolved `LivingEntity.randomTeleport` produced while the
+/// world lock is held. The owning connection drains this in order and performs
+/// socket I/O only after releasing the world lock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerTeleportIntent {
+    pub target: (f64, f64, f64),
+    pub side_effect_packets: Vec<(u32, Vec<u8>)>,
+}
+
 pub struct BlockWorld {
     pub seed: u64,
     /// Deterministic RNG state for item-level randomness (currently the Unbreaking
@@ -806,6 +815,11 @@ pub struct BlockWorld {
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
+    /// Per-entity `Entity.random` approximation: independently entropy-seeded
+    /// Java-48 streams, never derived from level/item RNG state.
+    player_teleport_rng: std::collections::BTreeMap<u64, crate::core::LegacyRandom>,
+    /// Successful random teleports waiting for their owning connection.
+    player_teleport_intents: std::collections::BTreeMap<u64, Vec<PlayerTeleportIntent>>,
     /// Runtime PlayerList latency, in milliseconds; not part of player storage.
     player_latency_ms: std::collections::BTreeMap<u64, u32>,
     /// PlayerList.tick broadcasts UPDATE_LATENCY every 601 global world ticks.
@@ -1093,6 +1107,8 @@ impl BlockWorld {
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
+            player_teleport_rng: std::collections::BTreeMap::new(),
+            player_teleport_intents: std::collections::BTreeMap::new(),
             player_latency_ms: std::collections::BTreeMap::new(),
             player_latency_tick_count: 0,
             player_latency_update_due: false,
@@ -1502,6 +1518,7 @@ impl BlockWorld {
         self.cooldown_ticks.remove(&key);
         self.attack_ticks.remove(&key);
         self.player_take_xp_delay.remove(&key);
+        self.clear_player_teleport_runtime(key);
         self.client_information.remove(&key);
         self.debug_subscriptions.remove(&key);
         self.crafting.remove(&key);
@@ -1943,6 +1960,255 @@ impl BlockWorld {
         }
     }
 
+    /// Consume only intents produced by a successful random teleport. This is
+    /// called while holding `ServerState.world`, before any connection awaits.
+    pub fn take_player_teleport_intents(&mut self, key: u64) -> Vec<PlayerTeleportIntent> {
+        self.player_teleport_intents.remove(&key).unwrap_or_default()
+    }
+
+    /// Entity-owned transient randomness/queued packets end with the entity.
+    /// Called by the token-owned session leave path.
+    pub(crate) fn clear_player_teleport_runtime(&mut self, key: u64) {
+        self.player_teleport_rng.remove(&key);
+        self.player_teleport_intents.remove(&key);
+    }
+
+    fn teleport_randomly(&mut self, key: u64, diameter_bits: u32, directional_particles: bool) {
+        let Some(&origin) = self.players.get(&key) else { return };
+        let Some(&entity_id) = self.player_entity_ids.get(&key) else { return };
+        let diameter = f64::from(f32::from_bits(diameter_bits));
+        if !diameter.is_finite() || diameter < 0.0 { return; }
+
+        let mut rng = self.player_teleport_rng.remove(&key).unwrap_or_else(|| {
+            let mut entropy = crate::sound_particle::SoundSeedGenerator::new();
+            crate::core::LegacyRandom::new(entropy.next_long())
+        });
+        for _ in 0..16 {
+            // Native draws x, y, z in this order before stopRiding/randomTeleport.
+            let x = origin.0 + (rng.next_double() - 0.5) * diameter;
+            let raw_y = origin.1 + (rng.next_double() - 0.5) * diameter;
+            let z = origin.2 + (rng.next_double() - 0.5) * diameter;
+            let y = raw_y.clamp(MIN_Y as f64, (MIN_Y + HEIGHT - 1) as f64);
+
+            // Native calls stopRiding on every attempt, even if all candidates
+            // fail. Minecarts are the only passenger relation currently modeled.
+            if let Some(cart) = self.cart_ridden_by(key) {
+                self.dismount_minecart(cart, key);
+            }
+
+            let Some(target) = self.random_teleport_candidate(x, y, z) else { continue };
+            self.players.insert(key, target);
+            let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+            let tracked_viewers: Vec<u64> = self.entity_seen_by.get(&entity_id)
+                .into_iter()
+                .flat_map(|seen| seen.iter())
+                .filter_map(|&viewer| {
+                    (viewer != key && self.player_entity_broadcast_to(entity_id, viewer))
+                        .then_some(viewer)
+                })
+                .collect();
+            let position_sync = crate::game_packets_extra::encode_entity_position_sync(
+                entity_id, target, yaw, pitch, true,
+            );
+            for viewer in tracked_viewers {
+                self.send_to(viewer, crate::game_packets_data::CB_ENTITY_POSITION_SYNC,
+                    position_sync.clone());
+            }
+            let side_effect_packets = self.queue_player_teleport_side_effects(
+                key, entity_id, origin, target, directional_particles,
+            );
+            self.player_teleport_intents
+                .entry(key)
+                .or_default()
+                .push(PlayerTeleportIntent { target, side_effect_packets });
+            break;
+        }
+        self.player_teleport_rng.insert(key, rng);
+    }
+
+    fn random_teleport_candidate(
+        &self,
+        x: f64,
+        sampled_y: f64,
+        z: f64,
+    ) -> Option<(f64, f64, f64)> {
+        // WorldBorder.clampVec3ToBound in the fixed overworld clamps X/Z only.
+        const BORDER_MAX: f64 = 29_999_984.0;
+        const BORDER_EPSILON: f64 = 9.999_999_747_378_752e-6;
+        let x = x.clamp(-BORDER_MAX, BORDER_MAX - BORDER_EPSILON);
+        let z = z.clamp(-BORDER_MAX, BORDER_MAX - BORDER_EPSILON);
+        let block_x = floor_block_coord(x);
+        let block_z = floor_block_coord(z);
+        let mut support_y = floor_block_coord(sampled_y).checked_sub(1)?;
+        if self.block((block_x, floor_block_coord(sampled_y), block_z)).is_none() {
+            return None;
+        }
+        let mut target_y = sampled_y;
+        while support_y >= MIN_Y {
+            let support_pos = (block_x, support_y, block_z);
+            let support_id = self.block(support_pos)?;
+            if teleport_tag_contains("entities_can_teleport_to", support_id) {
+                if teleport_tag_contains("consumable_does_not_teleport_to", support_id) {
+                    return None;
+                }
+                let target = (x, target_y, z);
+                if self.player_aabb_is_clear(target)
+                    && !self.player_aabb_contains_liquid(target)
+                    && !self.player_aabb_has_forbidden_block(target)
+                {
+                    // LivingEntity.canRandomlyTeleportTo is true for the base
+                    // implementation; specialized entity overrides are outside
+                    // this player-only consumer.
+                    return Some(target);
+                }
+                // Native returns on the first teleportable support block even
+                // when checkPositionAndTeleport rejects that candidate.
+                return None;
+            }
+            support_y -= 1;
+            target_y -= 1.0;
+        }
+        None
+    }
+
+    fn player_aabb_is_clear(&self, feet: (f64, f64, f64)) -> bool {
+        let (x, y, z) = feet;
+        let bounds = [-0.3, 0.0, -0.3, 0.3, 1.8, 0.3];
+        let (x0, y0, z0, x1, y1, z1) = (
+            x + bounds[0], y + bounds[1], z + bounds[2],
+            x + bounds[3], y + bounds[4], z + bounds[5],
+        );
+        let Ok(table) = component_core::voxel::table() else { return false };
+        let max_offset = table.max_offset();
+        let min_offset = table.min_offset();
+        let min_x = (x0 - max_offset[0] - 1e-7).floor() as i32;
+        let max_x = (x1 - min_offset[0] + 1e-7).floor() as i32;
+        let min_y = (y0 - max_offset[1] - 1e-7).floor() as i32;
+        let max_y = (y1 - min_offset[1] + 1e-7).floor() as i32;
+        let min_z = (z0 - max_offset[2] - 1e-7).floor() as i32;
+        let max_z = (z1 - min_offset[2] + 1e-7).floor() as i32;
+        for bx in min_x..=max_x {
+            for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    // LevelReader returns void-air outside the build height.
+                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    let pos = (bx, by, bz);
+                    if self.block(pos).is_none() { return false; }
+                    let Some(shape) = table.shape_at(self.state_at(pos), [bx, by, bz]) else {
+                        // Context-dependent shapes require a live collision
+                        // context the current World does not model.
+                        return false;
+                    };
+                    let offset = shape.offset();
+                    for box_ in shape.boxes() {
+                        let bx0 = bx as f64 + box_.min[0] + offset[0];
+                        let by0 = by as f64 + box_.min[1] + offset[1];
+                        let bz0 = bz as f64 + box_.min[2] + offset[2];
+                        let bx1 = bx as f64 + box_.max[0] + offset[0];
+                        let by1 = by as f64 + box_.max[1] + offset[1];
+                        let bz1 = bz as f64 + box_.max[2] + offset[2];
+                        if x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0 && z0 < bz1 && z1 > bz0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn player_aabb_contains_liquid(&self, feet: (f64, f64, f64)) -> bool {
+        let (x, y, z) = feet;
+        let (x0, y0, z0, x1, y1, z1) = (x - 0.3, y, z - 0.3, x + 0.3, y + 1.8, z + 0.3);
+        for bx in x0.floor() as i32..=x1.floor() as i32 {
+            for by in y0.floor() as i32..=y1.floor() as i32 {
+                for bz in z0.floor() as i32..=z1.floor() as i32 {
+                    // Out-of-height reads are void-air; in-range missing chunks
+                    // remain a fail-closed boundary for this world model.
+                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    let pos = (bx, by, bz);
+                    if self.block(pos).is_none() { return true; }
+                    // Native LevelReader.containsAnyLiquid scans every block
+                    // coordinate covered by the AABB and tests non-empty
+                    // FluidState; it does not intersect the fluid surface box.
+                    let has_fluid = self.fluid_state(pos).is_some()
+                        || crate::state_props::state_value(self.state_at(pos), "waterlogged") == Some("true");
+                    if has_fluid {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn player_aabb_has_forbidden_block(&self, feet: (f64, f64, f64)) -> bool {
+        let (x, y, z) = feet;
+        for bx in (x - 0.3).floor() as i32..=(x + 0.3).floor() as i32 {
+            for by in y.floor() as i32..=(y + 1.8).floor() as i32 {
+                for bz in (z - 0.3).floor() as i32..=(z + 0.3).floor() as i32 {
+                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    let Some(block) = self.block((bx, by, bz)) else { return true };
+                    if teleport_tag_contains("consumable_does_not_teleport_to", block) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn queue_player_teleport_side_effects(
+        &mut self,
+        key: u64,
+        entity_id: u32,
+        old: (f64, f64, f64),
+        target: (f64, f64, f64),
+        directional_particles: bool,
+    ) -> Vec<(u32, Vec<u8>)> {
+        use crate::game_packets_data::{CB_ENTITY_EVENT, CB_LEVEL_EVENT, CB_SOUND};
+        let mut owner_packets = Vec::new();
+        let event = crate::death::encode_entity_event(entity_id as i32, 46);
+        let player_range = crate::entity_types::ENTITY_TYPES
+            .id_of("player")
+            .and_then(|id| crate::entity_types::ENTITY_TYPES.by_id(id).map(|kind| kind.client_tracking_range as f64 * 16.0))
+            .unwrap_or(128.0);
+        self.broadcast_entity_except(CB_ENTITY_EVENT, event.clone(), target, player_range, Some(key));
+        owner_packets.push((CB_ENTITY_EVENT, event));
+
+        if let Some(sound_id) = self.component_context.id_by_registry(
+            "minecraft:sound_event", "minecraft:item.chorus_fruit.teleport",
+        ) {
+            let holder = component_core::SoundEventHolder::Reference(sound_id);
+            let seed = self.sound_seed_generator.next_long();
+            if let Some((sound, range)) = crate::game_packets_extra::encode_consumable_sound_holder(
+                &holder, &self.component_context, 7, target, 1.0, 1.0, seed,
+            ) {
+                let range_squared = range * range;
+                let recipients: Vec<u64> = self.broadcast_cursors.keys().copied().filter(|viewer| {
+                    if *viewer == key { return false; }
+                    let Some(pos) = self.players.get(viewer) else { return false };
+                    let dx = target.0 - pos.0;
+                    let dy = target.1 - pos.1;
+                    let dz = target.2 - pos.2;
+                    dx * dx + dy * dy + dz * dz < range_squared
+                }).collect();
+                for viewer in recipients { self.send_to(viewer, CB_SOUND, sound.clone()); }
+                owner_packets.push((CB_SOUND, sound));
+            }
+        }
+
+        if directional_particles {
+            let old_block = (floor_block_coord(old.0), floor_block_coord(old.1), floor_block_coord(old.2));
+            let new_block = (floor_block_coord(target.0), floor_block_coord(target.1), floor_block_coord(target.2));
+            let data = pack_position_difference(old_block, new_block);
+            let event = crate::game_packets_extra::encode_level_event(2017, old_block, data, false);
+            self.broadcast_entity_except(CB_LEVEL_EVENT, event.clone(), old, 64.0, Some(key));
+            owner_packets.push((CB_LEVEL_EVENT, event));
+        }
+        owner_packets
+    }
+
     fn apply_consumable_effects(&mut self, key: u64, stack: &crate::inventory::Stack) {
         let Some(component_core::Value::Consumable(consumable)) = stack.effective_value(component_core::component_ids::CONSUMABLE) else { return };
         // Native Consumable invokes its typed listeners before generic
@@ -1967,8 +2233,10 @@ impl BlockWorld {
                         for id in removed { self.publish_effect_change(entity_id, id, None); }
                     }
                 }
-                component_core::ConsumeEffect::RemoveEffects(component_core::MobEffectHolderSet::Tag(_))
-                | component_core::ConsumeEffect::TeleportRandomly { .. } => {}
+                component_core::ConsumeEffect::RemoveEffects(component_core::MobEffectHolderSet::Tag(_)) => {}
+                component_core::ConsumeEffect::TeleportRandomly { diameter_bits, directional_particles } => {
+                    self.teleport_randomly(key, *diameter_bits, *directional_particles);
+                }
                 component_core::ConsumeEffect::PlaySound(sound) => self.play_consumable_sound(key, sound),
             }
         }
@@ -3770,9 +4038,13 @@ impl BlockWorld {
     /// vanilla `die()` -> death screen -> `respawn` (CB 75).
     /// Restores health / food, clears damage timers, keeps xp.
     pub fn respawn_player(&mut self, key: u64) -> bool {
-        let Some(vitals) = self.vitals.get_mut(&key) else {
+        if !self.vitals.contains_key(&key) {
             return false;
-        };
+        }
+        // Respawn replaces the Native ServerPlayer entity; stale intents and its
+        // Entity.random stream must not cross that entity boundary.
+        self.clear_player_teleport_runtime(key);
+        let vitals = self.vitals.get_mut(&key).expect("checked above");
         let default = crate::vitals::Vitals::default();
         vitals.health = crate::vitals::MAX_HEALTH;
         vitals.food = crate::vitals::MAX_FOOD;
@@ -8251,6 +8523,34 @@ fn block_name_of(block_id: u32) -> &'static str {
     block_registry().name_of(block_id as usize).unwrap_or("air")
 }
 
+fn floor_block_coord(value: f64) -> i32 {
+    value.floor() as i32
+}
+
+fn teleport_tag_members() -> &'static std::collections::BTreeSet<(&'static str, &'static str)> {
+    static MEMBERS: OnceLock<std::collections::BTreeSet<(&'static str, &'static str)>> = OnceLock::new();
+    MEMBERS.get_or_init(|| {
+        include_str!("../data/teleport_block_tags_26_3.txt")
+            .lines()
+            .filter_map(|line| {
+                let (tag, block) = line.split_once('|')?;
+                Some((tag, block.strip_prefix("minecraft:").unwrap_or(block)))
+            })
+            .collect()
+    })
+}
+
+fn teleport_tag_contains(tag: &str, block_id: u32) -> bool {
+    teleport_tag_members().contains(&(tag, block_name_of(block_id)))
+}
+
+fn pack_position_difference(origin: Pos, target: Pos) -> i32 {
+    let dx = (target.0 - origin.0).clamp(-127, 127) as u32 & 0xff;
+    let dy = (target.1 - origin.1).clamp(-127, 127) as u32 & 0xff;
+    let dz = (target.2 - origin.2).clamp(-127, 127) as u32 & 0xff;
+    ((dx << 16) | (dy << 8) | dz) as i32
+}
+
 fn destroy_time_of(block_id: u32) -> f32 {
     block_registry().by_id(block_id as usize).map(|b| b.destroy_time).unwrap_or(0.0)
 }
@@ -12356,6 +12656,109 @@ mod tests {
         assert_eq!(world.use_item_remaining_ticks(key), None);
         assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
         assert_eq!(world.player_vitals(key).unwrap().food, crate::vitals::MAX_FOOD);
+    }
+
+    #[test]
+    fn completed_use_runs_random_teleport_and_resolves_native_support_scan() {
+        use component_core::{ConsumeEffect, Consumable, Patch, Value};
+
+        let mut world = BlockWorld::new(99700);
+        world.component_context = std::sync::Arc::new(crate::inventory::native_component_context());
+        let key = 0x5251;
+        let viewer = key + 1;
+        world.get_or_generate(0, 0);
+        for x in 6..=11 {
+            for z in 6..=11 {
+                world.set_block((x, 63, z), crate::worldgen::STONE);
+                for y in 64..=72 {
+                    world.set_block((x, y, z), crate::worldgen::AIR);
+                }
+            }
+        }
+        world.set_player_pos(key, (8.5, 68.0, 8.5));
+        let entity_id = world.take_entity_id();
+        world.player_entity_ids.insert(key, entity_id);
+        world.set_player_pos(viewer, (8.5, 68.0, 8.5));
+        world.set_entity_seen_by(entity_id, viewer, true);
+        world.register_broadcast_listener(key);
+        world.register_broadcast_listener(viewer);
+
+        let mut consumable = Consumable::food_default();
+        consumable.on_consume_effects.push(ConsumeEffect::TeleportRandomly {
+            diameter_bits: 2.0f32.to_bits(),
+            directional_particles: true,
+        });
+        let mut patch = Patch::default();
+        patch.set(component_core::component_ids::CONSUMABLE, Value::Consumable(consumable));
+        let held = crate::inventory::Stack::with_patch(pm_item("stone"), 2, patch);
+        world.join_vitals(key);
+        world.join_inventory(key).set_slot(0, held.clone());
+        world.player_teleport_rng.insert(key, crate::core::LegacyRandom::new(0));
+
+        assert!(world.complete_consumable_use(key, 0, 0, held));
+        let target = world.players[&key];
+        assert_ne!(target, (8.5, 68.0, 8.5));
+        assert!((7.5..=9.5).contains(&target.0));
+        assert!((7.5..=9.5).contains(&target.2));
+        assert!((63.0..=65.0).contains(&target.1), "Native support scan target y: {target:?}");
+        let intents = world.take_player_teleport_intents(key);
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].target, target);
+        assert_eq!(intents[0].side_effect_packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![
+            crate::game_packets_data::CB_ENTITY_EVENT,
+            crate::game_packets_data::CB_SOUND,
+            crate::game_packets_data::CB_LEVEL_EVENT,
+        ]);
+        assert_eq!(intents[0].side_effect_packets.iter()
+            .filter(|(id, _)| *id == crate::game_packets_data::CB_SOUND).count(), 1,
+            "self receives the sound once via the owner intent");
+        let viewer_packets = world.take_broadcast(viewer);
+        assert_eq!(viewer_packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![
+            crate::game_packets_data::CB_ENTITY_POSITION_SYNC,
+            crate::game_packets_data::CB_ENTITY_EVENT,
+            crate::game_packets_data::CB_SOUND,
+            crate::game_packets_data::CB_LEVEL_EVENT,
+        ]);
+        let owner_broadcasts = world.take_broadcast(key);
+        assert!(!owner_broadcasts.iter().any(|(id, _)| *id == crate::game_packets_data::CB_SOUND),
+            "world-directed sound must not duplicate the owner intent");
+        assert!(world.take_player_teleport_intents(key).is_empty());
+    }
+
+    #[test]
+    fn random_teleport_rejects_collision_without_mutating_world_position() {
+        let mut world = BlockWorld::new(99703);
+        let key = 0x5254;
+        world.get_or_generate(0, 0);
+        world.set_block((8, 63, 8), crate::worldgen::STONE);
+        world.set_block((8, 64, 8), crate::worldgen::STONE);
+        world.set_player_pos(key, (8.5, 64.0, 8.5));
+        let entity_id = world.take_entity_id();
+        world.player_entity_ids.insert(key, entity_id);
+        world.player_teleport_rng.insert(key, crate::core::LegacyRandom::new(0));
+
+        world.teleport_randomly(key, 0.0f32.to_bits(), false);
+        assert_eq!(world.players[&key], (8.5, 64.0, 8.5));
+        assert!(world.take_player_teleport_intents(key).is_empty());
+    }
+
+    #[test]
+    fn teleport_liquid_guard_checks_any_fluid_block_overlapping_player_bounds() {
+        let mut world = BlockWorld::new(99704);
+        world.get_or_generate(0, 0);
+        world.set_fluid_raw(
+            (8, 65, 8),
+            crate::fluid_dynamics::FluidState::flowing(crate::fluids::FluidKind::Water, 1, false),
+        );
+        // The one-level water surface is below the player's feet, but its block
+        // coordinate is still inside the AABB scan used by Native.
+        assert!(world.player_aabb_contains_liquid((8.5, 65.3, 8.5)));
+
+        let slab = block_registry().id_of("stone_slab").expect("built-in slab") as u32;
+        assert!(world.set_block_with_props(
+            (9, 65, 8), slab, &[("type", "bottom"), ("waterlogged", "true")],
+        ));
+        assert!(world.player_aabb_contains_liquid((9.5, 65.3, 8.5)));
     }
 
     #[test]

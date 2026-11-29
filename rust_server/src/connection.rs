@@ -1752,6 +1752,9 @@ async fn configuration_stage(
                         world.broadcast(CB_GAME_EVENT, payload);
                     }
                 }
+                flush_player_teleport_intents(
+                    conn, &state, player_key, &mut movement_session, &mut sim_player,
+                ).await?;
                 // E74: damage pipeline output — `damage_event`(24) →
                 // `hurt_animation`(40) → `set_entity_motion`(92), then the
                 // health packet from `sync_vitals` reflects the new value.
@@ -3106,11 +3109,16 @@ async fn configuration_stage(
                 } else {
                     0
                 };
-                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                // SB_USE_ITEM's InteractionHand ordinal is passed through to
-                // `Consumable#startConsuming`; positive durations complete in
-                // the world tick and non-positive durations complete now.
-                w.start_using_item(player_key, hand);
+                {
+                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    // SB_USE_ITEM's InteractionHand ordinal is passed through to
+                    // `Consumable#startConsuming`; positive durations complete in
+                    // the world tick and non-positive durations complete now.
+                    w.start_using_item(player_key, hand);
+                }
+                flush_player_teleport_intents(
+                    conn, &state, player_key, &mut movement_session, &mut sim_player,
+                ).await?;
             }
             // E122/E127: serverbound `interact`（SB 26）。E122 喂食繁殖；
             // E127 同一入口补驯服（wolf/cat）与村民交易。
@@ -4238,6 +4246,106 @@ fn entity_range(entity_type: u32) -> f64 {
         .by_id(entity_type as usize)
         .map(|t| t.client_tracking_range as f64 * 16.0)
         .unwrap_or(160.0)
+}
+
+fn player_teleport_intent_packets(
+    intents: Vec<crate::block_interaction::PlayerTeleportIntent>,
+    rotation: (f32, f32),
+    movement_session: &mut crate::session::MovementSessionState,
+    sim_player: &mut Option<crate::simulation::SimPlayer>,
+) -> Vec<(u32, Vec<u8>)> {
+    let mut packets = Vec::new();
+    for intent in intents {
+        let pending = movement_session.begin_teleport(intent.target, rotation.0, rotation.1);
+        let target = crate::core::Vec3::new(intent.target.0, intent.target.1, intent.target.2);
+        if let Some(sim) = sim_player.as_mut() {
+            // Relative DELTA leaves velocity and ground state alone; only the
+            // absolute position baseline moves.
+            sim.pos = target;
+            sim.reported = Some(target);
+        }
+        packets.push((CB_PLAYER_POSITION, crate::death::encode_player_position(
+            pending.teleport_id,
+            intent.target,
+            (0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            0x1f8, // DELTA_X/Y/Z | Y_ROT | X_ROT (Native Relative flags)
+        )));
+        packets.extend(intent.side_effect_packets);
+    }
+    packets
+}
+
+/// Drain successful world intents under the mutex, then send after releasing
+/// it. Each ordered intent gets its own id; the final id owns acknowledgement.
+async fn flush_player_teleport_intents(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+    movement_session: &mut crate::session::MovementSessionState,
+    sim_player: &mut Option<crate::simulation::SimPlayer>,
+) -> Result<(), std::io::Error> {
+    let (intents, rotation) = {
+        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            world.take_player_teleport_intents(player_key),
+            world.player_rot.get(&player_key).copied().unwrap_or((0.0, 0.0)),
+        )
+    };
+    for (packet_id, payload) in player_teleport_intent_packets(
+        intents, rotation, movement_session, sim_player,
+    ) {
+        conn.write_packet_plain(packet_id, &payload).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod player_teleport_intent_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack() {
+        let first = crate::block_interaction::PlayerTeleportIntent {
+            target: (12.0, 70.0, -4.0),
+            side_effect_packets: vec![(901, vec![1])],
+        };
+        let second = crate::block_interaction::PlayerTeleportIntent {
+            target: (-8.0, 66.0, 21.0),
+            side_effect_packets: vec![(902, vec![2])],
+        };
+        let mut session = crate::session::MovementSessionState::new();
+        let mut sim = Some(crate::simulation::SimPlayer::new(
+            crate::core::Vec3::new(1.0, 64.0, 1.0),
+        ));
+        sim.as_mut().unwrap().vel = crate::core::Vec3::new(0.25, -0.5, 0.75);
+
+        let packets = player_teleport_intent_packets(
+            vec![first.clone(), second.clone()], (30.0, 10.0), &mut session, &mut sim,
+        );
+        assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![
+            CB_PLAYER_POSITION, 901, CB_PLAYER_POSITION, 902,
+        ]);
+        let mut offset = 0;
+        let first_id = crate::protocol::read_varint(&packets[0].1, &mut offset);
+        offset = 0;
+        let second_id = crate::protocol::read_varint(&packets[2].1, &mut offset);
+        assert_eq!(second_id, first_id + 1);
+        assert_eq!(session.pending_teleport().unwrap().teleport_id, second_id);
+        assert_eq!(session.pending_teleport().unwrap().target, second.target);
+        let sim = sim.unwrap();
+        assert_eq!(sim.pos, crate::core::Vec3::new(-8.0, 66.0, 21.0));
+        assert_eq!(sim.reported, Some(sim.pos));
+        assert_eq!(sim.vel, crate::core::Vec3::new(0.25, -0.5, 0.75));
+        assert_eq!(session.acknowledge(crate::session::TeleportAck {
+            teleport_id: first_id,
+            pos: first.target,
+            yaw: 30.0,
+            pitch: 10.0,
+        }), crate::session::TeleportAckResult::Stale);
+        assert_eq!(session.pending_teleport().unwrap().target, second.target);
+    }
 }
 
 /// E150：`ChunkMap.TrackedEntity.updatePlayers` —— 玩家进入视图时补发
