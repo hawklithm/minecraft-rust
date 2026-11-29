@@ -7564,7 +7564,19 @@ impl BlockWorld {
         let mut removed = Vec::new();
         for pos in due {
             let Some(id) = self.block(pos) else { continue };
-            if id == 0 || self.can_survive(id, pos) {
+            if id == 0 {
+                continue;
+            }
+            // 原生 `FireBlock#tick`：每 30..39 tick 重新调度，年龄按
+            // `age + random.nextInt(3)/2` 增长，封顶 15；无易燃下方时
+            // 满年龄每 tick 有 1/4 概率熄灭（FireBlock.java:115-146）。
+            if id == crate::worldgen::block_id("fire").unwrap_or(u32::MAX) {
+                if self.fire_tick(pos) {
+                    removed.push((pos, id));
+                }
+                continue;
+            }
+            if self.can_survive(id, pos) {
                 continue;
             }
             // vanish with
@@ -8489,7 +8501,72 @@ impl BlockWorld {
                 ("up", if up { "true" } else { "false" }),
             ]
         };
-        self.set_block_with_props(pos, fire, &props)
+        let placed = self.set_block_with_props(pos, fire, &props);
+        if placed {
+            // `FireBlock#onPlace` 调度首次 tick：30..39 tick。set_block 已排了
+            // 1-tick canSurvive；覆盖为原生首次延迟。
+            let delay = 30 + (self.crops.next_u32() % 10);
+            self.block_ticks.reschedule_at(
+                pos,
+                self.block_ticks.ticks + delay as u64,
+                crate::block_ticks::TickPriority::Normal,
+            );
+        }
+        placed
+    }
+
+    /// 原生 `FireBlock#tick` 的年龄/燃尽部分。返回 true 表示火焰熄灭
+    /// （已移除方块）。这里只做年龄推进与满龄概率熄灭，不做蔓延。
+    fn fire_tick(&mut self, pos: Pos) -> bool {
+        let fire = match crate::worldgen::block_id("fire") {
+            Some(id) => id,
+            None => return false,
+        };
+        // 重新调度下一次 30..39 tick（覆盖任何残留的 1-tick 探针）。
+        let delay = 30 + (self.crops.next_u32() % 10);
+        self.block_ticks.reschedule_at(
+            pos,
+            self.block_ticks.ticks + delay as u64,
+            crate::block_ticks::TickPriority::Normal,
+        );
+        let state = self.state_at(pos);
+        let age = crate::state_props::state_value(state, "age")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let below = (pos.0, pos.1 - 1, pos.2);
+        // age + nextInt(3)/2：0/1 -> +0，2 -> +1。
+        let age_inc = (self.crops.next_u32() % 3) / 2;
+        let new_age = (age + age_inc).min(15);
+        if new_age != age {
+            let props = [
+                ("age", new_age.to_string()),
+                ("north", crate::state_props::state_value(state, "north").unwrap_or("false").to_string()),
+                ("east", crate::state_props::state_value(state, "east").unwrap_or("false").to_string()),
+                ("south", crate::state_props::state_value(state, "south").unwrap_or("false").to_string()),
+                ("west", crate::state_props::state_value(state, "west").unwrap_or("false").to_string()),
+                ("up", crate::state_props::state_value(state, "up").unwrap_or("false").to_string()),
+            ];
+            let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if let Some(new_state) = crate::state_props::state_id(fire, &props) {
+                // 只更新状态覆盖 + 线包，不调用 set_block（那会重排一个
+                // 1-tick canSurvive 覆盖掉火焰的 30..39 tick 节奏）。
+                self.states.insert(pos, new_state);
+                self.prop_broadcast.push((pos, new_state));
+            }
+        }
+        // 满龄且下方不可燃：1/4 概率熄灭（FireBlock.java:143-146）。
+        let below_flammable = self.block(below).map_or(false, |id| {
+            let name = block_name_of(id);
+            matches!(name, "oak_planks" | "spruce_planks" | "birch_planks" | "jungle_planks"
+                | "acacia_planks" | "dark_oak_planks" | "oak_log" | "spruce_log"
+                | "birch_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
+                | "hay_block" | "wool" | "white_wool" | "tnt")
+        });
+        if new_age == 15 && !below_flammable && self.crops.next_u32() % 4 == 0 {
+            self.set_block_raw(pos, crate::worldgen::AIR);
+            return true;
+        }
+        false
     }
 
     /// 原生 `BaseFireBlock#onPlace`：用打火石在黑曜石框架内点火时，
@@ -10359,6 +10436,37 @@ mod tests {
         assert!(!reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Water),"the water rule is restored on reopen");
         assert!(reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava),"the lava rule is restored on reopen");
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fire_ages_and_burns_out_without_fuel_below(){
+        let mut w = BlockWorld::new(4259);
+        w.get_or_generate(0, 0);
+        let fire = crate::worldgen::block_id("fire").unwrap();
+        let pos = (6, 70, 6);
+        w.set_block(pos, crate::worldgen::AIR);
+        w.set_block((pos.0, pos.1 - 1, pos.2), STONE);
+        assert!(w.place_fire(pos));
+        assert_eq!(w.block(pos), Some(fire));
+        // The first fire tick is 30..39 ticks out, not 1.
+        let first = w.block_ticks.scheduled_tick(pos).unwrap();
+        assert!(first >= w.block_ticks.ticks + 30 && first <= w.block_ticks.ticks + 39);
+
+        // Force age to 15 and drive ticks until it burns out (bounded loop:
+        // 1/4 chance per tick, so 100 ticks is overwhelming but deterministic
+        // given the seeded RNG).
+        let aged = crate::state_props::state_id(fire, &[
+            ("age", "15"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).unwrap();
+        w.states.insert(pos, aged);
+        let mut burned = false;
+        for _ in 0..400 {
+            let due = w.tick_block_ticks();
+            if due.iter().any(|(p, _)| *p == pos) { burned = true; break; }
+        }
+        assert!(burned, "fuel-less max-age fire eventually burns out");
+        assert_eq!(w.block(pos), Some(crate::worldgen::AIR));
     }
 
     #[test]

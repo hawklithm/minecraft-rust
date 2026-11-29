@@ -96,6 +96,18 @@ impl BlockTicks {
         self.by_pos.insert(pos, key);
     }
 
+    /// Replace any queued tick at `pos` with this absolute trigger, even if
+    /// the queued one is earlier (used when a block's own tick cadence must
+    /// supersede the generic 1-tick canSurvive probe, e.g. fire).
+    pub fn reschedule_at(&mut self, pos: Pos, trigger_tick: u64, priority: TickPriority) {
+        self.remove(pos);
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        let key = (trigger_tick, priority.as_i8(), order, pos);
+        self.queue.insert(key, pos);
+        self.by_pos.insert(pos, key);
+    }
+
     fn remove(&mut self, pos: Pos) {
         if let Some(key) = self.by_pos.remove(&pos) {
             self.queue.remove(&key);
