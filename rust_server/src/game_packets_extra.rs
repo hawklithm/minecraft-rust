@@ -651,6 +651,49 @@ pub fn encode_game_rule_values(rules: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+/// Bounded varint reader for untrusted serverbound payloads. Returns `None`
+/// instead of panicking on a truncated or oversized varint.
+fn read_varint_bounded(buf: &[u8], off: &mut usize) -> Option<u32> {
+    let mut result: u32 = 0;
+    let mut shift = 0;
+    for _ in 0..5 {
+        let byte = *buf.get(*off)?;
+        *off += 1;
+        result |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// SB 58 `set_game_rule` (from `ServerboundSetGameRulePacket`):
+/// `[varint count] {Identifier key, utf8 value}×count` — the same map layout
+/// as CB 40, serverbound. Malformed or truncated payloads decode to an empty
+/// list so the caller can drop them without panicking.
+pub fn decode_set_game_rule(payload: &[u8]) -> Vec<(String, String)> {
+    let mut off = 0usize;
+    let Some(count) = read_varint_bounded(payload, &mut off) else {
+        return Vec::new();
+    };
+    // Cap the entry count: a hostile payload must not make us allocate
+    // unboundedly before the per-entry bounds checks reject it.
+    let mut out = Vec::with_capacity(count.min(128) as usize);
+    for _ in 0..count {
+        let key = match p::read_string_bounded(payload, &mut off, 4096, 4096) {
+            Some(key) => key,
+            None => return Vec::new(),
+        };
+        let value = match p::read_string_bounded(payload, &mut off, 4096, 4096) {
+            Some(value) => value,
+            None => return Vec::new(),
+        };
+        out.push((key, value));
+    }
+    out
+}
+
 // ---------------------------------------------------------------- E113 ----
 
 /// CB 0 `bundle_delimiter` — an empty payload; it only closes a bundle group
@@ -2687,6 +2730,29 @@ mod tests {
         assert_eq!(core::str::from_utf8(&out[c.off..c.off + v2]).unwrap(), "3");
         c.off += v2;
         assert_eq!(c.off, out.len());
+    }
+
+    #[test]
+    fn set_game_rule_decodes_the_same_map_layout() {
+        // A well-formed SB 58 payload is the CB 40 map layout, serverbound.
+        let out = encode_game_rule_values(&[
+            ("minecraft:keep_inventory", "false"),
+            ("minecraft:random_tick_speed", "7"),
+        ]);
+        assert_eq!(
+            decode_set_game_rule(&out),
+            vec![
+                ("minecraft:keep_inventory".to_string(), "false".to_string()),
+                ("minecraft:random_tick_speed".to_string(), "7".to_string()),
+            ]
+        );
+
+        // Truncated / malformed payloads decode to an empty list, never panic.
+        assert!(decode_set_game_rule(&[]).is_empty());
+        assert!(decode_set_game_rule(&[0x02]).is_empty());
+        assert!(decode_set_game_rule(&[0x01, 0x05, b'k', b'e', b'y']).is_empty());
+        // A count larger than the remaining entries is rejected.
+        assert!(decode_set_game_rule(&[0x7f, 0x7f, 0x7f, 0x7f, 0x0f]).is_empty());
     }
 
     #[test]

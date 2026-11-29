@@ -3185,6 +3185,24 @@ async fn configuration_stage(
                         player_stats_request_payload(&mut world, player_key)
                     };
                     let _ = conn.write_packet_plain(CB_AWARD_STATS, &payload).await;
+                } else if action == Some(2) {
+                    // `REQUEST_GAMERULE_VALUES`：原生
+                    // `ServerGamePacketListenerImpl#sendGameRuleValues` 只在收到
+                    // 这个请求、且玩家具备 `COMMANDS_GAMEMASTERS`（operator
+                    // level >= 2）时回 CB 40 `game_rule_values`。它**不在**
+                    // `PlayerList#sendLevelInfo` 里，进服不会自动发。
+                    if state
+                        .player_operator_level(&player_uuid)
+                        .is_some_and(|level| level >= 2)
+                    {
+                        let (payload, _) = {
+                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            game_rule_values_payload(&world)
+                        };
+                        let _ = conn
+                            .write_packet_plain(CB_GAME_RULE_VALUES, &payload)
+                            .await;
+                    }
                 }
             }
             // E78 (M1-6): 会话必需包。原版客户端每 tick 都会发其中的一部分；
@@ -3242,6 +3260,34 @@ async fn configuration_stage(
                         &mut last_sent_vitals,
                         world.player_abilities(player_key),
                     );
+                }
+            }
+            // E76: serverbound `set_game_rule` (SB 58) = `[varint count]
+            // {Identifier key, utf8 value}×count`. Native
+            // `ServerGamePacketListenerImpl#handleSetGameRule` gates on
+            // `COMMANDS_GAMEMASTERS`, skips rules that are not in the
+            // GAME_RULE registry, and silently ignores values that fail to
+            // deserialize. `apply_game_rule` performs the same type-checked
+            // write and triggers the native `onGameRuleChanged` side effects.
+            Ok(Ok(Some((SB_SET_GAME_RULE, payload)))) if game_entered => {
+                if state
+                    .player_operator_level(&player_uuid)
+                    .is_some_and(|level| level >= 2)
+                {
+                    let entries = crate::game_packets_extra::decode_set_game_rule(&payload);
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    for (key, value) in entries {
+                        let known = crate::game_rule_data::GAME_RULE_DEFAULTS
+                            .iter()
+                            .any(|(k, _)| *k == key)
+                            || crate::game_rule_data::GAME_RULE_TYPES
+                                .iter()
+                                .any(|(k, _)| *k == key);
+                        if !known {
+                            continue;
+                        }
+                        let _ = world.apply_game_rule(&key, Some(&value));
+                    }
                 }
             }
             Ok(Ok(Some((SB_CLIENT_TICK_END, payload)))) if game_entered => {
@@ -6390,6 +6436,31 @@ fn border_initialize_payload(world: &crate::block_interaction::BlockWorld) -> Ve
     )
 }
 
+/// CB 40 `game_rule_values` 的负载：把固定的注册表默认表用世界实际存储的
+/// 规则值覆盖（未在默认表里的规则追加在后），与原生
+/// `GameRules#availableRules` + `rule.serialize(gameRules.get(rule))`
+/// 的语义一致。返回负载与其条目数。`gamerules_sync` 调试命令与
+/// SB 12 `REQUEST_GAMERULE_VALUES` 共用这一份构造。
+fn game_rule_values_payload(
+    world: &crate::block_interaction::BlockWorld,
+) -> (Vec<u8>, usize) {
+    let mut rules: Vec<(String, String)> = crate::game_rule_data::GAME_RULE_DEFAULTS
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    for (key, value) in world.game_rules.entries() {
+        if let Some(slot) = rules.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = value.as_wire_string();
+        } else {
+            rules.push((key, value.as_wire_string()));
+        }
+    }
+    let borrowed: Vec<(&str, &str)> =
+        rules.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let payload = crate::game_packets_extra::encode_game_rule_values(&borrowed);
+    (payload, rules.len())
+}
+
 fn dispatch_command(
     state: &Arc<ServerState>,
     source: CommandSource<'_>,
@@ -6708,6 +6779,122 @@ mod dispatch_player_command_tests {
         assert!(run_command(&state, "time query daytime").contains("phase 1300"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn time_command_pause_resume_and_rate_follow_native_semantics() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+
+        // `pause` freezes `day_time` and drops the wire rate to 0.0.
+        let reply = run_command(&state, "time pause");
+        assert!(reply.contains("paused"), "{reply}");
+        {
+            let mut world = state.world.lock().unwrap();
+            assert!(world.clock.paused);
+            assert!(
+                world.take_time_update().is_some(),
+                "pause queues a full clock sync like modifyClock"
+            );
+            assert_eq!(world.network_clock_rate(), 0.0);
+        }
+        // Native `commands.time.pause.already_paused`: no state change, no resend.
+        let reply = run_command(&state, "time pause");
+        assert!(reply.contains("already paused"), "{reply}");
+
+        // `resume` unfreezes; resuming a running clock is reported.
+        let reply = run_command(&state, "time resume");
+        assert!(reply.contains("resumed"), "{reply}");
+        assert!(run_command(&state, "time resume").contains("already running"));
+
+        // `rate` changes the stored rate and queues a sync.
+        let reply = run_command(&state, "time rate 0.5");
+        assert!(reply.contains("0.5"), "{reply}");
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.clock.rate, 0.5);
+            assert!(world.take_time_update().is_some());
+            assert_eq!(world.network_clock_rate(), 0.5);
+        }
+        // Native `commands.time.rate.already_same`.
+        assert!(run_command(&state, "time rate 0.5").contains("already"));
+        // `FloatArgumentType.floatArg(1e-5, 1000)` rejects the out-of-range and
+        // non-numeric forms with a syntax error.
+        assert!(run_command(&state, "time rate 1001").starts_with("Usage:"));
+        assert!(run_command(&state, "time rate 0").starts_with("Usage:"));
+        assert!(run_command(&state, "time rate nonsense").starts_with("Usage:"));
+
+        // A paused clock keeps its stored rate but reports 0.0 on the wire.
+        run_command(&state, "time pause");
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.clock.rate, 0.5, "the saved rate is untouched");
+            assert_eq!(world.network_clock_rate(), 0.0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Minimal CB 40 decoder: `[varint count] {identifier, utf8 value}×count`.
+    fn decode_game_rule_values(payload: &[u8]) -> Vec<(String, String)> {
+        use crate::protocol as p;
+        let mut off = 0usize;
+        let count = p::read_varint(payload, &mut off);
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let len = p::read_varint(payload, &mut off) as usize;
+            let key = String::from_utf8(payload[off..off + len].to_vec()).unwrap();
+            off += len;
+            let value = p::read_string(payload, &mut off);
+            out.push((key, value));
+        }
+        out
+    }
+
+    #[test]
+    fn game_rule_values_payload_carries_world_state_not_just_defaults() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+
+        let (payload, count) = {
+            let world = state.world.lock().unwrap();
+            super::game_rule_values_payload(&world)
+        };
+        assert_eq!(count, crate::game_rule_data::GAME_RULE_DEFAULTS.len());
+        let rules = decode_game_rule_values(&payload);
+        assert_eq!(rules.len(), count);
+        assert_eq!(
+            rules
+                .iter()
+                .find(|(k, _)| k == "minecraft:random_tick_speed")
+                .map(|(_, v)| v.as_str()),
+            Some("3"),
+            "the registry default is present on the wire"
+        );
+
+        // A stored override replaces the default in the CB 40 payload.
+        let (payload, count) = {
+            let mut world = state.world.lock().unwrap();
+            world.apply_game_rule("randomTickSpeed", Some("7")).unwrap();
+            super::game_rule_values_payload(&world)
+        };
+        assert_eq!(count, crate::game_rule_data::GAME_RULE_DEFAULTS.len());
+        let rules = decode_game_rule_values(&payload);
+        assert_eq!(
+            rules
+                .iter()
+                .find(|(k, _)| k == "minecraft:random_tick_speed")
+                .map(|(_, v)| v.as_str()),
+            Some("7")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
@@ -6955,6 +7142,43 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                             )
                         }
                         Err(_) => "Usage: time add <ticks[t|s]>".into(),
+                    }
+                }
+                // Native `TimeCommand#setPaused`：已是目标状态时抛
+                // `commands.time.pause.already_paused` / `already_running`，
+                // 否则改 `ClockState.paused` 并广播一次完整时钟同步。
+                Some("pause") => {
+                    if w.clock.paused {
+                        "Time is already paused".into()
+                    } else {
+                        w.set_clock_paused(true);
+                        "Time paused".into()
+                    }
+                }
+                Some("resume") => {
+                    if !w.clock.paused {
+                        "Time is already running".into()
+                    } else {
+                        w.set_clock_paused(false);
+                        "Time resumed".into()
+                    }
+                }
+                // Native `TimeCommand#setRate`：`FloatArgumentType.floatArg`
+                // 的合法区间是 `[1e-5, 1000]`（`MAX_CLOCK_RATE`），已是同值时
+                // 抛 `commands.time.rate.already_same`。
+                Some("rate") => {
+                    let raw = parts.get(2).copied().unwrap_or("");
+                    let Ok(rate) = raw.parse::<f32>() else {
+                        return "Usage: time rate <rate>".into();
+                    };
+                    if !(1.0e-5f32..=1000.0f32).contains(&rate) || !rate.is_finite() {
+                        return "Usage: time rate <rate>".into();
+                    }
+                    if w.clock.rate == rate {
+                        format!("Time rate is already {rate}")
+                    } else {
+                        w.set_clock_rate(rate);
+                        format!("Set the time rate to {rate}")
                     }
                 }
                 // vanilla `/time query daytime` 打印的就是 `dayTime`
@@ -8480,24 +8704,10 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             // The world's Native rule map is authoritative; the pinned registry
             // table only supplies rules the world has not stored yet.
-            let mut rules: Vec<(String, String)> =
-                crate::game_rule_data::GAME_RULE_DEFAULTS
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-            for (key, value) in w.game_rules.entries() {
-                if let Some(slot) = rules.iter_mut().find(|(k, _)| *k == key) {
-                    slot.1 = value.as_wire_string();
-                } else {
-                    rules.push((key, value.as_wire_string()));
-                }
-            }
-            let borrowed: Vec<(&str, &str)> =
-                rules.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let payload = crate::game_packets_extra::encode_game_rule_values(&borrowed);
+            let (payload, count) = game_rule_values_payload(&w);
             w.pending_client_packets
                 .push((crate::game_packets_data::CB_GAME_RULE_VALUES, payload));
-            format!("game_rule_values: {} rules", rules.len())
+            format!("game_rule_values: {} rules", count)
         }
         // E113: `bundle` — CB 0, the bare bundle delimiter.
         "bundle" => {

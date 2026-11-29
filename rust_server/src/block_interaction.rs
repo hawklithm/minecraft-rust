@@ -3428,6 +3428,24 @@ impl BlockWorld {
         self.time_update_pending = true;
     }
 
+    /// 原生 `ServerClockManager#setPaused`：改 `ClockState.paused`。
+    ///
+    /// `modifyClock` 在改完任何时钟状态后都会向全体玩家广播一次
+    /// `ClientboundSetTimePacket`（`ServerClockManager.java:138-147`），
+    /// 因此这里同样排队一次完整时钟同步，让客户端的 rate 立即跟上。
+    pub fn set_clock_paused(&mut self, paused: bool) {
+        self.clock.set_paused(paused);
+        self.time_update_pending = true;
+    }
+
+    /// 原生 `ServerClockManager#setRate`：改 `ClockState.rate`，并按
+    /// `modifyClock` 广播一次完整时钟同步。范围校验由命令层按
+    /// `FloatArgumentType.floatArg(1.0E-5f, 1000.0f)` 完成。
+    pub fn set_clock_rate(&mut self, rate: f32) {
+        self.clock.set_rate(rate);
+        self.time_update_pending = true;
+    }
+
     /// 原生 `/weather` 未给时长时按 `UniformInt.of(min, max)` 采样。
     pub fn sample_weather_duration(&mut self, min: i32, max: i32) -> i32 {
         self.weather_seed = crate::worldclock::next_seed(self.weather_seed);
