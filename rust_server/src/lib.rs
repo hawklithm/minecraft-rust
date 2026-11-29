@@ -123,6 +123,7 @@ mod registry;
 mod registry_snapshot;
 mod chat;
 mod core;
+mod random_sequences;
 mod packs;
 mod properties;
 mod protocol;

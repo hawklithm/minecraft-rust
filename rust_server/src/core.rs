@@ -337,9 +337,15 @@ pub fn mix_stafford13(z: i64) -> i64 {
 
 /// `RandomSupport.upgradeSeedTo128bit(seed)` -> mixed 128-bit seed pair.
 pub fn upgrade_seed_to_128(seed: i64) -> (i64, i64) {
-    let low = seed ^ SILVER_RATIO_64;
-    let high = low.wrapping_add(GOLDEN_RATIO_64);
-    (mix_stafford13(low), mix_stafford13(high))
+    let (lo, hi) = upgrade_seed_to_128_unmixed(seed);
+    (mix_stafford13(lo), mix_stafford13(hi))
+}
+
+/// `RandomSupport.upgradeSeedTo128bitUnmixed(seed)`.
+pub fn upgrade_seed_to_128_unmixed(seed: i64) -> (i64, i64) {
+    let lo = seed ^ SILVER_RATIO_64;
+    let hi = lo.wrapping_add(GOLDEN_RATIO_64);
+    (lo, hi)
 }
 
 /// `Xoroshiro128PlusPlus` (levelgen L32-41).
@@ -365,6 +371,20 @@ impl Xoroshiro128PlusPlus {
             (lo, hi)
         };
         Xoroshiro128PlusPlus { lo: lo as u64, hi: hi as u64 }
+    }
+
+    /// `RandomSequence.createSequence` with the default sequence settings.
+    pub fn for_sequence(seed: i64, id: &str) -> Self {
+        let (mut lo, mut hi) = upgrade_seed_to_128_unmixed(seed);
+        use md5::{Digest, Md5};
+        let digest = Md5::digest(id.as_bytes());
+        lo ^= i64::from_be_bytes(digest[0..8].try_into().unwrap());
+        hi ^= i64::from_be_bytes(digest[8..16].try_into().unwrap());
+        Self::from_seed_pair(mix_stafford13(lo), mix_stafford13(hi))
+    }
+
+    pub fn state(&self) -> (u64, u64) {
+        (self.lo, self.hi)
     }
 
     /// `RandomSource.forkPositional()` (XoroshiroRandomSource.java L52-55):
@@ -635,5 +655,18 @@ mod tests {
         assert_eq!(upgrade_seed_to_128(7), (3_289_223_769_585_499_172, -2_442_997_608_809_567_226));
         assert_eq!(upgrade_seed_to_128(1234), (-8_130_857_938_402_457_085, -4_079_312_777_098_371_923));
         assert_eq!(upgrade_seed_to_128(4321), (5_049_207_609_741_881_319, -2_339_168_596_334_210_612));
+        assert_eq!(upgrade_seed_to_128_unmixed(42), (7_640_891_576_956_012_835, 594_862_322_569_659_704));
+    }
+
+    #[test]
+    fn random_sequence_seed_matches_java_oracle() {
+        let mut random = Xoroshiro128PlusPlus::for_sequence(42, "minecraft:random");
+        assert_eq!(random.state(), (7_837_239_713_102_666_878u64, 8_397_253_079_421_039_822u64));
+        assert_eq!(random.next_long(), 8_007_406_762_479_804_183);
+        assert_eq!(random.next_long(), -1_883_559_729_832_246_606);
+        assert_eq!(random.next_long(), 2_245_174_545_039_707_478);
+        let mut negative = Xoroshiro128PlusPlus::for_sequence(-1_234_567_890_123_456_789, "minecraft:random");
+        assert_eq!(negative.next_long(), -2_053_657_867_173_768_270);
+        assert_eq!(negative.next_long(), -735_333_489_854_088_424);
     }
 }
