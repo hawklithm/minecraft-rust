@@ -22,12 +22,14 @@ pub enum MouseBinding {
     Other(u16),
 }
 
-pub const ACTION_BINDING_COUNT: usize = 18;
+pub const ACTION_BINDING_COUNT: usize = 19;
+pub const SWAP_OFFHAND_ACTION_INDEX: usize = 18;
 pub const ACTION_NAMES: [&str; ACTION_BINDING_COUNT] = [
     "INVENTORY", "CHAT", "CONTAINER DROP", "SCREENSHOT",
     "HOTBAR 1", "HOTBAR 2", "HOTBAR 3", "HOTBAR 4", "HOTBAR 5",
     "HOTBAR 6", "HOTBAR 7", "HOTBAR 8", "HOTBAR 9",
     "ATTACK", "USE ITEM", "CREATIVE PICK", "DEBUG OVERLAY", "TOGGLE PERSPECTIVE",
+    "SWAP OFFHAND",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -64,7 +66,7 @@ pub fn default_action_bindings() -> [Option<ActionBinding>; ACTION_BINDING_COUNT
         Some(K(KeyE)), Some(K(KeyT)), Some(K(KeyQ)), Some(K(F2)),
         Some(K(Digit1)), Some(K(Digit2)), Some(K(Digit3)), Some(K(Digit4)), Some(K(Digit5)),
         Some(K(Digit6)), Some(K(Digit7)), Some(K(Digit8)), Some(K(Digit9)),
-        Some(M(Left)), Some(M(Right)), Some(M(Middle)), Some(K(F3)), Some(K(F5)),
+        Some(M(Left)), Some(M(Right)), Some(M(Middle)), Some(K(F3)), Some(K(F5)), Some(K(KeyF)),
     ]
 }
 
@@ -351,9 +353,12 @@ mod tests {
         assert_eq!(options.movement_key_bindings, default_movement_bindings());
         assert_eq!(options.action_bindings, default_action_bindings());
         assert_eq!(options.action_bindings[16], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F3)));
+        assert_eq!(options.action_bindings[super::SWAP_OFFHAND_ACTION_INDEX], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyF)));
+        assert_eq!(super::ACTION_NAMES[super::SWAP_OFFHAND_ACTION_INDEX], "SWAP OFFHAND");
         options.action_bindings[0] = Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyW));
         options.action_bindings[13] = Some(super::ActionBinding::Mouse(super::MouseBinding::Middle));
         options.action_bindings[14] = Some(super::ActionBinding::Mouse(super::MouseBinding::Other(6)));
+        options.action_bindings[super::SWAP_OFFHAND_ACTION_INDEX] = Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyP));
         options.save(&path).unwrap();
         let loaded = ClientOptions::load(&path);
         assert_eq!(loaded.action_bindings, options.action_bindings);
@@ -363,9 +368,19 @@ mod tests {
         previous.as_array_mut().unwrap().truncate(16); // prior schema before DEBUG OVERLAY and TOGGLE PERSPECTIVE
         fs::write(&path, serde_json::json!({"action_bindings": previous}).to_string()).unwrap();
         let migrated = ClientOptions::load(&path);
-        assert_eq!(migrated.action_bindings.len(), 18);
+        assert_eq!(migrated.action_bindings.len(), 19);
         assert_eq!(migrated.action_bindings[16], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F3)));
         assert_eq!(migrated.action_bindings[17], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::F5)));
+        assert_eq!(migrated.action_bindings[super::SWAP_OFFHAND_ACTION_INDEX], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyF)));
+
+        let mut previous_current = serde_json::to_value(default_action_bindings()).unwrap();
+        previous_current.as_array_mut().unwrap()[17] = serde_json::to_value(Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyP))).unwrap();
+        previous_current.as_array_mut().unwrap().truncate(18); // 18-action options file from before offhand binding
+        fs::write(&path, serde_json::json!({"action_bindings": previous_current}).to_string()).unwrap();
+        let migrated = ClientOptions::load(&path);
+        assert_eq!(migrated.action_bindings.len(), 19);
+        assert_eq!(migrated.action_bindings[17], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyP)));
+        assert_eq!(migrated.action_bindings[super::SWAP_OFFHAND_ACTION_INDEX], Some(super::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyF)));
         let movement_before = migrated.movement_key_bindings[0];
         let mut movement_only = migrated;
         assert!(!movement_only.set_binding(0, Some(super::ActionBinding::Mouse(super::MouseBinding::Other(6)))));

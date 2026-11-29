@@ -1308,6 +1308,44 @@ fn mouse_action_bound(options: &crate::renderer::options::ClientOptions, action_
         == Some(crate::renderer::options::ActionBinding::Mouse(button)))
 }
 
+fn offhand_swap_gameplay_context(
+    app_state: crate::renderer::session_state::ApplicationState,
+    paused: bool,
+    chat_open: bool,
+    creative_open: bool,
+    container_open: bool,
+) -> bool {
+    app_state == crate::renderer::session_state::ApplicationState::Playing
+        && !paused && !chat_open && !creative_open && !container_open
+}
+
+fn dispatch_swap_offhand_action(
+    session: &mut GameSession,
+    options: &crate::renderer::options::ClientOptions,
+    input: crate::renderer::options::ActionBinding,
+    pressed: bool,
+    repeat: bool,
+    game_mode: Option<crate::client::GameMode>,
+) -> bool {
+    if !pressed || repeat
+        || options.action_bindings.get(crate::renderer::options::SWAP_OFFHAND_ACTION_INDEX).copied().flatten() != Some(input)
+    {
+        return false;
+    }
+    // Native consumes the binding in spectator mode but sends no packet. It
+    // also leaves both stacks authoritative until inventory sync arrives.
+    if game_mode.is_some_and(|mode| mode != crate::client::GameMode::Spectator) {
+        queue_player_action(
+            session,
+            crate::mining::ACTION_SWAP_WITH_OFFHAND,
+            (0, 0, 0),
+            0, // Direction.DOWN
+            0, // Native three-argument packet constructor's default sequence
+        );
+    }
+    true
+}
+
 fn hotbar_slot_for_key(options: &crate::renderer::options::ClientOptions, key: winit::keyboard::KeyCode) -> Option<usize> {
     (0..9).find(|slot| key_action_bound(options, 4 + slot, key))
 }
@@ -2209,7 +2247,7 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, mouse_action_bound, physical_binding_name, record_key_attack_action, AttackEdge};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::game::InputState;
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -2243,6 +2281,24 @@ mod menu_input_tests {
         hud.menu_index = 0;
         assert_eq!(activate_menu_item(&mut hud), (true, false));
         assert!(!hud.paused);
+    }
+
+    #[test]
+    fn controls_screen_can_capture_the_appended_offhand_binding() {
+        let mut hud = HudState { paused: true, menu_page: 3, controls_page: 4, menu_index: 1, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.key_capture, Some(25)); // 7 movement + 18 prior actions
+    }
+
+    #[test]
+    fn offhand_swap_is_limited_to_gameplay_outside_inventory_screens() {
+        use crate::renderer::session_state::ApplicationState as State;
+        assert!(offhand_swap_gameplay_context(State::Playing, false, false, false, false));
+        assert!(!offhand_swap_gameplay_context(State::Title, false, false, false, false));
+        assert!(!offhand_swap_gameplay_context(State::Playing, true, false, false, false));
+        assert!(!offhand_swap_gameplay_context(State::Playing, false, true, false, false));
+        assert!(!offhand_swap_gameplay_context(State::Playing, false, false, true, false));
+        assert!(!offhand_swap_gameplay_context(State::Playing, false, false, false, true));
     }
 
     #[test]
@@ -2320,6 +2376,70 @@ mod menu_input_tests {
         assert!(record_key_attack_action(&options, KeyCode::KeyR, winit::event::ElementState::Released, &mut edges, &mut held));
         assert!(!held);
         assert_eq!(edges, [AttackEdge::Pressed, AttackEdge::Released]);
+    }
+
+    #[test]
+    fn remapped_offhand_swap_sends_native_action_without_local_inventory_prediction() {
+        use crate::client::GameMode;
+        use crate::game::GameSession;
+        use crate::inventory::Stack;
+        use crate::physics::Vec3;
+        use crate::world::World;
+
+        let mut options = crate::renderer::options::ClientOptions::default();
+        options.action_bindings[crate::renderer::options::SWAP_OFFHAND_ACTION_INDEX] = Some(crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR));
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let main_hand = Stack::of(1, 3);
+        let off_hand = Stack::of(2, 1);
+        {
+            let mut inventory = session.inventory.lock().unwrap();
+            inventory.player[36] = Some(main_hand.clone());
+            inventory.player[45] = Some(off_hand.clone());
+        }
+
+        assert!(!dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyF),
+            true, false, Some(GameMode::Survival),
+        ));
+        assert!(!dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR),
+            false, false, Some(GameMode::Survival),
+        ));
+        assert!(dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR),
+            true, false, Some(GameMode::Survival),
+        ));
+        assert!(!dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR),
+            true, true, Some(GameMode::Survival),
+        ));
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, crate::packet_ids::SB_PLAYER_ACTION);
+        assert_eq!(packets[0].1, vec![7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let inventory = session.inventory.lock().unwrap();
+        assert_eq!(inventory.player[36], Some(main_hand));
+        assert_eq!(inventory.player[45], Some(off_hand));
+        drop(inventory);
+
+        assert!(dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Keyboard(KeyCode::KeyR),
+            true, false, Some(GameMode::Spectator),
+        ));
+        assert!(session.net_state().lock().unwrap().drain_outbox().is_empty());
+
+        options.action_bindings[crate::renderer::options::SWAP_OFFHAND_ACTION_INDEX] = Some(crate::renderer::options::ActionBinding::Mouse(
+            crate::renderer::options::MouseBinding::Back,
+        ));
+        assert!(dispatch_swap_offhand_action(
+            &mut session, &options, crate::renderer::options::ActionBinding::Mouse(
+                crate::renderer::options::MouseBinding::Back,
+            ), true, false, Some(GameMode::Adventure),
+        ));
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, crate::packet_ids::SB_PLAYER_ACTION);
+        assert_eq!(packets[0].1, vec![7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
 
@@ -3979,7 +4099,22 @@ impl ApplicationHandler for PlayApp {
                 }
                 let action_context = self.app_state == crate::renderer::session_state::ApplicationState::Playing
                     && !self.hud.paused && !self.hud.chat_open;
-                let no_container = !self.session.inventory.lock().map(|inv| inv.window.is_some()).unwrap_or(false);
+                let container_open = self.session.inventory.lock()
+                    .map(|inventory| inventory.window.is_some()).unwrap_or(true);
+                let offhand_context = offhand_swap_gameplay_context(
+                    self.app_state, self.hud.paused, self.hud.chat_open, self.hud.creative.open, container_open,
+                );
+                if state == ElementState::Pressed && offhand_context {
+                    if let Some(binding) = mouse_binding(button).map(crate::renderer::options::ActionBinding::Mouse) {
+                        let game_mode = self.session.player_mode.lock().ok().and_then(|mode| mode.game_mode);
+                        if dispatch_swap_offhand_action(
+                            &mut self.session, &self.hud.client_options, binding, true, false, game_mode,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                let no_container = !container_open;
                 if state == ElementState::Pressed && action_context && no_container
                     && mouse_action_bound(&self.hud.client_options, 17, button) {
                     self.cycle_camera_type();
@@ -4480,6 +4615,25 @@ impl ApplicationHandler for PlayApp {
                         }
                     }
                     return;
+                }
+                let container_open = self.session.inventory.lock()
+                    .map(|inventory| inventory.window.is_some()).unwrap_or(true);
+                if offhand_swap_gameplay_context(
+                    self.app_state, self.hud.paused, self.hud.chat_open, self.hud.creative.open, container_open,
+                ) {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        let game_mode = self.session.player_mode.lock().ok().and_then(|mode| mode.game_mode);
+                        if dispatch_swap_offhand_action(
+                            &mut self.session,
+                            &self.hud.client_options,
+                            crate::renderer::options::ActionBinding::Keyboard(key),
+                            pressed,
+                            event.repeat,
+                            game_mode,
+                        ) {
+                            return;
+                        }
+                    }
                 }
                 if pressed && !event.repeat {
                     match event.physical_key {
