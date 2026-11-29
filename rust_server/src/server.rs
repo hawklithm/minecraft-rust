@@ -67,6 +67,86 @@ impl ServerState {
         properties: BTreeMap<String, String>,
         properties_path: std::path::PathBuf,
     ) -> Arc<Self> {
+        Self::build_with_world_directory(
+            properties,
+            properties_path,
+            world_directory(),
+            crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new),
+            false,
+            true,
+        ).expect("dedicated server state initialization")
+    }
+
+    /// Dedicated frontend constructor that honors CLI `--universe/--world`
+    /// instead of silently selecting `world_directory()` again.
+    pub fn new_with_properties_path_at_world(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+    ) -> Arc<Self> {
+        Self::try_new_with_properties_path_at_world(properties, properties_path, world_dir)
+            .expect("dedicated server state initialization")
+    }
+
+    /// Checked dedicated frontend constructor for startup paths that can
+    /// report world storage errors to the user instead of panicking.
+    pub fn try_new_with_properties_path_at_world(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_with_world_directory(
+            properties,
+            properties_path,
+            world_dir,
+            crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new),
+            false,
+            true,
+        )
+    }
+
+    /// Local runtime constructor: every external input is explicit and the
+    /// embedded registry profile is injected without consulting the process environment.
+    pub fn try_new_with_world_and_registry(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+        registry_snapshot: Arc<crate::registry_snapshot::RegistrySnapshot>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_with_world_directory(
+            properties,
+            properties_path,
+            world_dir,
+            Ok(registry_snapshot),
+            true,
+            false,
+        )
+    }
+
+    fn build_with_world_directory(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+        registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>, String>,
+        strict_storage: bool,
+        apply_property_settings: bool,
+    ) -> Result<Arc<Self>, String> {
+        let saved_level = crate::storage::WorldStorage::read_level_checked(&world_dir)?;
+        if let Some(level) = saved_level {
+            if level.data_version != WORLD_VERSION as i32 {
+                return Err(format!(
+                    "unsupported world DataVersion {} (expected {})",
+                    level.data_version, WORLD_VERSION,
+                ));
+            }
+        }
+        if strict_storage {
+            if !world_dir.is_absolute() || !properties_path.is_absolute() {
+                return Err("local server paths must be absolute".into());
+            }
+            std::fs::create_dir_all(world_dir.join("region"))
+                .map_err(|error| format!("create local world directory: {error}"))?;
+        }
         let properties_path = if properties_path.is_absolute() {
             properties_path
         } else {
@@ -102,15 +182,36 @@ impl ServerState {
             .unwrap_or(true);
         // Native PlayerList resolves ops/whitelist/ban filenames against the
         // process server directory, independently of settings' source path.
-        let access_directory = std::env::current_dir().unwrap_or_default();
+        let access_directory = if strict_storage {
+            world_dir.clone()
+        } else {
+            std::env::current_dir().unwrap_or_default()
+        };
         let access = crate::server_access::ServerAccess::load(
             &access_directory,
             whitelist_enabled,
         );
         let operator_player_limit_bypass = access.operator_access().bypasses_player_limit;
-        let registry_snapshot=crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new);
         let component_context=registry_snapshot.as_ref().map(|s|s.context.clone()).unwrap_or_else(|_|Arc::new(component_core::registry_context::RegistryContext::default()));
-        Arc::new(Self {
+        let mut world = crate::block_interaction::BlockWorld::with_storage_context(
+            fresh_seed as u64,
+            &world_dir,
+            component_context,
+        );
+        if strict_storage {
+            if let Some(error) = &world.component_storage_error {
+                return Err(error.clone());
+            }
+        }
+        if apply_property_settings {
+            // These are independent Native defaults. An invalid difficulty
+            // must not suppress a valid gamemode on a brand-new world, and
+            // failure to persist either setting aborts startup.
+            world
+                .seed_fresh_level_difficulty_checked(&difficulty_name)?;
+            world.persist_default_game_mode_checked(default_game_mode)?;
+        }
+        Ok(Arc::new(Self {
             registry_snapshot,
             properties,
             players_mutex: Mutex::new(Vec::new()),
@@ -127,20 +228,8 @@ impl ServerState {
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: heartbeat,
-            // E65: the world is persisted under `world/` (Anvil region files +
-            // level.dat). `MC_WORLD_DIR` overrides the directory, which the
-            // probes use to keep a throwaway world per run.
-            world: Mutex::new({
-                let mut world = crate::block_interaction::BlockWorld::with_storage_context(
-                    fresh_seed as u64,
-                    world_directory(),
-                    component_context,
-                );
-                world.seed_fresh_level_difficulty(&difficulty_name);
-                world.default_game_mode = default_game_mode;
-                world
-            }),
-        })
+            world: Mutex::new(world),
+        }))
     }
 
     pub fn player_count(&self) -> usize {
@@ -458,10 +547,13 @@ fn current_time_millis() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-/// Mirrors `WorldOptions.parseSeed` for explicit server.properties values.
+/// Mirrors Native `WorldOptions.parseSeed` for explicit server.properties values.
 /// Empty/absent values retain the repository's reproducible seed-42 default.
 fn parse_level_seed(value: Option<&str>) -> i64 {
-    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(value) = value
+        .map(|value| value.trim_matches(|ch: char| (ch as u32) <= 0x20))
+        .filter(|value| !value.is_empty())
+    else {
         return 42;
     };
     if let Ok(seed) = value.parse::<i64>() {
@@ -500,6 +592,12 @@ mod tests {
         assert_eq!(parse_level_seed(Some("abc")), 96354); // Java String.hashCode
         assert_eq!(parse_level_seed(Some("  ")), 42);
         assert_eq!(parse_level_seed(None), 42);
+    }
+
+    #[test]
+    fn level_seed_uses_java_control_trim_instead_of_unicode_whitespace_trim() {
+        assert_eq!(parse_level_seed(Some("\u{00a0}")), 160);
+        assert_eq!(parse_level_seed(Some("\u{2003}")), 8195);
     }
 
     #[test]

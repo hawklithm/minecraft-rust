@@ -14,9 +14,11 @@
 //!    `(x & 31) + (z & 31) * 32` (see `RegionFile.getOffset` / `anvil.rs`).
 //!  - `level.dat` is a **gzipped** named NBT compound read through
 //!    `LevelStorageSource.dataFile()` (`LevelStorageSource.java:303`); its
-//!    `Data` compound carries `DataVersion`, `LevelName`, native `spawn`,
-//!    `version` and `WorldGenSettings.seed`. The previous file is rolled to
-//!    `level.dat_old` on save (`LevelStorageSource` safe-save path).
+//!    `Data` compound carries `DataVersion`, `LevelName`, native `spawn`, and
+//!    `version`. This projection currently keeps a project-specific
+//!    `WorldGenSettings.seed` there; Native 26.3 stores WorldGenSettings as the
+//!    `world_gen_settings` SavedData under `data/` (seed persistence remains
+//!    partial). The previous file is rolled to `level.dat_old` on save.
 //!  - Autosave: `MinecraftServer.java:208` `AUTOSAVE_INTERVAL = 6000` ticks
 //!    (5 min), applied through `saveEverything`.
 //!
@@ -141,6 +143,8 @@ impl Default for SharedSpawn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LevelData {
     pub seed: i64,
+    /// Native `PrimaryLevelData.settings.levelName` / level.dat `LevelName`.
+    pub level_name: String,
     pub shared_spawn: SharedSpawn,
     pub data_version: i32,
     /// E76: 时钟 `totalTicks`（单调递增，客户端取 mod 24000 当相位）。
@@ -152,12 +156,18 @@ pub struct LevelData {
     pub thundering: bool,
     pub rain_time: i32,
     pub thunder_time: i32,
-    /// E79: `Difficulty`（原版 `level.dat` 的 TAG_Byte）。
+    /// Difficulty ordinal used by server simulation (0 peaceful through 3 hard).
     pub difficulty: u8,
     /// R03.1: `GameType` — vanilla `PrimaryLevelData.save` writes
     /// `GameType.getId()` as a **TAG_Int** under the key `GameType`.
     /// `server.properties` seeds it on a fresh level; `/defaultgamemode` updates it.
     pub game_type: u8,
+    /// Native `LevelSettings.DifficultySettings.hardcore`.
+    pub hardcore: bool,
+    /// Native `LevelSettings.allowCommands`.
+    pub allow_commands: bool,
+    /// Native `LevelSettings.DifficultySettings.locked`.
+    pub difficulty_locked: bool,
     /// E79: `GameRules.naturalRegeneration`。
     pub natural_regen: bool,
 }
@@ -168,6 +178,7 @@ impl Default for LevelData {
     fn default() -> Self {
         Self {
             seed: 42,
+            level_name: "world".to_string(),
             shared_spawn: SharedSpawn::default(),
             data_version: chunk_nbt::DATA_VERSION_26_3,
             day_time: 0,
@@ -178,6 +189,9 @@ impl Default for LevelData {
             thunder_time: crate::worldclock::RAIN_MIN_TICKS,
             difficulty: 2, // normal
             game_type: 0,  // survival
+            hardcore: false,
+            allow_commands: false,
+            difficulty_locked: false,
             natural_regen: true,
         }
     }
@@ -279,7 +293,7 @@ fn shared_spawn_from_nbt(tag: &Tag) -> Option<SharedSpawn> {
 pub fn level_data_to_nbt(level: &LevelData) -> Result<Compound, String> {
     let mut data = Compound::new();
     data.put_int("DataVersion", level.data_version);
-    data.put_string("LevelName", "world");
+    data.put_string("LevelName", &level.level_name);
     data.put_compound("spawn", shared_spawn_to_nbt(&level.shared_spawn)?);
     data.put_int("version", LEVEL_VERSION);
     data.put_string("version_name", "26.3");
@@ -291,8 +305,22 @@ pub fn level_data_to_nbt(level: &LevelData) -> Result<Compound, String> {
     data.put_bool("thundering", level.thundering);
     data.put_int("RainTime", level.rain_time);
     data.put_int("ThunderTime", level.thunder_time);
-    // E79: 世界规则（原版 26.3 的 `Difficulty` 是 byte、`GameRules` 是复合标签）。
-    data.put_byte("Difficulty", level.difficulty as i8);
+    // Native LevelSettings serializes difficulty_settings via its codec:
+    // {difficulty: string, hardcore: bool, locked: bool}.
+    let mut difficulty_settings = Compound::new();
+    difficulty_settings.put_string(
+        "difficulty",
+        match level.difficulty.min(3) {
+            0 => "peaceful",
+            1 => "easy",
+            2 => "normal",
+            _ => "hard",
+        },
+    );
+    difficulty_settings.put_bool("hardcore", level.hardcore);
+    difficulty_settings.put_bool("locked", level.difficulty_locked);
+    data.put_compound("difficulty_settings", difficulty_settings);
+    data.put_bool("allowCommands", level.allow_commands);
     // R03.1: vanilla `PrimaryLevelData.save` writes `GameType.getId()` as a TAG_Int.
     data.put_int("GameType", level.game_type as i32);
     let mut rules = Compound::new();
@@ -318,6 +346,9 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
     if let Some(v) = data.get_int("DataVersion") {
         level.data_version = v;
     }
+    if let Some(name) = data.get_string("LevelName") {
+        level.level_name = name.to_string();
+    }
     level.day_time = data.get_long_or("DayTime", 0).max(0);
     level.game_time = data.get_long_or("GameTime", 0).max(0);
     level.raining = data.get_bool("raining").unwrap_or(false);
@@ -326,10 +357,39 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
     level.thunder_time = data
         .get_int_or("ThunderTime", crate::worldclock::RAIN_MIN_TICKS)
         .max(0);
-    level.difficulty = data.get_byte("Difficulty").unwrap_or(2).clamp(0, 3) as u8;
     // R03.1: `GameType` is a TAG_Int in vanilla; clamp to the four valid ids and
     // fall back to survival when absent or corrupt.
     level.game_type = data.get_int_or("GameType", 0).clamp(0, 3) as u8;
+    // LevelSettings.parse uses DifficultySettings.DEFAULT if this required
+    // codec record is missing or invalid. Keep reading the old project byte
+    // field only when the native record is absent.
+    match data.get("difficulty_settings") {
+        Some(Tag::Compound(settings)) => {
+            let parsed_difficulty = match settings.get_string("difficulty") {
+                Some("peaceful") => Some(0),
+                Some("easy") => Some(1),
+                Some("normal") => Some(2),
+                Some("hard") => Some(3),
+                _ => None,
+            };
+            if let (Some(difficulty), Some(hardcore), Some(locked)) = (
+                parsed_difficulty,
+                settings.get_bool("hardcore"),
+                settings.get_bool("locked"),
+            ) {
+                level.difficulty = difficulty;
+                level.hardcore = hardcore;
+                level.difficulty_locked = locked;
+            }
+        }
+        None => {
+            level.difficulty = data.get_byte("Difficulty").unwrap_or(2).clamp(0, 3) as u8;
+        }
+        Some(_) => {}
+    }
+    level.allow_commands = data
+        .get_bool("allowCommands")
+        .unwrap_or(level.game_type == 1);
     level.natural_regen = match data.get("GameRules") {
         Some(Tag::Compound(rules)) => match rules.get("naturalRegeneration") {
             Some(Tag::String(v)) => v == "true",
@@ -1116,13 +1176,49 @@ impl WorldStorage {
         region_dir(&self.root).join(region_file_name(region.0, region.1))
     }
 
-    pub fn read_level(root: &Path) -> Option<LevelData> {
-        let bytes = std::fs::read(root.join("level.dat")).ok()?;
+    pub fn read_level_checked(root: &Path) -> Result<Option<LevelData>, String> {
+        let path = root.join("level.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let backup = root.join("level.dat_old");
+                match std::fs::symlink_metadata(&backup) {
+                    Ok(_) => return Err(format!(
+                        "{} is missing while backup {} exists; refusing to treat this as a new world",
+                        path.display(), backup.display(),
+                    )),
+                    Err(backup_error) if backup_error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None)
+                    }
+                    Err(backup_error) => return Err(format!(
+                        "inspect backup {}: {backup_error}", backup.display(),
+                    )),
+                }
+            }
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
         let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
         let mut plain = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut plain).ok()?;
-        let (_name, root) = nbt::from_bytes_utf16(&plain).ok()?;
-        Some(level_data_from_nbt(&root))
+        std::io::Read::read_to_end(&mut decoder, &mut plain)
+            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
+        let (_name, nbt_root) = nbt::from_bytes_utf16(&plain)
+            .map_err(|error| format!("decode NBT {}: {error:?}", path.display()))?;
+        let data = nbt_root
+            .get_compound("Data")
+            .ok_or_else(|| format!("{} is missing the Data compound", path.display()))?;
+        if data.get_int("DataVersion") != Some(chunk_nbt::DATA_VERSION_26_3) {
+            return Err(format!(
+                "{} has unsupported or missing DataVersion (expected {})",
+                path.display(), chunk_nbt::DATA_VERSION_26_3,
+            ));
+        }
+        Ok(Some(level_data_from_nbt(&nbt_root)))
+    }
+
+    /// Legacy lossy read facade. Production world creation must use
+    /// `read_level_checked` so corrupt existing data cannot look like a fresh world.
+    pub fn read_level(root: &Path) -> Option<LevelData> {
+        Self::read_level_checked(root).ok().flatten()
     }
 
     /// Write `level.dat` (gzip) and roll the previous one to `level.dat_old`.
@@ -1132,12 +1228,13 @@ impl WorldStorage {
         let root = level_data_to_nbt(&self.level)?;
         let raw = nbt::to_bytes(&root, "");
         let path = self.level_path();
-        if path.exists() {
-            let _ = std::fs::rename(&path, self.root.join("level.dat_old"));
-        }
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
+        if path.exists() {
+            std::fs::rename(&path, self.root.join("level.dat_old"))
+                .map_err(|e| format!("rotate {}: {e}", path.display()))?;
+        }
         std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
@@ -1654,9 +1751,63 @@ mod tests {
     }
 
     #[test]
+    fn checked_level_read_rejects_corrupt_file_without_changing_bytes() {
+        let root = temp_dir("checked_level_read_corrupt");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("level.dat");
+        assert_eq!(WorldStorage::read_level_checked(&root).unwrap(), None);
+        let original = b"not a gzip level.dat";
+        std::fs::write(&path, original).unwrap();
+
+        let error = WorldStorage::read_level_checked(&root).unwrap_err();
+        assert!(error.contains("decompress"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(canonical_root, canonical_temp);
+        assert!(canonical_root.starts_with(&canonical_temp));
+        let _ = std::fs::remove_dir_all(canonical_root);
+    }
+
+    #[test]
+    fn save_level_reports_backup_rotation_failure_without_replacing_level() {
+        let root = temp_dir("level_rotation_failure");
+        let mut storage = WorldStorage::open_with_seed(&root, 99);
+        let path = root.join("level.dat");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::create_dir(root.join("level.dat_old")).unwrap();
+
+        let error = storage.save_level().expect_err("backup rotation must fail");
+        assert!(error.contains("rotate"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn checked_level_read_rejects_missing_primary_with_backup_without_mutation() {
+        let root = temp_dir("missing_level_with_backup");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup = root.join("level.dat_old");
+        let original = b"keep the only available prior level";
+        std::fs::write(&backup, original).unwrap();
+
+        let error = WorldStorage::read_level_checked(&root).unwrap_err();
+        assert!(error.contains("backup"));
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(!root.join("level.dat").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn level_dat_round_trip_keeps_seed_and_spawn() {
         let level = LevelData {
             seed: 42,
+            level_name: "Native settings round trip".to_string(),
+            difficulty: 3,
+            game_type: 1,
+            hardcore: true,
+            allow_commands: true,
+            difficulty_locked: true,
             shared_spawn: SharedSpawn {
                 dimension: "minecraft:overworld".to_string(),
                 x: 3,
@@ -1669,8 +1820,18 @@ mod tests {
         };
         let nbt = level_data_to_nbt(&level).unwrap();
         assert_eq!(level_data_from_nbt(&nbt), level);
-        // Vanilla shape: root has a `Data` compound with the seed nested.
+        // The creation settings use the Native 26.3 LevelSettings codec keys.
         let Some(Tag::Compound(data)) = nbt.get("Data") else { panic!("no Data") };
+        assert_eq!(data.get_string("LevelName"), Some("Native settings round trip"));
+        let Some(Tag::Compound(difficulty_settings)) = data.get("difficulty_settings") else {
+            panic!("no difficulty_settings")
+        };
+        assert_eq!(difficulty_settings.get_string("difficulty"), Some("hard"));
+        assert_eq!(difficulty_settings.get_bool("hardcore"), Some(true));
+        assert_eq!(difficulty_settings.get_bool("locked"), Some(true));
+        assert_eq!(data.get_bool("allowCommands"), Some(true));
+        // Seed is still project-specific in level.dat; Native stores its
+        // WorldGenSettings in data/world_gen_settings.dat.
         let Some(Tag::Compound(gen)) = data.get("WorldGenSettings") else { panic!("no settings") };
         assert_eq!(gen.get_long("seed"), Some(42));
         assert_eq!(data.get_int("version"), Some(LEVEL_VERSION));

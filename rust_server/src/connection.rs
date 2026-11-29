@@ -562,6 +562,8 @@ pub struct GameConnection {
     rate_limit: u32,
     pkts_this_second: u32,
     second_started: std::time::Instant,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    cleanup_error: Option<String>,
 }
 
 impl GameConnection {
@@ -570,6 +572,22 @@ impl GameConnection {
     }
 
     pub fn new(stream: TcpStream, rate_limit: u32) -> Self {
+        Self::new_inner(stream, rate_limit, None)
+    }
+
+    pub fn new_with_shutdown(
+        stream: TcpStream,
+        rate_limit: u32,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self::new_inner(stream, rate_limit, Some(shutdown_rx))
+    }
+
+    fn new_inner(
+        stream: TcpStream,
+        rate_limit: u32,
+        shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
         Self {
             stream,
             pending: Vec::new(),
@@ -581,6 +599,60 @@ impl GameConnection {
             rate_limit,
             pkts_this_second: 0,
             second_started: std::time::Instant::now(),
+            shutdown_rx,
+            cleanup_error: None,
+        }
+    }
+
+    fn shutdown_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Interrupted, "server shutdown")
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown_rx
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow())
+    }
+
+    async fn read_stream(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+        if self.is_shutdown() {
+            return Err(Self::shutdown_error());
+        }
+        let Some(receiver) = self.shutdown_rx.as_mut() else {
+            return self.stream.read(buf).await;
+        };
+        tokio::select! {
+            biased;
+            _ = receiver.changed() => Err(Self::shutdown_error()),
+            result = self.stream.read(buf) => result,
+        }
+    }
+
+    async fn write_all_stream(&mut self, buf: &[u8]) -> Result<(), std::io::Error> {
+        if self.is_shutdown() {
+            return Err(Self::shutdown_error());
+        }
+        let Some(receiver) = self.shutdown_rx.as_mut() else {
+            return self.stream.write_all(buf).await;
+        };
+        tokio::select! {
+            biased;
+            _ = receiver.changed() => Err(Self::shutdown_error()),
+            result = self.stream.write_all(buf) => result,
+        }
+    }
+
+    async fn flush_stream(&mut self) -> Result<(), std::io::Error> {
+        if self.is_shutdown() {
+            return Err(Self::shutdown_error());
+        }
+        let Some(receiver) = self.shutdown_rx.as_mut() else {
+            return self.stream.flush().await;
+        };
+        tokio::select! {
+            biased;
+            _ = receiver.changed() => Err(Self::shutdown_error()),
+            result = self.stream.flush() => result,
         }
     }
 
@@ -590,16 +662,15 @@ impl GameConnection {
             if self.pending.len() - self.read_pos >= need {
                 break;
             }
-            let chunk = &mut self.pending;
-            let before = chunk.len();
+            let before = self.pending.len();
             let mut buf = [0u8; 4096];
-            let n = self.stream.read(&mut buf).await?;
+            let n = self.read_stream(&mut buf).await?;
             if n == 0 {
                 // EOF
-                self.read_pos = chunk.len();
+                self.read_pos = self.pending.len();
                 return Ok(0);
             }
-            chunk.extend_from_slice(&buf[..n]);
+            self.pending.extend_from_slice(&buf[..n]);
             if self.read_pos == before {
                 // no unread data yet
             }
@@ -639,7 +710,7 @@ impl GameConnection {
             if avail == 0 && self.pending.is_empty() {
                 // stream closed
                 let mut b = [0u8; 1];
-                let r = self.stream.read(&mut b).await?;
+                let r = self.read_stream(&mut b).await?;
                 if r == 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -649,7 +720,7 @@ impl GameConnection {
                 self.pending.extend_from_slice(&b[..r]);
             } else {
                 let mut b = [0u8; 4096];
-                let r = self.stream.read(&mut b).await?;
+                let r = self.read_stream(&mut b).await?;
                 if r == 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -768,12 +839,13 @@ impl GameConnection {
     /// (length varint included) is encrypted with a single persistent CFB8 cipher,
     /// so we decrypt byte-by-byte on the same instance to keep feedback state.
     async fn read_packet_encrypted(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
-        let dec = self.dec.as_mut().expect("no dec");
         let mut prefix = Vec::new();
         let total = loop {
             let mut b = [0u8; 1];
-            self.stream.read_exact(&mut b).await?;
-            dec.process(&mut b);
+            if self.read_stream(&mut b).await? == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            self.dec.as_mut().expect("no dec").process(&mut b);
             prefix.push(b[0]);
             if b[0] & 0x80 == 0 {
                 break Self::frame_length(&prefix)?;
@@ -786,8 +858,15 @@ impl GameConnection {
             }
         };
         let mut body = vec![0u8; total as usize];
-        self.stream.read_exact(&mut body).await?;
-        dec.process(&mut body);
+        let mut read = 0;
+        while read < body.len() {
+            let count = self.read_stream(&mut body[read..]).await?;
+            if count == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            read += count;
+        }
+        self.dec.as_mut().expect("no dec").process(&mut body);
         let (pid, payload) = self.unpack_frame(&body)?;
         Ok(Some((pid, payload)))
     }
@@ -851,18 +930,46 @@ impl GameConnection {
         if let Some(enc) = self.enc.as_mut() {
             enc.process(&mut out);
         }
-        self.stream.write_all(&out).await?;
-        self.stream.flush().await?;
+        self.write_all_stream(&out).await?;
+        self.flush_stream().await?;
         Ok(())
     }
 }
 
 /// Legacy 0xFE ping probe + handshake + stages.
 pub async fn handle_connection(mut conn: GameConnection, state: Arc<ServerState>) {
-    if let Err(e) = connection_flow(&mut conn, state).await {
-        // vanilla logs "Failed to handle packet for {addr}" then disconnects;
-        // we close silently on client disconnect.
-        let _ = e;
+    let _ = connection_flow(&mut conn, state).await;
+}
+
+pub async fn handle_connection_with_shutdown(
+    mut conn: GameConnection,
+    state: Arc<ServerState>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    conn.shutdown_rx = Some(shutdown_rx);
+    let flow_result = connection_flow(&mut conn, state).await;
+    if let Some(error) = conn.cleanup_error.take() {
+        Err(error)
+    } else {
+        match flow_result {
+            Ok(()) => Ok(()),
+            // EOF, malformed protocol, and requested server shutdown are normal
+            // connection termination. Save failures are captured separately
+            // after token-owned cleanup and take precedence above.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::TimedOut
+                ) => Ok(()),
+            Err(error) => Err(format!("connection I/O failed: {error}")),
+        }
     }
 }
 
@@ -896,7 +1003,7 @@ async fn legacy_ping_flow(
         std::time::Duration::from_millis(50),
         async {
             let mut buf = [0u8; 64];
-            let n = conn.stream.read(&mut buf).await?;
+            let n = conn.read_stream(&mut buf).await?;
             Ok::<Vec<u8>, std::io::Error>(buf[..n].to_vec())
         },
     )
@@ -914,8 +1021,8 @@ async fn legacy_ping_flow(
         );
         let mut out = vec![0xFFu8];
         p::legacy_write_string(&mut out, &body);
-        conn.stream.write_all(&out).await?;
-        conn.stream.flush().await?;
+        conn.write_all_stream(&out).await?;
+        conn.flush_stream().await?;
     } else {
         let rest = &extra[0..];
         if rest[0] == 0x01 {
@@ -923,15 +1030,15 @@ async fn legacy_ping_flow(
                 let body = version1_response(state);
                 let mut out = vec![0xFFu8];
                 p::legacy_write_string(&mut out, &body);
-                conn.stream.write_all(&out).await?;
-                conn.stream.flush().await?;
+                conn.write_all_stream(&out).await?;
+                conn.flush_stream().await?;
             } else if let Some(valid) = parse_16_ping(&rest[1..]) {
                 if valid {
                     let body = version1_response(state);
                     let mut out = vec![0xFFu8];
                     p::legacy_write_string(&mut out, &body);
-                    conn.stream.write_all(&out).await?;
-                    conn.stream.flush().await?;
+                    conn.write_all_stream(&out).await?;
+                    conn.flush_stream().await?;
                     return Ok(());
                 }
                 // 0xFE 0x01 0xFA but invalid 1.6 ping -> not legacy; fall through
@@ -1214,7 +1321,19 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         } else {
             None
         };
-        let verified = match crate::mojang_session::session_check(&name, &digest_hex, ip.as_deref()).await {
+        if conn.is_shutdown() {
+            return Err(GameConnection::shutdown_error());
+        }
+        let verification = if let Some(receiver) = conn.shutdown_rx.as_mut() {
+            tokio::select! {
+                biased;
+                _ = receiver.changed() => return Err(GameConnection::shutdown_error()),
+                result = crate::mojang_session::session_check(&name, &digest_hex, ip.as_deref()) => result,
+            }
+        } else {
+            crate::mojang_session::session_check(&name, &digest_hex, ip.as_deref()).await
+        };
+        let verified = match verification {
             Ok(p) => p,
             Err(crate::mojang_session::SessionError::Unverified) => {
                 eprintln!("Username '{}' tried to join with an invalid session", name);
@@ -1315,6 +1434,7 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     if let Some(Some(cleanup)) = cleanup {
         if let Some(error) = cleanup.save_error {
             println!("[playerdata] save failed for {player_key}: {error}");
+            conn.cleanup_error = Some(format!("playerdata save failed for {player_key}: {error}"));
         }
     }
     result
@@ -9825,5 +9945,50 @@ mod creative_inventory_packet_tests {
         let sync_payload = world.player_menu_content_payload(PLAYER);
         let synced = synced_stack(&sync_payload, 36);
         assert_eq!(synced.item, None, "the rejected client prediction is absent from the authority snapshot");
+    }
+}
+
+#[cfg(test)]
+mod shutdown_socket_tests {
+    use super::*;
+
+    async fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_plain_and_encrypted_packet_reads() {
+        for encrypted in [false, true] {
+            let (stream, _peer) = connected_pair().await;
+            let (shutdown, receiver) = tokio::sync::watch::channel(false);
+            let mut conn = GameConnection::new_with_shutdown(stream, 0, receiver);
+            if encrypted {
+                conn.dec = Some(Cfb8::new_decryptor(&[0x42; 16]));
+            }
+            let read = tokio::spawn(async move {
+                if encrypted {
+                    conn.read_packet_encrypted().await
+                } else {
+                    conn.read_packet_plain().await
+                }
+            });
+            tokio::task::yield_now().await;
+            shutdown.send_replace(true);
+            let error = read.await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_writes_and_flushes() {
+        let (stream, _peer) = connected_pair().await;
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let mut conn = GameConnection::new_with_shutdown(stream, 0, receiver);
+        shutdown.send_replace(true);
+        assert_eq!(conn.write_all_stream(b"x").await.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(conn.flush_stream().await.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
     }
 }

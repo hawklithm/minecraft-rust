@@ -5798,6 +5798,73 @@ impl BlockWorld {
         true
     }
 
+    /// Checked variant used during server startup. A fresh-world settings
+    /// write is part of initialization, so failure must prevent admission.
+    pub fn seed_fresh_level_difficulty_checked(&mut self, name: &str) -> Result<bool, String> {
+        let Some(difficulty) = crate::food::Difficulty::from_name(name) else {
+            return Ok(false);
+        };
+        let Some(storage) = self.storage.as_mut() else {
+            return Ok(false);
+        };
+        if !storage.level_created {
+            return Ok(false);
+        }
+        self.difficulty = difficulty;
+        storage.level.difficulty = difficulty.id();
+        storage.save_level()?;
+        Ok(true)
+    }
+
+    /// Checked counterpart for startup/property initialization. Kept beside
+    /// the legacy bool facade used by command/probe callers.
+    pub fn persist_default_game_mode_checked(
+        &mut self,
+        mode: crate::vitals::GameMode,
+    ) -> Result<bool, String> {
+        self.default_game_mode = mode;
+        let Some(storage) = self.storage.as_mut() else {
+            return Ok(false);
+        };
+        if !storage.level_created {
+            return Ok(false);
+        }
+        storage.level.game_type = mode.id();
+        storage.save_level()?;
+        Ok(true)
+    }
+
+    /// Seeds Native `LevelSettings` only when this storage represents a new
+    /// level. Existing settings remain authoritative on reopen.
+    pub fn seed_fresh_level_settings(
+        &mut self,
+        level_name: &str,
+        game_mode: crate::vitals::GameMode,
+        difficulty: crate::food::Difficulty,
+        hardcore: bool,
+        allow_commands: bool,
+        difficulty_locked: bool,
+    ) -> Result<bool, String> {
+        if let Some(error) = &self.component_storage_error {
+            return Err(error.clone());
+        }
+        let Some(storage) = self.storage.as_mut() else { return Ok(false) };
+        if !storage.level_created {
+            return Ok(false);
+        }
+        let difficulty = if hardcore { crate::food::Difficulty::Hard } else { difficulty };
+        self.default_game_mode = game_mode;
+        self.difficulty = difficulty;
+        storage.level.level_name = level_name.to_owned();
+        storage.level.game_type = game_mode.id();
+        storage.level.difficulty = difficulty.id();
+        storage.level.hardcore = hardcore;
+        storage.level.allow_commands = allow_commands && !hardcore;
+        storage.level.difficulty_locked = difficulty_locked;
+        storage.save_level()?;
+        Ok(true)
+    }
+
     /// R03.1: persist the world default game mode to `level.dat`.
     ///
     /// Vanilla `DefaultGameModeCommands` updates `LevelSettings.gameType`, which
@@ -5946,9 +6013,7 @@ impl BlockWorld {
             .iter()
             .map(|(p, s)| (p.0, p.1, p.2, *s))
             .collect();
-        if let Err(e) = storage.save_state_overrides(&overrides) {
-            eprintln!("state_overrides: {e}");
-        }
+        storage.save_state_overrides(&overrides)?;
         storage.save_furnaces(&furnace_entries)?;
         self.furnaces_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
@@ -6003,9 +6068,7 @@ impl BlockWorld {
                 }
             })
             .collect();
-        if let Err(e) = storage.save_villagers(&villagers) {
-            eprintln!("villagers: {e}");
-        }
+        storage.save_villagers(&villagers)?;
         storage.flush()?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
@@ -16193,6 +16256,32 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod runtime_save_error_tests {
+    use super::BlockWorld;
+
+    #[test]
+    fn save_world_returns_state_override_sidecar_write_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_local_save_error_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(dir.join("state_overrides.bin")).unwrap();
+        let mut world = BlockWorld::with_storage(42, &dir);
+        let error = world.save_world().expect_err("a directory cannot replace the sidecar file");
+        assert!(error.contains("state_overrides.bin"), "{error}");
+        let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(resolved, temp_root, "cleanup target must not be the temp root");
+        assert!(resolved.starts_with(&temp_root), "cleanup target escaped temp root: {}", resolved.display());
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 }
 

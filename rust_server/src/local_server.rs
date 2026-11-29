@@ -1,0 +1,437 @@
+use crate::{food::Difficulty, server::ServerState, vitals::GameMode};
+use rand::Rng;
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    fs::{File, OpenOptions},
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+};
+
+#[derive(Debug, Clone)]
+pub struct LocalWorldConfig {
+    pub world_dir: PathBuf,
+    pub level_name: String,
+    /// Native seed text. An empty or Java-trim-blank value requests a random seed.
+    pub seed: String,
+    pub game_mode: GameMode,
+    pub difficulty: Difficulty,
+    pub hardcore: bool,
+    pub allow_commands: bool,
+    pub difficulty_locked: bool,
+}
+
+impl LocalWorldConfig {
+    pub fn new(
+        world_dir: PathBuf,
+        level_name: String,
+        seed: String,
+        game_mode: GameMode,
+        difficulty: Difficulty,
+        hardcore: bool,
+        allow_commands: bool,
+        difficulty_locked: bool,
+    ) -> Self {
+        Self { world_dir, level_name, seed, game_mode, difficulty, hardcore, allow_commands, difficulty_locked }
+    }
+}
+
+#[derive(Debug)]
+pub enum LocalServerError {
+    InvalidConfig(String),
+    WorldAlreadyRunning(PathBuf),
+    Io(std::io::Error),
+    Initialization(String),
+    Task(String),
+}
+
+impl fmt::Display for LocalServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(message) => write!(f, "invalid local world config: {message}"),
+            Self::WorldAlreadyRunning(path) => write!(f, "world is already open: {}", path.display()),
+            Self::Io(error) => write!(f, "local server I/O: {error}"),
+            Self::Initialization(message) => write!(f, "local world initialization: {message}"),
+            Self::Task(message) => write!(f, "local server task: {message}"),
+        }
+    }
+}
+
+impl Error for LocalServerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self { Self::Io(error) => Some(error), _ => None }
+    }
+}
+
+impl From<std::io::Error> for LocalServerError {
+    fn from(value: std::io::Error) -> Self { Self::Io(value) }
+}
+
+pub struct LocalServerHandle {
+    address: SocketAddr,
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<Result<(), LocalServerError>>>,
+}
+
+impl LocalServerHandle {
+    pub async fn start(config: LocalWorldConfig) -> Result<Self, LocalServerError> {
+        let world_dir = canonical_world_path(&config.world_dir)?;
+        if config.level_name.trim().is_empty() {
+            return Err(LocalServerError::InvalidConfig("level name cannot be empty".into()));
+        }
+
+        // A sibling lock file is OS-locked, so a crash releases ownership and
+        // cannot strand a create-new sentinel inside the user's save.
+        let world_lock = acquire_world_lock(&world_dir)?;
+        let saved_level = crate::storage::WorldStorage::read_level_checked(&world_dir)
+            .map_err(LocalServerError::Initialization)?;
+        let (effective_name, effective_mode, effective_difficulty, effective_hardcore, effective_commands, effective_difficulty_locked) =
+            if let Some(level) = saved_level {
+                if level.data_version != crate::server::WORLD_VERSION as i32 {
+                    return Err(LocalServerError::Initialization(format!(
+                        "unsupported owned world DataVersion {} (expected {})",
+                        level.data_version, crate::server::WORLD_VERSION,
+                    )));
+                }
+                let mode = GameMode::from_id(level.game_type)
+                    .ok_or_else(|| LocalServerError::Initialization(format!("unsupported saved game type {}", level.game_type)))?;
+                let difficulty = Difficulty::from_id(level.difficulty)
+                    .ok_or_else(|| LocalServerError::Initialization(format!("unsupported saved difficulty {}", level.difficulty)))?;
+                (
+                    level.level_name,
+                    mode,
+                    difficulty,
+                    level.hardcore,
+                    level.allow_commands,
+                    level.difficulty_locked,
+                )
+            } else {
+                (
+                    config.level_name.clone(),
+                    if config.hardcore && config.game_mode == GameMode::Creative {
+                        GameMode::Survival
+                    } else {
+                        config.game_mode
+                    },
+                    if config.hardcore { Difficulty::Hard } else { config.difficulty },
+                    config.hardcore,
+                    config.allow_commands && !config.hardcore,
+                    config.difficulty_locked || config.hardcore,
+                )
+            };
+        let seed_text = config.seed.trim_matches(|ch: char| (ch as u32) <= 0x20);
+        let seed_text = if seed_text.is_empty() {
+            rand::thread_rng().gen::<i64>().to_string()
+        } else {
+            seed_text.to_owned()
+        };
+
+        let mut properties: BTreeMap<String, String> = crate::properties::default_properties("local");
+        properties.insert("server-ip".into(), "127.0.0.1".into());
+        properties.insert("server-port".into(), "0".into());
+        properties.insert("online-mode".into(), "false".into());
+        properties.insert("white-list".into(), "false".into());
+        properties.insert("max-players".into(), "1".into());
+        properties.insert("network-compression-threshold".into(), "-1".into());
+        properties.insert("enable-rcon".into(), "false".into());
+        properties.insert("enable-query".into(), "false".into());
+        properties.insert("management-server-enabled".into(), "false".into());
+        properties.insert("level-name".into(), effective_name.clone());
+        properties.insert("level-seed".into(), seed_text);
+        properties.insert("gamemode".into(), effective_mode.name().into());
+        properties.insert("difficulty".into(), effective_difficulty.name().into());
+        properties.insert("hardcore".into(), effective_hardcore.to_string());
+        properties.insert("allow-commands".into(), effective_commands.to_string());
+        properties.insert("difficulty-locked".into(), effective_difficulty_locked.to_string());
+
+        let registry = Arc::new(
+            crate::registry_snapshot::RegistrySnapshot::embedded_26_3()
+                .map_err(LocalServerError::Initialization)?,
+        );
+        let state = ServerState::try_new_with_world_and_registry(
+            properties,
+            world_dir.join("server.properties"),
+            world_dir.clone(),
+            registry,
+        ).map_err(LocalServerError::Initialization)?;
+
+        {
+            let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            world.seed_fresh_level_settings(
+                &effective_name,
+                effective_mode,
+                effective_difficulty,
+                effective_hardcore,
+                effective_commands,
+                effective_difficulty_locked,
+            ).map_err(LocalServerError::Initialization)?;
+            world.save_world().map_err(LocalServerError::Initialization)?;
+            world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        }
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let address = listener.local_addr()?;
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_local_server(listener, state, receiver, world_lock));
+        Ok(Self { address, shutdown: Some(shutdown), task: Some(task) })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr { self.address }
+
+    pub async fn shutdown(mut self) -> Result<(), LocalServerError> {
+        self.request_shutdown();
+        let task = self.task.take().expect("runtime task is owned until shutdown");
+        task.await.map_err(|error| LocalServerError::Task(error.to_string()))?
+    }
+
+    fn request_shutdown(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown.send_replace(true);
+        }
+    }
+}
+
+impl Drop for LocalServerHandle {
+    fn drop(&mut self) { self.request_shutdown(); }
+}
+
+fn canonical_world_path(path: &Path) -> Result<PathBuf, LocalServerError> {
+    if !path.is_absolute() {
+        return Err(LocalServerError::InvalidConfig("world_dir must be absolute".into()));
+    }
+    let parent = path.parent().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a parent".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let parent = std::fs::canonicalize(parent)?;
+    let name = path.file_name().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a final component".into()))?;
+    let candidate = parent.join(name);
+    if candidate.exists() { Ok(std::fs::canonicalize(candidate)?) } else { Ok(candidate) }
+}
+
+fn acquire_world_lock(world_dir: &Path) -> Result<File, LocalServerError> {
+    let parent = world_dir.parent().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a parent".into()))?;
+    let name = world_dir.file_name().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a final component".into()))?;
+    let lock_path = parent.join(format!(".{}.rust-local-server.lock", name.to_string_lossy()));
+    let lock = OpenOptions::new().read(true).write(true).create(true).open(&lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LocalServerError::WorldAlreadyRunning(world_dir.to_path_buf())),
+        Err(std::fs::TryLockError::Error(error)) => Err(LocalServerError::Io(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{food::Difficulty, storage::WorldStorage, vitals::GameMode};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+
+    fn temp_world(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_local_server_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos(),
+        ))
+    }
+
+    fn config(world_dir: PathBuf) -> LocalWorldConfig {
+        LocalWorldConfig::new(
+            world_dir, "Requested Name".into(), "8675309".into(),
+            GameMode::Survival, Difficulty::Easy, false, true, false,
+        )
+    }
+
+    #[test]
+    fn world_lock_rejects_a_second_owner_and_releases_on_drop() {
+        let world = temp_world("lock");
+        std::fs::create_dir_all(world.parent().unwrap()).unwrap();
+        let first = acquire_world_lock(&world).unwrap();
+        assert!(matches!(acquire_world_lock(&world), Err(LocalServerError::WorldAlreadyRunning(_))));
+        drop(first);
+        let second = acquire_world_lock(&world).unwrap();
+        drop(second);
+        let _ = std::fs::remove_file(world.parent().unwrap().join(format!(
+            ".{}.rust-local-server.lock", world.file_name().unwrap().to_string_lossy(),
+        )));
+    }
+
+    #[tokio::test]
+    async fn new_hardcore_world_persists_consistent_native_settings() {
+        let world_dir = temp_world("hardcore");
+        let server = LocalServerHandle::start(LocalWorldConfig::new(
+            world_dir.clone(), "Hardcore Test".into(), "1234".into(),
+            GameMode::Creative, Difficulty::Easy, true, true, false,
+        )).await.unwrap();
+        assert!(matches!(
+            LocalServerHandle::start(config(world_dir.clone())).await,
+            Err(LocalServerError::WorldAlreadyRunning(_)),
+        ));
+        server.shutdown().await.unwrap();
+        let level = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(level.level_name, "Hardcore Test");
+        assert_eq!(level.game_type, GameMode::Survival.id());
+        assert_eq!(level.difficulty, Difficulty::Hard.id());
+        assert!(level.hardcore);
+        assert!(!level.allow_commands);
+        assert!(level.difficulty_locked);
+        let _ = std::fs::remove_dir_all(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn saved_world_settings_win_and_are_saved_again_on_shutdown() {
+        let world_dir = temp_world("reopen");
+        let mut storage = WorldStorage::open_with_seed(&world_dir, 41);
+        storage.level.level_name = "Saved Name".into();
+        storage.level.game_type = GameMode::Creative.id();
+        storage.level.difficulty = Difficulty::Normal.id();
+        storage.level.hardcore = false;
+        storage.level.allow_commands = false;
+        storage.level.difficulty_locked = true;
+        storage.level.seed = 41;
+        storage.save_level().unwrap();
+        drop(storage);
+
+        let server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        server.shutdown().await.unwrap();
+        let reopened = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(reopened.level_name, "Saved Name");
+        assert_eq!(reopened.game_type, GameMode::Creative.id());
+        assert_eq!(reopened.difficulty, Difficulty::Normal.id());
+        assert!(!reopened.hardcore);
+        assert!(!reopened.allow_commands);
+        assert!(reopened.difficulty_locked);
+        assert_eq!(reopened.seed, 41);
+        let _ = std::fs::remove_dir_all(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_with_an_idle_socket() {
+        let world_dir = temp_world("idle_socket_shutdown");
+        let server = tokio::time::timeout(
+            Duration::from_secs(30),
+            LocalServerHandle::start(config(world_dir.clone())),
+        ).await.expect("local server startup timed out").unwrap();
+        let mut socket = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect(server.local_addr()),
+        ).await.expect("idle socket connect timed out").unwrap();
+
+        // Let the accept loop register the connection before exercising shutdown.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
+            .await.expect("shutdown did not join the idle connection").unwrap();
+        let mut buffer = [0; 1];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer))
+            .await.expect("idle socket was not closed after shutdown").unwrap(), 0);
+        std::fs::remove_dir_all(&world_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_with_a_half_handshake_socket() {
+        let world_dir = temp_world("half_handshake_shutdown");
+        let server = tokio::time::timeout(
+            Duration::from_secs(30),
+            LocalServerHandle::start(config(world_dir.clone())),
+        ).await.expect("local server startup timed out").unwrap();
+        let mut socket = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect(server.local_addr()),
+        ).await.expect("half-handshake socket connect timed out").unwrap();
+        // Declares a five-byte packet but sends only its handshake packet ID.
+        socket.write_all(&[0x05, 0x00]).await.unwrap();
+
+        // Let the accept loop register the connection and begin reading its frame.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
+            .await.expect("shutdown did not join the half-handshake connection").unwrap();
+        let mut buffer = [0; 1];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer))
+            .await.expect("half-handshake socket was not closed after shutdown").unwrap(), 0);
+        std::fs::remove_dir_all(&world_dir).unwrap();
+    }
+}
+
+async fn run_local_server(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    mut shutdown: watch::Receiver<bool>,
+    _world_lock: File,
+) -> Result<(), LocalServerError> {
+    let mut connections = JoinSet::new();
+    let mut task_errors = Vec::new();
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() { break; }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let rate_limit = state.properties.get("rate-limit")
+                        .and_then(|value| value.parse().ok()).unwrap_or(0);
+                    let connection = crate::connection::GameConnection::new_with_shutdown(
+                        stream, rate_limit, shutdown.clone(),
+                    );
+                    let connection_state = state.clone();
+                    let connection_shutdown = shutdown.clone();
+                    connections.spawn(async move {
+                        crate::connection::handle_connection_with_shutdown(
+                            connection, connection_state, connection_shutdown,
+                        ).await
+                    });
+                }
+                Err(error) => {
+                    task_errors.push(format!("accept: {error}"));
+                    // Repeated accept failures otherwise spin at full CPU.
+                    // Stop admission, drain owned connections and report it
+                    // after the final save attempt.
+                    break;
+                }
+            },
+            joined = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = joined {
+                    match result {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => task_errors.push(error),
+                        Err(error) => task_errors.push(format!("connection task: {error}")),
+                    }
+                }
+            }
+            _ = ticks.tick() => {
+                let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+                world.tick_world_at(Instant::now());
+            }
+        }
+    }
+
+    state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        match result {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => task_errors.push(error),
+            Err(error) => task_errors.push(format!("connection task: {error}")),
+        }
+    }
+    state.world.lock().unwrap_or_else(|error| error.into_inner())
+        .save_world().map_err(LocalServerError::Initialization)?;
+    if !task_errors.is_empty() {
+        return Err(LocalServerError::Task(task_errors.join("; ")));
+    }
+    Ok(())
+}
