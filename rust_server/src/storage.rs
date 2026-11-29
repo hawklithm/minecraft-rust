@@ -301,6 +301,8 @@ pub fn level_data_to_nbt(level: &LevelData) -> Result<Compound, String> {
     // 字段名/编码不同，见 `DayTimeToClockFix`）；读不到就回落默认值。
     data.put_long("DayTime", level.day_time);
     data.put_long("GameTime", level.game_time);
+    // Native PrimaryLevelData game time is independent of the world clock.
+    data.put_long("Time", level.game_time);
     data.put_bool("raining", level.raining);
     data.put_bool("thundering", level.thundering);
     data.put_int("RainTime", level.rain_time);
@@ -344,7 +346,9 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
         level.level_name = name.to_string();
     }
     level.day_time = data.get_long_or("DayTime", 0).max(0);
-    level.game_time = data.get_long_or("GameTime", 0).max(0);
+    // Prefer the native field; keep the project-specific key for old worlds.
+    level.game_time = data.get_long("Time")
+        .unwrap_or_else(|| data.get_long_or("GameTime", 0).max(0));
     level.raining = data.get_bool("raining").unwrap_or(false);
     level.thundering = data.get_bool("thundering").unwrap_or(false);
     level.rain_time = data.get_int_or("RainTime", crate::worldclock::RAIN_MIN_TICKS).max(0);
@@ -2967,6 +2971,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_level_game_time_is_preferred_and_legacy_time_remains_readable() {
+        let level = LevelData { game_time: 9876, day_time: 123, ..LevelData::default() };
+        let mut root = level_data_to_nbt(&level).unwrap();
+        let mut data = root.get_compound("Data").unwrap().clone();
+        assert_eq!(data.get_long("Time"), Some(9876));
+        data.put_long("GameTime", 42);
+        root.put_compound("Data", data.clone());
+        assert_eq!(level_data_from_nbt(&root).game_time, 9876);
+        data.put_long("Time", -20);
+        root.put_compound("Data", data.clone());
+        assert_eq!(level_data_from_nbt(&root).game_time, -20);
+        data.remove("Time");
+        root.put_compound("Data", data);
+        assert_eq!(level_data_from_nbt(&root).game_time, 42);
     }
 
     /// R03.1: `GameType` must round-trip through `level.dat` as a TAG_Int (vanilla
