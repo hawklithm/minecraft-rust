@@ -1158,6 +1158,10 @@ impl WorldStorage {
         self.playerdata_dir().join(format!("{}.dat", uuid_to_string(uuid)))
     }
 
+    fn stats_uuid_path(&self, uuid: &[u8; 16]) -> PathBuf {
+        self.root.join("stats").join(format!("{}.json", uuid_to_string(uuid)))
+    }
+
     fn player_load_key_for_uuid(uuid: &[u8; 16]) -> String {
         format!("uuid:{}", uuid_to_string(uuid))
     }
@@ -1215,6 +1219,42 @@ impl WorldStorage {
         let path = self.player_uuid_path(uuid);
         let rollback = self.playerdata_dir().join(format!("{id}.dat_old"));
         self.save_player_at(&Self::player_load_key_for_uuid(uuid), path, rollback, player)
+    }
+
+    /// Native `PlayerList` statistics live beside, but separately from, playerdata.
+    pub fn save_player_stats_uuid(
+        &mut self,
+        uuid: &[u8; 16],
+        stats: &crate::player_stats::PlayerStats,
+    ) -> Result<(), String> {
+        let bytes = stats.to_json_bytes()?;
+        let path = self.stats_uuid_path(uuid);
+        let backup = path.with_extension("json_old");
+        std::fs::create_dir_all(path.parent().ok_or("statistics path has no parent")?)
+            .map_err(|error| format!("create statistics directory: {error}"))?;
+        install_component_file(&path, &bytes, Some(&backup))
+    }
+
+    pub fn load_player_stats_uuid_checked(
+        &self,
+        uuid: &[u8; 16],
+    ) -> Result<crate::player_stats::PlayerStats, String> {
+        let path = self.stats_uuid_path(uuid);
+        let bytes = match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                const MAX_STATS_BYTES: u64 = 16 * 1024 * 1024;
+                if metadata.len() > MAX_STATS_BYTES {
+                    return Err(format!("statistics file {} exceeds {MAX_STATS_BYTES} bytes", path.display()));
+                }
+                std::fs::read(&path).map_err(|error| format!("read statistics {}: {error}", path.display()))?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::player_stats::PlayerStats::default());
+            }
+            Err(error) => return Err(format!("stat metadata {}: {error}", path.display())),
+        };
+        crate::player_stats::PlayerStats::from_json_bytes(&bytes)
+            .map_err(|error| format!("statistics {}: {error}", path.display()))
     }
 
     /// Test compatibility facade; production uses checked Result boundaries.

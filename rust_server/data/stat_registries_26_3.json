@@ -1,0 +1,364 @@
+{
+  "protocol": 777,
+  "stat_types": [
+    {
+      "id": 0,
+      "name": "minecraft:mined",
+      "value_registry": "minecraft:block"
+    },
+    {
+      "id": 1,
+      "name": "minecraft:crafted",
+      "value_registry": "minecraft:item"
+    },
+    {
+      "id": 2,
+      "name": "minecraft:used",
+      "value_registry": "minecraft:item"
+    },
+    {
+      "id": 3,
+      "name": "minecraft:broken",
+      "value_registry": "minecraft:item"
+    },
+    {
+      "id": 4,
+      "name": "minecraft:picked_up",
+      "value_registry": "minecraft:item"
+    },
+    {
+      "id": 5,
+      "name": "minecraft:dropped",
+      "value_registry": "minecraft:item"
+    },
+    {
+      "id": 6,
+      "name": "minecraft:killed",
+      "value_registry": "minecraft:entity_type"
+    },
+    {
+      "id": 7,
+      "name": "minecraft:killed_by",
+      "value_registry": "minecraft:entity_type"
+    },
+    {
+      "id": 8,
+      "name": "minecraft:custom",
+      "value_registry": "minecraft:custom_stat"
+    }
+  ],
+  "custom_stats": [
+    {
+      "id": 0,
+      "name": "minecraft:leave_game"
+    },
+    {
+      "id": 1,
+      "name": "minecraft:play_time"
+    },
+    {
+      "id": 2,
+      "name": "minecraft:total_world_time"
+    },
+    {
+      "id": 3,
+      "name": "minecraft:time_since_death"
+    },
+    {
+      "id": 4,
+      "name": "minecraft:time_since_rest"
+    },
+    {
+      "id": 5,
+      "name": "minecraft:sneak_time"
+    },
+    {
+      "id": 6,
+      "name": "minecraft:walk_one_cm"
+    },
+    {
+      "id": 7,
+      "name": "minecraft:crouch_one_cm"
+    },
+    {
+      "id": 8,
+      "name": "minecraft:sprint_one_cm"
+    },
+    {
+      "id": 9,
+      "name": "minecraft:walk_on_water_one_cm"
+    },
+    {
+      "id": 10,
+      "name": "minecraft:fall_one_cm"
+    },
+    {
+      "id": 11,
+      "name": "minecraft:climb_one_cm"
+    },
+    {
+      "id": 12,
+      "name": "minecraft:fly_one_cm"
+    },
+    {
+      "id": 13,
+      "name": "minecraft:walk_under_water_one_cm"
+    },
+    {
+      "id": 14,
+      "name": "minecraft:minecart_one_cm"
+    },
+    {
+      "id": 15,
+      "name": "minecraft:boat_one_cm"
+    },
+    {
+      "id": 16,
+      "name": "minecraft:pig_one_cm"
+    },
+    {
+      "id": 17,
+      "name": "minecraft:happy_ghast_one_cm"
+    },
+    {
+      "id": 18,
+      "name": "minecraft:horse_one_cm"
+    },
+    {
+      "id": 19,
+      "name": "minecraft:aviate_one_cm"
+    },
+    {
+      "id": 20,
+      "name": "minecraft:swim_one_cm"
+    },
+    {
+      "id": 21,
+      "name": "minecraft:strider_one_cm"
+    },
+    {
+      "id": 22,
+      "name": "minecraft:nautilus_one_cm"
+    },
+    {
+      "id": 23,
+      "name": "minecraft:jump"
+    },
+    {
+      "id": 24,
+      "name": "minecraft:drop"
+    },
+    {
+      "id": 25,
+      "name": "minecraft:damage_dealt"
+    },
+    {
+      "id": 26,
+      "name": "minecraft:damage_dealt_absorbed"
+    },
+    {
+      "id": 27,
+      "name": "minecraft:damage_dealt_resisted"
+    },
+    {
+      "id": 28,
+      "name": "minecraft:damage_taken"
+    },
+    {
+      "id": 29,
+      "name": "minecraft:damage_blocked_by_shield"
+    },
+    {
+      "id": 30,
+      "name": "minecraft:damage_absorbed"
+    },
+    {
+      "id": 31,
+      "name": "minecraft:damage_resisted"
+    },
+    {
+      "id": 32,
+      "name": "minecraft:deaths"
+    },
+    {
+      "id": 33,
+      "name": "minecraft:mob_kills"
+    },
+    {
+      "id": 34,
+      "name": "minecraft:animals_bred"
+    },
+    {
+      "id": 35,
+      "name": "minecraft:player_kills"
+    },
+    {
+      "id": 36,
+      "name": "minecraft:fish_caught"
+    },
+    {
+      "id": 37,
+      "name": "minecraft:talked_to_villager"
+    },
+    {
+      "id": 38,
+      "name": "minecraft:traded_with_villager"
+    },
+    {
+      "id": 39,
+      "name": "minecraft:eat_cake_slice"
+    },
+    {
+      "id": 40,
+      "name": "minecraft:fill_cauldron"
+    },
+    {
+      "id": 41,
+      "name": "minecraft:use_cauldron"
+    },
+    {
+      "id": 42,
+      "name": "minecraft:clean_armor"
+    },
+    {
+      "id": 43,
+      "name": "minecraft:clean_banner"
+    },
+    {
+      "id": 44,
+      "name": "minecraft:clean_shulker_box"
+    },
+    {
+      "id": 45,
+      "name": "minecraft:interact_with_brewingstand"
+    },
+    {
+      "id": 46,
+      "name": "minecraft:interact_with_beacon"
+    },
+    {
+      "id": 47,
+      "name": "minecraft:inspect_dropper"
+    },
+    {
+      "id": 48,
+      "name": "minecraft:inspect_hopper"
+    },
+    {
+      "id": 49,
+      "name": "minecraft:inspect_dispenser"
+    },
+    {
+      "id": 50,
+      "name": "minecraft:play_noteblock"
+    },
+    {
+      "id": 51,
+      "name": "minecraft:tune_noteblock"
+    },
+    {
+      "id": 52,
+      "name": "minecraft:pot_flower"
+    },
+    {
+      "id": 53,
+      "name": "minecraft:trigger_trapped_chest"
+    },
+    {
+      "id": 54,
+      "name": "minecraft:open_enderchest"
+    },
+    {
+      "id": 55,
+      "name": "minecraft:enchant_item"
+    },
+    {
+      "id": 56,
+      "name": "minecraft:play_record"
+    },
+    {
+      "id": 57,
+      "name": "minecraft:interact_with_furnace"
+    },
+    {
+      "id": 58,
+      "name": "minecraft:interact_with_crafting_table"
+    },
+    {
+      "id": 59,
+      "name": "minecraft:open_chest"
+    },
+    {
+      "id": 60,
+      "name": "minecraft:sleep_in_bed"
+    },
+    {
+      "id": 61,
+      "name": "minecraft:sleep_in_straw_bed"
+    },
+    {
+      "id": 62,
+      "name": "minecraft:open_shulker_box"
+    },
+    {
+      "id": 63,
+      "name": "minecraft:open_barrel"
+    },
+    {
+      "id": 64,
+      "name": "minecraft:interact_with_blast_furnace"
+    },
+    {
+      "id": 65,
+      "name": "minecraft:interact_with_smoker"
+    },
+    {
+      "id": 66,
+      "name": "minecraft:interact_with_lectern"
+    },
+    {
+      "id": 67,
+      "name": "minecraft:interact_with_campfire"
+    },
+    {
+      "id": 68,
+      "name": "minecraft:interact_with_cartography_table"
+    },
+    {
+      "id": 69,
+      "name": "minecraft:interact_with_loom"
+    },
+    {
+      "id": 70,
+      "name": "minecraft:interact_with_stonecutter"
+    },
+    {
+      "id": 71,
+      "name": "minecraft:bell_ring"
+    },
+    {
+      "id": 72,
+      "name": "minecraft:raid_trigger"
+    },
+    {
+      "id": 73,
+      "name": "minecraft:raid_win"
+    },
+    {
+      "id": 74,
+      "name": "minecraft:interact_with_anvil"
+    },
+    {
+      "id": 75,
+      "name": "minecraft:interact_with_grindstone"
+    },
+    {
+      "id": 76,
+      "name": "minecraft:target_hit"
+    },
+    {
+      "id": 77,
+      "name": "minecraft:interact_with_smithing_table"
+    }
+  ]
+}

@@ -755,6 +755,7 @@ pub(crate) struct PreparedPlayerState {
     name: String,
     uuid: [u8; 16],
     stored: crate::storage::StoredPlayer,
+    stats: crate::player_stats::PlayerStats,
     recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
 }
 
@@ -945,6 +946,9 @@ pub struct BlockWorld {
     /// Loaded from `playerdata/<name>.dat` on the first join of a
 /// session.
     pub vitals: std::collections::BTreeMap<u64, crate::vitals::Vitals>,
+    /// Native `ServerStatsCounter`, persisted separately under stats/<uuid>.json.
+    pub player_stats: std::collections::BTreeMap<u64, crate::player_stats::PlayerStats>,
+    player_stats_persistence_dirty: std::collections::BTreeSet<u64>,
     /// `LivingEntity.activeEffects`, keyed by the same player session key.
     pub player_active_effects: std::collections::BTreeMap<u64, crate::mob_effects::ActiveEffects>,
     /// `LivingEntity.tickCount` subset used by infinite-duration effect cadence.
@@ -1152,6 +1156,8 @@ impl BlockWorld {
             next_container_id: 1,
             player_names: std::collections::BTreeMap::new(),
             vitals: std::collections::BTreeMap::new(),
+            player_stats: std::collections::BTreeMap::new(),
+            player_stats_persistence_dirty: std::collections::BTreeSet::new(),
             player_active_effects: std::collections::BTreeMap::new(),
             player_effect_tick_counts: std::collections::BTreeMap::new(),
             mob_active_effects: std::collections::BTreeMap::new(),
@@ -1417,6 +1423,10 @@ impl BlockWorld {
             Some(storage) => storage.load_player_uuid_checked(&uuid)?,
             None => None,
         };
+        let stats = match self.storage.as_ref() {
+            Some(storage) => storage.load_player_stats_uuid_checked(&uuid)?,
+            None => crate::player_stats::PlayerStats::default(),
+        };
         let recipe_unlock_advancement_progress = self.storage.as_ref()
             .map(|storage| storage.load_recipe_advancement_progress(&uuid))
             .unwrap_or_default();
@@ -1429,6 +1439,7 @@ impl BlockWorld {
             name: name.to_owned(),
             uuid,
             stored,
+            stats,
             recipe_unlock_advancement_progress,
         })
     }
@@ -1469,6 +1480,9 @@ impl BlockWorld {
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
         self.player_active_effects.insert(key, active_effects);
+        let mut stats = prepared.stats;
+        stats.mark_all_dirty(); // PlayerList.placeNewPlayer -> ServerStatsCounter.markAllDirty.
+        self.player_stats.insert(key, stats);
         self.recipe_book_known.insert(key, recipe_book_known);
         self.recipe_book_highlight.insert(key, recipe_book_highlight);
         self.recipe_book_settings.insert(key, recipe_book_settings);
@@ -1583,6 +1597,11 @@ impl BlockWorld {
                     .map(|storage| storage.load_recipe_advancement_progress(&uuid))
             })
             .unwrap_or_default();
+        let mut stats = match (player_uuid, self.storage.as_ref()) {
+            (Some(uuid), Some(storage)) => storage.load_player_stats_uuid_checked(&uuid)?,
+            _ => crate::player_stats::PlayerStats::default(),
+        };
+        stats.mark_all_dirty();
         let (
             inventory,
             vitals,
@@ -1628,6 +1647,7 @@ impl BlockWorld {
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
         self.player_active_effects.insert(key, active_effects);
+        self.player_stats.insert(key, stats);
         self.recipe_book_known.insert(key, recipe_book_known);
         self.recipe_book_highlight.insert(key, recipe_book_highlight);
         self.recipe_book_settings.insert(key, recipe_book_settings);
@@ -3923,6 +3943,22 @@ impl BlockWorld {
             .is_some_and(|(end, _)| *end > now)
     }
 
+    /// `Consumable.onConsume` awards `Stats.ITEM_USED` before listeners/effects.
+    fn award_consumable_item_used(&mut self, key: u64, stack: &crate::inventory::Stack) {
+        let Some(item) = stack.item else { return };
+        let Some(name) = crate::items::item_registry().name_of(item as usize) else { return };
+        let stat_name = format!("minecraft:{name}");
+        self.player_stats.entry(key).or_default().increment_item_used(&stat_name);
+        self.player_stats_persistence_dirty.insert(key);
+    }
+
+    /// `ServerStatsCounter.sendStats`: drain the owner's dirty statistics.
+    pub fn take_player_stats_update(&mut self, key: u64) -> Vec<(u32, u32, u32)> {
+        self.player_stats.get_mut(&key)
+            .map(crate::player_stats::PlayerStats::take_dirty_wire)
+            .unwrap_or_default()
+    }
+
     /// `ItemCooldowns#tick`: advance the clock and drop expired entries.
     fn tick_all_item_cooldowns(&mut self) {
         let keys: Vec<u64> = self.item_cooldowns.keys().copied().collect();
@@ -3973,6 +4009,7 @@ impl BlockWorld {
     ) -> bool {
         let Some(inventory) = self.inventories.get(&key) else { return false };
         if (hand == 0 && inventory.selected() != slot) || inventory.slot(slot) != held { return false; }
+        self.award_consumable_item_used(key, &held);
         let vitals = self.join_vitals(key);
         // `ItemStack#consume(1, owner)` does not shrink for infinite materials
         // (creative), so the stack is returned unchanged.
@@ -4159,6 +4196,12 @@ impl BlockWorld {
             None => return Ok(()),
         };
         result?;
+        let stats_uuid = player_uuid.or(legacy_advancement_uuid);
+        if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), stats_uuid) {
+            let stats = self.player_stats.get(&key).cloned().unwrap_or_default();
+            storage.save_player_stats_uuid(&uuid, &stats)?;
+            self.player_stats_persistence_dirty.remove(&key);
+        }
         let advancement_uuid = player_uuid.or(legacy_advancement_uuid);
         if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), advancement_uuid) {
             storage.save_recipe_advancement_progress(&uuid, &recipe_unlock_advancement_progress)?;
@@ -4176,6 +4219,8 @@ impl BlockWorld {
     pub fn leave_inventory(&mut self, key: u64) {
         self.inventories.remove(&key);
         self.vitals.remove(&key);
+        self.player_stats.remove(&key);
+        self.player_stats_persistence_dirty.remove(&key);
         self.player_latency_ms.remove(&key);
         self.player_active_effects.remove(&key);
         self.player_effect_tick_counts.remove(&key);
@@ -5966,6 +6011,14 @@ impl BlockWorld {
                     None if !active_session => storage.save_player(&name, &stored)?,
                     None => return Err("active player session is missing its authenticated UUID".to_string()),
                 }
+                let stats_uuid = player_uuid.or_else(|| {
+                    (!active_session).then(|| crate::crypt::offline_player_uuid(&name))
+                });
+                if let Some(uuid) = stats_uuid {
+                    let stats = self.player_stats.get(&key).cloned().unwrap_or_default();
+                    storage.save_player_stats_uuid(&uuid, &stats)?;
+                    self.player_stats_persistence_dirty.remove(&key);
+                }
                 let advancement_uuid = player_uuid.or_else(|| {
                     (!active_session).then(|| crate::crypt::offline_player_uuid(&name))
                 });
@@ -5991,7 +6044,8 @@ impl BlockWorld {
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
                 && !self.furnaces_dirty
-                && self.recipe_book_dirty.is_empty())
+                && self.recipe_book_dirty.is_empty()
+                && self.player_stats_persistence_dirty.is_empty())
         {
             return false;
         }
@@ -12409,6 +12463,36 @@ mod tests {
     }
 
     #[test]
+    fn default_apple_awards_item_used_only_when_timed_consumption_completes() {
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let key = 0x571B;
+        let mut world = BlockWorld::new(9902);
+        world.join_vitals(key);
+        world.vitals.get_mut(&key).unwrap().food = 10;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(apple, 2));
+
+        let duration = crate::food::consume_ticks(&world.inventories[&key].slot(0));
+        assert!(world.start_using_item(key, 0));
+        assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 0,
+            "starting a use does not award the stat");
+        for _ in 0..(duration - 1) {
+            assert!(!world.tick_using_item(key));
+        }
+        assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 0,
+            "a partial use has no award");
+        assert!(world.tick_using_item(key), "the last native use tick completes the food");
+        assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 1);
+        assert_eq!(world.inventories[&key].slot(0).count, 1);
+        assert_eq!(world.take_player_stats_update(key), vec![(2, 1007, 1)]);
+
+        assert!(world.start_using_item(key, 0));
+        assert!(world.tick_using_item(key) || world.use_item_remaining_ticks(key).is_some());
+        assert!(world.stop_using_item(key), "release cancels the second use");
+        assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 1);
+        assert!(world.take_player_stats_update(key).is_empty(), "interrupted use adds no dirty stat");
+    }
+
+    #[test]
     fn potion_contents_listener_applies_scaled_base_custom_and_instant_effects_on_completion() {
         use component_core::component_ids::{POTION_CONTENTS, POTION_DURATION_SCALE};
         use component_core::{EffectDetails, Patch, PotionContents, Value};
@@ -15819,6 +15903,7 @@ mod player_session_admission_tests {
         assert!(!world.player_session_tokens.contains_key(&key));
 
         world.commit_player_session_state(key, 71, "AdmissionPlayer", uuid, prepared).unwrap();
+        world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
         world.join_player_entity(key);
         world.set_player_pos(key, (4.5, 70.0, -2.5));
         world.use_item_remaining.insert(key, 19);
@@ -15832,6 +15917,8 @@ mod player_session_admission_tests {
         assert_eq!(world.player_session_tokens.get(&key), Some(&71));
         assert!(world.leave_player_session(key, 70, true).is_none(), "stale token cannot clean the owner");
         assert!(world.inventories.contains_key(&key));
+        assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 1,
+            "a stale token cannot discard or save the current stats owner");
 
         let cleaned = world.leave_player_session(key, 71, true).expect("owner cleanup");
         assert!(cleaned.save_error.is_none());
@@ -15853,6 +15940,8 @@ mod player_session_admission_tests {
         let renamed_key = key + 1;
         let restored = world.prepare_player_session_state(uuid, "AdmissionPlayerRenamed").unwrap();
         assert_eq!(restored.stored.pos, Some((4.5, 70.0, -2.5)), "UUID storage survives a profile name change");
+        assert_eq!(restored.stats.value("minecraft:used", "minecraft:apple"), 1,
+            "stats reload from the separate UUID stats file");
         world.commit_player_session_state(renamed_key, 72, "AdmissionPlayerRenamed", uuid, restored).unwrap();
         assert!(!world.use_item_remaining.contains_key(&renamed_key), "reconnect does not resume an old use action");
         assert!(!world.item_cooldowns.contains_key(&renamed_key), "non-persistent cooldowns do not cross player instances");

@@ -103,6 +103,7 @@ mod block_states_data;
 mod vitals;
 mod damage;
 mod death;
+mod player_stats;
 mod worldclock;
 mod food;
 mod food_data;

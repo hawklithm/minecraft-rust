@@ -48,6 +48,30 @@ fn keepalive_now_ms() -> i64 {
         .elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
+fn player_stats_request_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+) -> Vec<u8> {
+    crate::game_packets_extra::encode_award_stats(
+        &world.take_player_stats_update(player_key),
+    )
+}
+
+#[cfg(test)]
+mod player_stats_request_tests {
+    use super::*;
+
+    #[test]
+    fn request_stats_encodes_and_drains_native_dirty_item_used_rows() {
+        let key = 0x571A;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.player_stats.entry(key).or_default().increment_item_used("minecraft:apple");
+        assert_eq!(crate::death::decode_client_command(&[1]), Some(1));
+        assert_eq!(player_stats_request_payload(&mut world, key), [1, 2, 0xef, 0x07, 1]);
+        assert_eq!(player_stats_request_payload(&mut world, key), [0], "Native sends an empty update after draining");
+    }
+}
+
 fn read_login_varint(payload: &[u8], offset: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     for index in 0..5 {
@@ -2953,9 +2977,8 @@ async fn configuration_stage(
             // `PERFORM_RESPAWN(0)` 是原版客户端在死亡屏上点「重生」时发的；
             // 服务端回 CB 75 `respawn` + CB 68 `player_position`，并重置区块视图。
             Ok(Ok(Some((SB_CLIENT_COMMAND, payload)))) if game_entered => {
-                if crate::death::decode_client_command(&payload)
-                    == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN)
-                {
+                let action = crate::death::decode_client_command(&payload);
+                if action == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN) {
                     let respawn = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         let restored = world.respawn_player(player_key);
@@ -2996,6 +3019,12 @@ async fn configuration_stage(
                         sent_chunks.clear();
                         view_center = None;
                     }
+                } else if action == Some(1) { // REQUEST_STATS
+                    let payload = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        player_stats_request_payload(&mut world, player_key)
+                    };
+                    let _ = conn.write_packet_plain(CB_AWARD_STATS, &payload).await;
                 }
             }
             // E78 (M1-6): 会话必需包。原版客户端每 tick 都会发其中的一部分；

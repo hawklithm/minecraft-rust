@@ -1,0 +1,366 @@
+{
+  "protocol": 777,
+  "initial_dirty": [],
+  "native_json": {
+    "stats": {
+      "minecraft:custom": {
+        "minecraft:jump": 3
+      },
+      "minecraft:mined": {
+        "minecraft:stone": 4
+      },
+      "minecraft:used": {
+        "minecraft:apple": 1,
+        "minecraft:bread": 2
+      },
+      "minecraft:killed": {
+        "minecraft:pig": 5
+      }
+    },
+    "DataVersion": 5023
+  },
+  "changed_dirty": [
+    "minecraft.custom:minecraft.jump",
+    "minecraft.killed:minecraft.pig",
+    "minecraft.mined:minecraft.stone",
+    "minecraft.used:minecraft.apple",
+    "minecraft.used:minecraft.bread"
+  ],
+  "drained_dirty": [],
+  "marked_all_dirty": [
+    "minecraft.custom:minecraft.jump",
+    "minecraft.killed:minecraft.pig",
+    "minecraft.mined:minecraft.stone",
+    "minecraft.used:minecraft.apple",
+    "minecraft.used:minecraft.bread"
+  ],
+  "increments": [
+    {
+      "before": 0,
+      "increment": 1,
+      "after": 1
+    },
+    {
+      "before": 2147483647,
+      "increment": 1,
+      "after": 2147483647
+    },
+    {
+      "before": 7,
+      "increment": -8,
+      "after": -1
+    },
+    {
+      "before": -2147483648,
+      "increment": -1,
+      "after": 2147483647
+    }
+  ],
+  "raw_ids": {
+    "used_type": 2,
+    "apple": 1007,
+    "bread": 1067
+  },
+  "formatters": [
+    {
+      "formatter": "default",
+      "value": -1,
+      "text": "-1"
+    },
+    {
+      "formatter": "default",
+      "value": 0,
+      "text": "0"
+    },
+    {
+      "formatter": "default",
+      "value": 1,
+      "text": "1"
+    },
+    {
+      "formatter": "default",
+      "value": 10,
+      "text": "10"
+    },
+    {
+      "formatter": "default",
+      "value": 50,
+      "text": "50"
+    },
+    {
+      "formatter": "default",
+      "value": 51,
+      "text": "51"
+    },
+    {
+      "formatter": "default",
+      "value": 600,
+      "text": "600"
+    },
+    {
+      "formatter": "default",
+      "value": 601,
+      "text": "601"
+    },
+    {
+      "formatter": "default",
+      "value": 1000,
+      "text": "1,000"
+    },
+    {
+      "formatter": "default",
+      "value": 50000,
+      "text": "50,000"
+    },
+    {
+      "formatter": "default",
+      "value": 50001,
+      "text": "50,001"
+    },
+    {
+      "formatter": "default",
+      "value": 36000,
+      "text": "36,000"
+    },
+    {
+      "formatter": "default",
+      "value": 864000,
+      "text": "864,000"
+    },
+    {
+      "formatter": "default",
+      "value": 315360000,
+      "text": "315,360,000"
+    },
+    {
+      "formatter": "default",
+      "value": 2147483647,
+      "text": "2,147,483,647"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": -1,
+      "text": "-0.10"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 0,
+      "text": "0.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 1,
+      "text": "0.10"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 10,
+      "text": "1.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 50,
+      "text": "5.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 51,
+      "text": "5.10"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 600,
+      "text": "60.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 601,
+      "text": "60.10"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 1000,
+      "text": "100.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 50000,
+      "text": "5000.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 50001,
+      "text": "5000.10"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 36000,
+      "text": "3600.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 864000,
+      "text": "86400.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 315360000,
+      "text": "31536000.00"
+    },
+    {
+      "formatter": "divide_by_ten",
+      "value": 2147483647,
+      "text": "214748364.70"
+    },
+    {
+      "formatter": "distance",
+      "value": -1,
+      "text": "-1 cm"
+    },
+    {
+      "formatter": "distance",
+      "value": 0,
+      "text": "0 cm"
+    },
+    {
+      "formatter": "distance",
+      "value": 1,
+      "text": "1 cm"
+    },
+    {
+      "formatter": "distance",
+      "value": 10,
+      "text": "10 cm"
+    },
+    {
+      "formatter": "distance",
+      "value": 50,
+      "text": "50 cm"
+    },
+    {
+      "formatter": "distance",
+      "value": 51,
+      "text": "0.51 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 600,
+      "text": "6.00 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 601,
+      "text": "6.01 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 1000,
+      "text": "10.00 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 50000,
+      "text": "500.00 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 50001,
+      "text": "0.50 km"
+    },
+    {
+      "formatter": "distance",
+      "value": 36000,
+      "text": "360.00 m"
+    },
+    {
+      "formatter": "distance",
+      "value": 864000,
+      "text": "8.64 km"
+    },
+    {
+      "formatter": "distance",
+      "value": 315360000,
+      "text": "3153.60 km"
+    },
+    {
+      "formatter": "distance",
+      "value": 2147483647,
+      "text": "21474.84 km"
+    },
+    {
+      "formatter": "time",
+      "value": -1,
+      "text": "-0.05 s"
+    },
+    {
+      "formatter": "time",
+      "value": 0,
+      "text": "0.0 s"
+    },
+    {
+      "formatter": "time",
+      "value": 1,
+      "text": "0.05 s"
+    },
+    {
+      "formatter": "time",
+      "value": 10,
+      "text": "0.5 s"
+    },
+    {
+      "formatter": "time",
+      "value": 50,
+      "text": "2.5 s"
+    },
+    {
+      "formatter": "time",
+      "value": 51,
+      "text": "2.55 s"
+    },
+    {
+      "formatter": "time",
+      "value": 600,
+      "text": "30.0 s"
+    },
+    {
+      "formatter": "time",
+      "value": 601,
+      "text": "0.50 min"
+    },
+    {
+      "formatter": "time",
+      "value": 1000,
+      "text": "0.83 min"
+    },
+    {
+      "formatter": "time",
+      "value": 50000,
+      "text": "0.69 h"
+    },
+    {
+      "formatter": "time",
+      "value": 50001,
+      "text": "0.69 h"
+    },
+    {
+      "formatter": "time",
+      "value": 36000,
+      "text": "30.00 min"
+    },
+    {
+      "formatter": "time",
+      "value": 864000,
+      "text": "12.00 h"
+    },
+    {
+      "formatter": "time",
+      "value": 315360000,
+      "text": "182.50 d"
+    },
+    {
+      "formatter": "time",
+      "value": 2147483647,
+      "text": "3.40 y"
+    }
+  ]
+}
