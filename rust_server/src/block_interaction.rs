@@ -8475,11 +8475,7 @@ impl BlockWorld {
             .map_or(false, |id| crate::worldgen::is_solid(id));
         let flammable = |world: &BlockWorld, p: Pos| -> bool {
             let Some(id) = world.block(p) else { return false };
-            let name = block_name_of(id);
-            matches!(name, "oak_planks" | "spruce_planks" | "birch_planks" | "jungle_planks"
-                | "acacia_planks" | "dark_oak_planks" | "oak_log" | "spruce_log"
-                | "birch_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
-                | "hay_block" | "wool" | "white_wool" | "tnt")
+            crate::fire_flammable_data::odds(block_name_of(id)).is_some()
         };
         let props = if below_sturdy {
             vec![
@@ -8556,15 +8552,64 @@ impl BlockWorld {
         }
         // 满龄且下方不可燃：1/4 概率熄灭（FireBlock.java:143-146）。
         let below_flammable = self.block(below).map_or(false, |id| {
-            let name = block_name_of(id);
-            matches!(name, "oak_planks" | "spruce_planks" | "birch_planks" | "jungle_planks"
-                | "acacia_planks" | "dark_oak_planks" | "oak_log" | "spruce_log"
-                | "birch_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
-                | "hay_block" | "wool" | "white_wool" | "tnt")
+            crate::fire_flammable_data::odds(block_name_of(id)).is_some()
         });
         if new_age == 15 && !below_flammable && self.crops.next_u32() % 4 == 0 {
             self.set_block_raw(pos, crate::worldgen::AIR);
             return true;
+        }
+
+        // 向邻居蔓延（FireBlock.java:156-180）：目标必须是空气，
+        // ignite odds 取该格 6 邻居的最大值；概率
+        // `(odds + 40 + difficulty * 7) / (age + 30)` 对 1/rate 掷骰，
+        // dy>1 时 rate 逐级升高。
+        let mut spread: Vec<(Pos, u32)> = Vec::new();
+        for dy in -1i32..=4 {
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                    let target = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                    if self.block(target) != Some(crate::worldgen::AIR) { continue; }
+                    let mut ignite = 0u32;
+                    for (ox, oy, oz) in [(1,0,0), (-1,0,0), (0,1,0), (0,-1,0), (0,0,1), (0,0,-1)] {
+                        let n = (target.0 + ox, target.1 + oy, target.2 + oz);
+                        if let Some(id) = self.block(n) {
+                            ignite = ignite.max(
+                                crate::fire_flammable_data::odds(block_name_of(id))
+                                    .map_or(0, |(i, _)| i),
+                            );
+                        }
+                    }
+                    if ignite == 0 { continue; }
+                    let rate = if dy > 1 { 100 + (dy - 1) * 100 } else { 100 } as u32;
+                    let numerator = ignite + 40 + (self.difficulty as u32) * 7;
+                    let chance = numerator / (new_age + 30);
+                    let roll = self.crops.next_u32() % rate;
+                    if chance > 0 && roll < chance {
+                        let child_age = (new_age + self.crops.next_u32() % 5 / 4).min(15);
+                        spread.push((target, child_age));
+                    }
+                }
+            }
+        }
+        for (target, child_age) in spread {
+            let fire = crate::worldgen::block_id("fire").unwrap_or(0);
+            let props = [
+                ("age", child_age.to_string()),
+                ("north", "false".to_string()), ("east", "false".to_string()),
+                ("south", "false".to_string()), ("west", "false".to_string()),
+                ("up", "false".to_string()),
+            ];
+            let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if self.set_block_with_props(target, fire, &props) {
+                let delay = 30 + (self.crops.next_u32() % 10);
+                self.block_ticks.reschedule_at(
+                    target,
+                    self.block_ticks.ticks + delay as u64,
+                    crate::block_ticks::TickPriority::Normal,
+                );
+                self.prop_broadcast.push((target, self.state_at(target)));
+            }
         }
         false
     }
@@ -10436,6 +10481,36 @@ mod tests {
         assert!(!reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Water),"the water rule is restored on reopen");
         assert!(reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava),"the lava rule is restored on reopen");
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fire_spreads_to_nearby_flammable_neighbors(){
+        assert_eq!(crate::fire_flammable_data::FLAMMABLE.len(), 190);
+        let mut w = BlockWorld::new(4260);
+        w.get_or_generate(0, 0);
+        let fire = crate::worldgen::block_id("fire").unwrap();
+        let oak = crate::worldgen::block_id("oak_log").unwrap();
+        let pyro = crate::worldgen::block_id("hay_block").unwrap_or(oak);
+        let src = (6, 70, 6);
+        let target = (7, 70, 6);
+        w.set_block(src, crate::worldgen::AIR);
+        // Fuel below the source keeps it alive throughout the test.
+        w.set_block((src.0, src.1 - 1, src.2), oak);
+        w.set_block(target, crate::worldgen::AIR);
+        // High ignite odds (hay_block = 60) next to the target; a full cube
+        // so the generic canSurvive probe will not remove it.
+        w.set_block((target.0 + 1, target.1, target.2), pyro);
+        w.set_block((target.0, target.1 + 1, target.2), pyro);
+        assert_eq!(crate::fire_flammable_data::odds("hay_block").map(|v| v.0), Some(60));
+        assert!(w.place_fire(src));
+
+        // Spread is probabilistic (~3% per fire tick with ignite=60 at age 0).
+        let mut spread = false;
+        for _ in 0..2000 {
+            w.tick_block_ticks();
+            if w.block(target) == Some(fire) { spread = true; break; }
+        }
+        assert!(spread, "fire eventually ignites a nearby flammable-adjacent air cell");
     }
 
     #[test]
