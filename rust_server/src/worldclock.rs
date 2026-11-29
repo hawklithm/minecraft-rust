@@ -100,9 +100,15 @@ impl Default for WorldClock {
 }
 
 impl WorldClock {
-    pub fn tick(&mut self) {
-        // 与 `ServerClockInstance#tick` 一致：暂停时连余数都不动。
-        if !self.paused {
+    /// 推进一个 tick。
+    ///
+    /// `advance_time` 对应全局 gamerule `ADVANCE_TIME`：`ServerClockManager#tick`
+    /// 只在它为 true 时才推进任何时钟实例（见 `ServerClockManager.java:75-83`），
+    /// 因此传 false 时连 `partial_tick` 和 `total_ticks` 都不动。
+    /// `game_time` 属于 `ServerLevel#tickTime`，与时钟和天气都无关，始终推进
+    /// （`ServerLevel.java:444-453`）。
+    pub fn tick(&mut self, advance_time: bool) {
+        if advance_time && !self.paused {
             self.partial_tick += self.rate;
             let full = self.partial_tick.floor();
             self.partial_tick -= full;
@@ -224,41 +230,52 @@ impl Weather {
     /// rain/thunder level，最后按原版顺序产出事件。`roll(min, max)` 返回
     /// `UniformInt.of(min, max).sample(random)` 的**最终取值**，落在
     /// `[min, max]` 闭区间内。
-    pub fn tick(&mut self, mut roll: impl FnMut(i32, i32) -> i32) -> WeatherEvents {
+    ///
+    /// `advance_weather` 对应 gamerule `ADVANCE_WEATHER`：原版只把
+    /// `WeatherData` 的推进包在这个条件下（`ServerLevel.java:673-708`），
+    /// **level 平滑与事件广播仍然每 tick 执行**（`:709-738`），所以关掉它
+    /// 只是冻结状态机，已经在下雨的雨会继续渐变到 1.0。
+    pub fn tick(
+        &mut self,
+        advance_weather: bool,
+        mut roll: impl FnMut(i32, i32) -> i32,
+    ) -> WeatherEvents {
         let mut events = Vec::new();
         // 原版在推进 `WeatherData` **之前**就记录了 `isRaining()`（基于当前
         // level，见 `ServerLevel.java:670`）。
         let was_raining = self.is_raining();
-        if self.clear_weather_time > 0 {
-            self.clear_weather_time -= 1;
-            self.thunder_time = if self.thundering { 0 } else { 1 };
-            self.rain_time = if self.raining { 0 } else { 1 };
-            self.thundering = false;
-            self.raining = false;
-        } else {
-            if self.thunder_time > 0 {
-                self.thunder_time -= 1;
-                if self.thunder_time == 0 {
-                    self.thundering = !self.thundering;
-                }
+        if advance_weather {
+            if self.clear_weather_time > 0 {
+                self.clear_weather_time -= 1;
+                self.thunder_time = if self.thundering { 0 } else { 1 };
+                self.rain_time = if self.raining { 0 } else { 1 };
+                self.thundering = false;
+                self.raining = false;
             } else {
-                self.thunder_time = if self.thundering {
-                    roll(THUNDER_DURATION_MIN, THUNDER_DURATION_MAX)
+                if self.thunder_time > 0 {
+                    self.thunder_time -= 1;
+                    if self.thunder_time == 0 {
+                        self.thundering = !self.thundering;
+                    }
                 } else {
-                    roll(THUNDER_DELAY_MIN, THUNDER_DELAY_MAX)
-                };
-            }
-            if self.rain_time > 0 {
-                self.rain_time -= 1;
-                if self.rain_time == 0 {
-                    self.raining = !self.raining;
+                    self.thunder_time = if self.thundering {
+                        roll(THUNDER_DURATION_MIN, THUNDER_DURATION_MAX)
+                    } else {
+                        roll(THUNDER_DELAY_MIN, THUNDER_DELAY_MAX)
+                    };
                 }
-            } else {
-                self.rain_time = if self.raining {
-                    roll(RAIN_DURATION_MIN, RAIN_DURATION_MAX)
+                if self.rain_time > 0 {
+                    self.rain_time -= 1;
+                    if self.rain_time == 0 {
+                        self.raining = !self.raining;
+                    }
                 } else {
-                    roll(RAIN_DELAY_MIN, RAIN_DELAY_MAX)
-                };
+                    self.rain_time = if self.raining {
+                        roll(RAIN_DURATION_MIN, RAIN_DURATION_MAX)
+                    } else {
+                        roll(RAIN_DELAY_MIN, RAIN_DELAY_MAX)
+                    };
+                }
             }
         }
 
@@ -407,10 +424,62 @@ mod tests {
     }
 
     #[test]
+    fn advance_time_gamerule_freezes_the_clock_but_not_game_time() {
+        // 原生 `ServerClockManager#tick` 只在 `ADVANCE_TIME` 为 true 时推进；
+        // `gameTime` 属于 `ServerLevel#tickTime`，始终推进。
+        let mut clock = WorldClock::default();
+        for _ in 0..5 {
+            clock.tick(false);
+        }
+        assert_eq!(clock.day_time, 0, "ADVANCE_TIME=false freezes the clock");
+        assert_eq!(clock.partial_tick, 0.0);
+        assert_eq!(clock.game_time, 5, "gameTime still advances");
+        clock.tick(true);
+        assert_eq!(clock.day_time, 1, "and it resumes immediately");
+        assert_eq!(clock.game_time, 6);
+
+        // 一个非零余数在冻结期间不能累积，也不能丢失。
+        let mut clock = WorldClock { rate: 0.5, ..WorldClock::default() };
+        clock.tick(true);
+        assert_eq!(clock.partial_tick, 0.5);
+        clock.tick(false);
+        assert_eq!(clock.partial_tick, 0.5, "frozen ticks do not accumulate");
+        clock.tick(true);
+        assert_eq!(clock.day_time, 1, "the stored fraction still completes its tick");
+    }
+
+    #[test]
+    fn advance_weather_gamerule_freezes_the_state_machine_but_not_the_ramp() {
+        // 原版只把 `WeatherData` 的推进包在 `ADVANCE_WEATHER` 内
+        // （`ServerLevel.java:673-708`），level 平滑与事件仍在
+        // `:709-738` 每 tick 执行。
+        let mut weather = Weather {
+            rain_time: 1,
+            thunder_time: 1,
+            raining: true,
+            thundering: true,
+            rain_level: 0.5,
+            thunder_level: 0.5,
+            ..Weather::default()
+        };
+        let events = weather.tick(false, mid_roll);
+        assert!(weather.raining, "the state machine is frozen");
+        assert_eq!(weather.rain_time, 1, "timers do not count down");
+        assert_eq!(weather.rain_level, 0.51, "but the level still ramps");
+        assert_eq!(events, vec![(7, 0.51), (8, 0.51)]);
+
+        // 计时器为 0 且被冻结时不会重采样。
+        let mut weather = Weather { rain_time: 0, thunder_time: 0, ..Weather::default() };
+        weather.tick(false, |_min, _max| RAIN_DELAY_MAX);
+        assert_eq!(weather.rain_time, 0, "no resample while frozen");
+        assert_eq!(weather.thunder_time, 0);
+    }
+
+    #[test]
     fn a_clock_advances_one_tick_at_a_time() {
         let mut clock = WorldClock::default();
         for _ in 0..20 {
-            clock.tick();
+            clock.tick(true);
         }
         assert_eq!(clock.game_time, 20);
         assert_eq!(clock.day_time, 20);
@@ -422,7 +491,7 @@ mod tests {
     #[test]
     fn a_paused_clock_keeps_game_time_moving() {
         let mut clock = WorldClock { paused: true, ..WorldClock::default() };
-        clock.tick();
+        clock.tick(true);
         assert_eq!(clock.game_time, 1, "gameTime always advances");
         assert_eq!(clock.day_time, 0, "paused dayTime is frozen");
         assert_eq!(clock.network_rate(), 0.0);
@@ -433,7 +502,7 @@ mod tests {
         // rate = 0.25 是二进制精确值：10 tick 后 2 个整 tick + 0.5 余数。
         let mut clock = WorldClock { rate: 0.25, ..WorldClock::default() };
         for _ in 0..10 {
-            clock.tick();
+            clock.tick(true);
         }
         assert_eq!(clock.day_time, 2, "0.25 * 10 = 2.5 -> two whole ticks");
         assert_eq!(clock.partial_tick, 0.5);
@@ -442,7 +511,7 @@ mod tests {
         // 非整除速率在多个 tick 内不丢余数、也不重复。
         let mut clock = WorldClock { rate: 0.3f32, ..WorldClock::default() };
         for _ in 0..10 {
-            clock.tick();
+            clock.tick(true);
         }
         assert_eq!(clock.day_time, 3, "three whole ticks, none lost or doubled");
         assert!(
@@ -459,7 +528,7 @@ mod tests {
             rate: 1000.0,
             ..WorldClock::default()
         };
-        clock.tick();
+        clock.tick(true);
         assert!(clock.day_time <= i64::MAX, "饱和而不是 panic");
         assert_eq!(clock.game_time, 1);
     }
@@ -550,7 +619,7 @@ mod tests {
     fn weather_levels_ramp_without_a_redundant_toggle() {
         // 新世界第一次 tick：两个计时器都是 0，按区间重采样且不翻转，level 不变。
         let mut weather = Weather::default();
-        let events = weather.tick(mid_roll);
+        let events = weather.tick(true, mid_roll);
         assert!(!weather.raining && !weather.thundering);
         assert!(weather.rain_time >= RAIN_DELAY_MIN && weather.rain_time <= RAIN_DELAY_MAX);
         assert!(events.is_empty(), "clear level changes nothing");
@@ -559,14 +628,14 @@ mod tests {
         // RAIN_LEVEL_CHANGE，等越过 0.2 才发 START_RAINING。
         let mut weather = Weather::default();
         weather.set(0, RAIN_DURATION_MIN, true, true);
-        let mut events = weather.tick(mid_roll);
+        let mut events = weather.tick(true, mid_roll);
         assert!(weather.raining && weather.thundering);
         assert_eq!(events, vec![(7, 0.01), (8, 0.01)], "ramping only, no START_RAINING yet");
         assert!(!weather.is_raining(), "level 0.01 is below the 0.2 threshold");
 
         let mut starts = 0;
         for _ in 0..140 {
-            let events = weather.tick(mid_roll);
+            let events = weather.tick(true, mid_roll);
             let start = events.iter().any(|(id, _)| *id == 1);
             if start {
                 starts += 1;
@@ -594,7 +663,7 @@ mod tests {
         assert!(weather.is_raining(), "level 1.0 is raining");
         let mut stops = 0;
         for _ in 0..200 {
-            let events = weather.tick(|_min, _max| RAIN_DELAY_MAX);
+            let events = weather.tick(true, |_min, _max| RAIN_DELAY_MAX);
             if events.iter().any(|(id, _)| *id == 2) {
                 stops += 1;
                 assert!(!weather.is_raining(), "STOP_RAINING means the level is at/below 0.2");
@@ -616,7 +685,7 @@ mod tests {
             thunder_level: 1.0,
             ..Weather::default()
         };
-        let events = weather.tick(mid_roll);
+        let events = weather.tick(true, mid_roll);
         assert!(!weather.raining && !weather.thundering, "clear suppresses rain");
         assert!(
             events.iter().all(|(id, _)| *id != 2),
@@ -625,16 +694,16 @@ mod tests {
         assert_eq!(weather.clear_weather_time, 2, "the timer counts down one per tick");
         // While the timer is still positive the state stays suppressed and the
         // level keeps falling; no toggle events until it crosses the threshold.
-        let events = weather.tick(mid_roll);
+        let events = weather.tick(true, mid_roll);
         assert_eq!(events, vec![(7, 0.98), (8, 0.98)]);
         assert_eq!(weather.clear_weather_time, 1);
-        weather.tick(mid_roll);
+        weather.tick(true, mid_roll);
         assert_eq!(weather.clear_weather_time, 0);
         // `advanceWeatherCycle` parks the timers at 0/1 while clearing, so the
         // first tick after expiry flips straight back to raining. The flipped
         // timer lands on 0, exactly like Java (`rainTime = rainTime2 - 1`), and
         // the duration is sampled on the following tick.
-        let events = weather.tick(mid_roll);
+        let events = weather.tick(true, mid_roll);
         assert!(weather.raining && weather.thundering, "rain resumes after the clear window");
         assert_eq!(weather.rain_time, 0, "the flipped timer lands on zero, not a duration");
         assert_eq!(weather.thunder_time, 0);
@@ -642,7 +711,7 @@ mod tests {
         // the ramp just turns around.
         assert!(events.iter().all(|(id, _)| *id != 1), "{events:?}");
         assert!(events.iter().all(|(id, _)| *id != 2), "{events:?}");
-        weather.tick(mid_roll);
+        weather.tick(true, mid_roll);
         assert!(weather.rain_time >= RAIN_DURATION_MIN && weather.rain_time <= RAIN_DURATION_MAX);
         assert!(weather.thunder_time >= THUNDER_DURATION_MIN
             && weather.thunder_time <= THUNDER_DURATION_MAX);
@@ -659,7 +728,7 @@ mod tests {
         assert!(weather.raining && weather.thundering);
         // clear_weather_time is positive, so the next tick clears the state again
         // and only ramps the levels down (they are already at 0).
-        let events = weather.tick(mid_roll);
+        let events = weather.tick(true, mid_roll);
         assert!(!weather.raining && !weather.thundering);
         assert!(events.is_empty(), "level 0 cannot change");
     }
@@ -668,18 +737,18 @@ mod tests {
     fn resample_ranges_are_closed_and_use_the_roll() {
         // `roll` 返回闭区间 `[min, max]` 内的最终取值，两个端点都可取到。
         let mut weather = Weather::default();
-        weather.tick(|min, _max| min);
+        weather.tick(true, |min, _max| min);
         assert_eq!(weather.rain_time, RAIN_DELAY_MIN);
         assert_eq!(weather.thunder_time, THUNDER_DELAY_MIN);
 
         let mut weather = Weather::default();
-        weather.tick(|_min, max| max);
+        weather.tick(true, |_min, max| max);
         assert_eq!(weather.rain_time, RAIN_DELAY_MAX);
         assert_eq!(weather.thunder_time, THUNDER_DELAY_MAX);
 
         // raining/thundering 时取 duration 区间。
         let mut weather = Weather { raining: true, thundering: true, ..Weather::default() };
-        weather.tick(mid_roll);
+        weather.tick(true, mid_roll);
         assert!(weather.rain_time >= RAIN_DURATION_MIN && weather.rain_time <= RAIN_DURATION_MAX);
         assert!(weather.thunder_time >= THUNDER_DURATION_MIN
             && weather.thunder_time <= THUNDER_DURATION_MAX);

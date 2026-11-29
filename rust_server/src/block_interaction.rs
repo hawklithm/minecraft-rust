@@ -2422,8 +2422,14 @@ impl BlockWorld {
             return 0;
         };
         let mut ran = 0;
+        // 两条 gamerule 在 tick 循环入口读一次：`ServerClockManager#tick` 与
+        // `ServerLevel#advanceWeatherCycle` 分别只看 `ADVANCE_TIME` /
+        // `ADVANCE_WEATHER`（`MinecraftServer.java:1109-1125`、
+        // `ServerLevel.java:673`）。
+        let advance_time = self.advance_time();
+        let advance_weather = self.advance_weather();
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
-            self.clock.tick();
+            self.clock.tick(advance_time);
             self.player_latency_tick_count += 1;
             if self.player_latency_tick_count > 600 {
                 self.player_latency_tick_count = 0;
@@ -2443,7 +2449,7 @@ impl BlockWorld {
             // 原生 `this.random` 每调用一次都会推进；这里用同一个世界种子做
             // 确定性推进，避免每次 tick 都取到同一个采样值。
             let mut seed = self.weather_seed;
-            let events = self.weather.tick(|min, max| {
+            let events = self.weather.tick(advance_weather, |min, max| {
                 seed = crate::worldclock::next_seed(seed);
                 crate::worldclock::uniform_draw(seed, min, max)
             });
@@ -3368,6 +3374,42 @@ impl BlockWorld {
         self.weather.set(clear_weather_time, rain_time, raining, thundering);
     }
 
+    /// 全局 gamerule `ADVANCE_TIME`（原生 `GameRules.ADVANCE_TIME`）。
+    pub fn advance_time(&self) -> bool {
+        matches!(
+            self.game_rules.get("minecraft:advance_time"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true)))
+        )
+    }
+
+    /// 全局 gamerule `ADVANCE_WEATHER`（原生 `GameRules.ADVANCE_WEATHER`）。
+    pub fn advance_weather(&self) -> bool {
+        matches!(
+            self.game_rules.get("minecraft:advance_weather"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true)))
+        )
+    }
+
+    /// 网络 rate：原生 `packNetworkState` 是
+    /// `paused = instance.paused || !ADVANCE_TIME` 再取 `paused ? 0.0 : rate`
+    /// （`ServerClockManager.java:221-225`）。存档里的 rate 不受影响。
+    pub fn network_clock_rate(&self) -> f32 {
+        if self.clock.paused || !self.advance_time() {
+            0.0
+        } else {
+            self.clock.rate
+        }
+    }
+
+    /// 测试辅助：强制推进恰好一个世界 tick（跳过 50 ms 的挂钟门槛）。
+    #[cfg(test)]
+    pub fn claim_world_tick_for_test(&mut self) -> u32 {
+        let step = std::time::Duration::from_millis(50);
+        let now = std::time::Instant::now() + step;
+        self.last_world_tick = Some(now);
+        self.tick_world_at(now + step)
+    }
+
     /// Native `/gamerule <name> [value]`：读或写 `game_rules.dat` 的一条规则。
     ///
     /// 返回 `Ok(Some(value))` 表示新值/当前值，`Ok(None)` 表示该规则未保存
@@ -3423,6 +3465,11 @@ impl BlockWorld {
             },
         };
         self.game_rules.set(&key, new_value)?;
+        // 原生 `MinecraftServer#onGameRuleChanged`：`ADVANCE_TIME` 变化后广播
+        // 一次完整时钟同步，让客户端的 rate 立刻跟上（`MinecraftServer.java:2159-2161`）。
+        if key == "minecraft:advance_time" {
+            self.time_update_pending = true;
+        }
         if key == "minecraft:natural_health_regeneration" {
             if let crate::game_rules_saved_data::RuleValue::Bool(on) = new_value {
                 self.natural_regen = on;
@@ -3451,7 +3498,7 @@ impl BlockWorld {
             self.clock.game_time,
             self.clock.day_time,
             self.clock.partial_tick,
-            self.clock.network_rate(),
+            self.network_clock_rate(),
         ))
     }
 
@@ -9318,6 +9365,51 @@ mod tests {
                 "minecraft:air",
             );
         }
+    }
+
+    #[test]
+    fn advance_time_gamerule_gates_the_world_clock_and_the_wire_rate(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_advance_time_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4252,&dir);
+        assert!(world.advance_time(),"the native default is true");
+        assert_eq!(world.network_clock_rate(),1.0);
+
+        world.apply_game_rule("advance_time",Some("false")).unwrap();
+        assert!(!world.advance_time());
+        // `packNetworkState`: paused || !ADVANCE_TIME => 0.0 on the wire, while the
+        // saved rate is untouched.
+        assert_eq!(world.network_clock_rate(),0.0);
+        assert_eq!(world.clock.rate,1.0,"the stored rate is not overwritten");
+        assert!(world.time_update_pending,"toggling the rule queues a full clock sync");
+
+        // A tick with the rule off must not move the clock but must move gameTime.
+        let before=(world.clock.day_time,world.clock.game_time);
+        world.claim_world_tick_for_test();
+        assert_eq!((world.clock.day_time,world.clock.game_time),(before.0,before.1+1));
+
+        world.save_world().unwrap();
+        let reopened=BlockWorld::with_storage(4252,&dir);
+        assert!(!reopened.advance_time(),"the rule survives a reopen");
+        assert_eq!(reopened.network_clock_rate(),0.0);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_weather_gamerule_freezes_the_weather_state_machine(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_advance_weather_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4253,&dir);
+        world.apply_game_rule("advance_weather",Some("false")).unwrap();
+        assert!(!world.advance_weather());
+        world.weather=crate::worldclock::Weather{clear_weather_time:0,raining:false,thundering:false,rain_time:5,thunder_time:5,rain_level:0.0,thunder_level:0.0};
+        // The tick loop reads the rule once per batch, so a frozen rule keeps the
+        // timers exactly where they were.
+        for _ in 0..3 { world.claim_world_tick_for_test(); }
+        assert_eq!(world.weather.rain_time,5,"timers frozen");
+        assert_eq!(world.weather.thunder_time,5);
+        world.apply_game_rule("advance_weather",Some("true")).unwrap();
+        world.claim_world_tick_for_test();
+        assert_eq!(world.weather.rain_time,4,"and they resume");
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15669,14 +15761,14 @@ mod e71_tests {
         assert!(w.weather.raining && w.weather.thundering);
         // 命令已经写入了状态，所以下一个 tick 的 `wasRaining` 已经是 true：
         // 只广播 level 爬升，不重复发 START_RAINING（与原版一致）。
-        let events = w.weather.tick(|_min, _max| 0);
+        let events = w.weather.tick(true, |_min, _max| 0);
         assert_eq!(events, vec![(7, 0.01), (8, 0.01)]);
         assert!(w.take_game_events().is_empty(), "the tick does not touch the queue");
 
         // clear_weather_time suppresses the next transition and is not cleared
         // by it; the level is already low, so only the ramp steps are emitted.
         w.weather.clear_weather_time = 3;
-        let events = w.weather.tick(|_min, _max| 0);
+        let events = w.weather.tick(true, |_min, _max| 0);
         assert!(!w.weather.raining, "clearing suppresses rain");
         assert_eq!(
             events,
@@ -15684,7 +15776,7 @@ mod e71_tests {
             "the level bottomed out, so the state never crossed the 0.2 threshold"
         );
         for _ in 0..2 {
-            assert!(w.weather.tick(|_min, _max| 0).is_empty(), "clear timer alone is silent");
+            assert!(w.weather.tick(true, |_min, _max| 0).is_empty(), "clear timer alone is silent");
         }
         assert_eq!(w.weather.clear_weather_time, 0);
     }

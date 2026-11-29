@@ -2330,13 +2330,13 @@ async fn configuration_stage(
                 // E76: 进服发**全量**时钟同步（一个 overworld 条目），对应
                 // `PlayerList#placeNewPlayer` 的 `createFullSyncPacket()`。
                 {
-                    let clock = {
+                    let (clock, network_rate) = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        world.clock
+                        (world.clock, world.network_clock_rate())
                     };
                     let payload = crate::worldclock::encode_set_time(
                         clock.game_time,
-                        Some((clock.day_time, clock.partial_tick, clock.network_rate())),
+                        Some((clock.day_time, clock.partial_tick, network_rate)),
                     );
                     let _ = conn.write_packet_plain(CB_SET_TIME, &payload).await;
                     last_time_sync = std::time::Instant::now();
