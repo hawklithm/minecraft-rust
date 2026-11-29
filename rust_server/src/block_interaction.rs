@@ -982,8 +982,10 @@ pub struct BlockWorld {
     pub last_death_pos: std::collections::BTreeMap<u64, (i32, i32, i32)>,
     /// E76: world clock (gameTime + overworld totalTicks).
     pub clock: crate::worldclock::WorldClock,
+    clock_saved_data: crate::clock_saved_data::WorldClocksSavedData,
     /// E76: weather state machine.
     pub weather: crate::worldclock::Weather,
+    weather_saved_data: crate::clock_saved_data::WeatherSavedData,
     /// E76: pending `game_event` (CB 37) broadcasts.
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
@@ -1184,7 +1186,9 @@ impl BlockWorld {
             last_vitals_tick: None,
             last_death_pos: std::collections::BTreeMap::new(),
             clock: crate::worldclock::WorldClock::default(),
+            clock_saved_data: crate::clock_saved_data::WorldClocksSavedData::fresh(),
             weather: crate::worldclock::Weather::default(),
+            weather_saved_data: crate::clock_saved_data::WeatherSavedData::fresh(),
             pending_game_events: Vec::new(),
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
@@ -5687,6 +5691,37 @@ impl BlockWorld {
         Self::try_with_storage_context(seed, dir, context).expect("world storage initialization")
     }
     pub fn try_with_storage_context(seed:u64,dir:impl AsRef<std::path::Path>,context:std::sync::Arc<component_core::registry_context::RegistryContext>)->Result<Self, String>{
+        let dir = dir.as_ref();
+        let clocks_path = crate::clock_saved_data::WorldClocksSavedData::sidecar_path(dir);
+        let weather_path = crate::clock_saved_data::WeatherSavedData::sidecar_path(dir);
+        let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
+        let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
+        let weather_sidecar_present = weather_on_disk.is_some();
+        let mut clock_saved_data = clocks_on_disk.unwrap_or_else(crate::clock_saved_data::WorldClocksSavedData::fresh);
+        let mut weather_saved_data = weather_on_disk.unwrap_or_else(crate::clock_saved_data::WeatherSavedData::fresh);
+
+        // WorldStorage::try_open_with_seed creates directories and writes
+        // worldgen/level data for a fresh world, so all Native sidecars must be
+        // decoded and checked for lossless writes before opening storage.
+        clock_saved_data.validate_writable()?;
+        weather_saved_data.validate_writable()?;
+        let clock_from_sidecar = clock_saved_data.clock(crate::clock_saved_data::OVERWORLD_CLOCK)?;
+        if let Some(clock) = clock_from_sidecar {
+            if clock.rate != 1.0 || clock.partial_tick != 0.0 || clock.paused {
+                return Err(format!(
+                    "unsupported Native overworld clock state (runtime supports only rate=1, partial_tick=0, paused=false): rate={}, partial_tick={}, paused={}",
+                    clock.rate, clock.partial_tick, clock.paused,
+                ));
+            }
+        }
+        let weather_from_sidecar = weather_saved_data.state()?;
+        if weather_sidecar_present && weather_from_sidecar.clear_weather_time != 0 {
+            return Err(format!(
+                "unsupported Native clear_weather_time={} (runtime supports only clear_weather_time=0)",
+                weather_from_sidecar.clear_weather_time,
+            ));
+        }
+
         let mut world = BlockWorld::new(seed);
         world.component_context=context;
         let mut storage = crate::storage::WorldStorage::try_open_with_seed(dir, seed as i64)?;
@@ -5698,19 +5733,50 @@ impl BlockWorld {
         world.spawner = crate::mob_spawn::MobSpawner::new(world.seed);
         world.mob_ai = crate::mob_ai::MobAi::new(world.seed);
         world.redstone = crate::redstone_runtime::RedstoneRuntime::new(world.seed);
+        // A Native record always wins. The old project `level.dat` keys are only
+        // a migration source when the Native record is absent, and the migrated
+        // value is written back by the first save.
+        let clock_state = match clock_from_sidecar {
+            Some(clock) => clock,
+            None => crate::clock_saved_data::ClockState {
+                total_ticks: storage.level.day_time,
+                ..crate::clock_saved_data::ClockState::default()
+            },
+        };
         world.clock = crate::worldclock::WorldClock {
             game_time: storage.level.game_time,
-            day_time: storage.level.day_time,
+            day_time: clock_state.total_ticks,
             ticking: true,
         };
-        world.weather = crate::worldclock::Weather {
-            raining: storage.level.raining,
-            thundering: storage.level.thundering,
-            rain_time: storage.level.rain_time.max(1),
-            thunder_time: storage.level.thunder_time.max(1),
-            rain_level: if storage.level.raining { 1.0 } else { 0.0 },
-            thunder_level: if storage.level.thundering { 1.0 } else { 0.0 },
+        if clock_from_sidecar.is_none() {
+            clock_saved_data.set_clock(crate::clock_saved_data::OVERWORLD_CLOCK, clock_state)?;
+        }
+        let weather_from_sidecar = if weather_sidecar_present {
+            weather_from_sidecar
+        } else {
+            crate::clock_saved_data::WeatherState {
+                clear_weather_time: 0,
+                rain_time: storage.level.rain_time.max(1),
+                thunder_time: storage.level.thunder_time.max(1),
+                raining: storage.level.raining,
+                thundering: storage.level.thundering,
+            }
         };
+        world.weather = crate::worldclock::Weather {
+            raining: weather_from_sidecar.raining,
+            thundering: weather_from_sidecar.thundering,
+            rain_time: weather_from_sidecar.rain_time,
+            thunder_time: weather_from_sidecar.thunder_time,
+            rain_level: if weather_from_sidecar.raining { 1.0 } else { 0.0 },
+            thunder_level: if weather_from_sidecar.thundering { 1.0 } else { 0.0 },
+        };
+        if !weather_sidecar_present {
+            weather_saved_data.set_state(weather_from_sidecar)?;
+        }
+        clock_saved_data.validate_writable()?;
+        weather_saved_data.validate_writable()?;
+        world.clock_saved_data = clock_saved_data;
+        world.weather_saved_data = weather_saved_data;
         world.difficulty = crate::food::Difficulty::from_id(storage.level.difficulty as u8)
             .unwrap_or(crate::food::Difficulty::Normal);
         world.natural_regen = storage.level.natural_regen;
@@ -6028,6 +6094,7 @@ impl BlockWorld {
             .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         let Some(storage) = self.storage.as_mut() else { return Ok(()) };
+        let world_dir = storage.root().to_path_buf();
         for chunk in &snapshots {
             storage.save_chunk(chunk)?;
         }
@@ -6102,6 +6169,33 @@ impl BlockWorld {
             .collect();
         storage.save_villagers(&villagers)?;
         storage.flush()?;
+
+        // Native weather timers are signed counters that may legitimately be
+        // zero or negative for one tick; only the legacy `level.dat` mirror is
+        // clamped.
+        self.clock_saved_data.set_clock(
+            crate::clock_saved_data::OVERWORLD_CLOCK,
+            crate::clock_saved_data::ClockState {
+                total_ticks: self.clock.day_time,
+                partial_tick: 0.0,
+                rate: 1.0,
+                paused: false,
+            },
+        )?;
+        self.weather_saved_data.set_state(crate::clock_saved_data::WeatherState {
+            clear_weather_time: 0,
+            rain_time: self.weather.rain_time,
+            thunder_time: self.weather.thunder_time,
+            raining: self.weather.raining,
+            thundering: self.weather.thundering,
+        })?;
+        self.weather_saved_data.validate_writable()?;
+        self.clock_saved_data.save(
+            &crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&world_dir),
+        )?;
+        self.weather_saved_data.save(
+            &crate::clock_saved_data::WeatherSavedData::sidecar_path(&world_dir),
+        )?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
 // player.
@@ -9086,6 +9180,104 @@ mod tests {
                 "minecraft:air",
             );
         }
+    }
+
+    #[test]
+    fn native_clock_and_weather_sidecars_survive_a_cold_reopen(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clocks_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4242,&dir);
+        world.clock.day_time=24000*3+1234;
+        world.clock.game_time=77;
+        world.weather=crate::worldclock::Weather{raining:true,thundering:true,rain_time:321,thunder_time:654,rain_level:1.0,thunder_level:1.0};
+        world.save_world().unwrap();
+
+        let clocks=crate::clock_saved_data::WorldClocksSavedData::read(&crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir)).unwrap().expect("world_clocks sidecar written by save");
+        assert_eq!(clocks.clock(crate::clock_saved_data::OVERWORLD_CLOCK).unwrap().unwrap().total_ticks,24000*3+1234);
+        assert_eq!(clocks.clock(crate::clock_saved_data::THE_END_CLOCK).unwrap(),None,"only the runtime-owned overworld record is written");
+        let weather=crate::clock_saved_data::WeatherSavedData::read(&crate::clock_saved_data::WeatherSavedData::sidecar_path(&dir)).unwrap().expect("weather sidecar written by save");
+        assert_eq!(weather.state().unwrap(),crate::clock_saved_data::WeatherState{clear_weather_time:0,rain_time:321,thunder_time:654,raining:true,thundering:true});
+
+        let reopened=BlockWorld::with_storage(4242,&dir);
+        assert_eq!(reopened.clock.day_time,24000*3+1234,"Native clock wins over level.dat Time");
+        assert_eq!(reopened.clock.game_time,77);
+        assert!(reopened.weather.raining&&reopened.weather.thundering);
+        assert_eq!(reopened.weather.rain_time,321);
+        assert_eq!(reopened.weather.thunder_time,654);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_level_time_migrates_to_the_native_clock_once(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_migration_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut storage=crate::storage::WorldStorage::open_with_seed(&dir,4243);
+        storage.level.day_time=5000;
+        storage.level.game_time=600;
+        storage.level.rain_time=4321;
+        storage.save_level().unwrap();
+        drop(storage);
+
+        let world=BlockWorld::with_storage(4243,&dir);
+        assert_eq!(world.clock.day_time,5000,"absent Native record migrates the legacy key");
+        assert_eq!(world.clock.game_time,600);
+        assert_eq!(world.weather.rain_time,4321);
+
+        let mut world=world;
+        world.clock.day_time=9000;
+        world.save_world().unwrap();
+        let clocks=crate::clock_saved_data::WorldClocksSavedData::read(&crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir)).unwrap().expect("migration is persisted by the first save");
+        assert_eq!(clocks.clock(crate::clock_saved_data::OVERWORLD_CLOCK).unwrap().unwrap().total_ticks,9000);
+        let reopened=BlockWorld::with_storage(4243,&dir);
+        assert_eq!(reopened.clock.day_time,9000);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_sidecar_without_the_overworld_record_migrates_and_keeps_the_end(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_partial_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut storage=crate::storage::WorldStorage::open_with_seed(&dir,4246);
+        storage.level.day_time=7000;
+        storage.save_level().unwrap();
+        drop(storage);
+        let path=crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir);
+        let mut clocks=crate::clock_saved_data::WorldClocksSavedData::fresh();
+        clocks.set_clock(crate::clock_saved_data::THE_END_CLOCK,crate::clock_saved_data::ClockState{total_ticks:99,..crate::clock_saved_data::ClockState::default()}).unwrap();
+        clocks.save(&path).unwrap();
+
+        let mut world=BlockWorld::with_storage(4246,&dir);
+        assert_eq!(world.clock.day_time,7000,"missing overworld record falls back to the legacy key, not zero");
+        world.save_world().unwrap();
+        let saved=crate::clock_saved_data::WorldClocksSavedData::read(&path).unwrap().unwrap();
+        assert_eq!(saved.clock(crate::clock_saved_data::OVERWORLD_CLOCK).unwrap().unwrap().total_ticks,7000);
+        assert_eq!(saved.clock(crate::clock_saved_data::THE_END_CLOCK).unwrap().unwrap().total_ticks,99,"the untouched End record survives");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_native_clock_state_is_refused_before_creating_world_files(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_refused_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut clocks=crate::clock_saved_data::WorldClocksSavedData::fresh();
+        clocks.set_clock(crate::clock_saved_data::OVERWORLD_CLOCK,crate::clock_saved_data::ClockState{total_ticks:5,partial_tick:0.0,rate:2.0,paused:false}).unwrap();
+        let path=crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir);
+        clocks.save(&path).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let error=match BlockWorld::try_with_storage_context(4244,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())){Ok(_)=>panic!("unsupported clock state must be refused"),Err(error)=>error};
+        assert!(error.contains("unsupported Native overworld clock state"),"{error}");
+        assert!(!dir.join("level.dat").exists(),"a refused world must not write storage");
+        assert_eq!(std::fs::read(&path).unwrap(),before,"refused sidecar bytes must be preserved");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_native_weather_sidecar_is_rejected_without_replacement(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_weather_corrupt_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path=crate::clock_saved_data::WeatherSavedData::sidecar_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,b"damaged weather").unwrap();
+        let error=match BlockWorld::try_with_storage_context(4245,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())){Ok(_)=>panic!("corrupt weather sidecar must be refused"),Err(error)=>error};
+        assert!(error.contains("weather"),"{error}");
+        assert_eq!(std::fs::read(&path).unwrap(),b"damaged weather","corrupt sidecar bytes must be preserved");
+        assert!(!dir.join("level.dat").exists());
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

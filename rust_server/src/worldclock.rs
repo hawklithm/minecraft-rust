@@ -74,9 +74,10 @@ impl Default for WorldClock {
 
 impl WorldClock {
     pub fn tick(&mut self) {
-        self.game_time += 1;
+        // A crafted or extremely old saved clock must not panic the 20 Hz loop.
+        self.game_time = self.game_time.saturating_add(1);
         if self.ticking {
-            self.day_time += 1;
+            self.day_time = self.day_time.saturating_add(1);
         }
     }
 
@@ -102,7 +103,7 @@ impl WorldClock {
 
     /// `/time add <ticks>`。
     pub fn add_ticks(&mut self, ticks: i64) {
-        self.day_time = (self.day_time + ticks).max(0);
+        self.day_time = self.day_time.saturating_add(ticks).max(0);
     }
 
     /// 夜晚（原版 `Level.isNight()`：相位 >= 13000 且 < 23000）。
@@ -164,7 +165,7 @@ impl Weather {
     /// `ServerLevel#advanceWeatherCycle` 的简化版：倒计时到 0 就翻转并重掷。
     pub fn tick(&mut self, mut roll: impl FnMut(i32) -> i32) -> WeatherEvents {
         let mut events = Vec::new();
-        self.rain_time -= 1;
+        self.rain_time = self.rain_time.saturating_sub(1);
         if self.rain_time <= 0 {
             if self.raining {
                 self.raining = false;
@@ -180,7 +181,7 @@ impl Weather {
                 events.push((7, 1.0));
             }
         }
-        self.thunder_time -= 1;
+        self.thunder_time = self.thunder_time.saturating_sub(1);
         if self.thunder_time <= 0 {
             if self.thundering {
                 self.thundering = false;

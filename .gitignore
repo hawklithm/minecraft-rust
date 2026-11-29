@@ -39,6 +39,11 @@ work/c3_2_*.log
 rust_client/*.log
 work/tools/vulkan-sdk-stub/Lib/*.exp
 
+# Extracted Native saved-data samples from an isolated vanilla world: local
+# evidence only, never committed (world snapshots are out of publication scope).
+rust_server/data/minecraft/world_clocks_26_3_fixture.dat
+rust_server/data/minecraft/weather_26_3_fixture.dat
+
 # Accidental server run at repo root (server must start from work/test-run/)
 /eula.txt
 /server.properties
