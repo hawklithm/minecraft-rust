@@ -1118,6 +1118,47 @@ mod tests {
         assert!(spawned.is_empty(), "surface monsters cannot spawn in daylight");
     }
 
+    /// A flat, sky-lit plains surface (stone at y=62, air above) with the
+    /// standard monster spawn list, used to test the daylight cycle.
+    fn flat_plains() -> BlockWorld {
+        let mut w = BlockWorld::new(42);
+        for cx in 0..3 {
+            w.get_or_generate(cx, 0);
+            let chunk = w.chunks.get_mut(&(cx, 0)).unwrap();
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 63..68 { put(chunk, x, y, z, AIR); }
+                    put(chunk, x, 62, z, STONE);
+                }
+            }
+            force_biome(chunk, crate::biome_registry::id("plains"));
+            chunk.heightmaps = crate::worldgen::compute_heightmaps(&chunk.sections);
+        }
+        w.set_player_pos(1, (8.0, 63.0, 8.0));
+        w
+    }
+
+    #[test]
+    fn night_time_allows_surface_monster_spawns_and_day_blocks_them(){
+        let mut w = flat_plains();
+        let pos = (40, 63, 8);
+        assert_eq!(w.sky_light_at(pos), 15, "surface still sees the sky");
+        // Move the world clock to midnight: native skyDarken = 11 leaves
+        // sky-light 15 at an effective brightness of 4.
+        w.clock.set_total_ticks(18_000);
+        assert_eq!(w.raw_brightness(pos), 4, "night leaves brightness 4");
+        let mut sp = MobSpawner::new(42);
+        let spawned = sp.debug_spawn_at(&mut w, MobCategory::Monster, pos);
+        assert!(!spawned.is_empty(), "surface monsters spawn at night");
+
+        // At noon the same column is bright and blocks monster spawning.
+        w.clock.set_total_ticks(6_000);
+        assert_eq!(w.raw_brightness(pos), 15, "noon is fully lit");
+        let mut sp = MobSpawner::new(42);
+        let spawned = sp.debug_spawn_at(&mut w, MobCategory::Monster, pos);
+        assert!(spawned.is_empty(), "surface monsters cannot spawn in daylight");
+    }
+
     #[test]
     fn cod_spawns_only_in_surface_water() {
         let mut w = flat_ocean();

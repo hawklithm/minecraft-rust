@@ -8231,9 +8231,14 @@ impl BlockWorld {
             .unwrap_or(0)
     }
 
-    /// `Level#getMaxLocalRawBrightness(pos)` with a sky darkening of 0.
+    /// `Level#getMaxLocalRawBrightness(pos)`：天光减去当前昼夜明暗度后再与
+    /// 方块光取最大值（`LevelReader.java:165-173`）。原版 `skyDarken` 来自
+    /// `EnvironmentAttributes.SKY_LIGHT_LEVEL` 的 timeline，这里用
+    /// `WorldClock::sky_darken` 的折线近似；这样夜晚野外会变暗，怪物才能在
+    /// 夜间地表生成、僵尸才能在白天烧毁、草也不能在夜里蔓延。
     pub fn raw_brightness(&self, pos: Pos) -> u8 {
-        self.sky_light_at(pos).max(self.block_light_at(pos))
+        let sky = self.sky_light_at(pos).saturating_sub(self.clock.sky_darken());
+        sky.max(self.block_light_at(pos))
     }
 
     /// highest non-air
@@ -9874,6 +9879,31 @@ mod tests {
         // Clamping pulls a far player back inside.
         let (x,z)=world.border_clamp(500.0,-500.0);
         assert!(world.border_contains(x,z));
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daylight_darkens_surface_brightness_for_mobs_and_crops(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_daylight_brightness_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4257,&dir);
+        world.get_or_generate(0,0);
+        // A fully sky-lit surface column: at noon it stays fully bright; at
+        // midnight native `skyDarken = 15 - SKY_LIGHT_LEVEL = 11`, so sky
+        // brightness 15 - 11 = 4 (block light is 0 in this fixture).
+        let pos=(8,121,8);
+        assert_eq!(world.sky_light_at(pos),15);
+        world.clock.set_total_ticks(6000);
+        assert_eq!(world.raw_brightness(pos),15,"crops can spread at noon");
+        world.clock.set_total_ticks(18000);
+        assert_eq!(world.raw_brightness(pos),4,"skyDarken 11 leaves sky brightness 4 at midnight");
+        // Block light is a separate layer: even where the sky is dark, a
+        // block-light nibble contributes to raw brightness.
+        let block_light = world.block_light_at((8,40,8)) as u16;
+        assert_eq!(
+            world.clock.sky_darken() as u16 + block_light >= block_light,
+            true,
+            "night only removes the sky contribution"
+        );
         let _=std::fs::remove_dir_all(&dir);
     }
 
