@@ -144,8 +144,6 @@ impl ServerState {
             if !world_dir.is_absolute() || !properties_path.is_absolute() {
                 return Err("local server paths must be absolute".into());
             }
-            std::fs::create_dir_all(world_dir.join("region"))
-                .map_err(|error| format!("create local world directory: {error}"))?;
         }
         let properties_path = if properties_path.is_absolute() {
             properties_path
@@ -193,11 +191,11 @@ impl ServerState {
         );
         let operator_player_limit_bypass = access.operator_access().bypasses_player_limit;
         let component_context=registry_snapshot.as_ref().map(|s|s.context.clone()).unwrap_or_else(|_|Arc::new(component_core::registry_context::RegistryContext::default()));
-        let mut world = crate::block_interaction::BlockWorld::with_storage_context(
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(
             fresh_seed as u64,
             &world_dir,
             component_context,
-        );
+        )?;
         if strict_storage {
             if let Some(error) = &world.component_storage_error {
                 return Err(error.clone());

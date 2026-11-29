@@ -52,6 +52,7 @@ mod chunk_status;
 mod anvil;
 mod chunk_nbt;
 mod storage;
+mod world_gen_saved_data;
 mod noise;
 mod density;
 mod structure_types;

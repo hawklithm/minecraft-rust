@@ -327,12 +327,6 @@ pub fn level_data_to_nbt(level: &LevelData) -> Result<Compound, String> {
     rules.put_string("naturalRegeneration", if level.natural_regen { "true" } else { "false" });
     data.put_compound("GameRules", rules);
     data.put_bool("initialized", true);
-    let mut gen = Compound::new();
-    gen.put_long("seed", level.seed);
-    gen.put_bool("generate_features", true);
-    gen.put_bool("bonus_chest", false);
-    gen.put_compound("dimensions", Compound::new());
-    data.put_compound("WorldGenSettings", gen);
     let mut root = Compound::new();
     root.put_compound("Data", data);
     Ok(root)
@@ -1133,14 +1127,35 @@ impl WorldStorage {
     /// Open (or create) a world directory using `fresh_seed` only when no
     /// persisted `level.dat` exists. Existing worlds keep their stored seed.
     pub fn open_with_seed(root: impl AsRef<Path>, fresh_seed: i64) -> Self {
+        Self::try_open_with_seed(root, fresh_seed).expect("world storage initialization")
+    }
+
+    pub fn try_open_with_seed(root: impl AsRef<Path>, fresh_seed: i64) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
-        let _ = std::fs::create_dir_all(region_dir(&root));
-        let stored = Self::read_level(&root);
+        let stored = Self::read_level_checked(&root)?;
         let level_created = stored.is_none();
-        let level = stored.unwrap_or_else(|| LevelData {
+        let fallback_seed = if level_created {
+            Some(fresh_seed)
+        } else {
+            Self::legacy_project_seed(&root)?
+        };
+        let path = crate::world_gen_saved_data::sidecar_path(&root);
+        if level_created {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Err(format!("{} exists without level.dat", path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+            }
+        }
+        let (world_gen, missing) = crate::world_gen_saved_data::WorldGenSavedData::read_or_fresh(&path, fallback_seed)?;
+        let mut level = stored.unwrap_or_else(|| LevelData {
             seed: fresh_seed,
             ..LevelData::default()
         });
+        level.seed = world_gen.seed();
+        std::fs::create_dir_all(region_dir(&root))
+            .map_err(|error| format!("create region directory: {error}"))?;
+        if missing { world_gen.save(&path)?; }
         let mut storage = WorldStorage {
             component_context:Default::default(),player_load_errors:BTreeMap::new(),
             root,
@@ -1159,9 +1174,25 @@ impl WorldStorage {
         // the world is generated with (a later `save_level` rolls it to
         // `level.dat_old`).
         if level_created {
-            let _ = storage.save_level();
+            storage.save_level()?;
         }
-        storage
+        Ok(storage)
+    }
+
+    // Only this project's prior synthetic WorldGenSettings layout is eligible
+    // for automatic migration; native worlds with a missing sidecar fail closed.
+    fn legacy_project_seed(root: &Path) -> Result<Option<i64>, String> {
+        let path = root.join("level.dat");
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut plain).map_err(|e| format!("decompress {}: {e}", path.display()))?;
+        let (_, root) = nbt::from_bytes_utf16(&plain).map_err(|e| format!("decode {}: {e:?}", path.display()))?;
+        let Some(gen) = root.get_compound("Data").and_then(|data| data.get_compound("WorldGenSettings")) else { return Ok(None) };
+        let is_project_layout = gen.get_bool("generate_features") == Some(true)
+            && gen.get_bool("bonus_chest") == Some(false)
+            && gen.get_compound("dimensions").is_some_and(|dimensions| dimensions == &Compound::new());
+        Ok(if is_project_layout { gen.get_long("seed") } else { None })
     }
 
     pub fn root(&self) -> &Path {
@@ -1212,7 +1243,14 @@ impl WorldStorage {
                 path.display(), chunk_nbt::DATA_VERSION_26_3,
             ));
         }
-        Ok(Some(level_data_from_nbt(&nbt_root)))
+        let mut level = level_data_from_nbt(&nbt_root);
+        let sidecar = crate::world_gen_saved_data::sidecar_path(root);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(_) => level.seed = crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar)?.seed(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("inspect {}: {error}", sidecar.display())),
+        }
+        Ok(Some(level))
     }
 
     /// Legacy lossy read facade. Production world creation must use
@@ -1830,10 +1868,8 @@ mod tests {
         assert_eq!(difficulty_settings.get_bool("hardcore"), Some(true));
         assert_eq!(difficulty_settings.get_bool("locked"), Some(true));
         assert_eq!(data.get_bool("allowCommands"), Some(true));
-        // Seed is still project-specific in level.dat; Native stores its
-        // WorldGenSettings in data/world_gen_settings.dat.
-        let Some(Tag::Compound(gen)) = data.get("WorldGenSettings") else { panic!("no settings") };
-        assert_eq!(gen.get_long("seed"), Some(42));
+        // The world generation seed belongs to the separate saved-data file.
+        assert!(data.get("WorldGenSettings").is_none());
         assert_eq!(data.get_int("version"), Some(LEVEL_VERSION));
     }
 
@@ -2106,6 +2142,59 @@ mod tests {
         assert!(!reopened.level_created);
         assert_eq!(reopened.level.seed, -987654321);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_worldgen_seed_reaches_world_and_corruption_never_rewrites_level() {
+        let dir = temp_dir("native_worldgen_consumer");
+        let storage = WorldStorage::try_open_with_seed(&dir, -987654321).unwrap();
+        drop(storage);
+        let world = crate::block_interaction::BlockWorld::try_with_storage_context(
+            7, &dir, std::sync::Arc::default(),
+        ).unwrap();
+        assert_eq!(world.seed as i64, -987654321);
+        drop(world);
+        let level_path = dir.join("level.dat");
+        let before = std::fs::read(&level_path).unwrap();
+        let sidecar = crate::world_gen_saved_data::sidecar_path(&dir);
+        std::fs::write(&sidecar, b"broken saved data").unwrap();
+        assert!(WorldStorage::try_open_with_seed(&dir, 7).is_err());
+        assert_eq!(std::fs::read(&level_path).unwrap(), before);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"broken saved data");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_project_seed_migrates_but_missing_native_settings_fails_closed() {
+        let dir = temp_dir("legacy_worldgen_migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut root = level_data_to_nbt(&LevelData::default()).unwrap();
+        let mut data = root.get_compound("Data").unwrap().clone();
+        let mut legacy = Compound::new();
+        legacy.put_long("seed", -12345);
+        legacy.put_bool("generate_features", true);
+        legacy.put_bool("bonus_chest", false);
+        legacy.put_compound("dimensions", Compound::new());
+        data.put_compound("WorldGenSettings", legacy);
+        root.put_compound("Data", data);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &nbt::to_bytes(&root, "")).unwrap();
+        std::fs::write(dir.join("level.dat"), encoder.finish().unwrap()).unwrap();
+        let storage = WorldStorage::try_open_with_seed(&dir, 42).unwrap();
+        assert_eq!(storage.level.seed, -12345);
+        assert_eq!(crate::world_gen_saved_data::WorldGenSavedData::read(
+            &crate::world_gen_saved_data::sidecar_path(&dir)).unwrap().seed(), -12345);
+        drop(storage);
+        // A native-style level without a saved-data file has no proven seed.
+        let native_root = level_data_to_nbt(&LevelData::default()).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &nbt::to_bytes(&native_root, "")).unwrap();
+        let bytes = encoder.finish().unwrap();
+        std::fs::write(dir.join("level.dat"), &bytes).unwrap();
+        std::fs::remove_file(crate::world_gen_saved_data::sidecar_path(&dir)).unwrap();
+        assert!(WorldStorage::try_open_with_seed(&dir, 42).is_err());
+        assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

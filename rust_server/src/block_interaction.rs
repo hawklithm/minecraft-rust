@@ -5679,9 +5679,12 @@ impl BlockWorld {
         Self::with_storage_context(seed,dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default()))
     }
     pub fn with_storage_context(seed:u64,dir:impl AsRef<std::path::Path>,context:std::sync::Arc<component_core::registry_context::RegistryContext>)->Self{
+        Self::try_with_storage_context(seed, dir, context).expect("world storage initialization")
+    }
+    pub fn try_with_storage_context(seed:u64,dir:impl AsRef<std::path::Path>,context:std::sync::Arc<component_core::registry_context::RegistryContext>)->Result<Self, String>{
         let mut world = BlockWorld::new(seed);
         world.component_context=context;
-        let mut storage = crate::storage::WorldStorage::open_with_seed(dir, seed as i64);
+        let mut storage = crate::storage::WorldStorage::try_open_with_seed(dir, seed as i64)?;
         storage.component_context=world.component_context.clone();
         world.seed = storage.level.seed as u64;
         // R03.1: a stored `GameType` is the world's default for new players.
@@ -5778,7 +5781,7 @@ impl BlockWorld {
             world.xp_orbs.insert(id, saved.into_runtime(id));
         }
         world.storage = Some(storage);
-        world
+        Ok(world)
     }
 
     /// Returns whether the value was really written (probes / diagnostics).
