@@ -2444,6 +2444,9 @@ impl BlockWorld {
                 self.player_latency_tick_count = 0;
                 self.player_latency_update_due = true;
             }
+            // `LivingEntity#baseTick` 的越界伤害（`ServerLevel.players` 每个实体
+            // 每 tick 判定一次）。
+            self.tick_all_border_damage();
             self.tick_all_active_effects();
             // Entity status effects run before ServerPlayer's FoodData tick.
             self.tick_all_food();
@@ -2501,6 +2504,63 @@ impl BlockWorld {
         }
         let source = crate::damage::DamageSource::of_type("starve");
         self.hurt_player(key, 1.0, &source).is_some()
+    }
+
+    /// `LivingEntity#baseTick` 的越界伤害分支：
+    /// `isPlayer && !border.isWithinBounds(bbox)` 且
+    /// `getDistanceToBorder + getSafeZone() < 0` 时，
+    /// 伤害 = `max(1, floor((-dist) * damage_per_block))`，仅当
+    /// `damage_per_block > 0`。
+    ///
+    /// 返回是否造成了伤害（死亡也计为已施加）。
+    pub fn tick_player_border_damage(&mut self, key: u64) -> bool {
+        let Some(vitals) = self.vitals.get(&key) else {
+            return false;
+        };
+        if vitals.is_dead() {
+            return false;
+        }
+        // 旁观者与创造飞行不受边界伤害（原版 `Player#isSpectator` / 无敌）。
+        if vitals.game_mode == crate::vitals::GameMode::Spectator {
+            return false;
+        }
+        let Some(pos) = self.players.get(&key).copied() else {
+            return false;
+        };
+        if !self.border_contains(pos.0, pos.2) {
+            let distance = self.border_distance_to(pos.0, pos.2) + self.border.safe_zone;
+            if distance < 0.0 && self.border.damage_per_block > 0.0 {
+                let amount = ((-distance) * self.border.damage_per_block)
+                    .floor()
+                    .max(1.0);
+                let source = crate::damage::DamageSource::of_type("outside_border");
+                self.hurt_player(key, amount as f32, &source);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `WorldBorder#getDistanceToBorder(x, z)`：到最近的边框内侧距离（可为负）。
+    pub fn border_distance_to(&self, x: f64, z: f64) -> f64 {
+        let (min_x, min_z, max_x, max_z) =
+            self.border_extent
+                .bounds(self.border.center_x, self.border.center_z);
+        let from_north = z - min_z;
+        let from_south = max_z - z;
+        let from_west = x - min_x;
+        let from_east = max_x - x;
+        from_west
+            .min(from_east)
+            .min(from_north)
+            .min(from_south)
+    }
+
+    fn tick_all_border_damage(&mut self) {
+        let keys: Vec<u64> = self.vitals.keys().copied().collect();
+        for key in keys {
+            self.tick_player_border_damage(key);
+        }
     }
 
     /// Run one hunger tick for every online player
@@ -9661,6 +9721,74 @@ mod tests {
         let saved=crate::game_rules_saved_data::GameRulesSavedData::read(&crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&dir)).unwrap().unwrap();
         assert_eq!(saved.get("minecraft:natural_health_regeneration").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    fn border_test_world(at: (f64, f64, f64)) -> (BlockWorld, u64) {
+        let mut world = BlockWorld::new(42);
+        let key = 7;
+        world.set_player_pos(key, at);
+        world.join_inventory(key);
+        (world, key)
+    }
+
+    #[test]
+    fn a_player_outside_the_border_takes_the_native_border_damage(){
+        let(mut world,key)=border_test_world((0.5,64.0,0.5));
+        world.apply_world_border("set",&["10"]).unwrap();
+        world.apply_world_border("damage",&["0.1"]).unwrap();
+        world.vitals.get_mut(&key).unwrap().health=20.0;
+
+        // Inside the border: no damage.
+        assert!(!world.tick_player_border_damage(key));
+        assert_eq!(world.vitals[&key].health,20.0);
+
+        // 200 blocks out from a 10-wide border (half=5): the east edge distance is
+        // `5 - 100.5 = -95.5`, so the player is 95.5 blocks outside.
+        world.set_player_pos(key,(100.5,64.0,0.5));
+        assert!(!world.border_contains(100.5,0.5));
+        assert_eq!(world.border_distance_to(100.5,0.5),-95.5,"signed distance to the nearest edge");
+        assert!(world.tick_player_border_damage(key));
+        let health=world.vitals[&key].health;
+        // (-95.5 + 5) * -0.1 = 9.05 -> floor 9 damage.
+        assert_eq!(health,20.0-9.0,"floor((-dist)*damage_per_block)");
+
+        // The result is never below 1 damage. Clear the damage cooldown first: the
+        // previous hit opened the cooldown window and vanilla ignores a smaller
+        // follow-up hit inside it.
+        world.apply_world_border("damage",&["0.0001"]).unwrap();
+        world.vitals.get_mut(&key).unwrap().health=20.0;
+        world.vitals.get_mut(&key).unwrap().damage_cooldown=0.0;
+        world.vitals.get_mut(&key).unwrap().last_hurt=0.0;
+        assert!(world.tick_player_border_damage(key));
+        assert_eq!(world.vitals[&key].health,19.0,"at least 1 damage");
+
+        // damage_per_block 0 disables border damage entirely.
+        world.apply_world_border("damage",&["0"]).unwrap();
+        world.vitals.get_mut(&key).unwrap().health=20.0;
+        world.vitals.get_mut(&key).unwrap().damage_cooldown=0.0;
+        world.vitals.get_mut(&key).unwrap().last_hurt=0.0;
+        assert!(!world.tick_player_border_damage(key));
+        assert_eq!(world.vitals[&key].health,20.0);
+
+        // A spectator is exempt.
+        world.apply_world_border("damage",&["1"]).unwrap();
+        world.vitals.get_mut(&key).unwrap().game_mode=crate::vitals::GameMode::Spectator;
+        world.vitals.get_mut(&key).unwrap().health=20.0;
+        world.vitals.get_mut(&key).unwrap().damage_cooldown=0.0;
+        world.vitals.get_mut(&key).unwrap().last_hurt=0.0;
+        assert!(!world.tick_player_border_damage(key));
+        assert_eq!(world.vitals[&key].health,20.0);
+    }
+
+    #[test]
+    fn the_border_damage_runs_inside_the_world_tick(){
+        let(mut world,key)=border_test_world((0.5,64.0,0.5));
+        world.apply_world_border("set",&["10"]).unwrap();
+        world.apply_world_border("damage",&["1"]).unwrap();
+        world.set_player_pos(key,(500.5,64.0,0.5));
+        world.vitals.get_mut(&key).unwrap().health=20.0;
+        world.claim_world_tick_for_test();
+        assert!(world.vitals[&key].health<20.0,"the 20 Hz world tick applies border damage");
     }
 
     #[test]
