@@ -23,6 +23,8 @@ pub mod inventory;
 pub mod creative_catalog;
 pub mod item_damage_data;
 pub mod lang;
+pub mod integrated_server;
+pub mod local_worlds;
 pub mod lang_data;
 pub mod mining;
 pub mod level_loading;

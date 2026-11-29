@@ -9,10 +9,13 @@ use super::options::ClientOptions;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenId {
     Pause,
+    Title,
     Options,
     Controls,
     Servers,
     Statistics,
+    LocalWorlds,
+    CreateWorld,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +66,13 @@ impl Widget {
 /// shared input model drive current menu rows before the renderer migration.
 pub fn pause_menu_widgets(width: u32, height: u32, page: u8, options: &ClientOptions) -> Vec<Widget> {
     pause_menu_widgets_scrolled(width, height, page, options, 0)
+}
+
+pub fn title_menu_widgets(width: u32, height: u32) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let x = cx - 158.0;
+    let y = height as f32 / 2.0 - 76.0;
+    (0..4).map(|id| Widget::button(id, Rect { x, y: y + id as f32 * 34.0, width: 316.0, height: 28.0 })).collect()
 }
 
 pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &ClientOptions, controls_page: usize) -> Vec<Widget> {
@@ -163,6 +173,57 @@ pub fn server_list_widgets_scrolled(width: u32, height: u32, server_count: usize
     widgets
 }
 
+pub fn local_world_list_widgets(width: u32, height: u32, world_count: usize, offset: usize) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let x = cx - 260.0;
+    let offset = offset.min(world_count.saturating_sub(6));
+    let mut widgets: Vec<_> = (offset..world_count.min(offset + 6)).enumerate().map(|(visible, index)| {
+        Widget::button(1000 + index, Rect { x, y: cy - 112.0 + visible as f32 * 32.0, width: 520.0, height: 28.0 })
+    }).collect();
+    widgets.extend((0..3).map(|index| Widget::button(index, Rect {
+        x: x + index as f32 * 174.0, y: cy + 100.0, width: 166.0, height: 30.0,
+    })));
+    widgets
+}
+
+pub fn create_world_widgets(width: u32, height: u32) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let x = cx - 220.0;
+    vec![
+        Widget::text_field(0, Rect { x, y: cy - 112.0, width: 440.0, height: 30.0 }, "", 128),
+        Widget::text_field(1, Rect { x, y: cy - 72.0, width: 440.0, height: 30.0 }, "", 128),
+        Widget::button(2, Rect { x, y: cy - 22.0, width: 440.0, height: 30.0 }),
+        Widget::button(3, Rect { x, y: cy + 18.0, width: 440.0, height: 30.0 }),
+        Widget::button(4, Rect { x, y: cy + 80.0, width: 214.0, height: 30.0 }),
+        Widget::button(5, Rect { x: x + 226.0, y: cy + 80.0, width: 214.0, height: 30.0 }),
+    ]
+}
+
+#[cfg(test)]
+mod local_world_layout_tests {
+    use super::*;
+
+    #[test]
+    fn local_world_rows_scroll_without_reusing_indices_for_other_rows() {
+        let widgets = local_world_list_widgets(1024, 768, 11, 4);
+        assert!(widgets.iter().any(|widget| widget.id == 1004));
+        assert!(widgets.iter().any(|widget| widget.id == 1009));
+        assert!(!widgets.iter().any(|widget| widget.id == 1003 || widget.id == 1010));
+        assert!(widgets.iter().any(|widget| widget.id == 0));
+        assert!(widgets.iter().any(|widget| widget.id == 2));
+    }
+
+    #[test]
+    fn create_world_layout_exposes_two_fields_and_settings_actions() {
+        let widgets = create_world_widgets(1024, 768);
+        assert!(matches!(widgets.iter().find(|widget| widget.id == 0).unwrap().kind, WidgetKind::TextField { .. }));
+        assert!(matches!(widgets.iter().find(|widget| widget.id == 1).unwrap().kind, WidgetKind::TextField { .. }));
+        assert_eq!(widgets.len(), 6);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetAction {
     Activate(usize),
@@ -188,6 +249,7 @@ impl Default for ScreenManager {
 
 impl ScreenManager {
     pub fn current(&self) -> ScreenId { *self.stack.last().unwrap_or(&ScreenId::Pause) }
+    pub fn parent(&self) -> Option<ScreenId> { (self.stack.len() >= 2).then(|| self.stack[self.stack.len() - 2]) }
     pub fn depth(&self) -> usize { self.stack.len() }
     pub fn focus(&self) -> Option<usize> { self.focus }
     pub fn hover(&self) -> Option<usize> { self.hover }

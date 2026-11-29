@@ -1097,7 +1097,34 @@ fn pick_block_for_session(
 /// Activate the currently selected pause-menu row. Returns true when the
 /// action resumes gameplay and therefore requires releasing the mouse grab.
 fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
+    if hud.menu_page == 7 {
+        if let Some(name) = hud.screen_manager.text_value(0) { hud.create_world_settings.name = name.to_owned(); }
+        if let Some(seed) = hud.screen_manager.text_value(1) { hud.create_world_settings.seed = seed.to_owned(); }
+    }
     match (hud.menu_page, hud.menu_index) {
+        (5, 0) => {
+            hud.menu_page = 6;
+            hud.menu_index = 0;
+            hud.local_world_feedback.clear();
+            hud.selected_local_world = None;
+            hud.local_world_scroll = 0;
+            hud.reload_local_worlds = true;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::LocalWorlds);
+            (false, false)
+        }
+        (5, 1) => {
+            hud.menu_page = 2;
+            hud.menu_index = 0;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Servers);
+            (false, false)
+        }
+        (5, 2) => {
+            hud.menu_page = 1;
+            hud.menu_index = 0;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Options);
+            (false, false)
+        }
+        (5, 3) => (false, true),
         (0, 0) => {
             hud.paused = false;
             hud.menu_page = 0;
@@ -1168,7 +1195,7 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             (false, false)
         }
         (1, 8) | (2, 2) => {
-            hud.menu_page = 0;
+            hud.menu_page = if hud.screen_manager.parent() == Some(crate::renderer::screens::ScreenId::Title) { 5 } else { 0 };
             hud.menu_index = 0;
             hud.key_capture = None;
             hud.screen_manager.pop();
@@ -1204,7 +1231,85 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.key_capture = None;
             (false, false)
         }
+        (6, 0) => {
+            hud.create_world_settings = crate::local_worlds::WorldSettings::default();
+            hud.local_world_feedback.clear();
+            hud.menu_page = 7;
+            hud.menu_index = 0;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::CreateWorld);
+            (false, false)
+        }
+        (6, 1) => {
+            if let Some(index) = hud.selected_local_world.and_then(|i| hud.local_worlds.get(i)) {
+                hud.start_local_world_request = Some(index.id.clone());
+            } else {
+                hud.local_world_feedback = "SELECT A SAVED WORLD FIRST".into();
+            }
+            (false, false)
+        }
+        (6, 2) => {
+            hud.menu_page = 5;
+            hud.menu_index = 0;
+            hud.local_world_feedback.clear();
+            hud.screen_manager.pop();
+            (false, false)
+        }
+        (6, row) if row >= 1000 => {
+            let index = row - 1000;
+            if index < hud.local_worlds.len() {
+                hud.selected_local_world = Some(index);
+                hud.menu_index = row;
+            }
+            (false, false)
+        }
+        (7, 0) | (7, 1) => {
+            hud.screen_manager.focus_next(false);
+            (false, false)
+        }
+        (7, 2) => {
+            hud.create_world_settings.game_mode = match hud.create_world_settings.game_mode {
+                crate::local_worlds::LocalGameMode::Survival => crate::local_worlds::LocalGameMode::Creative,
+                crate::local_worlds::LocalGameMode::Creative => crate::local_worlds::LocalGameMode::Survival,
+            };
+            (false, false)
+        }
+        (7, 3) => {
+            hud.create_world_settings.difficulty = match hud.create_world_settings.difficulty {
+                crate::local_worlds::LocalDifficulty::Peaceful => crate::local_worlds::LocalDifficulty::Easy,
+                crate::local_worlds::LocalDifficulty::Easy => crate::local_worlds::LocalDifficulty::Normal,
+                crate::local_worlds::LocalDifficulty::Normal => crate::local_worlds::LocalDifficulty::Hard,
+                crate::local_worlds::LocalDifficulty::Hard => crate::local_worlds::LocalDifficulty::Peaceful,
+            };
+            (false, false)
+        }
+        (7, 4) => {
+            let mut settings = hud.create_world_settings.clone();
+            settings.name = hud.screen_manager.text_value(0).unwrap_or(&settings.name).to_owned();
+            settings.seed = hud.screen_manager.text_value(1).unwrap_or(&settings.seed).to_owned();
+            settings.allow_commands = settings.game_mode == crate::local_worlds::LocalGameMode::Creative;
+            hud.create_world_request = Some(settings);
+            (false, false)
+        }
+        (7, 5) => {
+            hud.menu_page = 6;
+            hud.menu_index = 0;
+            hud.screen_manager.pop();
+            (false, false)
+        }
         _ => (false, false),
+    }
+}
+
+fn local_world_feedback_after_reload(current: &str, worlds_empty: bool) -> String {
+    if current.starts_with("LOCAL SERVER FAILED TO START:")
+        || current.starts_with("WORLD SAVE OR SHUTDOWN FAILED")
+        || current.starts_with("LOCAL SERVER WORKER ENDED WITHOUT A RESULT")
+    {
+        current.to_owned()
+    } else if worlds_empty {
+        "NO OWNED SAVES YET".into()
+    } else {
+        String::new()
     }
 }
 
@@ -1243,6 +1348,12 @@ fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::rende
         crate::renderer::screens::statistics_widgets(width, height, hud.statistics.tab, hud.statistics.loading)
     } else if hud.menu_page == 2 {
         crate::renderer::screens::server_list_widgets_scrolled(width, height, hud.servers.servers.len(), hud.server_scroll)
+    } else if hud.menu_page == 6 {
+        crate::renderer::screens::local_world_list_widgets(width, height, hud.local_worlds.len(), hud.local_world_scroll)
+    } else if hud.menu_page == 7 {
+        crate::renderer::screens::create_world_widgets(width, height)
+    } else if hud.menu_page == 5 {
+        crate::renderer::screens::title_menu_widgets(width, height)
     } else {
         let mut widgets = crate::renderer::screens::pause_menu_widgets_scrolled(width, height, hud.menu_page, &hud.client_options, hud.controls_page);
         if hud.menu_page == 0 {
@@ -1395,6 +1506,22 @@ fn move_server_row_focus(hud: &mut HudState, direction: isize, width: u32, heigh
     hud.screen_manager.set_widgets(widgets_for_menu(width, height, hud));
     hud.screen_manager.set_focus(1000 + next);
     hud.menu_index = 1000 + next;
+    true
+}
+
+fn move_local_world_row_focus(hud: &mut HudState, direction: isize, width: u32, height: u32) -> bool {
+    if hud.menu_page != 6 { return false; }
+    let Some(focused) = hud.screen_manager.focus().filter(|id| *id >= 1000) else { return false };
+    let index = focused - 1000;
+    let next = if direction < 0 { index.checked_sub(1) } else { Some(index + 1) };
+    let Some(next) = next.filter(|index| *index < hud.local_worlds.len()) else { return true };
+    let max_scroll = hud.local_worlds.len().saturating_sub(6);
+    if next < hud.local_world_scroll { hud.local_world_scroll = next; }
+    else if next >= hud.local_world_scroll + 6 { hud.local_world_scroll = (next + 1 - 6).min(max_scroll); }
+    hud.selected_local_world = Some(next);
+    hud.menu_index = 1000 + next;
+    hud.screen_manager.set_widgets(widgets_for_menu(width, height, hud));
+    hud.screen_manager.set_focus(1000 + next);
     true
 }
 
@@ -1760,6 +1887,14 @@ struct PlayApp {
     hud: HudState,
     options: ClientOptions,
     options_path: PathBuf,
+    local_worlds: crate::local_worlds::LocalWorlds,
+    selected_owned_world: Option<crate::local_worlds::OwnedWorld>,
+    integrated_server: Option<crate::integrated_server::IntegratedServerController>,
+    local_connect_started: bool,
+    local_server_start_failed: bool,
+    close_after_local_shutdown: bool,
+    pending_window_close: bool,
+    local_shutdown_waiting_for_clients: bool,
     server_ping_worker: crate::renderer::servers::ServerPingWorker,
     pending_connection: Option<PendingConnection>,
     retired_threads: Vec<JoinHandle<()>>,
@@ -2247,7 +2382,7 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, AttackEdge};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::game::InputState;
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -2281,6 +2416,62 @@ mod menu_input_tests {
         hud.menu_index = 0;
         assert_eq!(activate_menu_item(&mut hud), (true, false));
         assert!(!hud.paused);
+    }
+
+    #[test]
+    fn title_world_create_select_play_actions_reach_local_world_requests() {
+        let mut hud = HudState { paused: true, menu_page: 5, menu_index: 0, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.menu_page, 6);
+        assert!(hud.reload_local_worlds);
+
+        hud.menu_index = 0;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 7);
+        hud.screen_manager.set_widgets(crate::renderer::screens::create_world_widgets(1024, 768));
+        hud.screen_manager.set_text_value(0, "CPU Route World");
+        hud.screen_manager.set_text_value(1, "1234");
+        hud.menu_index = 4;
+        activate_menu_item(&mut hud);
+        let request = hud.create_world_request.take().expect("create action reaches world controller");
+        assert_eq!(request.name, "CPU Route World");
+        assert_eq!(request.seed, "1234");
+
+        hud.local_worlds.push(crate::renderer::hud::LocalWorldRow {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "CPU Route World".into(),
+        });
+        hud.menu_page = 6;
+        hud.menu_index = 1000;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.selected_local_world, Some(0));
+        hud.menu_index = 1;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.start_local_world_request.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn local_world_reload_preserves_failures_until_leaving_the_list() {
+        for failure in [
+            "LOCAL SERVER FAILED TO START: bind failed",
+            "WORLD SAVE OR SHUTDOWN FAILED; reopen may load last saved state",
+            "LOCAL SERVER WORKER ENDED WITHOUT A RESULT",
+        ] {
+            assert_eq!(local_world_feedback_after_reload(failure, false), failure);
+        }
+        assert_eq!(local_world_feedback_after_reload("", true), "NO OWNED SAVES YET");
+        assert_eq!(local_world_feedback_after_reload("STARTING LOCAL WORLD...", false), "");
+
+        let mut hud = HudState {
+            paused: true,
+            menu_page: 6,
+            menu_index: 2,
+            local_world_feedback: "WORLD SAVE OR SHUTDOWN FAILED; error".into(),
+            ..HudState::default()
+        };
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 5);
+        assert!(hud.local_world_feedback.is_empty(), "leaving the world list clears its error");
     }
 
     #[test]
@@ -2444,6 +2635,227 @@ mod menu_input_tests {
 }
 
 impl PlayApp {
+    fn process_local_world_ui_requests(&mut self) {
+        if self.hud.reload_local_worlds {
+            self.hud.reload_local_worlds = false;
+            match self.local_worlds.list() {
+                Ok(worlds) => {
+                    self.hud.local_worlds = worlds.into_iter().map(|world| crate::renderer::hud::LocalWorldRow {
+                        id: world.id,
+                        name: world.settings.name,
+                    }).collect();
+                    self.hud.local_world_scroll = self.hud.local_world_scroll.min(self.hud.local_worlds.len().saturating_sub(6));
+                    self.hud.selected_local_world = None;
+                    self.hud.local_world_feedback = local_world_feedback_after_reload(
+                        &self.hud.local_world_feedback, self.hud.local_worlds.is_empty(),
+                    );
+                }
+                Err(error) => self.hud.local_world_feedback = format!("COULD NOT READ SAVES: {error}"),
+            }
+        }
+        if let Some(settings) = self.hud.create_world_request.take() {
+            self.hud.create_world_settings = settings.clone();
+            match self.local_worlds.create(settings) {
+                Ok(world) => {
+                    self.hud.local_worlds.push(crate::renderer::hud::LocalWorldRow { id: world.id, name: world.settings.name });
+                    self.hud.selected_local_world = Some(self.hud.local_worlds.len() - 1);
+                    self.hud.local_world_scroll = self.hud.local_worlds.len().saturating_sub(6);
+                    self.hud.menu_page = 6;
+                    self.hud.menu_index = 1000 + self.hud.selected_local_world.unwrap_or(0);
+                    self.hud.screen_manager.pop();
+                    self.hud.local_world_feedback = "WORLD CREATED. SELECT PLAY TO START IT.".into();
+                }
+                Err(error) => self.hud.local_world_feedback = format!("WORLD NOT CREATED: {error}"),
+            }
+        }
+        if let Some(id) = self.hud.start_local_world_request.take() {
+            match self.local_worlds.open(&id) {
+                Ok(world) => {
+                    let config = rust_server::LocalWorldConfig {
+                        world_dir: world.directory.clone(),
+                        level_name: world.settings.name.clone(),
+                        seed: world.settings.seed.clone(),
+                        game_mode: match world.settings.game_mode {
+                            crate::local_worlds::LocalGameMode::Survival => rust_server::GameMode::Survival,
+                            crate::local_worlds::LocalGameMode::Creative if !world.settings.hardcore => rust_server::GameMode::Creative,
+                            crate::local_worlds::LocalGameMode::Creative => rust_server::GameMode::Survival,
+                        },
+                        difficulty: match world.settings.difficulty {
+                            _ if world.settings.hardcore => rust_server::Difficulty::Hard,
+                            crate::local_worlds::LocalDifficulty::Peaceful => rust_server::Difficulty::Peaceful,
+                            crate::local_worlds::LocalDifficulty::Easy => rust_server::Difficulty::Easy,
+                            crate::local_worlds::LocalDifficulty::Normal => rust_server::Difficulty::Normal,
+                            crate::local_worlds::LocalDifficulty::Hard => rust_server::Difficulty::Hard,
+                        },
+                        hardcore: world.settings.hardcore,
+                        allow_commands: world.settings.allow_commands && !world.settings.hardcore,
+                        difficulty_locked: world.settings.difficulty_locked,
+                    };
+                    match crate::integrated_server::IntegratedServerController::start(config) {
+                        Ok(server) => {
+                            self.selected_owned_world = Some(world);
+                            self.integrated_server = Some(server);
+                            self.local_connect_started = false;
+                            self.local_server_start_failed = false;
+                            self.hud.local_world_feedback = "STARTING LOCAL WORLD...".into();
+                            if !self.set_application_state(crate::renderer::session_state::ApplicationState::Connecting) {
+                                if let Some(server) = self.integrated_server.as_mut() { server.request_shutdown(); }
+                            }
+                        }
+                        Err(error) => self.hud.local_world_feedback = format!("LOCAL SERVER FAILED: {error}"),
+                    }
+                }
+                Err(error) => self.hud.local_world_feedback = format!("WORLD COULD NOT BE OPENED: {error}"),
+            }
+        }
+        if let Some(ws) = self.state.as_ref() {
+            let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+            if self.hud.menu_page == 7 && self.hud.screen_manager.text_value(0).is_none() {
+                self.hud.screen_manager.set_widgets(widgets_for_menu(width, height, &self.hud));
+                self.hud.screen_manager.set_text_value(0, self.hud.create_world_settings.name.clone());
+                self.hud.screen_manager.set_text_value(1, self.hud.create_world_settings.seed.clone());
+                self.hud.screen_manager.set_focus(0);
+            } else if self.hud.paused {
+                self.hud.screen_manager.set_widgets(widgets_for_menu(width, height, &self.hud));
+            }
+        }
+    }
+
+    fn poll_integrated_server(&mut self, elwt: &ActiveEventLoop) {
+        if self.integrated_server.is_none() { return; }
+        loop {
+            let event = self.integrated_server.as_mut().expect("checked above").try_event();
+            match event {
+                Ok(crate::integrated_server::IntegratedServerEvent::Ready(address)) => {
+                    self.local_server_start_failed = false;
+                    if self.app_state == crate::renderer::session_state::ApplicationState::Connecting
+                        && !self.local_connect_started
+                    {
+                        self.local_connect_started = true;
+                        self.pending_connection = Some(start_connection_worker(
+                            address.ip().to_string(), address.port(), self.player_name.clone(), false,
+                        ));
+                        self.hud.local_world_feedback = "CONNECTING TO LOCAL WORLD...".into();
+                    }
+                }
+                Ok(crate::integrated_server::IntegratedServerEvent::Failed(error)) => {
+                    self.local_server_start_failed = true;
+                    self.hud.local_world_feedback = format!("LOCAL SERVER FAILED: {error}");
+                }
+                Ok(crate::integrated_server::IntegratedServerEvent::Stopped(result)) => {
+                    let shutdown_ok = result.is_ok();
+                    self.integrated_server = None;
+                    self.selected_owned_world = None;
+                    self.local_connect_started = false;
+                    self.local_shutdown_waiting_for_clients = false;
+                    if let Err(error) = result {
+                        self.hud.local_world_feedback = if self.local_server_start_failed {
+                            format!("LOCAL SERVER FAILED TO START: {error}")
+                        } else {
+                            format!("WORLD SAVE OR SHUTDOWN FAILED; REOPEN MAY LOAD LAST SAVED STATE: {error}")
+                        };
+                        self.local_server_start_failed = false;
+                        if matches!(self.app_state, crate::renderer::session_state::ApplicationState::Connecting | crate::renderer::session_state::ApplicationState::Disconnecting) {
+                            self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
+                        }
+                        self.close_after_local_shutdown = false;
+                        self.hud.paused = true;
+                        self.hud.menu_page = 6;
+                        self.hud.menu_index = 0;
+                        self.hud.reload_local_worlds = true;
+                        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::LocalWorlds);
+                        return;
+                    }
+                    if self.close_after_local_shutdown && shutdown_ok {
+                        elwt.exit();
+                        return;
+                    }
+                    self.close_after_local_shutdown = false;
+                    if self.app_state == crate::renderer::session_state::ApplicationState::Disconnecting {
+                        self.set_application_state(crate::renderer::session_state::ApplicationState::Title);
+                    }
+                    self.hud.paused = true;
+                    if self.hud.local_world_feedback.starts_with("WORLD SAVE OR SHUTDOWN FAILED")
+                        || self.hud.local_world_feedback.starts_with("LOCAL SERVER FAILED TO START:") {
+                        self.hud.menu_page = 6;
+                        self.hud.menu_index = 0;
+                        self.hud.reload_local_worlds = true;
+                        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::LocalWorlds);
+                    } else {
+                        self.hud.menu_page = 5;
+                        self.hud.menu_index = 0;
+                        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+                    }
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.integrated_server = None;
+                    self.local_connect_started = false;
+                    self.hud.local_world_feedback = "LOCAL SERVER WORKER ENDED WITHOUT A RESULT".into();
+                    if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
+                        self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
+                    }
+                    self.hud.paused = true;
+                    self.hud.menu_page = 6;
+                    self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::LocalWorlds);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn begin_local_server_shutdown(&mut self, feedback: String, close_after: bool) {
+        if self.integrated_server.is_none() { return; }
+        self.close_after_local_shutdown |= close_after;
+        if self.app_state == crate::renderer::session_state::ApplicationState::Title {
+            self.set_application_state(crate::renderer::session_state::ApplicationState::Connecting);
+        }
+        self.set_application_state(crate::renderer::session_state::ApplicationState::Disconnecting);
+        if self.mouse_grabbed { self.toggle_grab(); }
+        self.cancel_pending_connection();
+        self.stop_current_network();
+        self.clear_session_state();
+        self.local_shutdown_waiting_for_clients = true;
+        self.hud.paused = true;
+        self.hud.menu_page = 5;
+        self.hud.menu_index = 0;
+        self.hud.local_world_feedback = feedback;
+        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+        self.progress_local_server_shutdown();
+    }
+
+    fn progress_local_server_shutdown(&mut self) {
+        if !self.local_shutdown_waiting_for_clients { return; }
+        self.reap_retired_threads();
+        if self.retired_threads.is_empty() {
+            self.local_shutdown_waiting_for_clients = false;
+            if let Some(server) = self.integrated_server.as_mut() { server.request_shutdown(); }
+        }
+    }
+
+    fn request_window_close(&mut self, elwt: &ActiveEventLoop) {
+        if self.integrated_server.is_some() {
+            self.begin_local_server_shutdown("SAVING LOCAL WORLD...".into(), true);
+        } else {
+            self.cancel_pending_connection();
+            self.stop_current_network();
+            elwt.exit();
+        }
+    }
+
+    fn finalize_integrated_server_after_loop(&mut self) -> Option<String> {
+        self.cancel_pending_connection();
+        self.stop_current_network();
+        self.join_retired_threads();
+        self.local_shutdown_waiting_for_clients = false;
+        let result = self.integrated_server.as_mut().map(|server| server.shutdown_blocking());
+        self.integrated_server = None;
+        self.selected_owned_world = None;
+        self.local_server_start_failed = false;
+        result.and_then(Result::err)
+    }
+
     fn set_application_state(&mut self, next: crate::renderer::session_state::ApplicationState) -> bool {
         if self.app_state == next { return true; }
         if !self.app_state.can_transition(next) {
@@ -2519,6 +2931,10 @@ impl PlayApp {
     }
 
     fn disconnect_to_server_list_with_feedback(&mut self, feedback: String) {
+        if self.integrated_server.is_some() {
+            self.begin_local_server_shutdown(feedback, false);
+            return;
+        }
         if !self.set_application_state(crate::renderer::session_state::ApplicationState::Disconnecting) { return; }
         if self.mouse_grabbed { self.toggle_grab(); }
         self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
@@ -2578,6 +2994,10 @@ impl PlayApp {
     }
 
     fn cancel_connection_to_server_list(&mut self) {
+        if self.integrated_server.is_some() {
+            self.begin_local_server_shutdown("LOCAL WORLD START CANCELLED; SAVING...".into(), false);
+            return;
+        }
         self.cancel_pending_connection(); self.hud.server_feedback = "CONNECTION CANCELLED".into();
         if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
             self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
@@ -2593,6 +3013,12 @@ impl PlayApp {
             crate::renderer::session_state::ApplicationState::Playing
         } else { crate::renderer::session_state::ApplicationState::Title };
         self.set_application_state(next);
+        if next == crate::renderer::session_state::ApplicationState::Title {
+            self.hud.paused = true;
+            self.hud.menu_page = 5;
+            self.hud.menu_index = 1;
+            self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+        }
     }
 
     fn poll_connection_result(&mut self) {
@@ -2618,6 +3044,9 @@ impl PlayApp {
                     if self.hud.menu_page == 2 {
                         refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
                     }
+                }
+                if self.integrated_server.is_some() {
+                    self.begin_local_server_shutdown(format!("LOCAL CONNECT FAILED: {error}; SAVING..."), false);
                 }
             }
             ConnectionResult::Connected(connection) => {
@@ -3882,21 +4311,22 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn window_event(&mut self, elwt: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        let Some(ws) = self.state.as_mut() else { return };
-        if window_id != ws.window.id() {
+        let Some(ws) = self.state.as_ref() else { return };
+        if window_id != ws.window.id() { return; }
+        if matches!(&event, WindowEvent::CloseRequested) {
+            self.request_window_close(elwt);
             return;
         }
+        let Some(ws) = self.state.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested => {
-                elwt.exit();
-            }
+            WindowEvent::CloseRequested => unreachable!("handled before borrowing GPU state"),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     if let Err(e) = ws.recreate() {
                         let message = format!("swapchain recreate failed: {e}");
                         eprintln!("{message}");
                         self.fatal_error.get_or_insert(message);
-                        elwt.exit();
+                        self.pending_window_close = true;
                     }
                     self.recreations += 1;
                 }
@@ -3976,6 +4406,15 @@ impl ApplicationHandler for PlayApp {
                     let max_scroll = self.hud.servers.servers.len().saturating_sub(6);
                     if direction < 0.0 { self.hud.server_scroll = (self.hud.server_scroll + 1).min(max_scroll); }
                     else if direction > 0.0 { self.hud.server_scroll = self.hud.server_scroll.saturating_sub(1); }
+                    let size = ws.window.inner_size();
+                    self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
+                    self.hud.screen_manager.pointer_move(self.cursor);
+                    return;
+                }
+                if self.hud.paused && self.hud.menu_page == 6 {
+                    let max_scroll = self.hud.local_worlds.len().saturating_sub(6);
+                    if direction < 0.0 { self.hud.local_world_scroll = (self.hud.local_world_scroll + 1).min(max_scroll); }
+                    else if direction > 0.0 { self.hud.local_world_scroll = self.hud.local_world_scroll.saturating_sub(1); }
                     let size = ws.window.inner_size();
                     self.hud.screen_manager.set_widgets(widgets_for_menu(size.width, size.height, &self.hud));
                     self.hud.screen_manager.pointer_move(self.cursor);
@@ -4198,6 +4637,9 @@ impl ApplicationHandler for PlayApp {
                                 } else {
                                     let previous_page = self.hud.menu_page;
                                     let selected = self.hud.menu_index;
+                                    if self.hud.menu_page == 7 && self.hud.screen_manager.text_value(selected).is_some() {
+                                        // Clicking a field focuses it; it does not invoke the row's keyboard action.
+                                    } else {
                                     let (resume, quit) = activate_menu_item(&mut self.hud);
                                     if previous_page == 3 && selected == 8 {
                                         clear_movement_bindings(&mut self.session.input);
@@ -4209,7 +4651,8 @@ impl ApplicationHandler for PlayApp {
                                         self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
                                     }
                                     if resume { self.toggle_grab(); }
-                                    if quit { elwt.exit(); }
+                                    if quit { self.pending_window_close = true; }
+                                    }
                                 }
                             }
                         }
@@ -4479,13 +4922,17 @@ impl ApplicationHandler for PlayApp {
                         };
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::ArrowUp) => {
-                                if !move_server_row_focus(&mut self.hud, -1, ws.window.inner_size().width, ws.window.inner_size().height) {
+                                let size = ws.window.inner_size();
+                                if !move_server_row_focus(&mut self.hud, -1, size.width, size.height)
+                                    && !move_local_world_row_focus(&mut self.hud, -1, size.width, size.height) {
                                     self.hud.screen_manager.focus_next(true);
                                     self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + count - 1) % count);
                                 }
                             }
                             PhysicalKey::Code(KeyCode::ArrowDown) => {
-                                if !move_server_row_focus(&mut self.hud, 1, ws.window.inner_size().width, ws.window.inner_size().height) {
+                                let size = ws.window.inner_size();
+                                if !move_server_row_focus(&mut self.hud, 1, size.width, size.height)
+                                    && !move_local_world_row_focus(&mut self.hud, 1, size.width, size.height) {
                                     self.hud.screen_manager.focus_next(false);
                                     self.hud.menu_index = self.hud.screen_manager.focus().unwrap_or((self.hud.menu_index + 1) % count);
                                 }
@@ -4521,6 +4968,19 @@ impl ApplicationHandler for PlayApp {
                             PhysicalKey::Code(KeyCode::Escape) => {
                                 if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
                                     self.cancel_connection_to_server_list();
+                                } else if self.hud.menu_page == 7 {
+                                    if let Some(name) = self.hud.screen_manager.text_value(0) { self.hud.create_world_settings.name = name.to_owned(); }
+                                    if let Some(seed) = self.hud.screen_manager.text_value(1) { self.hud.create_world_settings.seed = seed.to_owned(); }
+                                    self.hud.menu_page = 6;
+                                    self.hud.menu_index = 0;
+                                    self.hud.screen_manager.pop();
+                                } else if self.hud.menu_page == 6 {
+                                    self.hud.menu_page = 5;
+                                    self.hud.menu_index = 0;
+                                    self.hud.local_world_feedback.clear();
+                                    self.hud.screen_manager.pop();
+                                } else if self.hud.menu_page == 5 {
+                                    self.pending_window_close = true;
                                 } else if self.hud.menu_page != 0 {
                                     let was_server_list = self.hud.menu_page == 2;
                                     if was_server_list {
@@ -4532,8 +4992,9 @@ impl ApplicationHandler for PlayApp {
                                         self.hud.menu_page = 1;
                                         self.hud.menu_index = 7;
                                     } else {
-                                        self.hud.menu_page = 0;
-                                        self.hud.menu_index = 0;
+                                        let title_parent = self.hud.screen_manager.parent() == Some(crate::renderer::screens::ScreenId::Title);
+                                        self.hud.menu_page = if title_parent { 5 } else { 0 };
+                                        self.hud.menu_index = if title_parent { 2 } else { 0 };
                                     }
                                     self.hud.key_capture = None;
                                     self.hud.screen_manager.pop();
@@ -4578,7 +5039,7 @@ impl ApplicationHandler for PlayApp {
                                         self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
                                     }
                                     if resume { self.toggle_grab(); }
-                                    if quit { elwt.exit(); }
+                                    if quit { self.pending_window_close = true; }
                                 }
                                 if address_list_trace {
                                     let after = address_field_char_count(&self.hud.screen_manager);
@@ -4725,7 +5186,7 @@ impl ApplicationHandler for PlayApp {
                                 if self.mouse_grabbed {
                                     self.toggle_grab();
                                 } else {
-                                    elwt.exit();
+                                    self.pending_window_close = true;
                                 }
                             }
                             _ => {}
@@ -4777,8 +5238,15 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        if self.pending_window_close {
+            self.pending_window_close = false;
+            self.request_window_close(elwt);
+        }
         self.poll_connection_result();
         self.poll_net_terminal();
+        self.process_local_world_ui_requests();
+        self.progress_local_server_shutdown();
+        self.poll_integrated_server(elwt);
         self.sync_inventory_hud();
         self.sync_statistics_hud();
         if let Some(ws) = self.state.as_ref() {
@@ -4937,7 +5405,7 @@ impl ApplicationHandler for PlayApp {
                 let message = format!("mesh rebuild failed: {e}");
                 eprintln!("{message}");
                 self.fatal_error.get_or_insert(message);
-                elwt.exit();
+                self.pending_window_close = true;
                 return;
             }
             ws.last_cam_chunk = cam_chunk;
@@ -4986,7 +5454,7 @@ impl ApplicationHandler for PlayApp {
             let message = format!("hud upload failed: {e}");
             eprintln!("{message}");
             self.fatal_error.get_or_insert(message);
-            elwt.exit();
+            self.pending_window_close = true;
             return;
         }
 
@@ -5002,7 +5470,7 @@ impl ApplicationHandler for PlayApp {
                 let message = format!("frame failed: {e}");
                 eprintln!("{message}");
                 self.fatal_error.get_or_insert(message);
-                elwt.exit();
+                self.pending_window_close = true;
                 return;
             }
         };
@@ -5084,7 +5552,7 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             if self.frames_done >= target {
-                elwt.exit();
+                self.pending_window_close = true;
                 return;
             }
           }
@@ -5233,7 +5701,11 @@ pub fn run_windowed(
         session,
         camera_type,
         app_state: if menu_first {
-            crate::renderer::session_state::ApplicationState::ServerList
+            if initial_server_address.is_some() {
+                crate::renderer::session_state::ApplicationState::ServerList
+            } else {
+                crate::renderer::session_state::ApplicationState::Title
+            }
         } else {
             crate::renderer::session_state::ApplicationState::Playing
         },
@@ -5312,6 +5784,17 @@ pub fn run_windowed(
             h.client_options = options.clone();
             h.servers = servers;
             h.server_runtime.sync(&h.servers);
+            if menu_first {
+                if initial_server_address.is_some() {
+                    h.paused = true;
+                    h.menu_page = 2;
+                    h.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
+                } else {
+                    h.paused = true;
+                    h.menu_page = 5;
+                    h.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+                }
+            }
             match std::env::var("MC_C4_HUD").as_deref() {
                 Ok("1") => {
                     h.show_f3 = true;
@@ -5327,7 +5810,7 @@ pub fn run_windowed(
                 Ok("chat") => { h.chat_open = true; h.chat_input = "HELLO WORLD".into(); }
                 _ => {}
             }
-            if menu_first {
+            if menu_first && initial_server_address.is_some() {
                 h.paused = true;
                 h.menu_page = 2;
                 h.menu_index = 5;
@@ -5345,7 +5828,15 @@ pub fn run_windowed(
             h
         },
         options,
-        options_path,
+        options_path: options_path.clone(),
+        local_worlds: crate::local_worlds::LocalWorlds::beside_options(&options_path),
+        selected_owned_world: None,
+        integrated_server: None,
+        local_connect_started: false,
+        local_server_start_failed: false,
+        close_after_local_shutdown: false,
+        pending_window_close: false,
+        local_shutdown_waiting_for_clients: false,
         server_ping_worker: crate::renderer::servers::ServerPingWorker::new(),
         pending_connection: None,
         retired_threads: Vec::new(),
@@ -5360,8 +5851,10 @@ pub fn run_windowed(
     if app.hud.menu_page == 2 {
         refresh_all_server_pings(&mut app.hud, &app.server_ping_worker);
     }
-    event_loop.run_app(&mut app).map_err(|e| format!("run_app: {e}"))?;
-    finish_window_run(app.stats, app.fatal_error)
+    let loop_error = event_loop.run_app(&mut app).err().map(|error| format!("run_app: {error}"));
+    let shutdown_error = app.finalize_integrated_server_after_loop();
+    let errors: Vec<String> = app.fatal_error.into_iter().chain(loop_error).chain(shutdown_error).collect();
+    finish_window_run(app.stats, (!errors.is_empty()).then(|| errors.join("; ")))
 }
 
 fn finish_window_run(stats: RunStats, fatal_error: Option<String>) -> Result<RunStats, String> {

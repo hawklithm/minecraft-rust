@@ -1,0 +1,240 @@
+//! The client's own save catalogue. Importing arbitrary Java worlds is separate.
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const MARKER: &str = ".re_minecraft_world.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalGameMode { Survival, Creative }
+
+impl LocalGameMode {
+    pub fn property(self) -> &'static str {
+        match self { Self::Survival => "survival", Self::Creative => "creative" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalDifficulty { Peaceful, Easy, Normal, Hard }
+
+impl LocalDifficulty {
+    pub fn property(self) -> &'static str {
+        match self {
+            Self::Peaceful => "peaceful", Self::Easy => "easy",
+            Self::Normal => "normal", Self::Hard => "hard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldSettings {
+    pub name: String,
+    pub seed: String,
+    pub game_mode: LocalGameMode,
+    pub difficulty: LocalDifficulty,
+    #[serde(default)]
+    pub hardcore: bool,
+    #[serde(default)]
+    pub allow_commands: bool,
+    #[serde(default)]
+    pub difficulty_locked: bool,
+}
+
+impl Default for WorldSettings {
+    fn default() -> Self {
+        Self { name: "New World".into(), seed: String::new(),
+            game_mode: LocalGameMode::Survival, difficulty: LocalDifficulty::Normal,
+            hardcore: false, allow_commands: false, difficulty_locked: false }
+    }
+}
+
+impl WorldSettings {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err("Enter a world name without control characters".into());
+        }
+        if self.name.chars().count() > 128 || self.seed.chars().count() > 128 {
+            return Err("World name and seed must each be at most 128 characters".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorldMarker {
+    format: u32,
+    protocol: u32,
+    data_version: u32,
+    id: String,
+    settings: WorldSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwnedWorld {
+    pub id: String,
+    pub directory: PathBuf,
+    pub settings: WorldSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalWorlds { root: PathBuf }
+
+impl LocalWorlds {
+    pub fn new(root: PathBuf) -> Self { Self { root } }
+
+    pub fn beside_options(options: &Path) -> Self {
+        Self::new(options.parent().unwrap_or_else(|| Path::new(".")).join("saves"))
+    }
+
+    pub fn list(&self) -> Result<Vec<OwnedWorld>, String> {
+        match fs::symlink_metadata(&self.root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("Read saves directory: {error}")),
+            Ok(_) => ordinary_directory(&self.root)?,
+        }
+        let mut worlds = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|e| format!("List saves: {e}"))? {
+            let entry = entry.map_err(|e| format!("Read save entry: {e}"))?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !valid_id(&id) || ordinary_directory(&entry.path()).is_err() { continue; }
+            if !entry.path().join(MARKER).try_exists().map_err(|e| format!("Read world marker: {e}"))? {
+                continue;
+            }
+            worlds.push(self.open(&id)?);
+        }
+        worlds.sort_by(|a, b| a.settings.name.to_lowercase().cmp(&b.settings.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id)));
+        Ok(worlds)
+    }
+
+    pub fn open(&self, id: &str) -> Result<OwnedWorld, String> {
+        if !valid_id(id) { return Err("Invalid local world identifier".into()); }
+        ordinary_directory(&self.root)?;
+        let directory = self.root.join(id);
+        ordinary_directory(&directory)?;
+        let marker_path = directory.join(MARKER);
+        let metadata = fs::symlink_metadata(&marker_path).map_err(|e| format!("Read world marker: {e}"))?;
+        if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() > 16 * 1024 {
+            return Err("Invalid local world marker".into());
+        }
+        let marker: WorldMarker = serde_json::from_slice(
+            &fs::read(&marker_path).map_err(|e| format!("Read world marker: {e}"))?
+        ).map_err(|e| format!("Invalid local world metadata: {e}"))?;
+        if marker.format != 1 || marker.protocol != 777 || marker.data_version != 5023 || marker.id != id {
+            return Err("This save is not an owned Java 26.3 local world".into());
+        }
+        marker.settings.validate()?;
+        Ok(OwnedWorld { id: id.into(), directory, settings: marker.settings })
+    }
+
+    pub fn create(&self, mut settings: WorldSettings) -> Result<OwnedWorld, String> {
+        if settings.hardcore {
+            settings.game_mode = LocalGameMode::Survival;
+            settings.difficulty = LocalDifficulty::Hard;
+            settings.allow_commands = false;
+        }
+        settings.validate()?;
+        fs::create_dir_all(&self.root).map_err(|e| format!("Create saves directory: {e}"))?;
+        ordinary_directory(&self.root)?;
+        let mut random = [0; 16];
+        rand::thread_rng().fill_bytes(&mut random);
+        let id = hex::encode(random);
+        let directory = self.root.join(&id);
+        // A collision returns an error; it never opens or replaces an existing save.
+        fs::create_dir(&directory).map_err(|e| format!("Create world directory: {e}"))?;
+        let marker = WorldMarker { format: 1, protocol: 777, data_version: 5023,
+            id: id.clone(), settings: settings.clone() };
+        let marker_path = directory.join(MARKER);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&marker_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_dir(&directory);
+                return Err(format!("Create world metadata: {error}"));
+            }
+        };
+        let result = (|| {
+            let bytes = serde_json::to_vec_pretty(&marker).map_err(|e| format!("Encode world metadata: {e}"))?;
+            file.write_all(&bytes).and_then(|_| file.sync_all())
+                .map_err(|e| format!("Save world metadata: {e}"))
+        })();
+        drop(file);
+        if let Err(error) = result {
+            // Only these freshly created paths belong to this attempt. Never recurse.
+            let _ = fs::remove_file(&marker_path);
+            let _ = fs::remove_dir(&directory);
+            return Err(error);
+        }
+        Ok(OwnedWorld { id, directory, settings })
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn ordinary_directory(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("Read save directory: {e}"))?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err("Save directories must be ordinary directories".into());
+    }
+    Ok(())
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))] { metadata.file_type().is_symlink() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_worlds_preserve_settings_and_ignore_unowned_saves() {
+        let mut random = [0; 16];
+        rand::thread_rng().fill_bytes(&mut random);
+        let root = std::env::temp_dir().join(format!("mc_owned_worlds_{}", hex::encode(random)));
+        let repository = LocalWorlds::new(root.clone());
+        assert!(repository.list().unwrap().is_empty());
+        let settings = WorldSettings { name: "本地世界 / ..".into(), seed: "-9223372036854775808".into(),
+            game_mode: LocalGameMode::Creative, difficulty: LocalDifficulty::Hard,
+            allow_commands: true, ..WorldSettings::default() };
+        let world = repository.create(settings.clone()).unwrap();
+        assert_eq!(world.directory.parent(), Some(root.as_path()));
+        assert_eq!(repository.open(&world.id).unwrap().settings, settings);
+        fs::write(world.directory.join("level.dat"), b"do not overwrite").unwrap();
+        let second = repository.create(settings.clone()).unwrap();
+        assert_ne!(world.id, second.id);
+        assert_eq!(fs::read(world.directory.join("level.dat")).unwrap(), b"do not overwrite");
+        let alien = root.join("0123456789abcdef0123456789abcdef");
+        fs::create_dir(&alien).unwrap();
+        fs::write(alien.join("level.dat"), b"unowned").unwrap();
+        assert!(repository.open("../world").is_err());
+        assert!(repository.open("0123456789abcdef0123456789abcdef").is_err());
+        assert_eq!(repository.list().unwrap().len(), 2);
+        let hardcore = repository.create(WorldSettings {
+            hardcore: true, ..settings.clone()
+        }).unwrap();
+        let hardcore = repository.open(&hardcore.id).unwrap();
+        assert_eq!(hardcore.settings.game_mode, LocalGameMode::Survival);
+        assert_eq!(hardcore.settings.difficulty, LocalDifficulty::Hard);
+        assert!(!hardcore.settings.allow_commands);
+        fs::write(world.directory.join(MARKER), b"{}").unwrap();
+        assert!(repository.open(&world.id).is_err());
+        assert_eq!(fs::read(alien.join("level.dat")).unwrap(), b"unowned");
+        assert!(repository.create(WorldSettings { name: " \n".into(), ..settings }).is_err());
+        // Cleanup is confined to this test's verified unique temp root.
+        let resolved = root.canonicalize().unwrap();
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(resolved.starts_with(&temp) && resolved != temp);
+        fs::remove_dir_all(resolved).unwrap();
+    }
+}

@@ -30,6 +30,7 @@ fn main() {
     let mut render = false;
     let mut play = false;
     let mut menu_first = false;
+    let mut title_first = false;
     let mut frames: Option<u64> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
@@ -39,6 +40,7 @@ fn main() {
             "--render" => render = true,
             "--play" => play = true,
             "--menu" => menu_first = true,
+            "--title" => title_first = true,
             "--frames" => {
                 i += 1;
                 frames = args.get(i).and_then(|v| v.parse().ok());
@@ -50,6 +52,10 @@ fn main() {
             _ => pos.push(args[i].clone()),
         }
         i += 1;
+    }
+    if title_first || (pos.is_empty() && !render && !play) {
+        run_title(frames);
+        return;
     }
     if pos.len() < 3 {
         eprintln!("Usage: mc_client [--render|--play|--menu] [--online] [--frames N] <host> <port> <name>");
@@ -287,6 +293,35 @@ fn run_menu_first(host: &str, port: u16, name: &str, online: bool, frames: Optio
             eprintln!("menu-first client failed: {error}");
             std::process::exit(1);
         }
+    }
+}
+
+fn run_title(frames: Option<u64>) {
+    let session = mc_client::game::GameSession::new(
+        mc_client::world::World::new(),
+        mc_client::physics::Vec3::new(8.5, 88.0, 8.5),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = mc_client::renderer::window::PlayConfig {
+        width: 1024,
+        height: 768,
+        frames,
+        screenshot_path: std::env::var_os("MC_SHOT").map(std::path::PathBuf::from),
+        menu_first: true,
+        initial_server_address: None,
+    };
+    if let Err(error) = mc_client::renderer::window::run_windowed(
+        session,
+        cfg,
+        stop,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        None,
+        "Player".into(),
+        false,
+    ) {
+        eprintln!("title client failed: {error}");
+        std::process::exit(1);
     }
 }
 }

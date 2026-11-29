@@ -416,12 +416,14 @@ fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>,
 
 /// `MENU_ITEMS` shown on the pause menu (selection driven by Up/Down + Enter).
 pub const MENU_ITEMS: [&str; 5] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "STATISTICS", "QUIT GAME"];
+pub const TITLE_MENU_ITEMS: [&str; 4] = ["SINGLEPLAYER", "MULTIPLAYER", "OPTIONS", "QUIT GAME"];
 
 pub fn menu_item_count(page: u8) -> usize {
     match page {
         1 => 9,
         3 => 10,
         2 => 3,
+        5 => TITLE_MENU_ITEMS.len(),
         _ => MENU_ITEMS.len(),
     }
 }
@@ -476,6 +478,14 @@ pub struct HudState {
     pub delete_confirmation: Option<usize>,
     pub server_scroll: usize,
     pub server_feedback: String,
+    pub local_worlds: Vec<LocalWorldRow>,
+    pub local_world_scroll: usize,
+    pub selected_local_world: Option<usize>,
+    pub local_world_feedback: String,
+    pub reload_local_worlds: bool,
+    pub create_world_settings: crate::local_worlds::WorldSettings,
+    pub create_world_request: Option<crate::local_worlds::WorldSettings>,
+    pub start_local_world_request: Option<String>,
     pub fov_degrees: f32,
     pub client_options: super::options::ClientOptions,
     /// Dynamic registry names needed by selector-backed item models.
@@ -494,6 +504,12 @@ pub struct HudState {
     pub mining_fraction: f32,
     /// Authoritative client game tick used by non-interpolated item sprite animations.
     pub animation_tick: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWorldRow {
+    pub id: String,
+    pub name: String,
 }
 
 /// E68: HUD-side snapshot of an open container window.
@@ -773,6 +789,14 @@ impl Default for HudState {
             delete_confirmation: None,
             server_scroll: 0,
             server_feedback: String::new(),
+            local_worlds: Vec::new(),
+            local_world_scroll: 0,
+            selected_local_world: None,
+            local_world_feedback: String::new(),
+            reload_local_worlds: false,
+            create_world_settings: crate::local_worlds::WorldSettings::default(),
+            create_world_request: None,
+            start_local_world_request: None,
             fov_degrees: 70.0,
             client_options: super::options::ClientOptions::default(),
             registry_context: Default::default(),
@@ -1059,10 +1083,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     // Pause menu + options / server list pages.
     if state.paused {
         push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.62], w, h);
-        let wide_panel = state.menu_page == 2;
+        let wide_panel = matches!(state.menu_page, 2 | 6);
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
         let panel_width = if wide_panel { 560.0 } else { 340.0 };
-        let panel_height = if matches!(state.menu_page, 1 | 3) { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
+        let panel_height = if matches!(state.menu_page, 1 | 3 | 7) { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
@@ -1070,6 +1094,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             1 => "OPTIONS",
             2 => "SERVER LIST",
             3 => "CONTROLS",
+            5 => "MINECRAFT",
+            6 => "SINGLEPLAYER",
+            7 => "CREATE NEW WORLD",
             _ => "GAME MENU",
         };
         if state.menu_page == 3 {
@@ -1080,6 +1107,26 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
         }
         let items: Vec<String> = match state.menu_page {
+            5 => TITLE_MENU_ITEMS.iter().map(|item| (*item).into()).collect(),
+            6 => super::screens::local_world_list_widgets(w, h, state.local_worlds.len(), state.local_world_scroll)
+                .into_iter().map(|widget| match widget.id {
+                    0 => "CREATE NEW WORLD".into(),
+                    1 => if state.selected_local_world.is_some() { "PLAY SELECTED WORLD".into() } else { "SELECT A WORLD".into() },
+                    2 => "BACK".into(),
+                    row_id => state.local_worlds.get(row_id.saturating_sub(1000)).map(|world| world.name.clone()).unwrap_or_default(),
+                }).collect(),
+            7 => {
+                let name = state.screen_manager.text_value(0).unwrap_or("");
+                let seed = state.screen_manager.text_value(1).unwrap_or("");
+                vec![
+                    format!("WORLD NAME  {}", if name.is_empty() { "<ENTER NAME>" } else { name }),
+                    format!("SEED  {}", if seed.is_empty() { "<OPTIONAL>" } else { seed }),
+                    format!("GAME MODE  {}  (CLICK TO CHANGE)", state.create_world_settings.game_mode.property().to_uppercase()),
+                    format!("DIFFICULTY  {}  (CLICK TO CHANGE)", state.create_world_settings.difficulty.property().to_uppercase()),
+                    "CREATE WORLD".into(),
+                    "BACK".into(),
+                ]
+            }
             1 => vec![
                 format!("FIELD OF VIEW {:.0}", state.fov_degrees),
                 format!("RENDER DISTANCE {} CHUNKS", state.client_options.render_distance),
@@ -1146,6 +1193,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         };
         let widgets = if state.menu_page == 2 {
             super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll)
+        } else if state.menu_page == 6 {
+            super::screens::local_world_list_widgets(w, h, state.local_worlds.len(), state.local_world_scroll)
+        } else if state.menu_page == 7 {
+            super::screens::create_world_widgets(w, h)
         } else {
             super::screens::pause_menu_widgets_scrolled(w, h, state.menu_page, &state.client_options, state.controls_page)
         };
@@ -1159,7 +1210,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             }
             let text_scale = if wide_panel { 1.5 } else { 2.0 };
             let text_x = if wide_panel { bounds.x + 8.0 } else { panel_x + 20.0 };
-            let shown = if state.menu_page == 3 { fit_text(item, bounds.width - 16.0, text_scale) } else { item.clone() };
+            let shown = if matches!(state.menu_page, 3 | 6 | 7) { fit_text(item, bounds.width - 16.0, text_scale) } else { item.clone() };
             push_text(&mut out, text_x, y, &shown, text_scale, white, w, h);
             if state.menu_page == 1 && matches!(i, 0 | 5 | 6) {
                 let track_left = bounds.x + 204.0;
@@ -1177,14 +1228,20 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             }
         }
         if wide_panel {
-            let status = if state.server_feedback.is_empty() { "SELECT A SERVER OR ENTER DETAILS" } else { &state.server_feedback };
+            let feedback = if state.menu_page == 6 { &state.local_world_feedback } else { &state.server_feedback };
+            let default_status = if state.menu_page == 6 { "SELECT A WORLD OR CREATE ONE" } else { "SELECT A SERVER OR ENTER DETAILS" };
+            let status = if feedback.is_empty() { default_status } else { feedback };
             push_text(&mut out, panel_x + 12.0, panel_y + 442.0, status, 1.5, [0.95, 0.82, 0.55, 0.95], w, h);
             push_text(&mut out, panel_x + 12.0, panel_y + 378.0,
                       "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK", 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
         } else {
+            if state.menu_page == 7 && !state.local_world_feedback.is_empty() {
+                push_text(&mut out, panel_x + 12.0, panel_y + 386.0,
+                    &fit_text(&state.local_world_feedback, panel_width - 24.0, 1.0), 1.0, [0.95, 0.55, 0.45, 0.95], w, h);
+            }
             let help = if state.menu_page == 3 {
                 if state.key_capture.is_some() { "ESC: UNBIND" } else { "ENTER: BIND  ESC: BACK" }
-            } else { "UP DOWN ENTER  ESC BACK" };
+            } else if state.menu_page == 7 { "TYPE IN FIELDS  CLICK TO CHANGE OPTIONS  ESC BACK" } else { "UP DOWN ENTER  ESC BACK" };
             let help_y = if state.menu_page == 3 { panel_y + 392.0 } else if state.menu_page == 1 { panel_y + 384.0 } else { panel_y + 252.0 };
             push_text(&mut out, panel_x + 20.0, help_y,
                       help, if state.menu_page == 3 { 1.0 } else { 1.5 }, [0.75, 0.75, 0.75, 0.9], w, h);
