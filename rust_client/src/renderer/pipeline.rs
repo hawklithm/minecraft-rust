@@ -180,6 +180,80 @@ fn fs(input: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const OUTLINE_VERTEX_SRC: &str = r#"
+struct Camera {
+    camera_block: vec3<i32>,
+    camera_pos: vec4<f32>,
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(2) var<uniform> camera: Camera;
+
+struct VertexIn {
+    @location(0) start: vec3<f32>,
+    @location(1) end: vec3<f32>,
+    @location(2) origin: vec3<i32>,
+    @location(3) corner: u32,
+    @location(4) screen_size: vec2<f32>,
+    @location(5) line_width: f32,
+};
+struct VertexOut { @builtin(position) position: vec4<f32> };
+
+@vertex
+fn vs(input: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    let block_delta = vec3<f32>(input.origin - camera.camera_block) - camera.camera_pos.xyz;
+    let shrink = 1.0 - (1.0 / 256.0);
+    var clip_start = camera.view_proj * vec4<f32>((block_delta + input.start) * shrink, 1.0);
+    var clip_end = camera.view_proj * vec4<f32>((block_delta + input.end) * shrink, 1.0);
+    // Clip in homogeneous coordinates before dividing by w, so a selected
+    // segment crossing the camera near plane cannot produce NaN offsets.
+    let start_near = clip_start.z;
+    let end_near = clip_end.z;
+    if start_near < 0.0 && end_near < 0.0 {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    if start_near < 0.0 {
+        clip_start = mix(clip_start, clip_end, start_near / (start_near - end_near));
+    } else if end_near < 0.0 {
+        clip_end = mix(clip_end, clip_start, end_near / (end_near - start_near));
+    }
+    let epsilon = 0.00001;
+    if clip_start.w < epsilon && clip_end.w < epsilon {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    if clip_start.w < epsilon {
+        clip_start = mix(clip_start, clip_end, (epsilon - clip_start.w) / (clip_end.w - clip_start.w));
+    } else if clip_end.w < epsilon {
+        clip_end = mix(clip_end, clip_start, (epsilon - clip_end.w) / (clip_start.w - clip_end.w));
+    }
+    let ndc_start = clip_start.xy / clip_start.w;
+    let ndc_end = clip_end.xy / clip_end.w;
+    let screen_delta = (ndc_end - ndc_start) * input.screen_size;
+    var direction = vec2<f32>(1.0, 0.0);
+    if length(screen_delta) > 0.00001 {
+        direction = normalize(screen_delta);
+    }
+    var offset = vec2<f32>(-direction.y, direction.x) * input.line_width / input.screen_size;
+    if offset.x < 0.0 {
+        offset = -offset;
+    }
+    let endpoint = select(clip_start, clip_end, input.corner == 1u || input.corner == 2u);
+    let side = select(1.0, -1.0, input.corner == 2u || input.corner == 3u);
+    let expanded_ndc = endpoint.xy / endpoint.w + offset * side;
+    out.position = vec4<f32>(expanded_ndc * endpoint.w, endpoint.z, endpoint.w);
+    return out;
+}
+"#;
+
+const OUTLINE_FRAGMENT_SRC: &str = r#"
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 102.0 / 255.0);
+}
+"#;
+
 /// Compiled SPIR-V shader modules + graphics pipeline for block faces.
 pub struct BlockPipeline {
     pub vertex_module: vk::ShaderModule,
@@ -190,6 +264,211 @@ pub struct BlockPipeline {
     /// 1 sampler, 2 camera UBO). C3-4 needs it to allocate a descriptor set.
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub render_pass: vk::RenderPass,
+}
+
+/// Depth-tested Native-style block selection lines, sharing the block camera UBO layout.
+pub struct OutlinePipeline {
+    pub vertex_module: vk::ShaderModule,
+    pub fragment_module: vk::ShaderModule,
+    pub pipeline: vk::Pipeline,
+    pub pipeline_layout: vk::PipelineLayout,
+}
+
+impl OutlinePipeline {
+    pub fn new(
+        device: &vk::Device,
+        render_pass: vk::RenderPass,
+        width: u32,
+        height: u32,
+        descriptor_set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self, vk::Error> {
+        let vert = compile_wgsl_to_spv(OUTLINE_VERTEX_SRC, naga::ShaderStage::Vertex, "vs")?;
+        let frag = compile_wgsl_to_spv(OUTLINE_FRAGMENT_SRC, naga::ShaderStage::Fragment, "fs")?;
+        let vertex_module = create_shader_module(device, &vert)?;
+        let fragment_module = match create_shader_module(device, &frag) {
+            Ok(module) => module,
+            Err(error) => {
+                unsafe { device.destroy_shader_module(vertex_module, None) };
+                return Err(error);
+            }
+        };
+        let set_layouts = [descriptor_set_layout];
+        let pipeline_layout = match device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo {
+                set_layout_count: 1,
+                set_layouts: set_layouts.as_ptr(),
+                ..Default::default()
+            },
+            None,
+        ) {
+            Ok(layout) => layout,
+            Err(error) => {
+                unsafe {
+                    device.destroy_shader_module(fragment_module, None);
+                    device.destroy_shader_module(vertex_module, None);
+                }
+                return Err(error);
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::Vertex,
+                module: vertex_module,
+                name: b"vs\0".as_ptr().cast(),
+                ..Default::default()
+            },
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::Fragment,
+                module: fragment_module,
+                name: b"fs\0".as_ptr().cast(),
+                ..Default::default()
+            },
+        ];
+        let bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<crate::renderer::selection_outline::OutlineVertex>() as u32,
+            input_rate: vk::VertexInputRate::Vertex,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0, binding: 0, format: vk::Format::R32G32B32Sfloat,
+                offset: 0, ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1, binding: 0, format: vk::Format::R32G32B32Sfloat,
+                offset: 12, ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2, binding: 0, format: vk::Format::R32G32B32Sint,
+                offset: 24, ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 3, binding: 0, format: vk::Format::R32Uint,
+                offset: 36, ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 4, binding: 0, format: vk::Format::R32G32Sfloat,
+                offset: 40, ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 5, binding: 0, format: vk::Format::R32Sfloat,
+                offset: 48, ..Default::default()
+            },
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo {
+            vertex_binding_description_count: bindings.len() as u32,
+            vertex_binding_descriptions: bindings.as_ptr(),
+            vertex_attribute_description_count: attrs.len() as u32,
+            vertex_attribute_descriptions: attrs.as_ptr(),
+            ..Default::default()
+        };
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo {
+            topology: vk::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        };
+        let viewport = vk::Viewport {
+            x: 0.0, y: 0.0, width: width as f32, height: height as f32,
+            min_depth: 0.0, max_depth: 1.0,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        };
+        let viewport_state = vk::PipelineViewportStateCreateInfo {
+            viewport_count: 1, viewports: &viewport,
+            scissor_count: 1, scissors: &scissor,
+            ..Default::default()
+        };
+        let rasterization = vk::PipelineRasterizationStateCreateInfo {
+            depth_clamp_enable: vk::FALSE,
+            rasterizer_discard_enable: vk::FALSE,
+            polygon_mode: vk::PolygonMode::Fill,
+            line_width: 1.0,
+            cull_mode: vk::CullModeFlags::None,
+            front_face: vk::FrontFace::CounterClockwise,
+            ..Default::default()
+        };
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            rasterization_samples: vk::SampleCountFlags::Type1,
+            ..Default::default()
+        };
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo {
+            depth_test_enable: vk::TRUE,
+            depth_write_enable: vk::FALSE,
+            depth_compare_op: vk::CompareOp::LessOrEqual,
+            depth_bounds_test_enable: vk::FALSE,
+            stencil_test_enable: vk::FALSE,
+            ..Default::default()
+        };
+        let blend = vk::PipelineColorBlendAttachmentState {
+            blend_enable: vk::TRUE,
+            src_color_blend_factor: vk::BlendFactor::SrcAlpha,
+            dst_color_blend_factor: vk::BlendFactor::OneMinusSrcAlpha,
+            color_blend_op: vk::BlendOp::Add,
+            src_alpha_blend_factor: vk::BlendFactor::One,
+            dst_alpha_blend_factor: vk::BlendFactor::OneMinusSrcAlpha,
+            alpha_blend_op: vk::BlendOp::Add,
+            color_write_mask: vk::ColorComponentFlags::R | vk::ColorComponentFlags::G
+                | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
+        };
+        let blends = [blend];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo {
+            logic_op: vk::LogicOp::Copy,
+            attachment_count: blends.len() as u32,
+            attachments: blends.as_ptr(),
+            ..Default::default()
+        };
+        let create = vk::GraphicsPipelineCreateInfo {
+            stage_count: stages.len() as u32,
+            stages: stages.as_ptr(),
+            vertex_input_state: &vertex_input,
+            input_assembly_state: &input_assembly,
+            viewport_state: &viewport_state,
+            rasterization_state: &rasterization,
+            multisample_state: &multisample,
+            depth_stencil_state: &depth_stencil,
+            color_blend_state: &color_blend,
+            layout: pipeline_layout,
+            render_pass,
+            subpass: 0,
+            base_pipeline_index: -1,
+            base_pipeline_handle: vk::Pipeline::null(),
+            ..Default::default()
+        };
+        let mut pipelines = [vk::Pipeline::null()];
+        if let Err(error) = device.create_graphics_pipelines(
+            vk::PipelineCache::null(), &[create], None, &mut pipelines,
+        ) {
+            unsafe {
+                device.destroy_pipeline_layout(pipeline_layout, None);
+                device.destroy_shader_module(fragment_module, None);
+                device.destroy_shader_module(vertex_module, None);
+            }
+            return Err(error);
+        }
+        Ok(Self { vertex_module, fragment_module, pipeline: pipelines[0], pipeline_layout })
+    }
+
+    pub fn destroy(&mut self, device: &vk::Device) {
+        unsafe {
+            if self.pipeline != vk::Pipeline::null() {
+                device.destroy_pipeline(self.pipeline, None);
+                self.pipeline = vk::Pipeline::null();
+            }
+            if self.pipeline_layout != vk::PipelineLayout::null() {
+                device.destroy_pipeline_layout(self.pipeline_layout, None);
+                self.pipeline_layout = vk::PipelineLayout::null();
+            }
+            if self.vertex_module != vk::ShaderModule::null() {
+                device.destroy_shader_module(self.vertex_module, None);
+                self.vertex_module = vk::ShaderModule::null();
+            }
+            if self.fragment_module != vk::ShaderModule::null() {
+                device.destroy_shader_module(self.fragment_module, None);
+                self.fragment_module = vk::ShaderModule::null();
+            }
+        }
+    }
 }
 
 impl BlockPipeline {
@@ -612,6 +891,25 @@ mod tests {
         assert_eq!(frag[0], 0x07230203, "fragment SPIR-V magic");
         assert!(vert.len() > 16, "vertex SPIR-V too small");
         assert!(frag.len() > 16, "fragment SPIR-V too small");
+    }
+
+    #[test]
+    fn wgsl_compiles_depth_tested_selection_outline_shaders() {
+        let vert = compile_wgsl_to_spv(OUTLINE_VERTEX_SRC, naga::ShaderStage::Vertex, "vs")
+            .expect("outline vertex WGSL");
+        let frag = compile_wgsl_to_spv(OUTLINE_FRAGMENT_SRC, naga::ShaderStage::Fragment, "fs")
+            .expect("outline fragment WGSL");
+        assert_eq!(vert[0], 0x07230203);
+        assert_eq!(frag[0], 0x07230203);
+        assert!(OUTLINE_FRAGMENT_SRC.contains("102.0 / 255.0"), "Native normal outline alpha is 102/255");
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<crate::renderer::selection_outline::OutlineVertex>(), 52);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, start), 0);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, end), 12);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, origin), 24);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, corner), 36);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, screen_size), 40);
+        assert_eq!(offset_of!(crate::renderer::selection_outline::OutlineVertex, line_width), 48);
     }
 
     /// Device-side probe: create the block pipeline on a real Vulkan device

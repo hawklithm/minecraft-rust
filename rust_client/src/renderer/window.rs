@@ -37,7 +37,7 @@ use crate::renderer::hud::{
     adjust_fov, build_hud_ex, HudPipeline, HudState, HudVertex,
 };
 use crate::renderer::options::{options_path, ClientOptions};
-use crate::renderer::pipeline::BlockPipeline;
+use crate::renderer::pipeline::{BlockPipeline, OutlinePipeline};
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::surface::SurfacePhysicalDevice;
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -174,6 +174,7 @@ struct GpuState {
     block: BlockPipeline,
     /// E124: 流体用的透明管线（alpha 混合、不写深度）。
     block_fluid: BlockPipeline,
+    outline: OutlinePipeline,
     hud: HudPipeline,
     _font_image: super::font_gpu::FontImage,
     _item_image: super::font_gpu::FontImage,
@@ -206,6 +207,10 @@ struct GpuState {
     fluid_ibo: vk::Buffer,
     fluid_ibo_mem: vk::DeviceMemory,
     fluid_index_count: usize,
+    outline_vbo: vk::Buffer,
+    outline_vbo_mem: vk::DeviceMemory,
+    outline_vbo_capacity: u64,
+    outline_vertex_count: usize,
     // HUD buffers
     hud_vbo: vk::Buffer,
     hud_vbo_mem: vk::DeviceMemory,
@@ -260,6 +265,7 @@ impl GpuState {
         }
         self.framebuffers.clear();
         unsafe {
+            self.outline.destroy(&self.ctx.device);
             self.ctx.device.destroy_pipeline(self.block.pipeline, None);
             self.ctx
                 .device
@@ -327,6 +333,14 @@ impl GpuState {
             self.swapchain.extent.height,
         )
         .map_err(|e| format!("recreate block pipeline: {e:?}"))?;
+        self.outline = OutlinePipeline::new(
+            &self.ctx.device,
+            self.render_pass,
+            self.swapchain.extent.width,
+            self.swapchain.extent.height,
+            self.block.descriptor_set_layout,
+        )
+        .map_err(|e| format!("recreate outline pipeline: {e:?}"))?;
         self.hud = HudPipeline::new(
             &self.ctx.device,
             self.render_pass,
@@ -485,20 +499,57 @@ impl GpuState {
         Ok(())
     }
 
+    fn upload_outline(&mut self, vertices: &[crate::renderer::selection_outline::OutlineVertex]) -> Result<(), String> {
+        self.outline_vertex_count = vertices.len();
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let byte_len = vertices.len().checked_mul(std::mem::size_of_val(&vertices[0]))
+            .ok_or_else(|| "selection outline vertex buffer size overflow".to_string())?;
+        let needed = byte_len as u64;
+        if needed > self.outline_vbo_capacity {
+            let capacity = needed.checked_next_power_of_two()
+                .ok_or_else(|| "selection outline vertex buffer capacity overflow".to_string())?;
+            let host = vk::MemoryPropertyFlags::HostVisible | vk::MemoryPropertyFlags::HostCoherent;
+            let (buffer, memory) = make_buffer(
+                &self.ctx.device,
+                &self.ctx.physical_device,
+                capacity,
+                vk::BufferUsageFlags::VertexBuffer,
+                host,
+            )?;
+            unsafe {
+                if self.outline_vbo != vk::Buffer::null() {
+                    self.ctx.device.destroy_buffer(self.outline_vbo, None);
+                    self.ctx.device.free_memory(self.outline_vbo_mem, None);
+                }
+            }
+            self.outline_vbo = buffer;
+            self.outline_vbo_mem = memory;
+            self.outline_vbo_capacity = capacity;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), byte_len)
+        };
+        upload_host(&self.ctx.device, self.outline_vbo_mem, bytes)
+    }
+
     /// Record + submit + present one frame. `cam` is the session camera.
     fn render_frame(
         &mut self,
         session: &GameSession,
+        outline_vertices: &[crate::renderer::selection_outline::OutlineVertex],
         capture_requested: bool,
         partial_tick: f32,
     ) -> Result<(bool, Option<image::RgbaImage>, Option<String>), String> {
-        let device = &self.ctx.device;
         let dbg = std::env::var("MC_C4_DEBUG").is_ok();
         if dbg {
             eprintln!("[c4debug] render: waiting fence");
         }
         // wait for the previous frame (single slot)
-        vk_res(device.wait_for_fences(&[self.fence], true, u64::MAX), "wait fence")?;
+        vk_res(self.ctx.device.wait_for_fences(&[self.fence], true, u64::MAX), "wait fence")?;
+        self.upload_outline(outline_vertices)?;
+        let device = &self.ctx.device;
 
         // acquire
         let acquired = device
@@ -572,6 +623,18 @@ impl GpuState {
             self.cmd.bind_vertex_buffers(0, &[self.fluid_vbo], &[0]);
             self.cmd.bind_index_buffer(self.fluid_ibo, 0, vk::IndexType::Uint32);
             self.cmd.draw_indexed(self.fluid_index_count as u32, 1, 0, 0, 0);
+        }
+        if self.outline_vertex_count > 0 {
+            self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.outline.pipeline);
+            self.cmd.bind_descriptor_sets(
+                vk::PipelineBindPoint::Graphics,
+                self.outline.pipeline_layout,
+                0,
+                &[self.desc_set],
+                &[],
+            );
+            self.cmd.bind_vertex_buffers(0, &[self.outline_vbo], &[0]);
+            self.cmd.draw(self.outline_vertex_count as u32, 1, 0, 0);
         }
         if self.hud_index_count > 0 {
             self.cmd.bind_pipeline(vk::PipelineBindPoint::Graphics, self.hud.pipeline);
@@ -971,6 +1034,54 @@ fn session_camera(session: &GameSession, fov_degrees: f32, partial_tick: f32) ->
         near: 0.05,
         far: 512.0,
     }
+}
+
+fn selection_outline_vertices(
+    session: &GameSession,
+    playing: bool,
+    hud_visible: bool,
+    screen_open: bool,
+    screen_size: [u32; 2],
+) -> Vec<crate::renderer::selection_outline::OutlineVertex> {
+    let mode = session.player_mode.lock().ok().and_then(|mode| mode.game_mode);
+    let hit = pick_block_for_session(session, 4.5);
+    if !crate::renderer::selection_outline::should_display(
+        mode, hit, playing, hud_visible, screen_open,
+    ) {
+        return Vec::new();
+    }
+    let crate::renderer::picking::PickResult::Exact(hit) = hit else {
+        return Vec::new();
+    };
+    let Ok(cache) = crate::renderer::picking::PickCache::embedded() else {
+        return Vec::new();
+    };
+    let Ok(world) = session.world.lock() else {
+        return Vec::new();
+    };
+    let Some(state_id) = world.block(hit.block[0], hit.block[1], hit.block[2]) else {
+        return Vec::new();
+    };
+    let Some(shape) = cache.outline_shape(state_id) else {
+        return Vec::new();
+    };
+    crate::renderer::selection_outline::vertices(shape, hit.block, screen_size).unwrap_or_default()
+}
+
+fn pick_block_for_session(
+    session: &GameSession,
+    max_dist: f64,
+) -> crate::renderer::picking::PickResult {
+    let dir = session.view_dir().map(f64::from);
+    let from = [session.player.position.x, session.player.position.y + 1.62, session.player.position.z];
+    let to = [from[0] + dir[0] * max_dist, from[1] + dir[1] * max_dist, from[2] + dir[2] * max_dist];
+    let Ok(world) = session.world.lock() else {
+        return crate::renderer::picking::PickResult::Miss;
+    };
+    let Ok(cache) = crate::renderer::picking::PickCache::embedded() else {
+        return crate::renderer::picking::PickResult::Miss;
+    };
+    crate::renderer::picking::pick(cache, from, to, |x, y, z| world.block(x, y, z))
 }
 
 /// Activate the currently selected pause-menu row. Returns true when the
@@ -2379,15 +2490,7 @@ impl PlayApp {
 
     /// Native OUTLINE pick, retaining the world-space point until packet encoding.
     fn pick_block(&self, max_dist: f64) -> crate::renderer::picking::PickResult {
-        let dir = self.session.view_dir().map(f64::from);
-        let from = [self.session.player.position.x, self.session.player.position.y + 1.62, self.session.player.position.z];
-        let to = [from[0] + dir[0]*max_dist, from[1] + dir[1]*max_dist, from[2] + dir[2]*max_dist];
-        let Ok(world) = self.session.world.lock() else { return crate::renderer::picking::PickResult::Miss; };
-        let Ok(cache) = crate::renderer::picking::PickCache::embedded() else {
-            // The cache is validated at window initialization; reaching this branch means poisoned state.
-            return crate::renderer::picking::PickResult::Miss;
-        };
-        crate::renderer::picking::pick(cache, from, to, |x,y,z| world.block(x,y,z))
+        pick_block_for_session(&self.session, max_dist)
     }
 
     /// The old sampler is retained only for explicitly approximate cache rows.
@@ -3137,6 +3240,14 @@ impl PlayApp {
             swapchain.extent.height,
         )
         .map_err(|e| format!("fluid pipeline: {e:?}"))?;
+        let outline = OutlinePipeline::new(
+            &ctx.device,
+            render_pass,
+            swapchain.extent.width,
+            swapchain.extent.height,
+            block.descriptor_set_layout,
+        )
+        .map_err(|e| format!("outline pipeline: {e:?}"))?;
         let hud = HudPipeline::new(&ctx.device, render_pass, swapchain.extent.width,
             swapchain.extent.height,block.descriptor_set_layout)
             .map_err(|e| format!("hud pipeline: {e:?}"))?;
@@ -3461,6 +3572,7 @@ impl PlayApp {
             render_pass,
             block,
             block_fluid,
+            outline,
             hud,
             _font_image: font_image,
             _item_image:item_image,
@@ -3490,6 +3602,10 @@ impl PlayApp {
             fluid_ibo,
             fluid_ibo_mem,
             fluid_index_count: 0,
+            outline_vbo: vk::Buffer::null(),
+            outline_vbo_mem: vk::DeviceMemory::null(),
+            outline_vbo_capacity: 0,
+            outline_vertex_count: 0,
             hud_vbo,
             hud_vbo_mem,
             hud_ibo,
@@ -4505,6 +4621,16 @@ impl ApplicationHandler for PlayApp {
             self.tick_accum_ms -= TICK_MS as f64;
         }
         let partial_tick = (self.tick_accum_ms / TICK_MS as f64) as f32;
+        let outline_vertices = selection_outline_vertices(
+            &self.session,
+            self.app_state == crate::renderer::session_state::ApplicationState::Playing,
+            true,
+            self.hud.paused
+                || self.hud.chat_open
+                || self.hud.window.is_some()
+                || self.hud.creative.open,
+            [ws.swapchain.extent.width, ws.swapchain.extent.height],
+        );
 
         // remesh when the world changed or the camera crossed a chunk border
         let camera = session_camera(&self.session, self.hud.fov_degrees, partial_tick);
@@ -4603,7 +4729,12 @@ impl ApplicationHandler for PlayApp {
         }
 
         let capture_requested = !self.pending_screenshots.is_empty();
-        let (presented, capture, capture_error) = match ws.render_frame(&self.session, capture_requested, partial_tick) {
+        let (presented, capture, capture_error) = match ws.render_frame(
+            &self.session,
+            &outline_vertices,
+            capture_requested,
+            partial_tick,
+        ) {
             Ok(result) => result,
             Err(e) => {
                 let message = format!("frame failed: {e}");
@@ -4777,8 +4908,18 @@ impl ApplicationHandler for PlayApp {
                 }
             }
         }
-        if let Some(ws) = &self.state {
+        if let Some(ws) = self.state.as_mut() {
             let _ = ws.ctx.device.wait_idle();
+            unsafe {
+                if ws.outline_vbo != vk::Buffer::null() {
+                    ws.ctx.device.destroy_buffer(ws.outline_vbo, None);
+                    ws.ctx.device.free_memory(ws.outline_vbo_mem, None);
+                    ws.outline_vbo = vk::Buffer::null();
+                    ws.outline_vbo_mem = vk::DeviceMemory::null();
+                    ws.outline_vbo_capacity = 0;
+                }
+                ws.outline.destroy(&ws.ctx.device);
+            }
             if let Some(reason) = &ws.surface_lost {
                 // The swapchain was torn down before the surface disappeared;
                 // reading it here is a use-after-destroy (observed as SIGSEGV).

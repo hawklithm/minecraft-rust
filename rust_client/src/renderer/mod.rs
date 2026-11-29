@@ -25,3 +25,4 @@ pub mod session_state;
 pub mod window;
 pub mod visual_shapes;
 pub mod picking;
+pub mod selection_outline;

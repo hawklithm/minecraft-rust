@@ -159,6 +159,13 @@ impl PickCache {
         &self.shapes.boxes[range.clone()]
     }
 
+    /// Exact Native OUTLINE geometry for a known block state; unsupported or
+    /// out-of-range states deliberately have no drawable substitute.
+    pub fn outline_shape(&self, state_id: u32) -> Option<&[Aabb]> {
+        let state = self.state(state_id)?;
+        (state.flags & OUTLINE_EXACT != 0).then(|| self.shape(state.outline))
+    }
+
     fn state(&self, id: u32) -> Option<StateShape> {
         self.states.get(id as usize).copied()
     }
