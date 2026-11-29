@@ -8053,29 +8053,47 @@ impl BlockWorld {
         }
         let cx = x >> 4;
         let cz = z >> 4;
-        let chunk = match self.try_get_or_generate(cx, cz) {
-            Ok(chunk) => chunk,
-            Err(_) => return false,
-        };
-        let lx = (x & 15) as usize;
-        let lz = (z & 15) as usize;
-        let yi = (y - MIN_Y) as usize;
-        chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
-        // Register persistent containers at placement, independently of menu
-        // opening. Generated/loaded records and their contents stay intact.
         let persistent_container = match block_name_of(id) {
             "chest" | "trapped_chest" => Some((crate::block_entities::ContainerKind::Chest, "minecraft:chest")),
             "barrel" => Some((crate::block_entities::ContainerKind::Chest, "minecraft:barrel")),
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
-        if let Some((kind, entity_id)) = persistent_container {
-            if !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
-                chunk.block_entities.push(crate::feature_placement::BlockEntity {
-                    x, y, z, id: entity_id.into(), data: crate::nbt::Compound::new(),
-                });
+        {
+            let chunk = match self.try_get_or_generate(cx, cz) {
+                Ok(chunk) => chunk,
+                Err(_) => return false,
+            };
+            let lx = (x & 15) as usize;
+            let lz = (z & 15) as usize;
+            let yi = (y - MIN_Y) as usize;
+            chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
+            // Register persistent containers at placement, independently of menu
+            // opening. Generated/loaded records and their contents stay intact.
+            if let Some((kind, entity_id)) = persistent_container {
+                if !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
+                    chunk.block_entities.push(crate::feature_placement::BlockEntity {
+                        x, y, z, id: entity_id.into(), data: crate::nbt::Compound::new(),
+                    });
+                }
             }
+        }
+        if let Some((kind, _)) = persistent_container {
             self.block_entities.ensure_container(pos, kind);
+        }
+        // 原生 daylight_detector 是 BlockEntity：放置时注册为红线 Source，
+        // 被替换为其它方块时注销，避免陈旧设备继续影响电路。
+        let is_detector = crate::worldgen::block_id("daylight_detector") == Some(id);
+        let needs_source = is_detector && !self.redstone.devices.get(&pos).map_or(false, |d| {
+            d.kind == crate::redstone_runtime::DeviceKind::Source
+        });
+        if needs_source {
+            self.redstone.place_source(pos, 0);
+            for dir in crate::redstone_runtime::UPDATE_ORDER {
+                self.redstone.schedule(crate::redstone_runtime::offset(pos, dir), 1);
+            }
+        } else if !is_detector {
+            self.redstone.remove_source(pos);
         }
         // A block write resets the fluid state: a fluid block becomes a
 // source.
@@ -8427,6 +8445,51 @@ impl BlockWorld {
 
     pub fn player_positions(&self) -> Vec<(f64, f64, f64)> {
         self.players.values().copied().collect()
+    }
+
+    /// 原生 `FireBlock#getStateForPlacement`（`FireBlock.java:92-106`）：
+    /// 目标格必须是空气；方向布尔表示相邻方块可燃。下方稳固时五个方向
+    /// 全 false，否则按 north/east/south/west/up 相邻可燃性设置。
+    pub fn place_fire(&mut self, pos: Pos) -> bool {
+        if self.block(pos) != Some(crate::worldgen::AIR) {
+            return false;
+        }
+        let fire = match crate::worldgen::block_id("fire") {
+            Some(id) => id,
+            None => return false,
+        };
+        let below = (pos.0, pos.1 - 1, pos.2);
+        let below_sturdy = self.block(below)
+            .map_or(false, |id| crate::worldgen::is_solid(id));
+        let flammable = |world: &BlockWorld, p: Pos| -> bool {
+            let Some(id) = world.block(p) else { return false };
+            let name = block_name_of(id);
+            matches!(name, "oak_planks" | "spruce_planks" | "birch_planks" | "jungle_planks"
+                | "acacia_planks" | "dark_oak_planks" | "oak_log" | "spruce_log"
+                | "birch_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
+                | "hay_block" | "wool" | "white_wool" | "tnt")
+        };
+        let props = if below_sturdy {
+            vec![
+                ("age", "0"), ("north", "false"), ("east", "false"),
+                ("south", "false"), ("west", "false"), ("up", "false"),
+            ]
+        } else {
+            let north = flammable(self, (pos.0, pos.1, pos.2 - 1));
+            let east = flammable(self, (pos.0 + 1, pos.1, pos.2));
+            let south = flammable(self, (pos.0, pos.1, pos.2 + 1));
+            let west = flammable(self, (pos.0 - 1, pos.1, pos.2));
+            let up = flammable(self, (pos.0, pos.1 + 1, pos.2));
+            vec![
+                ("age", "0"),
+                ("north", if north { "true" } else { "false" }),
+                ("east", if east { "true" } else { "false" }),
+                ("south", if south { "true" } else { "false" }),
+                ("west", if west { "true" } else { "false" }),
+                ("up", if up { "true" } else { "false" }),
+            ]
+        };
+        self.set_block_with_props(pos, fire, &props)
     }
 
     /// 原生 `BaseFireBlock#onPlace`：用打火石在黑曜石框架内点火时，
@@ -9429,18 +9492,21 @@ impl PlayerInteraction {
             .map(|item| item.name.clone())
             .unwrap_or_default();
         if held_item_name.ends_with("flint_and_steel") {
-            let target = match world.block(hit.pos) {
-                Some(id) if replaceable(id) => hit.pos,
-                _ => add(hit.pos, dir_normal(hit.direction)),
-            };
+            // 原生 `FlintAndSteelItem#useOn`：目标恒为被点击面的邻格，
+            // 而不是 BlockItem 的「可替换则点击格」规则。
+            let target = add(hit.pos, dir_normal(hit.direction));
             let placed = world.try_light_portal(target);
             if !placed.is_empty() {
                 return placed.into_iter()
                     .map(|pos| Effect::BlockUpdate { pos, block_id: world.block(pos).unwrap_or(0) })
                     .collect();
             }
-            // 没有框架则原生放置火焰；当前物品放置路径会把 FIRE 作为
-            // BlockItem 处理（fire 的 block_name 存在），因此继续常规分支。
+            // 没有完整传送门框则放置火焰（BaseFireBlock#onPlace）。
+            if world.place_fire(target) {
+                let fire = crate::worldgen::block_id("fire").unwrap_or(0);
+                return vec![Effect::BlockUpdate { pos: target, block_id: fire }];
+            }
+            return Vec::new();
         }
         let Some(block_name) = crate::items::item_registry()
             .get(held)
@@ -10293,6 +10359,27 @@ mod tests {
         assert!(!reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Water),"the water rule is restored on reopen");
         assert!(reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava),"the lava rule is restored on reopen");
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flint_and_steel_places_fire_with_native_state_properties(){
+        let mut w = BlockWorld::new(4258);
+        w.get_or_generate(0, 0);
+        let fire = crate::worldgen::block_id("fire").unwrap();
+        let pos = (5, 70, 5);
+        // 下方是石头（稳固上表面）：五个方向布尔都应为 false。
+        w.set_block((pos.0, pos.1 - 1, pos.2), STONE);
+        assert!(w.place_fire(pos));
+        assert_eq!(w.block(pos), Some(fire));
+        let state = w.state_at(pos);
+        assert_eq!(crate::state_props::state_value(state, "age"), Some("0"));
+        for dir in ["north", "east", "south", "west", "up"] {
+            assert_eq!(crate::state_props::state_value(state, dir), Some("false"));
+        }
+        // 水源格里不能点火。
+        let water = (7, 70, 7);
+        w.set_block(water, crate::worldgen::WATER);
+        assert!(!w.place_fire(water));
     }
 
     #[test]

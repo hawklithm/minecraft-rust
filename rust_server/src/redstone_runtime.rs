@@ -159,6 +159,18 @@ impl RedstoneRuntime {
         self.devices.insert(pos, d);
     }
 
+    /// 方块被替换/破坏时移除对应的 daylight_detector Source，
+    /// 避免陈旧设备继续参与红线计算。
+    pub fn remove_source(&mut self, pos: Pos) {
+        if self.devices.get(&pos).map_or(false, |d| d.kind == DeviceKind::Source) {
+            self.devices.remove(&pos);
+        }
+        self.scheduled.retain(|_, positions| {
+            positions.retain(|p| *p != pos);
+            !positions.is_empty()
+        });
+    }
+
     pub fn place_repeater(&mut self, pos: Pos, facing: Direction, delay: i32) {
         let mut d = Device::new(DeviceKind::Repeater);
         d.facing = facing;
@@ -285,6 +297,8 @@ impl RedstoneRuntime {
             let clock = &world.clock;
             let sky = clock.effective_sky_light().clamp(0, 15);
             let angle = clock.sun_angle_degrees() * std::f32::consts::PI / 180.0;
+            // Source 设备由 set_block / set_block_with_props 在放置
+            // daylight_detector 时注册、被替换时移除（见 BlockWorld）。
             let detectors: Vec<Pos> = self.devices.iter()
                 .filter(|(_, d)| d.kind == DeviceKind::Source)
                 .map(|(pos, _)| *pos)
@@ -604,6 +618,25 @@ mod tests {
         let out = rt.tick(&mut w);
         assert_eq!(rt.wire_power((1, 64, 0)), 0);
         assert!(!out.signal_changes.is_empty());
+    }
+
+    #[test]
+    fn placing_a_daylight_detector_registers_a_live_source() {
+        let (mut w, _rt) = sim();
+        w.get_or_generate(1, 1);
+        let pos = (20, 64, 20);
+        let detector = crate::worldgen::block_id("daylight_detector").unwrap();
+        assert!(!w.redstone.devices.contains_key(&pos));
+        assert!(w.set_block_with_props(pos, detector, &[("power", "0"), ("inverted", "false")]));
+        // set_block_raw registers the device in the world's own runtime.
+        assert!(w.redstone.devices.get(&pos).map_or(false, |d| d.kind == DeviceKind::Source));
+        w.clock.set_total_ticks(6_000);
+        for _ in 0..20 { w.tick_redstone(); }
+        assert_eq!(w.redstone.devices[&pos].power, 15, "placed detector reads noon power");
+
+        // Replacing the block unregisters the source.
+        w.set_block_raw(pos, crate::worldgen::STONE);
+        assert!(!w.redstone.devices.contains_key(&pos));
     }
 
     #[test]
