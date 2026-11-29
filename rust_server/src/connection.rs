@@ -399,6 +399,10 @@ pub struct GameConnection {
 }
 
 impl GameConnection {
+    pub(crate) fn peer_addr(&self) -> Result<std::net::SocketAddr, std::io::Error> {
+        self.stream.peer_addr()
+    }
+
     pub fn new(stream: TcpStream, rate_limit: u32) -> Self {
         Self {
             stream,
@@ -1010,11 +1014,10 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     if state.online_mode() {
         // encryption handshake: ClientboundHelloPacket id 0x01
         let challenge = crypt::random_int32_le();
-        let mut body = Vec::new();
-        p::write_string(&mut body, "");
-        p::write_byte_array(&mut body, &crypt::public_key_der(&state.rsa_public));
-        body.extend_from_slice(&challenge);
-        body.push(1); // shouldAuthenticate=true
+        let public_key = crypt::public_key_der(&state.rsa_public);
+        let body = component_core::login_crypto::encode_hello(&component_core::login_crypto::Hello {
+            server_id: "", public_key: &public_key, challenge: &challenge, should_authenticate: true,
+        }).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encryption hello: {error:?}")))?;
         conn.write_packet_plain(1, &body).await?;
 
         // ServerboundKeyPacket id 0x01
@@ -1025,66 +1028,40 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
         if packet.0 != 1 {
             return Ok(());
         }
-        let mut off2 = 0usize;
-        let _server_id = p::read_string(&packet.1, &mut off2);
-        let rsa_key = p::read_byte_array(&packet.1, &mut off2);
-        let encrypted_challenge = p::read_byte_array(&packet.1, &mut off2);
-        if encrypted_challenge.len() != 28 {
-            return Ok(());
-        }
-        let shared = match crypt::rsa_decrypt(&state.rsa_private, &rsa_key) {
+        let shared = match crypt::login_shared_secret(&state.rsa_private, &packet.1, &challenge) {
             Some(k) => k,
             None => return Ok(()),
         };
-        let shared: [u8; 16] = shared[..16].try_into().unwrap();
-        let mut plain = encrypted_challenge.clone();
-        Cfb8::new_decryptor(&shared).process(&mut plain);
-        let challenge4: [u8; 4] = plain[4..8].try_into().unwrap();
-        if challenge4 != challenge {
-            return Ok(());
-        }
         // switch the connection to encrypted mode (keystream-aligned ciphers)
         let enc = Cfb8::new_encryptor(&shared);
         let dec = Cfb8::new_decryptor(&shared);
         conn.enc = Some(enc);
         conn.dec = Some(dec);
-        // Mojang session check (ServerLoginPacketListenerImpl.handleKey):
-        // digest = hex(SHA1(random4||challenge4||varint(0)||rsaKey))
-        let random4: [u8; 4] = plain[0..4].try_into().unwrap();
-        let digest_hex = crypt::hasJoined_digest(random4, challenge, &rsa_key);
+        let digest_hex = crypt::session_digest("", &shared, &public_key);
         let ip = if state
             .properties
             .get("prevent-proxy-connections")
             .map(|v| v == "true")
             .unwrap_or(false)
         {
-            Some("")
+            Some(conn.peer_addr()?.ip().to_string())
         } else {
             None
         };
-        let verified = match crate::mojang_session::session_check(&name, &digest_hex, ip).await {
-            Ok(p) => Some(p),
+        let verified = match crate::mojang_session::session_check(&name, &digest_hex, ip.as_deref()).await {
+            Ok(p) => p,
             Err(crate::mojang_session::SessionError::Unverified) => {
                 eprintln!("Username '{}' tried to join with an invalid session", name);
                 disconnect_encrypted(conn, "multiplayer.disconnect.unverified_username").await?;
                 return Ok(());
             }
             Err(crate::mojang_session::SessionError::Unavailable) => {
-                if std::env::var("MC_SESSION_OFFLINE_FALLBACK").is_ok() {
-                    eprintln!("Auth servers unavailable; falling back to offline UUID (test mode)");
-                    None
-                } else {
-                    eprintln!("Couldn't verify username because servers are unavailable");
-                    disconnect_encrypted(conn, "multiplayer.disconnect.authservers_down").await?;
-                    return Ok(());
-                }
+                eprintln!("Couldn't verify username because servers are unavailable");
+                disconnect_encrypted(conn, "multiplayer.disconnect.authservers_down").await?;
+                return Ok(());
             }
         };
-        // Use the verified Mojang UUID when available, else the offline UUID.
-        profile_uuid = match &verified {
-            Some(p) => parse_uuid(&p.uuid).unwrap_or_else(|| crypt::offline_player_uuid(&name)),
-            None => crypt::offline_player_uuid(&name),
-        };
+        profile_uuid = verified.uuid;
         if !pre_login_admission(conn, &state, profile_uuid).await? {
             return Ok(());
         }
@@ -5547,26 +5524,12 @@ async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, s
 }
 
 
-/// Parse a 36-char "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" UUID into 16 bytes.
-fn parse_uuid(s: &str) -> Option<[u8; 16]> {
-    let hex = s.replace('-', "");
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 /// Send an encrypted login-disconnect (id 0x00) with a translatable reason key.
 async fn disconnect_encrypted(
     conn: &mut GameConnection,
     reason: &str,
 ) -> Result<(), std::io::Error> {
-    let mut body = Vec::new();
-    p::write_string(&mut body, reason);
+    let body = crate::game_packets_extra::encode_translatable_disconnect(reason);
     conn.write_packet_plain(0, &body).await
 }
 
@@ -8619,7 +8582,7 @@ mod r07_chunk_generation_tests {
     use std::sync::Mutex;
 
     fn isolated_state() -> Arc<ServerState> {
-        let (rsa_public, rsa_private) = crate::crypt::generate_rsa512();
+        let (rsa_public, rsa_private) = crate::crypt::generate_key_pair();
         let mut world = crate::block_interaction::BlockWorld::new(42);
         world.players.insert(1, (8.5, 64.0, 8.5));
         let registry_snapshot=Arc::new(crate::registry_snapshot::RegistrySnapshot::legacy_fixture());

@@ -13,6 +13,7 @@
 //!  - `mock_server`: a 26.3 mock server that verifies the client byte-for-byte.
 
 pub mod cfb8;
+mod session_auth;
 pub mod client;
 pub mod chat;
 pub mod game;

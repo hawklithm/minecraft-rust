@@ -97,7 +97,7 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(properties: BTreeMap<String, String>) -> Arc<Self> {
-        let (pub_key, priv_key) = crypt::generate_rsa512();
+        let (pub_key, priv_key) = crypt::generate_key_pair();
         let max_players = properties
             .get("max-players")
             .and_then(|v| v.parse().ok())

@@ -3,7 +3,7 @@
 //! speaks the same 26.3 line format as rust_server so it can connect to the
 //! real server and receive world data.
 //!
-//! Stages: TCP connect → handshake (protocol 777, intention 1) →
+//! Stages: TCP connect → handshake (protocol 777, intention 2) →
 //! login hello (name) → [encryption: hello/key] → compression → finished →
 //! login acknowledged → configuration (brand/features/known-packs/registry) →
 //! finish_configuration (serverbound id 3) → game phase: login(CB 50) +
@@ -11,11 +11,9 @@
 //! (CB 12 start / CB 46 level_chunk / CB 11 finished) → entity sync (CB 1 add /
 //! CB 54 move_pos / CB 128 teleport).  Ids: `crate::packet_ids` (E90).
 //!
-//! Encryption mirrors rust_server `crypt.rs` + `connection.rs` login_stage:
-//! the server's ClientboundHelloPacket carries `serverId ""` + `publicKey DER`
-//! + `challenge` (little-endian int32) + `shouldAuthenticate`; the client's
-//! ServerboundKeyPacket carries `serverId` + `RSA-encrypted 16B key` +
-//! `AES/CFB8(random4 || challenge4 || SHA-1 digest 20)` (28 bytes total).
+//! Encryption uses Native byte-array challenge/PKCS1 response codecs. Account
+//! authentication joins the discovered session service before sending the key;
+//! persistent AES-CFB8 starts after the unencrypted key response.
 
 use crate::cfb8::Cfb8;
 use crate::packet_ids::*;
@@ -38,6 +36,7 @@ pub struct ClientResult {
     pub handshaked: bool,
     pub logged_in: bool,
     pub encrypted: bool,
+    pub login_error: Option<String>,
     pub compression_threshold: Option<i32>,
     pub login_uuid: Option<String>,
     pub login_name: Option<String>,
@@ -541,11 +540,22 @@ pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResul
     r
 }
 
+fn encryption_key_response(hello: &component_core::login_crypto::Hello<'_>, key: &[u8; 16]) -> Option<Vec<u8>> {
+    use rsa::pkcs8::DecodePublicKey;
+    let public = RsaPublicKey::from_public_key_der(hello.public_key).ok()?;
+    let mut random = rand::thread_rng();
+    let secret = public.encrypt(&mut random, Pkcs1v15Encrypt, key).ok()?;
+    let challenge = public.encrypt(&mut random, Pkcs1v15Encrypt, hello.challenge).ok()?;
+    component_core::login_crypto::encode_key(&secret, &challenge).ok()
+}
+
 /// Drive the connection up through the game-phase first batch (login 46/88/66
 /// + chunk batch + entity sync) and **keep the socket open** for C4's live
 /// windowed session (`--play`). `run` is exactly this plus a drop.
 async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<Conn>) {
     let mut r = ClientResult::default();
+    let online_session = if online { crate::session_auth::OnlineSession::from_environment() } else { None };
+    let name = online_session.as_ref().map(|session| session.name.as_str()).unwrap_or(name);
     let stream = match TcpStream::connect((host, port)).await {
         Ok(s) => s,
         Err(_) => return (r, None),
@@ -589,20 +599,19 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     // `[string name][uuid 16B]` —— 少了 UUID，原版会从缺字节处读崩。
     let mut hello = Vec::new();
     p::write_string(&mut hello, name);
-    let offline_uuid = {
-        use sha1::{Digest, Sha1};
-        let mut h = Sha1::new();
+    let profile_uuid = online_session.as_ref().map(|session| session.uuid).unwrap_or_else(|| {
+        let mut h = md5::Md5::new();
         h.update(b"OfflinePlayer:");
         h.update(name.as_bytes());
         let digest = h.finalize();
         let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&digest[..16]);
-        // version 3 (name based, MD5-like layout) + RFC 4122 variant
+        uuid.copy_from_slice(&digest);
+        // Native UUIDUtil.createOfflinePlayerUUID uses version-3 MD5.
         uuid[6] = (uuid[6] & 0x0F) | 0x30;
         uuid[8] = (uuid[8] & 0x3F) | 0x80;
         uuid
-    };
-    hello.extend_from_slice(&offline_uuid);
+    });
+    hello.extend_from_slice(&profile_uuid);
     let _ = conn.send(0, &hello).await;
 
     // Login response loop: hello(id 1) / compression(id 3) / finished(id 2) /
@@ -618,58 +627,31 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
                 break;
             }
             1 => {
-                // ClientboundHelloPacket (26.3): serverId + publicKey DER +
-                // challenge (little-endian int32, 4 bytes) + shouldAuthenticate.
-                if !online {
+                let hello = match component_core::login_crypto::decode_hello(&payload) {
+                    Ok(hello) => hello,
+                    Err(_) => { r.login_error = Some("Invalid server encryption request".into()); break; }
+                };
+                let mut key = [0u8; 16];
+                rand::thread_rng().fill(&mut key);
+                if hello.should_authenticate {
+                    let Some(session) = online_session.as_ref() else {
+                        r.login_error = Some("This server requires an authenticated Minecraft account".into());
+                        break;
+                    };
+                    let digest = crate::session_auth::session_digest(hello.server_id, &key, hello.public_key);
+                    if let Err(message) = session.join(&digest).await {
+                        r.login_error = Some(message.into());
+                        break;
+                    }
+                }
+                let Some(response) = encryption_key_response(&hello, &key) else {
+                    r.login_error = Some("Invalid server encryption key".into());
+                    break;
+                };
+                if conn.send(1, &response).await.is_err() {
+                    r.login_error = Some("Could not send encryption response".into());
                     break;
                 }
-                let mut off = 0usize;
-                let _server_id = p::read_string(&payload, &mut off);
-                let pubkey_der = p::read_byte_array(&payload, &mut off);
-                if payload.len() < off + 4 {
-                    break;
-                }
-                let challenge: [u8; 4] = payload[off..off + 4].try_into().unwrap();
-                let key = {
-                    let mut k = [0u8; 16];
-                    rand::thread_rng().fill(&mut k[..]);
-                    k
-                };
-                use std::convert::TryFrom;
-                let pub_key = match pkcs8::spki::SubjectPublicKeyInfo::try_from(pubkey_der.as_slice())
-                    .and_then(|spki| RsaPublicKey::try_from(spki))
-                {
-                    Ok(k) => k,
-                    Err(_) => break,
-                };
-                let enc_key = match pub_key.encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, &key) {
-                    Ok(k) => k,
-                    Err(_) => break,
-                };
-                // AES/CFB8(random4 || challenge4 || SHA1 20) = 28 bytes.
-                let random4 = {
-                    let mut v = [0u8; 4];
-                    rand::thread_rng().fill(&mut v[..]);
-                    v
-                };
-                let mut digest_input = Vec::with_capacity(4 + 4 + 1 + enc_key.len());
-                digest_input.extend_from_slice(&random4);
-                digest_input.extend_from_slice(&challenge);
-                digest_input.push(0u8); // varint(0) serverId
-                digest_input.extend_from_slice(&enc_key);
-                let digest = Sha1::digest(&digest_input);
-                let mut plain = Vec::with_capacity(28);
-                plain.extend_from_slice(&random4);
-                plain.extend_from_slice(&challenge);
-                plain.extend_from_slice(&digest);
-                let mut enc_plain = plain.clone();
-                Cfb8::new_encryptor(&key).process(&mut enc_plain);
-                // ServerboundKeyPacket (id 1): serverId + rsaKey + encryptedChallenge.
-                let mut resp = Vec::new();
-                p::write_string(&mut resp, "");
-                p::write_byte_array(&mut resp, &enc_key);
-                p::write_byte_array(&mut resp, &enc_plain);
-                let _ = conn.send(1, &resp).await;
                 conn.enc_in = Some(Cfb8::new_decryptor(&key));
                 conn.enc_out = Some(Cfb8::new_encryptor(&key));
                 r.encrypted = true;
@@ -1419,19 +1401,18 @@ mod tests {
     }
 
     #[test]
-    fn encryption_challenge_is_little_endian_int32() {
-        // 26.3 challenge is little-endian int32 (4 bytes); cfb8 over the 28-byte
-        // random4||challenge4||sha1 must round-trip with the shared key.
-        let key = [0xABu8; 16];
-        let mut plain = vec![0u8; 28];
-        for i in 0..28 {
-            plain[i] = i as u8;
-        }
-        let mut ct = plain.clone();
-        Cfb8::new_encryptor(&key).process(&mut ct);
-        assert_eq!(ct.len(), 28);
-        Cfb8::new_decryptor(&key).process(&mut ct);
-        assert_eq!(ct, plain);
+    fn encryption_response_uses_native_rsa_challenge_packet() {
+        use rsa::pkcs8::DecodePrivateKey;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../component_core/data/login_crypto_26_3.json")).unwrap();
+        let bytes = |name: &str| hex::decode(fixture[name].as_str().unwrap()).unwrap();
+        let wire = bytes("clientbound_hello");
+        let hello = component_core::login_crypto::decode_hello(&wire).unwrap();
+        let key: [u8; 16] = bytes("shared_secret").try_into().unwrap();
+        let response = encryption_key_response(&hello, &key).unwrap();
+        let (secret, challenge) = component_core::login_crypto::decode_key(&response).unwrap();
+        let private = rsa::RsaPrivateKey::from_pkcs8_der(&bytes("synthetic_private_pkcs8")).unwrap();
+        assert_eq!(private.decrypt(Pkcs1v15Encrypt, secret).unwrap(), key);
+        assert_eq!(private.decrypt(Pkcs1v15Encrypt, challenge).unwrap(), hello.challenge);
     }
 
     #[test]

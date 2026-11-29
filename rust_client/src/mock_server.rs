@@ -1,14 +1,5 @@
-//! Minecraft 26.3 (protocol 777) mock server — byte-level verification of the
-//! Rust client's 26.3 protocol surface (A1 decision, CLIENT_SERVER_TASKLIST.md
-//! §1). It independently re-derives what a correct client must send (RSA-decrypt
-//! the shared key, AES-CFB8-decrypt the 28-byte encrypted challenge and check it
-//! equals its own little-endian int32 challenge, verify the login name, then
-//! read the configuration + game-phase serverbound packets) and reports
-//! PASS/FAIL per stage.
-//!
-//! It mirrors rust_server's write/read paths (protocol.rs + connection.rs
-//! login_stage + configuration_stage + send_chunk_batch), so a 26.3 client can
-//! connect and be verified byte-for-byte.
+//! Controlled local protocol mock. Encryption uses Native hello/key codecs;
+//! remaining legacy game-packet IDs are not proof of Java26.3 behavior parity.
 //!
 //! Usage: mc_mock_server <port> [--online]
 
@@ -153,7 +144,7 @@ async fn serve(port: u16, online: bool) {
     println!("mock 26.3 server listening on 127.0.0.1:{} (online={})", port, online);
 
     let mut rng = rand::thread_rng();
-    let private = RsaPrivateKey::new(&mut rng, 512).unwrap();
+    let private = RsaPrivateKey::new(&mut rng, 1024).unwrap();
     let public = rsa::RsaPublicKey::from(&private);
     use pkcs8::spki::EncodePublicKey;
     let public_der = public.to_public_key_der().unwrap().as_ref().to_vec();
@@ -197,29 +188,22 @@ async fn serve(port: u16, online: bool) {
     println!("  (client name = {})", name);
 
     if online {
-        // --- encryption hello (id 1): serverId + publicKey DER + challenge(int32 LE) + shouldAuthenticate
+        // Controlled local encryption requests do not claim account authentication.
         let challenge: [u8; 4] = rng.gen::<i32>().to_le_bytes();
-        let mut hello = Vec::new();
-        p::write_string(&mut hello, "");
-        p::write_byte_array(&mut hello, &public_der);
-        hello.extend_from_slice(&challenge);
-        hello.push(1); // shouldAuthenticate
+        let hello = component_core::login_crypto::encode_hello(&component_core::login_crypto::Hello {
+            server_id: "", public_key: &public_der, challenge: &challenge, should_authenticate: false,
+        }).unwrap();
         write_frame(&mut stream, &mut enc_out, compressed, threshold, 1, &hello).await;
 
-        // --- key (id 1): serverId + rsaKey + encryptedChallenge(28B)
+        // Native key response contains two RSA-encrypted byte arrays.
         let (id, payload) = read_frame(&mut stream, &mut None, compressed, threshold).await.unwrap();
         check!("encresp.id==1", id == 1);
-        let mut off2 = 0usize;
-        let _server_id = p::read_string(&payload, &mut off2);
-        let rsa_key = p::read_byte_array(&payload, &mut off2);
-        let enc_challenge = p::read_byte_array(&payload, &mut off2);
-        check!("encresp.encrypted-challenge-28B", enc_challenge.len() == 28);
-        let shared = private.decrypt(Pkcs1v15Encrypt, &rsa_key).unwrap();
+        let (rsa_key, enc_challenge) = component_core::login_crypto::decode_key(&payload).unwrap();
+        let shared = private.decrypt(Pkcs1v15Encrypt, rsa_key).unwrap();
         check!("encresp.shared-key-16B", shared.len() == 16);
         let shared: [u8; 16] = shared[..16].try_into().unwrap();
-        let mut dec_challenge = enc_challenge.clone();
-        Cfb8::new_decryptor(&shared).process(&mut dec_challenge);
-        check!("encresp.challenge-matches-LE", dec_challenge[4..8] == challenge);
+        let dec_challenge = private.decrypt(Pkcs1v15Encrypt, enc_challenge).unwrap();
+        check!("encresp.challenge-matches", dec_challenge == challenge);
         enc_in = Some(Cfb8::new_decryptor(&shared));
         enc_out = Some(Cfb8::new_encryptor(&shared));
     }

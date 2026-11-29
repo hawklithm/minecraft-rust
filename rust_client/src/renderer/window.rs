@@ -1893,7 +1893,9 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
                 result = tokio::time::timeout(Duration::from_secs(15), LiveClient::connect(&host, port, &name, online)) => match result {
                     Err(_) => Err("connection timed out after 15 seconds".to_owned()),
                     Ok((client_result, Some(live))) if client_result.finish_configuration => Ok((client_result, live)),
-                    Ok((_, _)) => Err("server closed before entering the game".to_owned()),
+                    Ok((client_result, _)) => Err(client_result.login_error
+                        .or(client_result.configuration_error)
+                        .unwrap_or_else(|| "server closed before entering the game".to_owned())),
                 }
             }
         });

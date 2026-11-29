@@ -6,10 +6,10 @@
 //!    directly on an AES block cipher rather than a consuming stream-cipher API.
 //!  - Offline UUID = MD5("OfflinePlayer:" + name) with version-3 / IETF variant
 //!    bits set (UUIDUtil.java L105-112).
-//!  - RSA-512 key pair; SPKI DER for the ClientboundHelloPacket
+//!  - RSA-1024 key pair; SPKI DER for the ClientboundHelloPacket
 //!    (`keyPair.getPublic().getEncoded()`).
-//!  - hasJoined digest = hex(SHA1(random4 || challenge4 || varint(0) || rsaKey)),
-//!    leading zeros stripped (ServerLoginPacketListenerImpl.handleKey L185).
+//!  - Session digest is Java's signed BigInteger hex of SHA1(server ID in
+//!    ISO-8859-1 || shared secret || public-key SPKI).
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -49,7 +49,7 @@ impl Cfb8 {
             *b = original ^ block[0];
             // F = (F << 8) | ciphertext_byte
             let ct = if self.encrypting { *b } else { original };
-            self.iv.copy_within(0..15, 1);
+            self.iv.copy_within(1..16, 0);
             self.iv[15] = ct;
         }
     }
@@ -70,10 +70,10 @@ pub fn aes_cfb8_decrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Generate a fresh RSA-512 key pair (server side, DedicatedServer startup).
-pub fn generate_rsa512() -> (RsaPublicKey, RsaPrivateKey) {
+/// Native Crypt.generateKeyPair (RSA-1024), used at dedicated-server startup.
+pub fn generate_key_pair() -> (RsaPublicKey, RsaPrivateKey) {
     let mut rng = rand::thread_rng();
-    let private = RsaPrivateKey::new(&mut rng, 512).expect("rsa512");
+    let private = RsaPrivateKey::new(&mut rng, 1024).expect("RSA key generation");
     let public = RsaPublicKey::from(&private);
     (public, private)
 }
@@ -104,22 +104,28 @@ pub fn offline_player_uuid(name: &str) -> [u8; 16] {
     bytes
 }
 
-/// The hex hasJoined digest used in the online-mode join URL.
-pub fn hasJoined_digest(random4: [u8; 4], challenge4: [u8; 4], rsa_encrypted_key: &[u8]) -> String {
-    let mut input = vec![0u8; 9 + rsa_encrypted_key.len()];
-    input[0..4].copy_from_slice(&random4);
-    input[4..8].copy_from_slice(&challenge4);
-    input[8] = 0x00; // varint(0) for the empty serverId
-    input[9..].copy_from_slice(rsa_encrypted_key);
+/// Validate the actual ServerboundKeyPacket before enabling stream encryption.
+pub fn login_shared_secret(private: &RsaPrivateKey, payload: &[u8], challenge: &[u8]) -> Option<[u8; 16]> {
+    let (encrypted_key, encrypted_challenge) = component_core::login_crypto::decode_key(payload).ok()?;
+    if private.decrypt(Pkcs1v15Encrypt, encrypted_challenge).ok()?.as_slice() != challenge {
+        return None;
+    }
+    rsa_decrypt(private, encrypted_key)?.try_into().ok()
+}
+
+/// SessionService.joinServer/hasJoinedServer share this signed SHA1 digest.
+pub fn session_digest(server_id: &str, shared: &[u8; 16], public_key: &[u8]) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(&input);
+    // Java's charset encoder substitutes one '?' for each unmappable scalar.
+    hasher.update(server_id.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect::<Vec<_>>());
+    hasher.update(shared);
+    hasher.update(public_key);
     let digest = hasher.finalize();
-    let hex = hex::encode(digest);
-    let trimmed = hex.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0".to_string()
+    let value = rsa::BigUint::from_bytes_be(&digest);
+    if digest[0] & 0x80 != 0 {
+        format!("-{:x}", (rsa::BigUint::from(1u8) << 160usize) - value)
     } else {
-        trimmed.to_string()
+        format!("{value:x}")
     }
 }
 
@@ -143,6 +149,38 @@ pub fn random_session_uuid() -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_login_crypto_vectors_and_key_response() {
+        use rsa::pkcs8::DecodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../component_core/data/login_crypto_26_3.json")).unwrap();
+        let bytes = |name: &str| hex::decode(fixture[name].as_str().unwrap()).unwrap();
+        let key: [u8; 16] = bytes("shared_secret").try_into().unwrap();
+        let plaintext = bytes("plaintext");
+        let ciphertext = bytes("ciphertext");
+        let mut actual = plaintext.clone();
+        let mut enc = Cfb8::new_encryptor(&key);
+        for chunk in actual.chunks_mut(3) { enc.process(chunk); }
+        assert_eq!(actual, ciphertext, "Native Crypt.getCipher AES/CFB8 vector");
+        let mut dec = Cfb8::new_decryptor(&key);
+        for chunk in actual.chunks_mut(1) { dec.process(chunk); }
+        assert_eq!(actual, plaintext);
+        let public_key = bytes("public_spki");
+        for row in fixture["session_hashes"].as_array().unwrap() {
+            assert_eq!(session_digest(row["server_id"].as_str().unwrap(), &key, &public_key), row["signed_hash"].as_str().unwrap());
+        }
+        let private = RsaPrivateKey::from_pkcs8_der(&bytes("synthetic_private_pkcs8")).unwrap();
+        let challenge = bytes("challenge");
+        let response = bytes("serverbound_key");
+        assert_eq!(login_shared_secret(&private, &response, &challenge), Some(key));
+        assert!(login_shared_secret(&private, &response, &[0; 4]).is_none());
+        assert!(login_shared_secret(&private, &response[..response.len() - 1], &challenge).is_none());
+        let hello = component_core::login_crypto::Hello { server_id: "", public_key: &public_key, challenge: &challenge, should_authenticate: true };
+        assert_eq!(component_core::login_crypto::encode_hello(&hello).unwrap(), bytes("clientbound_hello"));
+        let (public, _) = generate_key_pair();
+        assert_eq!(public.n().bits(), fixture["native_rsa_bits"].as_u64().unwrap() as usize);
+    }
 
     #[test]
     fn offline_uuid_version_bits() {

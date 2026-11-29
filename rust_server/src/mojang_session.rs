@@ -1,113 +1,69 @@
-//! Online-mode Mojang session check, replicated from
-//! `ServerLoginPacketListenerImpl.handleKey` (the "User Authenticator" thread that calls
-//! `server.services().sessionService().hasJoinedServer(name, digest, ip)`), backed by the
-//! bundled `authlib` `JoinMinecraftServerRequest` / `HasJoinedMinecraftServerResponse`.
-//!
-//!  - digest = hex(SHA1(random4 || challenge4 || varint(0) || rsaEncryptedKey))
-//!    (already computed in `crypt::hasJoined_digest`).
-//!  - URL = https://sessionserver.mojang.com/session/minecraft/join?username={name}&serverId={digest}
-//!    with `&ip={ip}` appended only when prevent-proxy-connections is on.
-//!  - 200 -> ProfileResult { id (uuid), name, properties }; the profile's UUID replaces the
-//!    offline UUID and login proceeds.
-//!  - 401/403/other -> disconnect "multiplayer.disconnect.unverified_username".
-//!  - network/auth-unavailable error -> "multiplayer.disconnect.authservers_down".
+//! Native authlib10 resolves SESSION/verify from the discovery document.
+const DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
 
-use serde::Deserialize;
+pub struct VerifiedProfile { pub uuid: [u8; 16], pub name: String }
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionError { Unverified, Unavailable }
 
-/// Build the hasJoined URL exactly as authlib does.
-pub fn build_join_url(name: &str, digest: &str, ip: Option<&str>) -> String {
-    let base = format!(
-        "https://sessionserver.mojang.com/session/minecraft/join?username={}&serverId={}",
-        url_encode(name),
-        url_encode(digest)
-    );
-    match ip {
-        Some(ip) if !ip.is_empty() => format!("{}&ip={}", base, url_encode(ip)),
-        _ => base,
+async fn json(mut response: reqwest::Response) -> Result<serde_json::Value, SessionError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| SessionError::Unavailable)? {
+        if bytes.len().saturating_add(chunk.len()) > 1024 * 1024 { return Err(SessionError::Unavailable); }
+        bytes.extend_from_slice(&chunk);
     }
+    serde_json::from_slice(&bytes).map_err(|_| SessionError::Unavailable)
 }
 
-/// Minimal URL-encoding of the query values (authlib uses a URL-encoded query).
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
+fn verification_endpoint(discovery: &serde_json::Value) -> Result<reqwest::Url, SessionError> {
+    if discovery.get("environment").and_then(|v| v.as_str()) == Some("offline") {
+        return Err(SessionError::Unavailable);
     }
-    out
+    let uri = discovery.pointer("/discovery/session/endpoints/verify/uri")
+        .and_then(|v| v.as_str()).ok_or(SessionError::Unavailable)?;
+    let url = reqwest::Url::parse(uri).map_err(|_| SessionError::Unavailable)?;
+    if url.scheme() != "https" || url.host_str().is_none() { return Err(SessionError::Unavailable); }
+    Ok(url)
 }
 
-#[derive(Debug, Deserialize)]
-struct HasJoinedResponse {
-    id: String,
-    name: String,
-    #[serde(default)]
-    properties: Vec<serde_json::Value>,
+fn verified_profile(body: &serde_json::Value, requested_name: &str) -> Result<VerifiedProfile, SessionError> {
+    let uuid = body.get("id").and_then(|v| v.as_str())
+        .and_then(component_core::login_crypto::profile_uuid).ok_or(SessionError::Unverified)?;
+    // Native authlib10 retains the requested name, not a JSON name field.
+    // shortcut: properties are omitted; retain them when implementing profile tracking.
+    Ok(VerifiedProfile { uuid, name: requested_name.into() })
 }
 
-pub struct VerifiedProfile {
-    pub uuid: String,
-    pub name: String,
-}
-
-/// Call the Mojang session endpoint. Returns the verified profile on 200.
-pub async fn session_check(
-    name: &str,
-    digest: &str,
-    ip: Option<&str>,
-) -> Result<VerifiedProfile, SessionError> {
-    let url = build_join_url(name, digest, ip);
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|_| SessionError::Unavailable)?;
-    let status = resp.status();
-    if status.is_success() {
-        let body: HasJoinedResponse = resp.json().await.map_err(|_| SessionError::Unavailable)?;
-        Ok(VerifiedProfile { uuid: body.id, name: body.name })
-    } else if status.as_u16() == 401 || status.as_u16() == 403 {
-        Err(SessionError::Unverified)
-    } else {
-        Err(SessionError::Unavailable)
+pub async fn session_check(name: &str, digest: &str, ip: Option<&str>) -> Result<VerifiedProfile, SessionError> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| SessionError::Unavailable)?;
+    let response = client.get(DISCOVERY).send().await.map_err(|_| SessionError::Unavailable)?;
+    if !response.status().is_success() { return Err(SessionError::Unavailable); }
+    let mut url = verification_endpoint(&json(response).await?)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("username", name).append_pair("serverId", digest);
+        if let Some(ip) = ip { query.append_pair("ip", ip); }
     }
-}
-
-pub enum SessionError {
-    /// Invalid session (401/403) -> "multiplayer.disconnect.unverified_username"
-    Unverified,
-    /// Auth servers unreachable -> "multiplayer.disconnect.authservers_down"
-    Unavailable,
+    let response = client.get(url).send().await.map_err(|_| SessionError::Unavailable)?;
+    match response.status().as_u16() {
+        204 | 401 | 403 | 404 => Err(SessionError::Unverified),
+        200 => verified_profile(&json(response).await?, name),
+        _ => Err(SessionError::Unavailable),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn join_url_no_ip() {
-        let url = build_join_url("Notch", "abc123", None);
-        assert_eq!(
-            url,
-            "https://sessionserver.mojang.com/session/minecraft/join?username=Notch&serverId=abc123"
-        );
-    }
-
-    #[test]
-    fn join_url_with_ip() {
-        let url = build_join_url("Notch", "abc123", Some("1.2.3.4"));
-        assert!(url.ends_with("&ip=1.2.3.4"));
-        assert!(url.starts_with("https://sessionserver.mojang.com/session/minecraft/join?username=Notch&serverId=abc123"));
-    }
-
-    #[test]
-    fn url_encode_special() {
-        assert_eq!(url_encode("a b+c"), "a%20b%2Bc");
-        assert_eq!(url_encode("100%"), "100%25");
+    fn session_service_uses_discovered_verification_and_verified_identity() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../component_core/data/login_crypto_26_3.json")).unwrap();
+        assert_eq!(verification_endpoint(&fixture["native_discovery_shape"]).unwrap().as_str(), "https://example.invalid/verify");
+        assert!(verification_endpoint(&serde_json::json!({"environment":"offline"})).is_err());
+        let body = serde_json::json!({"id":"11111111222233334444555555555555","name":"Ignored"});
+        let profile = verified_profile(&body, "NativeName").unwrap();
+        assert_eq!(profile.name, "NativeName");
+        assert_eq!(profile.uuid, [0x11,0x11,0x11,0x11,0x22,0x22,0x33,0x33,0x44,0x44,0x55,0x55,0x55,0x55,0x55,0x55]);
+        assert_eq!(verified_profile(&serde_json::json!({"id":"invalid"}), "Name").err(), Some(SessionError::Unverified));
     }
 }

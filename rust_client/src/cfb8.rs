@@ -31,7 +31,7 @@ impl Cfb8 {
             self.cipher.encrypt_block(&mut block);
             *b = original ^ block[0];
             let ct = if self.encrypting { *b } else { original };
-            self.iv.copy_within(0..15, 1);
+            self.iv.copy_within(1..16, 0);
             self.iv[15] = ct;
         }
     }
@@ -40,6 +40,20 @@ impl Cfb8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfb8_matches_native_cipher_across_packet_boundaries() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../component_core/data/login_crypto_26_3.json")).unwrap();
+        let bytes = |key: &str| hex::decode(fixture[key].as_str().unwrap()).unwrap();
+        let key: [u8; 16] = bytes("shared_secret").try_into().unwrap();
+        let mut data = bytes("plaintext");
+        let mut enc = Cfb8::new_encryptor(&key);
+        for part in data.chunks_mut(2) { enc.process(part); }
+        assert_eq!(data, bytes("ciphertext"));
+        let mut dec = Cfb8::new_decryptor(&key);
+        for part in data.chunks_mut(5) { dec.process(part); }
+        assert_eq!(data, bytes("plaintext"));
+    }
 
     #[test]
     fn roundtrip() {
