@@ -1914,8 +1914,9 @@ async fn configuration_stage(
                             w.dropped_items.get(&id).map(|it| {
                                 (
                                     it.pos,
-                                    crate::block_interaction::encode_item_entity_add(
+                                    crate::block_interaction::encode_item_entity_add_with_motion(
                                         id, it.pos.0, it.pos.1, it.pos.2,
+                                        (it.vx, it.vy, it.vz),
                                     ),
                                     crate::block_interaction::encode_item_entity_stack(
                                         id, &it.stack,
@@ -2616,44 +2617,50 @@ async fn configuration_stage(
                 }
                 sync_inventory(conn, &state, player_key).await;
             }
-            Ok(Ok(Some((crate::block_interaction::SB_PLAYER_ACTION, payload)))) if game_entered => {
+            Ok(Ok(Some((crate::block_interaction::SB_PLAYER_ACTION, payload))))
+                if game_entered => {
                 // S1 (E55): serverbound player_action — the dig/placement
                 // action surface. Effects go out immediately; the sequence
                 // ack is coalesced into the next mode tick (vanilla
                 // ServerGamePacketListenerImpl.tick).
-                if let Some(action) = crate::block_interaction::decode_player_action(&payload) {
-                    let (mode, before, after, effects) = {
+                if let Some(dispatched) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
-                        interaction.creative = mode == crate::vitals::GameMode::Creative;
-                        let before = world.block(action.pos);
-                        let effects = interaction.handle_player_action(&mut world, action.clone());
-                        let after = world.block(action.pos);
-                        (mode, before, after, effects)
-                    };
+                        dispatch_player_action_payload(
+                            &mut world,
+                            &mut interaction,
+                            player_key,
+                            movement_session.has_client_loaded(),
+                            &payload,
+                        )
+                    } {
                     if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
                         let describe = |id: Option<u32>| id.map_or_else(
                             || "unloaded".to_string(),
                             |id| format!("{}#{id}", crate::worldgen::block_name(id)),
                         );
-                        let outcome = if before != after { "block-state-changed" } else { "no-block-state-change" };
+                        let outcome = if dispatched.before != dispatched.after {
+                            "block-state-changed"
+                        } else {
+                            "no-block-state-change"
+                        };
                         println!(
                             "[interact] player_action player={} mode={} action={:?} pos={},{},{} direction={} sequence={} before={} after={} outcome={} effects={}",
                             player_key,
-                            mode.name(),
-                            action.action,
-                            action.pos.0,
-                            action.pos.1,
-                            action.pos.2,
-                            action.direction,
-                            action.sequence,
-                            describe(before),
-                            describe(after),
+                            dispatched.mode.name(),
+                            dispatched.packet.action,
+                            dispatched.packet.pos.0,
+                            dispatched.packet.pos.1,
+                            dispatched.packet.pos.2,
+                            dispatched.packet.direction,
+                            dispatched.packet.sequence,
+                            describe(dispatched.before),
+                            describe(dispatched.after),
                             outcome,
-                            effects.len(),
+                            dispatched.effects.len(),
                         );
                     }
-                    send_effects(conn, &state, player_key, &effects).await;
+                    send_effects(conn, &state, player_key, &dispatched.effects).await;
+                    sync_inventory(conn, &state, player_key).await;
                 }
             }
             Ok(Ok(Some((crate::block_interaction::SB_USE_ITEM_ON, payload)))) if game_entered => {
@@ -4515,11 +4522,12 @@ fn queue_entity_tracking(
     }
     // 掉落物（CB 1 + CB 101 item stack）。
     for item in world.dropped_items.values() {
-        let add = crate::block_interaction::encode_item_entity_add(
+        let add = crate::block_interaction::encode_item_entity_add_with_motion(
             item.entity_id,
             item.pos.0,
             item.pos.1,
             item.pos.2,
+            (item.vx, item.vy, item.vz),
         );
         let data = crate::block_interaction::encode_item_entity_stack(
             item.entity_id,
@@ -5023,6 +5031,88 @@ async fn sync_vitals(
         let _ = conn.write_packet_plain(id, &payload).await;
     }
     *last_sent = Some(current);
+}
+
+struct PlayerActionDispatch {
+    packet: crate::block_interaction::PlayerAction,
+    mode: crate::vitals::GameMode,
+    before: Option<u32>,
+    after: Option<u32>,
+    effects: Vec<crate::block_interaction::Effect>,
+}
+
+fn dispatch_player_action_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    interaction: &mut crate::block_interaction::PlayerInteraction,
+    player_key: u64,
+    client_loaded: bool,
+    payload: &[u8],
+) -> Option<PlayerActionDispatch> {
+    if !client_loaded {
+        return None;
+    }
+    let packet = crate::block_interaction::decode_player_action(payload)?;
+    let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
+    interaction.creative = mode == crate::vitals::GameMode::Creative;
+    let before = world.block(packet.pos);
+    let effects = interaction.handle_player_action(world, packet.clone());
+    let after = world.block(packet.pos);
+    Some(PlayerActionDispatch { packet, mode, before, after, effects })
+}
+
+#[cfg(test)]
+mod player_action_drop_dispatch_tests {
+    use super::*;
+
+    fn drop_payload(action: u8) -> Vec<u8> {
+        let mut payload = vec![action];
+        payload.extend_from_slice(&[0; 8]); // packed block position
+        payload.push(0); // direction
+        payload.push(1); // sequence
+        payload
+    }
+
+    #[test]
+    fn player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop() {
+        let key = 0xD09;
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key);
+        world.set_player_pos(key, (8.0, 62.0, 8.0));
+        let mut stack = crate::inventory::Stack::of(paper, 2);
+        stack.set_custom_name(
+            crate::inventory::ItemName::from_anvil_request("drop dispatch").unwrap(),
+        );
+        world.join_inventory(key).set_slot(0, stack.clone());
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        assert!(dispatch_player_action_payload(
+            &mut world,
+            &mut interaction,
+            key,
+            false,
+            &drop_payload(5),
+        )
+        .is_none());
+        assert_eq!(world.inventories[&key].slot(0), stack);
+        assert!(world.dropped_items.is_empty());
+
+        let dispatch = dispatch_player_action_payload(
+            &mut world,
+            &mut interaction,
+            key,
+            true,
+            &drop_payload(5),
+        )
+        .expect("loaded client dispatches the decoded DropItem action");
+        assert_eq!(dispatch.packet.action, crate::block_interaction::Action::DropItem);
+        assert!(dispatch.effects.is_empty(), "Native drop has no sequence acknowledgement");
+        assert_eq!(world.inventories[&key].slot(0), stack.with_count(1));
+        let dropped = world.dropped_items.values().next().unwrap();
+        assert_eq!(dropped.stack, stack.with_count(1));
+        assert_eq!(dropped.pickup_delay, crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS);
+    }
 }
 
 async fn sync_inventory(

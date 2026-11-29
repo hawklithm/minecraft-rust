@@ -158,6 +158,22 @@ impl PlayerStats {
         self.increment("minecraft:used", &item, 1);
     }
 
+    pub fn increment_item_dropped(&mut self, item: &str, count: u32) {
+        let item = component_core::identifier::canonical(item)
+            .expect("built-in item statistics use valid identifiers");
+        self.increment("minecraft:dropped", &item, count as i32);
+    }
+
+    pub fn increment_item_picked_up(&mut self, item: &str, count: u32) {
+        let item = component_core::identifier::canonical(item)
+            .expect("built-in item statistics use valid identifiers");
+        self.increment("minecraft:picked_up", &item, count as i32);
+    }
+
+    pub fn increment_drop(&mut self) {
+        self.increment("minecraft:custom", "minecraft:drop", 1);
+    }
+
     fn increment(&mut self, stat_type: &str, value: &str, delta: i32) {
         let current = self
             .values
@@ -257,6 +273,19 @@ mod tests {
             i32::MAX,
             "Native casts a long underflow back to signed i32"
         );
+    }
+
+    #[test]
+    fn native_item_drop_and_pickup_stats_use_registry_ids_and_counts() {
+        let mut stats = PlayerStats::default();
+        stats.increment_item_dropped("apple", 3);
+        stats.increment_drop();
+        stats.increment_item_picked_up("minecraft:apple", 2);
+        assert_eq!(
+            stats.take_dirty_wire(),
+            vec![(8, 24, 1), (5, 1007, 3), (4, 1007, 2)],
+        );
+        assert_eq!(stats.take_dirty_wire(), Vec::new());
     }
 
     #[test]

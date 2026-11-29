@@ -578,7 +578,13 @@ pub fn encode_block_destruction(breaker_id: u32, pos: Pos, progress: u8) -> Vec<
 /// upward impulse; vanilla
 /// Block.popResource applies a random horizontal
 /// impulse that is deliberately not reproduced).
-pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+pub fn encode_item_entity_add_with_motion(
+    entity_id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    movement: (f64, f64, f64),
+) -> Vec<u8> {
     let mut buf = Vec::new();
     AddEntityPacket {
         id: entity_id,
@@ -587,7 +593,7 @@ pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8>
         x,
         y,
         z,
-        movement: (0.0, 0.2, 0.0),
+        movement,
         x_rot: 0,
         y_rot: 0,
         y_head_rot: 0,
@@ -595,6 +601,13 @@ pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8>
     }
     .encode(&mut buf);
     buf
+}
+
+/// Compatibility helper for existing generic item-spawn callers that use the
+/// vanilla default upward impulse. Drop entity tracking uses the authoritative
+/// `DroppedItem` motion through `encode_item_entity_add_with_motion`.
+pub fn encode_item_entity_add(entity_id: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    encode_item_entity_add_with_motion(entity_id, x, y, z, (0.0, 0.2, 0.0))
 }
 
 /// CB 90 `set_entity_data` payload setting
@@ -641,8 +654,8 @@ pub fn item_entity_height() -> f64 {
     )
 }
 
-/// `Player#getEyeHeight()` for a standing, non-sneaking, non-swimming player.
-pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
+/// Standing player's `Entity.eyeHeight` f32 widened by native `getEyeY()`.
+pub const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
 
 /// Resolve an item registry id by
 /// path (for tests and the connection layer).
@@ -4413,7 +4426,8 @@ impl BlockWorld {
     }
 
     /// Advance ItemEntity age and pickup delay, then merge and collect stacks.
-    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {        let mut outcome = self.merge_dropped_items();
+    pub fn tick_pickup(&mut self) -> crate::inventory::PickupOutcome {
+        let mut outcome = self.merge_dropped_items();
         if self.dropped_items.is_empty() {
             return outcome;
         }
@@ -4432,9 +4446,10 @@ impl BlockWorld {
                         item.pickup_delay -= 1;
                     }
                 }
-                if self.dropped_items.get(&id).is_some_and(|item|
+            if self.dropped_items.get(&id).is_some_and(|item| {
                     !item.unlimited_lifetime
-                        && item.age >= item.lifetime_ticks())
+                        && item.age >= item.lifetime_ticks()
+                })
                 {
                     self.dropped_items.remove(&id);
                     outcome.removed.push(id);
@@ -4445,7 +4460,11 @@ impl BlockWorld {
         let players: Vec<(u64, (f64, f64, f64))> = self
             .players
             .iter()
-            .filter(|(k, _)| self.vitals.get(k).map_or(true, |v| !v.is_dead()))
+            .filter(|(k, _)| {
+                self.vitals.get(k).map_or(true, |v| {
+                    !v.is_dead() && v.game_mode != crate::vitals::GameMode::Spectator
+                })
+            })
             .map(|(k, p)| (*k, *p))
             .collect();
         let keys: Vec<u32> = self.dropped_items.keys().copied().collect();
@@ -4493,6 +4512,10 @@ impl BlockWorld {
                 self.dropped_items.insert(id, item);
                 continue;
             };
+            let original_count = item.stack.count;
+            let item_name = item.stack.item
+                .and_then(|item| crate::items::item_registry().name_of(item as usize));
+            let infinite_materials = self.player_has_infinite_materials(key);
             let Some(inv) = self.inventories.get_mut(&key) else {
                 self.dropped_items.insert(id, item);
                 continue;
@@ -4500,16 +4523,27 @@ impl BlockWorld {
             let before: Vec<crate::inventory::Stack> =
                 (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i)).collect();
             let leftover = inv.add_stack(item.stack.clone());
-            let taken = item.stack.count - leftover;
-            if taken > 0 {
-                outcome.taken.push((id,key,taken));
+            let inserted = original_count - leftover;
+            let pickup_succeeded = inserted > 0 || infinite_materials;
+            let leftover = if infinite_materials && inserted == 0 { 0 } else { leftover };
+            if pickup_succeeded {
+                // Native Player#take and ITEM_PICKED_UP use the stack count captured
+                // before Inventory.add, even when only part was inserted.
+                outcome.taken.push((id, key, original_count));
                 inv.pickups += 1;
-                inv.bump_state();
-                for slot in 0..crate::inventory::SLOT_COUNT {
-                    let now = inv.slot(slot);
-                    if now != before[slot] {
-                        outcome.slots.push((key, slot, now));
+                if inserted > 0 {
+                    inv.bump_state();
+                    for slot in 0..crate::inventory::SLOT_COUNT {
+                        let now = inv.slot(slot);
+                        if now != before[slot] {
+                            outcome.slots.push((key, slot, now));
+                        }
                     }
+                }
+                if let Some(item_name) = item_name {
+                    self.player_stats.entry(key).or_default()
+                        .increment_item_picked_up(item_name, original_count);
+                    self.player_stats_persistence_dirty.insert(key);
                 }
             }
             if leftover == 0 {
@@ -4518,7 +4552,9 @@ impl BlockWorld {
             } else {
                 item.stack.count = leftover;
                 self.dropped_items.insert(id, item.clone());
-                if taken>0{outcome.updated.push(item);}
+                if inserted > 0 {
+                    outcome.updated.push(item);
+                }
             }
         }
         outcome
@@ -7917,37 +7953,98 @@ impl BlockWorld {
         }
         let pos = self.players.get(&key).copied()?;
         let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
-        // `getEyeY()` = y + eye height (1.62 for a standing player).
-        let y_hand = pos.1 + PLAYER_EYE_HEIGHT - 0.3;
-        let id = self.spawn_scattered_drop((pos.0, y_hand, pos.2), stack);
-        // Draw every uniform before taking the mutable borrow of the map.
+        let mut rng = self.player_teleport_rng.remove(&key).unwrap_or_else(|| {
+            let mut entropy = crate::sound_particle::SoundSeedGenerator::new();
+            crate::core::LegacyRandom::new(entropy.next_long())
+        });
         let impulse = if randomly {
-            let pow = self.next_item_random() * 0.5;
-            let dir = self.next_item_random() * std::f64::consts::TAU;
-            (-dir.sin() * pow, 0.2, dir.cos() * pow)
-        } else {
-            let sin_x = (f64::from(pitch) * 0.017453292f64).sin();
-            let cos_x = (f64::from(pitch) * 0.017453292f64).cos();
-            let sin_y = (f64::from(yaw) * 0.017453292f64).sin();
-            let cos_y = (f64::from(yaw) * 0.017453292f64).cos();
-            let dir2 = self.next_item_random() * std::f64::consts::TAU;
-            let pow2 = 0.02 * self.next_item_random();
-            let jitter = self.next_item_random() - self.next_item_random();
+            let pow = rng.next_float() * 0.5f32;
+            let dir = rng.next_float() * 6.2831855f32;
             (
-                -sin_y * cos_x * 0.3 + dir2.cos() * pow2,
-                -sin_x * 0.3 + 0.1 + jitter * 0.1,
-                cos_y * cos_x * 0.3 + dir2.sin() * pow2,
+                f64::from(-component_core::minecraft_math::sin(f64::from(dir)) * pow),
+                f64::from(0.20000000298023224f32),
+                f64::from(component_core::minecraft_math::cos(f64::from(dir)) * pow),
+            )
+        } else {
+            let sin_x = component_core::minecraft_math::sin(f64::from(pitch * 0.017453292f32));
+            let cos_x = component_core::minecraft_math::cos(f64::from(pitch * 0.017453292f32));
+            let sin_y = component_core::minecraft_math::sin(f64::from(yaw * 0.017453292f32));
+            let cos_y = component_core::minecraft_math::cos(f64::from(yaw * 0.017453292f32));
+            let dir2 = rng.next_float() * 6.2831855f32;
+            let pow2 = 0.02f32 * rng.next_float();
+            let jitter = rng.next_float() - rng.next_float();
+            (
+                f64::from(-sin_y * cos_x * 0.3f32)
+                    + f64::from(dir2).cos() * f64::from(pow2),
+                f64::from(-sin_x * 0.3f32 + 0.1f32 + jitter * 0.1f32),
+                f64::from(cos_y * cos_x * 0.3f32)
+                    + f64::from(dir2).sin() * f64::from(pow2),
             )
         };
-        if let Some(item) = self.dropped_items.get_mut(&id) {
-            // `createItemStackToDrop` always sets the 40-tick pickup delay.
-            item.pickup_delay = crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS;
-            item.vx = impulse.0;
-            item.vy = impulse.1;
-            item.vz = impulse.2;
-        }
-        let _ = thrown_from_hand; // only `setThrower`; not modelled yet
+        self.player_teleport_rng.insert(key, rng);
+        // `getEyeY()` is the standing player's feet + 1.62; Entity.pose is not
+        // modeled yet, so crouching/sleeping eye-height drops remain unsupported.
+        let y_hand = pos.1 + PLAYER_EYE_HEIGHT - 0.30000001192092896;
+        let id = self.spawn_item_stack_with_motion(
+            (pos.0, y_hand, pos.2),
+            stack,
+            impulse,
+            crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS,
+        );
+        let _ = thrown_from_hand; // owner is only consumed by the unmodeled thrown-item advancement.
         Some(id)
+    }
+
+    fn spawn_item_stack_with_motion(
+        &mut self,
+        pos: (f64, f64, f64),
+        stack: crate::inventory::Stack,
+        movement: (f64, f64, f64),
+        pickup_delay: u32,
+    ) -> u32 {
+        let id = self.take_entity_id();
+        let mut item = crate::inventory::DroppedItem::from_stack(id, pos, stack);
+        item.pickup_delay = pickup_delay;
+        item.vx = movement.0;
+        item.vy = movement.1;
+        item.vz = movement.2;
+        self.dropped_items.insert(id, item);
+        self.pending_item_spawns.push(id);
+        id
+    }
+
+    /// Native `ServerPlayer.drop(boolean)`: remove one selected item or the
+    /// entire selected stack, then perform its predicted hand-drop operation.
+    pub fn drop_selected_item_from_player(&mut self, key: u64, drop_all: bool) -> Option<u32> {
+        self.reset_attack_ticks(key);
+        self.players.get(&key)?;
+        let (slot, held) = {
+            let inventory = self.inventories.get(&key)?;
+            let slot = inventory.selected();
+            (slot, inventory.slot(slot))
+        };
+        if held.is_empty() {
+            return None;
+        }
+        let item_name = crate::items::item_registry()
+            .name_of(held.item? as usize)?;
+        let count = if drop_all { held.count } else { 1 };
+        let dropped = held.with_count(count);
+        let remaining = held.count - count;
+        let entity_id = self.drop_from_player(key, dropped, false, true)?;
+        self.inventories.get_mut(&key)?.set_slot(slot, held.with_count(remaining));
+        if remaining == 0
+            && self.use_item_snapshot.get(&key).is_some_and(|using| {
+                using.hand == 0 && using.inventory_slot == slot
+            })
+        {
+            self.stop_using_item(key);
+        }
+        let stats = self.player_stats.entry(key).or_default();
+        stats.increment_item_dropped(item_name, count);
+        stats.increment_drop();
+        self.player_stats_persistence_dirty.insert(key);
+        Some(entity_id)
     }
 
     /// `Level#getRandom().nextInt/nextFloat` source for experience orbs.
@@ -8244,12 +8341,20 @@ impl PlayerInteraction {
                 }
                 self.ack(packet.sequence);
             }
-            // Inventory-backed
-// actions (drop / swap) need the
-            // inventory runtime; documented
-// boundary.
-            Action::DropAllItems | Action::DropItem
-            | Action::SwapItemWithOffhand | Action::Stab => {}
+            Action::DropAllItems | Action::DropItem => {
+                if let Some(key) = self.player_key {
+                    if world.player_vitals(key).map(|v| v.game_mode)
+                        != Some(crate::vitals::GameMode::Spectator)
+                    {
+                        world.drop_selected_item_from_player(
+                            key,
+                            packet.action == Action::DropAllItems,
+                        );
+                    }
+                }
+            }
+            // Swap and stab have their own Native listeners; not part of this slice.
+            Action::SwapItemWithOffhand | Action::Stab => {}
         }
         effects
     }
@@ -10771,7 +10876,7 @@ mod tests {
         let item = world.dropped_items[&id].clone();
 
         assert!(
-            (item.pos.1 - (64.0 + PLAYER_EYE_HEIGHT - 0.3)).abs() < 1e-12,
+            (item.pos.1 - (64.0 + PLAYER_EYE_HEIGHT - 0.30000001192092896)).abs() < 1e-12,
             "drop sits at getEyeY() - 0.3, got {}",
             item.pos.1
         );
@@ -10837,13 +10942,13 @@ mod tests {
             let item = &world.dropped_items[&id];
             assert_eq!(item.pickup_delay, 40);
             assert!(
-                (y - (70.0 + PLAYER_EYE_HEIGHT - 0.3)).abs() < 1e-12,
+                (y - (70.0 + PLAYER_EYE_HEIGHT - 0.30000001192092896)).abs() < 1e-12,
                 "death drop sits at getEyeY() - 0.3, got {y}"
             );
             assert!((x - 2.0).abs() < 1e-12 && (z - 4.0).abs() < 1e-12);
             // Random branch: vertical is exactly 0.2 (no rotation term).
             assert!(
-                (item.vy - 0.2).abs() < 1e-12,
+                (item.vy - f64::from(0.2f32)).abs() < 1e-12,
                 "random branch has a fixed 0.2 rise, got {}",
                 item.vy
             );
@@ -12372,12 +12477,31 @@ mod tests {
         assert_eq!(off + 1, out.len());
         // add_entity references the `item` entity
 // type (L2 registry).
-        let add = encode_item_entity_add(1001, 0.5, 64.5, 0.5);
+        let add = encode_item_entity_add_with_motion(
+            1001,
+            0.5,
+            64.5,
+            0.5,
+            (0.0, 0.2, 0.0),
+        );
         let mut off = 0;
         assert_eq!(read_varint(&add, &mut off), 1001);
         off += 16; // uuid
         let item_type = read_varint(&add, &mut off);
         assert_eq!(EntityRegistry::builtin().id_of("item"), Some(item_type as usize));
+
+        let motion = (0.125, -0.25, 0.375);
+        let add = encode_item_entity_add_with_motion(1002, 1.0, 65.0, 2.0, motion);
+        let mut off = 0;
+        let decoded = crate::entity_packets::AddEntityPacket::decode(&add, &mut off);
+        for (actual, expected) in [
+            (decoded.movement.0, motion.0),
+            (decoded.movement.1, motion.1),
+            (decoded.movement.2, motion.2),
+        ] {
+            assert!((actual - expected).abs() < 0.001, "LPVec3 motion {actual} != {expected}");
+        }
+        assert_eq!(off, add.len());
     }
 
     /// E345: Player#hurtServer L687-697 applies the difficulty curve only to
@@ -14103,6 +14227,10 @@ mod e66_tests {
         (world, key)
     }
 
+    fn drop_action(action: Action, sequence: u32) -> PlayerAction {
+        PlayerAction { action, pos: (0, 0, 0), direction: DIR_UP, sequence }
+    }
+
     fn drop_at(world: &mut BlockWorld, id: u32, pos: (f64, f64, f64), item: u32, count: u32) {
         let mut dropped = DroppedItem::new(id, pos, item, count);
         // Test drops model Entity#spawnAtLocation, which calls setDefaultPickUpDelay.
@@ -14145,6 +14273,141 @@ mod e66_tests {
         world.inventories.get_mut(&key).unwrap().set_slot(0,expected.clone());
         assert!(world.consume_selected_item(key));expected.count=1;
         assert_eq!(world.inventories[&key].slot(0),expected,"shrink must retain surviving payload");
+    }
+
+    #[test]
+    fn player_action_drop_one_and_all_preserve_stack_patch_and_native_stats() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let mut held = crate::inventory::Stack::of(paper, 3);
+        held.set_custom_name(crate::inventory::ItemName::from_anvil_request("kept").unwrap());
+        world.inventories.get_mut(&key).unwrap().set_slot(0, held.clone());
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        interaction.handle_player_action(
+            &mut world,
+            drop_action(Action::DropItem, 1),
+        );
+        assert_eq!(world.dropped_items.len(), 1);
+        assert_eq!(world.dropped_items.values().next().unwrap().stack, held.with_count(1));
+        assert_eq!(world.inventories[&key].slot(0), held.with_count(2));
+        let stats = world.take_player_stats_update(key);
+        assert!(stats.contains(&(5, paper, 1)), "ITEM_DROPPED records the spawned count");
+        assert!(stats.contains(&(8, 24, 1)), "custom DROP is once per successful action");
+
+        interaction.handle_player_action(
+            &mut world,
+            drop_action(Action::DropAllItems, 2),
+        );
+        assert_eq!(world.dropped_items.len(), 2);
+        assert_eq!(world.inventories[&key].slot(0), crate::inventory::Stack::EMPTY);
+        assert!(world.dropped_items.values().any(|item| item.stack == held.with_count(2)));
+        let stats = world.take_player_stats_update(key);
+        assert!(stats.contains(&(5, paper, 3)));
+        assert!(stats.contains(&(8, 24, 2)));
+        assert!(world.player_stats_persistence_dirty.contains(&key));
+    }
+
+    #[test]
+    fn pickup_records_original_count_after_partial_inventory_insert() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        for slot in 0..SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(paper, 64));
+        }
+        world.inventories.get_mut(&key).unwrap()
+            .set_slot(0, crate::inventory::Stack::of(paper, 63));
+        let mut dropped = DroppedItem::new(810, (8.5, 62.5, 8.5), paper, 3);
+        dropped.pickup_delay = 0;
+        world.dropped_items.insert(810, dropped);
+
+        let outcome = world.tick_pickup();
+        assert_eq!(outcome.taken, vec![(810, key, 3)]);
+        assert_eq!(world.inventories[&key].slot(0).count, 64);
+        assert_eq!(world.dropped_items[&810].stack.count, 2);
+        assert!(world.take_player_stats_update(key).contains(&(4, paper, 3)));
+        assert!(world.player_stats_persistence_dirty.contains(&key));
+    }
+
+    #[test]
+    fn creative_pickup_consumes_item_even_when_inventory_has_no_space() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Creative);
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        for slot in 0..SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(paper, 64));
+        }
+        let mut dropped = DroppedItem::new(811, (8.5, 62.5, 8.5), paper, 2);
+        dropped.pickup_delay = 0;
+        world.dropped_items.insert(811, dropped);
+
+        let outcome = world.tick_pickup();
+        assert_eq!(outcome.taken, vec![(811, key, 2)]);
+        assert!(outcome.removed.contains(&811));
+        assert!(!world.dropped_items.contains_key(&811));
+        assert!(world.take_player_stats_update(key).contains(&(4, paper, 2)));
+    }
+
+    #[test]
+    fn creative_partial_pickup_keeps_the_uninserted_entity_remainder() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Creative);
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        for slot in 0..SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(paper, 64));
+        }
+        world.inventories.get_mut(&key).unwrap()
+            .set_slot(0, crate::inventory::Stack::of(paper, 62));
+        let mut dropped = DroppedItem::new(812, (8.5, 62.5, 8.5), paper, 5);
+        dropped.pickup_delay = 0;
+        world.dropped_items.insert(812, dropped);
+
+        let outcome = world.tick_pickup();
+        assert_eq!(outcome.taken, vec![(812, key, 5)]);
+        assert_eq!(world.inventories[&key].slot(0).count, 64);
+        assert_eq!(world.dropped_items[&812].stack.count, 3);
+        assert!(world.take_player_stats_update(key).contains(&(4, paper, 5)));
+    }
+
+    #[test]
+    fn spectator_and_empty_hand_drops_do_not_spawn_or_award_stats() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Spectator);
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let held = crate::inventory::Stack::of(paper, 2);
+        world.inventories.get_mut(&key).unwrap().set_slot(0, held.clone());
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.handle_player_action(
+            &mut world,
+            drop_action(Action::DropAllItems, 1),
+        );
+        assert!(world.dropped_items.is_empty());
+        assert_eq!(world.inventories[&key].slot(0), held);
+        world.set_player_game_mode(key, crate::vitals::GameMode::Survival);
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::EMPTY);
+        assert_eq!(world.drop_selected_item_from_player(key, false), None);
+        assert!(world.dropped_items.is_empty());
+        assert!(world.take_player_stats_update(key).is_empty());
+    }
+
+    #[test]
+    fn spectator_does_not_collect_touching_items() {
+        let (mut world, key) = world_with_player((8.0, 62.0, 8.0));
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Spectator);
+        let paper = crate::items::item_registry().id_of("paper").unwrap() as u32;
+        let mut dropped = DroppedItem::new(813, (8.5, 62.5, 8.5), paper, 1);
+        dropped.pickup_delay = 0;
+        world.dropped_items.insert(813, dropped);
+
+        let outcome = world.tick_pickup();
+        assert!(outcome.taken.is_empty());
+        assert_eq!(world.dropped_items[&813].stack.count, 1);
+        assert!(world.take_player_stats_update(key).is_empty());
     }
 
     #[test]
