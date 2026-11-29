@@ -398,7 +398,7 @@ fn decode_gzip_root(bytes: &[u8], kind: &str) -> Result<(Compound, Option<String
         return Err(format!("{kind} exceeds NBT size limit"));
     }
     let unrepresentable_unknown =
-        validate_nbt_consumed(&raw, kind).map_err(|error| format!("decode {kind} NBT: {error}"))?;
+        scan_nbt_losses(&raw, kind).map_err(|error| format!("decode {kind} NBT: {error}"))?;
     let (name, root) =
         nbt::from_bytes(&raw).map_err(|error| format!("decode {kind} NBT: {error:?}"))?;
     if !name.is_empty() {
@@ -419,7 +419,7 @@ fn encode_gzip_root(root: &Compound, kind: &str) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("finish {kind} gzip: {error}"))
 }
 
-fn install_same_directory(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn install_same_directory(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("saved-data path has no parent")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -465,9 +465,9 @@ fn install_same_directory(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 // The NBT tree decoder does not expose its read cursor and cannot represent a
 // few legal wire forms exactly. Keep those records readable, but refuse writes.
-fn validate_nbt_consumed(bytes: &[u8], saved_kind: &str) -> Result<Option<String>, String> {
+pub(crate) fn scan_nbt_losses(bytes: &[u8], saved_kind: &str) -> Result<Option<String>, String> {
     match saved_kind {
-        "world_clocks" | "weather" => {}
+        "world_clocks" | "weather" | "game_rules" | "world_border" => {}
         _ => return Err("unsupported saved-data kind".into()),
     }
     struct Cursor<'a> {
@@ -661,7 +661,7 @@ pub(crate) fn double_bits_loss(bits: u64) -> Option<&'static str> {
     }
 }
 
-fn read_bounded(path: &Path, kind: &str) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_bounded(path: &Path, kind: &str) -> Result<Option<Vec<u8>>, String> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

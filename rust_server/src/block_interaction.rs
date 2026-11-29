@@ -988,6 +988,10 @@ pub struct BlockWorld {
     weather_saved_data: crate::clock_saved_data::WeatherSavedData,
     /// Native `data/minecraft/game_rules.dat` (`GameRuleMap`).
     pub game_rules: crate::game_rules_saved_data::GameRulesSavedData,
+    /// Native `data/minecraft/world_border.dat` (`WorldBorder`) + its runtime extent.
+    pub border: crate::world_border_saved_data::BorderSettings,
+    pub border_extent: crate::world_border_saved_data::BorderExtent,
+    border_saved_data: crate::world_border_saved_data::WorldBorderSavedData,
     /// E76: pending `game_event` (CB 37) broadcasts.
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
@@ -1195,6 +1199,11 @@ impl BlockWorld {
                 &crate::game_rule_data::GAME_RULE_DEFAULTS,
             )
             .expect("pinned game rule defaults"),
+            border: crate::world_border_saved_data::BorderSettings::default(),
+            border_extent: crate::world_border_saved_data::BorderExtent::static_size(
+                crate::world_border_saved_data::MAX_SIZE,
+            ),
+            border_saved_data: crate::world_border_saved_data::WorldBorderSavedData::fresh(),
             pending_game_events: Vec::new(),
             last_world_tick: None,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
@@ -2455,6 +2464,9 @@ impl BlockWorld {
             });
             self.weather_seed = seed;
             self.pending_game_events.extend(events);
+            // `ServerLevel#tick` advances the border extent on the same 20 Hz step
+            // (`WorldBorder#tick` -> `BorderExtent#update`).
+            self.border_extent.update(self.clock.game_time);
             last += STEP;
             ran += 1;
         }
@@ -3408,6 +3420,165 @@ impl BlockWorld {
         let now = std::time::Instant::now() + step;
         self.last_world_tick = Some(now);
         self.tick_world_at(now + step)
+    }
+
+    /// 保存时的边界设置：把当前 extent 的尺寸与剩余插值写回 `Settings`。
+    ///
+    /// 原版 `WorldBorder#Settings::new(WorldBorder)` 记录的正是 `size`、
+    /// `lerp_time`（剩余）与 `lerp_target`，因此重开后能继续同一段移动。
+    fn border_settings_for_save(&self) -> crate::world_border_saved_data::BorderSettings {
+        let mut settings = self.border;
+        settings.size = self.border_extent.size;
+        if self.border_extent.is_lerping() {
+            settings.lerp_target = self.border_extent.to;
+            settings.lerp_time = (self.border_extent.lerp_end - self.clock.game_time).max(0);
+        } else {
+            settings.lerp_target = 0.0;
+            settings.lerp_time = 0;
+        }
+        settings
+    }
+
+    /// 原生 `/worldborder` 的运行时入口：改设置并按原版语义开始/停止插值。
+    ///
+    /// 返回给命令的回显文本；参数校验失败返回 `Err`。
+    pub fn apply_world_border(
+        &mut self,
+        action: &str,
+        args: &[&str],
+    ) -> Result<String, String> {
+        use crate::world_border_saved_data::{BorderExtent, MAX_SIZE};
+        match action {
+            "get" => Ok(format!(
+                "World border is currently {} blocks wide (center {}, {}, damage {} per block, safe zone {}, warning distance {}, warning time {})",
+                self.border_extent.size,
+                self.border.center_x,
+                self.border.center_z,
+                self.border.damage_per_block,
+                self.border.safe_zone,
+                self.border.warning_blocks,
+                self.border.warning_time,
+            )),
+            "set" => {
+                let size: f64 = args
+                    .first()
+                    .ok_or("Usage: worldborder set <size> [time]")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder set <size> [time]")?;
+                if !(0.0..=MAX_SIZE).contains(&size) {
+                    return Err(format!("size {size} is outside the native range"));
+                }
+                let ticks: i64 = match args.get(1) {
+                    Some(raw) => crate::worldclock::parse_time_ticks(raw)?,
+                    None => 0,
+                };
+                self.border.size = size;
+                self.border.lerp_target = size;
+                self.border.lerp_time = ticks;
+                self.border_extent = if ticks > 0 {
+                    BorderExtent::lerping(
+                        self.border_extent.size,
+                        size,
+                        ticks,
+                        self.clock.game_time,
+                    )
+                } else {
+                    BorderExtent::static_size(size)
+                };
+                Ok(format!("Set world border to {size} blocks wide"))
+            }
+            "center" => {
+                let x: f64 = args
+                    .first()
+                    .ok_or("Usage: worldborder center <x> <z>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder center <x> <z>")?;
+                let z: f64 = args
+                    .get(1)
+                    .ok_or("Usage: worldborder center <x> <z>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder center <x> <z>")?;
+                let settings = crate::world_border_saved_data::BorderSettings {
+                    center_x: x,
+                    center_z: z,
+                    ..self.border
+                };
+                // `set_settings` 会做原生范围校验。
+                self.border_saved_data.set_settings(settings)?;
+                self.border = settings;
+                Ok(format!("Set world border center to {x}, {z}"))
+            }
+            "damage" => {
+                let amount: f64 = args
+                    .first()
+                    .ok_or("Usage: worldborder damage amount <per block>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder damage amount <per block>")?;
+                self.border.damage_per_block = amount;
+                Ok(format!("Set world border damage to {amount} per block"))
+            }
+            "damage_buffer" => {
+                let amount: f64 = args
+                    .first()
+                    .ok_or("Usage: worldborder damage buffer <blocks>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder damage buffer <blocks>")?;
+                self.border.safe_zone = amount;
+                Ok(format!("Set world border damage buffer to {amount}"))
+            }
+            "warning" => {
+                let distance: i32 = args
+                    .first()
+                    .ok_or("Usage: worldborder warning distance|time <value>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder warning distance|time <value>")?;
+                self.border.warning_blocks = distance;
+                Ok(format!("Set world border warning distance to {distance}"))
+            }
+            "warning_time" => {
+                let time: i32 = args
+                    .first()
+                    .ok_or("Usage: worldborder warning time <value>")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder warning time <value>")?;
+                self.border.warning_time = time;
+                Ok(format!("Set world border warning time to {time}"))
+            }
+            "add" => {
+                let delta: f64 = args
+                    .first()
+                    .ok_or("Usage: worldborder add <distance> [time]")?
+                    .parse()
+                    .map_err(|_| "Usage: worldborder add <distance> [time]")?;
+                let target = (self.border_extent.size + delta).clamp(0.0, MAX_SIZE);
+                let ticks: i64 = match args.get(1) {
+                    Some(raw) => crate::worldclock::parse_time_ticks(raw)?,
+                    None => 0,
+                };
+                self.border.size = target;
+                self.border.lerp_target = target;
+                self.border.lerp_time = ticks;
+                self.border_extent = if ticks > 0 {
+                    BorderExtent::lerping(self.border_extent.size, target, ticks, self.clock.game_time)
+                } else {
+                    BorderExtent::static_size(target)
+                };
+                Ok(format!("Moved world border to {target} blocks wide"))
+            }
+            other => Err(format!("Usage: worldborder <get|set|center|damage|warning|add> ({other})")),
+        }
+    }
+
+    /// 原生 `WorldBorder#isWithinBounds`：玩家能否站在该点。
+    pub fn border_contains(&self, x: f64, z: f64) -> bool {
+        self.border_extent
+            .contains(self.border.center_x, self.border.center_z, x, z)
+    }
+
+    /// 原生 `WorldBorder#clampVec3ToBound`：把坐标夹回边界内。
+    pub fn border_clamp(&self, x: f64, z: f64) -> (f64, f64) {
+        self.border_extent
+            .clamp(self.border.center_x, self.border.center_z, x, z)
     }
 
     /// Native `/gamerule <name> [value]`：读或写 `game_rules.dat` 的一条规则。
@@ -5843,9 +6014,11 @@ impl BlockWorld {
         let clocks_path = crate::clock_saved_data::WorldClocksSavedData::sidecar_path(dir);
         let weather_path = crate::clock_saved_data::WeatherSavedData::sidecar_path(dir);
         let rules_path = crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(dir);
+        let border_path = crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(dir);
         let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
         let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
         let rules_on_disk = crate::game_rules_saved_data::GameRulesSavedData::read(&rules_path)?;
+        let border_on_disk = crate::world_border_saved_data::WorldBorderSavedData::read(&border_path)?;
         let weather_sidecar_present = weather_on_disk.is_some();
         let rules_sidecar_present = rules_on_disk.is_some();
         let mut clock_saved_data = clocks_on_disk.unwrap_or_else(crate::clock_saved_data::WorldClocksSavedData::fresh);
@@ -5858,6 +6031,9 @@ impl BlockWorld {
                 &crate::game_rule_data::GAME_RULE_DEFAULTS,
             )?,
         };
+        // A world without the Native border file starts at `Settings.DEFAULT`.
+        let mut border_saved_data = border_on_disk
+            .unwrap_or_else(crate::world_border_saved_data::WorldBorderSavedData::fresh);
 
         // WorldStorage::try_open_with_seed creates directories and writes
         // worldgen/level data for a fresh world, so all Native sidecars must be
@@ -5865,6 +6041,7 @@ impl BlockWorld {
         clock_saved_data.validate_writable()?;
         weather_saved_data.validate_writable()?;
         game_rules.validate_writable()?;
+        border_saved_data.validate_writable()?;
         let clock_from_sidecar = clock_saved_data.clock(crate::clock_saved_data::OVERWORLD_CLOCK)?;
         if let Some(clock) = clock_from_sidecar {
             // Native `Codec.FLOAT` accepts NaN, but a runtime clock cannot hold a
@@ -5961,6 +6138,11 @@ impl BlockWorld {
                 crate::game_rules_saved_data::RuleValue::Bool(regen),
             )?;
         }
+        // Native `WorldBorder#applySettings`: the persisted size plus a pending
+        // lerp (if `lerp_time > 0`) become the live extent.
+        world.border = border_saved_data.settings()?;
+        world.border_extent = border_saved_data.initial_extent(world.clock.game_time)?;
+        world.border_saved_data = border_saved_data;
         world.states = crate::storage::WorldStorage::load_state_overrides(storage.root())
             .into_iter()
             .map(|(x, y, z, state)| ((x, y, z), state))
@@ -6274,6 +6456,10 @@ impl BlockWorld {
             .map(|(key, runtime)| (*key, runtime.clone()))
             .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
+        // The persisted settings carry the live size; a still-running lerp keeps
+        // its remaining time so a reopen continues the same move. Computed before
+        // `storage` is mutably borrowed below.
+        let border_to_save = self.border_settings_for_save();
         let Some(storage) = self.storage.as_mut() else { return Ok(()) };
         let world_dir = storage.root().to_path_buf();
         for chunk in &snapshots {
@@ -6380,6 +6566,12 @@ impl BlockWorld {
         )?;
         self.game_rules.save(
             &crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&world_dir),
+        )?;
+        // The persisted settings carry the live size; a still-running lerp keeps
+        // its remaining time so a reopen continues the same move.
+        self.border_saved_data.set_settings(border_to_save)?;
+        self.border_saved_data.save(
+            &crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(&world_dir),
         )?;
         storage.save_level()?;
         // E72: `MinecraftServer.saveEverything` also saves every
@@ -9468,6 +9660,63 @@ mod tests {
         world.save_world().unwrap();
         let saved=crate::game_rules_saved_data::GameRulesSavedData::read(&crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&dir)).unwrap().unwrap();
         assert_eq!(saved.get("minecraft:natural_health_regeneration").unwrap(),Some(crate::game_rules_saved_data::RuleValue::Bool(false)));
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_world_border_survives_a_cold_reopen_including_a_running_lerp(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_border_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4254,&dir);
+        // The fresh world starts at the native default.
+        assert_eq!(world.border,crate::world_border_saved_data::BorderSettings::default());
+        assert_eq!(world.border_extent.size,crate::world_border_saved_data::MAX_SIZE);
+        world.apply_world_border("set",&["1000"]).unwrap();
+        world.apply_world_border("center",&["64","-32"]).unwrap();
+        world.apply_world_border("damage",&["0.4"]).unwrap();
+        // A timed move is still running when the world is saved.
+        world.apply_world_border("set",&["200","10s"]).unwrap();
+        assert!(world.border_extent.is_lerping());
+        world.save_world().unwrap();
+
+        let saved=crate::world_border_saved_data::WorldBorderSavedData::read(&crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(&dir)).unwrap().expect("world_border sidecar written by save");
+        let settings=saved.settings().unwrap();
+        assert_eq!(settings.center_x,64.0);
+        assert_eq!(settings.center_z,-32.0);
+        assert_eq!(settings.damage_per_block,0.4);
+        assert_eq!(settings.lerp_target,200.0);
+        assert_eq!(settings.lerp_time,200,"the remaining lerp time is persisted");
+
+        // The reopen resumes the same move instead of jumping to the target.
+        let reopened=BlockWorld::with_storage(4254,&dir);
+        assert_eq!(reopened.border.center_x,64.0);
+        assert_eq!(reopened.border.warning_blocks,5);
+        assert!(reopened.border_extent.is_lerping());
+        assert_eq!(reopened.border_extent.to,200.0);
+        assert_eq!(reopened.border_extent.size,1000.0,"it starts where the save left it");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_border_lerp_converges_through_the_tick_loop_and_clamps_players(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_border_lerp_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4255,&dir);
+        world.apply_world_border("set",&["100"]).unwrap();
+        world.apply_world_border("set",&["20","2s"]).unwrap();
+        assert!(world.border_contains(0.0,0.0));
+        assert!(world.border_contains(49.9,0.0));
+        assert!(!world.border_contains(50.0,0.0),"the 100-wide border's max edge is exclusive");
+        assert!(!world.border_contains(60.0,0.0),"outside the 100-wide border");
+
+        // 40 ticks (2 s) at 20 Hz brings it to the target.
+        for _ in 0..40 { world.claim_world_tick_for_test(); }
+        assert_eq!(world.border_extent.size,20.0);
+        assert!(!world.border_extent.is_lerping());
+        assert!(!world.border_contains(12.0,0.0),"12 is outside a 20-wide border");
+        assert!(world.border_contains(9.0,0.0));
+
+        // Clamping pulls a far player back inside.
+        let (x,z)=world.border_clamp(500.0,-500.0);
+        assert!(world.border_contains(x,z));
         let _=std::fs::remove_dir_all(&dir);
     }
 

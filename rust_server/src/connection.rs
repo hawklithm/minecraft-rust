@@ -6493,6 +6493,92 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn worldborder_command_drives_the_native_settings_and_broadcasts_packets() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+        // `get` reports the native default (MAX_SIZE wide).
+        let reply = run_command(&state, "worldborder get");
+        assert!(reply.contains("59999968"), "{reply}");
+
+        let reply = run_command(&state, "worldborder set 1000");
+        assert_eq!(reply, "Set world border to 1000 blocks wide");
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.border_extent.size, 1000.0);
+            let ids: Vec<u32> = world
+                .pending_client_packets
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            assert!(ids.contains(&crate::game_packets_data::CB_SET_BORDER_SIZE), "{ids:?}");
+            assert!(
+                ids.contains(&crate::game_packets_data::CB_SET_BORDER_CENTER),
+                "{ids:?}"
+            );
+            assert!(
+                ids.contains(&crate::game_packets_data::CB_SET_BORDER_WARNING_DELAY),
+                "{ids:?}"
+            );
+            assert!(
+                ids.contains(&crate::game_packets_data::CB_SET_BORDER_WARNING_DISTANCE),
+                "{ids:?}"
+            );
+            world.pending_client_packets.clear();
+        }
+
+        // A timed change becomes a lerp and broadcasts CB 91 instead of CB 92.
+        let reply = run_command(&state, "worldborder set 200 10s");
+        assert!(reply.contains("200"), "{reply}");
+        {
+            let world = state.world.lock().unwrap();
+            assert!(world.border_extent.is_lerping());
+            assert_eq!(world.border_extent.lerp_end, world.clock.game_time + 200);
+            let ids: Vec<u32> = world
+                .pending_client_packets
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            assert!(
+                ids.contains(&crate::game_packets_data::CB_SET_BORDER_LERP_SIZE),
+                "{ids:?}"
+            );
+            assert!(!ids.contains(&crate::game_packets_data::CB_SET_BORDER_SIZE), "{ids:?}");
+        }
+
+        // Centre and damage/warning subcommands.
+        assert_eq!(
+            run_command(&state, "worldborder center 100 -50"),
+            "Set world border center to 100, -50"
+        );
+        let reply = run_command(&state, "worldborder damage amount 0.5");
+        assert_eq!(reply, "Set world border damage to 0.5 per block");
+        assert_eq!(
+            run_command(&state, "worldborder warning distance 15"),
+            "Set world border warning distance to 15"
+        );
+        assert_eq!(
+            run_command(&state, "worldborder warning time 40"),
+            "Set world border warning time to 40"
+        );
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.border.center_x, 100.0);
+            assert_eq!(world.border.center_z, -50.0);
+            assert_eq!(world.border.damage_per_block, 0.5);
+            assert_eq!(world.border.warning_blocks, 15);
+            assert_eq!(world.border.warning_time, 40);
+        }
+        // Bad input is reported, not silently defaulted.
+        assert!(run_command(&state, "worldborder set nonsense").starts_with("Usage:"));
+        assert!(run_command(&state, "worldborder center 1").starts_with("Usage:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn time_command_uses_native_arguments_and_absolute_totals() {
         let (state, dir) = state_with_ops();
         {
@@ -6829,6 +6915,67 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                     "Weather changed to thunder".into()
                 }
                 _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),
+            }
+        }
+        "worldborder" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            // 原生 `WorldBorderCommand` 的根子命令：get / set / center / damage /
+            // warning / add。`damage|warning` 下的二级词由这里合并处理。
+            let sub = parts.get(1).copied().unwrap_or("get");
+            let (action, args) = match sub {
+                // `damage amount <n>` / `damage buffer <n>`: the second word selects.
+                "damage" => match parts.get(2).copied() {
+                    Some("buffer") => ("damage_buffer", parts.get(3..).unwrap_or(&[]).to_vec()),
+                    _ => ("damage", parts.get(3..).unwrap_or(&[]).to_vec()),
+                },
+                "warning" => match parts.get(2).copied() {
+                    Some("time") => ("warning_time", parts.get(3..).unwrap_or(&[]).to_vec()),
+                    _ => ("warning", parts.get(3..).unwrap_or(&[]).to_vec()),
+                },
+                other => (other, parts.get(2..).unwrap_or(&[]).to_vec()),
+            };
+            match w.apply_world_border(action, &args) {
+                Ok(message) => {
+                    // 改完立即向在线客户端广播新边界状态（原版由
+                    // `BorderChangeListener` 产生 44/90/91/92/93/94）。
+                    let center = (w.border.center_x, w.border.center_z);
+                    let size = w.border_extent.size;
+                    let from = w.border_extent.from;
+                    let to = w.border_extent.to;
+                    let lerping = w.border_extent.is_lerping();
+                    let remaining = (w.border_extent.lerp_end - w.clock.game_time).max(0);
+                    let warning_time = w.border.warning_time.max(0) as u32;
+                    let warning_blocks = w.border.warning_blocks.max(0) as u32;
+                    w.pending_client_packets.push((
+                        crate::game_packets_data::CB_SET_BORDER_CENTER,
+                        crate::game_packets_extra::encode_set_border_center(center),
+                    ));
+                    if lerping {
+                        w.pending_client_packets.push((
+                            crate::game_packets_data::CB_SET_BORDER_LERP_SIZE,
+                            crate::game_packets_extra::encode_set_border_lerp_size(
+                                from, to, remaining,
+                            ),
+                        ));
+                    } else {
+                        w.pending_client_packets.push((
+                            crate::game_packets_data::CB_SET_BORDER_SIZE,
+                            crate::game_packets_extra::encode_set_border_size(size),
+                        ));
+                    }
+                    w.pending_client_packets.push((
+                        crate::game_packets_data::CB_SET_BORDER_WARNING_DELAY,
+                        crate::game_packets_extra::encode_set_border_warning_delay(warning_time),
+                    ));
+                    w.pending_client_packets.push((
+                        crate::game_packets_data::CB_SET_BORDER_WARNING_DISTANCE,
+                        crate::game_packets_extra::encode_set_border_warning_distance(
+                            warning_blocks,
+                        ),
+                    ));
+                    message
+                }
+                Err(error) => error,
             }
         }
         "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "defaultgamemode" | "vitals" | "respawn" | "kill"
