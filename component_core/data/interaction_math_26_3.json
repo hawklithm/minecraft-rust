@@ -1,0 +1,179 @@
+{
+  "protocol": 777,
+  "trig": [
+    {
+      "angle_bits": "0",
+      "sin_bits": 0,
+      "cos_bits": 1065353216
+    },
+    {
+      "angle_bits": "8000000000000000",
+      "sin_bits": 0,
+      "cos_bits": 1065353216
+    },
+    {
+      "angle_bits": "3f50624dd2f1a9fc",
+      "sin_bits": 981160911,
+      "cos_bits": 1065353208
+    },
+    {
+      "angle_bits": "bf50624dd2f1a9fc",
+      "sin_bits": 3128644559,
+      "cos_bits": 1065353207
+    },
+    {
+      "angle_bits": "3fb999999999999a",
+      "sin_bits": 1036809106,
+      "cos_bits": 1065269406
+    },
+    {
+      "angle_bits": "bfb999999999999a",
+      "sin_bits": 3184292754,
+      "cos_bits": 1065269245
+    },
+    {
+      "angle_bits": "3ff0000000000000",
+      "sin_bits": 1062693212,
+      "cos_bits": 1057641281
+    },
+    {
+      "angle_bits": "400921fb54442d18",
+      "sin_bits": 621621554,
+      "cos_bits": 3212836864
+    },
+    {
+      "angle_bits": "400921fb60000000",
+      "sin_bits": 621621554,
+      "cos_bits": 3212836864
+    },
+    {
+      "angle_bits": "c00921fb54442d18",
+      "sin_bits": 621621554,
+      "cos_bits": 3212836864
+    },
+    {
+      "angle_bits": "412e848000000000",
+      "sin_bits": 3199416291,
+      "cos_bits": 1064291828
+    },
+    {
+      "angle_bits": "c12e848000000000",
+      "sin_bits": 1051932643,
+      "cos_bits": 1064291828
+    },
+    {
+      "angle_bits": "46293e5939a08cea",
+      "sin_bits": 3100184539,
+      "cos_bits": 3100184539
+    },
+    {
+      "angle_bits": "c6293e5939a08cea",
+      "sin_bits": 0,
+      "cos_bits": 0
+    },
+    {
+      "angle_bits": "7ff8000000000000",
+      "sin_bits": 0,
+      "cos_bits": 0
+    },
+    {
+      "angle_bits": "7ff0000000000000",
+      "sin_bits": 3100184539,
+      "cos_bits": 3100184539
+    },
+    {
+      "angle_bits": "fff0000000000000",
+      "sin_bits": 0,
+      "cos_bits": 0
+    }
+  ],
+  "rays": [
+    {
+      "pitch": 0.0,
+      "yaw": 0.0,
+      "vector_bits": [
+        "0",
+        "8000000000000000",
+        "3ff0000000000000"
+      ]
+    },
+    {
+      "pitch": 0.0,
+      "yaw": 90.0,
+      "vector_bits": [
+        "bff0000000000000",
+        "8000000000000000",
+        "0"
+      ]
+    },
+    {
+      "pitch": 0.0,
+      "yaw": 180.0,
+      "vector_bits": [
+        "3ca1a62640000000",
+        "8000000000000000",
+        "bff0000000000000"
+      ]
+    },
+    {
+      "pitch": 90.0,
+      "yaw": 0.0,
+      "vector_bits": [
+        "0",
+        "bff0000000000000",
+        "3ca1a62640000000"
+      ]
+    },
+    {
+      "pitch": -90.0,
+      "yaw": 0.0,
+      "vector_bits": [
+        "0",
+        "3ff0000000000000",
+        "0"
+      ]
+    },
+    {
+      "pitch": 12.5,
+      "yaw": 73.25,
+      "vector_bits": [
+        "bfedea6740000000",
+        "bfcbb296e0000000",
+        "3fd20193c0000000"
+      ]
+    },
+    {
+      "pitch": -33.125,
+      "yaw": -159.875,
+      "vector_bits": [
+        "3fd2714820000000",
+        "3fe17c83e0000000",
+        "bfe9295d00000000"
+      ]
+    },
+    {
+      "pitch": 0.001,
+      "yaw": 359.999,
+      "vector_bits": [
+        "3f1921fb60000000",
+        "8000000000000000",
+        "3ff0000000000000"
+      ]
+    },
+    {
+      "pitch": 80.25,
+      "yaw": 1000000.0,
+      "vector_bits": [
+        "3fc558b8a0000000",
+        "bfef89aaa0000000",
+        "3f9e304fc0000000"
+      ]
+    }
+  ],
+  "block_interaction_range": {
+    "id": 8,
+    "default": 4.5,
+    "min": 0.0,
+    "max": 64.0
+  }
+}
