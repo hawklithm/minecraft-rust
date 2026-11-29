@@ -1568,32 +1568,78 @@ impl WorldStorage {
         villager_data_from_nbt(&root)
     }
 
-    /// Load a region image from disk on first touch.
-    fn region_mut(&mut self, region: (i32, i32)) -> &mut RegionFile {
-        if !self.regions.contains_key(&region) {
-            let path = self.region_path(region);
-            let rf = match std::fs::read(&path) {
-                Ok(bytes) => RegionFile::from_file_bytes(bytes, DEFAULT_VERSION),
-                Err(_) => RegionFile::new(DEFAULT_VERSION),
-            };
-            self.regions.insert(region, rf);
+    /// Load and validate a whole region before exposing any slot, including an
+    /// empty one. A legacy 16x16-folded header or a damaged record therefore
+    /// cannot be mistaken for a cold chunk and regenerated over.
+    fn load_region_checked(&self, region: (i32, i32)) -> Result<RegionFile, String> {
+        let path = self.region_path(region);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RegionFile::new(DEFAULT_VERSION));
+            }
+            Err(error) => return Err(format!("read region {}: {error}", path.display())),
+        };
+        let rf = RegionFile::from_file_bytes_checked(bytes, DEFAULT_VERSION)
+            .map_err(|error| format!("decode region {}: {error}", path.display()))?;
+        for (index, offset) in rf.offsets.iter().copied().enumerate() {
+            if offset == 0 { continue; }
+            let local_x = (index % 32) as i32;
+            let local_z = (index / 32) as i32;
+            let chunk_x = region.0 * 32 + local_x;
+            let chunk_z = region.1 * 32 + local_z;
+            let pos = ChunkPos2D { x: local_x, z: local_z };
+            let (_version, raw) = rf.read_chunk_checked(pos).map_err(|error| {
+                format!("read chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+            })?.ok_or_else(|| format!("region {} has a non-empty header slot ({local_x},{local_z}) with no chunk record", path.display()))?;
+            let compound = chunk_nbt::chunk_from_bytes(&raw)
+                .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}) in {}: {error:?}", path.display()))?;
+            let nbt_x = match compound.get("xPos") { Some(Tag::Int(value)) => *value, _ => {
+                return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer xPos", path.display()));
+            }};
+            let nbt_z = match compound.get("zPos") { Some(Tag::Int(value)) => *value, _ => {
+                return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer zPos", path.display()));
+            }};
+            if (nbt_x, nbt_z) != (chunk_x, chunk_z) {
+                return Err(format!("region {} header slot ({local_x},{local_z}) contains chunk NBT ({nbt_x},{nbt_z}); expected ({chunk_x},{chunk_z}); refusing legacy/misindexed region", path.display()));
+            }
+            WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64)
+                .map_err(|error| format!("validate chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display()))?;
         }
-        self.regions.get_mut(&region).expect("region just inserted")
+        Ok(rf)
     }
 
-    /// Stored chunk or `None` when the region/chunk has never been written.
-    pub fn load_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Option<WorldChunk> {
+    fn region_mut(&mut self, region: (i32, i32)) -> Result<&mut RegionFile, String> {
+        if !self.regions.contains_key(&region) {
+            let rf = self.load_region_checked(region)?;
+            self.regions.insert(region, rf);
+        }
+        self.regions.get_mut(&region)
+            .ok_or_else(|| format!("region {region:?} was not cached after validation"))
+    }
+
+    /// Stored chunk or `None` only when its validated region has no record.
+    pub fn load_chunk_checked(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<WorldChunk>, String> {
         let region = region_of(chunk_x, chunk_z);
         let slot = chunk_slot(chunk_x, chunk_z);
-        let rf = self.region_mut(region);
-        if !rf.does_chunk_exist(slot) {
-            return None;
-        }
-        let (_version, raw) = rf.read_chunk(slot)?;
-        let compound = chunk_nbt::chunk_from_bytes(&raw).ok()?;
-        let chunk = WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64).ok()?;
+        let path = self.region_path(region);
+        let rf = self.region_mut(region)?;
+        let Some((_version, raw)) = rf.read_chunk_checked(slot).map_err(|error| {
+            format!("read chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })? else { return Ok(None) };
+        let compound = chunk_nbt::chunk_from_bytes(&raw)
+            .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
+        let chunk = WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64)
+            .map_err(|error| format!("decode chunk ({chunk_x},{chunk_z}): {error}"))?;
         self.chunks_loaded += 1;
-        Some(chunk)
+        Ok(Some(chunk))
+    }
+
+    /// Compatibility facade for existing tests/callers. Production loading
+    /// must use `load_chunk_checked` so storage failures remain distinguishable.
+    #[cfg(test)]
+    pub fn load_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Option<WorldChunk> {
+        self.load_chunk_checked(chunk_x, chunk_z).expect("checked test chunk load")
     }
 
     /// Serialize and place a chunk into its region image (no disk write yet).
@@ -1601,7 +1647,7 @@ impl WorldStorage {
         let region = region_of(chunk.x, chunk.z);
         let slot = chunk_slot(chunk.x, chunk.z);
         let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
-        self.region_mut(region).write_chunk(slot, &raw)?;
+        self.region_mut(region)?.write_inline_chunk(slot, &raw)?;
         self.dirty.insert(region, ());
         self.chunks_saved += 1;
         Ok(())
@@ -1615,11 +1661,9 @@ impl WorldStorage {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            let bytes = self
-                .regions
-                .get(&region)
-                .map(|rf| rf.to_file_bytes())
-                .unwrap_or_default();
+            let bytes = self.regions.get(&region)
+                .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?
+                .to_file_bytes();
             std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
         }
         self.dirty.clear();
@@ -2141,6 +2185,53 @@ mod tests {
         let reopened = WorldStorage::open_with_seed(&dir, 123456789);
         assert!(!reopened.level_created);
         assert_eq!(reopened.level.seed, -987654321);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_region_is_a_valid_empty_region() {
+        let dir = temp_dir("empty_region_is_missing");
+        let mut storage = WorldStorage::open(&dir);
+        assert!(storage.load_chunk_checked(3, -7).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_folded_slot_is_rejected_before_other_empty_slots_are_exposed() {
+        let dir = temp_dir("legacy_region_slot_mismatch");
+        let mut storage = WorldStorage::open(&dir);
+        let region = region_of(0, 1);
+        let path = storage.region_path(region);
+        let legacy_chunk = generate_chunk(0, 1, 42);
+        let payload = chunk_nbt::chunk_bytes(&legacy_chunk.to_full_chunk_nbt());
+        let mut file = RegionFile::new(DEFAULT_VERSION);
+        // The pre-32x32 project index folds (0,1) into slot 16, which the
+        // native 32x32 index interprets as (16,0).
+        file.write_chunk(ChunkPos2D { x: 16, z: 0 }, &payload).unwrap();
+        let original = file.to_file_bytes();
+        std::fs::write(&path, &original).unwrap();
+
+        let error = storage.load_chunk_checked(1, 1).unwrap_err();
+        assert!(error.contains("contains chunk NBT (0,1)"), "{error}");
+        assert!(storage.save_chunk(&generate_chunk(1, 1, 42)).is_err());
+        storage.flush().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_region_bytes_are_reported_and_never_replaced() {
+        let dir = temp_dir("damaged_region_no_replace");
+        let mut storage = WorldStorage::open(&dir);
+        let path = storage.region_path(region_of(0, 0));
+        let original = b"truncated region bytes";
+        std::fs::write(&path, original).unwrap();
+
+        let error = storage.load_chunk_checked(0, 0).unwrap_err();
+        assert!(error.contains("truncated"), "{error}");
+        assert!(storage.save_chunk(&generate_chunk(0, 0, 42)).is_err());
+        storage.flush().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

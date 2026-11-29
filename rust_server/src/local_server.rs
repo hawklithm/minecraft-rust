@@ -174,7 +174,8 @@ impl LocalServerHandle {
                 effective_difficulty_locked,
             ).map_err(LocalServerError::Initialization)?;
             world.save_world().map_err(LocalServerError::Initialization)?;
-            world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+            world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS)
+                .map_err(LocalServerError::Initialization)?;
         }
 
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;

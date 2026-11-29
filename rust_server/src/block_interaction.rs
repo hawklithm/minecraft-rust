@@ -5915,15 +5915,30 @@ impl BlockWorld {
     /// Load a persisted chunk if present, otherwise return the seed needed to
     /// generate it. Callers can release the world lock before doing that CPU
     /// work, then use `insert_generated_chunk_if_missing` to publish the result.
+    #[cfg(test)]
     pub fn chunk_generation_seed_if_missing(&mut self, cx: i32, cz: i32) -> Option<u64> {
+        self.try_chunk_generation_seed_if_missing(cx, cz).expect("chunk storage failure")
+    }
+
+    pub fn try_chunk_generation_seed_if_missing(&mut self, cx: i32, cz: i32) -> Result<Option<u64>, String> {
         if self.chunks.contains_key(&(cx, cz)) {
-            return None;
+            return Ok(None);
         }
-        if let Some(stored) = self.storage.as_mut().and_then(|s| s.load_chunk(cx, cz)) {
+        let stored = match self.storage.as_mut() {
+            Some(storage) => match storage.load_chunk_checked(cx, cz) {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    self.component_storage_error = Some(error.clone());
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        if let Some(stored) = stored {
             self.insert_chunk(cx, cz, stored);
-            None
+            Ok(None)
         } else {
-            Some(self.seed)
+            Ok(Some(self.seed))
         }
     }
 
@@ -5942,12 +5957,17 @@ impl BlockWorld {
     }
 
     /// First generation is persisted exactly like vanilla's chunk load path.
+    #[cfg(test)]
     pub fn get_or_generate(&mut self, cx: i32, cz: i32) -> &mut WorldChunk {
-        if let Some(seed) = self.chunk_generation_seed_if_missing(cx, cz) {
+        self.try_get_or_generate(cx, cz).expect("chunk storage failure")
+    }
+
+    pub fn try_get_or_generate(&mut self, cx: i32, cz: i32) -> Result<&mut WorldChunk, String> {
+        if let Some(seed) = self.try_chunk_generation_seed_if_missing(cx, cz)? {
             let chunk = generate_chunk(cx, cz, seed);
             self.insert_generated_chunk_if_missing(cx, cz, chunk);
         }
-        self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted")
+        Ok(self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted"))
     }
 
     fn mark_sky_dirty_neighborhood(&mut self, cx: i32, cz: i32) {
@@ -7316,7 +7336,10 @@ impl BlockWorld {
         }
         let cx = x >> 4;
         let cz = z >> 4;
-        let chunk = self.get_or_generate(cx, cz);
+        let chunk = match self.try_get_or_generate(cx, cz) {
+            Ok(chunk) => chunk,
+            Err(_) => return false,
+        };
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
         let yi = (y - MIN_Y) as usize;
@@ -7853,16 +7876,21 @@ impl BlockWorld {
 /// S3 (E57): generate every chunk of a `(2*radius+1)²` region around a
     /// centre chunk and
 /// return the keys in a stable order (batch streaming).
+    #[cfg(test)]
     pub fn ensure_region(&mut self, center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
+        self.try_ensure_region(center, radius).expect("chunk storage failure")
+    }
+
+    pub fn try_ensure_region(&mut self, center: (i32, i32), radius: i32) -> Result<Vec<(i32, i32)>, String> {
         let mut out = Vec::new();
         for dcx in -radius..=radius {
             for dcz in -radius..=radius {
                 let key = (center.0 + dcx, center.1 + dcz);
-                self.get_or_generate(key.0, key.1);
+                self.try_get_or_generate(key.0, key.1)?;
                 out.push(key);
             }
         }
-        out
+        Ok(out)
     }
 
     /// R04.2c: `AbstractFurnaceBlockEntity#onRemove` -> `ContainerHelper.dropAllItems`.
@@ -13893,6 +13921,7 @@ mod tests {
 // assert_eq!(block_drops("bedrock", false, true), None);
 }
 
+    #[cfg(test)]
     fn world_with_surface_block(pos: Pos, id: u32) -> BlockWorld {
         let mut w = BlockWorld::new(42);
         // Build the chunk from the pinned worldgen, then force the
@@ -16285,6 +16314,22 @@ mod runtime_save_error_tests {
         assert_ne!(resolved, temp_root, "cleanup target must not be the temp root");
         assert!(resolved.starts_with(&temp_root), "cleanup target escaped temp root: {}", resolved.display());
         std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn corrupt_region_never_generates_a_replacement_chunk() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_region_failure_{}_{}", std::process::id(), rand::random::<u64>(),
+        ));
+        let mut world = BlockWorld::with_storage(42, &dir);
+        let path = dir.join("region/r.0.0.mca");
+        let damaged = b"truncated region";
+        std::fs::write(&path, damaged).unwrap();
+        assert!(world.try_get_or_generate(0, 0).is_err());
+        assert!(world.chunk(0, 0).is_none());
+        assert!(world.save_world().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

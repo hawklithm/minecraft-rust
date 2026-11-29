@@ -197,6 +197,51 @@ impl RegionFile {
         rf
     }
 
+    /// Strict region loader for callers that must not silently discard corrupt entries.
+    pub fn from_file_bytes_checked(bytes: Vec<u8>, version: u8) -> Result<Self, String> {
+        if bytes.len() < 8192 {
+            return Err(format!("region header is truncated: {} bytes", bytes.len()));
+        }
+        if bytes.len() % SECTOR_BYTES != 0 || bytes.len() > SECTOR_INTS * SECTOR_BYTES {
+            return Err(format!("region length {} exceeds supported whole-sector layout", bytes.len()));
+        }
+        let mut rf = RegionFile::new(version);
+        let mut occupied = vec![false; SECTOR_INTS];
+        let available_sectors = bytes.len() / SECTOR_BYTES;
+
+        for i in 0..SECTOR_INTS {
+            let offset = u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            let timestamp = u32::from_be_bytes(bytes[4096 + i * 4..4096 + i * 4 + 4].try_into().unwrap());
+            if offset == 0 {
+                continue;
+            }
+            let start = sector_number(offset) as usize;
+            let count = num_sectors(offset) as usize;
+            let end = start.checked_add(count).ok_or_else(|| format!("slot {i} sector range overflows"))?;
+            if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+                return Err(format!("slot {i} has invalid sector range {start}..{end}"));
+            }
+            if end > available_sectors {
+                return Err(format!("slot {i} references truncated sectors {start}..{end}"));
+            }
+            if occupied[start..end].iter().any(|&used| used) {
+                return Err(format!("slot {i} overlaps another chunk's sectors"));
+            }
+            occupied[start..end].fill(true);
+            rf.offsets[i] = offset;
+            rf.timestamps[i] = timestamp;
+            for sector in start..end {
+                let src = sector * SECTOR_BYTES;
+                rf.sectors[sector - RESERVED_SECTORS]
+                    .copy_from_slice(&bytes[src..src + SECTOR_BYTES]);
+            }
+            rf.bitmap.force(start, count);
+        }
+
+        rf.sectors.truncate(available_sectors.saturating_sub(RESERVED_SECTORS));
+        Ok(rf)
+    }
+
     /// Serialize back to the on-disk layout (8192 header + sector data).
     pub fn to_file_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(8192 + self.sectors.len() * SECTOR_BYTES);
@@ -213,7 +258,7 @@ impl RegionFile {
     }
 
     fn offset_index(&self, pos: ChunkPos2D) -> usize {
-        ((pos.z & 0xF) * 16 + (pos.x & 0xF)) as usize
+        ((pos.z & 0x1F) * 32 + (pos.x & 0x1F)) as usize
     }
 
     pub fn does_chunk_exist(&self, pos: ChunkPos2D) -> bool {
@@ -295,6 +340,24 @@ impl RegionFile {
     /// file at >= 256), patch the header, update the timestamp.
     pub fn write_chunk(&mut self, pos: ChunkPos2D, nbt: &[u8]) -> Result<(), String> {
         let compressed = self.compress(nbt)?;
+        self.write_compressed_chunk(pos, compressed)
+    }
+
+    /// Write only records that fit inline in the region file.
+    ///
+    /// External-sized chunks are rejected before the existing slot or sectors are changed.
+    pub fn write_inline_chunk(&mut self, pos: ChunkPos2D, nbt: &[u8]) -> Result<(), String> {
+        let compressed = self.compress(nbt)?;
+        let sectors_needed = size_to_sectors(CHUNK_HEADER_SIZE + compressed.len());
+        if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD {
+            return Err(format!(
+                "chunk requires external storage ({sectors_needed} sectors)"
+            ));
+        }
+        self.write_compressed_chunk(pos, compressed)
+    }
+
+    fn write_compressed_chunk(&mut self, pos: ChunkPos2D, compressed: Vec<u8>) -> Result<(), String> {
         // record = [int32 length][version byte][compressed]; length counts the
         // version byte (Java: streamLength = length - 1)
         let full = CHUNK_HEADER_SIZE + compressed.len();
@@ -306,9 +369,15 @@ impl RegionFile {
             let ns = num_sectors(old) as usize;
             self.bitmap.free(sn, ns);
         }
+        let allocation = if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD { 1 } else { sectors_needed };
+        let Some(sn) = self.bitmap.allocate(allocation) else {
+            if old != 0 {
+                self.bitmap.force(sector_number(old) as usize, num_sectors(old) as usize);
+            }
+            return Err("region out of sectors".into());
+        };
         if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD {
             // external stream: 1-sector stub, payload to .mcc
-            let sn = self.bitmap.allocate(1).ok_or("region out of sectors")?;
             self.external.insert((pos.x, pos.z), compressed);
             let mut buf = vec![0; SECTOR_BYTES];
             buf[0..4].copy_from_slice(&1i32.to_be_bytes());
@@ -321,7 +390,6 @@ impl RegionFile {
             }
             self.offsets[idx] = pack_sector_offset(sn as u32, 1);
         } else {
-            let sn = self.bitmap.allocate(sectors_needed).ok_or("region out of sectors")?;
             let mut buf = vec![0; full];
             buf[0..4].copy_from_slice(&((compressed.len() + 1) as i32).to_be_bytes());
             buf[4] = self.version;
@@ -377,6 +445,57 @@ impl RegionFile {
             return None;
         }
         Some((version_byte, self.decompress(version_byte, &buf[5..5 + stream_len]).ok()?))
+    }
+
+    /// Strict chunk reader: an empty slot is `Ok(None)`; malformed records fail explicitly.
+    pub fn read_chunk_checked(&self, pos: ChunkPos2D) -> Result<Option<(u8, Vec<u8>)>, String> {
+        let offset = self.offsets[self.offset_index(pos)];
+        if offset == 0 {
+            return Ok(None);
+        }
+        let start = sector_number(offset) as usize;
+        let count = num_sectors(offset) as usize;
+        let end = start.checked_add(count).ok_or("chunk sector range overflows")?;
+        if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+            return Err(format!("invalid chunk sector range {start}..{end}"));
+        }
+        if end - RESERVED_SECTORS > self.sectors.len() {
+            return Err(format!("chunk sector range {start}..{end} is truncated"));
+        }
+        let mut record = Vec::with_capacity(count * SECTOR_BYTES);
+        for sector in start..end {
+            record.extend_from_slice(&self.sectors[sector - RESERVED_SECTORS]);
+        }
+        if record.len() < CHUNK_HEADER_SIZE {
+            return Err("chunk record header is truncated".to_string());
+        }
+        let length = i32::from_be_bytes(record[0..4].try_into().unwrap());
+        if length < 1 {
+            return Err(format!("invalid chunk record length {length}"));
+        }
+        let stream_length = length as usize - 1;
+        let version_byte = record[4];
+        if version_byte & EXTERNAL_STREAM_FLAG != 0 {
+            if length != 1 {
+                return Err(format!("external chunk stub has invalid length {length}"));
+            }
+            let version = version_byte & !EXTERNAL_STREAM_FLAG;
+            if !matches!(version, VERSION_GZIP | VERSION_DEFLATE | VERSION_NONE | VERSION_LZ4) {
+                return Err(format!("unsupported external chunk version {version}"));
+            }
+            let compressed = self.external.get(&(pos.x, pos.z))
+                .ok_or_else(|| format!("external chunk payload missing for ({}, {})", pos.x, pos.z))?;
+            let data = self.decompress(version, compressed)?;
+            return Ok(Some((version, data)));
+        }
+        if stream_length == 0 {
+            return Err("internal chunk record has no compressed payload".to_string());
+        }
+        if stream_length > record.len() - CHUNK_HEADER_SIZE {
+            return Err(format!("chunk record length {length} exceeds allocated sectors"));
+        }
+        let data = self.decompress(version_byte, &record[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + stream_length])?;
+        Ok(Some((version_byte, data)))
     }
 
     /// clear() (L258-273): zero the header entry, free sectors, drop external.
@@ -464,6 +583,38 @@ mod tests {
     }
 
     #[test]
+    fn inline_write_rejects_external_sized_replacement_without_mutation() {
+        let position = pos(4, 7);
+        let mut rf = RegionFile::new(VERSION_NONE);
+        rf.write_chunk(position, b"preserve this existing chunk").unwrap();
+        let index = rf.offset_index(position);
+        let old_offset = rf.offsets[index];
+        let old_timestamp = rf.timestamps[index];
+        let old_data = rf.read_chunk(position).unwrap();
+        let old_sectors = rf.sector_count();
+        let too_large = vec![0xA5; EXTERNAL_CHUNK_THRESHOLD * SECTOR_BYTES];
+
+        let error = rf.write_inline_chunk(position, &too_large).unwrap_err();
+
+        assert!(error.contains("external storage"));
+        assert_eq!(rf.offsets[index], old_offset);
+        assert_eq!(rf.timestamps[index], old_timestamp);
+        assert_eq!(rf.sector_count(), old_sectors);
+        assert_eq!(rf.read_chunk(position), Some(old_data));
+    }
+
+    #[test]
+    fn failed_replacement_restores_previous_sector_allocation() {
+        let mut rf = RegionFile::new(VERSION_NONE);
+        let position = pos(0, 0);
+        rf.write_inline_chunk(position, b"old").unwrap();
+        rf.bitmap.force(2, SECTOR_INTS - 2);
+        assert!(rf.write_inline_chunk(position, &vec![1; SECTOR_BYTES]).is_err());
+        assert_eq!(rf.read_chunk(position).unwrap().1, b"old");
+        assert_eq!(rf.bitmap.allocate(1), None, "old sector must remain reserved after failure");
+    }
+
+    #[test]
     fn clear_removes_internal_and_external() {
         let mut rf = RegionFile::new(VERSION_NONE);
         rf.write_chunk(pos(0, 0), &[1, 2, 3]).unwrap();
@@ -486,11 +637,70 @@ mod tests {
 
         // corrupt an entry to point inside the header (sector < 2) -> zeroed on load
         let mut bad = rf.to_file_bytes();
-        let idx = (10 & 0xF) * 16 + (10 & 0xF);
+        let idx = rf.offset_index(pos(10, 10));
         bad[idx * 4..idx * 4 + 4].copy_from_slice(&1u32.to_be_bytes());
         let rf3 = RegionFile::from_file_bytes(bad, VERSION_DEFLATE);
         assert!(!rf3.does_chunk_exist(pos(10, 10)));
         assert!(rf3.does_chunk_exist(pos(2, 3)));
+    }
+
+    #[test]
+    fn all_region_header_slots_round_trip_independently() {
+        let positions = [pos(0, 0), pos(16, 0), pos(0, 16), pos(16, 16), pos(31, 31)];
+        let mut rf = RegionFile::new(VERSION_DEFLATE);
+
+        for (i, &position) in positions.iter().enumerate() {
+            let payload = format!("chunk at ({}, {}) #{i}", position.x, position.z);
+            rf.write_chunk(position, payload.as_bytes()).unwrap();
+        }
+
+        let indexes: Vec<_> = positions.iter().map(|&p| rf.offset_index(p)).collect();
+        let unique_indexes: std::collections::HashSet<_> = indexes.iter().copied().collect();
+        assert_eq!(unique_indexes.len(), positions.len(), "region slots must be distinct");
+        for (i, &position) in positions.iter().enumerate() {
+            let expected = format!("chunk at ({}, {}) #{i}", position.x, position.z);
+            assert_eq!(rf.read_chunk(position).unwrap().1, expected.as_bytes());
+        }
+
+        let restored = RegionFile::from_file_bytes(rf.to_file_bytes(), VERSION_DEFLATE);
+        for (i, &position) in positions.iter().enumerate() {
+            let expected = format!("chunk at ({}, {}) #{i}", position.x, position.z);
+            assert_eq!(restored.read_chunk(position).unwrap().1, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn checked_region_loader_rejects_truncated_and_overlapping_entries() {
+        assert!(RegionFile::from_file_bytes_checked(vec![0; 8191], VERSION_DEFLATE).is_err());
+        assert!(RegionFile::from_file_bytes_checked(vec![0; 8193], VERSION_DEFLATE).is_err());
+        assert!(RegionFile::from_file_bytes_checked(vec![0; (SECTOR_INTS + 1) * SECTOR_BYTES], VERSION_DEFLATE).is_err());
+
+        let mut truncated = vec![0; 8192];
+        truncated[0..4].copy_from_slice(&pack_sector_offset(2, 1).to_be_bytes());
+        assert!(RegionFile::from_file_bytes_checked(truncated, VERSION_DEFLATE).is_err());
+
+        let mut overlapping = vec![0; 3 * SECTOR_BYTES];
+        overlapping[0..4].copy_from_slice(&pack_sector_offset(2, 1).to_be_bytes());
+        overlapping[4..8].copy_from_slice(&pack_sector_offset(2, 1).to_be_bytes());
+        assert!(RegionFile::from_file_bytes_checked(overlapping, VERSION_DEFLATE).is_err());
+    }
+
+    #[test]
+    fn checked_chunk_reader_reports_invalid_records_and_missing_external_payloads() {
+        let position = pos(0, 0);
+        let index = RegionFile::new(VERSION_DEFLATE).offset_index(position);
+        let mut rf = RegionFile::new(VERSION_DEFLATE);
+        rf.offsets[index] = pack_sector_offset(2, 1);
+
+        assert!(rf.read_chunk_checked(position).is_err(), "zero record length is invalid");
+
+        rf.sectors[0][0..4].copy_from_slice(&1i32.to_be_bytes());
+        rf.sectors[0][4] = VERSION_CUSTOM;
+        assert!(rf.read_chunk_checked(position).is_err(), "unknown compression must fail");
+
+        rf.sectors[0][0..4].copy_from_slice(&1i32.to_be_bytes());
+        rf.sectors[0][4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
+        assert!(rf.read_chunk_checked(position).is_err(), "missing external payload must fail");
     }
 
     #[test]

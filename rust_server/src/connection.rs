@@ -2263,7 +2263,7 @@ async fn configuration_stage(
                 let _ = conn
                     .write_packet_plain(crate::game_packets_data::CB_RECIPE_BOOK_ADD, &recipes)
                     .await;
-                let _ = send_chunk_batch(conn, &state).await;
+                send_chunk_batch(conn, &state).await?;
                 // P2 (E64): seed the tracked view with the two initial batches.
                 sent_chunks = crate::chunk_streaming::view_for(
                     (0, 0),
@@ -2397,7 +2397,7 @@ async fn configuration_stage(
                         &shared_spawn,
                         restored_pose,
                         64,
-                    )
+                    ).map_err(std::io::Error::other)?
                 };
                 let Some((spawn_pos, spawn_rot)) = initial_placement else {
                     let payload = crate::game_packets_extra::encode_disconnect(
@@ -4244,9 +4244,16 @@ async fn sync_chunk_view(
     // remain pending. A center match alone does not imply a complete batch.
     let cold: Vec<_> = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        add.iter().filter_map(|&(cx, cz)| {
-            world.chunk_generation_seed_if_missing(cx, cz).map(|seed| (cx, cz, seed))
-        }).collect()
+        let mut cold = Vec::new();
+        for &(cx, cz) in &add {
+            if let Some(seed) = world
+                .try_chunk_generation_seed_if_missing(cx, cz)
+                .map_err(std::io::Error::other)?
+            {
+                cold.push((cx, cz, seed));
+            }
+        }
+        cold
     };
     if let Some(job) = generation.as_ref() {
         if cold.iter().any(|&(cx, cz, _)| job.cold.contains(&(cx, cz))) {
@@ -4291,9 +4298,11 @@ async fn sync_chunk_view(
             // A newly loaded/generated chunk can carry stale stored light.
             // Settle its loaded neighborhood before freezing any CB 46 bytes.
             world.settle_light_before_chunk_send();
-            add.iter()
-                .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
-                .collect()
+            let mut payloads = Vec::with_capacity(add.len());
+            for &(cx, cz) in &add {
+                payloads.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
+            }
+            payloads
         };
         conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
         for payload in &payloads {
@@ -4304,7 +4313,7 @@ async fn sync_chunk_view(
         // E139: biome data for the chunks that just entered the view.
         let biomes = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-            chunks_biomes_payload(&mut world, &add)
+            chunks_biomes_payload(&mut world, &add).map_err(std::io::Error::other)?
         };
         conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes).await?;
     }
@@ -4335,23 +4344,24 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     // after that signal, blocking `respawn`/`gamerule` for 9-10 s. Packet
     // order stays the same; CB 46 light now reflects the settled world state.
     // S1 (E55): the chunk comes from the shared live world so dig/place edits
-    // made by later connections see the same blocks. First generation is the
-    // pinned worldgen (seed 42); sky settles before initial serialization.
+    // made by later connections see the same blocks. Storage failures abort
+    // this join instead of treating a damaged region as a cold chunk.
     let (center_payload, region, biomes) = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        let keys = world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        let keys = world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS)
+            .map_err(std::io::Error::other)?;
         // Load the spawn neighborhood before solving; otherwise the center
         // payload can freeze a single-chunk fallback before neighbors exist.
         world.settle_light_before_chunk_send();
-        let center = chunk_payload(&mut world, 0, 0);
+        let center = chunk_payload(&mut world, 0, 0).map_err(std::io::Error::other)?;
         // S3 (E57): the surrounding spawn region, one batch.
-        let region: Vec<Vec<u8>> = keys.iter()
-            .filter(|k| **k != (0, 0))
-            .map(|&(cx, cz)| chunk_payload(&mut world, cx, cz))
-            .collect();
+        let mut region = Vec::with_capacity(keys.len().saturating_sub(1));
+        for &(cx, cz) in keys.iter().filter(|key| **key != (0, 0)) {
+            region.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
+        }
         // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla
         // sends biome data alongside the initial chunk load).
-        let biomes = chunks_biomes_payload(&mut world, &keys);
+        let biomes = chunks_biomes_payload(&mut world, &keys).map_err(std::io::Error::other)?;
         (center, region, biomes)
     };
 
@@ -4383,10 +4393,10 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
 fn chunks_biomes_payload(
     world: &mut crate::block_interaction::BlockWorld,
     keys: &[(i32, i32)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut entries = Vec::with_capacity(keys.len());
     for &(cx, cz) in keys {
-        world.get_or_generate(cx, cz);
+        world.try_get_or_generate(cx, cz)?;
         let Some(chunk) = world.chunk(cx, cz) else { continue };
         let mut buf = Vec::new();
         for si in 0..chunk.sections.len() {
@@ -4395,7 +4405,7 @@ fn chunks_biomes_payload(
         }
         entries.push((cx, cz, buf));
     }
-    crate::game_packets_extra::encode_chunks_biomes(&entries)
+    Ok(crate::game_packets_extra::encode_chunks_biomes(&entries))
 }
 
 /// E146: 实体可见半径（`EntityType.client_tracking_range` 的单位是区块）。
@@ -5597,19 +5607,19 @@ fn chunk_payload(
     world: &mut crate::block_interaction::BlockWorld,
     cx: i32,
     cz: i32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let overlay = world.states.clone();
-    world.get_or_generate(cx, cz);
+    world.try_get_or_generate(cx, cz)?;
     let block_entities = chunk_block_entity_infos(world, cx, cz);
-    let chunk = world.chunk(cx, cz).expect("chunk was just generated");
-    if overlay.is_empty() {
+    let chunk = world.chunk(cx, cz).ok_or_else(|| format!("chunk ({cx},{cz}) missing after successful load"))?;
+    Ok(if overlay.is_empty() {
         chunk.level_chunk_payload_with_block_entities(&block_entities)
     } else {
         chunk.level_chunk_payload_with_overlay_and_block_entities(
             |x, y, z| overlay.get(&(x, y, z)).copied(),
             &block_entities,
         )
-    }
+    })
 }
 
 /// Build only the supported chest entries for one chunk's initial/re-entry
@@ -5655,9 +5665,9 @@ fn select_initial_player_placement(
     shared_spawn: &crate::storage::SharedSpawn,
     restored_pose: Option<((f64, f64, f64), (f32, f32))>,
     search_radius: i32,
-) -> Option<((f64, f64, f64), (f32, f32))> {
+) -> Result<Option<((f64, f64, f64), (f32, f32))>, String> {
     if let Some(pose) = restored_pose {
-        return Some(pose);
+        return Ok(Some(pose));
     }
 
     // This consumer currently supports overworld placement only. Other
@@ -5667,15 +5677,15 @@ fn select_initial_player_placement(
     } else {
         ((0, 0), (0.0, 0.0))
     };
-    find_player_spawn_with_radius_from(world, anchor, search_radius)
-        .map(|position| (position, rotation))
+    Ok(find_player_spawn_with_radius_from(world, anchor, search_radius)?
+        .map(|position| (position, rotation)))
 }
 
 fn find_player_spawn_with_radius_from(
     world: &mut crate::block_interaction::BlockWorld,
     anchor: (i32, i32),
     search_radius: i32,
-) -> Option<(f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64)>, String> {
     use crate::worldgen::{is_solid, MAX_Y, MIN_Y, SEA_LEVEL};
 
     // Never accept a surface at or below sea level: that column is underwater.
@@ -5692,9 +5702,8 @@ fn find_player_spawn_with_radius_from(
                 }
                 let Some(x) = anchor.0.checked_add(dx) else { continue };
                 let Some(z) = anchor.1.checked_add(dz) else { continue };
-                // Only generate the chunk for this column; `get_or_generate` is
-                // deterministic from the world seed and reuses the cached chunk.
-                world.get_or_generate(x >> 4, z >> 4);
+                // A bad region is an error, never permission to generate a replacement.
+                world.try_get_or_generate(x >> 4, z >> 4)?;
                 let mut top = None;
                 for y in (MIN_Y..MAX_Y).rev() {
                     match world.block((x, y, z)) {
@@ -5713,11 +5722,11 @@ fn find_player_spawn_with_radius_from(
                 if !is_safe_spawn_column(world, x, z, top, support) {
                     continue;
                 }
-                return Some((x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5));
+                return Ok(Some((x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn is_safe_spawn_column(
@@ -5800,7 +5809,7 @@ mod spawn_safety_tests {
             &crate::storage::SharedSpawn::default(),
             None,
             64,
-        ).expect("seed 42 should have a safe candidate").0;
+        ).unwrap().expect("seed 42 should have a safe candidate").0;
         let (x, y, z) = (spawn.0.floor() as i32, spawn.1 as i32, spawn.2.floor() as i32);
         assert!(y > crate::worldgen::SEA_LEVEL);
         assert!(is_spawn_support_block(world.block((x, y - 1, z)).unwrap()));
@@ -5831,10 +5840,10 @@ mod spawn_safety_tests {
             &crate::storage::SharedSpawn::default(),
             None,
             0,
-        ), None);
+        ).unwrap(), None);
         let (position, rotation) = select_initial_player_placement(
             &mut world, &shared, None, 0,
-        ).expect("the safe shared-spawn column must be selected");
+        ).unwrap().expect("the safe shared-spawn column must be selected");
         assert_eq!(position, (x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5));
         assert_eq!(rotation, (shared.yaw, shared.pitch));
     }
@@ -5851,7 +5860,7 @@ mod spawn_safety_tests {
             pitch: 30.0,
         };
         let restored = ((123.25, 72.0, -45.5), (-91.0, 17.25));
-        assert_eq!(select_initial_player_placement(&mut world, &shared, Some(restored), 64), Some(restored));
+        assert_eq!(select_initial_player_placement(&mut world, &shared, Some(restored), 64).unwrap(), Some(restored));
         assert!(world.chunks.len() <= 1, "restored pose must bypass first-placement search");
     }
 
@@ -5871,7 +5880,7 @@ mod spawn_safety_tests {
             &shared,
             None,
             0,
-        ), None);
+        ).unwrap(), None);
     }
 
     #[test]
@@ -5884,7 +5893,7 @@ mod spawn_safety_tests {
                 &crate::storage::SharedSpawn::default(),
                 None,
                 0,
-            ),
+            ).unwrap(),
             None,
         );
     }
@@ -6574,7 +6583,9 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             // `age` that id is built from.
             if head == "getstate" {
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                w.get_or_generate(pos.0 >> 4, pos.2 >> 4);
+                if let Err(error) = w.try_get_or_generate(pos.0 >> 4, pos.2 >> 4) {
+                    return format!("Chunk storage error: {error}");
+                }
                 return match w.block(pos) {
                     Some(id) => {
                         let state = w.state_at(pos);
@@ -6601,7 +6612,9 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 // `Level#getBlock` loads the chunk on demand, so this also
                 // exercises the E65 read path from the region file.
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                w.get_or_generate(pos.0 >> 4, pos.2 >> 4);
+                if let Err(error) = w.try_get_or_generate(pos.0 >> 4, pos.2 >> 4) {
+                    return format!("Chunk storage error: {error}");
+                }
                 return match w.block(pos) {
                     Some(id) => crate::worldgen::block_name(id),
                     None => "outside the world".into(),
@@ -6626,6 +6639,9 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             };
             let ok = {
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(error) = w.try_get_or_generate(pos.0 >> 4, pos.2 >> 4) {
+                    return format!("Chunk storage error: {error}");
+                }
                 if props.is_empty() {
                     w.set_block(pos, id)
                 } else {
@@ -6798,7 +6814,13 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                             let id = if kind == "hopper" { "minecraft:hopper" } else { "minecraft:chest" };
                             let cx = pos.0 >> 4;
                             let cz = pos.2 >> 4;
-                            let chunk = w.get_or_generate(cx, cz);
+                            let chunk = match w.try_get_or_generate(cx, cz) {
+                                Ok(chunk) => chunk,
+                                Err(error) => {
+                                    lines.push(format!("Chunk storage error: {error}"));
+                                    return lines.join("\n");
+                                }
+                            };
                             if !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
                                 chunk.block_entities.push(
                                     crate::feature_placement::BlockEntity {
@@ -9596,6 +9618,48 @@ mod r07_chunk_generation_tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (client, GameConnection::new(server, 0))
+    }
+
+    #[tokio::test]
+    async fn corrupt_region_view_sync_returns_error_without_generating_replacement() {
+        let (client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_corrupt_region_sync_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        std::fs::write(dir.join("region/r.0.0.mca"), [0u8]).unwrap();
+        let context = state.registry_snapshot.as_ref().unwrap().context.clone();
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
+        world.players.insert(1, (8.5, 64.0, 8.5));
+        *state.world.lock().unwrap() = world;
+
+        let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        sent.remove(&(0, 0));
+        let mut center = Some((0, 0));
+        let mut generation = None;
+        let error = sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+            .await
+            .expect_err("invalid region data must reach the network handler");
+        assert!(error.to_string().contains("region"), "unexpected error: {error}");
+        assert!(generation.is_none(), "corrupt data must fail before queuing cold generation");
+        assert!(!sent.contains(&(0, 0)), "failed chunk must not be published as tracked");
+        {
+            let world = state.world.lock().unwrap();
+            assert!(!world.chunks.contains_key(&(0, 0)), "corrupt region was replaced by generated terrain");
+            assert!(world.component_storage_error.is_some(), "storage error latch must be preserved");
+        }
+        assert!(run_command(&state, "getblock 0 64 0").starts_with("Chunk storage error:"),
+            "a storage failure from a chunk-reading command must reach its caller");
+        assert!(run_command(&state, "setblock 0 64 0 stone").starts_with("Chunk storage error:"),
+            "a storage failure must stop a mutating chunk command before mutation");
+        assert!(!state.world.lock().unwrap().chunks.contains_key(&(0, 0)),
+            "command retries must not generate a replacement chunk");
+        assert_eq!(client.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
+            "no chunk batch bytes are sent for a failed storage read");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

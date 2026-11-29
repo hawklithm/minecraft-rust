@@ -224,7 +224,10 @@ pub async fn run_dedicated() {
     let spawn_prep_started = std::time::Instant::now();
     {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        world.ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS);
+        if let Err(error) = world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS) {
+            eprintln!("Failed to prepare spawn region: {error}");
+            return;
+        }
     }
     let spawn_prep_ms = spawn_prep_started.elapsed().as_secs_f64() * 1000.0;
     if spawn_prep_ms >= 1000.0 {
