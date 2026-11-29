@@ -2341,6 +2341,24 @@ async fn configuration_stage(
                     let _ = conn.write_packet_plain(CB_SET_TIME, &payload).await;
                     last_time_sync = std::time::Instant::now();
                 }
+                // `PlayerList#sendLevelInfo`: a player joining while it rains gets
+                // START_RAINING plus the current smoothed rain/thunder levels.
+                {
+                    let (raining, rain_level, thunder_level) = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            world.weather.raining,
+                            world.weather.rain_level,
+                            world.weather.thunder_level,
+                        )
+                    };
+                    for (event, param) in
+                        crate::worldclock::join_weather_events(raining, rain_level, thunder_level)
+                    {
+                        let payload = crate::worldclock::encode_game_event(event, param);
+                        let _ = conn.write_packet_plain(CB_GAME_EVENT, &payload).await;
+                    }
+                }
                 // E73: the restored vitals go out with the same rule as the
                 // inventory — only when they differ from the client's built-in
                 // defaults, so a fresh join stays byte-identical to pre-E73.

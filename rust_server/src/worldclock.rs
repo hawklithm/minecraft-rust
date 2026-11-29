@@ -238,6 +238,16 @@ pub fn encode_set_time(game_time: i64, update: Option<(i64, f32, f32)>) -> Vec<u
 }
 
 /// CB 37 `game_event`：`[ubyte event][f32 param]`。
+/// `PlayerList#sendLevelInfo`: a player joining a raining level learns the
+/// current weather. Vanilla sends these three packets only while raining, and
+/// sends the already-smoothed levels, not 1.0.
+pub fn join_weather_events(raining: bool, rain_level: f32, thunder_level: f32) -> Vec<(u8, f32)> {
+    if !raining {
+        return Vec::new();
+    }
+    vec![(1, 0.0), (7, rain_level), (8, thunder_level)]
+}
+
 pub fn encode_game_event(event: u8, param: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     out.push(event);
@@ -406,5 +416,19 @@ mod tests {
         assert_eq!(named_time("night"), Some(13000));
         assert_eq!(named_time("midnight"), Some(18000));
         assert_eq!(named_time("nope"), None);
+    }
+
+    #[test]
+    fn join_weather_packets_match_native_send_level_info() {
+        // Clear weather sends nothing at all.
+        assert!(join_weather_events(false, 0.0, 0.0).is_empty());
+        // Raining sends START_RAINING, then the smoothed rain and thunder levels.
+        assert_eq!(
+            join_weather_events(true, 0.7, 0.2),
+            vec![(1, 0.0), (7, 0.7), (8, 0.2)]
+        );
+        for (event, param) in join_weather_events(true, 1.0, 1.0) {
+            assert_eq!(encode_game_event(event, param).len(), 5);
+        }
     }
 }
