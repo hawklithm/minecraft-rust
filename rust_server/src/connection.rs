@@ -2327,6 +2327,17 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(CB_SET_HELD_SLOT, &held).await;
                     }
                 }
+                // `PlayerList#sendLevelInfo` 的顺序：先 CB 44 完整边界状态，再时钟
+                // 同步，最后（下雨时）天气。客户端进服就知道了真实边界。
+                {
+                    let payload = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        border_initialize_payload(&world)
+                    };
+                    let _ = conn
+                        .write_packet_plain(crate::game_packets_data::CB_INITIALIZE_BORDER, &payload)
+                        .await;
+                }
                 // E76: 进服发**全量**时钟同步（一个 overworld 条目），对应
                 // `PlayerList#placeNewPlayer` 的 `createFullSyncPacket()`。
                 {
@@ -6355,6 +6366,30 @@ fn player_command_allowed(operator_level: Option<u8>, command: &str) -> bool {
         || operator_level.unwrap_or(0) >= required as u8
 }
 
+/// CB 44 `initialize_border` 的负载：来自世界真实的边界状态。
+///
+/// 原版 `ClientboundInitializeBorderPacket(WorldBorder)` 的字段语义是
+/// `oldSize = border.getSize()`（**当前**尺寸）、`newSize = border.getLerpTarget()`
+/// （插值目标，静态时等于当前尺寸）、`lerpTime = border.getLerpTime()`（剩余）。
+fn border_initialize_payload(world: &crate::block_interaction::BlockWorld) -> Vec<u8> {
+    let extent = world.border_extent;
+    let remaining = (extent.lerp_end - world.clock.game_time).max(0);
+    let lerp_target = if extent.is_lerping() {
+        extent.to
+    } else {
+        extent.size
+    };
+    crate::game_packets_extra::encode_initialize_border(
+        (world.border.center_x, world.border.center_z),
+        extent.size,
+        lerp_target,
+        remaining,
+        crate::world_border_saved_data::ABSOLUTE_MAX_WORLD_SIZE as u32,
+        world.border.warning_blocks.max(0) as u32,
+        world.border.warning_time.max(0) as u32,
+    )
+}
+
 fn dispatch_command(
     state: &Arc<ServerState>,
     source: CommandSource<'_>,
@@ -6489,6 +6524,68 @@ mod dispatch_player_command_tests {
         // The old trusted entry keeps its established management semantics.
         assert_eq!(run_command(&state, "give stone 3"), "Gave stone x3 to 1 player(s)");
         assert_eq!(state.world.lock().unwrap().inventories[&1].slot(0).count(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_join_border_packet_reflects_the_world_state() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+        // Default border: max size, no lerp.
+        {
+            let world = state.world.lock().unwrap();
+            let payload = border_initialize_payload(&world);
+            let mut off = 0;
+            let read_f64 = |payload: &[u8], off: &mut usize| {
+                let v = f64::from_be_bytes(payload[*off..*off + 8].try_into().unwrap());
+                *off += 8;
+                v
+            };
+            assert_eq!(read_f64(&payload, &mut off), 0.0, "center x");
+            assert_eq!(read_f64(&payload, &mut off), 0.0, "center z");
+            assert_eq!(
+                read_f64(&payload, &mut off),
+                crate::world_border_saved_data::MAX_SIZE,
+                "old size"
+            );
+            assert_eq!(
+                read_f64(&payload, &mut off),
+                crate::world_border_saved_data::MAX_SIZE,
+                "new size"
+            );
+            assert_eq!(crate::protocol::read_varint64(&payload, &mut off), 0, "no lerp");
+            assert_eq!(
+                crate::protocol::read_varint(&payload, &mut off),
+                crate::world_border_saved_data::ABSOLUTE_MAX_WORLD_SIZE as u32
+            );
+            assert_eq!(crate::protocol::read_varint(&payload, &mut off), 5, "warning blocks");
+            assert_eq!(crate::protocol::read_varint(&payload, &mut off), 300, "warning time");
+        }
+
+        // After a timed move the packet carries the live size as `oldSize` and the
+        // lerp target as `newSize` (the native constructor's semantics).
+        run_command(&state, "worldborder set 500 5s");
+        {
+            let world = state.world.lock().unwrap();
+            let payload = border_initialize_payload(&world);
+            let mut off = 8 + 8;
+            let old = f64::from_be_bytes(payload[off..off + 8].try_into().unwrap());
+            off += 8;
+            let new = f64::from_be_bytes(payload[off..off + 8].try_into().unwrap());
+            off += 8;
+            assert_eq!(
+                old,
+                crate::world_border_saved_data::MAX_SIZE,
+                "oldSize is the current size (the lerp has not ticked yet)"
+            );
+            assert_eq!(new, 500.0, "newSize is the lerp target");
+            let lerp = crate::protocol::read_varint64(&payload, &mut off);
+            assert_eq!(lerp, 100, "5 s at 20 Hz");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9012,15 +9109,10 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
         }
         // E117: border family + rotation/hurt/mount/vehicle/merchant.
         "borderinit" => {
-            let payload = crate::game_packets_extra::encode_initialize_border(
-                (0.0, 0.0),
-                100.0,
-                100.0,
-                0,
-                29999984,
-                5,
-                15,
-            );
+            let payload = {
+                let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                border_initialize_payload(&world)
+            };
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             w.pending_client_packets
                 .push((crate::game_packets_data::CB_INITIALIZE_BORDER, payload));
