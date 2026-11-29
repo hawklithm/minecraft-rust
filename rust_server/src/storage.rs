@@ -1102,6 +1102,62 @@ fn install_component_file(path:&Path,bytes:&[u8],backup:Option<&Path>)->Result<(
     if result.is_err(){let _=std::fs::remove_file(&temp);} // only our create_new file
     result
 }
+
+/// Install a streamed Anvil region without materializing sparse sector gaps.
+/// The source remains untouched until the completely written temporary file is
+/// synced and renamed into place.
+fn install_region_file(path: &Path, region: &RegionFile) -> Result<(), String> {
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().ok_or("region file has no filename")?.to_string_lossy();
+    let temp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+        .open(&temp).map_err(|e| format!("create {}: {e}", temp.display()))?;
+    let result = (|| {
+        if region.required_file_len() > 4 * 1024 * 1024 {
+            ensure_sparse_region_file(&file).map_err(|e| format!("enable sparse region staging {}: {e}", temp.display()))?;
+        }
+        region.write_to_checked(&mut file).map_err(|e| format!("write region staging {}: {e}", temp.display()))?;
+        file.set_len(region.required_file_len()).map_err(|e| format!("size region staging {}: {e}", temp.display()))?;
+        file.sync_all().map_err(|e| format!("sync region staging {}: {e}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, path).map_err(|e| format!("install region {}: {e}", path.display()))
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+#[cfg(windows)]
+fn ensure_sparse_region_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void, control_code: u32,
+            input: *mut c_void, input_len: u32,
+            output: *mut c_void, output_len: u32,
+            bytes_returned: *mut u32, overlapped: *mut c_void,
+        ) -> i32;
+    }
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(file.as_raw_handle().cast(), FSCTL_SET_SPARSE,
+            std::ptr::null_mut(), 0, std::ptr::null_mut(), 0,
+            &mut bytes_returned, std::ptr::null_mut())
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+fn ensure_sparse_region_file(_file: &std::fs::File) -> std::io::Result<()> {
+    // Seeking past unwritten bytes creates holes on sparse-aware filesystems.
+    // The filesystem may still choose to allocate blocks; high offsets are
+    // therefore supported subject to the host filesystem's sparse-file behavior.
+    Ok(())
+}
 fn validate_player_inventory(root:&Compound)->Result<(),String>{
     let Some(tag)=root.get("Inventory")else{return Ok(())};
     let Tag::List(items)=tag else{return Err("Inventory must be a list".into());};
@@ -1573,14 +1629,14 @@ impl WorldStorage {
     /// cannot be mistaken for a cold chunk and regenerated over.
     fn load_region_checked(&self, region: (i32, i32)) -> Result<RegionFile, String> {
         let path = self.region_path(region);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let mut region_file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(RegionFile::new(DEFAULT_VERSION));
             }
-            Err(error) => return Err(format!("read region {}: {error}", path.display())),
+            Err(error) => return Err(format!("open region {}: {error}", path.display())),
         };
-        let mut rf = RegionFile::from_file_bytes_checked(bytes, DEFAULT_VERSION)
+        let mut rf = RegionFile::from_reader_checked(&mut region_file, DEFAULT_VERSION)
             .map_err(|error| format!("decode region {}: {error}", path.display()))?;
         for (index, offset) in rf.offsets.iter().copied().enumerate() {
             if offset == 0 { continue; }
@@ -1692,10 +1748,9 @@ impl WorldStorage {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            let bytes = self.regions.get(&region)
-                .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?
-                .to_file_bytes();
-            install_component_file(&path, &bytes, None)?;
+            let region_file = self.regions.get(&region)
+                .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?;
+            install_region_file(&path, region_file)?;
         }
         self.dirty.clear();
         self.flushes += 1;
@@ -1861,6 +1916,14 @@ mod tests {
                 .unwrap_or(0)
         ));
         p
+    }
+
+    fn remove_test_dir_safely(path: &Path) {
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_path = std::fs::canonicalize(path).unwrap();
+        assert_ne!(canonical_path, canonical_temp);
+        assert!(canonical_path.starts_with(&canonical_temp));
+        std::fs::remove_dir_all(canonical_path).unwrap();
     }
 
     fn external_test_payload(x: i32, z: i32) -> Vec<u8> {
@@ -2491,6 +2554,59 @@ mod tests {
         assert_eq!(std::fs::read(&marker).unwrap(), original);
         assert!(region_path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_large_region_streams_load_save_and_cold_reopen() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = temp_dir("sparse_large_region_stream");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut storage = WorldStorage::open(&dir);
+        let mut fixture = RegionFile::new(DEFAULT_VERSION);
+        let original_chunk = generate_chunk(0, 0, 42);
+        let original_payload = chunk_nbt::chunk_bytes(&original_chunk.to_full_chunk_nbt());
+        fixture.write_inline_chunk(chunk_slot(0, 0), &original_payload).unwrap();
+        let compact = fixture.to_file_bytes_checked().unwrap();
+        let old_offset = u32::from_be_bytes(compact[0..4].try_into().unwrap());
+        let old_start = (old_offset >> 8) as usize;
+        let sector_count = (old_offset & 0xff) as usize;
+        let high_start = 1100usize; // above 4 MiB while safely inside the 24-bit index
+        let logical_len = (high_start + sector_count) as u64 * crate::anvil::SECTOR_BYTES as u64;
+        let path = storage.region_path((0, 0));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        ensure_sparse_region_file(&file).expect("test filesystem must support sparse staging");
+        let mut header = compact[..8192].to_vec();
+        header[0..4].copy_from_slice(&(((high_start as u32) << 8) | sector_count as u32).to_be_bytes());
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(high_start as u64 * crate::anvil::SECTOR_BYTES as u64)).unwrap();
+        let src = old_start * crate::anvil::SECTOR_BYTES;
+        file.write_all(&compact[src..src + sector_count * crate::anvil::SECTOR_BYTES]).unwrap();
+        file.set_len(logical_len).unwrap();
+        file.sync_all().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 4 * 1024 * 1024);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let allocated = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(allocated < 1024 * 1024, "test fixture did not use sparse storage: {allocated} allocated bytes");
+        }
+        drop(file);
+
+        let loaded = storage.load_chunk_checked(0, 0).unwrap().expect("high sector chunk");
+        assert_eq!(loaded.level_chunk_payload(), original_chunk.level_chunk_payload());
+        storage.save_chunk(&generate_chunk(1, 0, 42)).unwrap();
+        storage.flush().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() >= logical_len);
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let high = reopened.load_chunk_checked(0, 0).unwrap().expect("high sector chunk after cold reopen");
+        let other = reopened.load_chunk_checked(1, 0).unwrap().expect("independently saved chunk");
+        assert_eq!(high.level_chunk_payload(), original_chunk.level_chunk_payload());
+        assert_eq!((other.x, other.z), (1, 0));
+        drop(reopened);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]

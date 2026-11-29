@@ -4,11 +4,13 @@
 //!
 //! Evidence (work/FINDINGS_LEDGER.md E22):
 //!  - File = 8192-byte header (1024 BE int32 chunk offsets, then 1024 BE int32
-//!    timestamps = seconds since epoch) + 1022 data sectors of 4096 bytes.
+//!    timestamps = seconds since epoch) followed by referenced data sectors.
+//!    The header has 1024 chunk slots; it does not cap data-sector addresses.
 //!    Sectors 0 and 1 are reserved (usedSectors.force(0, 2), RegionFile.java
 //!    L88). 26.3 keeps NO bitmap block on disk — the allocation bitmap is
 //!    rebuilt from the offset table at load (L89-106).
-//!  - Offset packing: `(sectorNumber << 8) | numSectors`; value 0 = absent
+//!  - Offset packing: `(sectorNumber << 8) | numSectors`; sectorNumber is 24-bit,
+//!    numSectors is 8-bit; value 0 = absent
 //!    (CHUNK_NOT_PRESENT, L40). Load-time invalidation: sector < 2, count == 0,
 //!    or sector*4096 beyond file size → entry zeroed (L99-105).
 //!  - Chunk record: int32 byte-length (includes the version byte), one version
@@ -26,15 +28,20 @@
 //!    (write() L303-330, createExternalStub L336-342, getExternalChunkPath
 //!    L117-120, writeToExternalFile L344-358).
 
-use std::io::Write;
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::{GzEncoder, ZlibDecoder, ZlibEncoder};
-use std::collections::HashMap;
-use std::io::Cursor;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 pub const SECTOR_BYTES: usize = 4096;
 pub const SECTOR_INTS: usize = 1024;
+/// The location field in an Anvil offset is an unsigned 24-bit sector number.
+pub const MAX_SECTOR_START: usize = 0x00FF_FFFF;
+const MAX_SECTOR_END_EXCLUSIVE: usize = MAX_SECTOR_START + u8::MAX as usize;
+const MAX_REFERENCED_SECTOR_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(test)]
+const MAX_IN_MEMORY_REGION_BYTES: u64 = 64 * 1024 * 1024;
 pub const CHUNK_HEADER_SIZE: usize = 5;
 /// Record header int32 + version byte: first two header sectors are reserved.
 pub const RESERVED_SECTORS: usize = 2;
@@ -61,53 +68,70 @@ pub struct ChunkPos2D {
 /// sectors 0..2 pre-forced.
 #[derive(Debug, Clone)]
 pub struct RegionBitmap {
-    used: Vec<bool>,
+    used: Vec<u64>,
 }
 
 impl RegionBitmap {
     pub fn new() -> Self {
-        let mut used = vec![false; SECTOR_INTS];
-        used[0] = true;
-        used[1] = true;
-        RegionBitmap { used }
+        let mut bitmap = RegionBitmap { used: vec![0] };
+        bitmap.force(0, RESERVED_SECTORS);
+        bitmap
+    }
+
+    fn is_used(&self, sector: usize) -> bool {
+        self.used.get(sector / 64)
+            .map_or(false, |word| word & (1u64 << (sector % 64)) != 0)
+    }
+
+    fn set(&mut self, sector: usize, value: bool) {
+        let word = sector / 64;
+        if value && self.used.len() <= word {
+            self.used.resize(word + 1, 0);
+        }
+        if let Some(bits) = self.used.get_mut(word) {
+            let mask = 1u64 << (sector % 64);
+            if value { *bits |= mask; } else { *bits &= !mask; }
+        }
+    }
+
+    fn range_is_used(&self, position: usize, size: usize) -> bool {
+        let Some(end) = position.checked_add(size) else { return true };
+        (position..end).any(|sector| self.is_used(sector))
     }
 
     pub fn force(&mut self, position: usize, size: usize) {
-        for s in position..position + size {
-            if s < self.used.len() {
-                self.used[s] = true;
-            }
+        let Some(end) = position.checked_add(size) else { return };
+        if end > MAX_SECTOR_END_EXCLUSIVE { return; }
+        for sector in position..end {
+            self.set(sector, true);
         }
     }
 
     pub fn free(&mut self, position: usize, size: usize) {
-        for s in position..position + size {
-            if s < self.used.len() {
-                self.used[s] = false;
-            }
+        let Some(end) = position.checked_add(size) else { return };
+        if end > MAX_SECTOR_END_EXCLUSIVE { return; }
+        for sector in position..end {
+            self.set(sector, false);
         }
     }
 
-    /// allocate(size): scan for the first free run of `size` sectors
-    /// (nextClearBit/nextSetBit logic, L20-34).
+    /// First-fit allocation in the complete 24-bit sector address space.
     pub fn allocate(&mut self, size: usize) -> Option<usize> {
-        let mut start = 0usize;
-        while start < self.used.len() {
-            // next clear bit from start
-            let free_start = match self.used[start..].iter().position(|&b| !b) {
-                Some(off) => start + off,
-                None => return None,
-            };
-            // next set bit from free_start
-            let free_end = match self.used[free_start..].iter().position(|&b| b) {
-                Some(off) => free_start + off,
-                None => self.used.len(),
-            };
-            if free_end - free_start >= size {
-                self.force(free_start, size);
-                return Some(free_start);
+        if size == 0 || size > u8::MAX as usize { return None; }
+        let mut candidate = RESERVED_SECTORS;
+        while candidate <= MAX_SECTOR_START {
+            while candidate <= MAX_SECTOR_START && self.is_used(candidate) {
+                candidate += 1;
             }
-            start = free_end;
+            if candidate > MAX_SECTOR_START { return None; }
+            let end = candidate.checked_add(size)?;
+            if end > MAX_SECTOR_END_EXCLUSIVE { return None; }
+            let blocked = (candidate..end).find(|&sector| self.is_used(sector));
+            if blocked.is_none() {
+                self.force(candidate, size);
+                return Some(candidate);
+            }
+            candidate = blocked.unwrap() + 1;
         }
         None
     }
@@ -130,14 +154,16 @@ pub fn external_chunk_path(x: i32, z: i32) -> String {
     format!("c.{x}.{z}{EXTERNAL_FILE_EXTENSION}")
 }
 
-/// In-memory RegionFile: header table + sector store + external chunk files.
+/// In-memory RegionFile: fixed header table + sparse referenced sectors + sidecars.
 #[derive(Debug, Clone)]
 pub struct RegionFile {
     pub offsets: Vec<u32>,
     pub timestamps: Vec<u32>,
     bitmap: RegionBitmap,
-    /// Sector 2..1024 contents, each SECTOR_BYTES.
-    sectors: Vec<Vec<u8>>,
+    /// Only sectors referenced by a chunk offset are resident in memory.
+    sectors: BTreeMap<usize, Vec<u8>>,
+    /// Original logical length, retained across rewrites even when trailing sectors are unused.
+    file_len: u64,
     /// External .mcc payloads keyed by (x, z).
     pub external: HashMap<(i32, i32), Vec<u8>>,
     version: u8,
@@ -149,7 +175,8 @@ impl RegionFile {
             offsets: vec![0; SECTOR_INTS],
             timestamps: vec![0; SECTOR_INTS],
             bitmap: RegionBitmap::new(),
-            sectors: vec![vec![0; SECTOR_BYTES]; SECTOR_INTS - RESERVED_SECTORS],
+            sectors: BTreeMap::new(),
+            file_len: (RESERVED_SECTORS * SECTOR_BYTES) as u64,
             external: HashMap::new(),
             version,
         }
@@ -162,99 +189,192 @@ impl RegionFile {
 
     /// RegionFile constructor load path (L89-106): rebuild offsets + bitmap
     /// from a raw file image, zeroing invalid entries.
-    pub fn from_file_bytes(mut bytes: Vec<u8>, version: u8) -> Self {
+    #[cfg(test)]
+    pub fn from_file_bytes(bytes: Vec<u8>, version: u8) -> Self {
         let mut rf = RegionFile::new(version);
-        if bytes.len() < 8192 {
-            bytes.resize(8192, 0);
-        }
+        let file_len = bytes.len().max(8192);
+        rf.file_len = file_len as u64;
+        let mut header = vec![0; 8192];
+        let copy_len = bytes.len().min(header.len());
+        header[..copy_len].copy_from_slice(&bytes[..copy_len]);
         for i in 0..SECTOR_INTS {
-            let v = u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-            let ts = u32::from_be_bytes(bytes[(4096 + i * 4)..(4096 + i * 4 + 4)].try_into().unwrap());
-            if v == 0 {
+            let offset = u32::from_be_bytes(header[i * 4..i * 4 + 4].try_into().unwrap());
+            let timestamp = u32::from_be_bytes(header[4096 + i * 4..4096 + i * 4 + 4].try_into().unwrap());
+            rf.timestamps[i] = timestamp;
+            if offset == 0 { continue; }
+            let start = sector_number(offset) as usize;
+            let count = num_sectors(offset) as usize;
+            let Some(end) = start.checked_add(count) else { continue };
+            if start < RESERVED_SECTORS || start > MAX_SECTOR_START || count == 0
+                || end > MAX_SECTOR_END_EXCLUSIVE || (end as u64) * SECTOR_BYTES as u64 > bytes.len() as u64
+                || rf.bitmap.range_is_used(start, count) {
                 continue;
             }
-            let sn = sector_number(v) as usize;
-            let ns = num_sectors(v) as usize;
-            if sn < RESERVED_SECTORS || ns == 0 || sn >= SECTOR_INTS || sn * SECTOR_BYTES > bytes.len() {
-                continue; // invalid -> stays zeroed
+            rf.offsets[i] = offset;
+            rf.bitmap.force(start, count);
+            for sector in start..end {
+                let src = sector * SECTOR_BYTES;
+                rf.sectors.insert(sector, bytes[src..src + SECTOR_BYTES].to_vec());
             }
-            rf.offsets[i] = v;
-            rf.timestamps[i] = ts;
-            // copy sector data out of the file image
-            for s in sn..sn + ns {
-                let src = s * SECTOR_BYTES;
-                if src + SECTOR_BYTES <= bytes.len() {
-                    rf.sectors[s - RESERVED_SECTORS].copy_from_slice(&bytes[src..src + SECTOR_BYTES]);
-                }
-            }
-            rf.bitmap.force(sn, ns);
-        }
-        // truncate the sector store to what the file actually held
-        if bytes.len() < 8192 + (SECTOR_INTS - RESERVED_SECTORS) * SECTOR_BYTES {
-            let held = (bytes.len() - 8192) / SECTOR_BYTES + RESERVED_SECTORS;
-            rf.sectors.truncate(held.saturating_sub(RESERVED_SECTORS));
         }
         rf
     }
 
     /// Strict region loader for callers that must not silently discard corrupt entries.
     pub fn from_file_bytes_checked(bytes: Vec<u8>, version: u8) -> Result<Self, String> {
-        if bytes.len() < 8192 {
-            return Err(format!("region header is truncated: {} bytes", bytes.len()));
-        }
-        if bytes.len() % SECTOR_BYTES != 0 || bytes.len() > SECTOR_INTS * SECTOR_BYTES {
-            return Err(format!("region length {} exceeds supported whole-sector layout", bytes.len()));
-        }
-        let mut rf = RegionFile::new(version);
-        let mut occupied = vec![false; SECTOR_INTS];
-        let available_sectors = bytes.len() / SECTOR_BYTES;
+        let mut reader = Cursor::new(bytes);
+        Self::from_reader_checked(&mut reader, version)
+    }
 
+    /// Load only the region header and sectors referenced by non-zero offsets.
+    pub fn from_reader_checked<R: Read + Seek>(reader: &mut R, version: u8) -> Result<Self, String> {
+        let file_len = reader.seek(SeekFrom::End(0)).map_err(|error| format!("seek region: {error}"))?;
+        if file_len < (RESERVED_SECTORS * SECTOR_BYTES) as u64 {
+            return Err(format!("region header is truncated: {file_len} bytes"));
+        }
+        if file_len % SECTOR_BYTES as u64 != 0
+            || file_len > (MAX_SECTOR_END_EXCLUSIVE as u64) * SECTOR_BYTES as u64 {
+            return Err(format!("invalid region file length {file_len}"));
+        }
+        reader.seek(SeekFrom::Start(0)).map_err(|error| format!("seek region header: {error}"))?;
+        let mut header = [0u8; 8192];
+        reader.read_exact(&mut header).map_err(|error| format!("read region header: {error}"))?;
+
+        let mut rf = RegionFile::new(version);
+        rf.file_len = file_len;
+        let mut ranges = Vec::new();
+        let mut referenced_bytes = 0usize;
         for i in 0..SECTOR_INTS {
-            let offset = u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-            let timestamp = u32::from_be_bytes(bytes[4096 + i * 4..4096 + i * 4 + 4].try_into().unwrap());
-            if offset == 0 {
-                continue;
-            }
+            let offset = u32::from_be_bytes(header[i * 4..i * 4 + 4].try_into().unwrap());
+            let timestamp = u32::from_be_bytes(header[4096 + i * 4..4096 + i * 4 + 4].try_into().unwrap());
+            rf.timestamps[i] = timestamp;
+            if offset == 0 { continue; }
             let start = sector_number(offset) as usize;
             let count = num_sectors(offset) as usize;
             let end = start.checked_add(count).ok_or_else(|| format!("slot {i} sector range overflows"))?;
-            if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+            if start < RESERVED_SECTORS || start > MAX_SECTOR_START || count == 0 || end > MAX_SECTOR_END_EXCLUSIVE {
                 return Err(format!("slot {i} has invalid sector range {start}..{end}"));
             }
-            if end > available_sectors {
+            if (end as u64) * SECTOR_BYTES as u64 > file_len {
                 return Err(format!("slot {i} references truncated sectors {start}..{end}"));
             }
-            if occupied[start..end].iter().any(|&used| used) {
+            if rf.bitmap.range_is_used(start, count) {
                 return Err(format!("slot {i} overlaps another chunk's sectors"));
             }
-            occupied[start..end].fill(true);
-            rf.offsets[i] = offset;
-            rf.timestamps[i] = timestamp;
-            for sector in start..end {
-                let src = sector * SECTOR_BYTES;
-                rf.sectors[sector - RESERVED_SECTORS]
-                    .copy_from_slice(&bytes[src..src + SECTOR_BYTES]);
+            referenced_bytes = referenced_bytes.checked_add(count.checked_mul(SECTOR_BYTES)
+                .ok_or_else(|| format!("slot {i} sector byte length overflows"))?)
+                .ok_or_else(|| "referenced region data size overflows".to_string())?;
+            if referenced_bytes > MAX_REFERENCED_SECTOR_BYTES {
+                return Err(format!("referenced region data exceeds {} MiB allocation limit", MAX_REFERENCED_SECTOR_BYTES / (1024 * 1024)));
             }
             rf.bitmap.force(start, count);
+            rf.offsets[i] = offset;
+            ranges.push((start, end));
         }
 
-        rf.sectors.truncate(available_sectors.saturating_sub(RESERVED_SECTORS));
+        for (start, end) in ranges {
+            for sector in start..end {
+                reader.seek(SeekFrom::Start((sector as u64) * SECTOR_BYTES as u64))
+                    .map_err(|error| format!("seek region sector {sector}: {error}"))?;
+                let mut bytes = vec![0u8; SECTOR_BYTES];
+                reader.read_exact(&mut bytes)
+                    .map_err(|error| format!("read region sector {sector}: {error}"))?;
+                rf.sectors.insert(sector, bytes);
+            }
+        }
         Ok(rf)
     }
 
     /// Serialize back to the on-disk layout (8192 header + sector data).
+    #[cfg(test)]
     pub fn to_file_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8192 + self.sectors.len() * SECTOR_BYTES);
+        self.to_file_bytes_checked().expect("region too large for in-memory serialization")
+    }
+
+    /// In-memory serialization compatibility helper, bounded to avoid huge hole materialization.
+    #[cfg(test)]
+    pub fn to_file_bytes_checked(&self) -> Result<Vec<u8>, String> {
+        let required_len = self.required_file_len();
+        if required_len > MAX_IN_MEMORY_REGION_BYTES {
+            return Err(format!("region length {required_len} exceeds in-memory serialization limit"));
+        }
+        let mut out = vec![0; required_len as usize];
         for i in 0..SECTOR_INTS {
-            out.extend_from_slice(&self.offsets[i].to_be_bytes());
+            out[i * 4..i * 4 + 4].copy_from_slice(&self.offsets[i].to_be_bytes());
         }
         for i in 0..SECTOR_INTS {
-            out.extend_from_slice(&self.timestamps[i].to_be_bytes());
+            let start = 4096 + i * 4;
+            out[start..start + 4].copy_from_slice(&self.timestamps[i].to_be_bytes());
         }
-        for sector in &self.sectors {
-            out.extend_from_slice(sector);
+        for (sector, bytes) in &self.sectors {
+            let start = sector * SECTOR_BYTES;
+            out[start..start + SECTOR_BYTES].copy_from_slice(bytes);
         }
-        out
+        Ok(out)
+    }
+
+    /// Logical length to use after the caller has configured a sparse temp file if needed.
+    pub fn required_file_len(&self) -> u64 {
+        let highest_end = self.offsets.iter().filter(|&&offset| offset != 0)
+            .map(|&offset| (sector_number(offset) as u64 + num_sectors(offset) as u64) * SECTOR_BYTES as u64)
+            .max().unwrap_or((RESERVED_SECTORS * SECTOR_BYTES) as u64);
+        self.file_len.max(highest_end).max((RESERVED_SECTORS * SECTOR_BYTES) as u64)
+    }
+
+    /// Write header and referenced sectors only; does not set final length or fill holes.
+    /// The caller must provide a staging writer configured for sparse offsets as necessary.
+    pub fn write_to_checked<W: Write + Seek>(&self, writer: &mut W) -> Result<(), String> {
+        let required_len = self.required_file_len();
+        if required_len > (MAX_SECTOR_END_EXCLUSIVE as u64) * SECTOR_BYTES as u64 {
+            return Err(format!("region length {required_len} exceeds Anvil sector address range"));
+        }
+
+        let mut occupied = RegionBitmap::new();
+        let mut referenced_bytes = 0usize;
+        for (index, &offset) in self.offsets.iter().enumerate() {
+            if offset == 0 { continue; }
+            let start = sector_number(offset) as usize;
+            let count = num_sectors(offset) as usize;
+            let end = start.checked_add(count).ok_or_else(|| format!("slot {index} sector range overflows"))?;
+            if start < RESERVED_SECTORS || start > MAX_SECTOR_START || count == 0 || end > MAX_SECTOR_END_EXCLUSIVE {
+                return Err(format!("slot {index} has invalid sector range {start}..{end}"));
+            }
+            if occupied.range_is_used(start, count) {
+                return Err(format!("slot {index} overlaps another chunk's sectors"));
+            }
+            referenced_bytes = referenced_bytes.checked_add(count * SECTOR_BYTES)
+                .ok_or_else(|| "referenced region data size overflows".to_string())?;
+            if referenced_bytes > MAX_REFERENCED_SECTOR_BYTES {
+                return Err(format!("referenced region data exceeds {} MiB allocation limit", MAX_REFERENCED_SECTOR_BYTES / (1024 * 1024)));
+            }
+            occupied.force(start, count);
+            for sector in start..end {
+                if !self.sectors.contains_key(&sector) {
+                    return Err(format!("slot {index} references missing in-memory sector {sector}"));
+                }
+            }
+        }
+
+        let mut header = [0u8; 8192];
+        for i in 0..SECTOR_INTS {
+            header[i * 4..i * 4 + 4].copy_from_slice(&self.offsets[i].to_be_bytes());
+            let ts = 4096 + i * 4;
+            header[ts..ts + 4].copy_from_slice(&self.timestamps[i].to_be_bytes());
+        }
+        writer.seek(SeekFrom::Start(0)).map_err(|error| format!("seek region output: {error}"))?;
+        writer.write_all(&header).map_err(|error| format!("write region header: {error}"))?;
+        for (index, &offset) in self.offsets.iter().enumerate() {
+            if offset == 0 { continue; }
+            let start = sector_number(offset) as usize;
+            let end = start + num_sectors(offset) as usize;
+            for sector in start..end {
+                writer.seek(SeekFrom::Start((sector as u64) * SECTOR_BYTES as u64))
+                    .map_err(|error| format!("seek region output sector {sector}: {error}"))?;
+                writer.write_all(&self.sectors[&sector])
+                    .map_err(|error| format!("write region output sector {sector}: {error}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn offset_index(&self, pos: ChunkPos2D) -> usize {
@@ -282,13 +402,11 @@ impl RegionFile {
         let start = sector_number(offset) as usize;
         let count = num_sectors(offset) as usize;
         let end = start.checked_add(count).ok_or("chunk sector range overflows")?;
-        if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+        if start < RESERVED_SECTORS || start > MAX_SECTOR_START || count == 0 || end > MAX_SECTOR_END_EXCLUSIVE {
             return Err(format!("invalid chunk sector range {start}..{end}"));
         }
-        if end - RESERVED_SECTORS > self.sectors.len() {
-            return Err(format!("chunk sector range {start}..{end} is truncated"));
-        }
-        let first = &self.sectors[start - RESERVED_SECTORS];
+        let first = self.sectors.get(&start)
+            .ok_or_else(|| format!("chunk sector {start} is missing"))?;
         let length = i32::from_be_bytes(first[0..4].try_into().unwrap());
         if length < 1 {
             return Err(format!("invalid chunk record length {length}"));
@@ -310,14 +428,7 @@ impl RegionFile {
     fn version_byte(&self, v: u32) -> u8 {
         // read from the record header in the sector store
         let sn = sector_number(v) as usize;
-        let ns = num_sectors(v) as usize;
-        let mut buf = Vec::new();
-        for s in sn..sn + ns {
-            if s >= RESERVED_SECTORS && s - RESERVED_SECTORS < self.sectors.len() {
-                buf.extend_from_slice(&self.sectors[s - RESERVED_SECTORS]);
-            }
-        }
-        buf.get(4).copied().unwrap_or(0)
+        self.sectors.get(&sn).and_then(|sector| sector.get(4)).copied().unwrap_or(0)
     }
 
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -399,12 +510,22 @@ impl RegionFile {
         let sectors_needed = size_to_sectors(full);
         let idx = self.offset_index(pos);
         let old = self.offsets[idx];
+        let allocation = if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD { 1 } else { sectors_needed };
+        let current_sectors = self.offsets.iter().try_fold(0usize, |total, &offset| {
+            total.checked_add(num_sectors(offset) as usize)
+        }).ok_or_else(|| "referenced sector count overflows".to_string())?;
+        let old_sectors = num_sectors(old) as usize;
+        let projected_bytes = current_sectors.saturating_sub(old_sectors)
+            .checked_add(allocation).and_then(|sectors| sectors.checked_mul(SECTOR_BYTES))
+            .ok_or_else(|| "referenced region data size overflows".to_string())?;
+        if projected_bytes > MAX_REFERENCED_SECTOR_BYTES {
+            return Err(format!("referenced region data exceeds {} MiB allocation limit", MAX_REFERENCED_SECTOR_BYTES / (1024 * 1024)));
+        }
         if old != 0 {
             let sn = sector_number(old) as usize;
             let ns = num_sectors(old) as usize;
             self.bitmap.free(sn, ns);
         }
-        let allocation = if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD { 1 } else { sectors_needed };
         let Some(sn) = self.bitmap.allocate(allocation) else {
             if old != 0 {
                 self.bitmap.force(sector_number(old) as usize, num_sectors(old) as usize);
@@ -417,29 +538,29 @@ impl RegionFile {
             let mut buf = vec![0; SECTOR_BYTES];
             buf[0..4].copy_from_slice(&1i32.to_be_bytes());
             buf[4] = self.version | EXTERNAL_STREAM_FLAG;
-            let dst = sn - RESERVED_SECTORS;
-            if dst < self.sectors.len() {
-                self.sectors[dst] = buf;
-            } else {
-                self.sectors.push(buf);
-            }
+            self.sectors.insert(sn, buf);
             self.offsets[idx] = pack_sector_offset(sn as u32, 1);
         } else {
+            self.external.remove(&(pos.x, pos.z));
             let mut buf = vec![0; full];
             buf[0..4].copy_from_slice(&((compressed.len() + 1) as i32).to_be_bytes());
             buf[4] = self.version;
             buf[5..].copy_from_slice(&compressed);
             for (i, chunk) in buf.chunks(SECTOR_BYTES).enumerate() {
-                let dst = sn + i - RESERVED_SECTORS;
-                if dst < self.sectors.len() {
-                    self.sectors[dst][..chunk.len()].copy_from_slice(chunk);
-                } else {
-                    let mut sector = vec![0; SECTOR_BYTES];
-                    sector[..chunk.len()].copy_from_slice(chunk);
-                    self.sectors.push(sector);
-                }
+                let mut sector = vec![0; SECTOR_BYTES];
+                sector[..chunk.len()].copy_from_slice(chunk);
+                self.sectors.insert(sn + i, sector);
             }
             self.offsets[idx] = pack_sector_offset(sn as u32, sectors_needed as u32);
+        }
+        if old != 0 {
+            let old_start = sector_number(old) as usize;
+            let old_end = old_start + num_sectors(old) as usize;
+            for sector in old_start..old_end {
+                if sector < sn || sector >= sn + allocation {
+                    self.sectors.remove(&sector);
+                }
+            }
         }
         self.timestamps[idx] = Self::epoch_seconds();
         Ok(())
@@ -456,11 +577,7 @@ impl RegionFile {
         let ns = num_sectors(v) as usize;
         let mut buf = Vec::with_capacity(ns * SECTOR_BYTES);
         for s in sn..sn + ns {
-            if s >= RESERVED_SECTORS {
-                if let Some(sector) = self.sectors.get(s - RESERVED_SECTORS) {
-                    buf.extend_from_slice(sector);
-                }
-            }
+            buf.extend_from_slice(self.sectors.get(&s)?);
         }
         if buf.len() < CHUNK_HEADER_SIZE {
             return None;
@@ -491,15 +608,13 @@ impl RegionFile {
         let start = sector_number(offset) as usize;
         let count = num_sectors(offset) as usize;
         let end = start.checked_add(count).ok_or("chunk sector range overflows")?;
-        if start < RESERVED_SECTORS || count == 0 || end > SECTOR_INTS {
+        if start < RESERVED_SECTORS || start > MAX_SECTOR_START || count == 0 || end > MAX_SECTOR_END_EXCLUSIVE {
             return Err(format!("invalid chunk sector range {start}..{end}"));
-        }
-        if end - RESERVED_SECTORS > self.sectors.len() {
-            return Err(format!("chunk sector range {start}..{end} is truncated"));
         }
         let mut record = Vec::with_capacity(count * SECTOR_BYTES);
         for sector in start..end {
-            record.extend_from_slice(&self.sectors[sector - RESERVED_SECTORS]);
+            record.extend_from_slice(self.sectors.get(&sector)
+                .ok_or_else(|| format!("chunk sector {sector} is missing"))?);
         }
         if record.len() < CHUNK_HEADER_SIZE {
             return Err("chunk record header is truncated".to_string());
@@ -546,16 +661,86 @@ impl RegionFile {
         let sn = sector_number(old) as usize;
         let ns = num_sectors(old) as usize;
         self.bitmap.free(sn, ns);
+        for sector in sn..sn.saturating_add(ns) {
+            self.sectors.remove(&sector);
+        }
     }
 
     pub fn sector_count(&self) -> usize {
-        self.sectors.len() + RESERVED_SECTORS
+        (self.required_file_len() / SECTOR_BYTES as u64) as usize
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct SparseIo {
+        position: u64,
+        len: u64,
+        blocks: BTreeMap<u64, Vec<u8>>,
+        bytes_read: usize,
+        bytes_written: usize,
+    }
+
+    impl SparseIo {
+        fn put_at(&mut self, offset: u64, bytes: &[u8]) {
+            let mut at = 0;
+            while at < bytes.len() {
+                let absolute = offset + at as u64;
+                let block_start = absolute / SECTOR_BYTES as u64 * SECTOR_BYTES as u64;
+                let in_block = (absolute - block_start) as usize;
+                let count = (SECTOR_BYTES - in_block).min(bytes.len() - at);
+                let block = self.blocks.entry(block_start)
+                    .or_insert_with(|| vec![0; SECTOR_BYTES]);
+                block[in_block..in_block + count].copy_from_slice(&bytes[at..at + count]);
+                at += count;
+            }
+        }
+    }
+
+    impl Read for SparseIo {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let available = self.len.saturating_sub(self.position).min(out.len() as u64) as usize;
+            for (i, byte) in out[..available].iter_mut().enumerate() {
+                let absolute = self.position + i as u64;
+                let block_start = absolute / SECTOR_BYTES as u64 * SECTOR_BYTES as u64;
+                let in_block = (absolute - block_start) as usize;
+                *byte = self.blocks.get(&block_start).map_or(0, |block| block[in_block]);
+            }
+            self.position += available as u64;
+            self.bytes_read += available;
+            Ok(available)
+        }
+    }
+
+    impl Write for SparseIo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.put_at(self.position, bytes);
+            self.position += bytes.len() as u64;
+            self.len = self.len.max(self.position);
+            self.bytes_written += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    impl Seek for SparseIo {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            let target = match from {
+                SeekFrom::Start(position) => position as i128,
+                SeekFrom::End(delta) => self.len as i128 + delta as i128,
+                SeekFrom::Current(delta) => self.position as i128 + delta as i128,
+            };
+            if target < 0 || target > u64::MAX as i128 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid seek"));
+            }
+            self.position = target as u64;
+            Ok(self.position)
+        }
+    }
 
     fn pos(x: i32, z: i32) -> ChunkPos2D {
         ChunkPos2D { x, z }
@@ -643,7 +828,7 @@ mod tests {
         let mut rf = RegionFile::new(VERSION_NONE);
         let position = pos(0, 0);
         rf.write_inline_chunk(position, b"old").unwrap();
-        rf.bitmap.force(2, SECTOR_INTS - 2);
+        rf.bitmap.force(2, MAX_SECTOR_END_EXCLUSIVE - 2);
         assert!(rf.write_inline_chunk(position, &vec![1; SECTOR_BYTES]).is_err());
         assert_eq!(rf.read_chunk(position).unwrap().1, b"old");
         assert_eq!(rf.bitmap.allocate(1), None, "old sector must remain reserved after failure");
@@ -680,6 +865,60 @@ mod tests {
     }
 
     #[test]
+    fn checked_streaming_round_trip_preserves_referenced_chunk_above_four_mib() {
+        let high_sector = 1024usize;
+        let mut bytes = vec![0; (high_sector + 1) * SECTOR_BYTES];
+        bytes[0..4].copy_from_slice(&pack_sector_offset(high_sector as u32, 1).to_be_bytes());
+        bytes[4096..4100].copy_from_slice(&123u32.to_be_bytes());
+        bytes[4096 + 7 * 4..4096 + 8 * 4].copy_from_slice(&456u32.to_be_bytes());
+        let record = [0, 0, 0, 6, VERSION_NONE, b'h', b'e', b'l', b'l', b'o'];
+        let record_start = high_sector * SECTOR_BYTES;
+        bytes[record_start..record_start + record.len()].copy_from_slice(&record);
+
+        let mut source = Cursor::new(bytes);
+        let mut region = RegionFile::from_reader_checked(&mut source, VERSION_DEFLATE).unwrap();
+        assert_eq!(region.sectors.len(), 1, "only referenced sectors should be resident");
+        assert_eq!(region.timestamps[7], 456, "empty-slot timestamps are preserved too");
+        assert_eq!(region.read_chunk_checked(pos(0, 0)).unwrap().unwrap().1, b"hello");
+        region.write_chunk(pos(1, 0), b"new inline chunk").unwrap();
+
+        let mut output = Cursor::new(Vec::new());
+        region.write_to_checked(&mut output).unwrap();
+        assert_eq!(output.get_ref().len() as u64, region.required_file_len());
+        let mut reopened = Cursor::new(output.into_inner());
+        let restored = RegionFile::from_reader_checked(&mut reopened, VERSION_DEFLATE).unwrap();
+        assert_eq!(restored.timestamps[7], 456);
+        assert_eq!(restored.read_chunk_checked(pos(0, 0)).unwrap().unwrap().1, b"hello");
+        assert_eq!(restored.read_chunk_checked(pos(1, 0)).unwrap().unwrap().1, b"new inline chunk");
+    }
+
+    #[test]
+    fn highest_sector_streaming_uses_only_header_and_referenced_blocks() {
+        let high_sector = MAX_SECTOR_START - 10;
+        let mut source = SparseIo {
+            len: (high_sector as u64 + 1) * SECTOR_BYTES as u64,
+            ..SparseIo::default()
+        };
+        let mut header = vec![0; 8192];
+        header[0..4].copy_from_slice(&pack_sector_offset(high_sector as u32, 1).to_be_bytes());
+        source.put_at(0, &header);
+        let record = [0, 0, 0, 6, VERSION_NONE, b'h', b'i', b'g', b'h', b'!'];
+        source.put_at((high_sector as u64) * SECTOR_BYTES as u64, &record);
+
+        let mut region = RegionFile::from_reader_checked(&mut source, VERSION_DEFLATE).unwrap();
+        assert_eq!(source.bytes_read, 8192 + SECTOR_BYTES);
+        assert_eq!(region.sectors.len(), 1);
+        assert!(region.bitmap.used.len() * 8 <= (MAX_SECTOR_END_EXCLUSIVE + 7) / 8);
+        assert_eq!(region.read_chunk_checked(pos(0, 0)).unwrap().unwrap().1, b"high!");
+
+        let mut output = SparseIo::default();
+        region.write_to_checked(&mut output).unwrap();
+        assert_eq!(output.bytes_written, 8192 + SECTOR_BYTES);
+        assert_eq!(output.blocks.len(), 3, "header plus one sector; no hole blocks written");
+        assert_eq!(output.len, region.required_file_len());
+    }
+
+    #[test]
     fn all_region_header_slots_round_trip_independently() {
         let positions = [pos(0, 0), pos(16, 0), pos(0, 16), pos(16, 16), pos(31, 31)];
         let mut rf = RegionFile::new(VERSION_DEFLATE);
@@ -708,7 +947,6 @@ mod tests {
     fn checked_region_loader_rejects_truncated_and_overlapping_entries() {
         assert!(RegionFile::from_file_bytes_checked(vec![0; 8191], VERSION_DEFLATE).is_err());
         assert!(RegionFile::from_file_bytes_checked(vec![0; 8193], VERSION_DEFLATE).is_err());
-        assert!(RegionFile::from_file_bytes_checked(vec![0; (SECTOR_INTS + 1) * SECTOR_BYTES], VERSION_DEFLATE).is_err());
 
         let mut truncated = vec![0; 8192];
         truncated[0..4].copy_from_slice(&pack_sector_offset(2, 1).to_be_bytes());
@@ -721,20 +959,49 @@ mod tests {
     }
 
     #[test]
+    fn checked_streaming_loader_bounds_referenced_memory_before_reading_records() {
+        let entries = MAX_REFERENCED_SECTOR_BYTES / SECTOR_BYTES / u8::MAX as usize + 2;
+        let last_end = RESERVED_SECTORS + entries * u8::MAX as usize;
+        let mut source = SparseIo {
+            len: (last_end as u64) * SECTOR_BYTES as u64,
+            ..SparseIo::default()
+        };
+        let mut header = vec![0; 8192];
+        for index in 0..entries {
+            let start = RESERVED_SECTORS + index * u8::MAX as usize;
+            header[index * 4..index * 4 + 4]
+                .copy_from_slice(&pack_sector_offset(start as u32, u8::MAX as u32).to_be_bytes());
+        }
+        source.put_at(0, &header);
+
+        assert!(RegionFile::from_reader_checked(&mut source, VERSION_DEFLATE).is_err());
+        assert_eq!(source.bytes_read, 8192, "allocation bound is checked before sector IO");
+
+        let mut oversized_tail = SparseIo {
+            len: (MAX_SECTOR_END_EXCLUSIVE as u64 + 1) * SECTOR_BYTES as u64,
+            ..SparseIo::default()
+        };
+        assert!(RegionFile::from_reader_checked(&mut oversized_tail, VERSION_DEFLATE).is_err());
+        assert_eq!(oversized_tail.bytes_read, 0, "unaddressable tail is rejected before reading");
+    }
+
+    #[test]
     fn checked_chunk_reader_reports_invalid_records_and_missing_external_payloads() {
         let position = pos(0, 0);
         let index = RegionFile::new(VERSION_DEFLATE).offset_index(position);
         let mut rf = RegionFile::new(VERSION_DEFLATE);
+        rf.sectors.insert(2, vec![0; SECTOR_BYTES]);
         rf.offsets[index] = pack_sector_offset(2, 1);
 
         assert!(rf.read_chunk_checked(position).is_err(), "zero record length is invalid");
 
-        rf.sectors[0][0..4].copy_from_slice(&1i32.to_be_bytes());
-        rf.sectors[0][4] = VERSION_CUSTOM;
+        rf.sectors.get_mut(&2).unwrap()[0..4].copy_from_slice(&2i32.to_be_bytes());
+        rf.sectors.get_mut(&2).unwrap()[4] = VERSION_CUSTOM;
+        rf.sectors.get_mut(&2).unwrap()[5] = 0xAA;
         assert!(rf.read_chunk_checked(position).is_err(), "unknown compression must fail");
 
-        rf.sectors[0][0..4].copy_from_slice(&1i32.to_be_bytes());
-        rf.sectors[0][4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
+        rf.sectors.get_mut(&2).unwrap()[0..4].copy_from_slice(&1i32.to_be_bytes());
+        rf.sectors.get_mut(&2).unwrap()[4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
         assert!(rf.read_chunk_checked(position).is_err(), "missing external payload must fail");
     }
 
@@ -748,12 +1015,12 @@ mod tests {
         assert_eq!(rf.has_external_chunk(position), Ok(false));
 
         let index = rf.offset_index(position);
-        let sector = sector_number(rf.offsets[index]) as usize - RESERVED_SECTORS;
-        rf.sectors[sector][0..4].copy_from_slice(&1i32.to_be_bytes());
-        rf.sectors[sector][4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
+        let sector = sector_number(rf.offsets[index]) as usize;
+        rf.sectors.get_mut(&sector).unwrap()[0..4].copy_from_slice(&1i32.to_be_bytes());
+        rf.sectors.get_mut(&sector).unwrap()[4] = VERSION_DEFLATE | EXTERNAL_STREAM_FLAG;
         assert_eq!(rf.has_external_chunk(position), Ok(true));
 
-        rf.sectors[sector][0..4].copy_from_slice(&2i32.to_be_bytes());
+        rf.sectors.get_mut(&sector).unwrap()[0..4].copy_from_slice(&2i32.to_be_bytes());
         assert!(rf.has_external_chunk(position).is_err(), "malformed external stub must fail");
     }
 
@@ -768,7 +1035,7 @@ mod tests {
         sector[0..4].copy_from_slice(&(9i32).to_be_bytes());
         sector[4] = 99; // unknown version
         sector[5..9].copy_from_slice(b"data");
-        rf.sectors[sn - RESERVED_SECTORS] = sector;
+        rf.sectors.insert(sn, sector);
         rf.offsets[idx] = pack_sector_offset(sn as u32, 1);
         assert_eq!(rf.read_chunk(pos(0, 1)), None);
     }
