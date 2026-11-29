@@ -4107,23 +4107,14 @@ async fn configuration_stage(
             // (`ComponentSerialization.CODEC` accepts `Codec.STRING`).
             Ok(Ok(Some((SB_CHAT_COMMAND, payload)))) if game_entered => {
                 if let Some(command) = crate::client_info::decode_chat_command(&payload) {
-                    // Player /say keeps its actual source; RCON/console use Server.
-                    // The broadcast itself is the feedback, so do not echo it twice.
-                    let reply = if command.split_whitespace().next() == Some("say") {
-                        let message = command.trim_start().strip_prefix("say").unwrap().trim();
-                        if message.is_empty() { Some("Usage: say <message>".to_string()) }
-                        else {
-                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            queue_chat_packet(&mut world, CB_DISGUISED_CHAT,
-                                crate::chat_input::encode_announcement(message, player_name), true);
-                            None
-                        }
-                    } else if !player_command_allowed(
-                        state.player_operator_level(&player_uuid),
+                    // The player source stays explicit through authorization and
+                    // execution; trusted console/RCON/management calls use the
+                    // legacy `run_command` entry below.
+                    let reply = dispatch_command(
+                        &state,
+                        CommandSource::Player { uuid: player_uuid, name: player_name },
                         &command,
-                    ) {
-                        Some("You do not have permission to use this command".to_owned())
-                    } else { Some(run_command(&state, &command)) };
+                    );
                     {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         w.session_counters.chat_commands_executed += 1;
@@ -6319,28 +6310,167 @@ fn queue_chat_packet(world: &mut crate::block_interaction::BlockWorld,
     for key in recipients { world.send_to(key, packet_id, payload.clone()); }
 }
 
-/// Dispatch a console, RCON or management command.
+#[derive(Clone, Copy)]
+enum CommandSource<'a> {
+    Player { uuid: [u8; 16], name: &'a str },
+    Trusted,
+}
+
 fn player_command_allowed(operator_level: Option<u8>, command: &str) -> bool {
-    if command.split_whitespace().next() != Some("whitelist") {
+    let Some(root) = command.split_whitespace().next() else { return true };
+    let Some(required) = crate::commands::COMMANDS.required_level(root) else {
+        // shortcut: unclassified roots retain legacy behavior until their Native predicates are audited.
         return true;
+    };
+    // `Player` is the census marker for no root LEVEL_* requirement. Exact
+    // permission atoms/nested predicates remain outside this root-level slice.
+    required == crate::commands::PermissionLevel::Player
+        || operator_level.unwrap_or(0) >= required as u8
+}
+
+fn dispatch_command(
+    state: &Arc<ServerState>,
+    source: CommandSource<'_>,
+    command: &str,
+) -> Option<String> {
+    match source {
+        CommandSource::Trusted => Some(run_command_unchecked(state, command)),
+        CommandSource::Player { uuid, name } => {
+            if !player_command_allowed(state.player_operator_level(&uuid), command) {
+                return Some("You do not have permission to use this command".to_owned());
+            }
+            if command.split_whitespace().next() == Some("say") {
+                let message = command.trim_start().strip_prefix("say").unwrap().trim();
+                if message.is_empty() {
+                    return Some("Usage: say <message>".to_owned());
+                }
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                queue_chat_packet(
+                    &mut world,
+                    CB_DISGUISED_CHAT,
+                    crate::chat_input::encode_announcement(message, name),
+                    true,
+                );
+                None
+            } else {
+                Some(run_command_unchecked(state, command))
+            }
+        }
     }
-    operator_level.is_some_and(|level| level >= crate::commands::PermissionLevel::Admins as u8)
 }
 
 #[cfg(test)]
-mod whitelist_player_command_permission_tests {
-    use super::player_command_allowed;
+mod dispatch_player_command_tests {
+    use super::*;
+
+    fn state_with_ops() -> (Arc<ServerState>, std::path::PathBuf) {
+        let state = super::r07_chunk_generation_tests::isolated_state();
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_player_command_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ops.json"),
+            r#"[
+                {"uuid":"11111111-1111-1111-1111-111111111111","name":"Gamemaster","level":2,"bypassesPlayerLimit":false},
+                {"uuid":"33333333-3333-3333-3333-333333333333","name":"Admin","level":3,"bypassesPlayerLimit":false},
+                {"uuid":"44444444-4444-4444-4444-444444444444","name":"Owner","level":4,"bypassesPlayerLimit":false}
+            ]"#,
+        )
+        .unwrap();
+        *state.access.write().unwrap() = crate::server_access::ServerAccess::load(&dir, false);
+        (state, dir)
+    }
 
     #[test]
-    fn whitelist_player_command_requires_native_admins_level() {
-        assert!(!player_command_allowed(None, "whitelist on"), "non-ops have no operator level");
-        assert!(!player_command_allowed(Some(2), "whitelist on"), "gamemaster level is below ADMINS");
-        assert!(player_command_allowed(Some(3), "whitelist on"), "ADMINS level may execute");
-        assert!(player_command_allowed(None, "list"), "this slice does not alter other command permissions");
+    fn player_dispatch_gates_native_root_levels_before_side_effects() {
+        let (state, dir) = state_with_ops();
+        let player = [0x22; 16];
+        let gamemaster = [0x11; 16];
+        let admin = [0x33; 16];
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+
+        for command in ["give stone 7", "say blocked", "whitelist on", "stop"] {
+            assert_eq!(
+                dispatch_command(&state, CommandSource::Player { uuid: player, name: "Player" }, command)
+                    .as_deref(),
+                Some("You do not have permission to use this command"),
+                "non-op must be denied before {command} dispatch",
+            );
+        }
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.inventories[&1].slot(0).count(), 0, "denied give changed inventory");
+            assert!(world.broadcast_log.is_empty(), "denied say emitted a packet");
+        }
+        assert!(!state.stop_requested.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.access.read().unwrap().whitelist_enabled());
+
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: player, name: "Player" }, "help")
+                .as_deref(),
+            Some("Available commands: list, say, stop, sim, help"),
+            "Native HelpCommand has no root permission predicate",
+        );
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: player, name: "Player" }, "list")
+                .as_deref(),
+            Some("0 player(s) online"),
+            "Native ListPlayersCommand has no root permission predicate",
+        );
+        assert!(player_command_allowed(None, "sim"),
+            "unclassified roots retain legacy behavior pending Native permission evidence");
+
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: gamemaster, name: "Gamemaster" }, "give stone 2")
+                .as_deref(),
+            Some("Gave stone x2 to 1 player(s)"),
+        );
+        assert_eq!(state.world.lock().unwrap().inventories[&1].slot(0).count(), 2);
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: gamemaster, name: "Gamemaster" }, "say allowed"),
+            None,
+            "Native GAMEMASTERS level is enough for say and its broadcast is the response",
+        );
+        assert_eq!(state.world.lock().unwrap().broadcast_log.last().unwrap().packet_id, CB_DISGUISED_CHAT);
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: gamemaster, name: "Gamemaster" }, "whitelist on")
+                .as_deref(),
+            Some("You do not have permission to use this command"),
+            "GAMEMASTERS is below Native ADMINS",
+        );
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: admin, name: "Admin" }, "whitelist list")
+                .as_deref(),
+            Some("There are no whitelisted players"),
+            "ADMINS may dispatch whitelist",
+        );
+        assert!(!player_command_allowed(Some(2), "whitelist on"));
+        assert!(player_command_allowed(Some(3), "whitelist on"));
+        assert!(!player_command_allowed(Some(3), "stop"));
+        assert!(player_command_allowed(Some(4), "stop"));
+
+        // The old trusted entry keeps its established management semantics.
+        assert_eq!(run_command(&state, "give stone 3"), "Gave stone x3 to 1 player(s)");
+        assert_eq!(state.world.lock().unwrap().inventories[&1].slot(0).count(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
+    dispatch_command(state, CommandSource::Trusted, cmd).unwrap_or_default()
+}
+
+fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
     // R07.0: low-disturbance timing — only surfaces a command that itself took
     // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
     // `response_header` timeout originates inside run_command (e.g. waiting on
