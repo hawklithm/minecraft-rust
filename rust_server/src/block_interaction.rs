@@ -1533,6 +1533,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            respawn,
         } = prepared.stored;
         self.player_session_tokens.insert(key, token);
         self.player_names.insert(key, name.to_owned());
@@ -1558,6 +1559,9 @@ impl BlockWorld {
         if let Some(last_death) = last_death {
             self.last_death_pos.insert(key, last_death);
         }
+        if let Some((x, y, z, yaw, pitch, _forced)) = respawn {
+            self.bed_respawn.insert(key, ((x, y, z), yaw, pitch));
+        }
         Ok(())
     }
 
@@ -1579,6 +1583,7 @@ impl BlockWorld {
         self.player_rot.remove(&key);
         self.restored_pose.remove(&key);
         self.last_death_pos.remove(&key);
+        self.bed_respawn.remove(&key);
         self.player_names.remove(&key);
         self.player_uuids.remove(&key);
         self.recipe_book_known.remove(&key);
@@ -4702,6 +4707,9 @@ impl BlockWorld {
         };
         let vitals = self.vitals.get(&key).copied().unwrap_or_default();
         let (pos, rotation, last_death) = self.stored_pose(key);
+        let respawn = self.bed_respawn.get(&key).map(|(pos, yaw, pitch)| {
+            (pos.0, pos.1, pos.2, *yaw, *pitch, false)
+        });
         let stored = crate::storage::StoredPlayer {
             inventory,
             vitals,
@@ -4709,6 +4717,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            respawn,
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
@@ -6818,6 +6827,9 @@ impl BlockWorld {
                 let rotation = self.player_rot.get(&key).copied();
                 let last_death = self.last_death_pos.get(&key).copied();
                 let pos = self.players.get(&key).copied();
+                let respawn = self.bed_respawn.get(&key).map(|(p, yaw, pitch)| {
+                    (p.0, p.1, p.2, *yaw, *pitch, false)
+                });
                 if active_session && player_uuid.is_none() {
                     return Err("active player session is missing its authenticated UUID".to_string());
                 }
@@ -6828,6 +6840,7 @@ impl BlockWorld {
                         pos,
                         rotation,
                         last_death,
+                        respawn,
                         recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
                         recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
                         recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
@@ -10237,6 +10250,28 @@ mod tests {
         assert_eq!(w.players.get(&1), Some(&crate::death::WORLD_SPAWN));
         assert_eq!(w.player_rot.get(&1), Some(&(0.0, 0.0)));
         assert!(!w.bed_respawn.contains_key(&1));
+    }
+
+    #[test]
+    fn bed_respawn_survives_playerdata_save_and_reopen(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_bed_respawn_save_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let uuid=crate::crypt::offline_player_uuid("BedSpawnPlayer");
+        let key=0xBED5;
+        {
+            let mut world=BlockWorld::with_storage(4242,&dir);
+            let prepared=world.prepare_player_session_state(uuid,"BedSpawnPlayer").unwrap();
+            world.commit_player_session_state(key,81,"BedSpawnPlayer",uuid,prepared).unwrap();
+            world.vitals.insert(key,crate::vitals::Vitals::default());
+            world.player_names.insert(key,"BedSpawnPlayer".to_string());
+            world.bed_respawn.insert(key,((4,70,5),90.0,-10.0));
+            world.save_player_state(key).unwrap();
+        }
+        let mut reopened=BlockWorld::with_storage(4242,&dir);
+        let prepared=reopened.prepare_player_session_state(uuid,"BedSpawnPlayer").unwrap();
+        assert_eq!(prepared.stored.respawn,Some((4,70,5,90.0,-10.0,false)));
+        reopened.commit_player_session_state(key,82,"BedSpawnPlayer",uuid,prepared).unwrap();
+        assert_eq!(reopened.bed_respawn.get(&key),Some(&((4,70,5),90.0,-10.0)));
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

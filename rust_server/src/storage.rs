@@ -457,6 +457,9 @@ pub struct StoredPlayer {
     /// E79: `Player#addAdditionalSaveData` 的 `LastDeathLocation`
     /// （`GlobalPos.CODEC` = `{dimension: string, pos: IntArray}`）。
     pub last_death: Option<(i32, i32, i32)>,
+    /// `ServerPlayer#addAdditionalSaveData` 的 `respawn` 键（26.3
+    /// `RespawnConfig`）：{dimension, pos:[I;3], angle, forced}。床重生点。
+    pub respawn: Option<(i32, i32, i32, f32, f32, bool)>,
 }
 
 /// `Player#addAdditionalSaveData` (`Player.java:641-642`) writes
@@ -561,6 +564,17 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
         global.put_string("dimension", "minecraft:overworld");
         global.put_int_array("pos", vec![x, y, z]);
         root.put_compound("LastDeathLocation", global);
+    }
+    if let Some((x, y, z, yaw, pitch, forced)) = player.respawn {
+        // `RespawnConfig.CODEC` 的 XML-shaped NBT（dimension + pos + angle
+        // + forced）；与 `LevelData.RespawnData` 共享 GlobalPos 布局。
+        let mut respawn = Compound::new();
+        respawn.put_string("dimension", "minecraft:overworld");
+        respawn.put_int_array("pos", vec![x, y, z]);
+        respawn.put_float("yaw", yaw);
+        respawn.put_float("pitch", pitch);
+        respawn.put_byte("forced", if forced { 1 } else { 0 });
+        root.put_compound("respawn", respawn);
     }
     Ok(root)
 }
@@ -797,6 +811,18 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         },
         _ => None,
     };
+    let respawn = match root.get("respawn") {
+        Some(Tag::Compound(c)) => match c.get("pos") {
+            Some(Tag::IntArray(v)) if v.len() == 3 => Some((
+                v[0], v[1], v[2],
+                float_or(c, "yaw", 0.0),
+                float_or(c, "pitch", 0.0),
+                int_or(c, "forced", 0) != 0,
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
     let (recipe_book_known, recipe_book_highlight, recipe_book_settings) =
         if let Some(Tag::Compound(recipe_book)) = root.get("recipeBook") {
             const RECIPE_BOOK_SETTINGS: [&str; 8] = [
@@ -828,6 +854,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         pos,
         rotation,
         last_death,
+        respawn,
     })
 }
 
@@ -3426,6 +3453,26 @@ mod tests {
         assert_eq!(back.inventory.slot(0).damage(), 37);
         assert_eq!(back.inventory.slot(0).custom_name().as_str(), "Excalibur");
         assert_eq!(back.inventory.slot(0).repair_cost(), 5);
+    }
+
+    #[test]
+    fn player_data_round_trips_the_bed_respawn_record() {
+        let player = StoredPlayer {
+            inventory: crate::inventory::PlayerInventory::new(),
+            respawn: Some((12, 96, -34, 123.25, -17.5, false)),
+            ..StoredPlayer::default()
+        };
+        let root = player_data_to_nbt(&player);
+        let respawn = match root.get("respawn") {
+            Some(Tag::Compound(c)) => c,
+            other => panic!("expected respawn compound, got {other:?}"),
+        };
+        assert_eq!(respawn.get_string("dimension"), Some("minecraft:overworld"));
+        assert_eq!(respawn.get_int_array("pos"), Some(&vec![12, 96, -34]));
+        assert_eq!(respawn.get_float("yaw"), Some(123.25));
+        assert_eq!(respawn.get_float("pitch"), Some(-17.5));
+        let back = player_data_from_nbt(&root);
+        assert_eq!(back.respawn, player.respawn);
     }
 
     #[test]
