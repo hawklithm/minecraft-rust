@@ -132,6 +132,7 @@ mod protocol;
 mod query;
 mod rcon;
 mod server;
+mod server_access;
 
 use properties::{parse_java_properties, to_java_properties_file};
 use server::ServerState;

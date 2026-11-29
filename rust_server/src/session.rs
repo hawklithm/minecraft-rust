@@ -700,6 +700,12 @@ impl AdmissionRegistry {
         Ok(())
     }
 
+    /// Native configuration finish checks the UUID map before rerunning
+    /// `canPlayerLogin`; callers hold the outer admission lock for this check.
+    pub fn has_active_uuid(&self, uuid: &[u8; 16]) -> bool {
+        self.active_by_uuid.contains_key(uuid)
+    }
+
     pub fn activate(&mut self, lease: &PlayerSessionLease) -> Result<(), AdmissionFailure> {
         if self.active_by_uuid.contains_key(&lease.uuid) {
             return Err(AdmissionFailure::DuplicateUuid);

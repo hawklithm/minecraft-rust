@@ -14,48 +14,8 @@ use rsa::{RsaPrivateKey, RsaPublicKey};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-fn uuid_from_ops_json(value: &str) -> Option<[u8; 16]> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
-        return None;
-    }
-    let mut compact = [0u8; 32];
-    let mut index = 0;
-    for (at, byte) in bytes.iter().copied().enumerate() {
-        if [8, 13, 18, 23].contains(&at) { continue; }
-        if !byte.is_ascii_hexdigit() { return None; }
-        compact[index] = byte;
-        index += 1;
-    }
-    let mut uuid = [0u8; 16];
-    for (i, pair) in compact.chunks_exact(2).enumerate() {
-        let hex = std::str::from_utf8(pair).ok()?;
-        uuid[i] = u8::from_str_radix(hex, 16).ok()?;
-    }
-    Some(uuid)
-}
-
 fn parse_ops_player_limit_bypass(raw: &str) -> HashSet<[u8; 16]> {
-    let Ok(entries) = serde_json::from_str::<serde_json::Value>(raw) else { return HashSet::new() };
-    let mut by_uuid = std::collections::HashMap::new();
-    for entry in entries.as_array().into_iter().flatten() {
-        if entry.get("name").and_then(serde_json::Value::as_str).is_none() { continue; }
-        let Some(uuid) = entry.get("uuid").and_then(serde_json::Value::as_str).and_then(uuid_from_ops_json) else {
-            continue;
-        };
-        let bypass = entry.get("bypassesPlayerLimit")
-            .and_then(serde_json::Value::as_bool).unwrap_or(false);
-        by_uuid.insert(uuid, bypass);
-    }
-    by_uuid.into_iter().filter_map(|(uuid, bypass)| bypass.then_some(uuid)).collect()
-}
-
-fn load_ops_player_limit_bypass() -> HashSet<[u8; 16]> {
-    let path = std::env::current_dir().unwrap_or_default().join("ops.json");
-    match std::fs::read_to_string(path) {
-        Ok(raw) => parse_ops_player_limit_bypass(&raw),
-        Err(_) => HashSet::new(),
-    }
+    crate::server_access::parse_ops_json(raw).bypasses_player_limit
 }
 
 pub const VERSION_NAME: &str = "26.3";
@@ -77,8 +37,9 @@ pub struct ServerState {
     /// token-owned World commit/removal that publishes an online player.
     pub(crate) admission_mutex: Mutex<crate::session::AdmissionRegistry>,
     pub max_players: u32,
-    /// Startup snapshot of `ops.json` UUIDs with `bypassesPlayerLimit=true`.
-    /// `/op` and `/deop` mutations are not implemented in this server slice.
+    /// Startup snapshot of Native file-backed user/IP access lists. Runtime
+    /// command mutations and reload are not implemented in this server slice.
+    pub(crate) access: crate::server_access::ServerAccess,
     pub(crate) operator_player_limit_bypass: HashSet<[u8; 16]>,
     pub session_id: [u8; 16],
     pub rsa_public: RsaPublicKey,
@@ -121,6 +82,15 @@ impl ServerState {
             .and_then(|value| crate::vitals::GameMode::from_property(value))
             .unwrap_or(crate::vitals::GameMode::Survival);
         let fresh_seed = parse_level_seed(properties.get("level-seed").map(String::as_str));
+        let whitelist_enabled = properties
+            .get("white-list")
+            .map(|value| value == "true")
+            .unwrap_or(true);
+        let access = crate::server_access::ServerAccess::load(
+            &std::env::current_dir().unwrap_or_default(),
+            whitelist_enabled,
+        );
+        let operator_player_limit_bypass = access.operator_access().bypasses_player_limit;
         let registry_snapshot=crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new);
         let component_context=registry_snapshot.as_ref().map(|s|s.context.clone()).unwrap_or_else(|_|Arc::new(component_core::registry_context::RegistryContext::default()));
         Arc::new(Self {
@@ -129,7 +99,8 @@ impl ServerState {
             players_mutex: Mutex::new(Vec::new()),
             admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
             max_players,
-            operator_player_limit_bypass: load_ops_player_limit_bypass(),
+            access,
+            operator_player_limit_bypass,
             session_id: crypt::random_session_uuid(),
             rsa_public: pub_key,
             rsa_private: priv_key,
@@ -176,6 +147,19 @@ impl ServerState {
         self.operator_player_limit_bypass.contains(uuid)
     }
 
+    pub fn login_access_denial(
+        &self,
+        uuid: &[u8; 16],
+        peer: std::net::SocketAddr,
+    ) -> Option<crate::server_access::LoginDenial> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        self.access.check_login(uuid, peer, now_ms)
+    }
+
     /// Match Native ordering: capacity first, then signal every active session
     /// for this UUID and return a receiver for completed cleanup.
     pub fn pre_login_admission(
@@ -198,6 +182,7 @@ impl ServerState {
         &self,
         lease: &crate::session::PlayerSessionLease,
         profile: &GameProfile,
+        peer: std::net::SocketAddr,
         commit_world: impl FnOnce(&mut crate::block_interaction::BlockWorld) -> Result<T, String>,
     ) -> Result<T, PlayerActivationError> {
         if profile.uuid != lease.uuid {
@@ -205,6 +190,12 @@ impl ServerState {
         }
         let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
         let mut online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        if admission.has_active_uuid(&lease.uuid) {
+            return Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::DuplicateUuid));
+        }
+        if let Some(denial) = self.login_access_denial(&profile.uuid, peer) {
+            return Err(PlayerActivationError::Access(denial));
+        }
         admission
             .validate_activation(
                 lease,
@@ -362,6 +353,7 @@ impl ServerState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlayerActivationError {
     Admission(crate::session::AdmissionFailure),
+    Access(crate::server_access::LoginDenial),
     World(String),
 }
 

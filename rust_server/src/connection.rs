@@ -93,6 +93,143 @@ async fn send_login_admission_disconnect(
     conn.write_packet_plain(0, &payload).await
 }
 
+fn access_denial_component(denial: &crate::server_access::LoginDenial) -> crate::chat::Component {
+    use crate::chat::Component;
+    use crate::server_access::LoginDenial;
+
+    fn ban_component(
+        key: &str,
+        expiry_key: &str,
+        ban: &crate::server_access::BanRecord,
+    ) -> Component {
+        let reason = match ban.reason.as_deref() {
+            Some(reason) => Component::literal(reason),
+            None => Component::translatable("multiplayer.disconnect.banned.reason.default"),
+        };
+        let mut extra = Vec::new();
+        if let Some(expiry_ms) = ban.expires_at_ms {
+            if let Some(expiry) = time::OffsetDateTime::from_unix_timestamp_nanos(
+                (expiry_ms as i128) * 1_000_000,
+            ).ok() {
+                let format = time::format_description::parse(
+                    "[year]-[month]-[day] at [hour]:[minute]:[second] UTC",
+                ).expect("static expiration format");
+                let text = expiry.format(&format).unwrap_or_else(|_| "unknown".to_string());
+                extra.push(Component::translatable_args(
+                    expiry_key,
+                    vec![Component::literal(text)],
+                ));
+            }
+        }
+        Component::Translatable {
+            key: key.to_owned(),
+            fallback: None,
+            args: vec![reason],
+            style: crate::chat::Style::empty(),
+            extra,
+        }
+    }
+
+    match denial {
+        LoginDenial::UserBanned(ban) => ban_component(
+            "multiplayer.disconnect.banned.reason",
+            "multiplayer.disconnect.banned.expiration",
+            ban,
+        ),
+        LoginDenial::NotWhitelisted => {
+            Component::translatable("multiplayer.disconnect.not_whitelisted")
+        }
+        LoginDenial::IpBanned(ban) => ban_component(
+            "multiplayer.disconnect.banned_ip.reason",
+            "multiplayer.disconnect.banned_ip.expiration",
+            ban,
+        ),
+    }
+}
+
+fn component_json_to_nbt(value: &serde_json::Value) -> crate::nbt::Tag {
+    use crate::nbt::{Compound, Tag};
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut compound = Compound::new();
+            for (key, value) in fields {
+                compound.put(key, component_json_to_nbt(value));
+            }
+            Tag::Compound(compound)
+        }
+        serde_json::Value::Array(values) => {
+            Tag::List(values.iter().map(component_json_to_nbt).collect())
+        }
+        serde_json::Value::String(text) => Tag::String(text.clone()),
+        serde_json::Value::Bool(value) => Tag::Byte(i8::from(*value)),
+        serde_json::Value::Number(value) => value
+            .as_i64()
+            .map(Tag::Long)
+            .or_else(|| value.as_f64().map(Tag::Double))
+            .unwrap_or(Tag::Long(0)),
+        serde_json::Value::Null => Tag::String(String::new()),
+    }
+}
+
+fn encode_access_denial_disconnect(denial: &crate::server_access::LoginDenial) -> Vec<u8> {
+    match component_json_to_nbt(&access_denial_component(denial).to_json()) {
+        crate::nbt::Tag::Compound(component) => crate::nbt::to_bytes_unnamed(&component),
+        _ => unreachable!("chat component JSON root is an object"),
+    }
+}
+
+async fn send_login_access_disconnect(
+    conn: &mut GameConnection,
+    denial: &crate::server_access::LoginDenial,
+    packet_id: u32,
+) -> Result<(), std::io::Error> {
+    let payload = encode_access_denial_disconnect(denial);
+    conn.write_packet_plain(packet_id, &payload).await
+}
+
+#[cfg(test)]
+mod login_access_packet_tests {
+    use super::*;
+
+    #[test]
+    fn access_denial_wire_component_carries_ban_reason_and_expiration() {
+        let expiry_ms = 1_800_000_000_000;
+        let payload = encode_access_denial_disconnect(&crate::server_access::LoginDenial::UserBanned(
+            crate::server_access::BanRecord {
+                reason: Some("test reason".into()),
+                expires_at_ms: Some(expiry_ms),
+            },
+        ));
+        let component = crate::nbt::from_bytes_unnamed(&payload).unwrap();
+        assert_eq!(component.get_string("translate"), Some("multiplayer.disconnect.banned.reason"));
+        let args = component.get_list("with").unwrap();
+        let crate::nbt::Tag::Compound(reason) = &args[0] else { panic!("reason component") };
+        assert_eq!(reason.get_string("text"), Some("test reason"));
+        let extra = component.get_list("extra").unwrap();
+        let crate::nbt::Tag::Compound(expiration) = &extra[0] else { panic!("expiration component") };
+        assert_eq!(expiration.get_string("translate"), Some("multiplayer.disconnect.banned.expiration"));
+        let expiry_args = expiration.get_list("with").unwrap();
+        let crate::nbt::Tag::Compound(text) = &expiry_args[0] else { panic!("expiration text") };
+        assert!(text.get_string("text").unwrap().ends_with("UTC"));
+
+        let empty_reason = encode_access_denial_disconnect(&crate::server_access::LoginDenial::UserBanned(
+            crate::server_access::BanRecord { reason: Some(String::new()), expires_at_ms: None },
+        ));
+        let empty_component = crate::nbt::from_bytes_unnamed(&empty_reason).unwrap();
+        let empty_args = empty_component.get_list("with").unwrap();
+        let crate::nbt::Tag::Compound(empty_reason) = &empty_args[0] else { panic!("literal reason") };
+        assert_eq!(empty_reason.get_string("text"), Some(""));
+
+        let missing_reason = encode_access_denial_disconnect(&crate::server_access::LoginDenial::UserBanned(
+            crate::server_access::BanRecord { reason: None, expires_at_ms: None },
+        ));
+        let missing_component = crate::nbt::from_bytes_unnamed(&missing_reason).unwrap();
+        let missing_args = missing_component.get_list("with").unwrap();
+        let crate::nbt::Tag::Compound(default_reason) = &missing_args[0] else { panic!("default reason") };
+        assert_eq!(default_reason.get_string("translate"), Some("multiplayer.disconnect.banned.reason.default"));
+    }
+}
+
 /// Native checks capacity before kicking a duplicate UUID and waits for the
 /// previous player's completed removal before sending LoginFinished. The
 /// timeout is a wall-clock projection of 600 Native server ticks; exact tick
@@ -103,6 +240,11 @@ async fn pre_login_admission(
     state: &ServerState,
     uuid: [u8; 16],
 ) -> Result<bool, std::io::Error> {
+    let peer = conn.peer_addr()?;
+    if let Some(denial) = state.login_access_denial(&uuid, peer) {
+        send_login_access_disconnect(conn, &denial, 0).await?;
+        return Ok(false);
+    }
     let done = match state.pre_login_admission(uuid) {
         Ok(done) => done,
         Err(crate::session::AdmissionFailure::ServerFull) => {
@@ -1850,9 +1992,10 @@ async fn configuration_stage(
                 // clientbound finish_configuration was already sent when the
                 // configuration stage ended (E90).
                 // Final admission is Native ordered: duplicate UUID first,
-                // then capacity; only the winner commits its prepared data.
+                // then bans/whitelist/IP, then capacity; only the winner commits.
                 let prepared = prepared_player.take().expect("one configuration finish per session");
-                let activation = state.activate_player_session(lease, profile, |world| {
+                let peer = conn.peer_addr()?;
+                let activation = state.activate_player_session(lease, profile, peer, |world| {
                     world.commit_player_session_state(
                         player_key,
                         lease.token,
@@ -1885,6 +2028,10 @@ async fn configuration_stage(
                         };
                         let packet = crate::game_packets_extra::encode_translatable_disconnect(reason);
                         let _ = conn.write_packet_plain(CB_DISCONNECT, &packet).await;
+                        break;
+                    }
+                    Err(crate::server::PlayerActivationError::Access(denial)) => {
+                        send_login_access_disconnect(conn, &denial, CB_DISCONNECT).await?;
                         break;
                     }
                     Err(crate::server::PlayerActivationError::World(error)) => {
@@ -8591,6 +8738,7 @@ mod r07_chunk_generation_tests {
             registry_snapshot:Ok(registry_snapshot),
             properties: BTreeMap::new(), players_mutex: Mutex::new(Vec::new()),
             admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
+            access: crate::server_access::ServerAccess::default(),
             max_players: 20, operator_player_limit_bypass: std::collections::HashSet::new(),
             session_id: [0; 16], rsa_public, rsa_private,
             console_commands: Mutex::new(VecDeque::new()),
