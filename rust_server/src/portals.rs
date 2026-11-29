@@ -1,0 +1,281 @@
+//! 原版 `PortalShape` 的玩家点燃传送门框搜索（26.3）。
+//!
+//! `FlintAndSteelItem#useOn` 只放置 FIRE；真正生成传送门的是
+//! `BaseFireBlock#onPlace`，它调用
+//! `PortalShape.findEmptyPortalShape(level, pos, Axis.X)`，若找到完整框架就
+//! `createPortalBlocks` 并跳过火焰的 `canSurvive` 移除。
+//!
+//! 本模块按 `PortalShape.java:27-178` 的常量与算法实现纯查询 + 生成，
+//! 不涉及跨维度传送（`PortalForcer` / 出口查找属于另一条路径）。
+
+use crate::block_interaction::{BlockWorld, Pos};
+
+/// `PortalShape.MAX_WIDTH` / `MAX_HEIGHT`（`PortalShape.java:28,30`）。
+pub const MIN_WIDTH: i32 = 2;
+pub const MAX_WIDTH: i32 = 21;
+pub const MIN_HEIGHT: i32 = 3;
+pub const MAX_HEIGHT: i32 = 21;
+
+/// 搜索时优先考虑的水平轴（X / Z）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis { X, Z }
+
+impl Axis {
+    fn other(self) -> Self {
+        match self { Axis::X => Axis::Z, Axis::Z => Axis::X }
+    }
+    fn name(self) -> &'static str {
+        match self { Axis::X => "x", Axis::Z => "z" }
+    }
+}
+
+/// 通过 `PortalShape` 找到的完整空框。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalShape {
+    pub axis: Axis,
+    /// 框架左下角（含 y 为最底层内部格）。
+    pub bottom_left: Pos,
+    /// 沿 rightDir 的宽度。
+    pub width: i32,
+    pub height: i32,
+    /// 现有 nether_portal 方块数，空框必须为 0。
+    pub portal_blocks: i32,
+}
+
+impl PortalShape {
+    pub fn is_valid(&self) -> bool {
+        (MIN_WIDTH..=MAX_WIDTH).contains(&self.width)
+            && (MIN_HEIGHT..=MAX_HEIGHT).contains(&self.height)
+    }
+}
+
+fn is_frame(world: &BlockWorld, pos: Pos) -> bool {
+    let Some(id) = world.block(pos) else { return false };
+    let name = crate::worldgen::block_name(id);
+    let path = name.strip_prefix("minecraft:").unwrap_or(&name);
+    // 原生 FRAME 谓词是 BlockTags.NETHER_PORTAL_FRAME；Rust 侧标签常量表
+    // 只列出标签存在，其具体条目在此用原版框架方块（obsidian）匹配。
+    // 26.3 原版该标签只包含 obsidian / crying_obsidian。
+    path == "obsidian" || path == "crying_obsidian"
+}
+
+fn is_empty(world: &BlockWorld, pos: Pos) -> bool {
+    let Some(id) = world.block(pos) else { return true };
+    let name = crate::worldgen::block_name(id);
+    let path = name.strip_prefix("minecraft:").unwrap_or(&name);
+    path == "air" || path == "fire" || path == "soul_fire" || path == "nether_portal"
+}
+
+/// rightDir：`axis == X` 时为 WEST（-X），否则 SOUTH（+Z）(`PortalShape.java:68`)。
+fn right_dir(axis: Axis) -> (i32, i32) {
+    match axis { Axis::X => (-1, 0), Axis::Z => (0, 1) }
+}
+fn step(pos: Pos, dir: (i32, i32), n: i32) -> Pos {
+    (pos.0 + dir.0 * n, pos.1, pos.2 + dir.1 * n)
+}
+
+/// `calculateBottomLeft` (`PortalShape.java:82-93`)。
+fn calculate_bottom_left(world: &BlockWorld, right: (i32, i32), mut pos: Pos) -> Option<Pos> {
+    let min_y = i32::max(crate::worldgen::MIN_Y, pos.1 - 21);
+    while pos.1 > min_y && is_empty(world, (pos.0, pos.1 - 1, pos.2)) {
+        pos.1 -= 1;
+    }
+    let left = (-right.0, -right.1);
+    let edge = distance_until_edge(world, pos, left) - 1;
+    if edge < 0 { return None; }
+    Some(step(pos, left, edge))
+}
+
+/// `getDistanceUntilEdgeAboveFrame` (`PortalShape.java:103-120`)。
+fn distance_until_edge(world: &BlockWorld, pos: Pos, dir: (i32, i32)) -> i32 {
+    for width in 0..=MAX_WIDTH {
+        let cell = step(pos, dir, width);
+        if !is_empty(world, cell) {
+            return if is_frame(world, cell) { width } else { 0 };
+        }
+        let below = (cell.0, cell.1 - 1, cell.2);
+        if !is_frame(world, below) {
+            return 0;
+        }
+    }
+    0
+}
+
+/// `getDistanceUntilTop` + `calculateHeight` (`PortalShape.java:122-163`)。
+fn calculate_height(
+    world: &BlockWorld,
+    bottom_left: Pos,
+    right: (i32, i32),
+    width: i32,
+) -> (i32, i32) {
+    let mut portal_blocks = 0;
+    let mut height = 0;
+    'outer: for h in 0..MAX_HEIGHT {
+        let left_post = step((bottom_left.0, bottom_left.1 + h, bottom_left.2), right, -1);
+        let right_post = step((bottom_left.0, bottom_left.1 + h, bottom_left.2), right, width);
+        if !is_frame(world, left_post) || !is_frame(world, right_post) {
+            break 'outer;
+        }
+        for i in 0..width {
+            let cell = step((bottom_left.0, bottom_left.1 + h, bottom_left.2), right, i);
+            if !is_empty(world, cell) {
+                break 'outer;
+            }
+            if let Some(id) = world.block(cell) {
+                if crate::worldgen::block_name(id).ends_with("nether_portal") {
+                    portal_blocks += 1;
+                }
+            }
+        }
+        height = h + 1;
+    }
+    if height < MIN_HEIGHT || height > MAX_HEIGHT {
+        return (0, portal_blocks);
+    }
+    // 顶框：在 height 处沿 rightDir 的 width 个格子都必须是框架。
+    for i in 0..width {
+        let top = step((bottom_left.0, bottom_left.1 + height, bottom_left.2), right, i);
+        if !is_frame(world, top) {
+            return (0, portal_blocks);
+        }
+    }
+    (height, portal_blocks)
+}
+
+fn find_any_shape(world: &BlockWorld, pos: Pos, axis: Axis) -> PortalShape {
+    let right = right_dir(axis);
+    let Some(bottom_left) = calculate_bottom_left(world, right, pos) else {
+        return PortalShape { axis, bottom_left: pos, width: 0, height: 0, portal_blocks: 0 };
+    };
+    let width = distance_until_edge(world, bottom_left, right);
+    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+        return PortalShape { axis, bottom_left, width: 0, height: 0, portal_blocks: 0 };
+    }
+    let (height, portal_blocks) = calculate_height(world, bottom_left, right, width);
+    PortalShape { axis, bottom_left, width, height, portal_blocks }
+}
+
+/// `PortalShape#findEmptyPortalShape`：先试 preferredAxis，再试另一水平轴，
+/// 只接受完整且没有已有 portal 方块的空框。
+pub fn find_empty_portal_shape(world: &BlockWorld, pos: Pos, preferred: Axis) -> Option<PortalShape> {
+    for axis in [preferred, preferred.other()] {
+        let shape = find_any_shape(world, pos, axis);
+        if shape.portal_blocks == 0 && shape.is_valid() {
+            return Some(shape);
+        }
+    }
+    None
+}
+
+/// `PortalShape#createPortalBlocks`：把内部宽×高填充为
+/// `nether_portal[axis=<axis>]`（原版 flag 18）。返回被放置的坐标列表，
+/// 调用方负责广播 `Effect::BlockUpdate`。
+pub fn create_portal_blocks(world: &mut BlockWorld, shape: &PortalShape) -> Vec<Pos> {
+    let right = right_dir(shape.axis);
+    let portal = match crate::worldgen::block_id("nether_portal") {
+        Some(id) => id,
+        None => return Vec::new(),
+    };
+    let mut placed = Vec::with_capacity((shape.width * shape.height) as usize);
+    for h in 0..shape.height {
+        for i in 0..shape.width {
+            let pos = step(
+                (shape.bottom_left.0, shape.bottom_left.1 + h, shape.bottom_left.2),
+                right,
+                i,
+            );
+            if world.set_block_with_props(pos, portal, &[("axis", shape.axis.name())]) {
+                placed.push(pos);
+            }
+        }
+    }
+    placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worldgen::{AIR, STONE};
+
+    fn frame_world(axis: Axis) -> BlockWorld {
+        // 在 (0,64,0) 上方搭一个 4(宽)×5(高) 的黑曜石框：
+        // 两列立柱 + 顶/底横梁，内部全空气。
+        let mut w = BlockWorld::new(77);
+        w.get_or_generate(0, 0);
+        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        let right = right_dir(axis);
+        let width = 4i32;
+        let height = 5i32;
+        let origin = (8, 64, 8);
+        // 底部横梁（在内部第一行下方）。
+        for i in -1..=width {
+            let p = step(origin, right, i);
+            w.set_block_raw((p.0, p.1 - 1, p.2), obsidian);
+        }
+        // 左右立柱 + 顶梁。
+        for h in 0..height {
+            let l = step(origin, right, -1);
+            let r = step(origin, right, width);
+            w.set_block_raw((l.0, origin.1 + h, l.2), obsidian);
+            w.set_block_raw((r.0, origin.1 + h, r.2), obsidian);
+        }
+        for i in -1..=width {
+            let p = step(origin, right, i);
+            w.set_block_raw((p.0, origin.1 + height, p.2), obsidian);
+        }
+        // 内部清空。
+        for h in 0..height {
+            for i in 0..width {
+                let p = step(origin, right, i);
+                w.set_block_raw((p.0, origin.1 + h, p.2), AIR);
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn constants_match_native_portal_shape() {
+        assert_eq!(MIN_WIDTH, 2);
+        assert_eq!(MAX_WIDTH, 21);
+        assert_eq!(MIN_HEIGHT, 3);
+        assert_eq!(MAX_HEIGHT, 21);
+    }
+
+    #[test]
+    fn find_empty_shape_detects_a_built_frame_on_both_axes() {
+        for axis in [Axis::X, Axis::Z] {
+            let w = frame_world(axis);
+            let shape = find_empty_portal_shape(&w, (8, 64, 8), axis)
+                .unwrap_or_else(|| panic!("no shape for axis {axis:?}"));
+            assert_eq!(shape.axis, axis);
+            assert_eq!(shape.width, 4);
+            assert_eq!(shape.height, 5);
+            assert_eq!(shape.portal_blocks, 0);
+        }
+    }
+
+    #[test]
+    fn create_portal_blocks_fills_the_interior_with_axis_state() {
+        let mut w = frame_world(Axis::Z);
+        let shape = find_empty_portal_shape(&w, (8, 64, 8), Axis::Z).unwrap();
+        let placed = create_portal_blocks(&mut w, &shape);
+        assert_eq!(placed.len(), (shape.width * shape.height) as usize);
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        for pos in placed {
+            assert_eq!(w.block(pos), Some(portal));
+            assert_eq!(crate::state_props::state_value(w.state_at(pos), "axis"), Some("z"));
+        }
+        // 已有 portal 方块的框不再算空框。
+        assert!(find_empty_portal_shape(&w, (8, 64, 8), Axis::Z).is_none());
+    }
+
+    #[test]
+    fn a_frame_without_a_top_beam_is_not_valid() {
+        let mut w = frame_world(Axis::X);
+        let right = right_dir(Axis::X);
+        // 拆掉顶梁中央一格。
+        let p = step((8, 64 + 5, 8), right, 1);
+        w.set_block_raw(p, STONE);
+        assert!(find_empty_portal_shape(&w, (8, 64, 8), Axis::X).is_none());
+    }
+}

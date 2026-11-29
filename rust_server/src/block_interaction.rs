@@ -8398,6 +8398,16 @@ impl BlockWorld {
         self.players.values().copied().collect()
     }
 
+    /// 原生 `BaseFireBlock#onPlace`：用打火石在黑曜石框架内点火时，
+    /// 若 `PortalShape.findEmptyPortalShape(pos, Axis.X)` 找到完整空框，
+    /// 就填充传送门方块并跳过火焰放置。返回被填充的方块坐标。
+    pub fn try_light_portal(&mut self, pos: Pos) -> Vec<Pos> {
+        let Some(shape) = crate::portals::find_empty_portal_shape(self, pos, crate::portals::Axis::X) else {
+            return Vec::new();
+        };
+        crate::portals::create_portal_blocks(self, &shape)
+    }
+
     pub fn set_player_pos(&mut self, key: u64, pos: (f64, f64, f64)) {
         self.players.insert(key, pos);
     }
@@ -9374,6 +9384,26 @@ impl PlayerInteraction {
         let Some(held) = self.held_item(world) else {
             return Vec::new();
         };
+        // `FlintAndSteelItem#useOn` 放置 FIRE；`BaseFireBlock#onPlace` 随后
+        // 检测传送门框。先查黑曜石框架，若完整则填充传送门并跳过火焰。
+        let held_item_name = crate::items::item_registry()
+            .get(held)
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        if held_item_name.ends_with("flint_and_steel") {
+            let target = match world.block(hit.pos) {
+                Some(id) if replaceable(id) => hit.pos,
+                _ => add(hit.pos, dir_normal(hit.direction)),
+            };
+            let placed = world.try_light_portal(target);
+            if !placed.is_empty() {
+                return placed.into_iter()
+                    .map(|pos| Effect::BlockUpdate { pos, block_id: world.block(pos).unwrap_or(0) })
+                    .collect();
+            }
+            // 没有框架则原生放置火焰；当前物品放置路径会把 FIRE 作为
+            // BlockItem 处理（fire 的 block_name 存在），因此继续常规分支。
+        }
         let Some(block_name) = crate::items::item_registry()
             .get(held)
             .and_then(|item| item.block_name)

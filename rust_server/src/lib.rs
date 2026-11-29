@@ -24,6 +24,7 @@ mod waypoint;
 mod dialog;
 mod minecart;
 mod redstone_runtime;
+mod portals;
 mod block_entities;
 mod chunk_streaming;
 mod inventory;
