@@ -1877,11 +1877,11 @@ async fn configuration_stage(
                         }
                     }
                     let packet: Option<Vec<u8>> = match world.take_time_update() {
-                        Some((game_time, total_ticks, rate)) => {
+                        Some((game_time, total_ticks, partial_tick, rate)) => {
                             last_time_sync = std::time::Instant::now();
                             Some(crate::worldclock::encode_set_time(
                                 game_time,
-                                Some((total_ticks, 0.0, rate)),
+                                Some((total_ticks, partial_tick, rate)),
                             ))
                         }
                         None if last_time_sync.elapsed().as_millis() >= 1000 => {
@@ -2336,7 +2336,7 @@ async fn configuration_stage(
                     };
                     let payload = crate::worldclock::encode_set_time(
                         clock.game_time,
-                        Some((clock.day_time, 0.0, clock.rate())),
+                        Some((clock.day_time, clock.partial_tick, clock.network_rate())),
                     );
                     let _ = conn.write_packet_plain(CB_SET_TIME, &payload).await;
                     last_time_sync = std::time::Instant::now();
@@ -6491,6 +6491,40 @@ mod dispatch_player_command_tests {
         assert_eq!(state.world.lock().unwrap().inventories[&1].slot(0).count(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn time_command_uses_native_arguments_and_absolute_totals() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(1);
+            world.player_names.insert(1, "Viewer".into());
+        }
+        let reply = run_command(&state, "time set 1000");
+        assert!(reply.starts_with("Set the time to 1000"), "{reply}");
+        assert_eq!(state.world.lock().unwrap().clock.day_time, 1000);
+
+        // Setting the current value is reported instead of re-sent.
+        let reply = run_command(&state, "time set 1000");
+        assert!(reply.starts_with("Time is already 1000"), "{reply}");
+
+        // Native `TimeArgument` units: `s` is 20 ticks, `t` and a bare number
+        // are ticks. `50s` parses to 1000, which is already the value.
+        let reply = run_command(&state, "time set 50s");
+        assert!(reply.starts_with("Time is already 1000"), "{reply}");
+
+        let reply = run_command(&state, "time set 1200t");
+        assert!(reply.starts_with("Set the time to 1200"), "{reply}");
+        assert_eq!(state.world.lock().unwrap().clock.day_time, 1200);
+
+        let reply = run_command(&state, "time add 100t");
+        assert!(reply.starts_with("Added 100 ticks"), "{reply}");
+        assert_eq!(state.world.lock().unwrap().clock.day_time, 1300);
+        assert!(run_command(&state, "time set nonsense").starts_with("Usage:"));
+        assert!(run_command(&state, "time add 5m").starts_with("Usage:"));
+        assert!(run_command(&state, "time query daytime").contains("phase 1300"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
@@ -6703,10 +6737,19 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 Some("set") => {
                     let raw = parts.get(2).copied().unwrap_or("day");
                     let Some(target) = crate::worldclock::named_time(raw)
-                        .or_else(|| raw.parse::<i64>().ok())
+                        .or_else(|| crate::worldclock::parse_time_ticks(raw).ok())
                     else {
-                        return "Usage: time set <day|noon|night|midnight|ticks>".into();
+                        return "Usage: time set <day|noon|night|midnight|ticks[t|s]>".into();
                     };
+                    if w.clock.day_time == target {
+                        return format!(
+                            "Time is already {} (phase {}, gameTime {})",
+                            target,
+                            w.clock.phase(),
+                            w.clock.game_time
+                        )
+                        .into();
+                    }
                     w.set_time(target);
                     let clock = w.clock;
                     format!(
@@ -6717,9 +6760,19 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                     )
                 }
                 Some("add") => {
-                    let ticks: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    w.add_time(ticks);
-                    format!("Added {} ticks (phase {})", ticks, w.clock.phase())
+                    let raw = parts.get(2).copied().unwrap_or("0");
+                    match crate::worldclock::parse_time_ticks(raw) {
+                        Ok(ticks) => {
+                            w.add_time(ticks);
+                            format!(
+                                "Added {} ticks (phase {}, total {})",
+                                ticks,
+                                w.clock.phase(),
+                                w.clock.day_time
+                            )
+                        }
+                        Err(_) => "Usage: time add <ticks[t|s]>".into(),
+                    }
                 }
                 // vanilla `/time query daytime` 打印的就是 `dayTime`
                 _ => format!(
@@ -6735,18 +6788,44 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
         "weather" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
             let kind = parts.get(1).copied().unwrap_or("clear");
-            let duration: i32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(6000);
+            let requested = parts.get(2).map(|s| s.parse::<i32>());
             match kind {
+                // 原生 `WeatherCommand`：clear 设置 `clear_weather_time`，
+                // rain/thunder 清零它并同时设置 rain 与 thunder 的时长。
                 "clear" => {
-                    w.set_weather(false, false, duration);
+                    let duration = match requested {
+                        Some(Ok(value)) => value,
+                        Some(Err(_)) => return "Usage: weather <clear|rain|thunder> [ticks]".into(),
+                        None => w.sample_weather_duration(
+                            crate::worldclock::RAIN_DELAY_MIN,
+                            crate::worldclock::RAIN_DELAY_MAX,
+                        ),
+                    };
+                    w.set_weather(duration, 0, false, false);
                     "Weather changed to clear".into()
                 }
                 "rain" => {
-                    w.set_weather(true, false, duration);
+                    let duration = match requested {
+                        Some(Ok(value)) => value,
+                        Some(Err(_)) => return "Usage: weather <clear|rain|thunder> [ticks]".into(),
+                        None => w.sample_weather_duration(
+                            crate::worldclock::RAIN_DURATION_MIN,
+                            crate::worldclock::RAIN_DURATION_MAX,
+                        ),
+                    };
+                    w.set_weather(0, duration, true, false);
                     "Weather changed to rain".into()
                 }
                 "thunder" => {
-                    w.set_weather(true, true, duration);
+                    let duration = match requested {
+                        Some(Ok(value)) => value,
+                        Some(Err(_)) => return "Usage: weather <clear|rain|thunder> [ticks]".into(),
+                        None => w.sample_weather_duration(
+                            crate::worldclock::THUNDER_DURATION_MIN,
+                            crate::worldclock::THUNDER_DURATION_MAX,
+                        ),
+                    };
+                    w.set_weather(0, duration, true, true);
                     "Weather changed to thunder".into()
                 }
                 _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),

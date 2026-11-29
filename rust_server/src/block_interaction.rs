@@ -2434,9 +2434,12 @@ impl BlockWorld {
             // R04.2d1: `ServerLevel.tick` also ticks every experience orb
             // (motion, merge scan, pickup) on the same 20 Hz step.
             self.tick_xp_orbs();
+            // 原生 `this.random` 每调用一次都会推进；这里用同一个世界种子做
+            // 确定性推进，避免每次 tick 都取到同一个采样值。
             let mut seed = self.weather_seed;
-            let events = self.weather.tick(|bound| {
-                (((seed >> 33) as i32).unsigned_abs() % bound.max(1) as u32) as i32
+            let events = self.weather.tick(|min, max| {
+                seed = crate::worldclock::next_seed(seed);
+                crate::worldclock::uniform_draw(seed, min, max)
             });
             self.weather_seed = seed;
             self.pending_game_events.extend(events);
@@ -3331,8 +3334,8 @@ impl BlockWorld {
         self.pending_rotation.take()
     }
 
-    pub fn set_time(&mut self, phase: i64) {
-        self.clock.set_phase(phase);
+    pub fn set_time(&mut self, total_ticks: i64) {
+        self.clock.set_total_ticks(total_ticks);
         self.time_update_pending = true;
     }
 
@@ -3341,17 +3344,35 @@ impl BlockWorld {
         self.time_update_pending = true;
     }
 
-    pub fn set_weather(&mut self, raining: bool, thundering: bool, ticks: i32) {
-        let events = self.weather.set(raining, thundering, ticks);
-        self.pending_game_events.extend(events);
+    /// 原生 `/weather` 未给时长时按 `UniformInt.of(min, max)` 采样。
+    pub fn sample_weather_duration(&mut self, min: i32, max: i32) -> i32 {
+        self.weather_seed = crate::worldclock::next_seed(self.weather_seed);
+        crate::worldclock::uniform_draw(self.weather_seed, min, max)
     }
 
-    pub fn take_time_update(&mut self) -> Option<(i64, i64, f32)> {
+    /// 原生 `MinecraftServer#setWeatherParameters`：只写 `WeatherData`，
+    /// 事件由下一次 `advanceWeatherCycle` 产生。
+    pub fn set_weather(
+        &mut self,
+        clear_weather_time: i32,
+        rain_time: i32,
+        raining: bool,
+        thundering: bool,
+    ) {
+        self.weather.set(clear_weather_time, rain_time, raining, thundering);
+    }
+
+    pub fn take_time_update(&mut self) -> Option<(i64, i64, f32, f32)> {
         if !self.time_update_pending {
             return None;
         }
         self.time_update_pending = false;
-        Some((self.clock.game_time, self.clock.day_time, self.clock.rate()))
+        Some((
+            self.clock.game_time,
+            self.clock.day_time,
+            self.clock.partial_tick,
+            self.clock.network_rate(),
+        ))
     }
 
     pub fn take_game_events(&mut self) -> Vec<(u8, f32)> {
@@ -5707,20 +5728,17 @@ impl BlockWorld {
         weather_saved_data.validate_writable()?;
         let clock_from_sidecar = clock_saved_data.clock(crate::clock_saved_data::OVERWORLD_CLOCK)?;
         if let Some(clock) = clock_from_sidecar {
-            if clock.rate != 1.0 || clock.partial_tick != 0.0 || clock.paused {
+            // Native `Codec.FLOAT` accepts NaN, but a runtime clock cannot hold a
+            // non-finite fractional tick; say unsupported instead of silently
+            // rewriting it.
+            if !clock.partial_tick.is_finite() {
                 return Err(format!(
-                    "unsupported Native overworld clock state (runtime supports only rate=1, partial_tick=0, paused=false): rate={}, partial_tick={}, paused={}",
-                    clock.rate, clock.partial_tick, clock.paused,
+                    "unsupported Native overworld clock partial_tick={} (must be finite)",
+                    clock.partial_tick,
                 ));
             }
         }
         let weather_from_sidecar = weather_saved_data.state()?;
-        if weather_sidecar_present && weather_from_sidecar.clear_weather_time != 0 {
-            return Err(format!(
-                "unsupported Native clear_weather_time={} (runtime supports only clear_weather_time=0)",
-                weather_from_sidecar.clear_weather_time,
-            ));
-        }
 
         let mut world = BlockWorld::new(seed);
         world.component_context=context;
@@ -5746,7 +5764,9 @@ impl BlockWorld {
         world.clock = crate::worldclock::WorldClock {
             game_time: storage.level.game_time,
             day_time: clock_state.total_ticks,
-            ticking: true,
+            partial_tick: clock_state.partial_tick,
+            rate: clock_state.rate,
+            paused: clock_state.paused,
         };
         if clock_from_sidecar.is_none() {
             clock_saved_data.set_clock(crate::clock_saved_data::OVERWORLD_CLOCK, clock_state)?;
@@ -5754,15 +5774,19 @@ impl BlockWorld {
         let weather_from_sidecar = if weather_sidecar_present {
             weather_from_sidecar
         } else {
+            // Legacy `level.dat` migration source. The timers are used as stored
+            // (a zero timer means "resample on the next tick", which is exactly
+            // what a fresh Native `WeatherData` does).
             crate::clock_saved_data::WeatherState {
                 clear_weather_time: 0,
-                rain_time: storage.level.rain_time.max(1),
-                thunder_time: storage.level.thunder_time.max(1),
+                rain_time: storage.level.rain_time,
+                thunder_time: storage.level.thunder_time,
                 raining: storage.level.raining,
                 thundering: storage.level.thundering,
             }
         };
         world.weather = crate::worldclock::Weather {
+            clear_weather_time: weather_from_sidecar.clear_weather_time,
             raining: weather_from_sidecar.raining,
             thundering: weather_from_sidecar.thundering,
             rain_time: weather_from_sidecar.rain_time,
@@ -6170,25 +6194,25 @@ impl BlockWorld {
         storage.save_villagers(&villagers)?;
         storage.flush()?;
 
-        // Native weather timers are signed counters that may legitimately be
-        // zero or negative for one tick; only the legacy `level.dat` mirror is
-        // clamped.
+        // 保存 Native 时钟与天气侧车：与运行时字段一一对应（rate / partial /
+        // paused / clear_weather_time 都不再按"子集"写死）。
         self.clock_saved_data.set_clock(
             crate::clock_saved_data::OVERWORLD_CLOCK,
             crate::clock_saved_data::ClockState {
                 total_ticks: self.clock.day_time,
-                partial_tick: 0.0,
-                rate: 1.0,
-                paused: false,
+                partial_tick: self.clock.partial_tick,
+                rate: self.clock.rate,
+                paused: self.clock.paused,
             },
         )?;
         self.weather_saved_data.set_state(crate::clock_saved_data::WeatherState {
-            clear_weather_time: 0,
+            clear_weather_time: self.weather.clear_weather_time,
             rain_time: self.weather.rain_time,
             thunder_time: self.weather.thunder_time,
             raining: self.weather.raining,
             thundering: self.weather.thundering,
         })?;
+        self.clock_saved_data.validate_writable()?;
         self.weather_saved_data.validate_writable()?;
         self.clock_saved_data.save(
             &crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&world_dir),
@@ -9188,7 +9212,7 @@ mod tests {
         let mut world=BlockWorld::with_storage(4242,&dir);
         world.clock.day_time=24000*3+1234;
         world.clock.game_time=77;
-        world.weather=crate::worldclock::Weather{raining:true,thundering:true,rain_time:321,thunder_time:654,rain_level:1.0,thunder_level:1.0};
+        world.weather=crate::worldclock::Weather{clear_weather_time:0,raining:true,thundering:true,rain_time:321,thunder_time:654,rain_level:1.0,thunder_level:1.0};
         world.save_world().unwrap();
 
         let clocks=crate::clock_saved_data::WorldClocksSavedData::read(&crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir)).unwrap().expect("world_clocks sidecar written by save");
@@ -9232,6 +9256,28 @@ mod tests {
     }
 
     #[test]
+    fn full_native_clock_and_weather_runtime_state_survives_a_cold_reopen(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_runtime_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4247,&dir);
+        world.clock=crate::worldclock::WorldClock{game_time:5,day_time:24000+100,partial_tick:0.25,rate:0.5,paused:false};
+        world.weather=crate::worldclock::Weather{clear_weather_time:900,raining:false,thundering:false,rain_time:120,thunder_time:340,rain_level:0.0,thunder_level:0.0};
+        world.save_world().unwrap();
+
+        let clocks=crate::clock_saved_data::WorldClocksSavedData::read(&crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir)).unwrap().unwrap();
+        let clock=clocks.clock(crate::clock_saved_data::OVERWORLD_CLOCK).unwrap().unwrap();
+        assert_eq!((clock.total_ticks,clock.partial_tick,clock.rate,clock.paused),(24000+100,0.25,0.5,false));
+        let weather=crate::clock_saved_data::WeatherSavedData::read(&crate::clock_saved_data::WeatherSavedData::sidecar_path(&dir)).unwrap().unwrap();
+        assert_eq!(weather.state().unwrap(),crate::clock_saved_data::WeatherState{clear_weather_time:900,rain_time:120,thunder_time:340,raining:false,thundering:false});
+
+        let reopened=BlockWorld::with_storage(4247,&dir);
+        assert_eq!(reopened.clock,crate::worldclock::WorldClock{game_time:5,day_time:24000+100,partial_tick:0.25,rate:0.5,paused:false});
+        assert_eq!(reopened.clock.network_rate(),0.5);
+        assert_eq!(reopened.weather.clear_weather_time,900);
+        assert_eq!(reopened.weather.thunder_time,340);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clock_sidecar_without_the_overworld_record_migrates_and_keeps_the_end(){
         let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_partial_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let mut storage=crate::storage::WorldStorage::open_with_seed(&dir,4246);
@@ -9253,15 +9299,45 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_native_clock_state_is_refused_before_creating_world_files(){
-        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_refused_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut clocks=crate::clock_saved_data::WorldClocksSavedData::fresh();
-        clocks.set_clock(crate::clock_saved_data::OVERWORLD_CLOCK,crate::clock_saved_data::ClockState{total_ticks:5,partial_tick:0.0,rate:2.0,paused:false}).unwrap();
+    fn every_legal_native_clock_state_is_loaded_and_paused_is_honoured(){
+        // `rate` / `partial_tick` / `paused` are all legal Native states now;
+        // the world must adopt them instead of refusing the sidecar.
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_states_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut clocks=crate::clock_saved_data::WorldClocksSavedData::decode_gzip(&crate::clock_saved_data::WorldClocksSavedData::fresh().encode_gzip().unwrap()).unwrap();
+        clocks.set_clock(crate::clock_saved_data::OVERWORLD_CLOCK,crate::clock_saved_data::ClockState{total_ticks:5,partial_tick:0.5,rate:2.0,paused:true}).unwrap();
         let path=crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir);
         clocks.save(&path).unwrap();
+
+        let world=BlockWorld::with_storage(4248,&dir);
+        assert_eq!(world.clock.day_time,5);
+        assert_eq!(world.clock.partial_tick,0.5);
+        assert_eq!(world.clock.rate,2.0);
+        assert!(world.clock.paused);
+        assert_eq!(world.clock.network_rate(),0.0,"a paused clock reports rate 0 on the wire");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_native_clock_partial_tick_is_refused_before_creating_world_files(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_native_clock_refused_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        // `Codec.FLOAT` accepts NaN, but a runtime clock cannot hold it.
+        let mut raw=vec![crate::nbt::TAG_COMPOUND];
+        let mut write_string=|out:&mut Vec<u8>,value:&str|{out.extend_from_slice(&(value.len() as u16).to_be_bytes());out.extend_from_slice(value.as_bytes());};
+        write_string(&mut raw,"");
+        raw.push(crate::nbt::TAG_INT);write_string(&mut raw,"DataVersion");raw.extend_from_slice(&5023i32.to_be_bytes());
+        raw.push(crate::nbt::TAG_COMPOUND);write_string(&mut raw,"data");
+        raw.push(crate::nbt::TAG_COMPOUND);write_string(&mut raw,crate::clock_saved_data::OVERWORLD_CLOCK);
+        raw.push(crate::nbt::TAG_LONG);write_string(&mut raw,"total_ticks");raw.extend_from_slice(&5i64.to_be_bytes());
+        raw.push(crate::nbt::TAG_FLOAT);write_string(&mut raw,"partial_tick");raw.extend_from_slice(&f32::NAN.to_be_bytes());
+        raw.push(crate::nbt::TAG_END);raw.push(crate::nbt::TAG_END);raw.push(crate::nbt::TAG_END);
+        let mut gz=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &raw).unwrap();
+        let path=crate::clock_saved_data::WorldClocksSavedData::sidecar_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,gz.finish().unwrap()).unwrap();
         let before=std::fs::read(&path).unwrap();
-        let error=match BlockWorld::try_with_storage_context(4244,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())){Ok(_)=>panic!("unsupported clock state must be refused"),Err(error)=>error};
-        assert!(error.contains("unsupported Native overworld clock state"),"{error}");
+        let error=match BlockWorld::try_with_storage_context(4244,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())){Ok(_)=>panic!("non-finite clock partial_tick must be refused"),Err(error)=>error};
+        assert!(error.contains("unsupported Native overworld clock partial_tick"),"{error}");
         assert!(!dir.join("level.dat").exists(),"a refused world must not write storage");
         assert_eq!(std::fs::read(&path).unwrap(),before,"refused sidecar bytes must be preserved");
         let _=std::fs::remove_dir_all(&dir);
@@ -15408,16 +15484,36 @@ mod e71_tests {
     fn set_time_and_weather_queue_the_right_events() {
         let mut w = BlockWorld::new(42);
         w.set_time(crate::worldclock::TIME_NIGHT);
+        assert_eq!(w.clock.day_time, crate::worldclock::TIME_NIGHT, "set_time is absolute");
         assert_eq!(w.clock.phase(), crate::worldclock::TIME_NIGHT);
         assert!(w.clock.is_night());
 
-        w.set_weather(true, true, 500);
-        let events = w.take_game_events();
-        assert_eq!(events, vec![(1, 0.0), (7, 1.0), (8, 1.0)]);
-        assert!(w.take_game_events().is_empty(), "the queue is drained");
+        // `/weather` writes the saved data only; the game events come from the
+        // next `advanceWeatherCycle`, exactly like vanilla's
+        // `MinecraftServer#setWeatherParameters`.
+        w.set_weather(0, 500, true, true);
+        assert!(w.take_game_events().is_empty(), "the command does not broadcast by itself");
+        assert!(w.weather.raining && w.weather.thundering);
+        // 命令已经写入了状态，所以下一个 tick 的 `wasRaining` 已经是 true：
+        // 只广播 level 爬升，不重复发 START_RAINING（与原版一致）。
+        let events = w.weather.tick(|_min, _max| 0);
+        assert_eq!(events, vec![(7, 0.01), (8, 0.01)]);
+        assert!(w.take_game_events().is_empty(), "the tick does not touch the queue");
 
-        w.set_weather(false, false, 500);
-        assert_eq!(w.take_game_events(), vec![(2, 0.0), (7, 0.0), (8, 0.0)]);
+        // clear_weather_time suppresses the next transition and is not cleared
+        // by it; the level is already low, so only the ramp steps are emitted.
+        w.weather.clear_weather_time = 3;
+        let events = w.weather.tick(|_min, _max| 0);
+        assert!(!w.weather.raining, "clearing suppresses rain");
+        assert_eq!(
+            events,
+            vec![(7, 0.0), (8, 0.0)],
+            "the level bottomed out, so the state never crossed the 0.2 threshold"
+        );
+        for _ in 0..2 {
+            assert!(w.weather.tick(|_min, _max| 0).is_empty(), "clear timer alone is silent");
+        }
+        assert_eq!(w.weather.clear_weather_time, 0);
     }
 
     #[test]
