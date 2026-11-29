@@ -831,6 +831,9 @@ pub struct BlockWorld {
     /// 达到 100 才算 deep sleeper（可跳过夜晚）。
     pub sleeping_pos: std::collections::BTreeMap<u64, Pos>,
     pub sleep_counter: std::collections::BTreeMap<u64, i32>,
+    /// 原生 `ServerPlayer#setRespawnPosition`：床头坐标 + 睡时的朝向。
+    /// 床被破坏时失效并回落到世界出生点（`findRespawnAndUseSpawnBlock`）。
+    pub bed_respawn: std::collections::BTreeMap<u64, (Pos, f32, f32)>,
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
@@ -1220,6 +1223,7 @@ impl BlockWorld {
             pending_game_events: Vec::new(),
             sleeping_pos: std::collections::BTreeMap::new(),
             sleep_counter: std::collections::BTreeMap::new(),
+            bed_respawn: std::collections::BTreeMap::new(),
             last_world_tick: None,
             tick_rate: 20.0,
             tick_frozen: false,
@@ -4613,10 +4617,24 @@ impl BlockWorld {
         vitals.last_hurt = 0.0;
         vitals.reset_abilities_for_respawn();
         self.player_effect_tick_counts.insert(key, 0);
-        // E75: respawn at the world spawn (death::WORLD_SPAWN), facing zero.
-        self.players
-            .insert(key, crate::death::WORLD_SPAWN);
-        self.player_rot.insert(key, (0.0, 0.0));
+        // 原生 `findRespawnAndUseSpawnBlock`：床重生点只在两块床仍在原处时
+        // 有效；否则回落到世界出生点。床头坐标 + 睡时的朝向。
+        let respawn = self.bed_respawn.get(&key).copied().filter(|(head, _, _)| {
+            let is_bed = self.block(*head).map_or(false, |id| {
+                let name = crate::worldgen::block_name(id);
+                name.strip_prefix("minecraft:").unwrap_or(&name).ends_with("_bed")
+            });
+            is_bed && crate::state_props::state_value(self.state_at(*head), "part") == Some("head")
+        });
+        if let Some((head, yaw, pitch)) = respawn {
+            self.players.insert(key, (head.0 as f64 + 0.5, head.1 as f64 + 0.6875, head.2 as f64 + 0.5));
+            self.player_rot.insert(key, (yaw, pitch));
+        } else {
+            self.bed_respawn.remove(&key);
+            // E75: respawn at the world spawn (death::WORLD_SPAWN), facing zero.
+            self.players.insert(key, crate::death::WORLD_SPAWN);
+            self.player_rot.insert(key, (0.0, 0.0));
+        }
         self.clear_player_active_effects(key);
         true
     }
@@ -8444,12 +8462,6 @@ impl BlockWorld {
         {
             return None;
         }
-        // 默认 BedRule = CAN_SLEEP_WHEN_DARK（EnvironmentAttributes.java:52）：
-        // 只在 `Level#isDarkOutside` 为真时才能睡，即 skyDarken >= 4
-        // （Level.java:367-373,558-560）。
-        if self.clock.sky_darken() < 4 {
-            return None;
-        }
         // 双人床另一半必须是同种床、不同的 PART。
         let facing = crate::state_props::state_value(state, "facing").unwrap_or("north");
         let (dx, dz) = match facing {
@@ -8465,6 +8477,19 @@ impl BlockWorld {
             return None;
         }
         if crate::state_props::state_value(self.state_at(foot), "part") != Some("foot") {
+            return None;
+        }
+
+        // 原生 `ServerPlayer#startSleepInBed` 在 canSleep 判定**之前**就把
+        // 出生点设为床头（`ServerPlayer.java:1353-1355`），因此白天点床
+        // 也会设置重生点。
+        let rot = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        self.bed_respawn.insert(key, (hit_pos, rot.0, rot.1));
+
+        // 默认 BedRule = CAN_SLEEP_WHEN_DARK（EnvironmentAttributes.java:52）：
+        // 只在 `Level#isDarkOutside` 为真时才能睡，即 skyDarken >= 4
+        // （Level.java:367-373,558-560）。
+        if self.clock.sky_darken() < 4 {
             return None;
         }
 
@@ -10177,6 +10202,41 @@ mod tests {
         assert!(w.try_start_sleeping(1, head).is_some());
         assert!(w.stop_sleeping(1, true));
         assert_eq!(w.sleep_counter.get(&1), Some(&0), "forceful wake resets the counter");
+    }
+
+    #[test]
+    fn bed_sets_respawn_point_and_falls_back_when_bed_is_gone(){
+        let mut w = BlockWorld::new(4241);
+        w.get_or_generate(0,0);
+        let bed = crate::worldgen::block_id("red_bed").unwrap();
+        let head=(4, 70, 4);
+        let foot=(4, 70, 5);
+        let head_state=crate::state_props::state_id(bed, &[("facing","south"),("part","head"),("occupied","false")]).unwrap();
+        let foot_state=crate::state_props::state_id(bed, &[("facing","south"),("part","foot"),("occupied","false")]).unwrap();
+        w.set_block_raw(head, bed); w.set_block_raw(foot, bed);
+        w.states.insert(head, head_state); w.states.insert(foot, foot_state);
+        w.set_player_pos(1, (4.5, 70.0, 4.5));
+        w.set_player_rot(1, 90.0, -10.0);
+        w.vitals.insert(1, crate::vitals::Vitals::default());
+        w.clock.set_total_ticks(18_000);
+
+        // Even in daylight the respawn point is set after partner validation.
+        w.clock.set_total_ticks(6_000);
+        assert!(w.try_start_sleeping(1, head).is_none());
+        assert_eq!(w.bed_respawn.get(&1).map(|(p, y, pt)| (*p, *y, *pt)), Some((head, 90.0, -10.0)));
+
+        w.set_player_pos(1, (200.0, 20.0, 200.0));
+        assert!(w.respawn_player(1));
+        assert_eq!(w.players.get(&1), Some(&(4.5, 70.6875, 4.5)));
+        assert_eq!(w.player_rot.get(&1), Some(&(90.0, -10.0)));
+
+        // Removing the bed invalidates the respawn: fall back to world spawn.
+        w.set_block_raw(head, crate::worldgen::AIR);
+        w.set_player_pos(1, (200.0, 20.0, 200.0));
+        assert!(w.respawn_player(1));
+        assert_eq!(w.players.get(&1), Some(&crate::death::WORLD_SPAWN));
+        assert_eq!(w.player_rot.get(&1), Some(&(0.0, 0.0)));
+        assert!(!w.bed_respawn.contains_key(&1));
     }
 
     #[test]
