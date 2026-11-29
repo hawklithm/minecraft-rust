@@ -30,7 +30,7 @@ use crate::game::{GameSession, TICK_MS};
 use crate::renderer::atlas::{Atlas, ATLAS_PX};
 use crate::renderer::frame::{
     camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities,
-    collect_world_meshes_with_entities, make_buffer, make_image,
+    collect_world_meshes_with_entities_for_target, make_buffer, make_image,
     make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
 use crate::renderer::hud::{
@@ -362,13 +362,23 @@ impl GpuState {
         )?;
         let cam = session_camera(session, fov_degrees, partial_tick);
         let aspect = self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32;
+        let camera_section = crate::level_loading::SectionPos::from_camera_block(
+            f64::from(cam.eye[0]), f64::from(cam.eye[1]), f64::from(cam.eye[2]),
+        );
+        let target = camera_section.and_then(|section| {
+            let net = session.net_state();
+            let target = net.lock().ok()?.level_render_target(section);
+            target
+        });
         // C4-3: append live entity geometry to the world mesh in the same
         // buffer pair (the single block draw call renders both).
-        let (mesh, fluids) = {
+        let (mesh, fluids, target_compiled) = {
             let world = session.world.lock().unwrap();
             let entities = session.entities.lock().unwrap();
-            let m = collect_world_meshes_with_entities(&world, &cam, aspect, &entities);
-            (m.opaque, m.fluids)
+            let (m, target_compiled) = collect_world_meshes_with_entities_for_target(
+                &world, &cam, aspect, &entities, target.map(|t| t.camera_section),
+            );
+            (m.opaque, m.fluids, target_compiled)
         };
         let vert_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -446,6 +456,14 @@ impl GpuState {
         self.fluid_ibo = fibo;
         self.fluid_ibo_mem = fibo_mem;
         self.fluid_index_count = fluids.indices.len();
+        if target_compiled {
+            if let Some(target) = target {
+                let net = session.net_state();
+                if let Ok(mut state) = net.lock() {
+                    state.level_section_compiled(target);
+                };
+            }
+        }
         Ok(())
     }
 
@@ -1042,9 +1060,10 @@ fn selection_outline_vertices(
     hud_visible: bool,
     screen_open: bool,
     screen_size: [u32; 2],
+    partial_tick: f32,
 ) -> Vec<crate::renderer::selection_outline::OutlineVertex> {
     let mode = session.player_mode.lock().ok().and_then(|mode| mode.game_mode);
-    let hit = pick_block_for_session(session, 4.5);
+    let hit = pick_block_for_session(session, partial_tick);
     if !crate::renderer::selection_outline::should_display(
         mode, hit, playing, hud_visible, screen_open,
     ) {
@@ -1070,18 +1089,9 @@ fn selection_outline_vertices(
 
 fn pick_block_for_session(
     session: &GameSession,
-    max_dist: f64,
+    partial_tick: f32,
 ) -> crate::renderer::picking::PickResult {
-    let dir = session.view_dir().map(f64::from);
-    let from = [session.player.position.x, session.player.position.y + 1.62, session.player.position.z];
-    let to = [from[0] + dir[0] * max_dist, from[1] + dir[1] * max_dist, from[2] + dir[2] * max_dist];
-    let Ok(world) = session.world.lock() else {
-        return crate::renderer::picking::PickResult::Miss;
-    };
-    let Ok(cache) = crate::renderer::picking::PickCache::embedded() else {
-        return crate::renderer::picking::PickResult::Miss;
-    };
-    crate::renderer::picking::pick(cache, from, to, |x, y, z| world.block(x, y, z))
+    session.pick_block(partial_tick)
 }
 
 /// Activate the currently selected pause-menu row. Returns true when the
@@ -2549,16 +2559,17 @@ impl PlayApp {
     }
 
     /// Native OUTLINE pick, retaining the world-space point until packet encoding.
-    fn pick_block(&self, max_dist: f64) -> crate::renderer::picking::PickResult {
-        pick_block_for_session(&self.session, max_dist)
+    fn pick_block(&self) -> crate::renderer::picking::PickResult {
+        pick_block_for_session(&self.session, 1.0)
     }
 
     /// The old sampler is retained only for explicitly approximate cache rows.
     /// shortcut: replace this path only after the missing world/context inputs are cached.
-    fn legacy_raycast_block(&self, max_dist: f64) -> Option<((i32, i32, i32), u8)> {
+    fn legacy_raycast_block(&self) -> Option<((i32, i32, i32), u8)> {
         let dir = self.session.view_dir();
-        let origin = (self.session.player.position.x as f32,
-            self.session.player.position.y as f32 + 1.62, self.session.player.position.z as f32);
+        let eye = self.session.interaction_eye_position(1.0);
+        let origin = (eye[0] as f32, eye[1] as f32, eye[2] as f32);
+        let max_dist = self.session.block_interaction_range();
         let world = self.session.world.lock().ok()?;
         let mut last = None;
         let mut t = 0.0f32;
@@ -2585,12 +2596,12 @@ impl PlayApp {
         None
     }
 
-    fn raycast_block(&self, max_dist: f64) -> Option<((i32, i32, i32), u8)> {
-        match self.pick_block(max_dist) {
+    fn raycast_block(&self) -> Option<((i32, i32, i32), u8)> {
+        match self.pick_block() {
             crate::renderer::picking::PickResult::Exact(hit) => Some(((hit.block[0],hit.block[1],hit.block[2]),hit.face as u8)),
             crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
                 crate::renderer::picking::report_legacy_once(state, quality);
-                self.legacy_raycast_block(max_dist)
+                self.legacy_raycast_block()
             }
             crate::renderer::picking::PickResult::Miss => None,
         }
@@ -2620,7 +2631,7 @@ impl PlayApp {
             return;
         }
         while let Some(edge) = self.pending_attack_edges.pop_front() {
-            let target = if edge == AttackEdge::Pressed { self.raycast_block(4.5) } else { None };
+            let target = if edge == AttackEdge::Pressed { self.raycast_block() } else { None };
             dispatch_attack_edge(
                 &mut self.session,
                 &mut self.mining_target,
@@ -2680,7 +2691,7 @@ impl PlayApp {
         if !self.left_down || !self.mouse_grabbed {
             return;
         }
-        let target = self.raycast_block(4.5);
+        let target = self.raycast_block();
         self.update_mining_target(target);
     }
 
@@ -3277,11 +3288,11 @@ impl PlayApp {
     }
 
     fn use_current_target(&mut self) {
-        match self.pick_block(4.5) {
+        match self.pick_block() {
             crate::renderer::picking::PickResult::Exact(hit) => self.send_use_item_on_hit(hit),
             crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
                 crate::renderer::picking::report_legacy_once(state, quality);
-                if let Some((pos, face)) = self.legacy_raycast_block(4.5) {
+                if let Some((pos, face)) = self.legacy_raycast_block() {
                     self.send_legacy_use_item_on(pos, face);
                 }
             }
@@ -4726,6 +4737,7 @@ impl ApplicationHandler for PlayApp {
                 || self.hud.window.is_some()
                 || self.hud.creative.open,
             [ws.swapchain.extent.width, ws.swapchain.extent.height],
+            partial_tick,
         );
 
         // remesh when the world changed or the camera crossed a chunk border

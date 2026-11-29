@@ -131,11 +131,13 @@ impl World {
 
     /// Block-state id at absolute block coords, if the chunk is loaded.
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let section = ChunkData::section_index(y)?;
         let chunk_x = (x as i32) >> 4;
         let chunk_z = (z as i32) >> 4;
         self.chunks
             .get(&(chunk_x, chunk_z))
-            .map(|c| c.block((x as u32 & 15) as usize, y, (z as u32 & 15) as usize))
+            .and_then(|c| c.sections.get(section))
+            .map(|s| s.block((x as u32 & 15) as usize, (y & 15) as usize, (z as u32 & 15) as usize))
     }
 
     /// E125: biome registry id at absolute block coords (the section's 4×4×4

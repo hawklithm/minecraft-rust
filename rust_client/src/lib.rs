@@ -25,6 +25,7 @@ pub mod item_damage_data;
 pub mod lang;
 pub mod lang_data;
 pub mod mining;
+pub mod level_loading;
 pub mod physics;
 pub mod protocol;
 pub mod world;

@@ -279,12 +279,25 @@ pub struct WorldMeshes {
 }
 
 pub fn collect_world_meshes(world: &World, cam: &Camera, aspect: f32) -> WorldMeshes {
+    collect_world_meshes_for_target(world, cam, aspect, None).0
+}
+
+/// Existing chunk meshing plus one readiness bit for the Native camera section.
+/// The bit is true only when that section belongs to a chunk which passed the
+/// same visibility gates and completed the production mesher call.
+pub fn collect_world_meshes_for_target(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    target: Option<crate::level_loading::SectionPos>,
+) -> (WorldMeshes, bool) {
     let (_, _, vp) = camera_matrices(cam, aspect);
     let cam_cx = (cam.eye[0] / 16.0).floor() as i32;
     let cam_cz = (cam.eye[2] / 16.0).floor() as i32;
     let mut all = ChunkMesh::default();
     let mut fluids = ChunkMesh::default();
     let mut used = 0usize;
+    let mut target_compiled = false;
     for chunk in world.chunks() {
         if (chunk.x - cam_cx).abs() > VIEW_DISTANCE_CHUNKS
             || (chunk.z - cam_cz).abs() > VIEW_DISTANCE_CHUNKS
@@ -295,6 +308,14 @@ pub fn collect_world_meshes(world: &World, cam: &Camera, aspect: f32) -> WorldMe
             continue;
         }
         let (mut m, mut f) = mesh_chunk_split(chunk, world);
+        if let Some(target) = target {
+            if chunk.x == target.x && chunk.z == target.z {
+                let section_base_y = target.y.saturating_mul(16);
+                target_compiled = crate::world::ChunkData::section_index(section_base_y)
+                    .and_then(|index| chunk.sections.get(index))
+                    .is_some();
+            }
+        }
         if daylight_fallback_needed(chunk) {
             apply_daylight(&mut m);
             apply_daylight(&mut f);
@@ -309,7 +330,7 @@ pub fn collect_world_meshes(world: &World, cam: &Camera, aspect: f32) -> WorldMe
         fluids.face_codes.extend_from_slice(&f.face_codes);
         used += 1;
     }
-    WorldMeshes { opaque: all, fluids, chunks: used }
+    (WorldMeshes { opaque: all, fluids, chunks: used }, target_compiled)
 }
 
 pub fn collect_world_mesh(world: &World, cam: &Camera, aspect: f32) -> (ChunkMesh, usize) {
@@ -396,6 +417,20 @@ pub fn collect_world_meshes_with_entities(
     m
 }
 
+/// Production collector for the live window. The optional result is passed
+/// through to the level-load tracker only after GPU buffer uploads succeed.
+pub fn collect_world_meshes_with_entities_for_target(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    entities: &EntityTable,
+    target: Option<crate::level_loading::SectionPos>,
+) -> (WorldMeshes, bool) {
+    let (mut meshes, target_compiled) = collect_world_meshes_for_target(world, cam, aspect, target);
+    append_entity_geometry(&mut meshes.opaque, entities);
+    (meshes, target_compiled)
+}
+
 pub fn collect_world_mesh_with_entities(
     world: &World,
     cam: &Camera,
@@ -411,6 +446,34 @@ pub fn collect_world_mesh_with_entities(
 mod c4_3_tests {
     use super::*;
     use crate::world::ClientEntity;
+
+    #[test]
+    fn target_collection_reports_only_a_loaded_camera_section() {
+        let mut world = World::new();
+        world.insert_chunk(crate::world::ChunkData {
+            x: 0,
+            z: 0,
+            sections: (0..24).map(|_| crate::world::SectionData {
+                blocks: vec![0; 4096],
+                biomes: vec![0; 64],
+            }).collect(),
+            heightmaps: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
+        });
+        let cam = Camera { eye: [8.0, 80.0, -8.0], target: [8.0, 80.0, 8.0], ..Camera::default() };
+        let target = crate::level_loading::SectionPos { x: 0, y: 5, z: 0 };
+        let (_, compiled) = collect_world_meshes_for_target(&world, &cam, 1.0, Some(target));
+        assert!(compiled, "target is the loaded section at the camera");
+        let (_, missing) = collect_world_meshes_for_target(
+            &world, &cam, 1.0, Some(crate::level_loading::SectionPos { x: 0, y: 20, z: 0 }),
+        );
+        assert!(!missing, "out-of-range target sections are not reported compiled");
+    }
 
     #[test]
     fn one_entity_adds_six_double_sided_quads() {

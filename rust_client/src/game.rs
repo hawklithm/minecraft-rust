@@ -22,7 +22,7 @@
 //! Mouse-look: yaw += dx * sensitivity, pitch += dy * sensitivity clamped to
 //! ±90°, pitch positive = looking down (vanilla `xRot` sign convention).
 
-use crate::client::{decode_respawn_spawn_info, GameEvent, GameMode, LiveClient, PlayerAbilities};
+use crate::client::{decode_respawn_spawn_info, CommonSpawnInfo, GameEvent, GameMode, LiveClient, PlayerAbilities};
 use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
@@ -200,6 +200,7 @@ pub struct DecodedLocalAttributes {
     pub sneaking_speed: Option<crate::physics::AttributeValue>,
     pub step_height: Option<crate::physics::AttributeValue>,
     pub camera_distance: Option<crate::physics::AttributeValue>,
+    pub block_interaction_range: Option<crate::physics::AttributeValue>,
     pub scale: Option<crate::physics::AttributeValue>,
 }
 
@@ -228,6 +229,7 @@ pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option
             modifiers.push((modifier_id, amount, operation));
         }
         let (min, max) = match id {
+            8 => (0.0, 64.0),       // block_interaction_range
             1 => (0.0, 30.0),       // armor
             18 => (-1.0, 1.0),      // gravity
             19 => (0.0, 32.0),      // jump_strength
@@ -244,6 +246,7 @@ pub fn decode_local_survival_attributes(payload: &[u8], local_id: i32) -> Option
         let effective = calculate_attribute_value(base, &modifiers, false);
         let value = crate::physics::AttributeValue { base, effective: sanitize_native_attribute(effective, min, max) };
         match id {
+            8 => decoded.block_interaction_range = Some(value),
             1 => decoded.armor = Some(value),
             18 => decoded.gravity = Some(value),
             19 => decoded.jump_strength = Some(value),
@@ -322,10 +325,12 @@ pub struct NetState {
     survival_status: SurvivalStatusState,
     movement_attributes: crate::physics::PlayerMovementAttributes,
     camera_distance: crate::physics::AttributeValue,
+    block_interaction_range: crate::physics::AttributeValue,
     scale: crate::physics::AttributeValue,
     statistics: crate::statistics::StatisticsCounter,
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
+    level_load: crate::level_loading::LevelLoadTracker,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -376,6 +381,8 @@ pub struct GameSession {
     pub pitch: f32,
     pub camera_type: CameraType,
     previous_position: Vec3,
+    previous_yaw: f32,
+    previous_pitch: f32,
     eye_height_old: f64,
     eye_height_current: f64,
     pub input: InputState,
@@ -422,10 +429,12 @@ impl Default for NetState {
             survival_status: SurvivalStatusState::default(),
             movement_attributes: crate::physics::PlayerMovementAttributes::default(),
             camera_distance: crate::physics::AttributeValue { base: 4.0, effective: 4.0 },
+            block_interaction_range: crate::physics::AttributeValue { base: 4.5, effective: 4.5 },
             scale: crate::physics::AttributeValue { base: 1.0, effective: 1.0 },
             statistics: Default::default(),
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
+            level_load: Default::default(),
         }
     }
 }
@@ -433,6 +442,7 @@ impl Default for NetState {
 impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
+        self.level_load.reset(generation);
         self.statistics = Default::default();
         self.audio_commands.clear();
         self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
@@ -440,6 +450,7 @@ impl NetState {
         self.survival_status = SurvivalStatusState::default();
         self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
         self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
+        self.block_interaction_range = crate::physics::AttributeValue { base: 4.5, effective: 4.5 };
         self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
     }
 
@@ -452,6 +463,7 @@ impl NetState {
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
+            self.level_load.disconnect(generation);
             self.statistics = Default::default();
             self.audio_commands.clear();
             self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
@@ -459,8 +471,54 @@ impl NetState {
             self.survival_status = SurvivalStatusState::default();
             self.movement_attributes = crate::physics::PlayerMovementAttributes::default();
             self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
+            self.block_interaction_range = crate::physics::AttributeValue { base: 4.5, effective: 4.5 };
             self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
         }
+    }
+
+    fn begin_level_load_epoch(&mut self, generation: u64, spawn: CommonSpawnInfo) -> Option<bool> {
+        if self.connection_generation != Some(generation) { return None; }
+        let changed_dimension = self.level_load.dimension().is_some_and(|current| {
+            current.holder_id != spawn.dimension.holder_id
+                || current.dimension_key != spawn.dimension.dimension_key
+        });
+        // A queued acknowledgement belongs to the previous load epoch.
+        self.outbox.retain(|(id, _)| *id != SB_PLAYER_LOADED);
+        self.level_load.begin_epoch(generation, spawn.dimension, crate::level_loading::monotonic_millis());
+        Some(changed_dimension)
+    }
+
+    fn level_chunks_load_start(&mut self, generation: u64) -> bool {
+        let Some(epoch) = self.level_load.current_epoch(generation) else { return false };
+        self.level_load.loading_packets_received(generation, epoch)
+    }
+
+    pub(crate) fn level_render_target(
+        &mut self,
+        section: crate::level_loading::SectionPos,
+    ) -> Option<crate::level_loading::RenderTarget> {
+        let generation = self.connection_generation?;
+        self.level_load.render_target(generation, section)
+    }
+
+    pub(crate) fn level_section_compiled(&mut self, target: crate::level_loading::RenderTarget) -> bool {
+        self.level_load.compiled_camera_section(target)
+    }
+
+    fn tick_level_load(
+        &mut self,
+        now_ms: u64,
+        camera_block_y: i32,
+        camera_section: Option<crate::level_loading::SectionPos>,
+        spectator: bool,
+        alive: bool,
+    ) -> bool {
+        let Some(generation) = self.connection_generation else { return false };
+        self.level_load.tick(generation, now_ms, camera_block_y, camera_section, spectator, alive);
+        let Some(epoch) = self.level_load.ready_epoch(generation) else { return false };
+        if self.outbox.len() >= 64 { return false; }
+        self.outbox.push_back((SB_PLAYER_LOADED, Vec::new()));
+        self.level_load.acknowledge(generation, epoch)
     }
 
     /// Latest authoritative experience packet for the active connection.
@@ -480,6 +538,7 @@ impl NetState {
     }
 
     pub fn survival_status(&self) -> SurvivalStatusState { self.survival_status }
+    pub fn block_interaction_range(&self) -> f64 { self.block_interaction_range.effective }
     pub fn movement_attributes(&self) -> crate::physics::PlayerMovementAttributes { self.movement_attributes }
     fn update_local_attributes(&mut self, generation: u64, decoded: DecodedLocalAttributes) {
         if self.connection_generation != Some(generation) { return; }
@@ -503,6 +562,7 @@ impl NetState {
         if let Some(value) = decoded.sneaking_speed { movement.sneaking_speed = value; }
         if let Some(value) = decoded.step_height { movement.step_height = value; }
         if let Some(value) = decoded.camera_distance { self.camera_distance = value; }
+        if let Some(value) = decoded.block_interaction_range { self.block_interaction_range = value; }
         if let Some(value) = decoded.scale { self.scale = value; }
         self.survival_status = status;
         self.movement_attributes = movement;
@@ -536,6 +596,7 @@ impl NetState {
             self.survival_status.max_health = sanitize_native_attribute(self.survival_status.max_health_base as f64, 1.0, 1024.0) as f32;
             self.movement_attributes.restore_base_values();
             self.camera_distance.effective = sanitize_native_attribute(self.camera_distance.base, 0.0, 32.0);
+            self.block_interaction_range.effective = sanitize_native_attribute(self.block_interaction_range.base, 0.0, 64.0);
             self.scale.effective = sanitize_native_attribute(self.scale.base, 0.0625, 16.0);
         }
         self.experience = None;
@@ -587,6 +648,88 @@ impl NetState {
     }
 }
 
+#[cfg(test)]
+mod level_load_packet_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_ack_is_queued_once_after_current_camera_mesh_upload() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(17);
+        let spawn = CommonSpawnInfo {
+            game_mode: GameMode::Survival,
+            dimension: crate::level_loading::SpawnDimension {
+                holder_id: 0,
+                dimension_key: "minecraft:overworld".into(),
+                min_y: Some(-64),
+                height: Some(384),
+            },
+        };
+        state.begin_level_load_epoch(17, spawn).unwrap();
+        assert!(state.level_chunks_load_start(17));
+        let section = crate::level_loading::SectionPos { x: -1, y: 4, z: 2 };
+        let target = state.level_render_target(section).unwrap();
+
+        let now = crate::level_loading::monotonic_millis();
+        assert!(!state.tick_level_load(now, 64, Some(section), false, true));
+        assert!(state.level_section_compiled(target));
+        assert!(state.tick_level_load(now, 64, Some(section), false, true));
+        assert!(!state.tick_level_load(now, 64, Some(section), false, true));
+        assert_eq!(state.drain_outbox(), vec![(SB_PLAYER_LOADED, Vec::new())]);
+    }
+
+    #[test]
+    fn full_outbox_delays_but_does_not_lose_level_load_ack() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(18);
+        state.begin_level_load_epoch(18, CommonSpawnInfo {
+            game_mode: GameMode::Survival,
+            dimension: crate::level_loading::SpawnDimension {
+                holder_id: 0,
+                dimension_key: "minecraft:overworld".into(),
+                min_y: Some(-64),
+                height: Some(384),
+            },
+        }).unwrap();
+        assert!(state.level_chunks_load_start(18));
+        let section = crate::level_loading::SectionPos { x: 0, y: 4, z: 0 };
+        let target = state.level_render_target(section).unwrap();
+        assert!(state.level_section_compiled(target));
+        for _ in 0..64 { state.queue(1, Vec::new()); }
+        let now = crate::level_loading::monotonic_millis();
+        assert!(!state.tick_level_load(now, 64, Some(section), false, true));
+        state.drain_outbox();
+        assert!(state.tick_level_load(now, 64, Some(section), false, true));
+        assert_eq!(state.drain_outbox(), vec![(SB_PLAYER_LOADED, Vec::new())]);
+    }
+
+    #[test]
+    fn new_same_dimension_epoch_discards_an_unsent_old_ack() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(19);
+        let dimension = crate::level_loading::SpawnDimension {
+            holder_id: 0,
+            dimension_key: "minecraft:overworld".into(),
+            min_y: Some(-64),
+            height: Some(384),
+        };
+        state.begin_level_load_epoch(19, CommonSpawnInfo {
+            game_mode: GameMode::Survival,
+            dimension: dimension.clone(),
+        }).unwrap();
+        assert!(state.level_chunks_load_start(19));
+        let now = crate::level_loading::monotonic_millis();
+        assert!(state.tick_level_load(now, 64, None, true, true));
+
+        assert_eq!(state.begin_level_load_epoch(19, CommonSpawnInfo {
+            game_mode: GameMode::Survival,
+            dimension,
+        }), Some(false), "same dimension still starts a fresh respawn epoch");
+        assert!(state.drain_outbox().is_empty(), "the previous epoch's queued ack must not escape");
+        assert!(state.level_chunks_load_start(19));
+    }
+}
+
 impl GameSession {
     /// Create a session over `world`, spawning the player at `spawn`.
     /// Returns the session plus the shared net state + world-dirty flag the
@@ -604,6 +747,8 @@ impl GameSession {
             pitch: 35.0,
             camera_type: CameraType::FirstPerson,
             previous_position: spawn,
+            previous_yaw: 0.0,
+            previous_pitch: 35.0,
             eye_height_old: 1.62,
             eye_height_current: 1.62,
             input: InputState::default(),
@@ -661,6 +806,8 @@ impl GameSession {
     /// authoritative login pose.
     pub fn reset_net_baseline(&mut self) {
         self.previous_position = self.player.position;
+        self.previous_yaw = self.yaw;
+        self.previous_pitch = self.pitch;
         let snapshot = NetSnapshot {
             pos: (
                 self.player.position.x,
@@ -697,7 +844,7 @@ impl GameSession {
 
     pub fn apply_mouse_with_sensitivity(&mut self, dx: f64, dy: f64, sensitivity: f32) {
         let scale = crate::renderer::options::mouse_sensitivity_degrees_per_pixel(sensitivity);
-        self.yaw = (self.yaw + (dx as f32) * scale).rem_euclid(360.0);
+        self.yaw += (dx as f32) * scale;
         self.pitch = (self.pitch + (dy as f32) * scale).clamp(-90.0, 90.0);
     }
 
@@ -705,8 +852,41 @@ impl GameSession {
     /// `Entity.getViewVector(1.0)` / `calculateViewVector`):
     /// x = -sin(yaw)*cos(pitch), y = -sin(pitch), z = cos(yaw)*cos(pitch).
     pub fn view_dir(&self) -> [f32; 3] {
-        let (y, p) = (self.yaw.to_radians(), self.pitch.to_radians());
-        [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]
+        component_core::minecraft_math::view_vector(self.pitch, self.yaw).map(|v| v as f32)
+    }
+
+    /// Entity.getEyePosition interpolates feet, then adds the current pose's
+    /// eye height. Camera eye-height smoothing and detached views are separate.
+    pub fn interaction_eye_position(&self, partial_tick: f32) -> [f64; 3] {
+        let t = f64::from(partial_tick);
+        let lerp = |a: f64, b: f64| a + (b - a) * t;
+        let scale = self.net.lock().map(|net| net.scale.effective as f32).unwrap_or(1.0);
+        let eye_height = f64::from((self.player.eye_height() as f32) * scale);
+        [lerp(self.previous_position.x, self.player.position.x),
+            lerp(self.previous_position.y, self.player.position.y) + eye_height,
+            lerp(self.previous_position.z, self.player.position.z)]
+    }
+
+    pub fn block_interaction_range(&self) -> f64 {
+        self.net.lock().map(|net| net.block_interaction_range()).unwrap_or(4.5)
+    }
+
+    pub fn block_pick_segment(&self, partial_tick: f32) -> ([f64; 3], [f64; 3]) {
+        let pitch = if partial_tick == 1.0 { self.pitch }
+            else { self.previous_pitch + partial_tick * (self.pitch - self.previous_pitch) };
+        let yaw = if partial_tick == 1.0 { self.yaw }
+            else { component_core::minecraft_math::rot_lerp(partial_tick, self.previous_yaw, self.yaw) };
+        let direction = component_core::minecraft_math::view_vector(pitch, yaw);
+        let origin = self.interaction_eye_position(partial_tick);
+        let range = self.block_interaction_range();
+        (origin, std::array::from_fn(|i| origin[i] + direction[i] * range))
+    }
+
+    pub fn pick_block(&self, partial_tick: f32) -> crate::renderer::picking::PickResult {
+        let (from, to) = self.block_pick_segment(partial_tick);
+        let Ok(world) = self.world.lock() else { return crate::renderer::picking::PickResult::Miss };
+        let Ok(cache) = crate::renderer::picking::PickCache::embedded() else { return crate::renderer::picking::PickResult::Miss };
+        crate::renderer::picking::pick(cache, from, to, |x, y, z| world.block(x, y, z))
     }
 
     /// One fixed 20 TPS physics tick: map keys to vanilla
@@ -714,6 +894,8 @@ impl GameSession {
     /// the shared world, publish the net snapshot.
     pub fn tick(&mut self) {
         self.previous_position = self.player.position;
+        self.previous_yaw = self.yaw;
+        self.previous_pitch = self.pitch;
         let (
             pending_position,
             teleport_revision,
@@ -768,6 +950,8 @@ impl GameSession {
             self.player.on_ground = false;
             self.yaw = position.yaw;
             self.pitch = position.pitch.clamp(-90.0, 90.0);
+            self.previous_yaw = self.yaw;
+            self.previous_pitch = self.pitch;
             trace_input_event("server_position_apply", format_args!(
                 "tick={} revision={teleport_revision} pos={before_pos:?}->{:?} velocity={before_velocity:?}->{:?} rotation={before_rotation:?}->{:?} on_ground={before_on_ground}->false",
                 self.ticks,
@@ -892,7 +1076,27 @@ impl GameSession {
             net.publish(snap);
         }
         drop(net);
+        let load_state = {
+            let net = self.net.lock().unwrap();
+            (net.survival_status.health > 0.0, net.connection_generation.is_some())
+        };
         self.tick_camera_eye_height();
+        if load_state.1 {
+            let eye = if self.camera_type == CameraType::FirstPerson {
+                self.camera_pose(1.0, None).0
+            } else {
+                let world = self.world.lock().unwrap();
+                self.camera_pose(1.0, Some(&world)).0
+            };
+            let section = crate::level_loading::SectionPos::from_camera_block(
+                f64::from(eye[0]), f64::from(eye[1]), f64::from(eye[2]),
+            );
+            let camera_block_y = eye[1].floor() as i32;
+            let spectator = self.player_mode.lock().unwrap().game_mode == Some(GameMode::Spectator);
+            self.net.lock().unwrap().tick_level_load(
+                crate::level_loading::monotonic_millis(), camera_block_y, section, spectator, load_state.0,
+            );
+        }
         self.ticks += 1;
     }
 
@@ -947,6 +1151,83 @@ impl GameSession {
         }
         let target = [eye[0] as f32 + direction[0], eye[1] as f32 + direction[1], eye[2] as f32 + direction[2]];
         (eye.map(|value| value as f32), target)
+    }
+}
+
+#[cfg(test)]
+mod interaction_range_tests {
+    use super::*;
+    fn packet(base: f64, modifiers: &[(f64, u32)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [7, 1, 8] { component_core::varint(&mut b, v); }
+        b.extend_from_slice(&base.to_be_bytes());
+        component_core::varint(&mut b, modifiers.len() as u32);
+        for (i, (amount, operation)) in modifiers.iter().enumerate() {
+            let id = format!("test:range_{i}");
+            component_core::varint(&mut b, id.len() as u32); b.extend_from_slice(id.as_bytes());
+            b.extend_from_slice(&amount.to_be_bytes()); component_core::varint(&mut b, *operation);
+        }
+        b
+    }
+    #[test]
+    fn native_range_wire_modifiers_respawn_and_generation_are_consumed() {
+        let native: serde_json::Value = serde_json::from_str(include_str!("../../component_core/data/interaction_math_26_3.json")).unwrap();
+        assert_eq!(native["block_interaction_range"], serde_json::json!({"id":8,"default":4.5,"min":0.0,"max":64.0}));
+        let body = packet(4.5, &[(1.5, 0), (0.5, 1), (1.0, 2)]);
+        let mut state = NetState::default(); state.begin_connection_generation(90);
+        state.update_local_attributes(89, decode_local_survival_attributes(&body, 7).unwrap());
+        assert_eq!(state.block_interaction_range(), 4.5);
+        state.update_local_attributes(90, decode_local_survival_attributes(&body, 7).unwrap());
+        assert_eq!(state.block_interaction_range(), 18.0);
+        state.apply_respawn_data_to_keep(90, 1); assert_eq!(state.block_interaction_range(), 18.0);
+        state.apply_respawn_data_to_keep(90, 0); assert_eq!(state.block_interaction_range(), 4.5);
+        state.update_local_attributes(90, decode_local_survival_attributes(&packet(f64::INFINITY, &[]), 7).unwrap());
+        assert_eq!(state.block_interaction_range(), 64.0);
+        state.update_local_attributes(90, decode_local_survival_attributes(&packet(f64::NAN, &[]), 7).unwrap());
+        assert_eq!(state.block_interaction_range(), 0.0);
+        assert!(decode_local_survival_attributes(&body[..body.len()-1], 7).is_none());
+        state.clear_connection_generation(90); assert_eq!(state.block_interaction_range(), 4.5);
+    }
+    #[test]
+    fn authoritative_range_reaches_a_real_block_past_the_old_constant() {
+        use crate::world::{ChunkData, SectionData};
+        let mut world = World::new();
+        world.insert_chunk(ChunkData { x:0, z:0,
+            sections: vec![SectionData { blocks:vec![0;4096], biomes:vec![0;64] };24],
+            heightmaps:Vec::new(), sky_light:Vec::new(), block_light:Vec::new(),
+            sky_y_mask:0, block_y_mask:0, empty_sky_y_mask:0, empty_block_y_mask:0 });
+        assert!(world.set_block(0,65,6,1));
+        let mut session = GameSession::new(world, Vec3::new(0.5,64.0,0.5));
+        session.yaw=0.0; session.pitch=0.0; session.reset_net_baseline();
+        assert!(matches!(session.pick_block(1.0), crate::renderer::picking::PickResult::Miss));
+        {
+            let mut net = session.net.lock().unwrap(); net.begin_connection_generation(91);
+            net.update_local_attributes(91, decode_local_survival_attributes(&packet(6.0, &[]),7).unwrap());
+        }
+        let crate::renderer::picking::PickResult::Exact(hit) = session.pick_block(1.0) else { panic!("authoritative reach must feed the production pick") };
+        assert_eq!(hit.block,[0,65,6]);
+        // Extended rays may cross either build-height boundary. Such queries
+        // must miss rather than panic in the shared world lookup.
+        for (feet_y, pitch) in [(318.0, -90.0), (-63.0, 90.0)] {
+            session.player.position.y = feet_y;
+            session.pitch = pitch;
+            session.reset_net_baseline();
+            assert!(matches!(session.pick_block(1.0), crate::renderer::picking::PickResult::Miss));
+        }
+    }
+    #[test]
+    fn interaction_eye_uses_current_scaled_pose_without_camera_smoothing() {
+        let mut session = GameSession::new(World::new(),Vec3::new(2.0,64.0,4.0));
+        session.previous_position=Vec3::new(0.0,62.0,2.0);
+        session.player.crouching=true;
+        session.net.lock().unwrap().scale=crate::physics::AttributeValue{base:2.0,effective:2.0};
+        session.eye_height_current=99.0;
+        let eye=session.interaction_eye_position(0.5);
+        assert_eq!(eye,[1.0,63.0+f64::from(1.27_f32*2.0),3.0]);
+        session.camera_type=CameraType::ThirdPersonFront;
+        assert_eq!(session.interaction_eye_position(0.5),eye);
+        session.player.swimming=true;
+        assert_eq!(session.interaction_eye_position(0.5)[1],63.0+f64::from(0.4_f32*2.0));
     }
 }
 
@@ -1297,8 +1578,12 @@ fn spawn_net_thread_inner(
     terminal: Option<NetTerminal>,
 ) -> std::thread::JoinHandle<()> {
     eprintln!("[connection:{generation}] net_thread_spawn stop={}", stop.load(Ordering::Acquire));
+    let initial_spawn = live.initial_spawn_info();
     if let Ok(mut state) = net.lock() {
         state.begin_connection_generation(generation);
+        if let Some(spawn) = initial_spawn {
+            state.begin_level_load_epoch(generation, spawn);
+        }
     }
     let local_player_entity_id = live.local_player_entity_id();
     let registry_context = live.registry_context();
@@ -1393,6 +1678,24 @@ fn spawn_net_thread_inner(
                 for ev in poll.events {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     match ev {
+                        GameEvent::LevelLoadEpoch(spawn) => {
+                            let changed_dimension = {
+                                net.lock().unwrap().begin_level_load_epoch(generation, spawn)
+                            };
+                            if let Some(changed_dimension) = changed_dimension {
+                                if changed_dimension {
+                                    *world.lock().unwrap() = World::new();
+                                    entities.lock().unwrap().entities.clear();
+                                    entities_dirty.store(true, Ordering::Relaxed);
+                                }
+                                dirty.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        GameEvent::LevelChunksLoadStart => {
+                            if net.lock().unwrap().level_chunks_load_start(generation) {
+                                dirty.store(true, Ordering::Relaxed);
+                            }
+                        }
                         event @ (GameEvent::GameModeChanged(_) | GameEvent::PlayerAbilities(_)) => {
                             player_mode.lock().unwrap().apply(event);
                         }

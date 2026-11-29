@@ -63,6 +63,8 @@ pub struct ClientResult {
     pub player_position: Option<PlayerPosition>,
     /// Initial mode from the 26.3 ClientboundLoginPacket spawn info.
     pub game_mode: Option<GameMode>,
+    /// Initial Native CommonPlayerSpawnInfo, including configured dimension bounds.
+    pub initial_spawn_info: Option<CommonSpawnInfo>,
     /// Initial CB 65 abilities, retained separately from game mode.
     pub player_abilities: Option<PlayerAbilities>,
 }
@@ -74,6 +76,12 @@ pub enum GameMode {
     Creative = 1,
     Adventure = 2,
     Spectator = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommonSpawnInfo {
+    pub game_mode: GameMode,
+    pub dimension: crate::level_loading::SpawnDimension,
 }
 
 impl GameMode {
@@ -163,11 +171,39 @@ fn skip_login_string(bytes: &[u8], offset: &mut usize) -> Option<()> {
     Some(())
 }
 
+fn read_login_string(bytes: &[u8], offset: &mut usize) -> Option<String> {
+    let len = read_checked_varint(bytes, offset)? as usize;
+    if len > 32767 * 3 { return None; }
+    let end = offset.checked_add(len)?;
+    let value = std::str::from_utf8(bytes.get(*offset..end)?).ok()?.to_owned();
+    *offset = end;
+    component_core::identifier::canonical(&value).ok()?;
+    Some(value)
+}
+
+fn dimension_bounds(
+    context: &component_core::registry_context::RegistryContext,
+    holder_id: u32,
+) -> (Option<i32>, Option<i32>) {
+    use component_core::Tag;
+    let Some(entry) = context.entries("minecraft:dimension_type")
+        .and_then(|entries| entries.get(holder_id as usize)) else { return (None, None) };
+    let Some(Tag::Compound(fields)) = entry.data.as_deref() else { return (None, None) };
+    let get = |name: &str| match fields.get(&name.encode_utf16().collect::<Vec<_>>()) {
+        Some(Tag::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let min_y = get("min_y");
+    let height = get("height");
+    if height.is_some_and(|value| value <= 0) { return (None, None); }
+    (min_y, height)
+}
+
 /// Parse 26.3 CommonPlayerSpawnInfo from its start offset. GameType's optional
 /// codec is OPTIONAL_VAR_INT: zero is None; Some(mode) is the raw mode id + 1.
-fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(GameMode, usize)> {
-    read_checked_varint(bytes, &mut offset)?; // DimensionType holder (raw registry ID)
-    skip_login_string(bytes, &mut offset)?; // dimension key
+fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(GameMode, u32, String, usize)> {
+    let dimension_type_id = read_checked_varint(bytes, &mut offset)?; // raw holder registry ID
+    let dimension_key = read_login_string(bytes, &mut offset)?;
     bytes.get(offset..offset.checked_add(8)?)?; // seed
     offset += 8;
     let mode = GameMode::from_id(read_checked_varint(bytes, &mut offset)?)?;
@@ -190,40 +226,65 @@ fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(G
     }
     read_checked_varint(bytes, &mut offset)?; // portalCooldown
     read_checked_varint(bytes, &mut offset)?; // seaLevel
-    Some((mode, offset))
+    Some((mode, dimension_type_id, dimension_key, offset))
 }
 
-/// Read GameType from 26.3 ClientboundLoginPacket.commonPlayerSpawnInfo.
-pub fn decode_login_game_mode(bytes: &[u8]) -> Option<GameMode> {
+fn decode_login_common_spawn_info(bytes: &[u8]) -> Option<(GameMode, u32, String)> {
     let mut offset = 4; // ByteBufCodecs.INT player id
     bytes.get(offset)?;
     offset += 1; // hardcore
     let levels = read_checked_varint(bytes, &mut offset)? as usize;
-    if levels > bytes.len() {
-        return None;
-    }
-    for _ in 0..levels {
-        skip_login_string(bytes, &mut offset)?;
-    }
-    for _ in 0..3 {
-        read_checked_varint(bytes, &mut offset)?; // maxPlayers, chunkRadius, simulationDistance
-    }
-    bytes.get(offset..offset + 3)?; // reducedDebugInfo, showDeathScreen, doLimitedCrafting
+    if levels > bytes.len() { return None; }
+    for _ in 0..levels { skip_login_string(bytes, &mut offset)?; }
+    for _ in 0..3 { read_checked_varint(bytes, &mut offset)?; }
+    bytes.get(offset..offset.checked_add(3)?)?;
     offset += 3;
-    let (mode, mut offset) = decode_common_player_spawn_info(bytes, offset)?;
-    bytes.get(offset..offset.checked_add(2)?)?; // onlineMode, enforcesSecureChat
+    let (mode, holder, key, mut offset) = decode_common_player_spawn_info(bytes, offset)?;
+    bytes.get(offset..offset.checked_add(2)?)?;
     offset += 2;
-    (offset == bytes.len()).then_some(mode)
+    (offset == bytes.len()).then_some((mode, holder, key))
+}
+
+pub fn decode_login_spawn_info(
+    bytes: &[u8],
+    context: &component_core::registry_context::RegistryContext,
+) -> Option<CommonSpawnInfo> {
+    let (game_mode, holder_id, dimension_key) = decode_login_common_spawn_info(bytes)?;
+    let (min_y, height) = dimension_bounds(context, holder_id);
+    Some(CommonSpawnInfo {
+        game_mode,
+        dimension: crate::level_loading::SpawnDimension { holder_id, dimension_key, min_y, height },
+    })
+}
+
+/// Read GameType from 26.3 ClientboundLoginPacket.commonPlayerSpawnInfo.
+pub fn decode_login_game_mode(bytes: &[u8]) -> Option<GameMode> {
+    decode_login_common_spawn_info(bytes).map(|(mode, _, _)| mode)
 }
 
 /// Decode the 26.3 ClientboundRespawnPacket body: CommonPlayerSpawnInfo followed
 /// by the dataToKeep byte. This deliberately parses the embedded game mode
 /// instead of depending on the previous login/mode-change packet.
 pub fn decode_respawn_spawn_info(bytes: &[u8]) -> Option<(GameMode, u8)> {
-    let (mode, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
+    let (mode, _, _, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
     let data_to_keep = *bytes.get(offset)?;
     offset += 1;
     (offset == bytes.len()).then_some((mode, data_to_keep))
+}
+
+pub fn decode_respawn_spawn_info_with_context(
+    bytes: &[u8],
+    context: &component_core::registry_context::RegistryContext,
+) -> Option<(CommonSpawnInfo, u8)> {
+    let (game_mode, holder_id, dimension_key, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
+    let data_to_keep = *bytes.get(offset)?;
+    offset += 1;
+    if offset != bytes.len() { return None; }
+    let (min_y, height) = dimension_bounds(context, holder_id);
+    Some((CommonSpawnInfo {
+        game_mode,
+        dimension: crate::level_loading::SpawnDimension { holder_id, dimension_key, min_y, height },
+    }, data_to_keep))
 }
 
 /// Decode the official ClientboundGameEventPacket CHANGE_GAME_MODE event.
@@ -236,6 +297,10 @@ pub fn decode_game_mode_change(bytes: &[u8]) -> Option<GameMode> {
         return None;
     }
     GameMode::from_id(value as u32)
+}
+
+pub fn is_level_chunks_load_start(bytes: &[u8]) -> bool {
+    bytes.len() == 5 && bytes[0] == 13
 }
 
 /// Decode CB 65 `[flags][f32 flying speed][f32 walking speed]`.
@@ -743,16 +808,11 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
     }
     r.configuration_packets = cfg_ids.clone();
 
-    // E89 (M6-6)：进入 play 阶段要发 **SB 44 `player_loaded`**（`[empty]`）。
-    // 原版 `handleAcceptPlayerLoad` → `markClientLoaded()`；不发的话服务端
-    // 一直认为客户端还没加载完，一个区块包都不会推。
+    // Enter play after configuration. SB 44 is queued later by the Native
+    // level-load tracker after event 13 and the current camera section is ready;
+    // configuration completion alone is not a loaded acknowledgement.
     if r.finish_configuration {
-        // The acknowledgement completes configuration before player_loaded.
         conn.set_trace_phase("play");
-        // 实测序号（`work/probe_sb_table.py` 打原版服务端得到
-        // `work/sb_table_vanilla.tsv`）：player_loaded = **44**，不是 39
-        // （39 在 26.3 是 place_recipe，发过去原版直接解码失败断线）。
-        let _ = conn.send(SB_PLAYER_LOADED, &[]).await;
     }
 
     // Game phase: login first batch (CB 50/99/71) then chunk batch + entities.
@@ -780,7 +840,8 @@ async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientRe
             CB_LOGIN => {
                 login_id = CB_LOGIN;
                 r.local_player_entity_id = payload.get(..4).map(|b| i32::from_be_bytes(b.try_into().unwrap()));
-                r.game_mode = decode_login_game_mode(&payload);
+                r.initial_spawn_info = decode_login_spawn_info(&payload, &r.registry_context);
+                r.game_mode = r.initial_spawn_info.as_ref().map(|info| info.game_mode);
             }
             CB_GAME_EVENT => {
                 if let Some(mode) = decode_game_mode_change(&payload) {
@@ -873,6 +934,10 @@ pub enum GameEvent {
     GameModeChanged(GameMode),
     /// Current CB 65 abilities; this is separate from the game mode.
     PlayerAbilities(PlayerAbilities),
+    /// CB 39 event 13 arms the Native level-load tracker.
+    LevelChunksLoadStart,
+    /// Embedded CommonPlayerSpawnInfo begins a fresh Native load epoch.
+    LevelLoadEpoch(CommonSpawnInfo),
     /// Any other clientbound game packet. C4-3 keeps the payload so the
     /// session can consume CB 9 / 2 / 73 / 50 / 115 incrementally.
     Packet { id: u32, payload: Vec<u8> },
@@ -901,6 +966,7 @@ pub struct LiveClient {
     player_position: Option<PlayerPosition>,
     registry_context: std::sync::Arc<component_core::registry_context::RegistryContext>,
     local_player_entity_id: Option<i32>,
+    initial_spawn_info: Option<CommonSpawnInfo>,
 }
 
 impl LiveClient {
@@ -909,11 +975,13 @@ impl LiveClient {
         let player_position = r.player_position;
         let registry_context=r.registry_context.clone();
         let local_player_entity_id = r.local_player_entity_id;
-        (r, conn.map(|conn| LiveClient { conn, player_position,registry_context,local_player_entity_id }))
+        let initial_spawn_info = r.initial_spawn_info.clone();
+        (r, conn.map(|conn| LiveClient { conn, player_position,registry_context,local_player_entity_id,initial_spawn_info }))
     }
 
     pub fn registry_context(&self)->std::sync::Arc<component_core::registry_context::RegistryContext>{self.registry_context.clone()}
     pub fn local_player_entity_id(&self) -> Option<i32> { self.local_player_entity_id }
+    pub fn initial_spawn_info(&self) -> Option<CommonSpawnInfo> { self.initial_spawn_info.clone() }
 
     /// SB 27 `move_player_pos_rot`:
     /// `[double x][double y][double z][float yRot][float xRot][byte flags]`,
@@ -1005,9 +1073,17 @@ impl LiveClient {
                 Ok(Some((CB_GAME_EVENT, payload))) => {
                     if let Some(mode) = decode_game_mode_change(&payload) {
                         out.push(GameEvent::GameModeChanged(mode));
+                    } else if is_level_chunks_load_start(&payload) {
+                        out.push(GameEvent::LevelChunksLoadStart);
                     } else {
                         out.push(GameEvent::Packet { id: CB_GAME_EVENT, payload });
                     }
+                }
+                Ok(Some((CB_RESPAWN, payload))) => {
+                    if let Some((spawn_info, _)) = decode_respawn_spawn_info_with_context(&payload, &self.registry_context) {
+                        out.push(GameEvent::LevelLoadEpoch(spawn_info));
+                    }
+                    out.push(GameEvent::Packet { id: CB_RESPAWN, payload });
                 }
                 Ok(Some((CB_PLAYER_ABILITIES, payload))) => {
                     if let Some(abilities) = decode_player_abilities(&payload) {
@@ -1084,6 +1160,42 @@ mod game_mode_tests {
         assert_eq!(abilities.flying_speed, 0.05);
         assert_eq!(abilities.walking_speed, 0.1);
         assert!(decode_player_abilities(&packet[..8]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod spawn_dimension_context_tests {
+    use super::*;
+
+    #[test]
+    fn respawn_bounds_come_from_dimension_type_holder_not_world_key() {
+        let fixture: serde_json::Value = serde_json::from_str(
+            include_str!("../tests/fixtures/registry_context_26_3.json"),
+        ).unwrap();
+        let dimension_registry = fixture["frames"].as_array().unwrap().iter()
+            .find(|row| row["registry"] == "minecraft:dimension_type").unwrap();
+        let mut context = component_core::registry_context::RegistryContext::default();
+        context.observe_registry_data(
+            &hex::decode(dimension_registry["wire_hex"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+
+        // Holder id 0 is the Overworld DimensionType, while the independent
+        // world ResourceKey in this packet is the Nether.
+        let mut body = vec![0];
+        let dimension_key = "minecraft:the_nether";
+        component_core::varint(&mut body, dimension_key.len() as u32);
+        body.extend_from_slice(dimension_key.as_bytes());
+        body.extend_from_slice(&42i64.to_be_bytes());
+        body.extend_from_slice(&[GameMode::Survival as u8, 0, 0, 0, 0]);
+        component_core::varint(&mut body, 0); // portal cooldown
+        component_core::varint(&mut body, 64); // sea level
+        body.push(0); // dataToKeep
+
+        let (spawn, flags) = decode_respawn_spawn_info_with_context(&body, &context).unwrap();
+        assert_eq!(flags, 0);
+        assert_eq!(spawn.dimension.holder_id, 0);
+        assert_eq!(spawn.dimension.dimension_key, dimension_key);
+        assert_eq!((spawn.dimension.min_y, spawn.dimension.height), (Some(-64), Some(384)));
     }
 }
 
@@ -1184,6 +1296,7 @@ mod tests {
             player_position: None,
             registry_context: std::sync::Arc::default(),
             local_player_entity_id: None,
+            initial_spawn_info: None,
         };
         let idle = live.poll_game_events_with_status(Duration::from_millis(5)).await;
         assert!(idle.events.is_empty());
@@ -1212,6 +1325,7 @@ mod tests {
             player_position: None,
             registry_context: std::sync::Arc::default(),
             local_player_entity_id: None,
+            initial_spawn_info: None,
         };
         let session = crate::game::GameSession::new(
             crate::world::World::new(),
@@ -1262,6 +1376,7 @@ mod tests {
                 player_position: None,
                 registry_context: std::sync::Arc::default(),
                 local_player_entity_id: None,
+                initial_spawn_info: None,
             };
             let session = crate::game::GameSession::new(
                 crate::world::World::new(),
@@ -1332,7 +1447,7 @@ mod tests {
         server.stream.shutdown().await.unwrap();
         let mut client = LiveClient {
             conn, player_position: None, registry_context: std::sync::Arc::default(),
-            local_player_entity_id: None,
+            local_player_entity_id: None, initial_spawn_info: None,
         };
         let events = client.poll_game_events(Duration::from_millis(20)).await;
         assert_eq!(events.len(), 3);

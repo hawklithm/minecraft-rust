@@ -3018,6 +3018,10 @@ async fn configuration_stage(
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
+                        // Native PlayerList.respawn -> sendLevelInfo restarts
+                        // client loading before the replacement chunk stream.
+                        let _ = conn.write_packet_plain(CB_GAME_EVENT,
+                            &crate::worldclock::encode_game_event(13, 0.0)).await;
                     }
                 } else if action == Some(1) { // REQUEST_STATS
                     let payload = {
