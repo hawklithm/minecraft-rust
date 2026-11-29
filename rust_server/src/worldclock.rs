@@ -176,6 +176,25 @@ impl WorldClock {
         };
         value.clamp(0.0, 11.0).round() as u8
     }
+
+    /// `EnvironmentAttributes.SKY_LIGHT_LEVEL` 的反归一化：有效天光
+    /// `15 - skyDarken`（`Level.java:559`、`SkyLightLevel` timeline）。
+    pub fn effective_sky_light(&self) -> i32 {
+        15i32.saturating_sub(self.sky_darken() as i32)
+    }
+
+    /// `EnvironmentAttributes.SUN_ANGLE`（度）。原生 timeline 在正午
+    /// (`dayTime=6000`) 从 360° 回绕到 0°，午夜 (`18000`) 为 180°，
+    /// 日出 (`0`) 为 270°（`Timelines.java:43-45`）。因此这里按
+    /// `(phase - 6000) * 360 / 24000` 取模；用线性近似原生的对称三次贝塞尔
+    /// easing，足够驱动 `DaylightDetectorBlock#updateSignalStrength`
+    /// 的 `cos(sunAngle)` 判定。
+    pub fn sun_angle_degrees(&self) -> f32 {
+        let phase = self.phase();
+        let angle = (phase - 6_000).rem_euclid(TICKS_PER_DAY) as f32 * 360.0
+            / TICKS_PER_DAY as f32;
+        angle
+    }
 }
 
 /// 天气状态（`ServerLevel` 的 `WeatherData` 对象）。

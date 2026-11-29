@@ -276,11 +276,58 @@ impl RedstoneRuntime {
         self.game_time += 1;
         let now = self.game_time;
 
+        // ---- DaylightDetectorBlockEntity#tick ------------------------------
+        // 原生每 20 tick 刷新一次探测器信号（`DaylightDetectorBlock.java:100-104`），
+        // 按 `updateSignalStrength`（`:47-61`）：非反转时
+        // `round(effectiveSky * cos(sunAngle adjusted))`，反转时为 `15 - sky`。
+        // 之前 `DeviceKind::Source` 只用于调试，时钟不会改变探测器电力。
+        if self.game_time % 20 == 0 {
+            let clock = &world.clock;
+            let sky = clock.effective_sky_light().clamp(0, 15);
+            let angle = clock.sun_angle_degrees() * std::f32::consts::PI / 180.0;
+            let detectors: Vec<Pos> = self.devices.iter()
+                .filter(|(_, d)| d.kind == DeviceKind::Source)
+                .map(|(pos, _)| *pos)
+                .collect();
+            for pos in detectors {
+                let inverted = crate::state_props::state_value(world.state_at(pos), "inverted")
+                    == Some("true");
+                let target = if inverted {
+                    15 - sky
+                } else if sky > 0 {
+                    let offset = if angle < std::f32::consts::PI {
+                        0.0
+                    } else {
+                        std::f32::consts::TAU
+                    };
+                    (sky as f32 * (angle + (offset - angle) * 0.2).cos()).round() as i32
+                } else {
+                    0
+                };
+                let target = target.clamp(0, 15);
+                let d = self.devices.get_mut(&pos).unwrap();
+                if d.power != target {
+                    d.power = target;
+                    outcome.device_events.push((pos, "daylight_detector_refresh"));
+                    self.record_change(pos, &mut outcome, world);
+                    for dir in UPDATE_ORDER {
+                        self.schedule(offset(pos, dir), 1);
+                    }
+                }
+            }
+        }
+
         // ---- LevelTicks<Block> --------------------------------------------
         let due: Vec<Pos> = self.scheduled.remove(&now).unwrap_or_default();
         for pos in due.into_iter().take(MAX_BLOCK_TICKS_PER_TICK) {
             let Some(mut d) = self.devices.get(&pos).cloned() else { continue };
             d.scheduled = false;
+            // Source devices (daylight detectors) are refreshed above; the
+            // generic scheduled-tick path has no state transition for them and
+            // must not overwrite the power computed there.
+            if matches!(d.kind, DeviceKind::Source) {
+                continue;
+            }
             match d.kind {
                 DeviceKind::Repeater => {
                     let input = self.input_at(pos, d.facing);
@@ -557,6 +604,41 @@ mod tests {
         let out = rt.tick(&mut w);
         assert_eq!(rt.wire_power((1, 64, 0)), 0);
         assert!(!out.signal_changes.is_empty());
+    }
+
+    #[test]
+    fn daylight_detector_power_follows_the_clock() {
+        let (mut w, mut rt) = sim();
+        let pos = (32, 64, 32);
+        let detector = crate::worldgen::block_id("daylight_detector").unwrap();
+        let inverted = crate::state_props::state_id(
+            detector, &[("power", "0"), ("inverted", "true")],
+        ).unwrap();
+        w.set_block_raw(pos, detector);
+        w.states.insert(pos, inverted);
+        rt.place_source(pos, 0);
+
+        // Inverted detector: power = 15 - effective sky (no sun-angle factor).
+        // Noon -> 15 - 15 = 0; midnight -> 15 - 4 = 11.
+        w.clock.set_total_ticks(6_000);
+        for _ in 0..20 { rt.tick(&mut w); }
+        assert_eq!(rt.devices[&pos].power, 0, "inverted noon is off");
+
+        w.clock.set_total_ticks(18_000);
+        for _ in 0..20 { rt.tick(&mut w); }
+        assert_eq!(rt.devices[&pos].power, 11, "inverted detector uses 15 - effectiveSky");
+
+        // A non-inverted detector at noon uses cos(0)=1 -> 15; at midnight
+        // cos(180)=-1 -> negative, clamped to 0.
+        let normal = crate::state_props::state_id(detector, &[("power", "0"), ("inverted", "false")]).unwrap();
+        w.states.insert(pos, normal);
+        rt.devices.get_mut(&pos).unwrap().power = 0;
+        w.clock.set_total_ticks(6_000);
+        for _ in 0..20 { rt.tick(&mut w); }
+        assert_eq!(rt.devices[&pos].power, 15, "normal noon detector is fully powered");
+        w.clock.set_total_ticks(18_000);
+        for _ in 0..20 { rt.tick(&mut w); }
+        assert_eq!(rt.devices[&pos].power, 0, "normal midnight detector is off");
     }
 
     #[test]
