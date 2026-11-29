@@ -826,6 +826,11 @@ pub struct BlockWorld {
     /// keyed by connection
 /// id (uuid-derived) so a disconnect drops its entry.
     pub players: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    /// 原生 `LivingEntity.sleepingPos` / `Player.sleepCounter`（26.3）。
+    /// `Some(head_pos)` 即正在睡觉；计数器每 tick +1，封顶 100，
+    /// 达到 100 才算 deep sleeper（可跳过夜晚）。
+    pub sleeping_pos: std::collections::BTreeMap<u64, Pos>,
+    pub sleep_counter: std::collections::BTreeMap<u64, i32>,
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
@@ -1213,6 +1218,8 @@ impl BlockWorld {
             ),
             border_saved_data: crate::world_border_saved_data::WorldBorderSavedData::fresh(),
             pending_game_events: Vec::new(),
+            sleeping_pos: std::collections::BTreeMap::new(),
+            sleep_counter: std::collections::BTreeMap::new(),
             last_world_tick: None,
             tick_rate: 20.0,
             tick_frozen: false,
@@ -2469,6 +2476,37 @@ impl BlockWorld {
         let advance_weather = self.advance_weather();
         while now.duration_since(last) >= step_duration && ran < budget {
             self.clock.tick(advance_time);
+            // 原生 `Player#tick`：睡觉时 sleepCounter 每 tick +1 封顶 100；
+            // 达到 100 的 deep sleeper 才参与跳过夜晚的判定。
+            let sleeping: Vec<u64> = self.sleeping_pos.keys().copied().collect();
+            for key in sleeping {
+                let counter = self.sleep_counter.entry(key).or_insert(0);
+                if *counter < 100 {
+                    *counter += 1;
+                }
+            }
+            // `ServerLevel.tick:347-357`：所有非旁观玩家都在睡，且都是
+            // deep sleeper，且 ADVANCE_TIME 打开时，跳到下一个 24000 倍数。
+            if !self.sleeping_pos.is_empty() && advance_time {
+                let vitals = self.vitals.clone();
+                let active = vitals.values().filter(|v| {
+                    v.game_mode != crate::vitals::GameMode::Spectator
+                }).count();
+                let required = active.max(1);
+                let deep = self.sleeping_pos.keys().filter(|key| {
+                    self.sleep_counter.get(*key).copied().unwrap_or(0) >= 100
+                }).count();
+                if self.sleeping_pos.len() >= required && deep >= required {
+                    let target = ((self.clock.day_time / 24_000) + 1) * 24_000;
+                    self.set_time(target);
+                    for key in self.sleeping_pos.keys().copied().collect::<Vec<_>>() {
+                        self.stop_sleeping(key, false);
+                    }
+                    if advance_weather && self.weather.is_raining() {
+                        self.set_weather(0, 0, false, false);
+                    }
+                }
+            }
             self.player_latency_tick_count += 1;
             if self.player_latency_tick_count > 600 {
                 self.player_latency_tick_count = 0;
@@ -8364,6 +8402,97 @@ impl BlockWorld {
         self.players.insert(key, pos);
     }
 
+    /// 原生 `AbstractBedBlock#useWithoutItem` → `ServerPlayer#startSleepInBed`
+    /// → `LivingEntity#startSleeping` 的可判定部分。只处理床方块、双人床的
+    /// HEAD 半块、距离与夜色条件；成功后写入 `sleeping_pos`/`sleep_counter`
+    /// 并把玩家摆到床面上，返回HEAD 坐标供调用方发送 CB 73/实体数据。
+    /// 真正的出生点设置与实体元数据同步由 connection 层完成。
+    pub fn try_start_sleeping(&mut self, key: u64, hit_pos: Pos) -> Option<Pos> {
+        if self.sleeping_pos.contains_key(&key) {
+            return None;
+        }
+        let id = self.block(hit_pos)?;
+        let name = crate::worldgen::block_name(id);
+        let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
+        if !bare.ends_with("_bed") {
+            return None;
+        }
+        let state = self.state_at(hit_pos);
+        // 原生床的 PART=head/foot；只有点到 HEAD 半块才进入睡眠。
+        if crate::state_props::state_value(state, "part") != Some("head") {
+            return None;
+        }
+        if crate::state_props::state_value(state, "occupied") == Some("true") {
+            return None;
+        }
+        let pos = self.players.get(&key).copied()?;
+        // Player.isWithinBlockInteractionRange: |dx|<=3, |dy|<=2, |dz|<=3.
+        let (hx, hy, hz) = hit_pos;
+        if (pos.0 - hx as f64).abs() > 3.0
+            || (pos.1 - hy as f64).abs() > 2.0
+            || (pos.2 - hz as f64).abs() > 3.0
+        {
+            return None;
+        }
+        // 默认 BedRule = CAN_SLEEP_WHEN_DARK（EnvironmentAttributes.java:52）：
+        // 只在 `Level#isDarkOutside` 为真时才能睡，即 skyDarken >= 4
+        // （Level.java:367-373,558-560）。
+        if self.clock.sky_darken() < 4 {
+            return None;
+        }
+        // 双人床另一半必须是同种床、不同的 PART。
+        let facing = crate::state_props::state_value(state, "facing").unwrap_or("north");
+        let (dx, dz) = match facing {
+            "south" => (0, 1),
+            "west" => (-1, 0),
+            "east" => (1, 0),
+            _ => (0, -1),
+        };
+        let foot = (hx + dx, hy, hz + dz);
+        let foot_id = self.block(foot)?;
+        let foot_name = crate::worldgen::block_name(foot_id);
+        if !foot_name.strip_prefix("minecraft:").unwrap_or(&foot_name).ends_with("_bed") {
+            return None;
+        }
+        if crate::state_props::state_value(self.state_at(foot), "part") != Some("foot") {
+            return None;
+        }
+
+        // 把 HEAD 半块标记为 occupied，并记录睡眠状态。
+        if let Some(occupied) = crate::state_props::state_id(id, &[
+            ("facing", facing),
+            ("part", "head"),
+            ("occupied", "true"),
+        ]) {
+            self.states.insert(hit_pos, occupied);
+        }
+        self.sleeping_pos.insert(key, hit_pos);
+        self.sleep_counter.insert(key, 0);
+        // 床面高度：原生床形状最高 0.5625，站位 y = blockY + maxY + 0.125。
+        self.players.insert(key, (hx as f64 + 0.5, hy as f64 + 0.6875, hz as f64 + 0.5));
+        Some(hit_pos)
+    }
+
+    /// 原生 `Player#stopSleepInBed`：清除睡眠位姿与计数器。返回是否确实在睡。
+    pub fn stop_sleeping(&mut self, key: u64, forceful: bool) -> bool {
+        let Some(head) = self.sleeping_pos.remove(&key) else { return false };
+        self.sleep_counter.insert(key, if forceful { 0 } else { 100 });
+        if let Some(id) = self.block(head) {
+            let name = crate::worldgen::block_name(id);
+            let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
+            if bare.ends_with("_bed") {
+                let state = self.state_at(head);
+                let facing = crate::state_props::state_value(state, "facing").unwrap_or("north");
+                if let Some(free) = crate::state_props::state_id(id, &[
+                    ("facing", facing), ("part", "head"), ("occupied", "false"),
+                ]) {
+                    self.states.insert(head, free);
+                }
+            }
+        }
+        true
+    }
+
     pub fn remove_player_pos(&mut self, key: u64) {
         self.players.remove(&key);
     }
@@ -9973,6 +10102,51 @@ mod tests {
         let (x,z)=world.border_clamp(500.0,-500.0);
         assert!(world.border_contains(x,z));
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleeping_in_a_bed_advances_time_to_dawn_and_wakes_the_player(){
+        let mut w = BlockWorld::new(4240);
+        w.get_or_generate(0,0);
+        let bed = crate::worldgen::block_id("red_bed").unwrap();
+        let head=(4, 70, 4);
+        let foot=(4, 70, 5);
+        let head_state=crate::state_props::state_id(bed, &[("facing","south"),("part","head"),("occupied","false")]).unwrap();
+        let foot_state=crate::state_props::state_id(bed, &[("facing","south"),("part","foot"),("occupied","false")]).unwrap();
+        w.set_block_raw(head, bed);
+        w.set_block_raw(foot, bed);
+        w.states.insert(head, head_state);
+        w.states.insert(foot, foot_state);
+        w.set_player_pos(1, (4.5, 70.0, 4.5));
+
+        // Daytime cannot sleep; night can.
+        w.clock.set_total_ticks(6_000);
+        assert!(w.try_start_sleeping(1, head).is_none(), "cannot sleep in daylight");
+        w.clock.set_total_ticks(18_000);
+        assert_eq!(w.try_start_sleeping(1, head), Some(head));
+        assert_eq!(w.sleeping_pos.get(&1), Some(&head));
+        assert_eq!(
+            crate::state_props::state_value(w.state_at(head), "occupied"),
+            Some("true")
+        );
+
+        // A single sleeper reaches deep sleep after 100 ticks and skips night.
+        for _ in 0..100 { w.claim_world_tick_for_test(); }
+        assert_eq!(w.sleep_counter.get(&1), Some(&100));
+        assert_eq!(w.clock.day_time, 24_000, "sleep jumps to the next dawn");
+        assert!(w.sleeping_pos.is_empty(), "all sleepers wake");
+        assert_eq!(w.clock.partial_tick, 0.0, "moving to a marker clears the remainder");
+        assert_eq!(
+            crate::state_props::state_value(w.state_at(head), "occupied"),
+            Some("false")
+        );
+
+        // Manual stop resets the counter according to forceful/peaceful wake.
+        assert!(!w.stop_sleeping(1, false), "already awake");
+        w.clock.set_total_ticks(18_000);
+        assert!(w.try_start_sleeping(1, head).is_some());
+        assert!(w.stop_sleeping(1, true));
+        assert_eq!(w.sleep_counter.get(&1), Some(&0), "forceful wake resets the counter");
     }
 
     #[test]

@@ -2872,10 +2872,47 @@ async fn configuration_stage(
                             sync_anvil_data(conn, &state, player_key).await;
                         }
                     } else {
+                        // 原生空手右击床：`AbstractBedBlock#useWithoutItem` 进入
+                        // 睡眠（`ServerPlayer#startSleepInBed`）而非放置。床状态
+                        // 与 sleepCounter 由 `BlockWorld` 维护；这里补发 CB 73
+                        // 把玩家摆到床面（原生 `connection.teleport`）。
+                        let bed_sleep = {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            let is_bed = world.block(hit.pos).map_or(false, |id| {
+                                let name = crate::worldgen::block_name(id);
+                                name.strip_prefix("minecraft:").unwrap_or(&name).ends_with("_bed")
+                            });
+                            let empty_hand = world.inventories.get(&player_key)
+                                .and_then(|inv| inv.slot(inv.selected()).item)
+                                .is_none();
+                            if is_bed && empty_hand {
+                                world.try_start_sleeping(player_key, hit.pos)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(head) = bed_sleep {
+                            let (pos, rot) = {
+                                let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                (world.players.get(&player_key).copied().unwrap_or((0.0, 0.0, 0.0)),
+                                 world.player_rot.get(&player_key).copied().unwrap_or((0.0, 0.0)))
+                            };
+                            let teleport = movement_session.begin_teleport(pos, rot.0, rot.1);
+                            let payload = crate::death::encode_player_position(
+                                teleport.teleport_id, pos, (0.0, 0.0, 0.0),
+                                rot.0, rot.1, crate::death::RELATIVE_NONE,
+                            );
+                            let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
+                            sim_player = Some(crate::simulation::SimPlayer::new(crate::core::Vec3::new(pos.0, pos.1, pos.2)));
+                        }
                         let (effects, target_after, selected_after) = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             interaction.creative = mode == crate::vitals::GameMode::Creative;
-                            let effects = interaction.handle_use_item_on(&mut world, hit);
+                            let effects = if bed_sleep.is_none() {
+                                interaction.handle_use_item_on(&mut world, hit)
+                            } else {
+                                Vec::new()
+                            };
                             let target_after = world.block(target);
                             let selected_after = world.inventories.get(&player_key).map(|inv| {
                                 let slot = inv.selected();
@@ -3655,6 +3692,39 @@ async fn configuration_stage(
             // 6 START_FALL_FLYING。这里只关心冲刺（疲劳来源）。
             Ok(Ok(Some((SB_PLAYER_COMMAND, payload)))) if game_entered => {
                 if let Some((action, _data)) = crate::death::decode_player_command(&payload) {
+                    if action == 0 {
+                        // 原生 `ServerGamePacketListenerImpl#handlePlayerCommand`：
+                        // action 0 STOP_SLEEPING 主动起床（不是 client_command）。
+                        // 成功时给追踪者与自己发 CB 2 animate action 0，并
+                        // 用 CB 73 把站姿位置同步回客户端。
+                        let woke = {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.stop_sleeping(player_key, false)
+                        };
+                        if woke {
+                            let entity_id = {
+                                let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                world.player_entity_ids.get(&player_key).copied().unwrap_or(0)
+                            };
+                            let mut animate = Vec::new();
+                            crate::protocol::write_varint(&mut animate, entity_id);
+                            animate.push(0);
+                            let _ = conn.write_packet_plain(CB_ANIMATE, &animate).await;
+                            let (pos, rot) = {
+                                let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                (world.players.get(&player_key).copied().unwrap_or((0.0, 0.0, 0.0)),
+                                 world.player_rot.get(&player_key).copied().unwrap_or((0.0, 0.0)))
+                            };
+                            let teleport = movement_session.begin_teleport(pos, rot.0, rot.1);
+                            let payload = crate::death::encode_player_position(
+                                teleport.teleport_id, pos, (0.0, 0.0, 0.0),
+                                rot.0, rot.1, crate::death::RELATIVE_NONE,
+                            );
+                            let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
+                            sim_player = Some(crate::simulation::SimPlayer::new(crate::core::Vec3::new(pos.0, pos.1, pos.2)));
+                        }
+                        continue;
+                    }
                     let player = sim_player
                         .get_or_insert_with(|| crate::simulation::SimPlayer::new(Vec3::new(0.0, 64.0, 0.0)));
                     match action {
