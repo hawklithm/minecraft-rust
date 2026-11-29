@@ -6338,7 +6338,7 @@ async fn send_effects(
 ) {
     use crate::block_interaction::{
         encode_block_changed_ack, encode_block_destruction, encode_block_update,
-        encode_item_entity_add, encode_item_entity_data, item_entity_type_id, item_id_of, Effect,
+        encode_item_entity_add, item_entity_type_id, item_id_of, Effect,
         CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_DESTRUCTION, CB_BLOCK_UPDATE,
         CB_SET_ENTITY_DATA,
     };
@@ -6365,11 +6365,12 @@ async fn send_effects(
                     Some(player_key),
                 );
             }
-            Effect::SpawnItem { entity_id, pos, item, count } => {
+            Effect::SpawnItem { entity_id, pos, item, count, components } => {
                 let Some(item_id) = item_id_of(item) else { continue };
                 // 掉落实体：item 的 tracking range（10 区块 = 160 格）。
                 let add = encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2);
-                let data = encode_item_entity_data(*entity_id, item_id as u32, *count);
+                let stack = crate::inventory::Stack::with_patch(item_id as u32, *count, components.clone());
+                let data = crate::block_interaction::encode_item_entity_stack(*entity_id, &stack);
                 let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                 let range = entity_range(item_entity_type_id());
                 world.broadcast_entity(CB_ADD_ENTITY, add, *pos, range);

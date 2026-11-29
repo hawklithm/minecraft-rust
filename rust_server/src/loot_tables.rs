@@ -127,6 +127,7 @@ pub struct LootContext {
     pub block_properties: Vec<(&'static str, &'static str)>,
     pub above: Option<BlockProbe>,
     pub below: Option<BlockProbe>,
+    pub block_entity: Option<BlockEntityComponents>,
 }
 
 #[derive(Debug, Clone)]
@@ -555,10 +556,16 @@ impl<'de> Deserialize<'de> for Function {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+pub struct BlockEntityComponents {
+    pub values: std::collections::BTreeMap<u32, component_core::Tag>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct RawItem {
     name: String,
     count: i32,
+    components: component_core::Patch,
 }
 
 #[derive(Debug, Clone)]
@@ -575,7 +582,7 @@ impl PendingItem {
     }
 
     fn apply(self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> RawItem {
-        let mut item = RawItem { name: self.name, count: 1 };
+        let mut item = RawItem { name: self.name, count: 1, components: Default::default() };
         Function::apply_all(&self.functions, std::slice::from_mut(&mut item), ctx, rng, state);
         item
     }
@@ -585,47 +592,86 @@ impl Function {
     fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
         for function in functions {
             for item in items.iter_mut() {
-                item.count = function.apply(item.count, ctx, rng, state);
+                function.apply_to(item, ctx, rng, state);
             }
         }
     }
 
-    fn apply(&self, count: i32, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> i32 {
+    fn apply_to(&self, item: &mut RawItem, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
         if let Function::Array(functions) = self {
-            let mut item = RawItem { name: String::new(), count };
-            Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
-            return item.count;
+            Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state);
+            return;
         }
-        let Function::Typed(TypedFunction { kind, condition, count: provider, functions, enchantment,
-            formula, parameters, limit, add, source, include, exclude, block, properties, extra }) = self else {
+        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, extra, .. }) = self else {
+            unreachable!()
+        };
+        if !extra.is_empty() {
+            state.unsupported();
+            return;
+        }
+        if let Some(condition) = condition {
+            let (matched, supported) = condition.matches(ctx, rng, state);
+            if !supported || !matched { return; }
+        }
+        match kind.rsplit(':').next().unwrap_or(kind) {
+            "copy_components" => {
+                if source.as_deref() != Some("block_entity") || (!include.is_empty() && !exclude.is_empty()) {
+                    state.unsupported();
+                    return;
+                }
+                let Some(components) = ctx.block_entity.as_ref() else { return };
+                let selected = |name: &str| {
+                    let id = component_core::component_ids::COMPONENT_PATHS.iter().position(|path| *path == bare_name(name)).map(|id| id as u32);
+                    let selected = if !include.is_empty() { include.iter().any(|value| value == name) } else { !exclude.iter().any(|value| value == name) };
+                    selected.then_some(id).flatten()
+                };
+                let ids: Vec<u32> = if !include.is_empty() {
+                    include.iter().filter_map(|name| selected(name)).collect()
+                } else {
+                    components.values.keys().copied().filter(|id| exclude.iter().all(|name| {
+                        component_core::component_ids::COMPONENT_PATHS.get(*id as usize).copied() != Some(bare_name(name))
+                    })).collect()
+                };
+                for id in ids {
+                    if let Some(value) = components.values.get(&id) {
+                        item.components.set(id, component_core::Value::Component(value.clone()));
+                    }
+                }
+            }
+            "copy_state" => {
+                let Some(block) = block else { state.unsupported(); return };
+                if properties.is_empty() || bare_name(block) != ctx.block_name.unwrap_or("") {
+                    state.unsupported();
+                    return;
+                }
+                let mut values = crate::nbt::Compound::new();
+                for property in properties {
+                    let Some((_, value)) = ctx.block_properties.iter().find(|(name, _)| name == property) else {
+                        state.unsupported();
+                        return;
+                    };
+                    values.put_string(property, value);
+                }
+                let mut state_tag = crate::nbt::Compound::new();
+                state_tag.put_compound("Properties", values);
+                item.components.set(component_core::component_ids::BLOCK_STATE,
+                    component_core::Value::Component(crate::nbt::Tag::Compound(state_tag).to_shared().expect("bounded block state component")));
+            }
+            "sequence" => Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state),
+            _ => item.count = self.apply_count(item.count, ctx, rng, state),
+        }
+    }
+
+    fn apply_count(&self, count: i32, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> i32 {
+        let Function::Typed(TypedFunction { kind, count: provider, functions, enchantment,
+            formula, parameters, limit, add, extra, .. }) = self else {
             unreachable!()
         };
         if !extra.is_empty() {
             state.unsupported();
             return count;
         }
-        if let Some(condition) = condition {
-            let (matched, supported) = condition.matches(ctx, rng, state);
-            if !supported || !matched { return count; }
-        }
         match kind.rsplit(':').next().unwrap_or(kind) {
-            "copy_components" => {
-                if source.as_deref() != Some("block_entity") || (!include.is_empty() && !exclude.is_empty()) {
-                    state.unsupported();
-                }
-                count
-            }
-            "copy_state" => {
-                if block.is_none() || properties.is_empty() {
-                    state.unsupported();
-                }
-                count
-            }
-            "sequence" => {
-                let mut item = RawItem { name: String::new(), count };
-                Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
-                item.count
-            }
             "set_count" => {
                 let Some(provider) = provider else { state.unsupported(); return count; };
                 let Some(value) = provider.get(rng, state) else { return count; };
@@ -847,6 +893,7 @@ fn block_table_type() -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LootEvaluation {
     pub drops: Vec<(String, u32)>,
+    pub component_patches: Vec<component_core::Patch>,
     /// False when a table used a structure outside the evaluator's supported
     /// subset. Callers must not treat those drops as a complete native result.
     pub complete: bool,
@@ -883,11 +930,16 @@ pub fn evaluate_with_random_status(json: &str, ctx: &LootContext, rng: &mut (imp
     }
     if let Some(modifier) = &table.modifier {
         for item in &mut items {
-            item.count = modifier.apply(item.count, ctx, rng, &mut state);
+            modifier.apply_to(item, ctx, rng, &mut state);
         }
     }
-    let drops = items.into_iter().map(|item| (item.name, item.count.max(0) as u32)).collect();
-    LootEvaluation { drops, complete: state.complete }
+    let mut drops = Vec::with_capacity(items.len());
+    let mut component_patches = Vec::with_capacity(items.len());
+    for item in items {
+        drops.push((item.name, item.count.max(0) as u32));
+        component_patches.push(item.components);
+    }
+    LootEvaluation { drops, component_patches, complete: state.complete }
 }
 
 pub fn table_random_sequence(json: &str) -> Option<String> {
@@ -1004,7 +1056,12 @@ mod tests {
         for (name, _) in crate::loot_tables_data::BLOCK_LOOT_JSON {
             let Some(json) = crate::loot_tables_data::table_for(name) else { continue };
             for ctx in &contexts {
-                let result = evaluate_with_random_status(json, ctx, &mut crate::core::LegacyRandom::new(ctx.seed));
+                let state_id = crate::worldgen::block_id(name)
+                    .map(|id| crate::state_props::state_id_or_default(id, &[]));
+                let properties = state_id.and_then(crate::state_props::state_values)
+                    .map(|(_, values)| values).unwrap_or_default();
+                let ctx = LootContext { block_name: Some(name), block_properties: properties, ..ctx.clone() };
+                let result = evaluate_with_random_status(json, &ctx, &mut crate::core::LegacyRandom::new(ctx.seed));
                 if !result.complete {
                     unsupported.push(format!("{name} (silk={}, fortune={})", ctx.silk_touch, ctx.fortune));
                 }
@@ -1281,6 +1338,15 @@ mod tests {
         let mut rng = ScriptedRandom::default();
         assert_eq!(evaluate_with_random(&json, &LootContext::default(), &mut rng), vec![("stone".to_string(), 4)]);
         assert_eq!(rng.float_calls, 2);
+    }
+
+    #[test]
+    fn numeric_modifier_condition_consumes_randomness_once() {
+        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":4,"condition":{"type":"minecraft:survives_explosion"}}}"#);
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.1, 0.9]), ..Default::default() };
+        let ctx = LootContext { explosion_radius: Some(2.0), ..Default::default() };
+        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("stone".to_string(), 4)]);
+        assert_eq!(rng.float_calls, 1);
     }
 
     #[test]

@@ -334,6 +334,9 @@ fn read_tag(
             if n as u64 > quota {
                 return Err(NbtError::QuotaExceeded);
             }
+            if elem > TAG_LONG_ARRAY {
+                return Err(NbtError::BadType(elem));
+            }
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 let tag=read_tag(buf, off, elem, depth + 1, used, quota)?;

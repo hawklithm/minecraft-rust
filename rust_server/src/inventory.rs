@@ -261,6 +261,7 @@ pub(crate) fn modeled_component(id:u32)->bool{
     // INTANGIBLE_PROJECTILE was added with its codec (R04.4.1 E307).
     // `server_admission_covers_every_owned_codec` pins the two lists together.
     matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS|DYED_COLOR|TRIM|FIREWORK_EXPLOSION|INTANGIBLE_PROJECTILE|FOOD|CONSUMABLE)
+        || component_core::persistent::raw_component(id)
 }
 
 /// Ids the shared persistent codec can encode, i.e. the contract
@@ -272,7 +273,8 @@ pub(crate) fn owned_codec_ids() -> Vec<u32> {
         CUSTOM_DATA, MAX_STACK_SIZE, MAX_DAMAGE, DAMAGE, UNBREAKABLE, CUSTOM_NAME,
         ITEM_NAME, LORE, RARITY, ENCHANTMENTS, REPAIR_COST, STORED_ENCHANTMENTS,
         POTION_CONTENTS, DYED_COLOR, TRIM, FIREWORK_EXPLOSION, INTANGIBLE_PROJECTILE,
-        FOOD, CONSUMABLE,
+        FOOD, CONSUMABLE, BLOCK_ENTITY_DATA, PROFILE, NOTE_BLOCK_SOUND, BANNER_PATTERNS,
+        POT_DECORATIONS, CONTAINER, BLOCK_STATE, BEES, LOCK, CONTAINER_LOOT,
     ]
 }
 pub fn components_to_nbt(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<Option<crate::nbt::Compound>,String>{
@@ -785,6 +787,193 @@ impl DroppedItem {
             moved_this_tick: false,
         }
     }
+
+    fn persisted(&self) -> Result<PersistedDroppedItem, String> {
+        let age = if self.unlimited_lifetime {
+            INFINITE_LIFETIME_AGE
+        } else if self.extended_lifetime {
+            EXTENDED_LIFETIME_AGE.checked_add(
+                i32::try_from(self.age).map_err(|_| "dropped item age exceeds native short")?,
+            ).ok_or("dropped item age exceeds native short")?
+        } else {
+            i32::try_from(self.age).map_err(|_| "dropped item age exceeds native short")?
+        };
+        if !(i16::MIN as i32..=i16::MAX as i32).contains(&age) {
+            return Err("dropped item age exceeds native short".into());
+        }
+        if self.pickup_delay > INFINITE_PICKUP_DELAY_TICKS {
+            return Err("dropped item pickup delay exceeds native sentinel".into());
+        }
+        if self.pos.0.is_finite() && self.pos.1.is_finite() && self.pos.2.is_finite()
+            && self.vx.is_finite() && self.vy.is_finite() && self.vz.is_finite()
+        {
+            Ok(PersistedDroppedItem {
+                pos: self.pos,
+                motion: (self.vx, self.vy, self.vz),
+                age,
+                pickup_delay: self.pickup_delay,
+                on_ground: self.on_ground,
+                stack: self.stack.clone(),
+            })
+        } else {
+            Err("dropped item has non-finite position or motion".into())
+        }
+    }
+
+    pub fn to_nbt_with_context(
+        &self,
+        context: &impl component_core::value_hash::RegistryNames,
+    ) -> Result<crate::nbt::Compound, String> {
+        self.persisted()?.to_nbt(context)
+    }
+
+    pub fn from_nbt_with_context(
+        entity_id: u32,
+        tag: &crate::nbt::Compound,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Self, String> {
+        PersistedDroppedItem::from_nbt(tag, context).map(|saved| saved.into_runtime(entity_id))
+    }
+}
+
+const INFINITE_LIFETIME_AGE: i32 = -32768;
+const EXTENDED_LIFETIME_AGE: i32 = -6000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistedDroppedItem {
+    pub pos: (f64, f64, f64),
+    pub motion: (f64, f64, f64),
+    pub age: i32,
+    pub pickup_delay: u32,
+    pub on_ground: bool,
+    pub stack: Stack,
+}
+
+impl PersistedDroppedItem {
+    fn to_nbt(
+        &self,
+        context: &impl component_core::value_hash::RegistryNames,
+    ) -> Result<crate::nbt::Compound, String> {
+        use crate::nbt::{Compound, Tag};
+        if self.stack.is_empty() || self.stack.count == 0 {
+            return Err("cannot persist an empty dropped stack".into());
+        }
+        validate_persistent_stack(&self.stack)?;
+        let item = self.stack.item.ok_or("dropped stack has no item")? as usize;
+        let name = crate::items::item_registry().name_of(item)
+            .ok_or_else(|| format!("unknown dropped item id {item}"))?;
+        let mut item_tag = Compound::new();
+        item_tag.put_string("id", &format!("minecraft:{name}"));
+        item_tag.put_int("count", self.stack.count as i32);
+        if let Some(components) = components_to_nbt(&self.stack, context)? {
+            item_tag.put_compound("components", components);
+        }
+        let mut tag = Compound::new();
+        tag.put_string("id", "minecraft:item");
+        tag.put_short("Health", 5);
+        tag.put_short("Age", self.age as i16);
+        tag.put_short("PickupDelay", self.pickup_delay as i16);
+        tag.put_bool("OnGround", self.on_ground);
+        tag.put_list("Pos", vec![
+            Tag::Double(self.pos.0), Tag::Double(self.pos.1), Tag::Double(self.pos.2),
+        ]);
+        tag.put_list("Motion", vec![
+            Tag::Double(self.motion.0), Tag::Double(self.motion.1), Tag::Double(self.motion.2),
+        ]);
+        tag.put_compound("Item", item_tag);
+        Ok(tag)
+    }
+
+    pub fn from_nbt(
+        tag: &crate::nbt::Compound,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Self, String> {
+        use crate::nbt::Tag;
+        if tag.get_string("id") != Some("minecraft:item") {
+            return Err("dropped entity id must be minecraft:item".into());
+        }
+        let position = tag.get_list("Pos").ok_or("dropped entity is missing Pos")?;
+        if position.len() != 3 {
+            return Err("dropped entity Pos must have three coordinates".into());
+        }
+        let coordinate = |index: usize| match position[index] {
+            Tag::Double(value) if value.is_finite() => Some(value),
+            _ => None,
+        };
+        let pos = (coordinate(0), coordinate(1), coordinate(2));
+        let pos = match pos {
+            (Some(x), Some(y), Some(z)) => (x, y, z),
+            _ => return Err("dropped entity Pos must contain finite doubles".into()),
+        };
+        let mut motion = (0.0, 0.0, 0.0);
+        if let Some(values) = tag.get_list("Motion") {
+            if values.len() != 3 {
+                return Err("dropped entity Motion must have three coordinates".into());
+            }
+            let coordinate = |index: usize| match values[index] {
+                Tag::Double(value) if value.is_finite() => Some(value),
+                _ => None,
+            };
+            motion = match (coordinate(0), coordinate(1), coordinate(2)) {
+                (Some(x), Some(y), Some(z)) => (x, y, z),
+                _ => return Err("dropped entity Motion must contain finite doubles".into()),
+            };
+        }
+        let item = tag.get_compound("Item").ok_or("dropped entity is missing Item")?;
+        let name = item.get_string("id").ok_or("dropped entity Item is missing id")?;
+        let item_id = crate::items::item_registry().id_of_persisted(name)
+            .ok_or_else(|| format!("unknown dropped item {name}"))?;
+        let count = item.get_int("count").unwrap_or(1);
+        if count <= 0 || count > 99 {
+            return Err(format!("invalid dropped item count {count}"));
+        }
+        let mut stack = Stack::of(item_id as u32, count as u32);
+        if let Some(components) = item.get_compound("components") {
+            apply_components_nbt(&mut stack, components, context)?;
+        }
+        validate_persistent_stack(&stack)?;
+        let pickup_delay = tag.get_short("PickupDelay").unwrap_or(0);
+        if pickup_delay < 0 {
+            return Err(format!("invalid dropped entity PickupDelay {pickup_delay}"));
+        }
+        Ok(Self {
+            pos,
+            motion,
+            age: i32::from(tag.get_short("Age").unwrap_or(0)),
+            pickup_delay: pickup_delay as u32,
+            on_ground: tag.get_bool("OnGround").unwrap_or(false),
+            stack,
+        })
+    }
+
+    pub fn into_runtime(self, entity_id: u32) -> DroppedItem {
+        let unlimited_lifetime = self.age == INFINITE_LIFETIME_AGE;
+        let extended_lifetime = !unlimited_lifetime && (EXTENDED_LIFETIME_AGE..0).contains(&self.age);
+        let age = if unlimited_lifetime {
+            0
+        } else if extended_lifetime {
+            (self.age - EXTENDED_LIFETIME_AGE) as u32
+        } else {
+            self.age.max(0) as u32
+        };
+        DroppedItem {
+            entity_id,
+            pos: self.pos,
+            age,
+            pickup_delay: self.pickup_delay,
+            stack: self.stack,
+            vx: self.motion.0,
+            vy: self.motion.1,
+            vz: self.motion.2,
+            on_ground: self.on_ground,
+            last_sent_y: self.pos.1,
+            sync_ticks: 0,
+            unlimited_lifetime,
+            extended_lifetime,
+            tick_count: 0,
+            moved_this_tick: false,
+        }
+    }
 }
 
 /// What one pickup pass changed.
@@ -808,6 +997,66 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropped_item_native_age_sentinels_and_components_round_trip() {
+        use component_core::component_ids::{BANNER_PATTERNS, CONTAINER};
+        use component_core::{Patch, Tag, Value};
+        let context = component_core::registry_context::RegistryContext::default();
+        let mut patch = Patch::default();
+        patch.set(BANNER_PATTERNS, Value::Component(Tag::List(0, Vec::new())));
+        patch.set(CONTAINER, Value::Component(Tag::List(0, Vec::new())));
+        let item = crate::items::item_registry().id_of("white_banner").unwrap() as u32;
+
+        let mut normal = DroppedItem::from_stack(1, (1.5, 70.25, -2.75), Stack::with_patch(item, 2, patch));
+        normal.age = 123;
+        normal.pickup_delay = 7;
+        normal.vx = -0.125;
+        normal.vy = 0.03125;
+        normal.vz = 0.5;
+        normal.on_ground = true;
+        normal.tick_count = 99;
+        normal.last_sent_y = -100.0;
+        normal.sync_ticks = 20;
+        normal.moved_this_tick = true;
+        let tag = normal.to_nbt_with_context(&context).unwrap();
+        assert_eq!(tag.get_short("Age"), Some(123));
+        assert_eq!(tag.get_short("PickupDelay"), Some(7));
+        let restored = DroppedItem::from_nbt_with_context(80, &tag, &context).unwrap();
+        assert_eq!(restored.entity_id, 80);
+        assert_eq!(restored.stack, normal.stack);
+        assert_eq!((restored.pos, restored.vx, restored.vy, restored.vz, restored.on_ground),
+            ((1.5, 70.25, -2.75), -0.125, 0.03125, 0.5, true));
+        assert_eq!((restored.age, restored.pickup_delay), (123, 7));
+        assert_eq!((restored.tick_count, restored.sync_ticks, restored.moved_this_tick), (0, 0, false));
+        assert_eq!(restored.last_sent_y, restored.pos.1);
+
+        let mut lists = crate::nbt::Compound::new();
+        lists.put("compounds", crate::nbt::Tag::List(Vec::new()));
+        lists.put("strings", crate::nbt::Tag::List(Vec::new()));
+        let bytes = crate::nbt::to_bytes_checked(&lists, "").unwrap();
+        let (_, decoded) = crate::nbt::from_bytes_utf16(&bytes).unwrap();
+        assert_eq!(decoded, lists, "native empty lists canonicalize to element type zero");
+
+        let mut extended = DroppedItem::new(2, (0.0, 64.0, 0.0), item, 1);
+        extended.extended_lifetime = true;
+        extended.age = 5999;
+        let tag = extended.to_nbt_with_context(&context).unwrap();
+        assert_eq!(tag.get_short("Age"), Some(-1));
+        let restored = DroppedItem::from_nbt_with_context(81, &tag, &context).unwrap();
+        assert!(restored.extended_lifetime && !restored.unlimited_lifetime);
+        assert_eq!(restored.age, 5999);
+
+        let mut unlimited = DroppedItem::new(3, (0.0, 64.0, 0.0), item, 1);
+        unlimited.unlimited_lifetime = true;
+        unlimited.pickup_delay = INFINITE_PICKUP_DELAY_TICKS;
+        let tag = unlimited.to_nbt_with_context(&context).unwrap();
+        assert_eq!(tag.get_short("Age"), Some(-32768));
+        assert_eq!(tag.get_short("PickupDelay"), Some(32767));
+        let restored = DroppedItem::from_nbt_with_context(82, &tag, &context).unwrap();
+        assert!(restored.unlimited_lifetime && !restored.extended_lifetime);
+        assert_eq!(restored.pickup_delay, INFINITE_PICKUP_DELAY_TICKS);
+    }
+
     /// R04.4.1: the server's runtime admission list must cover **every** id the shared
     /// persistent codec can encode.
     ///

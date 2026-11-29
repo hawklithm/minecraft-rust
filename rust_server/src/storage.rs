@@ -1931,8 +1931,61 @@ impl WorldStorage {
         Ok(())
     }
 
-    /// Read the saved entities. A missing, malformed or foreign sidecar is
-    /// treated as an empty entity list, matching the other world sidecars.
+    /// Persist item entities with native ItemEntity field names and ItemStack codecs.
+    pub fn save_dropped_items(&self, items: &[crate::inventory::DroppedItem]) -> Result<(), String> {
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            entries.push(Tag::Compound(item.to_nbt_with_context(self.component_context.as_ref())?));
+        }
+        let mut root = Compound::new();
+        root.put_list("items", entries);
+        let raw = nbt::to_bytes_checked(&root, "")
+            .map_err(|error| format!("encode dropped item NBT: {error:?}"))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|error| error.to_string())?;
+        let gz = encoder.finish().map_err(|error| error.to_string())?;
+        install_component_file(
+            &self.root().join("dropped_items.dat"),
+            &gz,
+            Some(&self.root().join("dropped_items.dat_old")),
+        )
+    }
+
+    pub fn load_dropped_items_checked(
+        root: &Path,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Vec<crate::inventory::PersistedDroppedItem>, String> {
+        let path = root.join("dropped_items.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(format!("dropped item sidecar is too large: {}", path.display()));
+        }
+        let mut decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(&bytes[..]),
+            64 * 1024 * 1024 + 1,
+        );
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut raw)
+            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
+        if raw.len() > 64 * 1024 * 1024 {
+            return Err(format!("dropped item NBT is too large: {}", path.display()));
+        }
+        let (_, root) = nbt::from_bytes_utf16(&raw)
+            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
+        let entries = root.get_list("items").ok_or("dropped item sidecar is missing items")?;
+        entries.iter().enumerate().map(|(index, entry)| {
+            let Tag::Compound(entry) = entry else {
+                return Err(format!("dropped item entry {index} must be a compound"));
+            };
+            crate::inventory::PersistedDroppedItem::from_nbt(entry, context)
+        }).collect()
+    }
+
+    /// Read the saved entities. A missing file means an empty entity list.
     pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
         let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {
             return Vec::new();
@@ -3277,11 +3330,9 @@ mod tests {
     #[test]
     fn e249_bad_player_never_becomes_new_or_overwrites_file(){
         let dir=temp_dir("E249_player_reject");let mut storage=WorldStorage::open(&dir);let mut root=e249_player_root();
-        // NOTE: this must name a component with NO owned codec.  `minecraft:food` was
-        // used until FOOD (id 23) gained a codec in R04.4.1 E311.  `minecraft:bees`
-        // (id 79) is in the official registry but has no owned codec, so it still
-        // fails closed with Unsupported.
-        let mut unknown=Compound::new();unknown.put_string("minecraft:bees","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
+        // CREATIVE_SLOT_LOCK (id 20) is registered but deliberately excluded from
+        // the owned persistent codec, so malformed content still fails closed.
+        let mut unknown=Compound::new();unknown.put_string("minecraft:creative_slot_lock","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
         e249_write_player_file(&storage,"Unsupported",&root);let path=storage.player_path("Unsupported");let original=std::fs::read(&path).unwrap();
         assert!(storage.load_player_checked("Unsupported").unwrap_err().contains("Unsupported"));assert!(storage.save_player("Unsupported",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),original);assert!(!path.with_extension("dat_old").exists());
         std::fs::write(storage.player_path("Broken"),b"broken gzip").unwrap();assert!(storage.load_player_checked("Broken").is_err());assert!(storage.save_player("Broken",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(storage.player_path("Broken")).unwrap(),b"broken gzip");assert!(storage.load_player_checked("New").unwrap().is_none());
