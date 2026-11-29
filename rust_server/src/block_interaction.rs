@@ -8559,6 +8559,48 @@ impl BlockWorld {
             return true;
         }
 
+        // 原生 checkBurnOut（FireBlock.java:148-155）：对 6 个直接邻居，
+        // 以 burn odds / chance 掷骰；命中时按 1/(age+10)*5 概率把该邻居
+        // 变成更老的火，否则移除（TNT 引燃暂未实现）。
+        for (dir, chance) in [
+            ((1, 0, 0), 300u32), ((-1, 0, 0), 300),
+            ((0, -1, 0), 250), ((0, 1, 0), 250),
+            ((0, 0, -1), 300), ((0, 0, 1), 300),
+        ] {
+            let n = (pos.0 + dir.0, pos.1 + dir.1, pos.2 + dir.2);
+            let burn = self.block(n).and_then(|id| {
+                crate::fire_flammable_data::odds(block_name_of(id)).map(|(_, b)| b)
+            }).unwrap_or(0);
+            if burn == 0 || self.crops.next_u32() % chance >= burn {
+                continue;
+            }
+            if self.crops.next_u32() % (new_age + 10) < 5 {
+                let child_age = (new_age + self.crops.next_u32() % 5 / 4).min(15);
+                let fire = crate::worldgen::block_id("fire").unwrap_or(0);
+                let props = [
+                    ("age", child_age.to_string()),
+                    ("north", "false".to_string()), ("east", "false".to_string()),
+                    ("south", "false".to_string()), ("west", "false".to_string()),
+                    ("up", "false".to_string()),
+                ];
+                let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                if let Some(new_state) = crate::state_props::state_id(fire, &props) {
+                    self.set_block_raw(n, fire);
+                    self.states.insert(n, new_state);
+                    self.prop_broadcast.push((n, new_state));
+                    let delay = 30 + (self.crops.next_u32() % 10);
+                    self.block_ticks.reschedule_at(
+                        n,
+                        self.block_ticks.ticks + delay as u64,
+                        crate::block_ticks::TickPriority::Normal,
+                    );
+                }
+            } else {
+                self.set_block_raw(n, crate::worldgen::AIR);
+                self.prop_broadcast.push((n, 0));
+            }
+        }
+
         // 向邻居蔓延（FireBlock.java:156-180）：目标必须是空气，
         // ignite odds 取该格 6 邻居的最大值；概率
         // `(odds + 40 + difficulty * 7) / (age + 30)` 对 1/rate 掷骰，
@@ -10481,6 +10523,29 @@ mod tests {
         assert!(!reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Water),"the water rule is restored on reopen");
         assert!(reopened.fluid.can_convert_to_source(crate::fluids::FluidKind::Lava),"the lava rule is restored on reopen");
         let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fire_burns_out_flammable_neighbors(){
+        let mut w = BlockWorld::new(4261);
+        w.get_or_generate(0, 0);
+        let fire = crate::worldgen::block_id("fire").unwrap();
+        let oak = crate::worldgen::block_id("oak_log").unwrap();
+        let src = (6, 70, 6);
+        let fuel = (7, 70, 6);
+        w.set_block(src, crate::worldgen::AIR);
+        w.set_block((src.0, src.1 - 1, src.2), oak);
+        w.set_block(fuel, oak);
+        assert!(w.place_fire(src));
+        // Oak log burn odds = 5, chance 1/300, so burnout is rare. Drive many
+        // ticks and assert either the fuel became fire or was removed.
+        let mut changed = false;
+        for _ in 0..4000 {
+            w.tick_block_ticks();
+            if w.block(fuel) != Some(oak) { changed = true; break; }
+        }
+        assert!(changed, "a flammable neighbour eventually catches or burns out");
+        assert_eq!(crate::fire_flammable_data::odds("oak_log").map(|v| v.1), Some(5));
     }
 
     #[test]
