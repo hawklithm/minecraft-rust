@@ -26,6 +26,7 @@ pub const PLAYER_HOTBAR_FIRST: usize = 36;
 pub const LOCAL_PLAYER_MENU_TYPE: u32 = u32::MAX;
 /// Native 26.3 `MenuType` registry ids for AbstractFurnaceMenu implementations.
 pub const FURNACE_MENU_TYPES: [u32; 3] = [10, 14, 22]; // blast furnace, furnace, smoker
+pub const BREWING_MENU_TYPE: u32 = 11;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -216,6 +217,7 @@ pub struct Window {
     /// AbstractFurnaceMenu data slots: lit time, lit duration, cooking
     /// progress, and total cooking time. Updates arrive independently.
     pub furnace_data: [Option<i16>; 4],
+    pub brewing_data: [Option<i16>; 4],
 }
 
 impl Window {
@@ -229,6 +231,7 @@ impl Window {
             6 | 7 => 9,
             12 => 10, // Crafting: result + 3x3 grid
             10 | 14 | 22 => 3, // Blast furnace / furnace / smoker
+            BREWING_MENU_TYPE => 5,
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -242,6 +245,10 @@ impl Window {
 
     pub fn is_furnace_menu(&self) -> bool {
         FURNACE_MENU_TYPES.contains(&self.menu_type)
+    }
+
+    pub fn is_brewing_menu(&self) -> bool {
+        self.menu_type == BREWING_MENU_TYPE
     }
 }
 
@@ -439,6 +446,12 @@ impl InventoryState {
                         *slot = Some(value);
                     }
                 }
+            } else if window.is_brewing_menu() {
+                if let Ok(index) = usize::try_from(property) {
+                    if let Some(slot) = window.brewing_data.get_mut(index) {
+                        *slot = Some(value);
+                    }
+                }
             }
         }
     }
@@ -455,7 +468,7 @@ impl InventoryState {
             6 | 7 => 9 + 36,
             12 => 10 + 36,
             10 | 14 | 19 | 22 => 3 + 36,
-            16 => 5 + 36,
+            BREWING_MENU_TYPE | 16 => 5 + 36,
             24 => 2 + 36,
             _ => 36,
         };
@@ -468,6 +481,7 @@ impl InventoryState {
             state_id: 0,
             selected_recipe: None,
             furnace_data: [None; 4],
+            brewing_data: [None; 4],
         });
     }
 
@@ -488,6 +502,7 @@ impl InventoryState {
             state_id: self.player_state_id,
             selected_recipe: None,
             furnace_data: [None; 4],
+            brewing_data: [None; 4],
         });
     }
 
@@ -871,6 +886,13 @@ impl WindowLayout {
                 add(1, 56.0, 53.0);
                 add(2, 116.0, 35.0);
             }
+            BREWING_MENU_TYPE => {
+                add(0, 56.0, 51.0);
+                add(1, 79.0, 58.0);
+                add(2, 102.0, 51.0);
+                add(3, 79.0, 17.0);
+                add(4, 17.0, 17.0);
+            }
             16 => {
                 for col in 0..5 {
                     add(col, 44.0 + col as f32 * 18.0, 20.0);
@@ -901,7 +923,7 @@ impl WindowLayout {
         for k in 0..9usize {
             add(container + 27 + k, player_x + k as f32 * 18.0, player_top + 58.0);
         }
-        let native_background = matches!(menu_type, 10 | 12 | 14 | 22);
+        let native_background = matches!(menu_type, 10 | 11 | 12 | 14 | 22);
         let mut layout = if let Some(rows) = native_generic_rows {
             Self::from_native_generic(rows, positions, screen)
         } else if native_background {
@@ -1123,6 +1145,32 @@ mod tests {
             p::write_varint(&mut out, 0);
         }
         out
+    }
+
+    #[test]
+    fn brewing_menu_uses_five_native_slots_and_receives_four_data_properties() {
+        let mut inventory = InventoryState::default();
+        inventory.open_window(17, BREWING_MENU_TYPE, "Brewing Stand".into());
+        let window = inventory.window.as_ref().unwrap();
+        assert_eq!(window.slots.len(), 41);
+        assert_eq!(window.container_slots(), 5);
+        assert!(window.is_brewing_menu());
+
+        inventory.apply_data(17, 0, 400);
+        inventory.apply_data(17, 1, 20);
+        inventory.apply_data(17, 2, 400);
+        inventory.apply_data(17, 3, 20);
+        inventory.apply_data(17, 4, 99);
+        let window = inventory.window.as_ref().unwrap();
+        assert_eq!(window.brewing_data, [Some(400), Some(20), Some(400), Some(20)]);
+        assert_eq!(window.furnace_data, [None; 4]);
+
+        let layout = WindowLayout::new(window, (800, 600));
+        assert_eq!(layout.slots.len(), 41);
+        let ingredient = layout.slots.iter().find(|(slot, _)| *slot == 3).unwrap().1;
+        assert_eq!(layout.slot_at(ingredient.x + ingredient.w / 2.0, ingredient.y + ingredient.h / 2.0), Some(3));
+        let player = layout.slots.iter().find(|(slot, _)| *slot == 5).unwrap().1;
+        assert_eq!(layout.slot_at(player.x + player.w / 2.0, player.y + player.h / 2.0), Some(5));
     }
 
     fn creative_prediction_stack() -> Stack {

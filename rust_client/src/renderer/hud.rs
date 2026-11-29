@@ -527,6 +527,7 @@ pub struct WindowPanel {
     pub selected_recipe: Option<i16>,
     /// Native furnace properties: lit time/duration, cooking progress/total.
     pub furnace_data: [Option<i16>; 4],
+    pub brewing_data: [Option<i16>; 4],
 }
 
 /// UI-only state for the vanilla creative inventory. Catalog picks remain a
@@ -749,6 +750,7 @@ impl HudState {
             container_slots: window.container_slots(), slots: window.slots.clone(),
             carried: window.carried.clone(), selected_recipe: window.selected_recipe,
             furnace_data: window.furnace_data,
+            brewing_data: window.brewing_data,
         });
         (hotbar, inv.selected, panel, inv.registry_context.clone())
     }
@@ -1558,7 +1560,7 @@ fn draw_window(
         panel.menu_type,
         panel.container_slots,
     );
-    let native_core = matches!(panel.menu_type, 12 | 14);
+    let native_core = matches!(panel.menu_type, 11 | 12 | 14);
     if native_generic {
         let scale = p.w / 176.0;
         let rows = panel.menu_type + 1;
@@ -1577,7 +1579,11 @@ fn draw_window(
         push_text(out, p.x + 8.0 * scale, p.y + (20 + 18 * rows) as f32 * scale,
                   inventory_label, scale, label_color, w, h);
     } else if native_core {
-        let key = if panel.menu_type == 12 { "container/crafting_table" } else { "container/furnace" };
+        let key = match panel.menu_type {
+            crate::inventory::BREWING_MENU_TYPE => "container/brewing_stand",
+            12 => "container/crafting_table",
+            _ => "container/furnace",
+        };
         if !draw_gui_sprite(out, key, (p.x, p.y, p.x + p.w, p.y + p.h), Some((176, 166)), w, h) {
             push_quad(out, p.x, p.y, p.x + p.w, p.y + p.h, [0.16, 0.16, 0.18, 0.95], w, h);
         }
@@ -1591,6 +1597,24 @@ fn draw_window(
                   [0.25, 0.25, 0.25, 1.0], w, h);
         push_text(out, p.x + 8.0 * scale, p.y + 72.0 * scale, "Inventory", scale,
                   [0.25, 0.25, 0.25, 1.0], w, h);
+        if panel.menu_type == crate::inventory::BREWING_MENU_TYPE {
+            if let (Some(remaining), Some(total)) = (panel.brewing_data[0], panel.brewing_data[2]) {
+                let total = total.max(0) as f32;
+                let progress = if total > 0.0 {
+                    ((total - remaining.max(0) as f32) / total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let width = progress.mul_add(9.0, 0.0).ceil() as u32;
+                if width > 0 {
+                    let x = p.x + 97.0 * scale;
+                    let y = p.y + 16.0 * scale;
+                    let _ = draw_gui_sprite_crop(out, "container/brewing_stand/brew_progress",
+                        (x, y, x + width as f32 * scale, y + 28.0 * scale),
+                        Some((0, 0, width, 28)), w, h);
+                }
+            }
+        }
         if panel.menu_type == 14 {
             if let (Some(lit_value), Some(duration_value)) = (panel.furnace_data[0], panel.furnace_data[1]) {
                 let lit = lit_value.max(0) as f32;
@@ -2222,6 +2246,25 @@ fn draw_creative_tooltip(out: &mut (Vec<HudVertex>, Vec<u32>), w: u32, h: u32,
         let color = if index == 0 { [1.0, 1.0, 1.0, 1.0] } else { [1.0 / 3.0, 1.0 / 3.0, 1.0, 1.0] };
         push_text(out, x + 4.0 * scale, y + 2.0 * scale + index as f32 * 10.0 * scale,
                   line, scale, color, w, h);
+    }
+}
+
+#[cfg(test)]
+mod brewing_projection_tests {
+    use super::*;
+
+    #[test]
+    fn brewing_properties_reach_the_hud_panel() {
+        let mut inv = crate::inventory::InventoryState::default();
+        inv.open_window(7, crate::inventory::BREWING_MENU_TYPE, "Brewing Stand".into());
+        inv.apply_data(7, 0, 300);
+        inv.apply_data(7, 1, 19);
+        inv.apply_data(7, 2, 400);
+        inv.apply_data(7, 3, 20);
+        let (_, _, panel, _) = HudState::inventory_projection(&inv);
+        let panel = panel.unwrap();
+        assert_eq!(panel.menu_type, crate::inventory::BREWING_MENU_TYPE);
+        assert_eq!(panel.brewing_data, [Some(300), Some(19), Some(400), Some(20)]);
     }
 }
 
