@@ -162,6 +162,34 @@ pub struct MovementSpeedAttribute {
     pub sprint_modifier: Option<f64>,
 }
 
+#[cfg(test)]
+mod statistics_state_tests {
+    use super::*;
+    #[test]
+    fn statistics_request_deltas_and_generation_lifecycle_use_the_real_outbox() {
+        let mut state = NetState::default();
+        assert!(!state.request_statistics());
+        state.begin_connection_generation(81);
+        assert!(state.request_statistics());
+        assert_eq!(state.drain_outbox(), vec![(SB_CLIENT_COMMAND, vec![1])]);
+        let mut packet = Vec::new();
+        for v in [1, 2, 1007, 7] { component_core::varint(&mut packet, v); }
+        state.update_statistics(80, &packet);
+        assert_eq!(state.statistics().value(2, 1007), 0);
+        state.update_statistics(81, &packet);
+        assert_eq!(state.statistics().value(2, 1007), 7);
+        state.apply_respawn_data_to_keep(81, 0);
+        assert_eq!(state.statistics().value(2, 1007), 7, "respawn keeps the same StatsCounter");
+        state.clear_connection_generation(80);
+        assert_eq!(state.statistics().value(2, 1007), 7);
+        state.begin_connection_generation(82);
+        state.update_statistics(81, &packet);
+        assert_eq!(state.statistics().value(2, 1007), 0, "late old-session deltas cannot leak");
+        state.clear_connection_generation(82);
+        assert!(!state.request_statistics());
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DecodedLocalAttributes {
     pub armor: Option<crate::physics::AttributeValue>,
@@ -295,6 +323,7 @@ pub struct NetState {
     movement_attributes: crate::physics::PlayerMovementAttributes,
     camera_distance: crate::physics::AttributeValue,
     scale: crate::physics::AttributeValue,
+    statistics: crate::statistics::StatisticsCounter,
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
 }
@@ -394,6 +423,7 @@ impl Default for NetState {
             movement_attributes: crate::physics::PlayerMovementAttributes::default(),
             camera_distance: crate::physics::AttributeValue { base: 4.0, effective: 4.0 },
             scale: crate::physics::AttributeValue { base: 1.0, effective: 1.0 },
+            statistics: Default::default(),
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
         }
@@ -403,6 +433,7 @@ impl Default for NetState {
 impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
+        self.statistics = Default::default();
         self.audio_commands.clear();
         self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
         self.experience = None;
@@ -421,6 +452,7 @@ impl NetState {
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
+            self.statistics = Default::default();
             self.audio_commands.clear();
             self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
             self.experience = None;
@@ -434,6 +466,17 @@ impl NetState {
     /// Latest authoritative experience packet for the active connection.
     pub fn experience(&self) -> Option<ExperienceState> {
         self.experience
+    }
+
+    pub fn statistics(&self) -> crate::statistics::StatisticsCounter { self.statistics.clone() }
+    pub fn has_active_connection(&self) -> bool { self.connection_generation.is_some() }
+    pub fn request_statistics(&mut self) -> bool {
+        if !self.has_active_connection() || self.outbox.len() >= 64 { return false; }
+        self.queue(SB_CLIENT_COMMAND, vec![1]); // REQUEST_STATS ordinal
+        true
+    }
+    fn update_statistics(&mut self, generation: u64, payload: &[u8]) {
+        if self.connection_generation == Some(generation) { self.statistics.apply_packet(payload); }
     }
 
     pub fn survival_status(&self) -> SurvivalStatusState { self.survival_status }
@@ -1399,6 +1442,7 @@ fn spawn_net_thread_inner(
                                     net.lock().unwrap().update_experience(generation, experience);
                                 }
                             }
+                            CB_AWARD_STATS => net.lock().unwrap().update_statistics(generation, &payload),
                             CB_SET_HEALTH => net.lock().unwrap().update_health_packet(generation, &payload),
                             CB_SET_ENTITY_DATA => {
                                 if let Some(entity_id) = local_player_entity_id {

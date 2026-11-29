@@ -12,6 +12,7 @@ pub enum ScreenId {
     Options,
     Controls,
     Servers,
+    Statistics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,7 +69,7 @@ pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;
     let row_y = height as f32 / 2.0 - if matches!(page, 1 | 3) { 146.0 } else { 76.0 };
-    let count = match page { 1 => 9, 3 => 10, 2 => 3, _ => 4 };
+    let count = match page { 1 => 9, 3 => 10, 2 => 3, _ => 5 };
     let controls_rows = 6;
     let controls_count = 7 + super::options::ACTION_BINDING_COUNT;
     let max_controls_page = controls_count.saturating_sub(1) / 6;
@@ -97,6 +98,44 @@ pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &
         }
         widget
     }).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct StatisticsLayout {
+    pub panel: Rect,
+    pub tabs: [Rect; 3],
+    pub done: Rect,
+    pub columns: [Rect; 6],
+    pub rows_y: f32,
+    pub row_height: f32,
+    pub visible_rows: usize,
+}
+
+pub fn statistics_layout(width: u32, height: u32, tab: usize) -> StatisticsLayout {
+    let panel_width = (width as f32 - 32.0).clamp(160.0, 1024.0);
+    let panel = Rect { x: (width as f32 - panel_width) * 0.5, y: 16.0,
+        width: panel_width, height: (height as f32 - 32.0).max(140.0) };
+    let tabs = std::array::from_fn(|i| Rect { x: panel.x + i as f32 * panel.width / 3.0,
+        y: panel.y + 38.0, width: panel.width / 3.0 - 2.0, height: 28.0 });
+    let done = Rect { x: width as f32 * 0.5 - 80.0, y: panel.y + panel.height - 34.0, width: 160.0, height: 26.0 };
+    let columns = std::array::from_fn(|i| Rect { x: panel.x + panel.width * (0.25 + i as f32 * 0.125),
+        y: panel.y + 74.0, width: panel.width * 0.125, height: 26.0 });
+    let rows_y = panel.y + if tab == 1 { 106.0 } else { 76.0 };
+    let row_height = if tab == 2 { 44.0 } else { 26.0 };
+    let visible_rows = ((done.y - 8.0 - rows_y) / row_height).floor().max(1.0) as usize;
+    StatisticsLayout { panel, tabs, done, columns, rows_y, row_height, visible_rows }
+}
+
+pub fn statistics_widgets(width: u32, height: u32, tab: usize, loading: bool) -> Vec<Widget> {
+    let layout = statistics_layout(width, height, tab);
+    let mut widgets: Vec<_> = layout.tabs.into_iter().enumerate().map(|(id, rect)| {
+        let mut widget = Widget::button(id, rect); widget.enabled = !loading; widget
+    }).collect();
+    widgets.push(Widget::button(3, layout.done));
+    if tab == 1 && !loading {
+        widgets.extend(layout.columns.into_iter().enumerate().map(|(i, rect)| Widget::button(i + 4, rect)));
+    }
+    widgets
 }
 
 pub fn server_list_widgets(width: u32, height: u32, server_count: usize) -> Vec<Widget> {

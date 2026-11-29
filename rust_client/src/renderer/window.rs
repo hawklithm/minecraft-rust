@@ -1106,7 +1106,28 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.screen_manager.push(crate::renderer::screens::ScreenId::Servers);
             (false, false)
         }
-        (0, 3) => (false, true),
+        (0, 3) => {
+            hud.menu_page = 4;
+            hud.menu_index = 0;
+            hud.statistics_request_pending = true;
+            hud.screen_manager.push(crate::renderer::screens::ScreenId::Statistics);
+            (false, false)
+        }
+        (0, 4) => (false, true),
+        (4, 0..=2) => {
+            hud.statistics.select_tab(hud.menu_index);
+            (false, false)
+        }
+        (4, 3) => {
+            hud.menu_page = 0;
+            hud.menu_index = 3;
+            hud.screen_manager.pop();
+            (false, false)
+        }
+        (4, 4..=9) => {
+            hud.statistics.sort_by_column(hud.menu_index - 4);
+            (false, false)
+        }
         (1, 0) => {
             hud.fov_degrees = adjust_fov(hud.fov_degrees, 1);
             hud.client_options.fov_degrees = hud.fov_degrees;
@@ -1208,10 +1229,49 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
 }
 
 fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::renderer::screens::Widget> {
-    if hud.menu_page == 2 {
+    if hud.menu_page == 4 {
+        crate::renderer::screens::statistics_widgets(width, height, hud.statistics.tab, hud.statistics.loading)
+    } else if hud.menu_page == 2 {
         crate::renderer::screens::server_list_widgets_scrolled(width, height, hud.servers.servers.len(), hud.server_scroll)
     } else {
-        crate::renderer::screens::pause_menu_widgets_scrolled(width, height, hud.menu_page, &hud.client_options, hud.controls_page)
+        let mut widgets = crate::renderer::screens::pause_menu_widgets_scrolled(width, height, hud.menu_page, &hud.client_options, hud.controls_page);
+        if hud.menu_page == 0 {
+            if let Some(widget) = widgets.iter_mut().find(|widget| widget.id == 3) {
+                widget.enabled = hud.statistics_available;
+            }
+        }
+        widgets
+    }
+}
+
+#[cfg(test)]
+mod statistics_menu_tests {
+    use super::*;
+    #[test]
+    fn pause_statistics_opens_requests_once_and_exposes_tabs_sort_and_done() {
+        let mut hud = HudState { paused: true, menu_index: 3, statistics_available: true, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert_eq!(hud.menu_page, 4);
+        assert!(hud.statistics_request_pending);
+        hud.statistics_request_pending = false; // consumed by sync_statistics_hud
+        let mut counter = crate::statistics::StatisticsCounter::default();
+        hud.statistics.open(counter.clone(), true);
+        let mut packet = Vec::new();
+        for v in [1, 2, 1007, 7] { component_core::varint(&mut packet, v); }
+        assert!(counter.apply_packet(&packet));
+        hud.statistics.observe(counter, true);
+        hud.menu_index = 1;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.statistics.rows()[0].values[3], "7");
+        assert!(widgets_for_menu(1024, 768, &hud).iter().any(|widget| widget.id == 7 && widget.enabled));
+        hud.menu_index = 7; activate_menu_item(&mut hud);
+        assert_eq!(hud.statistics.sort_column, Some(3));
+        assert!(!hud.statistics_request_pending, "tab and sort changes do not request another snapshot");
+        assert!(!super::super::hud::build_hud_ex(1024, 768, &hud).0.is_empty());
+        hud.menu_index = 3; activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 0);
+        hud.menu_index = 4;
+        assert_eq!(activate_menu_item(&mut hud), (false, true));
     }
 }
 
@@ -3017,6 +3077,20 @@ impl PlayApp {
 
     /// E68: copy the shared inventory state into the HUD snapshot.
     /// Called before `self.state.as_mut()` so the borrows stay disjoint.
+    fn sync_statistics_hud(&mut self) {
+        let net = self.session.net_state();
+        let Ok(mut net) = net.lock() else { return };
+        let available = net.has_active_connection();
+        self.hud.statistics_available = available;
+        if self.hud.statistics_request_pending {
+            self.hud.statistics_request_pending = false;
+            let requested = net.request_statistics();
+            self.hud.statistics.open(net.statistics(), requested);
+        } else if self.hud.menu_page == 4 {
+            self.hud.statistics.observe(net.statistics(), available);
+        }
+    }
+
     fn sync_inventory_hud(&mut self) {
         let (experience, status) = self.session.net_state().lock().map(|net| (net.experience(), net.survival_status()))
             .unwrap_or((None, crate::game::SurvivalStatusState::default()));
@@ -3752,6 +3826,12 @@ impl ApplicationHandler for PlayApp {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.hud.paused && self.hud.menu_page == 4 {
+                    let layout = super::screens::statistics_layout(ws.swapchain.extent.width,
+                        ws.swapchain.extent.height, self.hud.statistics.tab);
+                    self.hud.statistics.scroll_by(if direction < 0.0 { 3 } else if direction > 0.0 { -3 } else { 0 }, layout.visible_rows);
+                    return;
+                }
                 if self.hud.creative.open {
                     let (w, h) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
                     let layout = super::hud::CreativeLayout::for_screen(w, h, self.hud.client_options.gui_scale,
@@ -4047,6 +4127,21 @@ impl ApplicationHandler for PlayApp {
                         held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                if self.hud.paused && self.hud.menu_page == 4 && pressed {
+                    let layout = super::screens::statistics_layout(ws.swapchain.extent.width,
+                        ws.swapchain.extent.height, self.hud.statistics.tab);
+                    let delta = match event.physical_key {
+                        PhysicalKey::Code(KeyCode::PageDown) => Some(layout.visible_rows as i32),
+                        PhysicalKey::Code(KeyCode::PageUp) => Some(-(layout.visible_rows as i32)),
+                        PhysicalKey::Code(KeyCode::Home) => Some(i32::MIN),
+                        PhysicalKey::Code(KeyCode::End) => Some(i32::MAX),
+                        _ => None,
+                    };
+                    if let Some(delta) = delta {
+                        self.hud.statistics.scroll_by(delta, layout.visible_rows);
+                        return;
+                    }
+                }
                 if self.hud.paused && self.hud.menu_page == 3 {
                     if let Some(action) = self.hud.key_capture {
                         if pressed && !event.repeat {
@@ -4520,6 +4615,7 @@ impl ApplicationHandler for PlayApp {
         self.poll_connection_result();
         self.poll_net_terminal();
         self.sync_inventory_hud();
+        self.sync_statistics_hud();
         if let Some(ws) = self.state.as_ref() {
             ws.window.set_ime_allowed(self.hud.chat_open || (self.hud.creative.open && self.hud.creative.search_focused));
         }

@@ -415,7 +415,7 @@ fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>,
 // descriptor-free and alpha-blended.
 
 /// `MENU_ITEMS` shown on the pause menu (selection driven by Up/Down + Enter).
-pub const MENU_ITEMS: [&str; 4] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "QUIT GAME"];
+pub const MENU_ITEMS: [&str; 5] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "STATISTICS", "QUIT GAME"];
 
 pub fn menu_item_count(page: u8) -> usize {
     match page {
@@ -463,6 +463,9 @@ pub struct HudState {
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
+    pub statistics: crate::statistics::StatisticsView,
+    pub statistics_available: bool,
+    pub statistics_request_pending: bool,
     /// Movement binding row waiting for its next physical keyboard input.
     pub key_capture: Option<usize>,
     pub controls_page: usize,
@@ -758,6 +761,9 @@ impl Default for HudState {
             paused: false,
             menu_page: 0,
             menu_index: 0,
+            statistics: crate::statistics::StatisticsView::default(),
+            statistics_available: false,
+            statistics_request_pending: false,
             key_capture: None,
             controls_page: 0,
             screen_manager: super::screens::ScreenManager::default(),
@@ -961,6 +967,9 @@ pub fn build_hud(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVerte
 /// Full C4-2 overlay: base HUD + health/hunger/air bars + in-frame F3 text
 /// + chat + pause/options/server-list menus.
 pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex>, Vec<u32>) {
+    if state.paused && state.menu_page == 4 {
+        return build_statistics_screen(width, height, state);
+    }
     if state.creative.open {
         return build_creative_inventory(width, height, state);
     }
@@ -1180,6 +1189,95 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             push_text(&mut out, panel_x + 20.0, help_y,
                       help, if state.menu_page == 3 { 1.0 } else { 1.5 }, [0.75, 0.75, 0.75, 0.9], w, h);
         }
+    }
+    out
+}
+
+fn build_statistics_screen(w: u32, h: u32, state: &HudState) -> (Vec<HudVertex>, Vec<u32>) {
+    use crate::statistics::{translated, ITEM_COLUMN_KEYS};
+    let view = &state.statistics;
+    let layout = super::screens::statistics_layout(w, h, view.tab);
+    let p = layout.panel;
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let mut out = (Vec::new(), Vec::new());
+    push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.8], w, h);
+    push_quad(&mut out, p.x, p.y, p.x + p.width, p.y + p.height, [0.12, 0.12, 0.14, 0.96], w, h);
+    let title = translated("gui.stats");
+    push_text(&mut out, w as f32 * 0.5 - text_width(&title, 2.0) * 0.5, p.y + 10.0, &title, 2.0, white, w, h);
+    for (id, key) in ["stat.generalButton", "stat.itemsButton", "stat.mobsButton"].iter().enumerate() {
+        let r = layout.tabs[id];
+        let selected = view.tab == id;
+        push_quad(&mut out, r.x, r.y, r.x + r.width, r.y + r.height,
+            if selected { [0.35, 0.35, 0.42, 1.0] } else { [0.20, 0.20, 0.24, 1.0] }, w, h);
+        let label = fit_text(&translated(key), r.width - 8.0, 1.5);
+        push_text(&mut out, r.x + 6.0, r.y + 7.0, &label, 1.5, white, w, h);
+    }
+    let done = layout.done;
+    push_quad(&mut out, done.x, done.y, done.x + done.width, done.y + done.height, [0.30, 0.30, 0.36, 1.0], w, h);
+    push_text(&mut out, done.x + 10.0, done.y + 7.0, &translated("gui.done"), 1.5, white, w, h);
+    let mut tooltip: Option<String> = None;
+    if view.tab == 1 && !view.loading {
+        for (column, key) in ITEM_COLUMN_KEYS.iter().enumerate() {
+            let r = layout.columns[column];
+            let title = translated(key);
+            let marked = if view.sort_column == Some(column) {
+                format!("{} {}", if view.sort_order < 0 { "v" } else { "^" }, title)
+            } else { title.clone() };
+            push_text(&mut out, r.x + 3.0, r.y + 7.0, &fit_text(&marked, r.width - 6.0, 1.0), 1.0, white, w, h);
+            if r.contains(state.cursor) { tooltip = Some(title); }
+        }
+    }
+    let rows = view.rows();
+    let scroll = view.scroll.min(rows.len().saturating_sub(layout.visible_rows));
+    if view.loading || !view.available || rows.is_empty() {
+        let text = if view.loading { translated("multiplayer.downloadingStats") }
+            else if !view.available { "Statistics are unavailable for this connection".to_owned() }
+            else { translated("gui.stats.none_found") };
+        push_text(&mut out, p.x + 16.0, layout.rows_y + 12.0, &fit_text(&text, p.width - 32.0, 1.5), 1.5, white, w, h);
+    }
+    for (visible, row) in rows.iter().skip(scroll).take(layout.visible_rows).enumerate() {
+        let y = layout.rows_y + visible as f32 * layout.row_height;
+        if visible % 2 == 0 {
+            push_quad(&mut out, p.x + 2.0, y, p.x + p.width - 8.0, y + layout.row_height, [0.20, 0.20, 0.23, 0.6], w, h);
+        }
+        if let Some(item) = row.item {
+            draw_item(&mut out, (p.x + 4.0, y + 3.0, 20.0, 20.0), &crate::inventory::Stack::of(item, 1), &state.registry_context, state.animation_tick, w, h);
+        }
+        let label_width = if view.tab == 1 { p.width * 0.25 - 32.0 } else { p.width * 0.6 - 20.0 };
+        let label_x = p.x + if row.item.is_some() { 28.0 } else { 8.0 };
+        push_text(&mut out, label_x, y + 7.0, &fit_text(&row.label, label_width, 1.25), 1.25, white, w, h);
+        if view.tab == 1 {
+            for (column, value) in row.values.iter().enumerate() {
+                let r = layout.columns[column];
+                let shown = fit_text(value, r.width - 8.0, 1.0);
+                push_text(&mut out, r.x + r.width - 6.0 - text_width(&shown, 1.0), y + 8.0, &shown, 1.0, white, w, h);
+            }
+        } else if view.tab == 2 {
+            let killed = format!("{}: {}", translated("stat_type.minecraft.killed"), row.values[0]);
+            let killed_by = format!("{}: {}", translated("stat_type.minecraft.killed_by"), row.values[1]);
+            push_text(&mut out, p.x + p.width * 0.60, y + 3.0, &fit_text(&killed, p.width * 0.39 - 8.0, 1.0), 1.0, white, w, h);
+            push_text(&mut out, p.x + p.width * 0.60, y + 21.0, &fit_text(&killed_by, p.width * 0.39 - 8.0, 1.0), 1.0, white, w, h);
+        } else {
+            let value = &row.values[0];
+            push_text(&mut out, p.x + p.width - 16.0 - text_width(value, 1.25), y + 7.0, value, 1.25, white, w, h);
+        }
+        if state.cursor.0 >= p.x && state.cursor.0 <= p.x + p.width && state.cursor.1 >= y && state.cursor.1 < y + layout.row_height {
+            tooltip = Some(format!("{}: {}", row.label, row.values.join(" / ")));
+        }
+    }
+    if rows.len() > layout.visible_rows {
+        let track = layout.visible_rows as f32 * layout.row_height;
+        let thumb = (track * layout.visible_rows as f32 / rows.len() as f32).max(12.0);
+        let y = layout.rows_y + (track - thumb) * scroll as f32 / (rows.len() - layout.visible_rows) as f32;
+        push_quad(&mut out, p.x + p.width - 6.0, y, p.x + p.width - 2.0, y + thumb, [0.65, 0.65, 0.69, 1.0], w, h);
+    }
+    if let Some(text) = tooltip {
+        let text = fit_text(&text, (w as f32 - 32.0).max(32.0), 1.0);
+        let width = text_width(&text, 1.0) + 12.0;
+        let x = (state.cursor.0 + 12.0).min(w as f32 - width - 4.0).max(0.0);
+        let y = (state.cursor.1 + 14.0).min(h as f32 - 24.0).max(0.0);
+        push_quad(&mut out, x, y, x + width, y + 22.0, [0.06, 0.02, 0.12, 0.98], w, h);
+        push_text(&mut out, x + 6.0, y + 6.0, &text, 1.0, white, w, h);
     }
     out
 }

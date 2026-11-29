@@ -17,6 +17,7 @@ mod session_auth;
 pub mod client;
 pub mod chat;
 pub mod game;
+pub mod statistics;
 pub mod packet_ids;
 pub mod inventory;
 pub mod creative_catalog;
