@@ -509,6 +509,12 @@ impl MobAi {
             {
                 brain.fire_ticks = brain.fire_ticks.max(SUNBURN_FIRE_TICKS);
             }
+            // 原生 `Entity#move` 在雨中 `clearFire()`（Entity.java:1033-1035），
+            // 随后才递减 fire_ticks；这里按同一顺序处理燃烧中的生物。
+            let head: Pos = (feet.0, old_pos.1.floor() as i32 + 1, feet.2);
+            if brain.fire_ticks > 0 && (world.is_raining_at(feet) || world.is_raining_at(head)) {
+                brain.fire_ticks = 0;
+            }
             if brain.fire_ticks > 0 {
                 brain.fire_ticks -= 1;
                 if brain.fire_ticks % FIRE_DAMAGE_PERIOD == 0 {
@@ -1262,6 +1268,33 @@ mod tests {
         assert_eq!(total, 8);
         assert_eq!(ai.brains[&2004].fire_damage, 8);
         assert_eq!(ai.brains[&2004].fire_ticks, 0);
+    }
+
+    #[test]
+    fn rain_clear_fire_extinguishes_burning_mobs(){
+        let mut w = flat_world();
+        add_mob(&mut w, 2006, "zombie", 8.0, 62.0, 8.0);
+        let mut ai = MobAi::new(41);
+        ai.brains.insert(2006, MobBrain {
+            fire_ticks: SUNBURN_FIRE_TICKS,
+            ..MobBrain::new((8.0, 62.0, 8.0))
+        });
+
+        // Native Entity#move clears fire while standing in rain, before the
+        // fire-tick damage decrement (Entity.java:1033-1035).
+        w.weather.raining = true;
+        w.weather.rain_level = 1.0;
+        assert!(w.is_raining_at((8, 62, 8)));
+        let outcome = ai.tick(&mut w);
+        assert_eq!(ai.brains[&2006].fire_ticks, 0);
+        assert_eq!(outcome.fire_damage, 0, "no burn damage on the extinguish tick");
+
+        // Without rain the same burn continues and decrements normally.
+        w.weather.raining = false;
+        w.weather.rain_level = 0.0;
+        ai.brains.get_mut(&2006).unwrap().fire_ticks = SUNBURN_FIRE_TICKS;
+        ai.tick(&mut w);
+        assert_eq!(ai.brains[&2006].fire_ticks, SUNBURN_FIRE_TICKS - 1);
     }
 
     #[test]

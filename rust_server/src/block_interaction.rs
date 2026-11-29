@@ -8292,6 +8292,20 @@ impl BlockWorld {
         }
     }
 
+    /// `Level#isRainingAt(pos)`：只有在下雨、该列能看见天、且没有更高的
+    /// MOTION_BLOCKING 方块挡住时才降水。这里用 `surface_height` 近似
+    /// MOTION_BLOCKING 高度，用 sky light == 15 近似 `canSeeSky`；群系暂时
+    /// 都按有雨处理（原版沙漠等群系无降水）。
+    pub fn is_raining_at(&self, pos: Pos) -> bool {
+        if !self.weather.is_raining() {
+            return false;
+        }
+        if self.sky_light_at(pos) != 15 {
+            return false;
+        }
+        self.surface_height(pos) <= pos.1
+    }
+
     /// Fluid kind at a
 /// cell (`Level#getFluidState` reduced to the two fluids).
     pub fn fluid_kind_at(&self, pos: Pos) -> Option<crate::fluids::FluidKind> {
