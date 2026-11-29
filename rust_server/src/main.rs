@@ -286,7 +286,7 @@ async fn main() {
     let start = std::time::Instant::now();
     println!("Starting minecraft server version {}", server::VERSION_NAME);
     println!("Loading properties");
-    let state = ServerState::new(props);
+    let state = ServerState::new_with_properties_path(props, props_path.to_path_buf());
     // create universe/world dirs
     let universe = std::path::Path::new(&cli.universe);
     let level = state.level_name();

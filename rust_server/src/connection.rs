@@ -1412,10 +1412,12 @@ async fn configuration_stage(
     // client-load timeout even though the protocol phase is already PLAY.
     let mut movement_session = crate::session::MovementSessionState::new();
     loop {
-        if lease.take_kick().is_some() {
-            let reason = crate::game_packets_extra::encode_translatable_disconnect(
-                "multiplayer.disconnect.duplicate_login",
-            );
+        if let Some(kick_reason) = lease.take_kick() {
+            let reason_key = match kick_reason {
+                crate::session::SessionKickReason::DuplicateLogin => "multiplayer.disconnect.duplicate_login",
+                crate::session::SessionKickReason::Whitelist => "multiplayer.disconnect.not_whitelisted",
+            };
+            let reason = crate::game_packets_extra::encode_translatable_disconnect(reason_key);
             let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
             break;
         }
@@ -3956,6 +3958,11 @@ async fn configuration_stage(
                                 crate::chat_input::encode_announcement(message, player_name), true);
                             None
                         }
+                    } else if !player_command_allowed(
+                        state.player_operator_level(&player_uuid),
+                        &command,
+                    ) {
+                        Some("You do not have permission to use this command".to_owned())
                     } else { Some(run_command(&state, &command)) };
                     {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -5884,6 +5891,26 @@ fn queue_chat_packet(world: &mut crate::block_interaction::BlockWorld,
 }
 
 /// Dispatch a console, RCON or management command.
+fn player_command_allowed(operator_level: Option<u8>, command: &str) -> bool {
+    if command.split_whitespace().next() != Some("whitelist") {
+        return true;
+    }
+    operator_level.is_some_and(|level| level >= crate::commands::PermissionLevel::Admins as u8)
+}
+
+#[cfg(test)]
+mod whitelist_player_command_permission_tests {
+    use super::player_command_allowed;
+
+    #[test]
+    fn whitelist_player_command_requires_native_admins_level() {
+        assert!(!player_command_allowed(None, "whitelist on"), "non-ops have no operator level");
+        assert!(!player_command_allowed(Some(2), "whitelist on"), "gamemaster level is below ADMINS");
+        assert!(player_command_allowed(Some(3), "whitelist on"), "ADMINS level may execute");
+        assert!(player_command_allowed(None, "list"), "this slice does not alter other command permissions");
+    }
+}
+
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
     // R07.0: low-disturbance timing — only surfaces a command that itself took
     // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
@@ -5903,6 +5930,34 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
     let mut parts: Vec<&str> = cmd.trim().split_whitespace().collect();
     let head = parts.first().copied().unwrap_or("");
     match head {
+        "whitelist" => {
+            if parts.len() != 2 {
+                return "Usage: whitelist <on|off|list|reload>".to_owned();
+            }
+            match parts.get(1).copied() {
+                Some("on") => match state.set_whitelist_enabled(true) {
+                    Some(_) => "Whitelist is now enabled".to_owned(),
+                    None => "Whitelist is already enabled".to_owned(),
+                },
+                Some("off") => match state.set_whitelist_enabled(false) {
+                    Some(_) => "Whitelist is now disabled".to_owned(),
+                    None => "Whitelist is already disabled".to_owned(),
+                },
+                Some("list") => {
+                    let names = state.whitelist_names();
+                    if names.is_empty() {
+                        "There are no whitelisted players".to_owned()
+                    } else {
+                        format!("There are {} whitelisted player(s): {}", names.len(), names.join(", "))
+                    }
+                }
+                Some("reload") => {
+                    let _ = state.reload_whitelist();
+                    "Whitelist reloaded".to_owned()
+                }
+                _ => "Usage: whitelist <on|off|list|reload>".to_owned(),
+            }
+        }
         "list" => {
             let players = state.players_mutex.lock().unwrap();
             let names: Vec<String> = players.iter().map(|p| p.name.clone()).collect();
@@ -8836,7 +8891,7 @@ mod r07_chunk_generation_tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
 
-    fn isolated_state() -> Arc<ServerState> {
+    pub(super) fn isolated_state() -> Arc<ServerState> {
         let (rsa_public, rsa_private) = crate::crypt::generate_key_pair();
         let mut world = crate::block_interaction::BlockWorld::new(42);
         world.players.insert(1, (8.5, 64.0, 8.5));
@@ -8846,7 +8901,9 @@ mod r07_chunk_generation_tests {
             registry_snapshot:Ok(registry_snapshot),
             properties: BTreeMap::new(), players_mutex: Mutex::new(Vec::new()),
             admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
-            access: crate::server_access::ServerAccess::default(),
+            access: std::sync::RwLock::new(crate::server_access::ServerAccess::default()),
+            properties_path: std::path::PathBuf::from("server.properties"),
+            access_directory: std::path::PathBuf::from("."),
             max_players: 20, operator_player_limit_bypass: std::collections::HashSet::new(),
             session_id: [0; 16], rsa_public, rsa_private,
             console_commands: Mutex::new(VecDeque::new()),
@@ -9167,6 +9224,101 @@ mod r07_chunk_generation_tests {
             .expect("completed CPU work did not release its permit").unwrap();
     }
 
+}
+
+#[cfg(test)]
+mod whitelist_runtime_command_tests {
+    use super::*;
+
+    fn state_in_temp_dir(properties: std::collections::BTreeMap<String, String>, label: &str) -> (Arc<ServerState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_whitelist_cmd_{}_{}_{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = super::r07_chunk_generation_tests::isolated_state();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.properties = properties;
+        state_mut.properties_path = dir.join("server.properties");
+        state_mut.access_directory = dir.clone();
+        (state, dir)
+    }
+
+    #[test]
+    fn whitelist_commands_persist_toggle_enforce_kick_and_exact_arity() {
+        let mut properties = std::collections::BTreeMap::new();
+        properties.insert("enforce-whitelist".into(), "true".into());
+        let (state, dir) = state_in_temp_dir(properties, "enforce");
+        let uuid = [0x81; 16];
+        let profile = crate::server::GameProfile { uuid, name: "WhitelistTarget".into() };
+        let mut lease = state.new_player_session(uuid, 8123);
+        std::fs::write(dir.join("whitelist.json"), r#"[{"uuid":"81818181-8181-8181-8181-818181818181","name":"WhitelistTarget"}]"#).unwrap();
+        assert_eq!(run_command(&state, "whitelist reload extra"), "Usage: whitelist <on|off|list|reload>");
+        assert!(state.whitelist_names().is_empty(), "extra token must not reload whitelist.json");
+        state.activate_player_session(
+            &lease,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            |_| Ok(()),
+        ).unwrap();
+
+        assert_eq!(state.login_access_denial(&uuid, "127.0.0.1:25565".parse().unwrap()), None);
+        assert_eq!(run_command(&state, "whitelist on extra"), "Usage: whitelist <on|off|list|reload>");
+        assert_eq!(run_command(&state, "whitelist off extra"), "Usage: whitelist <on|off|list|reload>");
+        assert!(!state.access.read().unwrap().whitelist_enabled(), "invalid arity must not mutate state");
+        assert_eq!(lease.take_kick(), None);
+
+        assert_eq!(run_command(&state, "whitelist on"), "Whitelist is now enabled");
+        assert_eq!(state.login_access_denial(&uuid, "127.0.0.1:25565".parse().unwrap()), Some(crate::server_access::LoginDenial::NotWhitelisted));
+        assert_eq!(lease.take_kick(), Some(crate::session::SessionKickReason::Whitelist));
+        assert_eq!(std::fs::read_to_string(dir.join("server.properties")).unwrap().contains("white-list=true"), true);
+
+        let cleaned = state.finish_player_session(&lease, |_, active| {
+            assert!(active);
+            Some(())
+        });
+        assert_eq!(cleaned, Some(Some(())));
+        assert_eq!(state.player_count(), 0, "kick cleanup uses the original token-owned leave path");
+
+        assert_eq!(run_command(&state, "whitelist off"), "Whitelist is now disabled");
+        assert_eq!(state.login_access_denial(&uuid, "127.0.0.1:25565".parse().unwrap()), None);
+        let saved = std::fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert!(saved.contains("white-list=false"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whitelist_reload_command_uses_server_directory_without_enforcement_side_effects() {
+        let (state, dir) = state_in_temp_dir(std::collections::BTreeMap::new(), "reload");
+        let uuid = "00112233-4455-6677-8899-aabbccddeeff";
+        std::fs::write(dir.join("whitelist.json"), format!(r#"[{{"uuid":"{uuid}","name":"Listed"}}]"#)).unwrap();
+        assert_eq!(run_command(&state, "whitelist reload"), "Whitelist reloaded");
+        assert_eq!(state.whitelist_names(), vec!["Listed"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_whitelist_does_not_kick_when_enforcement_is_off() {
+        let (state, dir) = state_in_temp_dir(std::collections::BTreeMap::new(), "no_enforce");
+        let uuid = [0x82; 16];
+        let profile = crate::server::GameProfile { uuid, name: "StillOnline".into() };
+        let mut lease = state.new_player_session(uuid, 8124);
+        state.activate_player_session(
+            &lease,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            |_| Ok(()),
+        ).unwrap();
+        assert_eq!(run_command(&state, "whitelist on"), "Whitelist is now enabled");
+        assert_eq!(lease.take_kick(), None);
+        assert_eq!(state.finish_player_session(&lease, |_, active| {
+            assert!(active);
+            Some(())
+        }), Some(Some(())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

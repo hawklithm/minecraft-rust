@@ -553,6 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn whitelist_disconnect_reaches_only_current_active_lease() {
+        let uuid = [0x53; 16];
+        let mut registry = AdmissionRegistry::default();
+        let mut active = registry.new_lease(uuid, 53);
+        registry.activate(&active).unwrap();
+        assert!(registry.request_disconnect(uuid, SessionKickReason::Whitelist));
+        assert_eq!(active.take_kick(), Some(SessionKickReason::Whitelist));
+
+        assert!(registry.release(&active));
+        let mut replacement = registry.new_lease(uuid, 53);
+        registry.activate(&replacement).unwrap();
+        assert!(!registry.request_disconnect([0x54; 16], SessionKickReason::Whitelist));
+        assert_eq!(replacement.take_kick(), None);
+        assert!(!registry.release(&active), "a stale listener cannot clean the replacement");
+        assert!(registry.is_active(&replacement));
+    }
+
+    #[test]
     fn final_admission_checks_duplicate_then_capacity_and_runtime_key() {
         let mut registry = AdmissionRegistry::default();
         let mut first = registry.new_lease([1; 16], 10);
@@ -590,6 +608,7 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKickReason {
     DuplicateLogin,
+    Whitelist,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,6 +698,19 @@ impl AdmissionRegistry {
         let done_rx = active.done_tx.subscribe();
         active.kick_tx.send_replace(Some(SessionKickReason::DuplicateLogin));
         Ok(Some(done_rx))
+    }
+
+    /// Signal an active UUID session through its existing listener-owned
+    /// cleanup path. The listener's lease token remains the authority for
+    /// removing profiles and World state.
+    pub fn request_disconnect(
+        &mut self,
+        uuid: [u8; 16],
+        reason: SessionKickReason,
+    ) -> bool {
+        let Some(active) = self.active_by_uuid.get(&uuid) else { return false };
+        active.kick_tx.send_replace(Some(reason));
+        true
     }
 
     pub fn validate_activation(

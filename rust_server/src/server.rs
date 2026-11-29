@@ -12,7 +12,7 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 fn parse_ops_player_limit_bypass(raw: &str) -> HashSet<[u8; 16]> {
     crate::server_access::parse_ops_json(raw).bypasses_player_limit
@@ -37,9 +37,11 @@ pub struct ServerState {
     /// token-owned World commit/removal that publishes an online player.
     pub(crate) admission_mutex: Mutex<crate::session::AdmissionRegistry>,
     pub max_players: u32,
-    /// Startup snapshot of Native file-backed user/IP access lists. Runtime
-    /// command mutations and reload are not implemented in this server slice.
-    pub(crate) access: crate::server_access::ServerAccess,
+    /// Live Native access-list state. Lock order when combined with other
+    /// session locks is admission -> access -> online profiles -> World.
+    pub(crate) access: RwLock<crate::server_access::ServerAccess>,
+    pub(crate) properties_path: std::path::PathBuf,
+    pub(crate) access_directory: std::path::PathBuf,
     pub(crate) operator_player_limit_bypass: HashSet<[u8; 16]>,
     pub session_id: [u8; 16],
     pub rsa_public: RsaPublicKey,
@@ -58,6 +60,18 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(properties: BTreeMap<String, String>) -> Arc<Self> {
+        Self::new_with_properties_path(properties, std::path::PathBuf::from("server.properties"))
+    }
+
+    pub fn new_with_properties_path(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+    ) -> Arc<Self> {
+        let properties_path = if properties_path.is_absolute() {
+            properties_path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(properties_path)
+        };
         let (pub_key, priv_key) = crypt::generate_key_pair();
         let max_players = properties
             .get("max-players")
@@ -86,8 +100,11 @@ impl ServerState {
             .get("white-list")
             .map(|value| value == "true")
             .unwrap_or(true);
+        // Native PlayerList resolves ops/whitelist/ban filenames against the
+        // process server directory, independently of settings' source path.
+        let access_directory = std::env::current_dir().unwrap_or_default();
         let access = crate::server_access::ServerAccess::load(
-            &std::env::current_dir().unwrap_or_default(),
+            &access_directory,
             whitelist_enabled,
         );
         let operator_player_limit_bypass = access.operator_access().bypasses_player_limit;
@@ -99,7 +116,9 @@ impl ServerState {
             players_mutex: Mutex::new(Vec::new()),
             admission_mutex: Mutex::new(crate::session::AdmissionRegistry::default()),
             max_players,
-            access,
+            access: RwLock::new(access),
+            properties_path,
+            access_directory,
             operator_player_limit_bypass,
             session_id: crypt::random_session_uuid(),
             rsa_public: pub_key,
@@ -147,17 +166,90 @@ impl ServerState {
         self.operator_player_limit_bypass.contains(uuid)
     }
 
+    pub fn player_operator_level(&self, uuid: &[u8; 16]) -> Option<u8> {
+        self.access.read().unwrap_or_else(|error| error.into_inner())
+            .operator_level(uuid)
+    }
+
     pub fn login_access_denial(
         &self,
         uuid: &[u8; 16],
         peer: std::net::SocketAddr,
     ) -> Option<crate::server_access::LoginDenial> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        self.access.check_login(uuid, peer, now_ms)
+        self.access
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .check_login(uuid, peer, current_time_millis())
+    }
+
+    fn enforce_whitelist(&self) -> bool {
+        self.properties.get("enforce-whitelist").is_some_and(|value| value == "true")
+    }
+
+    fn kick_unlisted_locked(
+        &self,
+        admission: &mut crate::session::AdmissionRegistry,
+        access: &crate::server_access::ServerAccess,
+    ) -> usize {
+        if !self.enforce_whitelist() || !access.whitelist_enabled() {
+            return 0;
+        }
+        let profiles = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        profiles.iter().filter(|profile| !access.is_literal_whitelist_member(&profile.uuid))
+            .filter(|profile| admission.request_disconnect(
+                profile.uuid,
+                crate::session::SessionKickReason::Whitelist,
+            ))
+            .count()
+    }
+
+    fn persist_whitelist_setting(&self, enabled: bool) {
+        let mut properties = self.properties.clone();
+        properties.insert("white-list".to_owned(), enabled.to_string());
+        let output = crate::properties::to_java_properties_file(
+            &properties,
+            time::OffsetDateTime::now_utc(),
+        );
+        if let Err(error) = std::fs::write(&self.properties_path, output) {
+            // Settings.MutableValue.update installs the changed runtime
+            // properties before best-effort store; a failed store does not
+            // roll the runtime setting back.
+            eprintln!("Failed to store server properties: {error}");
+        }
+    }
+
+    /// None means the requested state already matched. Native settings are
+    /// updated before best-effort persistence; enabled state kicks only when
+    /// enforce-whitelist is also set, and uses literal membership (no ops bypass).
+    pub fn set_whitelist_enabled(&self, enabled: bool) -> Option<usize> {
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let mut access = self.access.write().unwrap_or_else(|error| error.into_inner());
+        if access.whitelist_enabled() == enabled {
+            return None;
+        }
+        access.set_whitelist_enabled(enabled);
+        self.persist_whitelist_setting(enabled);
+        let kicked = self.kick_unlisted_locked(&mut admission, &access);
+        Some(kicked)
+    }
+
+    /// Reload only whitelist.json. Native keeps the old list when the file is
+    /// missing or cannot be opened; a parse error leaves the map cleared. The
+    /// command still applies enforce-whitelist kicks after a load error.
+    pub fn reload_whitelist(&self) -> (Result<(), String>, usize) {
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let mut access = self.access.write().unwrap_or_else(|error| error.into_inner());
+        let path = self.access_directory.join("whitelist.json");
+        let reload = access.reload_whitelist_file(&path);
+        if let Err(error) = &reload {
+            eprintln!("Failed to load white-list: {error}");
+        }
+        let kicked = self.kick_unlisted_locked(&mut admission, &access);
+        (reload, kicked)
+    }
+
+    pub fn whitelist_names(&self) -> Vec<String> {
+        self.access.read().unwrap_or_else(|error| error.into_inner()).whitelist_names()
     }
 
     /// Match Native ordering: capacity first, then signal every active session
@@ -176,8 +268,8 @@ impl ServerState {
         )
     }
 
-    /// Final configuration-finish admission. The lock order is admission ->
-    /// online profiles -> World for both activation and removal.
+    /// Final configuration-finish admission. Lock order is admission -> access
+    /// -> online profiles -> World, matching whitelist administration.
     pub fn activate_player_session<T>(
         &self,
         lease: &crate::session::PlayerSessionLease,
@@ -189,13 +281,14 @@ impl ServerState {
             return Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::StaleSession));
         }
         let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
-        let mut online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
         if admission.has_active_uuid(&lease.uuid) {
             return Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::DuplicateUuid));
         }
-        if let Some(denial) = self.login_access_denial(&profile.uuid, peer) {
+        let access = self.access.read().unwrap_or_else(|error| error.into_inner());
+        if let Some(denial) = access.check_login(&profile.uuid, peer, current_time_millis()) {
             return Err(PlayerActivationError::Access(denial));
         }
+        let mut online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
         admission
             .validate_activation(
                 lease,
@@ -355,6 +448,14 @@ pub enum PlayerActivationError {
     Admission(crate::session::AdmissionFailure),
     Access(crate::server_access::LoginDenial),
     World(String),
+}
+
+fn current_time_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 /// Mirrors `WorldOptions.parseSeed` for explicit server.properties values.
