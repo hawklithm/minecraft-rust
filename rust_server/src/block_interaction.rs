@@ -996,6 +996,14 @@ pub struct BlockWorld {
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
     last_world_tick: Option<std::time::Instant>,
+    /// `/tick` 的服务端 tick rate manager：原生 `ServerTickRateManager` 的
+    /// tickrate / frozen / stepping / sprinting 状态。默认 20 TPS、不冻结。
+    pub tick_rate: f32,
+    pub tick_frozen: bool,
+    /// `/tick step` 请求执行的剩余 tick 数（冻结时消费）。
+    pub tick_steps_remaining: u32,
+    /// `/tick sprint` 请求执行的剩余 tick 数。
+    pub tick_sprint_remaining: u32,
     /// E76: deterministic RNG state for the weather re-roll.
     weather_seed: u64,
     /// R04.2d1: orb RNG (merge group ids / spawn impulse), derived from the
@@ -1206,6 +1214,10 @@ impl BlockWorld {
             border_saved_data: crate::world_border_saved_data::WorldBorderSavedData::fresh(),
             pending_game_events: Vec::new(),
             last_world_tick: None,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps_remaining: 0,
+            tick_sprint_remaining: 0,
             weather_seed: seed ^ 0x5DEE_CE66_D000_0000,
             orb_seed: seed ^ 0x0B5E_55ED_1234_5678,
             sound_seed_generator: crate::sound_particle::SoundSeedGenerator::new(),
@@ -2430,6 +2442,24 @@ impl BlockWorld {
             self.last_world_tick = Some(now);
             return 0;
         };
+        // `/tick` 的 ServerTickRateManager：冻结时只有 step/sprint 请求能推进，
+        // 其余情况按 tickrate 调整每 tick 的挂钟间隔（原生
+        // `ServerTickRateManager#nanosecondsPerTick = 1e9 / tickrate`）。
+        let step_duration = if self.tick_rate > 0.0 && self.tick_rate.is_finite() {
+            std::time::Duration::from_secs_f64(1.0 / self.tick_rate as f64)
+        } else {
+            STEP
+        };
+        let budget = if self.tick_frozen {
+            let n = self.tick_steps_remaining + self.tick_sprint_remaining;
+            if n == 0 {
+                self.last_world_tick = Some(now);
+                return 0;
+            }
+            n.min(MAX_CATCH_UP)
+        } else {
+            MAX_CATCH_UP
+        };
         let mut ran = 0;
         // 两条 gamerule 在 tick 循环入口读一次：`ServerClockManager#tick` 与
         // `ServerLevel#advanceWeatherCycle` 分别只看 `ADVANCE_TIME` /
@@ -2437,7 +2467,7 @@ impl BlockWorld {
         // `ServerLevel.java:673`）。
         let advance_time = self.advance_time();
         let advance_weather = self.advance_weather();
-        while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
+        while now.duration_since(last) >= step_duration && ran < budget {
             self.clock.tick(advance_time);
             self.player_latency_tick_count += 1;
             if self.player_latency_tick_count > 600 {
@@ -2470,7 +2500,15 @@ impl BlockWorld {
             // `ServerLevel#tick` advances the border extent on the same 20 Hz step
             // (`WorldBorder#tick` -> `BorderExtent#update`).
             self.border_extent.update(self.clock.game_time);
-            last += STEP;
+            // 冻结状态下的 step/sprint 请求每执行一次就消耗一个额度。
+            if self.tick_frozen {
+                if self.tick_steps_remaining > 0 {
+                    self.tick_steps_remaining -= 1;
+                } else if self.tick_sprint_remaining > 0 {
+                    self.tick_sprint_remaining -= 1;
+                }
+            }
+            last += step_duration;
             ran += 1;
         }
         // Preserve the fractional remainder when called more often than the
@@ -2479,7 +2517,7 @@ impl BlockWorld {
         // would keep an interleaved stream of calls below 50 ms forever.
         // If the cap was reached and at least one full step is still pending,
         // drop that backlog so one slow frame does not cause a catch-up spiral.
-        self.last_world_tick = Some(if now.duration_since(last) >= STEP {
+        self.last_world_tick = Some(if now.duration_since(last) >= step_duration {
             now
         } else {
             last

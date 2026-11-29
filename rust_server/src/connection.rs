@@ -6915,6 +6915,66 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn tick_command_drives_the_server_tick_rate_manager() {
+        let (state, dir) = state_with_ops();
+        {
+            let w = state.world.lock().unwrap();
+            assert_eq!(w.tick_rate, 20.0);
+            assert!(!w.tick_frozen);
+        }
+
+        assert!(run_command(&state, "tick rate 30").contains("30"));
+        {
+            let mut w = state.world.lock().unwrap();
+            assert_eq!(w.tick_rate, 30.0);
+            w.take_time_update();
+            assert!(w.pending_client_packets.iter().any(|(id, _)| *id == CB_TICKING_STATE));
+            w.pending_client_packets.clear();
+        }
+        assert!(run_command(&state, "tick rate 0").starts_with("Usage:"));
+        assert!(run_command(&state, "tick rate 10001").starts_with("Usage:"));
+
+        assert!(run_command(&state, "tick freeze").contains("frozen"));
+        {
+            let w = state.world.lock().unwrap();
+            assert!(w.tick_frozen);
+        }
+        // A frozen world does not advance on wall-clock time alone.
+        let t0 = std::time::Instant::now();
+        {
+            let mut w = state.world.lock().unwrap();
+            assert_eq!(w.tick_world_at(t0), 0);
+            assert_eq!(w.tick_world_at(t0 + std::time::Duration::from_millis(500)), 0);
+            assert_eq!(w.clock.game_time, 0);
+        }
+        // `tick step 2s` queues exactly 40 ticks even while frozen. Continue
+        // from the last observed instant (t0+500ms), not an earlier one.
+        assert!(run_command(&state, "tick step 2s").contains("40"));
+        {
+            let mut w = state.world.lock().unwrap();
+            assert_eq!(w.tick_steps_remaining, 40);
+            // The rate was set to 30 TPS earlier, so one step is 1/30 s.
+            let mut now = t0 + std::time::Duration::from_millis(500);
+            for _ in 0..20 {
+                now += std::time::Duration::from_secs_f64(1.0 / 30.0);
+                assert_eq!(w.tick_world_at(now), 1);
+            }
+            assert_eq!(w.clock.game_time, 20);
+            assert_eq!(w.tick_steps_remaining, 20);
+        }
+        // `tick step stop` cancels the remainder; `unfreeze` resumes wall-clock.
+        assert!(run_command(&state, "tick step stop").contains("Stopped"));
+        assert!(run_command(&state, "tick unfreeze").contains("running"));
+        {
+            let mut w = state.world.lock().unwrap();
+            assert!(!w.tick_frozen);
+            assert_eq!(w.tick_steps_remaining, 0);
+        }
+        assert!(run_command(&state, "tick query").contains("Tick rate: 30"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_accepted_position_outside_the_border_is_clamped_back_inside() {
         let (state, dir) = state_with_ops();
         {
@@ -7297,6 +7357,97 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 }
                 _ => "Usage: weather <clear|rain|thunder> [ticks]".into(),
             }
+        }
+        // 原生 `TickCommand`：服务端 tickrate / freeze / step / sprint。
+        // `ServerTickRateManager` 的状态放在 `BlockWorld`，由 `tick_world_at`
+        // 消费；任何改变都通过 CB 130 `ticking_state` 通知客户端
+        // （`ServerTickRateManager#updateJoiningPlayer` / `broadcast...`）。
+        "tick" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let sub = parts.get(1).copied().unwrap_or("query");
+            let mut state_changed = false;
+            let reply = match sub {
+                "query" => format!(
+                    "Tick rate: {} (frozen {}, {} step(s), {} sprint tick(s) left)",
+                    w.tick_rate, w.tick_frozen, w.tick_steps_remaining, w.tick_sprint_remaining
+                ),
+                "rate" => {
+                    let raw = parts.get(2).copied().unwrap_or("");
+                    let Ok(rate) = raw.parse::<f32>() else {
+                        return "Usage: tick rate <1..10000>".into();
+                    };
+                    if !(1.0f32..=10_000.0f32).contains(&rate) || !rate.is_finite() {
+                        return "Usage: tick rate <1..10000>".into();
+                    }
+                    w.tick_rate = rate;
+                    state_changed = true;
+                    format!("Set the tick rate to {rate}")
+                }
+                "freeze" | "unfreeze" => {
+                    let freeze = sub == "freeze";
+                    if freeze {
+                        w.tick_steps_remaining = 0;
+                        w.tick_sprint_remaining = 0;
+                    }
+                    w.tick_frozen = freeze;
+                    state_changed = true;
+                    format!("The server is now {}", if freeze { "frozen" } else { "running" })
+                }
+                "step" => {
+                    if parts.get(2).copied() == Some("stop") {
+                        if w.tick_steps_remaining == 0 {
+                            return "Not stepping forward".into();
+                        }
+                        w.tick_steps_remaining = 0;
+                        "Stopped stepping forward".into()
+                    } else {
+                        let raw = parts.get(2).copied().unwrap_or("1");
+                        let Ok(ticks) = crate::worldclock::parse_time_ticks(raw) else {
+                            return "Usage: tick step [time]".into();
+                        };
+                        if ticks < 1 {
+                            return "Usage: tick step [time]".into();
+                        }
+                        if !w.tick_frozen {
+                            return "Cannot step: the server is not frozen".into();
+                        }
+                        w.tick_steps_remaining = ticks as u32;
+                        state_changed = true;
+                        format!("Stepping {ticks} tick(s) forward")
+                    }
+                }
+                "sprint" => {
+                    if parts.get(2).copied() == Some("stop") {
+                        if w.tick_sprint_remaining == 0 {
+                            return "Not sprinting".into();
+                        }
+                        w.tick_sprint_remaining = 0;
+                        state_changed = true;
+                        "Stopped sprinting".into()
+                    } else {
+                        let raw = parts.get(2).copied().unwrap_or("60s");
+                        let Ok(ticks) = crate::worldclock::parse_time_ticks(raw) else {
+                            return "Usage: tick sprint [time]".into();
+                        };
+                        if ticks < 1 {
+                            return "Usage: tick sprint [time]".into();
+                        }
+                        w.tick_sprint_remaining = ticks as u32;
+                        state_changed = true;
+                        format!("Sprinting for {ticks} tick(s)")
+                    }
+                }
+                _ => "Usage: tick <query|rate|freeze|unfreeze|step|sprint>".into(),
+            };
+            if state_changed {
+                let payload = crate::game_packets_extra::encode_ticking_state(
+                    w.tick_rate,
+                    w.tick_frozen,
+                );
+                w.pending_client_packets
+                    .push((crate::game_packets_data::CB_TICKING_STATE, payload));
+            }
+            reply
         }
         "worldborder" => {
             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
