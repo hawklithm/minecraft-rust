@@ -3659,6 +3659,17 @@ impl BlockWorld {
             .clamp(self.border.center_x, self.border.center_z, x, z)
     }
 
+    /// 原生 `WorldBorder#clampVec3ToBound(x, y, z)`：只夹 X/Z，Y 不动。
+    ///
+    /// 原版把边界当作碰撞体（`Entity#collectCollidersIgnoringWorldBorder`
+    /// 在实体靠近边界时把 `WorldBorder#getCollisionShape` 加入碰撞列表），
+    /// 实体因此无法站到边界外。服务端在认可移动时对权威位置执行同一约束，
+    /// 下一条 teleport intent 会把修正后的位置发给客户端。
+    pub fn border_clamp_position(&self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+        let (x, z) = self.border_clamp(x, z);
+        (x, y, z)
+    }
+
     /// Native `/gamerule <name> [value]`：读或写 `game_rules.dat` 的一条规则。
     ///
     /// 返回 `Ok(Some(value))` 表示新值/当前值，`Ok(None)` 表示该规则未保存
@@ -9863,6 +9874,23 @@ mod tests {
         // Clamping pulls a far player back inside.
         let (x,z)=world.border_clamp(500.0,-500.0);
         assert!(world.border_contains(x,z));
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn border_clamp_position_holds_the_player_inside_and_keeps_y(){
+        let dir=std::env::temp_dir().join(format!("re_minecraft_border_clamp_pos_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=BlockWorld::with_storage(4256,&dir);
+        world.apply_world_border("set",&["100"]).unwrap();
+
+        // A point well outside is pulled to the near edge; Y is untouched.
+        let (x,y,z)=world.border_clamp_position(500.0, 77.5, -500.0);
+        assert!(world.border_contains(x,z),"the clamped X/Z is inside the border");
+        assert_eq!(y,77.5,"the border only constrains horizontal movement");
+
+        // A point already inside is returned unchanged.
+        let (x,y,z)=world.border_clamp_position(10.0, 64.0, -20.0);
+        assert_eq!((x,y,z),(10.0,64.0,-20.0));
         let _=std::fs::remove_dir_all(&dir);
     }
 

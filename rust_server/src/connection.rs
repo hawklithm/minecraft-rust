@@ -3231,6 +3231,12 @@ async fn configuration_stage(
                                 Vec3::new(pending.target.0, pending.target.1, pending.target.2),
                             );
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            // Native `WorldBorder` is a collision shape
+                            // (`Entity#collectCollidersIgnoringWorldBorder`): an
+                            // entity cannot stand outside it. Hold the authoritative
+                            // position inside the border; the next teleport intent
+                            // corrects the client.
+                            let target = clamp_accepted_position_to_border(&world, target);
                             world.set_player_pos(player_key, (target.x, target.y, target.z));
                             // The player may have turned during the wait. Native
                             // snaps position to the saved target but keeps its
@@ -6436,6 +6442,18 @@ fn border_initialize_payload(world: &crate::block_interaction::BlockWorld) -> Ve
     )
 }
 
+/// 原生 `WorldBorder` 是碰撞体（`Entity#collectCollidersIgnoringWorldBorder`
+/// 在实体靠近边界时把 `WorldBorder#getCollisionShape` 加入碰撞列表），实体因此
+/// 无法站到边界外。服务端在认可移动时对权威位置执行同一约束，下一条 teleport
+/// intent 会把修正后的位置发给客户端。
+fn clamp_accepted_position_to_border(
+    world: &crate::block_interaction::BlockWorld,
+    position: Vec3,
+) -> Vec3 {
+    let (x, _, z) = world.border_clamp_position(position.x, position.y, position.z);
+    Vec3::new(x, position.y, z)
+}
+
 /// CB 40 `game_rule_values` 的负载：把固定的注册表默认表用世界实际存储的
 /// 规则值覆盖（未在默认表里的规则追加在后），与原生
 /// `GameRules#availableRules` + `rule.serialize(gameRules.get(rule))`
@@ -6892,6 +6910,48 @@ mod dispatch_player_command_tests {
                 .find(|(k, _)| k == "minecraft:random_tick_speed")
                 .map(|(_, v)| v.as_str()),
             Some("7")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_accepted_position_outside_the_border_is_clamped_back_inside() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.apply_world_border("set", &["100"]).unwrap();
+        }
+
+        // A client that acks a position far outside the border must not be
+        // authoritatively placed there: the border is a collision shape.
+        let clamped = {
+            let world = state.world.lock().unwrap();
+            super::clamp_accepted_position_to_border(
+                &world,
+                crate::core::Vec3::new(500.0, 64.0, -500.0),
+            )
+        };
+        {
+            let world = state.world.lock().unwrap();
+            assert!(
+                world.border_contains(clamped.x, clamped.z),
+                "the accepted X/Z is held inside the border"
+            );
+            assert_eq!(clamped.y, 64.0, "the border does not constrain Y");
+        }
+
+        // An already-inside position passes through unchanged.
+        let inside = {
+            let world = state.world.lock().unwrap();
+            super::clamp_accepted_position_to_border(
+                &world,
+                crate::core::Vec3::new(10.0, 70.0, -20.0),
+            )
+        };
+        assert_eq!(
+            inside,
+            crate::core::Vec3::new(10.0, 70.0, -20.0),
+            "a position inside the border is untouched"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
