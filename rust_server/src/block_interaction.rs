@@ -9306,43 +9306,49 @@ pub struct BlockDrop {
 /// drops (unbreakable / noLootTable
 /// / tool-gated).
 pub fn block_drops(block_name: &'static str, silk: bool, can_harvest: bool) -> Option<Vec<BlockDrop>> {
-    // Fluids never drop; bedrock is noLootTable; air is
-// air.
+    // Fluids never drop; bedrock is noLootTable; air is air.
     if matches!(block_name, "air" | "water" | "lava" | "bedrock") {
         return None;
     }
     if !can_harvest {
         return None;
     }
-    let drop = match block_name {
-        "stone" => {
-            if silk {
-                "stone"
-            } else {
-                "cobblestone"
-            }
-        }
-        "grass_block" => {
-            if silk {
-                "grass_block"
-            } else {
-                "dirt"
-            }
-        }
-        "deepslate" => {
-            if silk {
-                "deepslate"
-            } else {
-                "cobbled_deepslate"
-            }
-        }
-        "dirt" | "sand" | "oak_log" => block_name,
-        // Outside the verified subset: no
-// drop (documented boundary).
-// _ => return None,
-        _ => return None,
+    // Data-driven evaluation from pinned native JSON for the covered subset.
+    // The RNG seed is derived from the block name for deterministic drops;
+    // vanilla uses level random (no explicit seed for block breaking).
+    let seed = block_name.bytes().fold(0i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64));
+    let ctx = crate::loot_tables::LootContext {
+        seed,
+        luck: 0,
+        silk_touch: silk,
+        fortune: 0,
     };
-    Some(vec![BlockDrop { item: drop, count: 1 }])
+    if let Some(json) = crate::loot_tables_data::table_for(block_name) {
+        let drops = crate::loot_tables::evaluate(json, &ctx);
+        // BlockDrop uses &'static str; all pinned item names are static table
+        // entries. Map them back through the table's pinned names.
+        let mut out = Vec::with_capacity(drops.len());
+        for (item, count) in drops {
+            if let Some(drop) = pinned_drop_name(&item) {
+                out.push(BlockDrop { item: drop, count });
+            }
+        }
+        return Some(out);
+    }
+    // Outside the pinned subset: no drop (documented boundary).
+    None
+}
+
+/// Map a bare item name emitted by the evaluator back to a `&'static str`.
+/// Pinned vanilla item names are all static; this table lists the observed
+/// outputs of the pinned block-loot subset.
+fn pinned_drop_name(item: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "stone", "cobblestone", "deepslate", "cobbled_deepslate", "grass_block",
+        "dirt", "sand", "oak_log", "gravel", "flint", "coal", "raw_iron",
+        "coal_ore", "iron_ore",
+    ];
+    NAMES.iter().copied().find(|n| *n == item)
 }
 
 // ---------------------------------------------------------------------------
@@ -10607,6 +10613,20 @@ mod tests {
         }
         assert!(burned, "fuel-less max-age fire eventually burns out");
         assert_eq!(w.block(pos), Some(crate::worldgen::AIR));
+    }
+
+    #[test]
+    fn block_drops_uses_pinned_native_loot_tables(){
+        // Silk-touch alternatives come straight from the pinned JSON.
+        assert_eq!(block_drops("stone", true, true), Some(vec![BlockDrop { item: "stone", count: 1 }]));
+        assert_eq!(block_drops("stone", false, true), Some(vec![BlockDrop { item: "cobblestone", count: 1 }]));
+        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+        assert_eq!(block_drops("deepslate", true, true), Some(vec![BlockDrop { item: "deepslate", count: 1 }]));
+        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+        // Tool-gated / noLootTable / uncovered blocks still drop nothing.
+        assert_eq!(block_drops("stone", false, false), None);
+        assert_eq!(block_drops("bedrock", false, true), None);
+        assert_eq!(block_drops("diamonds", false, true), None);
     }
 
     #[test]

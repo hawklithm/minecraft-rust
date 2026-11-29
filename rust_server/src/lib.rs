@@ -26,6 +26,7 @@ mod minecart;
 mod redstone_runtime;
 mod portals;
 mod fire_flammable_data;
+mod loot_tables_data;
 mod block_entities;
 mod chunk_streaming;
 mod inventory;
