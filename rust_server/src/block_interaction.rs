@@ -137,7 +137,7 @@ use std::sync::OnceLock;
 use crate::entity_packets::AddEntityPacket;
 use crate::entity_types::EntityRegistry;
 use crate::protocol::{read_varint, write_varint};
-use crate::worldgen::{generate_chunk, is_fluid, WorldChunk, HEIGHT, MIN_Y};
+use crate::worldgen::{is_fluid, WorldChunk, HEIGHT, MIN_Y};
 
 // Canonical ids live in `game_packets_data.rs` (generated from
 //
@@ -776,8 +776,23 @@ pub struct PlayerTeleportIntent {
     pub side_effect_packets: Vec<(u32, Vec<u8>)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ChunkGenerationJob {
+    pub x: i32,
+    pub z: i32,
+    pub seed: u64,
+    pub plan: crate::worldgen_plan::WorldgenPlan,
+}
+
+impl ChunkGenerationJob {
+    pub fn generate(self) -> crate::worldgen::WorldChunk {
+        self.plan.generate_chunk(self.x, self.z, self.seed)
+    }
+}
+
 pub struct BlockWorld {
     pub seed: u64,
+    pub worldgen_plan: crate::worldgen_plan::WorldgenPlan,
     /// Deterministic RNG state for item-level randomness (currently the Unbreaking
     /// durability roll).  Kept on the world so a given seed reproduces the same wear.
     pub item_rng: u64,
@@ -1137,6 +1152,11 @@ impl BlockWorld {
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
+            worldgen_plan: crate::worldgen_plan::WorldgenPlan::from_saved_data(
+                &crate::world_gen_saved_data::WorldGenSavedData::fresh(seed as i64)
+                    .expect("pinned native world generation defaults"),
+            )
+            .expect("pinned native world generation plan"),
             item_rng: 0x9E37_79B9_7F4A_7C15 ^ seed,
             loot_rng: crate::core::Xoroshiro128PlusPlus::new(seed as i64),
             random_sequences: crate::random_sequences::RandomSequences::default(),
@@ -6575,8 +6595,15 @@ impl BlockWorld {
         }
         let weather_from_sidecar = weather_saved_data.state()?;
 
+        let world_gen_path = crate::world_gen_saved_data::sidecar_path(dir);
+        let (saved_world_gen, _) = crate::world_gen_saved_data::WorldGenSavedData::read_or_fresh(
+            &world_gen_path,
+            Some(seed as i64),
+        )?;
+        let worldgen_plan = crate::worldgen_plan::WorldgenPlan::from_saved_data(&saved_world_gen)?;
         let mut world = BlockWorld::new(seed);
         world.component_context=context;
+        world.worldgen_plan = worldgen_plan;
         let mut storage = crate::storage::WorldStorage::try_open_with_seed(dir, seed as i64)?;
         storage.component_context=world.component_context.clone();
         world.seed = storage.level.seed as u64;
@@ -6907,15 +6934,7 @@ impl BlockWorld {
         }
     }
 
-    /// Load a persisted chunk if present, otherwise return the seed needed to
-    /// generate it. Callers can release the world lock before doing that CPU
-    /// work, then use `insert_generated_chunk_if_missing` to publish the result.
-    #[cfg(test)]
-    pub fn chunk_generation_seed_if_missing(&mut self, cx: i32, cz: i32) -> Option<u64> {
-        self.try_chunk_generation_seed_if_missing(cx, cz).expect("chunk storage failure")
-    }
-
-    pub fn try_chunk_generation_seed_if_missing(&mut self, cx: i32, cz: i32) -> Result<Option<u64>, String> {
+    pub fn try_chunk_generation_job_if_missing(&mut self, cx: i32, cz: i32) -> Result<Option<ChunkGenerationJob>, String> {
         if self.chunks.contains_key(&(cx, cz)) {
             return Ok(None);
         }
@@ -6935,7 +6954,12 @@ impl BlockWorld {
             self.insert_chunk(cx, cz, stored, false);
             Ok(None)
         } else {
-            Ok(Some(self.seed))
+            Ok(Some(ChunkGenerationJob {
+                x: cx,
+                z: cz,
+                seed: self.seed,
+                plan: self.worldgen_plan.clone(),
+            }))
         }
     }
 
@@ -6960,8 +6984,8 @@ impl BlockWorld {
     }
 
     pub fn try_get_or_generate(&mut self, cx: i32, cz: i32) -> Result<&mut WorldChunk, String> {
-        if let Some(seed) = self.try_chunk_generation_seed_if_missing(cx, cz)? {
-            let chunk = generate_chunk(cx, cz, seed);
+        if let Some(job) = self.try_chunk_generation_job_if_missing(cx, cz)? {
+            let chunk = job.generate();
             self.insert_generated_chunk_if_missing(cx, cz, chunk);
         }
         Ok(self.chunks.get_mut(&(cx, cz)).expect("chunk just inserted"))
@@ -11637,7 +11661,7 @@ mod tests {
     #[test]
     fn e249_native23_container_three_world_restarts(){
         let dir=std::env::temp_dir().join(format!("re_minecraft_E249_chest_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let context=std::sync::Arc::new(crate::inventory::native_component_context());let cases=crate::inventory::native_storage_items();let mut chunk=generate_chunk(0,0,42);let pos=(4,64,4);let mut data=crate::nbt::Compound::new();data.put_list("Items",cases.iter().enumerate().map(|(slot,(_,entry,_))|{let mut entry=entry.clone();entry.put_byte("Slot",slot as i8);crate::nbt::Tag::Compound(entry)}).collect());
+        let context=std::sync::Arc::new(crate::inventory::native_component_context());let cases=crate::inventory::native_storage_items();let mut chunk=crate::worldgen::generate_chunk(0,0,42);let pos=(4,64,4);let mut data=crate::nbt::Compound::new();data.put_list("Items",cases.iter().enumerate().map(|(slot,(_,entry,_))|{let mut entry=entry.clone();entry.put_byte("Slot",slot as i8);crate::nbt::Tag::Compound(entry)}).collect());
         chunk.block_entities.push(crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data});
         let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);
         for _ in 0..3{
@@ -11648,7 +11672,7 @@ mod tests {
     }
     #[test]
     fn e249_unknown_chunk_component_blocks_save_without_overwrite(){
-        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=generate_chunk(0,0,42);let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
+        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=crate::worldgen::generate_chunk(0,0,42);let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
         let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
     }
 

@@ -2587,7 +2587,7 @@ mod tests {
         drop(storage);
 
         let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
-        assert_eq!(world.try_chunk_generation_seed_if_missing(2, 3).unwrap(), None);
+        assert!(world.try_chunk_generation_job_if_missing(2, 3).unwrap().is_none());
         assert!(world.chunks[&(2, 3)].sections.iter()
             .all(|section| section.sky_light.data.iter().all(|&light| light == 0)));
         world.save_world().expect("loading and light recomputation alone must save");
@@ -2613,7 +2613,7 @@ mod tests {
         drop(storage);
 
         let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
-        assert_eq!(world.try_chunk_generation_seed_if_missing(2, 3).unwrap(), None);
+        assert!(world.try_chunk_generation_job_if_missing(2, 3).unwrap().is_none());
         let changed = (2 * 16 + 1, 64, 3 * 16 + 1);
         assert!(world.set_block(changed, crate::worldgen::STONE));
         assert_eq!(world.block(changed), Some(crate::worldgen::STONE));
@@ -2736,6 +2736,61 @@ mod tests {
         assert!(WorldStorage::try_open_with_seed(&dir, 7).is_err());
         assert_eq!(std::fs::read(&level_path).unwrap(), before);
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"broken saved data");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_worldgen_plan_reaches_generation_and_rejects_changed_settings_before_writes() {
+        let dir = temp_dir("native_worldgen_plan_consumer");
+        let storage = WorldStorage::try_open_with_seed(&dir, 42).unwrap();
+        drop(storage);
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(
+            7, &dir, std::sync::Arc::default(),
+        ).unwrap();
+        let planned = world.try_chunk_generation_job_if_missing(0, 0).unwrap().unwrap();
+        assert_eq!(world.seed as i64, 42, "existing sidecar seed must override the creation seed");
+        assert_eq!(planned.seed, world.seed);
+        assert_eq!(planned.plan.overworld_noise_settings, "minecraft:overworld");
+        let expected = planned.generate();
+        assert_eq!(expected.sections.len(), 24);
+        let generated = world.try_get_or_generate(0, 0).unwrap();
+        assert_eq!(generated.x, expected.x);
+        assert_eq!(generated.z, expected.z);
+        assert_eq!(generated.seed, expected.seed);
+        assert_eq!(generated.heightmaps, expected.heightmaps);
+        for (actual_section, expected_section) in generated.sections.iter().zip(&expected.sections) {
+            assert_eq!(actual_section.blocks, expected_section.blocks);
+            assert_eq!(actual_section.biomes, expected_section.biomes);
+            assert_eq!(actual_section.sky_light, expected_section.sky_light);
+            assert_eq!(actual_section.block_light, expected_section.block_light);
+        }
+        drop(world);
+
+        let sidecar = crate::world_gen_saved_data::sidecar_path(&dir);
+        let saved = crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar).unwrap();
+        let mut root = saved.root().clone();
+        let mut data = root.get_compound("data").unwrap().clone();
+        let mut dimensions = data.get_compound("dimensions").unwrap().clone();
+        let mut overworld = dimensions.get_compound("minecraft:overworld").unwrap().clone();
+        let mut generator = overworld.get_compound("generator").unwrap().clone();
+        generator.put_string("settings", "minecraft:nether");
+        overworld.put_compound("generator", generator);
+        dimensions.put_compound("minecraft:overworld", overworld);
+        data.put_compound("dimensions", dimensions);
+        root.put_compound("data", data);
+        let raw = crate::nbt::to_bytes(&root, "");
+        crate::world_gen_saved_data::WorldGenSavedData::from_root(root, raw)
+            .unwrap()
+            .save(&sidecar)
+            .unwrap();
+        let level_before = std::fs::read(dir.join("level.dat")).unwrap();
+        let sidecar_before = std::fs::read(&sidecar).unwrap();
+        let error = crate::block_interaction::BlockWorld::try_with_storage_context(
+            7, &dir, std::sync::Arc::default(),
+        ).err().expect("changed worldgen settings must be rejected");
+        assert!(error.contains("unsupported noise settings"), "{error}");
+        assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), level_before);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
         let _ = std::fs::remove_dir_all(dir);
     }
 

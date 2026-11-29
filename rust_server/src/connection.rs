@@ -4436,27 +4436,27 @@ async fn sync_chunk_view(
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let mut cold = Vec::new();
         for &(cx, cz) in &add {
-            if let Some(seed) = world
-                .try_chunk_generation_seed_if_missing(cx, cz)
+            if let Some(job) = world
+                .try_chunk_generation_job_if_missing(cx, cz)
                 .map_err(std::io::Error::other)?
             {
-                cold.push((cx, cz, seed));
+                cold.push(job);
             }
         }
         cold
     };
     if let Some(job) = generation.as_ref() {
-        if cold.iter().any(|&(cx, cz, _)| job.cold.contains(&(cx, cz))) {
+        if cold.iter().any(|cold| job.cold.contains(&(cold.x, cold.z))) {
             return Ok(()); // Useful overlap: never restart the same queue each tick.
         }
         *generation = None; // Wholly obsolete, including a fully cached return view.
     }
     if add.is_empty() && !center_changed && remove.is_empty() { return Ok(()); }
     if !cold.is_empty() {
-        let coordinates = cold.iter().map(|&(cx, cz, _)| (cx, cz)).collect::<Vec<_>>();
+        let coordinates = cold.iter().map(|job| (job.x, job.z)).collect::<Vec<_>>();
         *generation = Some(ChunkGenerationTask::new(coordinates, tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
-            for (cx, cz, seed) in cold {
+            for job in cold {
                 tasks.spawn(async move {
                     let permit = VIEW_GENERATION_WORKERS.acquire().await
                         .expect("view generation semaphore closed");
@@ -4464,7 +4464,8 @@ async fn sync_chunk_view(
                         // Hold the permit until the CPU work really ends even
                         // if the surrounding async task is cancelled.
                         let _permit = permit;
-                        (cx, cz, crate::worldgen::generate_chunk(cx, cz, seed))
+                        let (x, z) = (job.x, job.z);
+                        (x, z, job.generate())
                     }).await.expect("chunk generation task panicked")
                 });
             }
@@ -10497,6 +10498,66 @@ mod r07_chunk_generation_tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (client, GameConnection::new(server, 0))
+    }
+
+    #[tokio::test]
+    async fn native_cold_view_generation_consumes_the_validated_worldgen_plan() {
+        let (client, mut conn) = socket_pair().await;
+        let state = isolated_state();
+        let desired = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
+        let mut sent = desired.clone();
+        sent.remove(&(0, 0));
+        let mut center = Some((0, 0));
+        {
+            let mut world = state.world.lock().unwrap();
+            world.players.insert(1, (8.5, 64.0, 8.5));
+        }
+
+        let mut generation = None;
+        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+            .await.unwrap();
+        let job = generation.as_mut().unwrap();
+        assert_eq!(job.cold, std::collections::BTreeSet::from([(0, 0)]));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !generation.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("native cold generation did not finish");
+
+        let read = tokio::spawn(async move {
+            let mut observer = GameConnection::new(client, 0);
+            let mut ids = Vec::new();
+            for _ in 0..4 {
+                ids.push(observer.read_packet_plain().await.unwrap().unwrap().0);
+            }
+            ids
+        });
+        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+            .await.unwrap();
+        assert!(generation.is_none());
+        assert_eq!(sent, desired);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), read).await.unwrap().unwrap(), vec![
+            crate::worldgen::ID_CHUNK_BATCH_START, crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT,
+            crate::worldgen::ID_CHUNK_BATCH_FINISHED, crate::game_packets_data::CB_CHUNKS_BIOMES]);
+
+        let world = state.world.lock().unwrap();
+        let plan = world.worldgen_plan.clone();
+        let expected = plan.generate_chunk(0, 0, world.seed);
+        let mut settled = crate::block_interaction::BlockWorld::new(world.seed);
+        settled.component_context = world.component_context.clone();
+        settled.worldgen_plan = plan;
+        settled.insert_generated_chunk_if_missing(0, 0, expected);
+        settled.settle_light_before_chunk_send();
+        let expected = settled.chunks.get(&(0, 0)).unwrap();
+        let actual = world.chunks.get(&(0, 0)).unwrap();
+        assert_eq!(actual.seed, expected.seed);
+        assert_eq!(actual.heightmaps, expected.heightmaps);
+        for (actual_section, expected_section) in actual.sections.iter().zip(&expected.sections) {
+            assert_eq!(actual_section.blocks, expected_section.blocks);
+            assert_eq!(actual_section.biomes, expected_section.biomes);
+            assert_eq!(actual_section.sky_light, expected_section.sky_light);
+            assert_eq!(actual_section.block_light, expected_section.block_light);
+        }
     }
 
     #[tokio::test]
