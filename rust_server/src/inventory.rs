@@ -343,6 +343,7 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
     if wire.item.is_none() { *off=pos;return Some(Stack::EMPTY); }
     if !wire.patch.removed.is_empty() { return None; }
     let mut stack=Stack::of(wire.item?,wire.count);
+    let patch=std::sync::Arc::new(wire.patch.clone());
     for (id,value) in wire.patch.added {
         match (id,value.as_ref()) {
             (COMPONENT_DAMAGE,Value::Int(n)) if *n>=0 => stack.set_damage(*n as u32),
@@ -353,6 +354,7 @@ pub fn read_stack(buf: &[u8], off: &mut usize) -> Option<Stack> {
                 if name.as_str()!=text { return None; } // no name filtering during packet decode
                 stack.set_custom_name(name);
             },
+            (component_core::component_ids::POTION_CONTENTS,Value::Potion(_)) => stack.patch=Some(patch.clone()),
             _=>return None,
         }
     }

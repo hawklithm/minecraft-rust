@@ -59,6 +59,10 @@ pub const MENU_FURNACE: u32 = 14;
 /// `MenuType.BLAST_FURNACE` / `MenuType.SMOKER` registry ids.
 pub const MENU_BLAST_FURNACE: u32 = 10;
 pub const MENU_SMOKER: u32 = 22;
+/// `MenuType.BREWING_STAND` registry id.
+pub const MENU_BREWING_STAND: u32 = 11;
+/// `BrewingStandMenu` container slots: three potions, ingredient, fuel.
+pub const BREWING_STAND_SLOTS: usize = 5;
 /// `MenuType.ANVIL` registry id (26.3 `MenuType` declaration order).
 pub const MENU_ANVIL: u32 = 8;
 /// `AnvilMenu`: INPUT(0) + ADDITIONAL(1) + RESULT(2).
@@ -119,6 +123,8 @@ pub enum MenuKind {
     BlastFurnace,
     /// `SmokerMenu` (cooking at half the cooking time).
     Smoker,
+    /// `BrewingStandMenu`: three potions, ingredient and fuel.
+    BrewingStand,
     /// R04.3a2: `AnvilMenu` session inputs + derived result slot.
     Anvil,
     /// R04.3a: `StonecutterMenu` — 1 ingredient + result, no block entity.
@@ -136,6 +142,7 @@ impl MenuKind {
             MenuKind::Crafting => CRAFTING_SLOTS,
             // `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => FURNACE_SLOTS,
+            MenuKind::BrewingStand => BREWING_STAND_SLOTS,
             MenuKind::Anvil => ANVIL_SLOTS,
             // `StonecutterMenu`: INPUT(0) + RESULT(1).
             MenuKind::Stonecutter => STONECUTTER_SLOTS,
@@ -152,6 +159,7 @@ impl MenuKind {
             MenuKind::Furnace => MENU_FURNACE,
             MenuKind::BlastFurnace => MENU_BLAST_FURNACE,
             MenuKind::Smoker => MENU_SMOKER,
+            MenuKind::BrewingStand => MENU_BREWING_STAND,
             MenuKind::Anvil => MENU_ANVIL,
             MenuKind::Stonecutter => MENU_STONECUTTER,
         }
@@ -167,6 +175,7 @@ impl MenuKind {
             MenuKind::Furnace => "Furnace",
             MenuKind::BlastFurnace => "Blast Furnace",
             MenuKind::Smoker => "Smoker",
+            MenuKind::BrewingStand => "Brewing Stand",
             MenuKind::Anvil => "Repair & Name",
             MenuKind::Stonecutter => "Stonecutter",
         }
@@ -186,6 +195,7 @@ impl MenuKind {
             MenuKind::Stonecutter => ContainerKind::Chest,
             // Not a block entity here either: `FurnaceRuntime` owns the slots.
             MenuKind::Furnace | MenuKind::BlastFurnace | MenuKind::Smoker => ContainerKind::Chest,
+            MenuKind::BrewingStand => ContainerKind::Chest,
             // `AnvilMenu` inputs/results belong to a player menu session, not a
             // persistent block entity. `open_container` handles it specially.
             MenuKind::Anvil => ContainerKind::Chest,
@@ -201,6 +211,7 @@ impl MenuKind {
             "furnace" => Some(MenuKind::Furnace),
             "blast_furnace" => Some(MenuKind::BlastFurnace),
             "smoker" => Some(MenuKind::Smoker),
+            "brewing_stand" => Some(MenuKind::BrewingStand),
             "anvil" | "chipped_anvil" | "damaged_anvil" => Some(MenuKind::Anvil),
             "stonecutter" => Some(MenuKind::Stonecutter),
             _ => None,
@@ -1106,6 +1117,10 @@ pub trait SlotAccess {
     fn set(&mut self, menu_slot: i16, stack: Stack);
     /// `Slot#mayPlace` (`ResultSlot`/armor/unmodelled slots return false).
     fn may_place(&self, menu_slot: i16, stack: &Stack) -> bool;
+    /// `Slot#getMaxStackSize(ItemStack)`.
+    fn max_stack_size(&self, _menu_slot: i16, stack: &Stack) -> u32 {
+        stack.max_stack_size()
+    }
     /// `Slot#mayPickup`.
     fn may_pickup(&self, menu_slot: i16) -> bool {
         menu_slot >= 0 && menu_slot < self.slot_count()
@@ -1131,7 +1146,7 @@ pub trait SlotAccess {
         }
         if !carried.is_empty()
             && (!carried.same_item(&current)
-                || carried.count + current.count > current.max_stack_size())
+                || carried.count + current.count > self.max_stack_size(menu_slot, &current))
         {
             return Vec::new();
         }
@@ -1178,7 +1193,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         {
             continue;
         }
-        let space = stack.max_stack_size().saturating_sub(t.count);
+        let space = view.max_stack_size(*target, &stack).saturating_sub(t.count);
         if space == 0 {
             continue;
         }
@@ -1195,7 +1210,7 @@ fn merge_into<V: SlotAccess + ?Sized>(
         if !t.is_empty() {
             continue;
         }
-        let moved = stack.max_stack_size().min(remaining);
+        let moved = view.max_stack_size(*target, &stack).min(remaining);
         view.set(*target, stack_with_count(stack.clone(), moved));
         effect.touch(*target);
         remaining -= moved;
@@ -1253,7 +1268,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 // stack, SECONDARY a single item; the rest stays on the cursor.
                 if !carried.is_empty() && view.may_place(slot, carried) {
                     let amount = if click.button == 0 { carried.count } else { 1 };
-                    let moved = amount.min(carried.max_stack_size());
+                    let moved = amount.min(view.max_stack_size(slot, carried));
                     if moved > 0 {
                         view.set(slot, stack_with_count(carried.clone(), moved));
                         effect.touch(slot);
@@ -1278,7 +1293,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             {
                 // Same item + components: merge PRIMARY=all / SECONDARY=1.
                 let amount = if click.button == 0 { carried.count } else { 1 };
-                let space = current.max_stack_size().saturating_sub(current.count);
+                let space = view.max_stack_size(slot, &current).saturating_sub(current.count);
                 let moved = amount.min(space);
                 if moved > 0 {
                     view.set(slot, stack_with_count(current.clone(), current.count + moved));
@@ -1287,7 +1302,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                 }
             } else if view.may_place(slot, carried)
                 && view.may_pickup(slot)
-                && carried.count <= carried.max_stack_size()
+                && carried.count <= view.max_stack_size(slot, carried)
             {
                 // Different item: swap cursor and slot.
                 view.set(slot, carried.clone());
@@ -1393,7 +1408,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
             }
             if target.is_empty() {
                 if view.may_place(from, &source) {
-                    let limit = source.max_stack_size();
+                    let limit = view.max_stack_size(from, &source);
                     if source.count > limit {
                         view.set(from, stack_with_count(source.clone(), limit));
                         view.set_hotbar_stack(inv_slot, stack_with_count(source.clone(), source.count - limit));
@@ -1507,7 +1522,7 @@ pub fn apply_click_effect<V: SlotAccess + ?Sized>(
                     {
                         continue;
                     }
-                    let limit = stack.max_stack_size();
+                    let limit = view.max_stack_size(*slot, &stack);
                     if !full_stack_pass && stack.count == limit {
                         continue;
                     }
@@ -1706,7 +1721,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
             // `canItemQuickReplace(slot, carried, true)`.
             let replaceable = current.is_empty()
                 || (same_item
-                    && current.count <= current.max_stack_size());
+                    && current.count <= view.max_stack_size(slot, &current));
             if replaceable
                 && view.may_place(slot, carried)
                 && (drag.kind == 2 || carried.count > drag.slots.len() as u32)
@@ -1746,7 +1761,7 @@ pub fn apply_quick_craft<V: SlotAccess + ?Sized>(
                         if (!current.is_empty() && !same_item) || !view.may_place(slot, &source) {
                             continue;
                         }
-                        let limit = source.max_stack_size();
+                        let limit = view.max_stack_size(slot, &source);
                         let place = quickcraft_place_count(
                             slot_count,
                             drag.kind,
