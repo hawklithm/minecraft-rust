@@ -1,0 +1,60 @@
+{
+  "family": "client",
+  "slice": "chat-timestamps-option",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "677e1e3f4",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_client/Cargo.toml --bin mc_client",
+    "result": "ok",
+    "notes": "Release client built and used for the menu-entry smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib chat_lines_can_be_prefixed_with_timestamps -- --nocapture",
+      "action": "Run the new production test for chat timestamp formatting.",
+      "observable_output": "1/1 passed: lines_with_timestamps(false) returns bare text, lines_with_timestamps(true) prefixes the native HH:MM timestamp, and a zero timestamp is filled with the receive time on insert.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib chat_timestamps_toggle_persists_and_round_trips -- --nocapture",
+      "action": "Run the new options persistence test for the chat-timestamps toggle.",
+      "observable_output": "1/1 passed: the toggle persists, round-trips, and legacy JSON keeps the default.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib chat -- --nocapture",
+      "action": "Run the full chat suite after the ChatMessage timestamp field.",
+      "observable_output": "14/14 passed, including the existing decode/dedupe/history and the new timestamp test.",
+      "log_ref": "terminal: 14 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::options::tests renderer::hud::tests renderer::screens renderer::window::menu_input_tests -- --nocapture",
+      "action": "Regression-run the options, HUD, screens and menu suites after adding the options row and panel growth.",
+      "observable_output": "options 9/9, HUD 19/19, screens 7/7, menu 17/17 passed. The screens options-page widget-count assertion was updated from 11 to 12 for the new row.",
+      "log_ref": "terminal: 9/19/7/17 passed; 0 failed"
+    },
+    {
+      "entry_point": "mc_client.exe --title --frames 2 with MC_C4_HUD=menu MC_C4_DEBUG=1",
+      "action": "Run the real windowed client entry point.",
+      "observable_output": "Exit code 0; frames 1-3 presented at 1024x768 with hud 516 idx.",
+      "log_ref": "work/mc30_chatts_smoke.err (gitignored scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.chat_display_and_history",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/chat.rs:17-30 (timestamp helpers), :39 (ChatMessage.timestamp_millis), :363 (auto-fill on insert), :383-397 (lines_with_timestamps), :801-831 (timestamp test); rust_client/src/renderer/options.rs:51,146,349 (persisted chat_timestamps option); rust_client/src/renderer/hud.rs:1191,1255,1359 (options row + panel growth); rust_client/src/renderer/window.rs:1426,4032-4035 (toggle handling + HUD sync); rust_client/src/renderer/screens.rs:104 (widget count)",
+      "rationale": "The written contract is to render incoming chat with ordering, timestamps or grouping according to options, and to scroll and retain history within bounds. Ordering, scrolling and the 100-entry bound already existed; this slice adds the missing timestamps-according-to-options: each ChatMessage records a receive timestamp, a persisted chat_timestamps option toggles the native HH:MM prefix, and the HUD sync formats lines accordingly. Current-tree production tests cover formatting, persistence and the full chat/options/HUD/screens/menu regression suites, and a release client smoke passes.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

@@ -1188,7 +1188,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let wide_panel = matches!(state.menu_page, 2 | 6);
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
         let panel_width = if wide_panel { 560.0 } else { 340.0 };
-        let panel_height = if matches!(state.menu_page, 1 | 3 | 7) { 420.0 } else if wide_panel { 470.0 } else { 280.0 };
+        let panel_height = if state.menu_page == 1 { 580.0 }
+            else if matches!(state.menu_page, 3 | 7) { 420.0 }
+            else if wide_panel { 470.0 } else { 280.0 };
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
@@ -1250,6 +1252,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 format!("MASTER VOLUME {:.0}%", state.client_options.master_volume * 100.0),
                 format!("INVERT X {}", if state.client_options.invert_x { "ON" } else { "OFF" }),
                 format!("INVERT Y {}", if state.client_options.invert_y { "ON" } else { "OFF" }),
+                format!("CHAT TIMESTAMPS {}", if state.client_options.chat_timestamps { "ON" } else { "OFF" }),
                 "CONTROLS".into(),
                 "BACK".into(),
             ],
@@ -1352,7 +1355,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             let help = if state.menu_page == 3 {
                 if state.key_capture.is_some() { "ESC: UNBIND" } else { "ENTER: BIND  ESC: BACK" }
             } else if state.menu_page == 7 { "TYPE IN FIELDS  CLICK TO CHANGE OPTIONS  ESC BACK" } else { "UP DOWN ENTER  ESC BACK" };
-            let help_y = if state.menu_page == 3 { panel_y + 392.0 } else if state.menu_page == 1 { panel_y + 384.0 } else { panel_y + 252.0 };
+            let help_y = if state.menu_page == 3 { panel_y + 392.0 }
+                else if state.menu_page == 1 { panel_y + panel_height - 16.0 }
+                else { panel_y + 252.0 };
             push_text(&mut out, panel_x + 20.0, help_y,
                       help, if state.menu_page == 3 { 1.0 } else { 1.5 }, [0.75, 0.75, 0.75, 0.9], w, h);
         }

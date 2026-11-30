@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 82,
-  "partial": 105,
+  "implemented": 83,
+  "partial": 104,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 32.41
+  "percent": 32.81
  },
  "applied": [
   {
-   "feature_id": "client.death_and_respawn",
+   "feature_id": "client.chat_display_and_history",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_DEATH_AND_RESPAWN_20261130.json"
+   "receipt": "CLIENT_CHAT_DISPLAY_AND_HISTORY_20261130.json"
   }
  ],
  "skipped": []

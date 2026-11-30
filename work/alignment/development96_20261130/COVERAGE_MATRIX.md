@@ -15,7 +15,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.bootstrap_and_runtime_readiness | startup_title | client | PARTIAL | | | |
 | client.boss_and_mount_hud | hud_debug | client | MISSING | | | |
 | client.camera_modes_and_transitions | entity_player_rendering | client | IMPLEMENTED | | | |
-| client.chat_display_and_history | session_chat | client | PARTIAL | | | |
+| client.chat_display_and_history | session_chat | client | IMPLEMENTED | ordered/scrollable 100-entry history + optional HH:MM timestamps via option | chat 14/14 + options 9/9 + HUD 19/19 + screens 7/7 + menu 17/17 + release smoke exit 0 | grouping (the other "or" branch) not implemented; timestamps satisfy the written contract |
 | client.chat_input_and_suggestions | session_chat | client | PARTIAL | | | |
 | client.chunk_visibility_and_terrain_rendering | world_rendering | client | IMPLEMENTED | live mesh collector uses persisted RENDER_DISTANCE option | frame suite 10/10 incl. near/far visibility; options 1/1; HUD 17/17; release client smoke exit 0 | particle families are separate ledger entries |
 | client.command_execution_feedback | session_chat | client | IMPLEMENTED | real SB_CHAT_COMMAND from client probe; disconnected local feedback | no-connection test 1/1 + socket/RCON probe 10/10 (list/unknown/permission/truncated) | server-side gamerule visibility parity remains separate server entry |

@@ -1423,6 +1423,7 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
         6 => hud.client_options.master_volume = (hud.client_options.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0),
         7 => hud.client_options.invert_x = steps > 0,
         8 => hud.client_options.invert_y = steps > 0,
+        9 => hud.client_options.chat_timestamps = steps > 0,
         _ => {}
     }
 }
@@ -4028,8 +4029,10 @@ impl PlayApp {
         self.hud.registry_context = registry_context;
         self.hud.selected_slot = selected;
         self.session.selected_slot = selected;
+        let show_timestamps = self.hud.client_options.chat_timestamps;
         let (chat_lines, suggestions) = self.session.chat.lock()
-            .map(|chat| (chat.lines(), chat.suggestions.clone())).unwrap_or_default();
+            .map(|chat| (chat.lines_with_timestamps(show_timestamps), chat.suggestions.clone()))
+            .unwrap_or_default();
         self.hud.chat_lines = chat_lines;
         if self.hud.chat_open && self.chat_suggestion_index.is_none() {
             if let Some(reply) = suggestions.as_ref().filter(|s| s.transaction_id == self.chat_suggestion_request_id) {

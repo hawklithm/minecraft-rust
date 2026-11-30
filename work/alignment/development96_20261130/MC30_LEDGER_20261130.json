@@ -507,8 +507,8 @@
     "net/minecraft/client/gui/screens/ChatScreen.class",
     "net/minecraft/client/gui/components/toasts/ToastManager.class"
    ],
-   "rust_evidence": "chat.rs:337-354, renderer/hud.rs:1062-1070, renderer/window.rs:4423-4425",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/chat.rs:17-30 (timestamp helpers), :39 (ChatMessage.timestamp_millis), :363 (auto-fill on insert), :383-397 (lines_with_timestamps), :801-831 (timestamp test); rust_client/src/renderer/options.rs:51,146,349 (persisted chat_timestamps option); rust_client/src/renderer/hud.rs:1191,1255,1359 (options row + panel growth); rust_client/src/renderer/window.rs:1426,4032-4035 (toggle handling + HUD sync); rust_client/src/renderer/screens.rs:104 (widget count)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -523,7 +523,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Incoming chat is deduplicated, bounded to 100 entries, rendered in order and scrollable, but there are no timestamps, grouping or chat-display options applied."
+   "implementation_rationale": "The written contract is to render incoming chat with ordering, timestamps or grouping according to options, and to scroll and retain history within bounds. Ordering, scrolling and the 100-entry bound already existed; this slice adds the missing timestamps-according-to-options: each ChatMessage records a receive timestamp, a persisted chat_timestamps option toggles the native HH:MM prefix, and the HUD sync formats lines accordingly. Current-tree production tests cover formatting, persistence and the full chat/options/HUD/screens/menu regression suites, and a release client smoke passes.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_CHAT_DISPLAY_AND_HISTORY_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.chat_input_and_suggestions",

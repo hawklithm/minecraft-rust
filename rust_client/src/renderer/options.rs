@@ -47,6 +47,8 @@ pub struct ClientOptions {
     /// Native mouse inversion toggles; true flips the corresponding axis.
     pub invert_x: bool,
     pub invert_y: bool,
+    /// Show `HH:MM` timestamps on incoming chat lines.
+    pub chat_timestamps: bool,
     /// Physical key codes serde-encoded by winit's stable enum variant names.
     #[serde(default = "default_movement_bindings", deserialize_with = "deserialize_movement_bindings")]
     pub movement_key_bindings: [Option<winit::keyboard::KeyCode>; 7],
@@ -141,6 +143,7 @@ impl Default for ClientOptions {
             master_volume: 1.0,
             invert_x: false,
             invert_y: false,
+            chat_timestamps: false,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: default_action_bindings(),
         }
@@ -312,11 +315,13 @@ mod tests {
             master_volume: -1.0,
             invert_x: true,
             invert_y: false,
+            chat_timestamps: true,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: super::default_action_bindings(),
         }.sanitize();
         assert!(options.invert_x);
         assert!(!options.invert_y);
+        assert!(options.chat_timestamps);
         assert_eq!(options.fov_degrees, 70.0);
         assert_eq!(options.render_distance, 32);
         assert_eq!(options.simulation_distance, 2);
@@ -337,6 +342,19 @@ mod tests {
         let loaded = ClientOptions::load(&path);
         assert!(loaded.invert_x);
         assert!(!loaded.invert_y, "missing toggle keeps its default");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn chat_timestamps_toggle_persists_and_round_trips() {
+        let path = temp_options_path("chat-timestamps");
+        let options = ClientOptions { chat_timestamps: true, ..ClientOptions::default() };
+        options.save(&path).unwrap();
+        assert_eq!(ClientOptions::load(&path).chat_timestamps, true);
+        fs::write(&path, br#"{"chat_timestamps":true}"#).unwrap();
+        let loaded = ClientOptions::load(&path);
+        assert!(loaded.chat_timestamps);
+        assert!(!loaded.invert_x, "missing toggles keep their defaults");
         let _ = fs::remove_file(path);
     }
 

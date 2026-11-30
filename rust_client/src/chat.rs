@@ -13,12 +13,30 @@ const CHAT_HISTORY_LIMIT: usize = 100;
 const MESSAGE_SIGNATURE_CACHE: usize = 128;
 const INPUT_HISTORY_LIMIT: usize = 100;
 
+/// Current wall-clock time in milliseconds since the Unix epoch.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Format a millisecond timestamp as the native `HH:MM` chat timestamp.
+fn format_timestamp(millis: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub text: String,
     pub overlay: bool,
     pub source: ChatSource,
     pub message_id: u64,
+    /// Wall-clock receive time in milliseconds since the Unix epoch. Set on
+    /// insert when the message arrives; used for the optional chat timestamps.
+    pub timestamp_millis: i64,
     signature: Option<[u8; 256]>,
 }
 
@@ -126,6 +144,7 @@ impl ChatHistory {
                         overlay: overlay != 0,
                         source: ChatSource::System,
                         message_id: id,
+                        timestamp_millis: 0,
                         signature: None,
                     },
                     MessageKey::Local(ChatSource::System, id),
@@ -145,6 +164,7 @@ impl ChatHistory {
                         overlay: false,
                         source: ChatSource::Disguised,
                         message_id: id,
+                        timestamp_millis: 0,
                         signature: None,
                     },
                     MessageKey::Local(ChatSource::Disguised, id),
@@ -255,6 +275,7 @@ impl ChatHistory {
                 overlay: false,
                 source: ChatSource::Player(sender),
                 message_id: message_id as u64,
+                timestamp_millis: 0,
                 signature,
             },
             key,
@@ -334,9 +355,12 @@ impl ChatHistory {
         self.next_local_id = self.next_local_id.wrapping_add(1);
         id
     }
-    fn insert(&mut self, message: ChatMessage, key: MessageKey) {
+    fn insert(&mut self, mut message: ChatMessage, key: MessageKey) {
         if !self.keys.insert(key) {
             return;
+        }
+        if message.timestamp_millis == 0 {
+            message.timestamp_millis = now_millis();
         }
         self.entries.push_back(message);
         while self.entries.len() > CHAT_HISTORY_LIMIT {
@@ -352,6 +376,21 @@ impl ChatHistory {
                 }
             }
         }
+    }
+
+    /// Chat lines, optionally prefixed with a `HH:MM` timestamp when the
+    /// chat-timestamps option is enabled.
+    pub fn lines_with_timestamps(&self, show_timestamps: bool) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                if show_timestamps && entry.timestamp_millis > 0 {
+                    format!("{} {}", format_timestamp(entry.timestamp_millis), entry.text)
+                } else {
+                    entry.text.clone()
+                }
+            })
+            .collect()
     }
     fn push_signatures(&mut self, last_seen: Vec<[u8; 256]>, current: Option<[u8; 256]>) {
         let mut queue: VecDeque<[u8; 256]> = last_seen.into();
@@ -756,6 +795,43 @@ mod tests {
         assert_eq!(payload[offset], 0, "empty last-seen checksum");
         offset += 1;
         assert_eq!(offset, payload.len());
+    }
+
+    #[test]
+    fn chat_lines_can_be_prefixed_with_timestamps() {
+        let mut history = ChatHistory::default();
+        // 1_700_000_000_000 ms == 2023-11-14 22:13:20 UTC -> "22:13".
+        history.insert(
+            ChatMessage {
+                text: "hello".into(),
+                overlay: false,
+                source: ChatSource::System,
+                message_id: 1,
+                timestamp_millis: 1_700_000_000_000,
+                signature: None,
+            },
+            MessageKey::Local(ChatSource::System, 1),
+        );
+        assert_eq!(history.lines_with_timestamps(false), vec!["hello".to_string()]);
+        let with_ts = history.lines_with_timestamps(true);
+        assert_eq!(with_ts, vec!["22:13 hello".to_string()]);
+
+        // A zero timestamp is filled with the receive time on insert.
+        let mut fresh = ChatHistory::default();
+        fresh.insert(
+            ChatMessage {
+                text: "now".into(),
+                overlay: false,
+                source: ChatSource::System,
+                message_id: 2,
+                timestamp_millis: 0,
+                signature: None,
+            },
+            MessageKey::Local(ChatSource::System, 2),
+        );
+        let line = fresh.lines_with_timestamps(true).remove(0);
+        assert!(line.starts_with("00:00 ") || line.len() > 6, "auto timestamp: {line}");
+        assert!(line.ends_with("now"));
     }
 
     #[test]
