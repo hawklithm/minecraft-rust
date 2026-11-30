@@ -1,19 +1,25 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 76,
-  "partial": 111,
+  "implemented": 78,
+  "partial": 109,
   "missing": 66,
-  "applied": 1,
+  "applied": 2,
   "skipped": 0,
-  "percent": 30.04
+  "percent": 30.83
  },
  "applied": [
   {
-   "feature_id": "client.held_item_and_action_feedback",
+   "feature_id": "world.gamerules.registry",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_HELD_ITEM_ACTION_FEEDBACK_20261130.json"
+   "receipt": "WORLD_GAMERULES_REGISTRY_20261130.json"
+  },
+  {
+   "feature_id": "world.portals.geometry",
+   "from": "PARTIAL",
+   "to": "IMPLEMENTED",
+   "receipt": "WORLD_PORTALS_GEOMETRY_20261130.json"
   }
  ],
  "skipped": []

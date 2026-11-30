@@ -1,0 +1,48 @@
+{
+  "family": "world",
+  "slice": "portal-geometry-evidence-refresh",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "a61ebacbe",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib portals::tests -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests for portal frame search, axis/rectangle computation and portal-block creation."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib portals::tests -- --nocapture",
+      "action": "Run the full portal-shape production suite.",
+      "observable_output": "5/5 passed: constants match native PortalShape, create_portal_blocks fills the interior with axis state, a frame without a top beam is invalid, the frame tag predicate matches native 26.3 through the production path, and find_empty_shape detects a built frame on both axes.",
+      "log_ref": "terminal: 5 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib flint_and_steel -- --nocapture",
+      "action": "Run the production flint-and-steel test that exercises the portal-lighting path.",
+      "observable_output": "1/1 passed: flint_and_steel_places_fire_with_native_state_properties.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "work/alignment/development96_20261130/fullscope_archive/receipts/ROOT_NATIVE_PORTAL_FRAME_ACCEPTANCE_20261129.json",
+      "action": "Cite the archived audit receipt that closed the portal frame slice.",
+      "observable_output": "Archived receipt documents PortalShape frame search, createPortalBlocks, flint-and-steel portal lighting and the checks run at the time (portals 4/4, connection 55/55).",
+      "log_ref": "archive path in entry_point"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.portals.geometry",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/portals.rs:1-178 (PortalShape search, axis/rectangle, create_portal_blocks), rust_server/src/block_interaction.rs:9064-9072 (try_light_portal wrapping find_empty_portal_shape + create_portal_blocks)",
+      "rationale": "The written contract is to find/create valid portal frames and compute portal axis/rectangle from neighboring blocks. The implementation replicates native PortalShape constants, the frame predicate, empty-shape search on both axes, bottom-left/width/height calculation and portal-block creation; BlockWorld::try_light_portal wires it into the flint-and-steel path. Current-tree production tests cover all of these, and the archived audit receipt confirms the slice was already closed. The prior rationale was stale. PortalForcer auto-generation, cross-dimension travel and frame-collapse are separate concerns outside this written contract.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

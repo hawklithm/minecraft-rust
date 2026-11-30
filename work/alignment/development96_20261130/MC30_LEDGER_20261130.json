@@ -6902,8 +6902,8 @@
     "net/minecraft/world/level/gamerules/GameRules.class",
     "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/data/minecraft/game_rules.dat"
    ],
-   "rust_evidence": "rust_server/src/block_interaction.rs: 9 rule consumers now restored on load incl. water/lava source conversion",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/game_rules_saved_data.rs:1-45,190-192 (native envelope, typed values, sidecar path), rust_server/src/game_rule_data.rs (pinned defaults/types), rust_server/src/block_interaction.rs:6572-6746 (load/save/consumers)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -6918,7 +6918,14 @@
    },
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Updated after audit-closing slices; see task list and acceptance JSON files."
+   "implementation_rationale": "The written contract is to load typed native rules, defaults, serialization and dimension/global scope. The implementation decodes the native data/minecraft/game_rules.dat envelope with the pinned 59 rules, TAG_Byte/TAG_Int types and DataVersion 5023; seeds fresh worlds from the pinned defaults; preserves unknown rules verbatim; and loads/saves at the world-root scope matching the local vanilla 26.3 sample. Current-tree production tests cover all of these plus the runtime consumers and CB 40 wire sync. The archived audit receipt confirms the slice was already closed. The prior rationale was stale.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_GAMERULES_REGISTRY_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.heightmap.block_tags",
@@ -7362,8 +7369,8 @@
    "native_evidence": [
     "server.jar!/net/minecraft/world/level/portal; server.jar!/net/minecraft/world/level/block/NetherPortalBlock"
    ],
-   "rust_evidence": "rust_server/src/portals.rs: PortalShape frame search + createPortalBlocks; rust_server/src/block_interaction.rs: try_light_portal from flint_and_steel",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/portals.rs:1-178 (PortalShape search, axis/rectangle, create_portal_blocks), rust_server/src/block_interaction.rs:9064-9072 (try_light_portal wrapping find_empty_portal_shape + create_portal_blocks)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [
@@ -7377,7 +7384,14 @@
    "scoring_role": "feature",
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Updated after audit-closing slices; see task list and acceptance JSON files."
+   "implementation_rationale": "The written contract is to find/create valid portal frames and compute portal axis/rectangle from neighboring blocks. The implementation replicates native PortalShape constants, the frame predicate, empty-shape search on both axes, bottom-left/width/height calculation and portal-block creation; BlockWorld::try_light_portal wires it into the flint-and-steel path. Current-tree production tests cover all of these, and the archived audit receipt confirms the slice was already closed. The prior rationale was stale. PortalForcer auto-generation, cross-dimension travel and frame-collapse are separate concerns outside this written contract.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_PORTALS_GEOMETRY_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.redstone.devices",

@@ -201,7 +201,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.fluid.flow | fluid | world | IMPLEMENTED | production FluidRuntime schedule/tick/spread | fluid test filter 30/30 incl. exact water/lava spread, falling, source formation and replacement | per-block fluid state, containers and tick-NBT parity are separate entries |
 | world.fluid.interaction | fluid | world | PARTIAL | | | |
 | world.fluid.state | fluid | world | PARTIAL | | | |
-| world.gamerules.registry | gamerules | world | PARTIAL | | | |
+| world.gamerules.registry | gamerules | world | IMPLEMENTED | native game_rules.dat envelope, pinned defaults, unknown-rule preservation, load/save/consumers | saved_data 13/13 + gamerule consumers/wire suites all pass | remaining 50+ rules have no runtime consumer; alias grammar not full |
 | world.heightmap.block_tags | heightmap | world | IMPLEMENTED | built-in heightmap predicates in generation/runtime updates | tag predicate tests 3/3 + native tag/fluid/override generation 1/1 + archived native acceptance 12 tests | custom datapack/tag reload is outside this written contract |
 | world.heightmap.types | heightmap | world | IMPLEMENTED | | | |
 | world.light.block | light | world | PARTIAL | | | |
@@ -213,7 +213,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.physics.player_movement_authority | physics | world | PARTIAL | | | |
 | world.physics.shape_context | physics | world | PARTIAL | | | |
 | world.physics.voxel_shapes | physics | world | PARTIAL | | | |
-| world.portals.geometry | portals | world | PARTIAL | | | |
+| world.portals.geometry | portals | world | IMPLEMENTED | PortalShape frame search, axis/rectangle, portal-block creation, flint-and-steel wiring | portals 5/5 + flint_and_steel 1/1; archived acceptance receipt | PortalForcer/cross-dimension/frame-collapse outside this contract |
 | world.redstone.devices | redstone | world | PARTIAL | | | |
 | world.redstone.hoppers | redstone | world | PARTIAL | | | |
 | world.redstone.pistons | redstone | world | PARTIAL | | | |

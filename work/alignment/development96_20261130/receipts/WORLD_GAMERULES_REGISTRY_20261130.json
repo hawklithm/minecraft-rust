@@ -1,0 +1,48 @@
+{
+  "family": "world",
+  "slice": "gamerule-registry-evidence-refresh",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "a61ebacbe",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib <game-rule suites> -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests for typed native rules, defaults, serialization, wire sync and load-time consumers."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib game_rules_saved_data::tests -- --nocapture",
+      "action": "Run the full game-rule saved-data suite.",
+      "observable_output": "13/13 passed: native envelope/NBT types, pinned defaults round-trip, atomic save, unknown-rule preservation, DataVersion refusal, bounded decompression, wire strings.",
+      "log_ref": "terminal: 13 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib <runtime consumers> -- --nocapture",
+      "action": "Run the load-time consumer and wire sync tests.",
+      "observable_output": "fluid_conversion_rules 1/1, native_game_rules_survive 1/1, advance_time_gamerule 2/2, advance_weather_gamerule 2/2, game_rules 14/14, game_rule_values 2/2, set_game_rule 1/1, game_rule_values_payload 1/1.",
+      "log_ref": "terminal: each filter 0 failed"
+    },
+    {
+      "entry_point": "work/alignment/development96_20261130/fullscope_archive/receipts/ROOT_NATIVE_GAMERULE_CONSUMERS_ACCEPTANCE_20261129.json",
+      "action": "Cite the archived audit receipt that closed the slice before the ledger rationale was refreshed.",
+      "observable_output": "Archived receipt documents the rule write path, load-time consumer restoration, fluid-conversion wiring and the tests run at the time (game_rules 14/14, fluid 30/30).",
+      "log_ref": "archive path in entry_point"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.gamerules.registry",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/game_rules_saved_data.rs:1-45,190-192 (native envelope, typed values, sidecar path), rust_server/src/game_rule_data.rs (pinned defaults/types), rust_server/src/block_interaction.rs:6572-6746 (load/save/consumers)",
+      "rationale": "The written contract is to load typed native rules, defaults, serialization and dimension/global scope. The implementation decodes the native data/minecraft/game_rules.dat envelope with the pinned 59 rules, TAG_Byte/TAG_Int types and DataVersion 5023; seeds fresh worlds from the pinned defaults; preserves unknown rules verbatim; and loads/saves at the world-root scope matching the local vanilla 26.3 sample. Current-tree production tests cover all of these plus the runtime consumers and CB 40 wire sync. The archived audit receipt confirms the slice was already closed. The prior rationale was stale.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}
