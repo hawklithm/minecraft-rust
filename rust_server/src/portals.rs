@@ -53,10 +53,14 @@ fn is_frame(world: &BlockWorld, pos: Pos) -> bool {
     let Some(id) = world.block(pos) else { return false };
     let name = crate::worldgen::block_name(id);
     let path = name.strip_prefix("minecraft:").unwrap_or(&name);
-    // 原生 FRAME 谓词是 BlockTags.NETHER_PORTAL_FRAME；Rust 侧标签常量表
-    // 只列出标签存在，其具体条目在此用原版框架方块（obsidian）匹配。
-    // 26.3 原版该标签只包含 obsidian / crying_obsidian。
-    path == "obsidian" || path == "crying_obsidian"
+    // 原生 FRAME 谓词是 BlockTags.NETHER_PORTAL_FRAME。已核对
+    // server.jar!/META-INF/versions/26.3/server-26.3.jar 内
+    // data/minecraft/tags/block/nether_portal_frame.json：
+    // 26.3 原生标签恰好只有 "minecraft:obsidian" 一项，不含 crying_obsidian。
+    // 本仓库的 TagInventory/tags_data 只登记标签路径（857 个 TagKey 常量），
+    // 不携带标签成员数据，无法在运行时查询标签内容；因此此处按已核对的
+    // 原生 JSON 硬编码，保证 obsidian 接受、crying_obsidian 拒绝。
+    path == "obsidian"
 }
 
 fn is_empty(world: &BlockWorld, pos: Pos) -> bool {
@@ -197,12 +201,12 @@ mod tests {
     use super::*;
     use crate::worldgen::{AIR, STONE};
 
-    fn frame_world(axis: Axis) -> BlockWorld {
-        // 在 (0,64,0) 上方搭一个 4(宽)×5(高) 的黑曜石框：
+    fn frame_world_with(axis: Axis, frame_name: &str) -> BlockWorld {
+        // 在 (0,64,0) 上方搭一个 4(宽)×5(高) 的框架，用指定框架方块：
         // 两列立柱 + 顶/底横梁，内部全空气。
         let mut w = BlockWorld::new(77);
         w.get_or_generate(0, 0);
-        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        let frame = crate::worldgen::block_id(frame_name).unwrap();
         let right = right_dir(axis);
         let width = 4i32;
         let height = 5i32;
@@ -210,18 +214,18 @@ mod tests {
         // 底部横梁（在内部第一行下方）。
         for i in -1..=width {
             let p = step(origin, right, i);
-            w.set_block_raw((p.0, p.1 - 1, p.2), obsidian);
+            w.set_block_raw((p.0, p.1 - 1, p.2), frame);
         }
         // 左右立柱 + 顶梁。
         for h in 0..height {
             let l = step(origin, right, -1);
             let r = step(origin, right, width);
-            w.set_block_raw((l.0, origin.1 + h, l.2), obsidian);
-            w.set_block_raw((r.0, origin.1 + h, r.2), obsidian);
+            w.set_block_raw((l.0, origin.1 + h, l.2), frame);
+            w.set_block_raw((r.0, origin.1 + h, r.2), frame);
         }
         for i in -1..=width {
             let p = step(origin, right, i);
-            w.set_block_raw((p.0, origin.1 + height, p.2), obsidian);
+            w.set_block_raw((p.0, origin.1 + height, p.2), frame);
         }
         // 内部清空。
         for h in 0..height {
@@ -231,6 +235,10 @@ mod tests {
             }
         }
         w
+    }
+
+    fn frame_world(axis: Axis) -> BlockWorld {
+        frame_world_with(axis, "obsidian")
     }
 
     #[test]
@@ -277,5 +285,39 @@ mod tests {
         let p = step((8, 64 + 5, 8), right, 1);
         w.set_block_raw(p, STONE);
         assert!(find_empty_portal_shape(&w, (8, 64, 8), Axis::X).is_none());
+    }
+
+    /// 生产路径验证：打火石点火（BaseFireBlock#onPlace）通过
+    /// `BlockWorld::try_light_portal` → `find_empty_portal_shape` →
+    /// `create_portal_blocks`。26.3 原生 nether_portal_frame 标签只含 obsidian，
+    /// 所以 obsidian 框必须生成传送门，crying_obsidian 框必须不生成。
+    #[test]
+    fn frame_tag_predicate_matches_native_26_3_via_production_path() {
+        // obsidian: 原生标签成员 → try_light_portal 应填充内部 portal 方块。
+        let mut obsidian_world = frame_world_with(Axis::X, "obsidian");
+        let placed = obsidian_world.try_light_portal((8, 64, 8));
+        assert_eq!(
+            placed.len(),
+            20,
+            "obsidian frame (4x5 interior) must produce 20 portal blocks via try_light_portal"
+        );
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        for pos in &placed {
+            assert_eq!(obsidian_world.block(*pos), Some(portal));
+        }
+
+        // crying_obsidian: 不属于原生标签 → try_light_portal 不得生成传送门。
+        let mut crying_world = frame_world_with(Axis::X, "crying_obsidian");
+        let placed = crying_world.try_light_portal((8, 64, 8));
+        assert!(
+            placed.is_empty(),
+            "crying_obsidian must be rejected by the 26.3 nether_portal_frame predicate"
+        );
+        for h in 0..5i32 {
+            for i in 0..4i32 {
+                let p = step((8, 64 + h, 8), right_dir(Axis::X), i);
+                assert_ne!(crying_world.block(p), Some(portal));
+            }
+        }
     }
 }

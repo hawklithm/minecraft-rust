@@ -1,0 +1,44 @@
+{
+  "family": "world",
+  "slice": "portals-geometry-frame-tag",
+  "date": "2026-11-30",
+  "worktree_branch": "main (direct worktree, per task scope)",
+  "head": "b90ec2a995fc720eb27d32b3efba4eecfe28d70d",
+  "build": {
+    "cmd": "cargo check --manifest-path rust_server/Cargo.toml",
+    "result": "ok",
+    "notes": "Finished dev profile in 42.81s; 631 pre-existing warnings, no errors."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib portals -- --nocapture",
+      "action": "Run all portals unit tests, including frame_tag_predicate_matches_native_26_3_via_production_path which builds 4x5 frames and calls the production BlockWorld::try_light_portal path (used by flint-and-steel ignition).",
+      "observable_output": "5 passed; 0 failed. New test: obsidian frame yields 20 nether_portal blocks via try_light_portal; crying_obsidian frame yields 0 portal blocks and all 20 interior cells remain non-portal.",
+      "log_ref": "terminal: test portals::tests::frame_tag_predicate_matches_native_26_3_via_production_path ... ok; test result: ok. 5 passed; 0 failed"
+    },
+    {
+      "entry_point": "server.jar!/META-INF/versions/26.3/server-26.3.jar -> data/minecraft/tags/block/nether_portal_frame.json",
+      "action": "Read native 26.3 tag JSON from the pinned jar to establish authoritative frame membership.",
+      "observable_output": "Tag contains exactly {\"values\":[\"minecraft:obsidian\"]}; crying_obsidian is NOT a member.",
+      "log_ref": "PowerShell ZipFile extraction of inner jar entry; exact JSON quoted above"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.portals.geometry",
+      "previous_state": "PARTIAL",
+      "proposed_state": "PARTIAL",
+      "rust_evidence": "rust_server/src/portals.rs:52-64 (obsidian-only frame predicate with native-tag rationale), rust_server/src/portals.rs:204-238 (parametrized frame builder), rust_server/src/portals.rs:294-322 (production-path test via try_light_portal)",
+      "rationale": "Frame predicate now matches the pinned 26.3 nether_portal_frame tag exactly (obsidian only); the old code incorrectly accepted crying_obsidian. Verified through the production try_light_portal path. State remains PARTIAL because this slice only closes tag fidelity for the frame predicate; full server.portals / cross-dimensional travel is out of scope.",
+      "verification_ref": "verification[0]",
+      "blockers": [
+        "Tag registry (tags.rs/tags_data.rs) stores only tag-key paths, not membership values, so membership is hardcoded from the verified native JSON; a future data-driven tag loader would be needed for arbitrary datapack tags."
+      ]
+    }
+  ],
+  "summary": {
+    "implemented_added": 0,
+    "still_partial": 1,
+    "still_missing": 0
+  }
+}
