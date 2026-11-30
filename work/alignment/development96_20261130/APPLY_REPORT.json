@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 73,
-  "partial": 114,
+  "implemented": 74,
+  "partial": 113,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 28.85
+  "percent": 29.25
  },
  "applied": [
   {
-   "feature_id": "server.tick_control",
+   "feature_id": "client.command_execution_feedback",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_TICK_CONTROL_20261130.json"
+   "receipt": "CLIENT_COMMAND_FEEDBACK_20261130.json"
   }
  ],
  "skipped": []

@@ -608,8 +608,8 @@
     "net/minecraft/client/gui/screens/ChatScreen.class",
     "net/minecraft/client/gui/components/toasts/ToastManager.class"
    ],
-   "rust_evidence": "rust_client/src/renderer/window.rs:4806-4822; rust_client/src/game.rs:1775-1777; rust_client/src/chat.rs:104-107",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/renderer/window.rs:3984-3999 (shared submit/no-connection guard), :2484-2506 (test); rust_client/src/chat.rs:111-134 (CB_SYSTEM_CHAT decode); rust_client/src/renderer/hud.rs:1086-1103 (chat rendering)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -624,7 +624,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Commands are sent and server chat replies render, but parse errors, permission errors and no-connection handling are not explicit."
+   "implementation_rationale": "The written contract asks for command submission and display of server feedback plus parse, permission and no-connection handling. The shared submit path produces a local error with no queued packet when disconnected; the real socket probe proves list, unknown-command and permission feedback are decoded and displayed from CB_SYSTEM_CHAT, with malformed input tolerated. This closes the entry; the earlier concern about send_command_feedback gamerule parity belongs to server-side command visibility, not this client feedback contract.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_COMMAND_FEEDBACK_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.connection_and_disconnect_errors",

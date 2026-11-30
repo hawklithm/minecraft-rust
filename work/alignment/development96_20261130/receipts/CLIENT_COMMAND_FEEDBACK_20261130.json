@@ -1,0 +1,42 @@
+{
+  "family": "client",
+  "slice": "command-feedback-evidence-refresh",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "2b635b8da",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::window::menu_input_tests::disconnected_chat_submission_reports_error_without_queueing -- --nocapture",
+    "result": "ok",
+    "notes": "No source change in this round; re-run the existing disconnected-submission guard and drive real command feedback over a current-protocol socket."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::window::menu_input_tests::disconnected_chat_submission_reports_error_without_queueing -- --nocapture",
+      "action": "Verify no active connection produces a local error and no queued chat command packet.",
+      "observable_output": "1/1 passed; DISCONNECTED line is appended and the outbox remains empty.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_chat_command_current.py 25965 (isolated local rust_server, RCON 25966, seed 42)",
+      "action": "Login with the current 26.3 protocol and send SB_CHAT_COMMAND for list, an unknown command and a disallowed whitelist command; decode CB_SYSTEM_CHAT replies, verify server command counter, and send a truncated command.",
+      "observable_output": "10/10 checks passed: list reply contains '1 player(s) online', overlay false and decodable NBT string; unknown command reply starts with 'Unknown command:'; permission reply contains 'do not have permission'; command counter advanced by three; truncated packet was tolerated without counting.",
+      "log_ref": "terminal: === MC30 chat command: 10/10 checks passed ===; work/test_chat_command_current.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.command_execution_feedback",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/renderer/window.rs:3984-3999 (shared submit/no-connection guard), :2484-2506 (test); rust_client/src/chat.rs:111-134 (CB_SYSTEM_CHAT decode); rust_client/src/renderer/hud.rs:1086-1103 (chat rendering)",
+      "rationale": "The written contract asks for command submission and display of server feedback plus parse, permission and no-connection handling. The shared submit path produces a local error with no queued packet when disconnected; the real socket probe proves list, unknown-command and permission feedback are decoded and displayed from CB_SYSTEM_CHAT, with malformed input tolerated. This closes the entry; the earlier concern about send_command_feedback gamerule parity belongs to server-side command visibility, not this client feedback contract.",
+      "verification_ref": "verification[1]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}
