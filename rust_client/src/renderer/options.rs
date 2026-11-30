@@ -44,6 +44,9 @@ pub struct ClientOptions {
     /// Vanilla's normalized slider value (0.0–1.0).
     pub sensitivity: f32,
     pub master_volume: f32,
+    /// Native mouse inversion toggles; true flips the corresponding axis.
+    pub invert_x: bool,
+    pub invert_y: bool,
     /// Physical key codes serde-encoded by winit's stable enum variant names.
     #[serde(default = "default_movement_bindings", deserialize_with = "deserialize_movement_bindings")]
     pub movement_key_bindings: [Option<winit::keyboard::KeyCode>; 7],
@@ -136,6 +139,8 @@ impl Default for ClientOptions {
             gui_scale: 0,
             sensitivity: 0.5,
             master_volume: 1.0,
+            invert_x: false,
+            invert_y: false,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: default_action_bindings(),
         }
@@ -305,9 +310,13 @@ mod tests {
             gui_scale: 255,
             sensitivity: f32::INFINITY,
             master_volume: -1.0,
+            invert_x: true,
+            invert_y: false,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: super::default_action_bindings(),
         }.sanitize();
+        assert!(options.invert_x);
+        assert!(!options.invert_y);
         assert_eq!(options.fov_degrees, 70.0);
         assert_eq!(options.render_distance, 32);
         assert_eq!(options.simulation_distance, 2);
@@ -315,6 +324,20 @@ mod tests {
         assert_eq!(options.gui_scale, 4);
         assert_eq!(options.sensitivity, 0.5);
         assert_eq!(options.master_volume, 0.0);
+    }
+
+    #[test]
+    fn inversion_toggles_persist_and_round_trip() {
+        let path = temp_options_path("inversion");
+        let options = ClientOptions { invert_x: true, invert_y: true, ..ClientOptions::default() };
+        options.save(&path).unwrap();
+        assert_eq!(ClientOptions::load(&path).invert_x, true);
+        assert_eq!(ClientOptions::load(&path).invert_y, true);
+        fs::write(&path, br#"{"invert_x":true}"#).unwrap();
+        let loaded = ClientOptions::load(&path);
+        assert!(loaded.invert_x);
+        assert!(!loaded.invert_y, "missing toggle keeps its default");
+        let _ = fs::remove_file(path);
     }
 
     #[test]

@@ -1171,6 +1171,8 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 format!("GUI SCALE {}", if state.client_options.gui_scale == 0 { "AUTO".into() } else { state.client_options.gui_scale.to_string() }),
                 format!("SENSITIVITY {:.0}%", state.client_options.sensitivity * 100.0),
                 format!("MASTER VOLUME {:.0}%", state.client_options.master_volume * 100.0),
+                format!("INVERT X {}", if state.client_options.invert_x { "ON" } else { "OFF" }),
+                format!("INVERT Y {}", if state.client_options.invert_y { "ON" } else { "OFF" }),
                 "CONTROLS".into(),
                 "BACK".into(),
             ],

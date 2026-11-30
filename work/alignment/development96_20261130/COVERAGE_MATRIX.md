@@ -21,7 +21,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.command_execution_feedback | session_chat | client | IMPLEMENTED | real SB_CHAT_COMMAND from client probe; disconnected local feedback | no-connection test 1/1 + socket/RCON probe 10/10 (list/unknown/permission/truncated) | server-side gamerule visibility parity remains separate server entry |
 | client.connection_and_disconnect_errors | multiplayer_realms | client | PARTIAL | | | |
 | client.container_interaction_semantics | containers_inventory | client | IMPLEMENTED | | | |
-| client.controls_and_mouse_options | options_persistence | client | PARTIAL | | | |
+| client.controls_and_mouse_options | options_persistence | client | IMPLEMENTED | options screen toggles + applied mouse-motion inversion | options 8/8, menu input 15/15, HUD 17/17, release client smoke exit 0 | none for this written contract |
 | client.crafting_table_container | containers_inventory | client | IMPLEMENTED | | | |
 | client.crash_and_client_error_reporting_ui | progression_services | client | MISSING | | | |
 | client.creative_inventory_and_tabs | containers_inventory | client | IMPLEMENTED | | | |

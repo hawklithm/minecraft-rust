@@ -86,7 +86,7 @@ pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;
     let row_y = height as f32 / 2.0 - if matches!(page, 1 | 3) { 146.0 } else { 76.0 };
-    let count = match page { 1 => 9, 3 => 10, 2 => 3, _ => 5 };
+    let count = match page { 1 => 11, 3 => 10, 2 => 3, _ => 5 };
     let controls_rows = 6;
     let controls_count = 7 + super::options::ACTION_BINDING_COUNT;
     let max_controls_page = controls_count.saturating_sub(1) / 6;

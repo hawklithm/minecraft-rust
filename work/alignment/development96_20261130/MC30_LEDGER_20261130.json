@@ -795,8 +795,8 @@
     "net/minecraft/client/gui/screens/options/OptionsScreen.class",
     "net/minecraft/client/OptionInstance.class"
    ],
-   "rust_evidence": "renderer/options.rs:35-52, renderer/options.rs:229-232, renderer/window.rs:5388-5392",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/renderer/options.rs:48-51, :139-142, :328-344 (inversion persistence); rust_client/src/renderer/window.rs:1368-1372 (toggle handling), :2456-2484 (motion application test), :4496-4503 (production motion path); rust_client/src/renderer/hud.rs:1173-1175 (visible toggles); rust_client/src/renderer/screens.rs:89 (widget row count)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -808,7 +808,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Sensitivity and configurable key/mouse bindings are applied, saved and auto-persisted, but there is no inversion or other mouse-behavior preference."
+   "implementation_rationale": "The written contract covers sensitivity, inversion, mouse behavior and control preferences with changes applied and saved. Sensitivity and bindings were already present; this slice adds invert_x/invert_y to the persisted option model, exposes them as visible option rows, applies them to every real mouse-motion event through the shared production path, and persists them through the existing save/load mechanism. Targeted tests and a release window smoke verify the complete contract.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_CONTROLS_MOUSE_OPTIONS_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.crafting_table_container",

@@ -1368,6 +1368,8 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
         4 => hud.client_options.gui_scale = (hud.client_options.gui_scale as i32 + steps).clamp(0, 4) as u8,
         5 => hud.client_options.sensitivity = (hud.client_options.sensitivity + steps as f32 * 0.05).clamp(0.0, 1.0),
         6 => hud.client_options.master_volume = (hud.client_options.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0),
+        7 => hud.client_options.invert_x = steps > 0,
+        8 => hud.client_options.invert_y = steps > 0,
         _ => {}
     }
 }
@@ -2444,10 +2446,41 @@ mod chat_pointer_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, AttackEdge};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_mouse_motion, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, AttackEdge};
     use crate::renderer::hud::HudState;
-    use crate::game::InputState;
+    use crate::renderer::options::ClientOptions;
+    use crate::game::{GameSession, InputState};
     use winit::keyboard::{KeyCode, PhysicalKey};
+
+    #[test]
+    fn mouse_inversion_toggles_change_applied_motion_and_are_persisted() {
+        let mut session = GameSession::new(
+            crate::world::World::new(),
+            crate::physics::Vec3::new(8.5, 64.0, 8.5),
+        );
+        let mut options = ClientOptions::default();
+        apply_mouse_motion(&mut session, 2.0, -4.0, &options);
+        assert_eq!((session.input.mouse_dx, session.input.mouse_dy), (2.0, -4.0));
+
+        options.invert_x = true;
+        apply_mouse_motion(&mut session, 1.0, 1.0, &options);
+        assert_eq!((session.input.mouse_dx, session.input.mouse_dy), (1.0, -3.0));
+
+        options.invert_y = true;
+        apply_mouse_motion(&mut session, 1.0, 1.0, &options);
+        assert_eq!((session.input.mouse_dx, session.input.mouse_dy), (0.0, -4.0));
+
+        let mut hud = HudState::default();
+        hud.menu_page = 1;
+        hud.menu_index = 7;
+        adjust_option(&mut hud, 1);
+        assert!(hud.client_options.invert_x);
+        hud.menu_index = 8;
+        adjust_option(&mut hud, 1);
+        assert!(hud.client_options.invert_y);
+        adjust_option(&mut hud, -1);
+        assert!(!hud.client_options.invert_y);
+    }
 
     #[test]
     fn main_menu_navigation_opens_pages_and_resumes() {
@@ -4459,6 +4492,14 @@ impl PlayApp {
     }
 }
 
+/// Apply one raw physical mouse motion under the saved inversion toggles.
+fn apply_mouse_motion(session: &mut GameSession, dx: f64, dy: f64, options: &ClientOptions) {
+    let dx = if options.invert_x { -dx } else { dx };
+    let dy = if options.invert_y { -dy } else { dy };
+    session.input.mouse_dx += dx;
+    session.input.mouse_dy += dy;
+}
+
 impl ApplicationHandler for PlayApp {
     fn resumed(&mut self, elwt: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
@@ -5443,8 +5484,7 @@ impl ApplicationHandler for PlayApp {
             let pending_before = (self.session.input.mouse_dx, self.session.input.mouse_dy);
             let accepted = self.mouse_grabbed;
             if accepted {
-                self.session.input.mouse_dx += dx;
-                self.session.input.mouse_dy += dy;
+                apply_mouse_motion(&mut self.session, dx, dy, &self.options);
             }
             trace_input(self.input_trace, "device_mouse_motion", self.mouse_grabbed, self.input_focused,
                 self.session.yaw, self.session.pitch,
