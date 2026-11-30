@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "source_head": "4c19a9a59cc1ab7136a0fcaab816688cc9adf07f",
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "scope": "next_movement_gates_and_player_teleport",
+  "status": "IMPLEMENTATION_TESTED_CPU_ONLY",
+  "current": {
+    "game_entered": "connection.rs sets this true after initial spawn packet/state push; it means game phase entered, not SB_PLAYER_LOADED",
+    "player_loaded": "SB_PLAYER_LOADED currently only increments session_counters.player_loaded; no client_loaded boolean/gate",
+    "movement": "move_player_* dispatch is gated by game_entered only; no per-client-tick received-position guard or client-tick reset",
+    "initial_teleport": "connection-local teleport_id starts 0, initial placement sends CB_PLAYER_POSITION with id 1 and stores pending_teleport=id; no expected target or sent tick retained",
+    "ack": "SB_ACCEPT_TELEPORTATION parses [varint id][f64 x/y/z][f32 yaw/pitch] and exact payload length; matching pending id clears it and writes client ack pose directly to BlockWorld; mismatched ack only affects diagnostic counters; no invalid-value check on matching ack",
+    "resend": "no pending-position timer or resend path exists",
+    "player_pose": "initial placement seeds SimPlayer and BlockWorld at spawn; respawn sends CB_PLAYER_POSITION and stores only the new pending ID (it does not reseed SimPlayer or retain expected target); no general per-player teleport API updates both states",
+    "consumable_path": "SB_USE_ITEM calls BlockWorld.start_using_item; completed consumable effects execute inside BlockWorld complete_consumable_use/apply_consumable_effects, while only connection owns GameConnection and send_effects has no teleport-session parameter"
+  },
+  "native": {
+    "movement_order": [
+      "containsInvalidValues first: xyz NaN or non-finite rotations disconnect; xyz Infinity remains for later clamp",
+      "if packet has position and receivedPositionThisTick is already true, disconnect; otherwise mark it before wonGame/client-loaded checks",
+      "wonGame returns; tickCount==0 resets baseline",
+      "hasClientLoaded gate returns before teleport wait handling",
+      "while awaitingPositionFromClient exists, updateAwaitingTeleport returns true and suppresses normal move admission; move packet only snaps rotation",
+      "then normal position handler clamps coords, wraps angles, and performs passenger/movement collision/speed checks"
+    ],
+    "client_loaded": [
+      "handleAcceptPlayerLoad(SB_PLAYER_LOADED) calls markClientLoaded, setting clientLoadedTimeoutTimer=0",
+      "hasClientLoaded is false when waitingForRespawn or timeout timer >0",
+      "timer decrements each server tick; death marks waitingForRespawn; respawn restarts a 60-tick timer until player_loaded"
+    ],
+    "teleport_send": [
+      "teleport() updates awaitingTeleportTime to tickCount",
+      "increments per-connection awaitingTeleport id; when current id is Integer.MAX_VALUE, next id becomes 0",
+      "applies teleportSetPosition before sending, then stores resolved authoritative awaitingPositionFromClient",
+      "sends ClientboundPlayerPositionPacket with latest id/target/relative flags; a newer teleport supersedes old pending state"
+    ],
+    "teleport_ack": [
+      "only current awaitingTeleport id matches; stale IDs do nothing",
+      "if matching id but awaitingPositionFromClient is null, Native disconnects invalid_player_movement",
+      "if target exists, ack xyz/rot are checked with containsInvalidValues; invalid disconnects",
+      "matching valid ack snaps entity to saved authoritative target using current server rotation, updates lastGood xyz, marks changed dimension, clears awaiting target, then routes ack-reported xyz/rot through handlePlayerPositionChange with collision=false"
+    ],
+    "teleport_resend": [
+      "updateAwaitingTeleport is called from move-player and move-vehicle after hasClientLoaded",
+      "when no awaiting target, refreshes awaitingTeleportTime and returns false",
+      "when awaiting target and tickCount-awaitingTeleportTime <=20, returns true and suppresses movement",
+      "when difference >20, refreshes time and resends saved awaiting position with current server rotation via teleport(), allocating a fresh latest id, and returns true"
+    ],
+    "random_teleport": [
+      "TeleportRandomlyConsumeEffect.apply attempts up to 16 candidates; x/z use (random-0.5)*diameter; y is clamped to dimension logical-height range",
+      "LivingEntity.randomTeleport clamps to world border and requires loaded chunks/support block, no collision/liquid, not forbidden tags, and canRandomlyTeleportTo",
+      "on success it calls ServerPlayer.teleportTo; ServerPlayer.teleportTo delegates to connection.teleport with Relative.DELTA plus Relative.ROTATION, preserving velocity and look while moving to absolute candidate",
+      "success also emits TELEPORT game event, sound, optional directional particles, resets fall distance and impulse context"
+    ]
+  },
+  "sources": {
+    "decoder": "server-26.3.jar net.minecraft.network.PacketDecoder.decode",
+    "listener": "player_travel_native/ServerGamePacketListenerImpl.javap.txt methods handleMovePlayer, handleAcceptTeleportPacket, handleAcceptPlayerLoad, hasClientLoaded, tickClientLoadTimeout, markClientLoaded, markClientUnloadedAfterDeath, restartClientLoadTimerAfterRespawn, teleport",
+    "resend": "player_travel_native/updateAwaitingTeleport.javap.txt",
+    "random_effect": "server-26.3.jar TeleportRandomlyConsumeEffect, LivingEntity.randomTeleport/checkPositionAndTeleport, ServerPlayer.teleportTo",
+    "project": "rust_server/src/connection.rs and rust_server/src/session.rs"
+  },
+  "proposed_api": {
+    "world_command": "A typed per-player teleport intent (target position, target/current rotation policy, Relative flags, cause) is created while applying the consumable but is not serialized or broadcast by BlockWorld.",
+    "mailbox": "Store/take intent keyed by player_key, or return it to the caller; only that player connection consumes it after releasing world lock. Do not enqueue a generic clientbound packet that lacks access to that connection session.",
+    "connection_method": "One connection-owned begin_player_teleport(conn, ServerState, player_key, ConnectionTeleportState, target, relative_flags) allocates Native ID, updates authoritative pending target and sent tick, updates world/SimPlayer baseline and relevant view state, then sends CB_PLAYER_POSITION.",
+    "state": "Replace loose teleport_id/pending_teleport with a per-connection session: tick_count, client_loaded/waiting_respawn gate, received_position_this_tick, current Native int teleport id, awaiting target pose, awaiting send tick.",
+    "ack_rules": "Validate exact six-field packet; stale ID is a no-op; matching ID validates coordinates/rotation, anchors last-good to saved server target, clears await state, then passes ack-reported pose through shared movement solver. Never set player pose directly from ack as the acceptance rule.",
+    "retry": "On move/vehicle packet after load gate: if awaiting, suppress movement; after >20 server ticks resend saved target using latest server rotation and fresh ID. A newer authoritative request replaces older pending target/id.",
+    "player_loaded_gate": "SB_PLAYER_LOADED marks loaded; respawn sets waitingForRespawn and starts a 60-server-tick timeout until another SB_PLAYER_LOADED. Keep this separate from game_entered.",
+    "random_effect": "On successful candidate search, enqueue only a typed teleport intent. Connection translates it to an absolute target packet with Relative.DELTA|Relative.ROTATION, retains target/ID, and owns ack/resend. Preserve randomTeleport candidate checks and success side effects in their owning effect/world path.",
+    "acceptance_tests": [
+      "move before loaded does not mutate pose; SB_PLAYER_LOADED opens gate",
+      "duplicate position-bearing movement before SB_CLIENT_TICK_END disconnects; client-tick-end clears guard",
+      "pending teleport suppresses movement until matching ack",
+      "stale ack does not clear latest request; matching invalid values disconnect",
+      "matching ack restores saved target baseline before movement admission",
+      "after >20 ticks pending teleport resends with new id and same target",
+      "newer teleport replaces prior ID/target; stale ack cannot overwrite pose",
+      "TeleportRandomly success emits one per-player intent which produces CB_PLAYER_POSITION and a matching consumed ack"
+    ]
+  },
+  "implementation_state": {
+    "files": [
+      "rust_server/src/connection.rs",
+      "rust_server/src/session.rs"
+    ],
+    "completed_wip": [
+      "Native 60-tick load timeout and explicit player_loaded gate separated from game_entered; respawn restarts timer",
+      "one position-bearing move per client tick; empty client_tick_end resets flag and unit packets reject non-empty bodies",
+      "single connection-owned latest teleport id/absolute target lifecycle shared by initial placement and respawn; stale ack ignored; matching invalid and duplicate latest-id ack disconnect; >20 tick movement-triggered resend uses new id/current server rotation",
+      "pending teleport suppresses position while applying wrapped incoming movement rotation; matching ack anchors saved target and preserves current server rotation",
+      "active effects replay on re-entry and are added to mob/player entity pairing snapshots"
+    ],
+    "native_flags": "Verified Native Relative enum bit assignments and PositionMoveRotation.calculateAbsolute; for future TeleportRandomly Relative.DELTA|ROTATION is enum bits 5..8 plus 3..4 = 0x1f8, packet position remains absolute, packet delta/angles zero.",
+    "random_effect": "No unused intent mailbox/consumer retained without a producer; TeleportRandomly candidate/effect producer and connection integration remain MISSING.",
+    "current_test": "session::tests: 16 passed, 0 failed, 0 ignored; exact command/source hashes/executable identity in movement_session_test_receipt.json",
+    "solver": "Full handlePlayerPositionChange collision/speed/last-good admission and ack-reported pose route remain PARTIAL; matching ack anchors saved target and preserves current server rotation.",
+    "current_test_warning": "Core active effect source was extended after this compile; latest World changes require a separate compile/test checkpoint."
+  }
+}

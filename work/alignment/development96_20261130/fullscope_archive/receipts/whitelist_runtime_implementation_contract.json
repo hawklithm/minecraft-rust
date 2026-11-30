@@ -1,0 +1,30 @@
+{
+  "phase": "A_FUNCTION_IMPLEMENTATION",
+  "target": "Java26.3/protocol777 pinned local jar",
+  "scope": "Real whitelist on/off/list/reload through management surfaces and existing SB_CHAT_COMMAND. Root verified player command dispatcher reaches run_command directly; require Native admin level for new whitelist execution.",
+  "native_requirements": [
+    "Verify exact Native DedicatedServer.setUsingWhitelist property persistence; consume mutable shared state in pre-login and final admission.",
+    "on/reload kick only when enforce-whitelist && usingWhitelist; Native operator exemption and literal membership must be resolved from fixed methods, not guessed.",
+    "Use existing AdmissionRegistry token-owned disconnect/save/leave lifecycle, including old-token protection.",
+    "Reload same local whitelist.json with Native load/error behavior. Do not overwrite user lists on reload.",
+    "Use translatable Native feedback where existing command output supports it, exact command errors; report surface limitations.",
+    "Root verified DedicatedServer override setUsingWhitelist uses settings.update; base MinecraftServer setter alone is insufficient. Persist actual property file.",
+    "Root verified SB_CHAT_COMMAND calls run_command. Parse actual ops.json level; whitelist requires native administrator level, independently of capacity bypass and operator whitelist exemption.",
+    "Reject extra command tokens without mutating whitelist state, as Native Brigadier literal leaf execution requires complete parse."
+  ],
+  "ownership": {
+    "movement_admission": [
+      "rust_server/src/server_access.rs",
+      "rust_server/src/server.rs",
+      "rust_server/src/session.rs: narrow token-owned disconnect API",
+      "rust_server/src/connection.rs: run_command whitelist dispatch + corresponding isolated fixture field adaptation only"
+    ],
+    "root": [
+      "staging/commits/catalogue/acceptance"
+    ],
+    "others": "No shared-source modifications before Root agreement.",
+    "connection.rs": "run_command whitelist branch, whitelist SB_CHAT_COMMAND permission gate, existing take_kick reason consumer, focused isolated constructor updates/tests"
+  },
+  "verification": "Meaningful focused CPU checks: off allows previously denied UUID; on denies; reload updates actual snapshot; enforce condition kicks only matching active tokens via real cleanup path; malformed list/reload failure matches verified Native behavior. No GUI/no broad suite. Single coordinated warm server compile after source freeze.",
+  "git": "Root stages/commits source only; no push/docs/logs/media/worlds/backups."
+}

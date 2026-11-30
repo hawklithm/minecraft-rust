@@ -1,0 +1,107 @@
+{
+  "slice": "potion_contents_consume_listener",
+  "status": "verified_partial_parent_feature",
+  "native_target": {
+    "minecraft": "26.3",
+    "server_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+    "evidence": {
+      "file": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_consume_native_javap.txt",
+      "sha256": "344DFE97ECDFD4FE5EF73B1DEFBF87A150AB379DEC914F9B28F2F24909FBF31F"
+    },
+    "auxiliary_evidence": [
+      {
+        "sha256": "4DF817DE88B7B74B7AD34F3B953BED30272722C988B6A4341005DFAB9C98DE48",
+        "file": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_registry_native_javap.txt"
+      },
+      {
+        "sha256": "CEE819E20650083EA434DF9C00BF13096C163F732D828F34A05AF3B5FA56A1B3",
+        "file": "F:/Temp/mcx_java26_3_fullscope_20261129/data_components_potion_scale_javap.txt"
+      },
+      {
+        "sha256": "051C06F5FB191C176377AB1A7DF2E602EC265ACCD9046EF235B6E0D889B228C8",
+        "file": "F:/Temp/mcx_java26_3_fullscope_20261129/native_Mth_floor_float_javap.txt"
+      },
+      {
+        "file": "F:/Temp/mcx_java26_3_fullscope_20261129/native_ExtraCodecs_NbtOps_float_review.txt",
+        "sha256": "9425AE0025E20E01ECF6847C95203CAFACB5CCF5B4DD9ED819286C4B3CE29154"
+      }
+    ]
+  },
+  "native_contract": {
+    "caller_order": [
+      "Consumable listener PotionContents",
+      "base potion effects",
+      "custom effects in component order",
+      "generic on_consume_effects",
+      "ItemStack.consume",
+      "use remainder and cooldown"
+    ],
+    "duration_scale": "POTION_DURATION_SCALE uses persistent ExtraCodecs NON_NEGATIVE_FLOAT (Float.compareTo range [0.0f, Float.MAX_VALUE], rejecting -0.0, NaN, and infinities) and raw network FLOAT. Codec.FLOAT persistent decoding uses NbtOps Number.floatValue for Byte/Short/Int/Long/Float/Double. MobEffectInstance scales only visible duration; -1 and 0 unchanged; otherwise max(1, Mth.floor((float)(duration * scale))). Nested hidden durations are copied unscaled.",
+    "effect_dispatch": "Instantaneous effects apply immediately with source=player,cause=player,target=player; ordinary effects enter active-effect runtime. Potion custom name/color do not affect application.",
+    "unknown_potion_id": "RegistryContext currently maps only built-in potion IDs; unknown raw IDs contribute no base effects, while explicit custom effects are still processed."
+  },
+  "real_callers": {
+    "use_start": "BlockWorld::start_using_item",
+    "completion": "BlockWorld::complete_consumable_use",
+    "existing_generic_listener": "BlockWorld::apply_consumable_effects",
+    "ordinary_effect_runtime": "BlockWorld::apply_player_effect -> player_active_effects -> publish_effect_change",
+    "damage_pipeline": "BlockWorld::hurt_player",
+    "food_pipeline": "food::eat"
+  },
+  "files_owned_for_slice": [
+    "component_core/src/lib.rs",
+    "component_core/src/checked_output.rs",
+    "component_core/src/persistent.rs",
+    "component_core/src/value_hash.rs",
+    "component_core/src/item_prototypes.bin",
+    "component_core/src/item_prototypes_data.rs",
+    "work/gen_component_prototypes.py",
+    "rust_server/src/mob_effects.rs",
+    "rust_server/src/potion_effects_data.rs",
+    "rust_server/src/block_interaction.rs"
+  ],
+  "validation": "Core focused id54 and final FOOD checked-output tests passed; shared server compile/listener and reused potion filters passed; checked-login filter passed 2/2; final client component_prototype_oracle filter passed 2/2 after the FOOD size correction. No GUI/full suite. The parent consumable implementation remains PARTIAL.",
+  "lifecycle_boundaries": {
+    "ordinary_effects": "All registry-valid ordinary potion effects route through the existing ActiveEffects path; only effects with existing gameplay consumers have gameplay impact.",
+    "fatal_instant_harm": "hurt_player clears effects on death, but the current model does not reproduce Native death inventory drops or item-stack aliasing. The use-completion test uses nonfatal harm and does not claim fatal-consumption parity.",
+    "player_consumer_only": "The current server consume-use path represents players only; thrown splash/lingering potion delivery and mob drinking are outside this slice.",
+    "implemented_player_instant": [
+      "instant_health",
+      "instant_damage",
+      "saturation"
+    ]
+  },
+  "native_sources": {
+    "tracked_exporter": {
+      "file": "D:/workspace/re_minecraft/work/PrototypeFixturePotionScale.java",
+      "sha256": "85C3CDC00152DB3EC84E7A6F1B7EE57C4CAB9E4D7BBA5C376B6B523274951F6E"
+    },
+    "exporter_class_sha256": "BC81590D7142C4BA5A7CCC4905B02EAA5DD55C53415AA970F4944AAD6E59D0AC",
+    "selected_components": 16,
+    "normalization_case_count": 224,
+    "item_fixture": {
+      "file": "F:/Temp/mcx_java26_3_fullscope_20261129/native_item_prototypes_potion_scale_food_26_3.json",
+      "sha256": "27051BD3B6F3A0C54EBFD91B6088BFC088245554AD76C5439F13243E2D0BF57C"
+    },
+    "item_count": 1658,
+    "normalization_fixture": {
+      "file": "F:/Temp/mcx_java26_3_fullscope_20261129/native_item_prototypes_potion_scale_food_26_3.json.normalization.json",
+      "sha256": "E8060A51846A8007741E0CB33C32FF281531DAD41AB00DD38A937FF9F2DD6F45"
+    }
+  },
+  "checked_source_hashes": {
+    "item_prototypes_bin": "0D891C27503D291C35BF2AB593D8060E6EE97FBB2EC3FFB7CF6DBCFA10408001",
+    "normalization_fixture": "E8060A51846A8007741E0CB33C32FF281531DAD41AB00DD38A937FF9F2DD6F45",
+    "mob_effects": "E6FF582B440EAC37B254551114502E75636DCEB8B2559374C4FA8AB093A3A30A",
+    "item_prototypes_data": "A31D60683A530B5FEE880A4C4C457B45FC796F79144CA5FB39D003A9D6CEE5D8",
+    "java_fixture_exporter": "85C3CDC00152DB3EC84E7A6F1B7EE57C4CAB9E4D7BBA5C376B6B523274951F6E",
+    "modeled_fixture": "27051BD3B6F3A0C54EBFD91B6088BFC088245554AD76C5439F13243E2D0BF57C",
+    "component_prototype_oracle": "AC11CE9F10C0A0D2B46849F8140313CD04A3BC77A0F5F0F5BC7B031079DCD3CD",
+    "component_core_value_hash": "AD642289110F450E5C90B2CB308B2B75ED4C341632B42607DBD3D921854A0C39",
+    "component_core_persistent": "7B8978FB576D74E1906AADD86B302B49756DA61C59636CDA99ACD4EAEABBCA78",
+    "component_core_lib": "EC3915E0D6AB566F74B9400802430A445788B8569A7CB8DE5CA4A865635C4B01",
+    "block_interaction": "02E698053C2E98F936F4F1ABF442945499AE371570B3A0EB06087884632B8989",
+    "component_core_checked_output": "37F82DF7A433060965B136320BF0ACE5BB2E6AF46C0520C9295B58C2F47656F0",
+    "potion_effects_data": "912FD794F3D1C583DE64D9260BB24AC1488A0C5C055A218C35A4FE7DE9F9339E"
+  }
+}

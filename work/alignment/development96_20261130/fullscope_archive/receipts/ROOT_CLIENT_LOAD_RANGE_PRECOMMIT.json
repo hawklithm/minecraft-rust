@@ -1,0 +1,25 @@
+{
+  "receipt": "level_load_lifecycle_test_receipt.json",
+  "verified_passed": 20,
+  "additional_test": {
+    "path": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\ROOT_apply_mouse_changed_function.log",
+    "sha256": "10778f600a53460449aec29243045f6b45f0c02f013e8e950c792d21ccd08237",
+    "passed": 1
+  },
+  "source_sha256": {
+    "rust_client\\Cargo.lock": "e4537260e0ede20520ea345353ef5893ba76de5ff8d9b4f999baab1480dd6422",
+    "rust_client\\Cargo.toml": "9bf1bf9375289d9a15626a6afc980248c5c4bb8982319cacfe56126771985777",
+    "rust_client\\src\\lib.rs": "2a1941ccffa1f6019331a6a8105ef2d1ee9642b6374872ef5f2bb3f760877b15",
+    "rust_client\\src\\client.rs": "02f355df08de34346b3e444ca871d74cb60a80ceac32119d190ba3ad3fee5c79",
+    "rust_client\\src\\level_loading.rs": "654baaeb5d7462ae14c7646969365d25b661e8e295420b6f1bc994ca5e83eed9",
+    "rust_client\\src\\renderer\\frame.rs": "cb05313abe618bbcc4424713801dbb3d0a449139f7572f6f103857b139a01743",
+    "rust_client\\src\\renderer\\window.rs": "3bc8e1678121030b7cca24e0146e30a4010bfc05152f607f9a5cbbccc32bd23d",
+    "rust_client\\src\\world.rs": "415ceec6b79e00363f3bc0c0502dd449be73af934d272efe77aea24737af33f7",
+    "rust_client\\src\\game.rs": "bac37f6b835609a4113eadd18aba952e58d9ff097dc3a7541ce476bcffe85cd5"
+  },
+  "executable": {
+    "path": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe",
+    "sha256": "cccbe8936f6f7a36cc86701c56585883beb9543cab0a5ebca0e85056710b3126"
+  },
+  "not_gui_acceptance": true
+}

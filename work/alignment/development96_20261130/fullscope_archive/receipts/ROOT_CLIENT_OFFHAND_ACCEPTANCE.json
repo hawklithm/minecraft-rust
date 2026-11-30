@@ -1,0 +1,18 @@
+{
+  "accepted_commit": "29f6fdc2d445e66377a26cc0d030c16cd7b1ca3a",
+  "feature": "Configurable Native gameplay offhand exchange",
+  "root_review": [
+    "19th binding preserves old array indices and saved custom mappings",
+    "Actual keyboard/mouse production routing uses gameplay-only context",
+    "Packet action7 ZERO DOWN sequence0 without local inventory mutation",
+    "Spectator consumes input without send",
+    "Root independently checked raw log/executable/source hashes and 10 nonzero passes"
+  ],
+  "receipt": "offhand_client_test_receipt.json",
+  "basic_cpu_passed": 10,
+  "gui_acceptance": "deferred until development threshold",
+  "remaining": [
+    "Inventory/container-context F slot swapping",
+    "Complete full-scope implementation and authenticated GUI acceptance"
+  ]
+}

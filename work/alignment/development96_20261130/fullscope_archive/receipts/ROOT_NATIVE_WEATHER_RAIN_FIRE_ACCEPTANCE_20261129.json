@@ -1,0 +1,30 @@
+{
+  "slice": "rain extinguishes burning mobs",
+  "commit": "d8d597d2c",
+  "date": "2026-11-29",
+  "native_reference": {
+    "Entity.java": "move() L1028-1042: isInRain() -> clearFire() before the remainingFireTicks decrement; isInRain() L1630-1632 checks the feet and bounding-box max-Y columns",
+    "Level.java": "isRaining L752-754 uses rain level > 0.2; isRainingAt L756-772 requires rain, canSeeSky and no higher MOTION_BLOCKING block"
+  },
+  "gap_before_slice": "Weather state/packets were live but no world gameplay consumer used isRaining(); mob fire continued through rain despite mob_ai.rs documenting the vanilla 'not in water/rain' behavior.",
+  "changes": [
+    "BlockWorld::is_raining_at implements Level#isRainingAt using the smoothed rain level, sky-light==15 as canSeeSky, and surface_height as the motion-blocking cap.",
+    "MobAi::tick clears fire_ticks for burning mobs whose feet or head column is in rain before the per-tick fire damage decrement."
+  ],
+  "checks": [
+    {"filter": "rain_clear_fire", "passed": 1, "failed": 0},
+    {"filter": "mob_ai", "passed": 29, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "daylight", "passed": 3, "failed": 0},
+    {"filter": "connection::", "passed": 54, "failed": 0},
+    {"filter": "fluid", "passed": 30, "failed": 0},
+    {"filter": "crop", "passed": 5, "failed": 0}
+  ],
+  "client_exe_sha256": "95D5DDF001BF9BA438E650F7F0684C81E3C550FFE20BAC4518444A1FBB091AA4",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/WEATHER_RAIN_FIRE_VERIFY_20261129.log",
+  "limits": [
+    "Biome precipitation is not differentiated: every sky-exposed column counts as rain-capable; snow/desert biomes are not modeled.",
+    "sky-light==15 and surface_height approximate canSeeSky and the MOTION_BLOCKING heightmap.",
+    "No rain effects on fire blocks, crops, or lightning; only entity fire was closed in this slice."
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "receipt": "ROOT_LOOT_COMPONENT_DROP_ACCEPTANCE_20261129",
+  "accepted_at": "2026-11-29",
+  "head": "a97e7a53d",
+  "commits": [
+    "4ca636c96",
+    "a97e7a53d"
+  ],
+  "target": {
+    "minecraft": "Java 26.3",
+    "protocol": 777,
+    "data_version": 5023
+  },
+  "scope": [
+    "Native copy_components(source=block_entity) and copy_state reach production block loot evaluation",
+    "One component_core::Patch reaches authoritative DroppedItem.stack, Effect::SpawnItem and client item metadata",
+    "Native BlockEntity sources include custom name, container, bees, banner patterns, pot decorations, lock, container loot, profile, note-block sound and requested block properties",
+    "Ordinary chest copies only its name while contents still drop separately; shulkers and decorated pots retain their native container projection",
+    "dropped_items.dat and dropped_items.dat_old persist gzip NBT Item/Pos/Motion/Health/Age/PickupDelay/OnGround with bounded checked reads and atomic replacement",
+    "Cold reopen restores stack components, motion and lifetime while allocating fresh runtime entity and synchronization state",
+    "Unreadable or invalid dropped-item storage fails closed and prevents subsequent saves from overwriting the damaged file"
+  ],
+  "native_semantics_corrections": [
+    {
+      "subject": "ListTag",
+      "finding": "Java 26.3 does not retain declared element type for an empty ListTag and writes element type zero",
+      "resolution": "Shared persistent/wire decode and checked output normalize empty lists; unsupported TypedList experiment was reverted"
+    },
+    {
+      "subject": "ItemEntity.playerTouch / ServerPlayer.take",
+      "finding": "Take and ITEM_PICKED_UP use the pre-insertion stack count, so inserting three of ten still reports ten",
+      "resolution": "Corrected stale test expectation only; production pickup behavior was unchanged"
+    }
+  ],
+  "validation": {
+    "component_core": {
+      "library": 26,
+      "integration": 1,
+      "failed": 0
+    },
+    "client_native_nbt_oracle": {
+      "passed": 18,
+      "failed": 0
+    },
+    "server_lib_serial": {
+      "passed": 1455,
+      "failed": 0,
+      "ignored": 4,
+      "duration_seconds": 836.63,
+      "log": "LOOT_PERSIST_FINAL_FULL_SERIAL_20261129.log"
+    },
+    "builds": {
+      "source_freeze": "Both binaries built sequentially after source freeze",
+      "server": "Finished rust_server.exe",
+      "client": "Finished mc_client.exe",
+      "server_log": "LOOT_PERSIST_FINAL_SERVER_BUILD_20261129.log",
+      "client_log": "LOOT_PERSIST_FINAL_CLIENT_BUILD_20261129.log"
+    },
+    "git_diff_check": "clean",
+    "failed_attempts_not_counted": [
+      "Parallel full-suite run was aborted by a Windows allocation failure",
+      "Earlier empty-list and partial-pickup expectation failures remain in separate raw logs"
+    ]
+  },
+  "source_sha256_file": "LOOT_PERSIST_FINAL_SOURCE_SHA256_20261129.txt",
+  "binary_sha256": {
+    "rust_server.exe": "38dce58c8dd1c8d743e03dd7c81d85498b79a22de3538ea2c89985c18798088f",
+    "mc_client.exe": "8ba51f7e2ec96fe10efdca5a496e52f0a27e0f4d67246db96db7a215c84267f7"
+  },
+  "independent_review": {
+    "status": "accepted by main agent",
+    "method": "Hunk-by-hunk production-path review plus direct Java 26.3 bytecode inspection of ListTag, ItemEntity and ServerPlayer",
+    "subagent_review": "not completed because the environment disables Agent types via disallowedTools; no proxy independent review is claimed"
+  },
+  "explicit_remaining": [
+    "Raw components guarantee bounded lossless NBT syntax, not complete semantic validation for every native component codec",
+    "Entity/custom datapack loot tables and datapack reload remain incomplete",
+    "General NBT/score providers remain incomplete",
+    "GUI, visual, four-grid and authenticated-account acceptance were not run and are deferred",
+    "Catalogue completion remains 58/253 IMPLEMENTED = 22.92%, far below the 98 percent gate"
+  ]
+}

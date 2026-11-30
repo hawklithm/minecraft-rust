@@ -1,0 +1,6 @@
+{
+ "feature":"Native player command root permission enforcement",
+ "scope":"Player command execution entry including say and supported root command dispatch; separate explicit player source from trusted console/RCON/management. Use pinned 26.3 command evidence only for proven root-level permission thresholds; preserve explicit gaps for permission atoms, nested requirements and owned-world host permissions.",
+ "constraints":["Gate before side effects, use UUID-derived live player operator level; deny unauthorized root commands without affecting world or server state.","Do not claim the old 87-root census is a complete native command implementation or that allowCommands alone controls all commands.","Console, RCON and management retain existing trusted behavior and cannot masquerade as a player.","Negative checks exercise actual command dispatch and side effects, not only a helper; independently verify code before commit.","Connection.rs is exclusively assigned to command agent; any cross-file API changes must be coordinated with root. No builds or commits until source freeze."],
+ "native_evidence":"ServerPlayer.createCommandSourceStack/permissions, MinecraftServer.getProfilePermissions, PlayerList.isOp, LevelBasedPermissionSet, registered root command LEVEL requirements in pinned server 26.3 jar."
+}

@@ -1,0 +1,44 @@
+{
+  "result": "SERVER_STATEFUL_ABILITIES_AND_REQUEST_CONSUMER_ACCEPTED",
+  "source_files": [
+    "rust_server/src/connection.rs",
+    "rust_server/src/block_interaction.rs",
+    "rust_server/src/vitals.rs",
+    "rust_server/src/storage.rs",
+    "rust_server/src/food.rs",
+    "rust_server/src/damage.rs"
+  ],
+  "source_sha256": {
+    "rust_server/src/connection.rs": "48A0F9FEFA95CBCEB6E84722F03FF31B0612D67FBF4757AB93F3135D9170F67F",
+    "rust_server/src/block_interaction.rs": "57FC432D86330FA4FB841E1BCB67F5CD0313C91EDE6986CD1733FBD489434B8B",
+    "rust_server/src/vitals.rs": "1F9314B21B937F405C348984B759A3DBA5E74806C7F9E035C59BE0A942227C9A",
+    "rust_server/src/storage.rs": "B7ADAAE53A2E53DA88E1795BED0BC4E17482CD1EAAB837037001D29F4A6642CD",
+    "rust_server/src/food.rs": "5EF6FDBD35CB55FA8471F7E00C072E875CEAF0D8C3AA534C2E2965900DFDB724",
+    "rust_server/src/damage.rs": "C648E573646D6F7545E28AE32EE97AA74973C05E69EF7645FF791C40268CFC2D"
+  },
+  "receipts": [
+    "server_abilities_test_receipt.json",
+    "server_flight_and_spawn_info_receipt.json"
+  ],
+  "unique_passing_tests": 7,
+  "root_added_check": "food::tests::creative_players_do_not_accumulate_exhaustion 1/1; server_abilities_food_root_acceptance.log",
+  "root_primary_evidence": [
+    "flight_native_review/ServerPlayer_readSave.javap.txt",
+    "flight_native_review/ServerPlayer_restoreFrom.javap.txt",
+    "flight_native_review/Player_LivingEntity.javap.txt",
+    "player_travel_native/ServerAbilitiesGameType.javap.txt"
+  ],
+  "root_review": [
+    "Full seven-field runtime/Packed state reaches normal CB65, damage, food and persistence callers.",
+    "GameType transitions preserve Creative flying and speeds; Spectator enables flying; survival/adventure revoke permission.",
+    "NBT load order applies Packed first, sets movement base from walkSpeed, then saved game type.",
+    "Respawn makes fresh abilities while preserving movement attribute base as Native restoreFrom does.",
+    "SB40 computes requested && mayfly even for inconsistent prior state; no direct or periodic derived echo.",
+    "Baseline suppresses only requested flying bit, preserving health, food, XP and other ability diffs."
+  ],
+  "remaining": [
+    "Full equipment/permanent attribute modifier model, complete terrain/flight movement authority solver.",
+    "GUI/four-grid/current-build parity validation deferred."
+  ],
+  "parity_claim": false
+}

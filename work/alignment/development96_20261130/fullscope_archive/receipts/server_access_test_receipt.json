@@ -1,0 +1,113 @@
+{
+  "attempt": 2,
+  "build_command": "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml --no-run",
+  "environment": {
+    "RUSTUP_AUTO_INSTALL": "0",
+    "CARGO_TARGET_DIR": "F:\\Temp\\mcx_server_3t_target_20261128_v1"
+  },
+  "compile_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\server_access_compile_attempt_002.log",
+  "compile_log_sha256": "6C9B15856472EDE56AFAF38B41E48A984BC901E3942B1F514AE84DBE6FAD8394",
+  "test_executable": "F:\\Temp\\mcx_server_3t_target_20261128_v1\\debug\\build\\rust_server\\3b6fb0f6d6ff0141\\out\\rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "1275B6C9A6DD00BDEC3805C605C01B7410C2672452A7D80763092C1731C9F5A3",
+  "sources": [
+    {
+      "path": "rust_server/src/server_access.rs",
+      "sha256": "B12F67D240F6AC92A710651E12C716FDA0B0640E735B7FD1C211011D6BBEED43"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "83BA42DB09FE6B2CEFF91183C5573F8AFFCCA16A8A9DAF5C49FFA1E02EA3F872"
+    },
+    {
+      "path": "rust_server/src/server.rs",
+      "sha256": "ADD18E68FE092E69E2174DBCD3BB000AEDC2A47A21CEC2CEF4837E1D147C0BFD"
+    },
+    {
+      "path": "rust_server/src/session.rs",
+      "sha256": "34EEBBF0F9763A9647F35E825F38E071C0684B5CD5E6E02F353BE9ED36FA4428"
+    },
+    {
+      "path": "rust_server/src/main.rs",
+      "sha256": "9A3615124807B1F010BF8F888647ACC01DEE7C79061ED10B0601D5C1AFF1223E"
+    },
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "5695467E0304EF6DB6E3320AA7969271FD055FB4212BA06C6388DF32435219BD"
+    },
+    {
+      "path": "component_core/src/login_crypto.rs",
+      "sha256": "5B5E59219E89B89605AAC479BFE1E171DAB57141FCEA1EA0A9C3FD5411EDCFB3"
+    },
+    {
+      "path": "rust_server/src/crypt.rs",
+      "sha256": "7C8F86ABFB98E7BBFC58073293B46C3EA2D277E7283DDDFD19A9D210C3A374D2"
+    },
+    {
+      "path": "rust_server/src/mojang_session.rs",
+      "sha256": "9703D8941A6EDEDACAE5E2B5DFB5CE35B39C54F74BC5AB900E7C3B1B589BA6B6"
+    }
+  ],
+  "filters": [
+    {
+      "filter": "native_user_entry_fields_expiry_and_last_duplicate_drive_access",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_native_user_entry_fields_expiry_and_last_duplicate_drive_access.log",
+      "log_sha256": "7FE72981AFFF476CF04ECE6137BDC5C9F874DB5A3E919DEC80B4180FE57E8E62"
+    },
+    {
+      "filter": "operator_whitelist_bypass_and_native_ip_ban_order_are_preserved",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_operator_whitelist_bypass_and_native_ip_ban_order_are_preserved.log",
+      "log_sha256": "B865DEEB0DC48072F9CABCA7A6CC4CAB22E7ADFDD179C0980C5E5D7FDE1D6F7F"
+    },
+    {
+      "filter": "startup_load_reads_native_access_list_files_and_respects_whitelist_switch",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_startup_load_reads_native_access_list_files_and_respects_whitelist_switch.log",
+      "log_sha256": "CB6952E06F1A09894EC403717D6B7F7C5F7990CAC7E0C961B947E408ABEB24EC"
+    },
+    {
+      "filter": "ops_json_tracks_operator_membership_separately_from_capacity_bypass",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_ops_json_tracks_operator_membership_separately_from_capacity_bypass.log",
+      "log_sha256": "A6C85D16503EE0E2B254720ED0A27C8E8907C377D7881C7C446BA5291AAD033A"
+    },
+    {
+      "filter": "access_denial_wire_component_carries_ban_reason_and_expiration",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_access_denial_wire_component_carries_ban_reason_and_expiration.log",
+      "log_sha256": "0C01A6EBF7C76EB820F6790212D13A5582E401112B469AC96D756AC3F8D7380F"
+    },
+    {
+      "filter": "native_login_crypto_vectors_and_key_response",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_native_login_crypto_vectors_and_key_response.log",
+      "log_sha256": "7D286E874804C11CE88DF974A4F19A2545F35B699AA5499FCBF6F6B00920BDCB"
+    },
+    {
+      "filter": "session_service_uses_discovered_verification_and_verified_identity",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_session_service_uses_discovered_verification_and_verified_identity.log",
+      "log_sha256": "443025C2CF1194CB1C9EC87568F7340F1047B0E0E2AD9E5EA760F1E39981AA4D"
+    },
+    {
+      "filter": "ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack.log",
+      "log_sha256": "2DEAC3538BE2F92BB02EC1E12DB744BF2C91C3462D557260F1D9C1431574A9C1"
+    },
+    {
+      "filter": "completed_use_runs_random_teleport_and_resolves_native_support_scan",
+      "passed": false,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_completed_use_runs_random_teleport_and_resolves_native_support_scan.log",
+      "log_sha256": "B767B661BE4A65CD4BF75AABB28DA580DEB08F76A221FFA047F10A6986B73F35"
+    },
+    {
+      "filter": "random_teleport_rejects_collision_without_mutating_world_position",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_filter_random_teleport_rejects_collision_without_mutating_world_position.log",
+      "log_sha256": "31B68A13E7C282B11886B59D2A4E19E0B013AC235D9A75B7E63E17F4947C7FC2"
+    }
+  ],
+  "note": "Build succeeded; all five access filters and both Root filters passed. The first Core teleport producer filter failed an assertion; the final collision filter passed. First build attempt failed before tests and is recorded separately as server_access_compile_attempt_001.log."
+}

@@ -1,0 +1,31 @@
+{
+  "slice": "implement the /tick tick-rate command family",
+  "commit": "dabc47ac1",
+  "date": "2026-11-29",
+  "native_reference": {
+    "TickCommand.java": "register L32-45 (LEVEL_ADMINS), rate [1,10000] L39, freeze/step/sprint L40-44, setFreeze L127-148, step L152-160, sprint/stop semantics",
+    "ServerTickRateManager": "nanosecondsPerTick = 1e9 / tickrate; stepGameIfPaused; frozen/stepping/sprinting state"
+  },
+  "gap_before_slice": "Debug CB 130/131 emitters existed but there was no server tick-rate manager and no /tick command execution, despite the root command table listing tick at LEVEL_ADMINS.",
+  "changes": [
+    "BlockWorld stores tick_rate/tick_frozen/tick_steps_remaining/tick_sprint_remaining; tick_world_at applies the configured tick interval, freezes the world unless step/sprint is pending, and consumes step/sprint requests.",
+    "The /tick command implements query, rate, freeze, unfreeze, step [time]/stop, sprint [time]/stop with native guards and a CB 130 ticking_state broadcast on state changes."
+  ],
+  "checks": [
+    {"filter": "tick_command_drives_the_server_tick_rate_manager", "passed": 1, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "the_world_clock_advances", "passed": 1, "failed": 0},
+    {"filter": "interleaved_connections", "passed": 1, "failed": 0},
+    {"filter": "border", "passed": 23, "failed": 0},
+    {"filter": "daylight", "passed": 3, "failed": 0}
+  ],
+  "server_test_exe_sha256": "B7C4116FA9F7CAFFF12C8F051E083BA62B2B1FCA61AFA8197E70A3EA8B5566BC",
+  "client_exe_sha256": "9FF5F46171956BCBA9EAEFF45AD69D898B8D37EC2DF9CB99EF972B136878AA57",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/TICK_COMMAND_VERIFY_20261129.log",
+  "limits": [
+    "No tick-time percentile telemetry (MSPT/p50/p95/p99) in tick query; the reply is a bounded subset of the native status text.",
+    "Sprint/step drive the shared world tick function directly rather than a full MinecraftServer.runLoop-style scheduler.",
+    "CB 131 ticking_step is still emitted only by the existing debug command, not by /tick step."
+  ]
+}

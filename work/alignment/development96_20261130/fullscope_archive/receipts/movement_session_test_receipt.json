@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "test_head": "c4b50c11ea590dc6001c38854e72357d3fb7c6c0",
+  "scope": "movement_session_gates_and_teleport_lifecycle",
+  "command": "cargo test --offline --locked --manifest-path rust_server/Cargo.toml --target-dir F:/Temp/mcx_server_3t_target_20261128_v1 session::tests -- --nocapture",
+  "environment": {
+    "cargo": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "RUSTUP_AUTO_INSTALL": "0",
+    "offline": true,
+    "target_dir": "F:/Temp/mcx_server_3t_target_20261128_v1"
+  },
+  "result": {
+    "passed": 16,
+    "failed": 0,
+    "ignored": 0,
+    "log": "F:/Temp/mcx_java26_3_fullscope_20261129/movement_session_tests.log"
+  },
+  "test_executable": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "E7E50A278D8831CA1BA79A91641D9412AFCAE62BFD2E9B122AEA448FF6252980",
+  "source_sha256": {
+    "rust_server/src/connection.rs": "CE4208EA7E368E4A589802DC40A0A4AEDC689779043DBE829FE4198CED184940",
+    "rust_server/src/session.rs": "4F8610C2B3B5C87F513DE94D464E69D435AB2D871ECAEA73423535E3F6D2E78E"
+  },
+  "diff_check": "git diff --check passed for owned files",
+  "limits": [
+    "CPU tests only; no integration client GUI verification.",
+    "Full Native handlePlayerPositionChange collision/speed solver and routing of matching ack-reported pose remain PARTIAL.",
+    "TeleportRandomly candidate/effect producer is MISSING; no unused intent mailbox retained.",
+    "World active effect source changed after this run; compile was against Core checkpoint hash communicated before this run."
+  ]
+}

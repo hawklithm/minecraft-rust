@@ -1,0 +1,50 @@
+{
+  "task": "server whitelist runtime and ITEM_USED stats focused verification",
+  "result": "attempt002 no-run compile succeeded; 13 exact filters passed 1/1 each",
+  "compile_command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml --no-run",
+  "environment": {
+    "RUSTUP_AUTO_INSTALL": "0",
+    "CARGO_TARGET_DIR": "F:/Temp/mcx_server_3t_target_20261128_v1"
+  },
+  "compile_log": {
+    "path": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_runtime_compile_attempt002.log",
+    "sha256": "52998F43D179A7991A818CF45699330E2580A4F0458E0855D7607A9930EB8FCC",
+    "exit_code": 0
+  },
+  "failed_prior_attempt": {
+    "path": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_runtime_compile_attempt001.log",
+    "sha256": "5BEE5FEC15C9D6FC085232110555B240A08FBBCA8F52CE76607A894EF13FC3DB",
+    "exit_code": 101,
+    "reason": "Core player_stats.rs:94 E0308; fixed by owner before attempt002"
+  },
+  "test_executable": {
+    "path": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "sha256": "8ED91D0D2F9F717E67D067920D0C260BD14DDFF3C4F4A795A83543D90A6188E0"
+  },
+  "source_sha256": {
+    "rust_server/src/server_access.rs": "4878D2DC49140F5E6F63DFB7168AF6709F70BD5FAF3B4B5EE3EF958088A43ADE",
+    "rust_server/src/server.rs": "F5B05C8A0CFB3AECE1AFE200D50DA42C1D08D054F88C10A2EAF87A388AB774BE",
+    "rust_server/src/session.rs": "D2E222EEE3D30C391BA9C79261641EBD437E13FEF9FE7EB762FE93F97CB803DD",
+    "rust_server/src/main.rs": "767FE7F45FB958FD5333C34BB835DD92392488D0DB0A3E68F0180549027302E0",
+    "rust_server/src/connection.rs": "F14EFE04F1F06D8ED6418C50D88AB44E884EEC1B5734F11D0A5682CC6287549E",
+    "rust_server/src/block_interaction.rs": "0A5C877BC3534DFCBA1B08DFE512536CEC5C7DEFB93C0E8516FEDE305607E83E",
+    "rust_server/src/player_stats.rs": "F600ED2FCDBCAA3DD47E2A6D562DEC298464ACA95A46D6ED3771AAB157B2FCCC",
+    "rust_server/src/storage.rs": "6852F179A1DC128F2A36638741DAD94A62217DBDFC500DDFC1A06AFFBE77880B"
+  },
+  "filters": [
+    {"name": "server_access::tests::runtime_whitelist_switch_reload_and_malformed_file_match_native_state", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_access_runtime.log", "sha256": "713806C1A37993A25E5F0B2E893718AB1E54A6D1F814CFAD8E326CFCA0E721E5"},
+    {"name": "server_access::tests::ops_json_tracks_operator_membership_separately_from_capacity_bypass", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_ops_levels.log", "sha256": "84D74C4E046A46AACDD5576C2763AB8ADF8B90A302CC9C4D09FADD6D91AE7DB0"},
+    {"name": "session::tests::whitelist_disconnect_reaches_only_current_active_lease", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_session_kick.log", "sha256": "778A8818B086393B3F381606F49B56311BEFEA2988BFB0DD0832A5F119E188D1"},
+    {"name": "connection::whitelist_player_command_permission_tests::whitelist_player_command_requires_native_admins_level", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_player_permission.log", "sha256": "0034D4773E65192F24966853186E0ADD7F7A1D7A86271642D708C7BEBF15D854"},
+    {"name": "connection::whitelist_runtime_command_tests::whitelist_commands_persist_toggle_enforce_kick_and_exact_arity", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_enforce_persistence.log", "sha256": "212CC295996A6D32591B05AE938966100A391CDF6F34D7A1822FFC96FC97918C"},
+    {"name": "connection::whitelist_runtime_command_tests::whitelist_reload_command_uses_server_directory_without_enforcement_side_effects", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_reload_command.log", "sha256": "2185A0AF2CDCFF547B32B5175F6DE6CD2A1CAA42837F78A0CC092C0422FF07A8"},
+    {"name": "connection::whitelist_runtime_command_tests::enabling_whitelist_does_not_kick_when_enforcement_is_off", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/whitelist_enforce_gate.log", "sha256": "5055A743174A7D6C344C9D4ED0A04EC3AB5F39B17939CF830B49D2DBC66AC107"},
+    {"name": "player_stats::tests::native_26_3_stats_fixture_roundtrips_and_drains_all_supported_categories", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_fixture.log", "sha256": "DD858AB9564271110E5C6D22B603309762D12CD2467034D889DEDCCA52187A69"},
+    {"name": "player_stats::tests::item_used_increment_matches_native_integer_clamp_and_wrap", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_item_used_increment.log", "sha256": "FF074B6DA03E9DDB24C4E1BA28FDEE666D1F30C42D3D16A36329595995C403B4"},
+    {"name": "player_stats::tests::stat_identifiers_canonicalize_default_namespace_and_reject_old_item_aliases", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_identifier_canonicalization.log", "sha256": "51AD3B6244B3CAA3914CD1F619114E5F3E09A4B3CF17E445447F7A0DF88E4224"},
+    {"name": "block_interaction::tests::default_apple_awards_item_used_only_when_timed_consumption_completes", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_apple_timed_use.log", "sha256": "4090EFAD6F895795ACC2A6B040DB680660F2704394F4FDE088E2807B1B948516"},
+    {"name": "block_interaction::player_session_admission_tests::playerdata_prepare_is_isolated_until_token_owned_commit_and_leave", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_playerdata_session.log", "sha256": "E09605A6B59E4335980F7EA9C970DDEE11BB9B59B5F30274BD7B5F13D413344E"},
+    {"name": "connection::player_stats_request_tests::request_stats_encodes_and_drains_native_dirty_item_used_rows", "passed": 1, "log": "F:/Temp/mcx_java26_3_fullscope_20261129/stats_request_packet.log", "sha256": "C57852F5708B4A8D8AF42A065F137909A9D7FCB852FABAA9A1CF932D7224D396"}
+  ],
+  "git_diff_check": "passed; no whitespace errors"
+}

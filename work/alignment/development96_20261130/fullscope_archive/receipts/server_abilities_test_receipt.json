@@ -1,0 +1,70 @@
+{
+  "slice": "Java 26.3 server player abilities state, persistence and mode lifecycle",
+  "protocol": 777,
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "repo_head_at_shared_build": "dbdf50f7fc14e0049caed8e6b4b171487bc616f9",
+  "scope_file": "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_scope.json",
+  "shared_build": {
+    "owner": "movement_admission",
+    "status": "success; owner reported compile completed",
+    "test_executable": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "test_executable_sha256": "9BC562161B4AF6D007F9D3AB1525352CCECC565AE4F8747220B22D054FC91A16",
+    "owner_reported_filters": [
+      {
+        "filter": "player_abilities_request_tests",
+        "passed": 1
+      },
+      {
+        "filter": "game_login",
+        "passed": 6
+      }
+    ],
+    "exact_compile_command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml player_abilities_request_tests -- --nocapture",
+    "environment": "RUSTUP_AUTO_INSTALL=0; CARGO_TARGET_DIR=F:/Temp/mcx_server_3t_target_20261128_v1",
+    "compile_log": "F:/Temp/mcx_java26_3_fullscope_20261129/player_abilities_request_test.log",
+    "compile_log_sha256": "D398FA3E992AF6719828B0BFD4D0415EF3B78F952F82F940EB03494791E084EF",
+    "login_log": "F:/Temp/mcx_java26_3_fullscope_20261129/game_login_test.log",
+    "login_log_sha256": "46C588FE51D506F84AD509902A4B1E6D46D7D8C3749AA1BABDAA1BFEB1B8B012"
+  },
+  "core_tests": {
+    "invocation": "<test executable> <filter> --nocapture",
+    "log": "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_core_tests_20261129.log",
+    "log_sha256": "8BC4AA5BA9D9E7FAACF602D5FCBDA4F0158D2CA4D9AFB9795A238A03E72FE323",
+    "results": [
+      {
+        "filter": "native_game_type_updates_flags_and_preserves_creative_flying_and_speeds",
+        "passed": 1
+      },
+      {
+        "filter": "world_flight_requests_follow_mayfly_mode_updates_and_respawn_defaults",
+        "passed": 1
+      },
+      {
+        "filter": "native_packed_abilities_roundtrip_and_legacy_mode_defaults",
+        "passed": 1
+      },
+      {
+        "filter": "active_effects_save_before_leave_clear_and_restore_on_join",
+        "passed": 1
+      },
+      {
+        "filter": "creative_and_spectator_are_immune",
+        "passed": 1
+      }
+    ]
+  },
+  "source_sha256": {
+    "rust_server/src/block_interaction.rs": "57FC432D86330FA4FB841E1BCB67F5CD0313C91EDE6986CD1733FBD489434B8B",
+    "rust_server/src/vitals.rs": "1F9314B21B937F405C348984B759A3DBA5E74806C7F9E035C59BE0A942227C9A",
+    "rust_server/src/storage.rs": "B7ADAAE53A2E53DA88E1795BED0BC4E17482CD1EAAB837037001D29F4A6642CD",
+    "rust_server/src/food.rs": "5EF6FDBD35CB55FA8471F7E00C072E875CEAF0D8C3AA534C2E2965900DFDB724",
+    "rust_server/src/damage.rs": "C648E573646D6F7545E28AE32EE97AA74973C05E69EF7645FF791C40268CFC2D",
+    "rust_server/src/connection.rs": "48A0F9FEFA95CBCEB6E84722F03FF31B0612D67FBF4757AB93F3135D9170F67F",
+    "rust_server/src/game_login.rs": "32669E744B2B259C91CC6687008BC7FC0BD2FEB9F08B3DB5021EF52904B7AFE1"
+  },
+  "validation": {
+    "git_diff_check": "passed",
+    "commit_or_push": "not performed",
+    "acceptance": "partial slice only; no GUI/full test matrix"
+  }
+}

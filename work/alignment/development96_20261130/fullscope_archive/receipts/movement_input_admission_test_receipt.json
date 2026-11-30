@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "test_head": "b7b856dad18ffd572deb22a10ad18ba37ab8ac02",
+  "repository_state": "main ahead 8; other client/core files dirty and preserved",
+  "commands": [
+    "cargo test --manifest-path rust_server/Cargo.toml --locked --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1 movement_packets::tests",
+    "cargo test --manifest-path rust_server/Cargo.toml --locked --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1 invalid_movement_reason_is_a_translatable_component"
+  ],
+  "environment": {
+    "cargo": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe",
+    "rustc": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustc.exe",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "rustdoc": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustdoc.exe",
+    "RUSTUP_AUTO_INSTALL": "0",
+    "CARGO_NET_OFFLINE": "true",
+    "target_dir": "F:/Temp/mcx_server_3t_target_20261128_v1"
+  },
+  "results": [
+    {
+      "filter": "movement_packets::tests",
+      "passed": 10,
+      "failed": 0,
+      "ignored": 0,
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/movement_packets_tests.log"
+    },
+    {
+      "filter": "invalid_movement_reason_is_a_translatable_component",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/movement_disconnect_test.log"
+    }
+  ],
+  "test_executable": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "b44916484877deede725b8c825d2a5591f1fce376bc7a1bfd8e0116f4575a5b1",
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "source_sha256": {
+    "rust_server/src/movement_packets.rs": "ba010ceb77ac0f4de22d6cfecf96d5a20482e31eae47f00a539dd9091fa7323d",
+    "rust_server/src/connection.rs": "b64afd7d936862fa716c53c1a8a329f5599e33aebf4ca90a18b949e2dde1a271",
+    "rust_server/src/game_packets_extra.rs": "e00b9d199c96638e3295f825d9c9394c52107bca3036a5a1ad2084b808330c7f"
+  },
+  "diff_check": "git diff --check passed for the three reviewed files (one CRLF conversion warning only)",
+  "limits": [
+    "CPU unit tests only; no GUI, real client, deployment, or full movement parity claim.",
+    "Both world.physics.entity_travel and world.physics.player_movement_authority remain PARTIAL."
+  ],
+  "cleanup_followup": {
+    "scope": "Invalid movement disconnect now attempts the translatable reason and breaks from configuration_stage receive loop; common close_container/save_player_state/remove_player_pos/leave_inventory tail runs even when the reason write errors.",
+    "verification": "Re-ran invalid_movement_reason_is_a_translatable_component after source change: 1 passed; source inspection confirms shared loop cleanup. This test does not exercise persistence.",
+    "source_sha256": "b64afd7d936862fa716c53c1a8a329f5599e33aebf4ca90a18b949e2dde1a271"
+  }
+}

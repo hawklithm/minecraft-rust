@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "scope": "award_stats_native_triple_wire",
+  "repository": "D:/workspace/re_minecraft",
+  "base_head": "64e4681ba1d28bb130ff7ed21bb53bb827a83e00",
+  "files": {
+    "rust_server/src/game_packets_extra.rs": "263E33C2565D9C59B36EDE7903A489B2510B1CFF1E2CB9140C89E5960CE70399",
+    "rust_server/src/connection.rs": "BAAF460C69866F79769B6FD571998A13AE9732818A8EDBE589351EBABCFF4AAE"
+  },
+  "command": "RUSTUP_AUTO_INSTALL=0; CARGO_TARGET_DIR=F:/Temp/mcx_server_3t_target_20261128_v1; E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml e116_stats_tag_lookat_layouts -- --nocapture",
+  "target_exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "target_exe_sha256": "14E8DED5F7DEC1378C04DA1E6272271D183C44136FEF900A3ADC4E2B0C6B5538",
+  "result": "PASS",
+  "passed": 1,
+  "failed": 0,
+  "filtered": 1171,
+  "output": "Finished test profile in 17.28s; running 1 test: game_packets_extra::tests::e116_stats_tag_lookat_layouts ... ok; test result: 1 passed, 0 failed, 0 ignored, 1171 filtered out.",
+  "git_diff_check": "PASS",
+  "gui": "NOT_RUN",
+  "committed": false
+}

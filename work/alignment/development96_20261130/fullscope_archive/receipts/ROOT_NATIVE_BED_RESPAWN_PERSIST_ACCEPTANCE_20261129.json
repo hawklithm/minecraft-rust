@@ -1,0 +1,30 @@
+{
+  "slice": "persist bed respawn point in playerdata",
+  "commit": "0d071006a",
+  "date": "2026-11-29",
+  "native_reference": {
+    "LevelData.java": "RespawnData MAP_CODEC L39-50: {dimension, pos:[I;3], yaw, pitch}; default overworld/ZERO",
+    "ServerPlayer.java": "addAdditionalSaveData persists RespawnConfig under `respawn` (L469,494)"
+  },
+  "gap_before_slice": "bed_respawn was runtime-only and vanished across a cold restart; native writes it to playerdata.",
+  "changes": [
+    "StoredPlayer carries an optional respawn (pos, yaw, pitch, forced); encode/decode as {dimension, pos:[I;3], yaw, pitch, forced}.",
+    "save_player_state and bulk world save write bed_respawn; commit_player_session_state restores it; leave clears it."
+  ],
+  "checks": [
+    {"filter": "bed_respawn", "passed": 2, "failed": 0},
+    {"filter": "bed_sets_respawn", "passed": 1, "failed": 0},
+    {"filter": "player_data", "passed": 7, "failed": 0},
+    {"filter": "playerdata", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "storage::tests", "passed": 60, "failed": 0}
+  ],
+  "server_test_exe_sha256": "B9B4A795ECAA451CA1EDFBA8BC18DDE8675EAEDEC5A9D68F56FFE180FD9B5BFB",
+  "client_exe_sha256": "5450E936B43831BEAC456B6FEF6619F976D5531ECE8F36EB2B44B46D5BF571A3",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/BED_RESPAWN_PERSIST_VERIFY_20261129.log",
+  "limits": [
+    "Dimension is always written as minecraft:overworld; the runtime does not yet track per-player respawn dimension.",
+    "`forced` is always written false since the project has no forced spawn config; decoder accepts it.",
+    "No migration of a native `respawn` compound from an existing vanilla playerdata file beyond the bounded decode."
+  ]
+}

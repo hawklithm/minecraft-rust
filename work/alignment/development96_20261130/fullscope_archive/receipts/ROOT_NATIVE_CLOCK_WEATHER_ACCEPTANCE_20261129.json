@@ -1,0 +1,145 @@
+﻿{
+    "slice":  "native world clocks + weather saved-data sidecars (restored WIP, fixed and wired)",
+    "date":  "2026-11-29",
+    "target":  {
+                   "minecraft":  "26.3",
+                   "protocol":  777,
+                   "data_version":  5023
+               },
+    "base_head":  "761804ef640a11a1c60512adc24fd82df8aefc61",
+    "branch":  "main",
+    "push":  false,
+    "sources":  [
+                    {
+                        "path":  "rust_server/src/clock_saved_data.rs",
+                        "status":  "new",
+                        "sha256":  "75cb64f8c68bf93562ff6b412b3f5d9adb5f7e67d1f176e4868848496e2a3852"
+                    },
+                    {
+                        "path":  "rust_server/src/block_interaction.rs",
+                        "status":  "modified",
+                        "sha256":  "491540e3af7a9c382598786cf086547b4de02fe950aa2f330fac08425ebf3e87"
+                    },
+                    {
+                        "path":  "rust_server/src/worldclock.rs",
+                        "status":  "modified",
+                        "sha256":  "38ec17f2d5f6ce5408c91a6f0bbb7a581b61945c03d836057761a80cf1796daa"
+                    },
+                    {
+                        "path":  "rust_server/src/lib.rs",
+                        "status":  "modified",
+                        "sha256":  "868bf62bda1f57fcf6150a9043bead91ba964ebe4da17fe24647a93e718ab6b8"
+                    },
+                    {
+                        "path":  ".gitignore",
+                        "status":  "modified",
+                        "sha256":  "4ccfb09862905efcd063cf33cab5d2f2b04a01065e37a606646f648265e4f25b"
+                    }
+                ],
+    "excluded_from_commit":  [
+                                 "rust_server/data/minecraft/world_clocks_26_3_fixture.dat",
+                                 "rust_server/data/minecraft/weather_26_3_fixture.dat"
+                             ],
+    "excluded_reason":  "Extracted from an isolated vanilla world; world snapshots are out of publication scope. Tests now build the Native layout by hand, so both files are ignored locally and stay on disk unchanged.",
+    "builds":  [
+                   {
+                       "command":  "cargo test --lib --no-run --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1",
+                       "result":  "success",
+                       "finished":  "test profile in 1m18s (full) then 23s (incremental)",
+                       "log":  "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_WIP_BUILD_20261129.log",
+                       "log_after_fix":  "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_WIP_BUILD2_20261129.log",
+                       "log_final":  "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_WIP_BUILD5_20261129.log",
+                       "first_attempt_errors_kept":  [
+                                                         "match arms have incompatible types at clock_saved_data.rs:531 (string()? arm returned Vec\u003cu8\u003e)",
+                                                         "two unwrap_err() calls required Debug for BlockWorld (new production tests)",
+                                                         "one pre-existing test asserted that fresh weather was unwritable, which contradicts the fresh-default fix; assertion replaced with a missing-required-field case"
+                                                     ],
+                       "new_lib_test_executable":  "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/ff925a2d8ca41d9b/out/rust_server-ff925a2d8ca41d9b.exe",
+                       "new_lib_test_executable_sha256":  "d95f0a56ba5a233bfd85caa5dedfafa10aaaa328fffd876941e78f1d1daa891d"
+                   },
+                   {
+                       "command":  "cargo build --offline --target-dir D:/workspace/re_minecraft/rust_client/target",
+                       "result":  "success",
+                       "finished":  "dev profile in 19.37s (incremental, after the final server source)",
+                       "log":  "F:/Temp/mcx_java26_3_fullscope_20261129/CLIENT_COORDINATED_BUILD2_20261129.log",
+                       "binary":  "rust_client/target/debug/mc_client.exe",
+                       "binary_sha256":  "2adefe79bb3bbd25cbb295fcc833410f34ba1d151334a2e1e5ca70dafba6a122",
+                       "note":  "Proof that the client still links the changed server library; no client behaviour was exercised."
+                   }
+               ],
+    "checks":  [
+                   {
+                       "filter":  "clock_saved_data",
+                       "run":  20,
+                       "passed":  20,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "native_clock_and_weather_sidecars",
+                       "run":  1,
+                       "passed":  1,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "clock_sidecar_without_the_overworld",
+                       "run":  1,
+                       "passed":  1,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "legacy_level_time_migrates",
+                       "run":  1,
+                       "passed":  1,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "unsupported_native_clock_state",
+                       "run":  1,
+                       "passed":  1,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "corrupt_native_weather_sidecar",
+                       "run":  1,
+                       "passed":  1,
+                       "failed":  0
+                   },
+                   {
+                       "filter":  "worldclock::tests",
+                       "run":  13,
+                       "passed":  13,
+                       "failed":  0
+                   }
+               ],
+    "checks_log":  "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_VERIFY_TESTS3_20261129.log",
+    "implemented":  [
+                        "gzip NBT envelope {DataVersion:5023, data:{}} for data/minecraft/world_clocks.dat and data/minecraft/weather.dat; ClockState(total_ticks, partial_tick, rate, paused) and WeatherState(clear_weather_time, rain_time, thunder_time, raining, thundering) decoded/encoded with Native field names and TAG types",
+                        "same-directory temp file + sync + rename install; failed or invalid write keeps the previous bytes",
+                        "bounded compressed (16 MiB) and decompressed (16 MiB) reads so an existing huge or hostile file cannot allocate unbounded memory",
+                        "lossless-or-fail-closed NBT scanner: duplicate names, non-canonical modified UTF, untyped empty lists, list-compound-into-tree collapse, negative zero and non-canonical NaN payloads in ANY float/double are readable but block every write",
+                        "fresh weather sidecar now carries all required Native fields, so a new world passes its preflight before the first storage write",
+                        "BlockWorld decodes and preflights both sidecars before WorldStorage::try_open_with_seed can create or rewrite world files; unsupported clock state (rate/partial/paused) and non-zero clear_weather_time are refused as unsupported, not as invalid data",
+                        "an existing sidecar without the overworld record now migrates level.dat Time instead of resetting day_time to 0; migration is persisted by the first save and the Native record wins on later opens",
+                        "save writes total_ticks from the runtime clock and the raw signed weather timers, then level.dat and players; errors propagate"
+                    ],
+    "limitations":  [
+                        "runtime subset only: rate=1, partial_tick=0, paused=false, clear_weather_time=0; all other legal Native states are refused before writes",
+                        "no weather smoothing, no clear-weather countdown, no per-tick partial-tick accumulation, no login weather/clock sync; those remain with the clock_runtime work",
+                        "cross-file crash consistency between world_clocks.dat, weather.dat, level.dat and players is not established; no journal",
+                        "unknown-float normalization is refused rather than preserved because the shared NBT file writer canonicalizes those bits (pinned testdata nbt_canonical_26_3.json)",
+                        "no GUI, no vanilla grid, no real account verification; this is a CPU + cold-reopen-isolated-world slice"
+                    ],
+    "status":  "committed locally 9f99d6b8d; not pushed",
+    "review":  {
+                   "independent":  "subagent clock-review",
+                   "verdict":  "safe to commit; no blocking findings",
+                   "fixed_after_review":  [
+                                              "stale temp file could permanently fail every later save",
+                                              "i64 clock overflow on crafted total_ticks",
+                                              "i32 weather counter overflow",
+                                              "set_clock accepted unrepresentable float bits",
+                                              "added byte-identity, missing-overworld, compressed-cap and write-failure coverage"
+                                          ]
+               },
+    "commit":  "9f99d6b8d"
+}

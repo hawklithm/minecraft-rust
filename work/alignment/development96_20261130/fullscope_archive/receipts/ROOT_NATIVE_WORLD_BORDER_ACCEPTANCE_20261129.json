@@ -1,0 +1,71 @@
+{
+  "slice": "native world border: saved data, runtime extent, command, bounds",
+  "date": "2026-11-29",
+  "commit": "a437e7203",
+  "base_head": "a0d70d38e",
+  "push": false,
+  "target": {"minecraft": "26.3", "protocol": 777, "data_version": 5023},
+  "sources": [
+    {"path": "rust_server/src/world_border_saved_data.rs", "status": "new", "sha256": "d4a04cf38a2fe74cc0f408c4c545f933afca0f6a16740f67673a11ab4859bd7b"},
+    {"path": "rust_server/src/block_interaction.rs", "sha256": "900c1c8d7026a4b133d57efc83ec06f23fbbf1cef3aae1adef4990bd9fba8fb4"},
+    {"path": "rust_server/src/connection.rs", "sha256": "86fdcfefa46357aa8a539955197cf5a39625f7e8b880f6bddb00a9261345b63b"},
+    {"path": "rust_server/src/clock_saved_data.rs", "sha256": "19c6ec64abe10292adfd47623b0b0685e0820583c244adb355d6742b290131bc"},
+    {"path": "rust_server/src/lib.rs", "sha256": "296b1911b9fa30954c672b5694a18673e6c351a683bf2940a796b5b57fd4a6e3"}
+  ],
+  "vanilla_ground_truth": [
+    "net/minecraft/world/level/border/WorldBorder.java:  SavedDataType TYPE = new SavedDataType(Identifier.withDefaultNamespace(\"world_border\"), WorldBorder::new, CODEC, DataFixTypes.SAVED_DATA_WORLD_BORDER)",
+    "WorldBorder.java Settings.CODEC: nine required fields center_x, center_z (doubleRange ±2.9999984E7), damage_per_block, safe_zone (DOUBLE), warning_blocks, warning_time (INT), size (DOUBLE, StructureTemplate.SIZE_TAG = \"size\"), lerp_time (LONG), lerp_target (DOUBLE)",
+    "WorldBorder.java Settings.DEFAULT = (0, 0, 0.2, 5.0, 5, 300, 5.9999968E7, 0, 0.0)",
+    "WorldBorder.java MAX_SIZE = 5.9999968E7, MAX_CENTER_COORDINATE = 2.9999984E7; absoluteMaxSize = MinecraftServer.ABSOLUTE_MAX_WORLD_SIZE and every bound getter is clamped to ±that",
+    "WorldBorder.java applySettings: lerp_time > 0 -> lerpSizeBetween(size, lerp_target, lerp_time, gameTime), otherwise a static extent",
+    "WorldBorder.java isWithinBounds(x, z, margin) = x >= getMinX()-margin && x < getMaxX()+margin && z >= getMinZ()-margin && z < getMaxZ()+margin (half-open)",
+    "WorldBorder.java clampVec3ToBound clamps to [getMin, getMax - 9.999999747378752E-6]"
+  ],
+  "implemented": [
+    "WorldBorderSavedData decodes/encodes data/minecraft/world_border.dat with all nine required fields and their exact native NBT types; a missing field or wrong type is an error naming the field",
+    "range validation matches the native codecs: center within ±MAX_CENTER_COORDINATE, size in [0, MAX_SIZE], lerp_time non-negative",
+    "BorderExtent models both native extents: static size, and a lerp that interpolates linearly on game time, settles exactly on the target and then reports stationary",
+    "bounds are clamped to ABSOLUTE_MAX_WORLD_SIZE like the native getters; contains() is half-open; clamp() honours the max-edge epsilon",
+    "BlockWorld loads the border before WorldStorage opens, starts a fresh world at Settings.DEFAULT, and resumes a pending lerp from the saved size plus remaining lerp time",
+    "the extent advances on the 20 Hz world tick",
+    "save writes the live size, the remaining lerp time and the target, so a reopen continues the same move",
+    "/worldborder implements get/set/add/center/damage/buffer/damage amount/warning distance/warning time with argument validation, and each successful change queues the border packets (44/90/91/92/93/94) the native change listeners produce",
+    "border_contains / border_clamp are exposed for movement and teleport consumers"
+  ],
+  "checks": [
+    {"filter": "world_border_saved_data", "run": 11, "passed": 11},
+    {"filter": "native_world_border", "run": 1, "passed": 1},
+    {"filter": "the_border_lerp_converges", "run": 1, "passed": 1},
+    {"filter": "worldborder_command", "run": 1, "passed": 1},
+    {"filter": "worldclock", "run": 23, "passed": 23},
+    {"filter": "clock_saved_data", "run": 20, "passed": 20},
+    {"filter": "native_game_rules", "run": 1, "passed": 1},
+    {"filter": "advance_", "run": 7, "passed": 7},
+    {"filter": "e71_tests", "run": 33, "passed": 33},
+    {"filter": "mob", "run": 53, "passed": 53},
+    {"filter": "food", "run": 25, "passed": 25},
+    {"filter": "storage::tests", "run": 59, "passed": 59},
+    {"filter": "local_server::tests", "run": 6, "passed": 6},
+    {"filter": "whitelist", "run": 7, "passed": 7},
+    {"filter": "movement", "run": 15, "passed": 15},
+    {"filter": "player_physics", "run": 4, "passed": 4},
+    {"filter": "simulation", "run": 5, "passed": 5},
+    {"filter": "tick_", "run": 20, "passed": 20}
+  ],
+  "checks_log": "F:/Temp/mcx_java26_3_fullscope_20261129/BORDER_VERIFY2_20261129.log",
+  "builds": [
+    {"command": "cargo test --lib --no-run --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/BORDER_BUILD7_20261129.log", "new_lib_test_executable_sha256": "647a3dd17b262182724569db6dc92156eb6b5f7fd80d75e115818bd9a5426eda"},
+    {"command": "cargo build --offline --target-dir D:/workspace/re_minecraft/rust_client/target", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLIENT_COORDINATED_BUILD8_20261129.log", "binary_sha256": "2236a052ddb34cc0516b97fc1394a079dda4ed8b9c9996cb94fa9182a914e03c"}
+  ],
+  "failed_attempts_kept": [
+    "4 compile errors across three builds: two borrow conflicts where the extent/settings were read after pending_client_packets was mutably borrowed, plus a stale helper call in a test",
+    "3 wrong test expectations of mine, corrected against the Java rather than the code: the max edge of a 100-wide border is 50 (not 40), clamp() lands exactly on the min edge (Mth.clamp keeps min), and `worldborder damage amount` needs its second word consumed before the value"
+  ],
+  "limitations": [
+    "border damage is not applied to players yet: damage_per_block and safe_zone are persisted and reported, but no tick consumer deals the out-of-border damage",
+    "warning packets are broadcast on change only; the native per-tick warning/time enforcement for approaching players is absent",
+    "no CB 44 initialise_border on join: a client joining an off-centre or resized border is not sent the full state yet",
+    "the movement/teleport path exposes border_contains/border_clamp but player movement is not yet clamped through them",
+    "no vanilla grid or real-client verification; CPU and isolated storage only"
+  ]
+}

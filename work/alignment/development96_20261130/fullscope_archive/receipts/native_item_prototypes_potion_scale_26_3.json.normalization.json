@@ -1,0 +1,1472 @@
+[
+  {
+    "key": "minecraft:stone",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 53,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 53,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 54,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 54,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:stone",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 2,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 2,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 3,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 3,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 53,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 53,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 54,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 54,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:diamond_sword",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 24,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 24,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 53,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 53,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 54,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 54,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:potion",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 53,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 53,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 54,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 54,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:splash_potion",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 53,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 53,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 54,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 54,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:tipped_arrow",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 53,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 53,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 54,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 54,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 45,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:lingering_potion",
+    "component": 45,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 0,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 0,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 1,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 1,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 2,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 2,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 3,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 3,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 4,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 4,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 6,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 6,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 9,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 9,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 11,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 11,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 12,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 12,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 13,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 13,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 19,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 19,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 24,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 24,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 53,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 53,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 54,
+    "default_present": false,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 54,
+    "default_present": false,
+    "remove": true,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 45,
+    "default_present": true,
+    "remove": false,
+    "normalized_empty": true
+  },
+  {
+    "key": "minecraft:enchanted_book",
+    "component": 45,
+    "default_present": true,
+    "remove": true,
+    "normalized_empty": false
+  }
+]

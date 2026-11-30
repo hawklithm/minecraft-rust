@@ -1,0 +1,27 @@
+{
+  "commit": "6665ae22807dd0f61f146682136e71689afe2193",
+  "source_sha256": {
+    "rust_server/src/anvil.rs": "99f51b47daf6b9f32bba59bc843f25a0033fdae009db1b03bb942643401d295c",
+    "rust_server/src/storage.rs": "2b7551987df8e80315560a2e256e45980ea580ed78ccb42f2db29a6895d6ab8f"
+  },
+  "logs_sha256": {
+    "large_region_stream_build_attempt001.log": "8e1077034d6120f27e7c6c465480fbab145dc19a3b7bbebc5f3c09110b29b1a2",
+    "large_region_stream_tests_attempt001.log": "1d58c9f1ff9f8f5d1612c685db0739df2a94f33c3b54a2251fe8a18dba65c7b7",
+    "large_region_production_build_attempt001.log": "e2b48b678b87c767e8cf5f0e54d20571b4993578584fc02d51c591e56843f347"
+  },
+  "checks": [
+    "server lib test build",
+    "anvil 16 passed",
+    "storage 58 passed",
+    "corrupt spawn region 1 passed",
+    "chunk region integration 1 passed",
+    "server production build"
+  ],
+  "limits": [
+    "256 MiB maximum total referenced sectors on load",
+    "unreferenced sectors are rewritten as zero holes",
+    "Windows staging requires sparse-file support for regions over 4 MiB",
+    "external chunk writes remain unsupported"
+  ],
+  "scope": "isolated CPU tests only; Native parity and GUI not established"
+}

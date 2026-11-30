@@ -1,0 +1,33 @@
+{
+  "slice": "data-driven block loot-table evaluation",
+  "commit": "7fff8cc4a",
+  "date": "2026-11-29",
+  "native_reference": {
+    "LootTable.java": "DIRECT_CODEC L44-58; getRandomItemsRaw L90-101; pools/entries/modifier flow",
+    "LootPool.java": "addRandomItems L91-100: rolls + floor(bonus*luck); weighted entry selection L59-89",
+    "FireBlock etc": "n/a; the pinned table JSON was extracted verbatim from server-26.3.jar data/minecraft/loot_table/blocks/*.json"
+  },
+  "naming_correction": "There is no LootDataLookup.java in 26.3; tables are loaded through RegistryDataLoader.RELOADABLE_REGISTRIES with LootTable.DIRECT_CODEC, from data/minecraft/loot_table/ (singular).",
+  "changes": [
+    "Pinned 11 vanilla block loot tables (stone, deepslate, grass_block, dirt, sand, oak_log, gravel, coal_ore, iron_ore, cobblestone, cobbled_deepslate) as Rust constants; generator kept in evidence dir.",
+    "Added a serde evaluator implementing pools, conditions, weighted entries, alternatives, and the block-loot condition/function subset.",
+    "block_drops now evaluates the pinned native table with a deterministic seed instead of a hardcoded match."
+  ],
+  "checks": [
+    {"filter": "loot_tables", "passed": 7, "failed": 0},
+    {"filter": "block_drops_uses_pinned", "passed": 1, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "storage::tests", "passed": 60, "failed": 0},
+    {"filter": "fire_", "passed": 9, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "bed_respawn", "passed": 2, "failed": 0}
+  ],
+  "client_exe_sha256": "6F38AB0D0E18D8ECE01F6F2E4D6DA81DFD8CA164448F1BFFF460832544BD756C",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/LOOT_TABLES_VERIFY_20261129.log",
+  "limits": [
+    "Only 11 of 1201 vanilla block tables are pinned; other blocks still drop nothing (documented boundary).",
+    "Typed number providers, most conditions/functions, nested loot_table/tag entries, mob/entity loot, and custom datapack tables are not implemented.",
+    "Fortune apply_bonus uses a simplified ore_drops calculation; binomial_with_bonus_count is not implemented.",
+    "The seed is derived from the block name for determinism, not the vanilla level random sequence."
+  ]
+}

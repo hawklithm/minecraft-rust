@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.flight_abilities_and_motion",
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "validation_scope": "Focused client library unit tests only; no GUI, full suite, or standalone/full-platform build.",
+  "test_runs": [
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib flight",
+      "exit_code": 0,
+      "result": "4 passed, 0 failed, 328 filtered out",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_flight_targeted_tests.log"
+    },
+    {
+      "command": "cargo test -p rust_client --locked --offline creative_double_jump_predicts_flight_and_queues_native_ability_packet -- --exact",
+      "exit_code": 1,
+      "result": "No Cargo.toml at repository root; corrected to --manifest-path rust_client/Cargo.toml."
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline game::tests::creative_double_jump_predicts_flight_and_queues_native_ability_packet -- --exact",
+      "exit_code": 1,
+      "result": "Compile caught E0503 borrow of player abilities in physics call; fixed by computing jump_for_physics before mutable borrow."
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline creative_double_jump_predicts_flight_and_queues_native_ability_packet",
+      "exit_code": 1,
+      "result": "Initial test build caught inaccessible sibling test helper flat_world; fixture was made self-contained."
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib flight",
+      "exit_code": 1,
+      "result": "Initial numeric assertion compared absolute y to a delta; observed Native float result position=64.15000000596046 velocity=0.09000000357627869. Assertion corrected to absolute expected position 64.15 with 1e-6 tolerance."
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib flight",
+      "exit_code": 101,
+      "result": "Follow-up attempt before the initial-state ordering correction: 4 passed, 1 failed; explicit supplied CB 65 abilities were being mode-adjusted, which suppressed the expected spectator transition sync. Corrected so mode flags are synthesized only when abilities are absent.",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_flight_followup_tests.log"
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib flight",
+      "exit_code": 0,
+      "result": "5 passed, 0 failed, 328 filtered out",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_flight_followup_tests_pass2.log"
+    }
+  ],
+  "source_sha256": {
+    "rust_client/src/client.rs": "253F198E9753F65D9716F9CD5FE13933D3F008157C94D06DEADA457E7B4854DD",
+    "rust_client/src/game.rs": "1EE9F0294A4DC3AB915E42DC78146EBD27D9A6D54EA06767A5BA7AF039D96572",
+    "rust_client/src/physics.rs": "175C4CB48BCDBE3E4D3FBA78480DDAD37A591B8CC1E5049F706E3747FCD72386"
+  },
+  "notes": [
+    "Tests ran with locked dependencies and --offline.",
+    "Historical nonzero runs are retained here for traceability; all listed causes were corrected before the final 4/4 focused run.",
+    "The initial 4/4 passing receipt/log is preserved. Follow-up mode lifecycle validation is recorded separately; the first follow-up attempt is also retained with its corrected cause."
+  ]
+}

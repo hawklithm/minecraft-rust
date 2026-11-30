@@ -1,0 +1,29 @@
+{
+  "target": "Pinned Minecraft Java26.3/protocol777/world5023 local jars",
+  "scope": "Real default Consumable ITEM_USED statistic award, per-UUID statistics lifecycle, and actual REQUEST_STATS response; do not expand all statistic producers.",
+  "native_checks": [
+    "Verify Stats.ITEM_USED raw type/value registry mapping and Consumable.onConsume award ordering before effects/remainder/stack consumption.",
+    "Verify exact StatsCounter increment/clamp, ServerStatsCounter JSON/DataVersion/load error rules and sendStats dirty-set behavior. REQUEST_STATS must use actual Native semantics, not an invented full snapshot if Native sends dirty deltas.",
+    "Verify whether initial load marks all dirty; preserve existing valid other-stat categories on load/save even though new producers are ITEM_USED only.",
+    "Stats live in same selected isolated world stats/<uuid>.json, never playerdata NBT, no global/temp hardcoded destination. Old-session token must not save over new UUID session or leak counts."
+  ],
+  "ownership": [
+    "new rust_server/src/player_stats.rs or equivalent dedicated statistics module",
+    "rust_server/src/main.rs module declaration only",
+    "rust_server/src/block_interaction.rs stats lifecycle field/prepared session state/commit/leave/save + real completion ITEM_USED award + request send/drain helper and focused units",
+    "rust_server/src/storage.rs only if needed for true world stats root accessor/persistence boundary; do not edit unrelated storage codecs",
+    "rust_server/src/connection.rs SB_CLIENT_COMMAND actual REQUEST_STATS branch plus focused direct caller tests only; no login/admission/run_command modifications"
+  ],
+  "validation": [
+    "Meaningful units: actual default Consumable completion awards original item exactly once; partial/interrupted use awards zero.",
+    "UUID prepare/commit/leave/cold read preserves counts; stale old token cannot overwrite new session.",
+    "Actual request dispatch uses existing CB_AWARD_STATS codec raw IDs/counts and correct dirty lifecycle, not debug-only command.",
+    "Parse/load/persistence retains supported other categories; malformed/unknown rules match Native or explicitly document remaining datafix limitations.",
+    "Do not run Cargo yourself: movement_admission is sole server compiler. Report source freeze then coordinate one warm build and targeted filters; no GUI."
+  ],
+  "constraints": [
+    "No real save; temporary test world only.",
+    "Root stages/commits source locally; no push/logs/docs/media/worlds/backups.",
+    "Parent full-statistics/gameplay remains partial; no98claim."
+  ]
+}

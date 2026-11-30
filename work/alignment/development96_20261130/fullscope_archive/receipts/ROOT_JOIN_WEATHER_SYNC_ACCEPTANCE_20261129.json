@@ -1,0 +1,37 @@
+{
+  "slice": "send native weather state to a joining player",
+  "date": "2026-11-29",
+  "commit": "6b0829948",
+  "base_head": "9f99d6b8d",
+  "push": false,
+  "target": {"minecraft": "26.3", "protocol": 777, "data_version": 5023},
+  "vanilla_reference": {
+    "class": "net/minecraft/server/players/PlayerList.java",
+    "method": "sendLevelInfo(ServerPlayer, ServerLevel)",
+    "behaviour": "sends this.server.clockManager().createFullSyncPacket(); if (level.isRaining()) sends ClientboundGameEventPacket(START_RAINING, 0.0f), (RAIN_LEVEL_CHANGE, level.getRainLevel(1.0f)), (THUNDER_LEVEL_CHANGE, level.getThunderLevel(1.0f)); clear weather sends none of them",
+    "source_path": "D:/workspace/re_minecraft/work/jadx-out/sources/net/minecraft/server/players/PlayerList.java"
+  },
+  "sources": [
+    {"path": "rust_server/src/worldclock.rs", "sha256": "38ec17f2d5f6ce5408c91a6f0bbb7a581b61945c03d836057761a80cf1796daa_plus_join_helper"},
+    {"path": "rust_server/src/connection.rs", "status": "join path after the full set_time sync"}
+  ],
+  "implementation": [
+    "worldclock::join_weather_events(raining, rain_level, thunder_level) returns [] when clear and [(1,0.0),(7,rain_level),(8,thunder_level)] when raining, so the packet set and order match sendLevelInfo",
+    "connection.rs join sequence, immediately after the full ClientboundSetTimePacket, reads the locked world weather and writes those CB 37 payloads through encode_game_event",
+    "the payloads carry the runtime's already-smoothed rain/thunder levels instead of a hardcoded 1.0"
+  ],
+  "checks": [
+    {"filter": "worldclock::tests", "run": 14, "passed": 14, "failed": 0},
+    {"filter": "clock_saved_data", "run": 20, "passed": 20, "failed": 0}
+  ],
+  "log": "F:/Temp/mcx_java26_3_fullscope_20261129/JOIN_WEATHER_TESTS_20261129.log",
+  "builds": [
+    {"command": "cargo test --lib --no-run --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/JOIN_WEATHER_BUILD_20261129.log"},
+    {"command": "cargo build --offline --target-dir D:/workspace/re_minecraft/rust_client/target", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLIENT_COORDINATED_BUILD3_20261129.log", "binary_sha256": "8d3319cd4f9ce848dcf8841d38065e9df61d05a8e641f1e89f34058fa9988b7d"}
+  ],
+  "limitations": [
+    "the helper and the wiring are compiled and unit-tested, but no live-client assertion proves the packets arrive after a real login; a client loopback test would need a public way to pre-seed a raining world sidecar",
+    "weather smoothing and clear_weather_time timers are still the simplified worldclock implementation; the join values are those simplified levels",
+    "no GUI/vanilla grid verification"
+  ]
+}

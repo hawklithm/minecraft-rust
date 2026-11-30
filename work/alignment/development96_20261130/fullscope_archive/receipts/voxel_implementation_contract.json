@@ -1,0 +1,41 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777,
+    "native_state_count": 35723,
+    "implementation_threshold_percent": 98
+  },
+  "owner": "voxel_physics",
+  "base_commit": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+  "slice": "Shared native collision shapes and production collision consumers",
+  "owned_source_paths": [
+    "tools/gen_collision_shapes.py",
+    "component_core/src/voxel.rs",
+    "component_core/data/collision_shapes_26_3.bin",
+    "rust_client/src/physics.rs",
+    "rust_server/src/mob_spawn.rs"
+  ],
+  "shared_owner_coordination": "component_core/src/lib.rs belongs to the Consumable owner; request only its module declaration there. Do not modify Consumable/registry/hash modules or rust_server/src/block_interaction.rs while the Consumable slice is integrating.",
+  "required_behavior": [
+    "Use actual native getCollisionShape and full-face support results from the fixed official jar, never render quads or outline/pick geometry.",
+    "Bind the native cached-versus-contextual collision path before classifying states. Preserve state identities and exact AABB coordinates.",
+    "Provide one shared shape query/data model for client physics and server collision consumers. Track position, world and entity context requirements explicitly.",
+    "Integrate verified native shapes into reachable client and server collision paths; data-only or test-only helpers do not complete the slice.",
+    "Handle slabs, stairs, fences, empty collision plants, fluids and state changes correctly, using caller-appropriate collision context.",
+    "Enumerate all context-dependent owners and remaining adaptations. No silent unit-cube approximation may be reported as native-equivalent."
+  ],
+  "staging": {
+    "first_checkpoint": "Verified native cached/state-local shape data plus working shared loader and production consumers; the overall VoxelShape capability remains PARTIAL if contextual states are still unsupported.",
+    "full_completion": "All required native contexts and dynamic owners are implemented and integrated. Continue the full 98-percent implementation goal beyond the first checkpoint."
+  },
+  "validation": "Basic CPU unit tests for shape identities/bounds, collision outcomes for representative non-full blocks and empty shapes, negative coordinates, state changes and required context behavior; no GUI, repeated four-grid sessions or pixel/visual acceptance.",
+  "generation": "Portable explicit Java/javac/classpath inputs, verify the fixed jar/version/protocol, keep extraction logs and provenance receipts under F:/Temp/mcx_voxel_implementation_20261129; commit only required code/data/basic fixtures.",
+  "do_not_change": [
+    "Cargo dependency versions",
+    "Old frozen binaries",
+    "Evidence worlds",
+    "Unrelated item component code",
+    "Spawn candidate order/fallback without separate contract"
+  ],
+  "commit": "Root reviews, integrates and commits completed implementation stages; no push."
+}

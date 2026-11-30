@@ -1,0 +1,36 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+  "feature_ids": [
+    "server.login",
+    "server.player_lifecycle"
+  ],
+  "implemented": [
+    "Authenticated UUID and connection token registry with actual duplicate kick/done consumers",
+    "Capacity checked before old-session kick; startup ops.json bypass flag follows Dedicated override",
+    "Config prepares isolated playerdata snapshot; final duplicate/capacity/key check and World registration are atomic",
+    "Token-owned save/leave, transient use/cooldown/cache cleanup and peer PlayerInfoRemove before completion"
+  ],
+  "basic_cpu_tests": {
+    "passed": 4,
+    "ops_log": "ops_json_parser_test_attempt_001.log",
+    "owner_log": "login_admission_reuse_tests_20261129.log",
+    "ops_log_sha256": "E6E243C143B6E32253436EAD698292470F683FB31E817FF4F2D76EBF93C4B282",
+    "owner_log_sha256": "A9199DA635014CE548E70C306DC88DE372D9444D491F1023FDA4CF539DCACDD8",
+    "test_executable_sha256": "6D0BE529D1EA7D01E8F968618FF3229B25E210B08CB79346D069D72724B53676",
+    "source_sha256": {
+      "rust_server/src/connection.rs": "B0D117D5F0EB6EC170C3E5C74ECEA09BAB4266B7A127D0E73454566D1B30809A",
+      "rust_server/src/server.rs": "BE8917922229C2B9F654ED7F00F1FDB5B60BEE9F06D6C0F33851C7738088825B",
+      "rust_server/src/session.rs": "3B6E3C51090703171B120A2C554894122651CA0C5AF875AE0C2D4CEC1FF63ABC",
+      "rust_server/src/block_interaction.rs": "B7DB41688B7DB24BD63A33B84E91F933F4A383193849C13B1266E37DCBFC4931",
+      "rust_server/src/game_packets_extra.rs": "2B56E1A0D99D21CA6FFFC9E2640F2A5BB722D2A0108FAD858ED8FAA21B289049"
+    }
+  },
+  "remaining": [
+    "UUID playerdata filename migration and temporary legacy name/collision restriction",
+    "Exact600server-tick login loop (current duplicate wait uses wall30s approximation)",
+    "Ban/whitelist/IP and full permission/operator mutation policy",
+    "No GUI or normal-account acceptance"
+  ],
+  "pushed": false
+}

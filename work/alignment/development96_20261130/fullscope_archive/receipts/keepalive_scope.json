@@ -1,0 +1,70 @@
+{
+  "feature": "server_keepalive_lifecycle",
+  "protocol": 777,
+  "native_contract": {
+    "source": "keepalive_native/ServerCommonPacketListenerImpl.javap.txt",
+    "challenge_interval_ms": 15000,
+    "clock": "Util.getMillis monotonic elapsed clock",
+    "constructor": "keepAliveTime=now; pending=false; latency=CommonListenerCookie.latency",
+    "send": "if !singleplayerOwner && elapsed>=15000: if pending disconnect timeout; else checkIfClosed(now), then pending=true, keepAliveTime=challenge=now, send i64 challenge",
+    "response": "only pending && id==challenge accepts; latency=(old*3 + (int)(now-keepAliveTime))/4; pending=false; any other response disconnects unless singleplayerOwner",
+    "closed_listener": "checkIfClosed returns false if closed; after 15000ms from close it times out; otherwise it suppresses challenge",
+    "phase_transition": "new listener resets keepAliveTime=now and pending=false, preserving latency through CommonListenerCookie",
+    "wire": "config CB disconnect id 2, keep_alive id 4; SB finish_configuration id 3, keep_alive id 4; play CB keep_alive id 45 / disconnect id 32; SB keep_alive id 28; all keep_alive bodies are exactly signed i64 big-endian",
+    "latency_broadcast": "PlayerList.tick increments sendAllPlayerInfoIn once per server tick; when >600 (601st tick), broadcast UPDATE_LATENCY-only for all players, reset counter to 0"
+  },
+  "current_source": {
+    "config": "Implemented: config CB id 4 uses BE i64 monotonic challenge and SB id 4 exact 8-byte response consumer; previous LE counter path removed.",
+    "play": "Implemented: play CB id 45 uses same pending challenge state and SB id 28 exact 8-byte response consumer; previous 5s Unix epoch path removed.",
+    "latency": "Implemented: accepted replies update runtime World latency only; login/pairing read getter; UPDATE_LATENCY-only broadcast emitted on World global 601-tick due flag.",
+    "lifecycle": "Implemented: configuration-to-play same-connection listener reset clears pending and resets challenge timer while retaining smoothed latency."
+  },
+  "implementation_scope": {
+    "files": [
+      "rust_server/src/session.rs",
+      "rust_server/src/connection.rs"
+    ],
+    "planned_state_api": "KeepAliveState::new(now_ms, latency), reset_phase(now_ms), tick(now_ms, owner_exempt, closed_since_ms)->KeepAliveAction, receive(now_ms,id,owner_exempt)->KeepAliveResponse; unit-testable with injected monotonic milliseconds",
+    "world_api_requested_from_core": "BlockWorld::player_latency_ms(key:u64)->u32 and set_player_latency_ms(key:u64, latency:u32), connection-local/runtime only, not persistent",
+    "latency_consumer": "set only on accepted keepalive response; current login/pairing use getter; World central tick_world_at increments the 601-tick cadence and exposes a one-shot due flag; connection broadcasts UPDATE_LATENCY-only once due",
+    "limitations": [
+      "Rust server has no singleplayer-owner identity path; runtime dedicated connections use owner_exempt=false",
+      "no native closed-listener state is currently modeled; do not synthesize closed state",
+      "latency update broadcast cadence/cookie transfer beyond the same config-to-play connection must remain explicit PARTIAL if source lacks an existing caller"
+    ]
+  },
+  "status": "PARTIAL",
+  "implementation": {
+    "files": [
+      "rust_server/src/session.rs",
+      "rust_server/src/connection.rs",
+      "rust_server/src/block_interaction.rs"
+    ],
+    "state": "Native common keepalive lifecycle implemented for this dedicated Rust server path",
+    "tests": [
+      "keepalive_ Cargo filter: 5 passed",
+      "player_latency_tests on the same test executable: 1 passed",
+      "git diff --check passed",
+      "Exact encoder filter connection::player_latency_update_tests::latency_update_packet_contains_only_update_latency: 1 passed on existing test executable"
+    ],
+    "binary_sha256": "29695502590A8FEB512E36AFD4196662C6EF2DA04C74CF5915B0539F07DBF628",
+    "source_sha256": {
+      "connection": "69894D34549F8657C1C51567B85F8ABE55A18C62BB82B4497DF80E34630B2B07",
+      "session": "C3254CE7610166277E14C07A1AB849FE43F4F112D1C0481ED27E2C41380ECF33",
+      "block_interaction": "08895E1EB0BC3D7139A4C8972A0788FE0053DE000243B1B011755215AB5CBB1B"
+    },
+    "limitations": [
+      "No singleplayer-owner identity/exemption path exists in this dedicated runtime; runtime uses owner_exempt=false.",
+      "Native closed-listener grace tracking has no equivalent close-state source and is not modeled.",
+      "Teleport/collision movement solver parity is outside this keepalive slice."
+    ],
+    "latency_encoder_test_log": "F:/Temp/mcx_java26_3_fullscope_20261129/server_latency_update_encoder_test.log",
+    "latency_encoder_test_log_sha256": "3F01FD18E291183160C91DF7F6DE6352FC178AC03EC8DC54B98CCD8E2CA7DFA5"
+  },
+  "protocol_id_evidence": {
+    "source": "E:/tools/jdk-25/bin/javap.exe -classpath work/server-libs/server-26.3.jar -p -c net.minecraft.network.protocol.configuration.ConfigurationProtocols",
+    "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+    "observed": "ConfigurationProtocols serverbound builder adds CommonPacketTypes.SERVERBOUND_KEEP_ALIVE immediately after SERVERBOUND_FINISH_CONFIGURATION (ids 4 and 3)",
+    "native_latency_source": "keepalive_native/ServerCommonPacketListenerImpl.javap.txt plus root-provided server_abilities_playerlist_javap.txt PlayerList.tick binding"
+  }
+}

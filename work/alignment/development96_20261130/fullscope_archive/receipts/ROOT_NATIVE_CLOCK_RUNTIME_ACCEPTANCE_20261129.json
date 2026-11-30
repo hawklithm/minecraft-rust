@@ -1,0 +1,75 @@
+{
+  "slice": "native world clock runtime and ServerLevel weather cycle",
+  "date": "2026-11-29",
+  "base_head": "6b0829948",
+  "push": false,
+  "target": {"minecraft": "26.3", "protocol": 777, "data_version": 5023},
+  "sources": [
+    {"path": "rust_server/src/worldclock.rs", "sha256": "3b2a2a3a9f4ff49622f774972ed6b7ac781e3f278b067818488133df7ae50524"},
+    {"path": "rust_server/src/block_interaction.rs", "sha256": "5ed8d9fb976f00b1dae76386013293fa9ff5d4b78518d3122ac49ef8e4dc1a67"},
+    {"path": "rust_server/src/connection.rs", "sha256": "c269adb22802e7f1d02cb51831c66926be39afffc7a0f7b80525c838149c5a6b"}
+  ],
+  "vanilla_ground_truth": [
+    "net/minecraft/world/clock/ServerClockManager.java:188-195 ServerClockInstance#tick (partialTick += rate; full = floor; partialTick -= full; totalTicks += full; nothing but game_time advances when paused)",
+    "net/minecraft/world/clock/ServerClockManager.java:221-225 packNetworkState (paused = instance.paused || !ADVANCE_TIME; wire rate = paused ? 0.0 : rate)",
+    "net/minecraft/world/clock/ServerClockManager.java:94-136 setTotalTicks (also clears partialTick) / addTicks (max(total+t,0)) / setPaused / setRate",
+    "net/minecraft/world/clock/ClockState.java:16-28 total_ticks (LONG, required), partial_tick (FLOAT, default 0), rate (POSITIVE_FLOAT, default 1), paused (BOOL, default false)",
+    "net/minecraft/server/level/ServerLevel.java:667-739 advanceWeatherCycle (clear countdown parks rain/thunder timers at 0/1; countdown flips the boolean at 0; resample from RAIN_DELAY/RAIN_DURATION/THUNDER_DELAY/THUNDER_DURATION when the timer is <= 0; 0.01 level ramp clamped to [0,1]; level event first, then the flip packets)",
+    "net/minecraft/server/level/ServerLevel.java:224-227 RAIN_DELAY 12000..180000, RAIN_DURATION 12000..24000, THUNDER_DELAY 12000..180000, THUNDER_DURATION 3600..15600",
+    "net/minecraft/world/level/Level.java isRaining() = canHaveWeather() && getRainLevel(1.0f) > 0.2; isThundering() = getThunderLevel(1.0f) > 0.9",
+    "net/minecraft/server/level/ServerLevel.java:670 wasRaining is captured from the level, before WeatherData is advanced",
+    "net/minecraft/server/level/ServerLevel.java:444-453 tickTime advances gameTime independently of the clock and of weather",
+    "net/minecraft/server/level/ServerLevel.java:658-665 prepareWeather sets level 1.0 when the loaded WeatherData is raining",
+    "net/minecraft/server/MinecraftServer.java:1749-1756 setWeatherParameters writes clear_weather_time, rain_time and thunder_time = rainTime, no broadcast",
+    "net/minecraft/server/commands/WeatherCommand.java:32-64 clear samples RAIN_DELAY, rain samples RAIN_DURATION, thunder samples THUNDER_DURATION when no duration is given",
+    "net/minecraft/server/commands/TimeCommand.java:175-196 setTotalTicks errors when already at that value; addTicks reports the new absolute total",
+    "net/minecraft/commands/arguments/TimeArgument.java:36-67 units are \"\" and t (1) and s (20), rounded, minimum enforced"
+  ],
+  "implemented": [
+    "WorldClock holds the native quadruple day_time(total_ticks)/partial_tick/rate/paused; tick() accumulates the fractional rate exactly, does nothing but gameTime when paused, and saturates instead of overflowing",
+    "set_total_ticks (absolute, clears partial) and add_ticks (absolute accumulate, floor 0) replace the old within-cycle set_phase; every caller now uses native semantics",
+    "network_rate() mirrors packNetworkState, so a paused clock reports 0.0 on the wire while the saved rate is preserved",
+    "Weather carries clear_weather_time plus the signed rain/thunder timers and implements advanceWeatherCycle: clearing parks timers at 0/1 and forces clear, otherwise the timers count down, flip at 0 and resample from the native UniformInt ranges when <= 0",
+    "rain/thunder level ramp of 0.01/tick clamped to [0,1]; flip events are decided by the native thresholds (>0.2 rain, >0.9 thunder) on the level, not by the WeatherData boolean, and level events are emitted before the toggle packets",
+    "advanceWeatherCycle re-samples with a deterministic xorshift seed so the ranges are closed and reproducible; weather timers use saturating arithmetic",
+    "/weather maps native WeatherCommand semantics: clear -> clear_weather_time with RAIN_DELAY sampling, rain -> RAIN_DURATION, thunder -> THUNDER_DURATION, and thunder_time mirrors rain_time",
+    "/time set|add parse the native TimeArgument syntax (bare/t ticks, s = 20 ticks, rounded, negative and unknown units rejected), /time set reports already-at-value instead of rebroadcasting",
+    "load adopts whatever rate/partial/paused/clear_weather_time the sidecar holds; only a non-finite partial_tick is refused, because a runtime clock cannot hold it",
+    "save writes the full native state back (rate, partial_tick, paused, clear_weather_time included) instead of the previous fixed subset",
+    "set_time packets (join full sync and /time updates) carry total_ticks, partial_tick and the network rate"
+  ],
+  "checks": [
+    {"filter": "worldclock::tests", "run": 21, "passed": 21},
+    {"filter": "clock_saved_data", "run": 20, "passed": 20},
+    {"filter": "native_clock_and_weather", "run": 2, "passed": 2},
+    {"filter": "legacy_level_time_migrates", "run": 1, "passed": 1},
+    {"filter": "full_native_clock_and_weather_runtime_state", "run": 1, "passed": 1},
+    {"filter": "every_legal_native_clock_state", "run": 1, "passed": 1},
+    {"filter": "non_finite_native_clock", "run": 1, "passed": 1},
+    {"filter": "corrupt_native_weather", "run": 1, "passed": 1},
+    {"filter": "set_time_and_weather_queue", "run": 1, "passed": 1},
+    {"filter": "time_command_uses_native_arguments", "run": 1, "passed": 1},
+    {"filter": "weather", "run": 14, "passed": 14},
+    {"filter": "clock", "run": 51, "passed": 51}
+  ],
+  "checks_log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_RUNTIME_VERIFY10_20261129.log",
+  "builds": [
+    {"command": "cargo test --lib --no-run --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLOCK_RUNTIME_BUILD17_20261129.log", "new_lib_test_executable_sha256": "ed6c274efd7b036484ac7a6dff6bf51760f646de43b0de0fbdad12a134b5811d"},
+    {"command": "cargo build --offline --target-dir D:/workspace/re_minecraft/rust_client/target", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLIENT_COORDINATED_BUILD5_20261129.log", "binary_sha256": "976d45dd5b6fba83b3c4a42323c9e7e7570905366ed480843d34b5a6a6bbc39b"}
+  ],
+  "failed_attempts_kept": [
+    "11 compile errors across four builds: impl FnMut moved twice in the resample helper, i64 vs u64 seed type, missing io::Write import in a test, private WorldClocksSavedData.root in a test, stale set_phase call, i32 vs u32 modulo types",
+    "5 wrong test expectations of my own, each corrected against the Java instead of the code: fractional accumulation (0.25 for 10 ticks is 2 whole ticks, not 5), the ramp-only first tick after /weather, the 0.2 threshold crossing being float-accumulation dependent, and the clear-window parking of the timers at 0/1",
+    "the pre-existing HEAD failure block_interaction::e66_tests::shared_drop_partial_pickup_and_metadata_keep_payload (asserts repair cost 3, receives 10) was reproduced on a stashed clean HEAD build and is unrelated to this slice"
+  ],
+  "independent_review": "no reviewer subagent completed (two failures, no output); the native comparison was done by the root agent directly against the decompiled ServerClockManager/ServerLevel/Level/WeatherCommand/TimeCommand/TimeArgument sources, which is what caught the missing 0.2/0.9 threshold semantics and the absolute-total /time semantics",
+  "limitations": [
+    "no real client verifies the packets; CPU + isolated storage only",
+    "ADVANCE_TIME / ADVANCE_WEATHER gamerules are not consulted: the runtime always advances, and the network rate only reflects the paused flag",
+    "no time markers (ClockTimeMarkers / /time set <timemarker>) and no timelines, so ClockTimeMarker, Timeline and packNetworkState of other clocks are absent",
+    "the_end clock is preserved but not advanced or exposed on the wire",
+    "weather level initial state on load is set to 0/1 from the boolean (prepareWeather), not to the exact pre-save level, because the gradient is not persisted by Native either",
+    "sky_darken is still a piecewise approximation and stays unwired from lighting",
+    "random draw is not java.util.Random; ranges and ordering match, the exact sample values do not"
+  ]
+}

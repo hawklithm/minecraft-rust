@@ -1,0 +1,23 @@
+{
+  "target": "Pinned Java26.3/protocol777; Native StatsScreen, ClientPacketListener and StatFormatter",
+  "owner": "root",
+  "scope": "Actual CB_AWARD_STATS checked decode and generation-owned counter; pause-menu Statistics request/loading and General/Items/Mobs screens, scroll and item column sorting.",
+  "owned": [
+    "rust_client/src/statistics.rs new",
+    "rust_client/src/lib.rs module",
+    "rust_client/src/game.rs NetState statistics and CB4 packet consumer only",
+    "rust_client/src/renderer/hud.rs stats projection/draw and pause row",
+    "rust_client/src/renderer/screens.rs stats screen widgets/layout",
+    "rust_client/src/renderer/window.rs menu activation/input/HUD synchronization only; outline GPU fields/init/recreate/render/exit belong client_scope_catalogue",
+    "tools/NativeStatsFixture.java generator + rust_client/data/statistics_26_3.json factual runtime dataset + server stats fixture formatter rows"
+  ],
+  "rules": [
+    "Atomically apply CB4 deltas, retain absent values, including empty packet response; reject malformed/trailing/unknown-registry input before mutation.",
+    "Reset only with actual connection generations; retain through respawn. Open queues real SB12 REQUEST_STATS once and waits for next valid response revision, including empty map.",
+    "Native General lists all registered custom stats sorted by localized name, using Native formatter type. Items includes positive item or mined-block stats; Mobs includes positive killed/killed_by.",
+    "Item columns mined/broken/crafted/used/picked_up/dropped, comparator sort direction and tie ID follow pinned Native. Do not conflate block-state id with block registry id.",
+    "Use actual GUI draw and widgets/scroll controls; no debug-only output. Display English via existing language table; full multi-language/resource workflow remains separate gap.",
+    "No GUI/GPU acceptance before98; one coordinated warm client build and focused units after both Root+outline freeze. Source completeness and visual parity remain distinct.",
+    "No push/docs/logs/media/worlds/backups in code commits."
+  ]
+}

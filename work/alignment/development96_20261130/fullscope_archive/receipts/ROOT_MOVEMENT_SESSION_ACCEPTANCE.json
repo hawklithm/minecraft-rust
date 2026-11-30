@@ -1,0 +1,31 @@
+{
+  "result": "MOVEMENT_SESSION_SLICE_ACCEPTED",
+  "source_head": "c4b50c11ea590dc6001c38854e72357d3fb7c6c0",
+  "source_files": [
+    "rust_server/src/connection.rs",
+    "rust_server/src/session.rs"
+  ],
+  "native": "ROOT_NEXT_NATIVE_STATE_REVIEW.json",
+  "tests": {
+    "passed": 16,
+    "new_focused_state_tests": 2,
+    "receipt": "movement_session_test_receipt.json"
+  },
+  "root_review": [
+    "Compared loaded timer and death/respawn gates to Native bytecode.",
+    "Checked one-position guard precedes loaded gate, pending movement rotation, latest-ID duplicate ACK rejection and skip-MAX wrap.",
+    "Confirmed initial/respawn store the authoritative target and status-effect self/pairing replay has real callers.",
+    "Removed unused teleport mailbox until a real producer exists."
+  ],
+  "comment_only_post_test_change": "Root replaced ACK limitation comment with explicit shortcut marker; no behavior changed.",
+  "current_source_sha256": {
+    "rust_server/src/connection.rs": "0fa55b89480f5a2538358f7ad783c4c8d80ac76653301206320c21b717258754",
+    "rust_server/src/session.rs": "4f8610c2b3b5c87f513de94d464e69d435ab2d871ecaea73423535e3f6d2e78e"
+  },
+  "remaining": [
+    "Full collision/speed movement solver, including ack-reported movement admission.",
+    "TeleportRandomly actual producer and success side effects.",
+    "Vehicle admission, complete dimension and runtime parity."
+  ],
+  "parity_claim": false
+}

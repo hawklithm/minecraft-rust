@@ -1,0 +1,13 @@
+{
+  "result": "AWARD_STATS_CODEC_SLICE_ACCEPTED",
+  "native_evidence": "native_stats_chat/Native.javap.txt",
+  "test_receipt": "award_stats_wire_test_receipt.json",
+  "tests": 1,
+  "root_review": [
+    "Stat registry dispatch and map value require type ID, stat ID and count.",
+    "Both raw IDs and actual debug caller use Native custom/play_time and total_world_time bindings.",
+    "Empty map remains valid; exact nonempty bytes checked."
+  ],
+  "remaining": "No player statistics storage, tracking, dirty sync, or Native statistics UI completion claimed.",
+  "parity_claim": false
+}

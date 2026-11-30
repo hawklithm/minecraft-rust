@@ -1,0 +1,24 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "34e964f461213052a4c7526e1714c9efdc5c4195",
+  "scope": "Actual selected-block OUTLINE shape, merged voxel edges, depth-tested pixel-width triangles and ownership-safe GPU lifetime",
+  "source_sha256": {
+    "rust_client/src/renderer/mod.rs": "be951eda0d7383ec062719dfebc9f98ff7d00f1410de97f95ec5af5a561f94b2",
+    "rust_client/src/renderer/picking.rs": "864cb82594538c23bde5da0406141a7bcbe6550beeea4c9530d8ac1c83b43597",
+    "rust_client/src/renderer/pipeline.rs": "9c5f8a5096325a3b244630221fdc2427cb3f4554fad6845fdfbd1c46ed0ec387",
+    "rust_client/src/renderer/selection_outline.rs": "ffa80213df39603a51b441a81a52d662f8d471b77d0b800798abac5238832049",
+    "rust_client/src/renderer/window.rs": "0689651c693418c776accfcf82017bc628c7890c35f1ab799fa1792a4f5584ca"
+  },
+  "receipt": "selection_outline_test_receipt.json",
+  "receipt_sha256": "af685ea32be669fa22c2ad5f982449c7d0ad499dba510ded5ea20843709710e9",
+  "basic_validation": "Combined client test executable:18 tests passed across7 final filters. Root independently checked each raw pass log/count/hash and renderer+Root source hashes.",
+  "compile_log": "Successful compile originally returned in tool console; no saved raw compile file. Initial failure summaries are not raw log evidence.",
+  "remaining_bounds": [
+    "Adventure/spectator predicates fail closed. High contrast and fog not implemented.",
+    "HUD hide option and dynamic interaction reach/pose picking still require full consumers; current outline uses existing player pick path.",
+    "No GPU device or GUI comparison; current pass is source/CPU only."
+  ],
+  "entire_parent_feature_complete": false,
+  "gui": "not_run",
+  "push": "not_performed"
+}

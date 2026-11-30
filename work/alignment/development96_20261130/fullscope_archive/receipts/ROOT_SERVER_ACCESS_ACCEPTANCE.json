@@ -1,0 +1,24 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "764ce10ecd2779c4773b70f1f57ae9bd1ca176e0",
+  "reviewed_integrated_head": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+  "scope": "Startup UUID bans, whitelist/operator exemption, IP bans, expiry and typed disconnect reasons",
+  "source_hashes": {
+    "rust_server/src/connection.rs": "83ba42db09fe6b2ceff91183c5573f8affcca16a8a9daf5c49ffa1e02ea3f872",
+    "rust_server/src/main.rs": "9a3615124807b1f010bf8f888647acc01dee7c79061ed10b0601d5c1aff1223e",
+    "rust_server/src/server.rs": "add18e68fe092e69e2174dbcd3bb000aedc2a47a21cec2cef4837e1d147c0bfd",
+    "rust_server/src/server_access.rs": "b12f67d240f6ac92a710651e12c716fda0b0640e735b7fd1c211011d6bbeed43",
+    "rust_server/src/session.rs": "34eebbf0f9763a9647f35e825f38e071c0684b5cd5e6e02f353be9ed36fa4428"
+  },
+  "evidence_receipts": {
+    "server_access_test_receipt.json": "caeb8375f22d409dbac7c21966afbc1036685659d1e056ae99f618b6daf3a1ef"
+  },
+  "remaining_bounds": [
+    "Runtime command mutation/reload/writeback not implemented.",
+    "Date leniency and local-zone expiry display remain partial."
+  ],
+  "gui": "not_run",
+  "normal_account_acceptance": "blocked_no_account",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

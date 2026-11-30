@@ -1,0 +1,40 @@
+{
+  "slice": "connect the daylight cycle to real brightness consumers",
+  "commit": "d3be8b07f",
+  "date": "2026-11-29",
+  "scope": "rust_server only; client rebuilt for coordinated-build proof only",
+  "native_reference": {
+    "LevelReader.java": "getMaxLocalRawBrightness(pos) L165-173 uses getSkyDarken() as the sky dampening; getEffectiveSkyBrightness L176-177 = max(sky - skyDarken, 0)",
+    "Level.java": "skyDarken = 15 - SKY_LIGHT_LEVEL at L559; isNight L368 uses skyDarken < 4",
+    "Monster.java": "isDarkEnoughToSpawn L85-96 uses getMaxLocalRawBrightness for the final light test",
+    "SpreadingSnowyBlock.java": "L56 uses getMaxLocalRawBrightness(pos.above()) >= 9 for spread/survival"
+  },
+  "gap_before_slice": "WorldClock::sky_darken() had no production caller; raw_brightness() hardcoded a sky darkening of 0, so night did not affect mob spawning, sunburn, or plant spread.",
+  "changes": [
+    "rust_server/src/block_interaction.rs: raw_brightness now subtracts clock.sky_darken() from the sky-light nibble before maxing with block light.",
+    "rust_server/src/mob_spawn.rs: new flat-plains fixture and test proving that surface monsters spawn at midnight (brightness 4) and do not spawn at noon (brightness 15)."
+  ],
+  "build": {
+    "server": "cargo test --lib --no-run, warm target, finished in 15.47s (two earlier test-expectation failures corrected: native skyDarken at midnight is 11, leaving brightness 4, not 0; the first spawn fixture used the ocean biome, which has no surface monsters; fixed with a plains fixture)",
+    "server_test_exe_sha256": "F77FE8BA6B135ED60FE56DB5C57131326DCD09D9DD8026B4374231CA1C041A82",
+    "client_exe_sha256": "25636312AF4788F2303326C056DE21D18B804FFE3539E290A138A318738811E1"
+  },
+  "checks": [
+    {"filter": "daylight_darkens_surface", "passed": 1, "failed": 0},
+    {"filter": "night_time_allows_surface", "passed": 1, "failed": 0},
+    {"filter": "daylight_blocks_monster", "passed": 1, "failed": 0},
+    {"filter": "mob_spawn", "passed": 14, "failed": 0},
+    {"filter": "mob_ai", "passed": 28, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "border", "passed": 23, "failed": 0},
+    {"filter": "connection::", "passed": 54, "failed": 0},
+    {"filter": "food", "passed": 25, "failed": 0},
+    {"filter": "crop", "passed": 5, "failed": 0}
+  ],
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/DAYLIGHT_CYCLE_VERIFY_20261129.log",
+  "limits": [
+    "sky_darken remains a piecewise-linear approximation of the datapack SKY_LIGHT_LEVEL timeline; no timeline/marker decoding yet.",
+    "Chunk light nibbles are still generated at generation time and are not recomputed when the clock changes; only the raw-brightness computation subtracts sky darkening.",
+    "No visual/GUI four-grid verification; the change is verified at the CPU behavior level."
+  ]
+}

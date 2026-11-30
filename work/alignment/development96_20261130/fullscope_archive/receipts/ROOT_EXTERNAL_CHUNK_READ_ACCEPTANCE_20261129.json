@@ -1,0 +1,45 @@
+{
+  "commit": "3c11cfc4d",
+  "source_sha256": {
+    "rust_server/src/anvil.rs": "939a5f4f396a16ae73c68adf294461c60d4b79075479342bbd5ffca343b30e5d",
+    "rust_server/src/block_interaction.rs": "919ad15a80c48750ea218e384e0ce9d92024150c2ad9ed40a04effd3c90df057",
+    "rust_server/src/local_server.rs": "c0c1c4c60876ba775568b9c127bdf911618195343f296b4074751e1fbb731b1b",
+    "rust_server/src/storage.rs": "91416b52e148f3d35451137ababb100ef23c3e9e136f2cb5289882043144b9b9"
+  },
+  "server_test_executable_sha256": "280ada7c8fb969d221982a261cc4dcebbbb98dd569f48788e02c26bfedc79b78",
+  "client_test_executable_sha256": "795854d423dd2bc324ec39991814ebf6459b637ee469f3380d2bfa9c8da5360e",
+  "logs": {
+    "external_chunk_read_build_attempt001.log": "1fb7f2eed9f2411539e209a12de304621a8427e73640729d40ec34b1b5ff6f9e",
+    "external_chunk_read_build_attempt002.log": "6e19adbae66eef76033a465f56d53c4af8a7038dfc6a838acd181ad4c0417b75",
+    "external_chunk_read_build_attempt003.log": "563c9092192d336facccac970ce1c94fcff5062f3f4fcdeda6f9d9c64d22a6cf",
+    "external_chunk_read_build_attempt004.log": "2fe4bac8e87be03ab0060d519862e05eb2f3466a85483bc51c73a8f48563bec6",
+    "external_chunk_read_build_attempt005.log": "40367ffa3a1356c170ec86bf84d673139bf7fd8cdef12dc62b4f6b01a966e7e4",
+    "external_chunk_read_client_build_attempt001.log": "f18d8ca730ecc3fa86493934751ec865bbf0318ce7b204e5fce41519f6e890cc",
+    "external_chunk_read_client_build_attempt002.log": "f1835c45e26d3d34d6512ffc751d0442d318603ef8c8d37b7914c69ab3630f16",
+    "external_chunk_read_client_loopback_attempt001.log": "dabaa2ffb699c0730c1eb8678a7def89b238e16f3101619564fdbf35218c7d78",
+    "external_chunk_read_client_loopback_attempt002.log": "71a935f55ff63c38cbf3d2134c0961e8a3911101b27840fb3a3ea1b1c52c8ced",
+    "external_chunk_read_contract.json": "bb40f527482d0c732cababfd7f11ac8bb72efcedfd27709a7db3861bcde102be",
+    "external_chunk_read_test_block_world_external_content_edit_is_rejected_without_disk_changes_attempt005.log": "d2c3db53376d563ae1ac05161e4e03965d582f4c67de22f657be8544660118b6",
+    "external_chunk_read_test_block_world_noop_save_preserves_external_region_and_sidecar_attempt005.log": "f7732c5246d219e6394ed33a8a242595dbeb148920059dd63e1a1db194d7eda9",
+    "external_chunk_read_test_chunk_survives_a_full_flush_reopen_cycle_attempt005.log": "c335add2f2edc4f49872504df2bc48baed3de4f0828eff8d349e52c629c4e468",
+    "external_chunk_read_test_corrupt_spawn_region_attempt001.log": "1356da639c08efddf123f108cd08a6f4ace6bdb688aa98c514d20346632a6602",
+    "external_chunk_read_test_corrupt_spawn_region_fails_before_saving_existing_world_attempt005.log": "57d2509d57a6310653bb17e2a38f4d6c24fd97799f73089590b6b59bc7ba30e1",
+    "external_chunk_read_test_external_chunk_filename_uses_absolute_negative_coordinates_attempt003.log": "4a6d2a974a2d1a59c40a5a7d0804de173000dcb928a45e4db8b09f43226d3538",
+    "external_chunk_read_test_external_chunk_loads_from_native_sidecar_and_survives_reopen.log": "0f9d58d64c746141a0a5af9b3542cb3628731c54e6c510744189100e98fe0273",
+    "external_chunk_read_test_external_chunk_loads_from_native_sidecar_and_survives_reopen_attempt003.log": "e884f4bf4b88d550df779e944762d73dc8de7a332b194b6643f6941b11fdfa3a",
+    "external_chunk_read_test_external_marker_query_distinguishes_empty_inline_and_external_slots.log": "f3c8bef005a3be9c9d18cc88beb45cf2773aeacc7442276d91248af26273cc06",
+    "external_chunk_read_test_failed_atomic_region_install_leaves_existing_target_tree_untouched.log": "01490325db827ac97cafe5bfafc202ec52acc56562503cb37a9609968f290afa",
+    "external_chunk_read_test_missing_or_corrupt_external_payload_attempt002.log": "24d20913202958809b506c7984a49c91bee4e99af07387f5acc8cadb1d0b149d",
+    "external_chunk_read_test_missing_or_corrupt_external_payload_fails_closed_without_replacement.log": "0f3451fd58d9065ace6e31c533a8eaa65e9d2d9537c14d6a777fca53bdf85e04",
+    "external_chunk_read_test_new_external_sized_world_chunk_write_is_rejected.log": "c3d666e3919038e699f5b460e3323edbf327aa0350d04573f37435c4b93ba38e",
+    "external_chunk_read_test_saving_an_unrelated_inline_chunk_preserves_external_bytes.log": "8e8c766fcba2294361b63fd53bfb679bb5b81ccc85d330abb9e03afe553157e4",
+    "external_chunk_read_test_saving_an_unrelated_inline_chunk_preserves_external_bytes_attempt003.log": "284cc442885f899ecbbe914f6d1dd581ce164161c2c36a7c2af6f098b8dc4d99"
+  },
+  "validation": "11 distinct targeted server checks across attempts and latest direct client loopback passed. One initial assertion failed due to missing external-chunk context and was corrected; raw log retained.",
+  "limits": [
+    "External chunk modifications and new oversized chunk saves are rejected until safe .mcc writing is implemented",
+    "External-only runtime lighting changes are not written to disk",
+    "1024-sector limit; Native LZ4 framing requires independent audit",
+    "No GUI or Native behavioral acceptance"
+  ]
+}

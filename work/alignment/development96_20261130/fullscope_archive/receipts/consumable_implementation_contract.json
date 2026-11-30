@@ -1,0 +1,20 @@
+{
+  "slice": "Complete shared native Consumable component representation and codecs",
+  "owner": "source_only_client_build",
+  "base_commit": "31988c77fb0a90d294a9a75534f45b7b93861563",
+  "target": {"version": "26.3", "protocol": 777},
+  "owned_source_scope": ["component_core/**"],
+  "known_problem": "Cursor.patch in component_core/src/lib.rs currently reads only the registry-free Consumable prefix and cannot preserve the full native sound holder and consume effects. The production value/persistent/hash paths must agree on the complete record.",
+  "required_behavior": [
+    "Bind native Consumable.STREAM_CODEC, persistent codec, sound holder and every consume_effect_type to the fixed local official jar before coding; use actual 26.3 layouts and registry identities.",
+    "Represent and preserve all native fields in the shared immutable component value model, including nested sound/effect data and valid native defaults.",
+    "Make checked wire input/output, persistent input/output, equality/value hash and prototype/default handling agree without silently stripping unsupported fields or guessing payload lengths.",
+    "Preserve production client/server callers through the existing shared component API; do not introduce a parallel codec used only by tests.",
+    "Keep malformed/truncated/oversized input checks and typed registry-context validation. Do not weaken existing tests or validation to make the new cases pass."
+  ],
+  "validation": "Basic focused component unit tests for native-valid full records, wire framing through a following component, persistence roundtrip, equality/hash and bounded nested failures. Run relevant core library tests; no GUI, game sessions or repetitive platform suites.",
+  "outside_owner_changes": "Report exact production caller files if API additions require edits outside component_core; root will coordinate ownership, especially rust_server/src/block_interaction.rs which another agent owns.",
+  "evidence_directory": "F:/Temp/mcx_consumable_implementation_20261129",
+  "completion_boundary": "This slice completes component representation/transport/persistence. Gameplay application of consume effects, audio and other component types remain explicit separate contracts and cannot be marked implemented by this slice.",
+  "commit": "Root independently reviews and commits completed source/data/basic tests. Keep docs, logs and generated process evidence local; no push."
+}

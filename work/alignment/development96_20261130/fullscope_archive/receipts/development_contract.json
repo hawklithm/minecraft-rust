@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "target": {
+    "edition": "Minecraft Java",
+    "version": "26.3",
+    "protocol": 777
+  },
+  "user_direction": "Rebuild the full Java 26.3 feature catalogue, advance implementation to at least 98 percent, and defer detailed validation; keep basic unit tests passing during development.",
+  "phase": "A_FUNCTION_IMPLEMENTATION",
+  "native_scope": "The complete built-in Minecraft Java 26.3 client and dedicated/integrated server runtime, including gameplay, world generation, dimensions, content behavior, protocol, commands, persistence, rendering, UI, input, resources and audio. Launcher distribution, account purchase, third-party mods and other editions are separate products.",
+  "catalogue_files": [
+    "client_features.json",
+    "server_features.json",
+    "world_features.json"
+  ],
+  "native_census_directory": "F:/Temp/mcx_java26_3_fullscope_20261129/native_census",
+  "feature_required_fields": [
+    "feature_id",
+    "group",
+    "name",
+    "contract",
+    "native_evidence",
+    "rust_evidence",
+    "implementation_state",
+    "basic_unit_state",
+    "legacy_task_ids",
+    "dependencies",
+    "variants"
+  ],
+  "implementation_states": [
+    "UNKNOWN",
+    "MISSING",
+    "PARTIAL",
+    "IMPLEMENTED"
+  ],
+  "basic_unit_states": [
+    "NOT_RUN",
+    "PASS",
+    "FAIL",
+    "PARTIAL"
+  ],
+  "implementation_credit": {
+    "definition": "Reachable production code covers the complete observable contract and its declared variants. File existence, registry entries, generated assets, stub handlers, partial behavior and old task status do not establish completion.",
+    "partial_credit": false,
+    "unknown_credit": false,
+    "unit_tests_alone_establish_behavior_parity": false,
+    "runtime_behavior_parity": "Deferred to phase B and reported separately from implementation coverage."
+  },
+  "coverage_measure": {
+    "unit": "One canonical, nonduplicated functional contract, with explicit variant coverage requirements.",
+    "numerator": "Catalogue entries with implementation_state IMPLEMENTED and source/reachability evidence covering the entire contract.",
+    "denominator": "All required canonical functional entries in the rebuilt native catalogue, including UNKNOWN, MISSING and PARTIAL entries.",
+    "threshold_percent": 98,
+    "report_by_domain_and_group": true,
+    "do_not_count": [
+      "source files",
+      "classes",
+      "test totals",
+      "registry rows",
+      "textures",
+      "old acceptance tasks"
+    ],
+    "current_percentage": null,
+    "current_percentage_reason": "The new full catalogue and current-source implementation audit are not complete.",
+    "scope_integrity": "Newly found native functionality expands the catalogue. Do not remove gaps or split completed entries merely to increase the percentage.",
+    "granularity_review_open": true,
+    "materiality_rule": "Review nonduplicated behavioral obligations before computing a completion percentage. A missing major native subsystem must not be concealed as a single low-weight family; registry/class counts still do not substitute for functional coverage."
+  },
+  "development_validation": {
+    "required_now": "Basic meaningful unit tests for changed behavior and directly affected callers, using current source.",
+    "deferred": [
+      "Repeated four-grid GUI runs",
+      "Repeated passed single-chest scenarios",
+      "Fine visual comparisons",
+      "Broad compatibility soak runs",
+      "Repetitive full-platform acceptance rounds"
+    ],
+    "basic_tests_are_not_final_acceptance": true
+  },
+  "execution_constraints": {
+    "delegate_concrete_work_to": "gpt-6-luna",
+    "root_role": "Coordinate scope and dependencies, inspect integration, accept changes and commit completed implementation slices.",
+    "commit_scope": "Source, required runtime inputs and appropriate basic tests only; no project documents, tasklists, summaries, logs, screenshots, videos, isolated worlds, snapshots or temporary source backups.",
+    "push": "No additional push without a new user instruction.",
+    "environments": "Owned/authorized isolated local environments only; no public game servers, real saves or authentication bypass.",
+    "authentication": "Normal-account runtime validation remains separately blocked by account availability; do not replace it with offline-mode parity claims."
+  },
+  "latest_threshold_instruction": "2026-11-29 user raised the functional implementation target from 95 to 98 percent; detailed validation remains deferred until the new target."
+}

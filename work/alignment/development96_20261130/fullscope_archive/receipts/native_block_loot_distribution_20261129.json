@@ -1,0 +1,30 @@
+{
+  "types": {
+    "minecraft:block": 1201
+  },
+  "entries": {
+    "minecraft:alternatives": 82,
+    "minecraft:dynamic": 1,
+    "minecraft:item": 1346
+  },
+  "conditions": {
+    "minecraft:all_of": 29,
+    "minecraft:any_of": 38,
+    "minecraft:entity_properties": 2,
+    "minecraft:inverted": 16,
+    "minecraft:match_tool": 1,
+    "minecraft:random_chance": 7,
+    "minecraft:survives_explosion": 914,
+    "minecraft:table_bonus": 35
+  },
+  "functions": {
+    "minecraft:apply_bonus": 32,
+    "minecraft:binomial": 18,
+    "minecraft:explosion_decay": 190,
+    "minecraft:limit_count": 6,
+    "minecraft:set_count": 274
+  },
+  "number_providers": {
+    "minecraft:uniform": 33
+  }
+}

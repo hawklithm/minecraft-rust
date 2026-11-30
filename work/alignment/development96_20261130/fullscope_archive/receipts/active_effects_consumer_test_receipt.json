@@ -1,0 +1,50 @@
+{
+  "scope": "Java 26.3 active player status-effect gameplay consumers",
+  "native_jar": "work/server-libs/server-26.3.jar",
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "native_method_dumps": [
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_RegenerationMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_PoisonMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_WitherMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_HungerMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_HealOrHarmMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_SaturationMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_InstantaneousMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/mob_effect_instance_javap_readonly.txt"
+  ],
+  "commands": [
+    "cargo test --offline --locked --manifest-path rust_server/Cargo.toml player_periodic_effects_use_duration_phase_entity_tick_count_and_native_poison_gate -- --nocapture",
+    "cargo test --offline --locked --manifest-path rust_server/Cargo.toml native_effect_update_handles_longer_weaker_and_infinite_durations -- --nocapture",
+    "test executable player_periodic_effects_use_duration_phase_entity_tick_count_and_native_poison_gate --nocapture",
+    "test executable player_instant_effects_and_hunger_use_native_tick_consumers --nocapture",
+    "test executable native_effect_update_handles_longer_weaker_and_infinite_durations --nocapture"
+  ],
+  "results": {
+    "player_instant_hunger": "PASS, 1/1",
+    "player_periodic": "PASS, 1/1",
+    "mob_effect_native_merge_infinite_invalid_duration": "PASS, 1/1",
+    "previous_merge_expectation": "FAIL due to assertion expecting only expired id while infinite id also yielded native changed snapshot; corrected assertion to contains(id,None), no implementation failure"
+  },
+  "environment": {
+    "rustdoc": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustdoc.exe",
+    "cargo_target_dir": "F:/Temp/mcx_server_3t_target_20261128_v1",
+    "rustc": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustc.exe",
+    "RUSTUP_AUTO_INSTALL": "0",
+    "offline_locked": true
+  },
+  "source_sha256": {
+    "rust_server/src/mob_effects.rs": "6e88630b423aba384746661d0cfadd0d4023905801ffff7b79514b5f43a82bdb",
+    "rust_server/src/block_interaction.rs": "021c730043bdec0ffd5af647a8ba4240f4b56a1268c302083708ed3e5b8a42cc"
+  },
+  "test_executable": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "d5558d50cb7817b2baa4a56aac310ea5546e6229cdf29fdbe35ce08564668828",
+  "logs": [
+    "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_consumer_periodic_test.log",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_consumer_periodic_binary_test.log",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_consumer_instant_test.log",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_consumer_merge_test.log",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_consumer_merge_initial_failure.log"
+  ],
+  "initial_failure_log_reconstructed": true,
+  "previous_receipt_untouched": "active_effects_test_receipt.json"
+}

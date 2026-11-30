@@ -1,0 +1,278 @@
+[
+  {
+    "feature_id": "client.accessibility_onboarding_and_controls",
+    "implementation_state": "MISSING",
+    "rust_evidence": "options.rs:37 ClientOptions; screens.rs:10 ScreenIds; lang_data.rs:10 strings only",
+    "rationale": "No accessibility setup screen or applied accessibility option exists; only language-table strings."
+  },
+  {
+    "feature_id": "client.advancement_screen",
+    "implementation_state": "MISSING",
+    "rust_evidence": "packet_ids.rs:312,358; screens.rs:10 no advancement screen",
+    "rationale": "Only packet identifiers and translation strings exist; no advancement UI or tree navigation."
+  },
+  {
+    "feature_id": "client.audio_options",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:1335 volume; options.rs:46 master_volume; window.rs:5341 set_audio_master_volume",
+    "rationale": "Only master volume is adjustable, persisted and applied; category volumes and audio preferences are absent."
+  },
+  {
+    "feature_id": "client.block_and_model_rendering",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "mesher.rs:20 full-cube boundary; mesher.rs:340 face_light; game.rs:1780 block update; atlas.rs:1 procedural atlas",
+    "rationale": "Block states render and remesh on changes, but there are no selected models or real resource reloads."
+  },
+  {
+    "feature_id": "client.bootstrap_and_runtime_readiness",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:5680 cache init; window.rs:5694 Title state; main.rs:313 errors; window.rs:5856 fatal list",
+    "rationale": "Title follows limited startup work and fatal errors are reported, but native readiness services are not implemented."
+  },
+  {
+    "feature_id": "client.camera_modes_and_transitions",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "game.rs:1110 cycle; game.rs:1137 front; game.rs:1142 clip_distance; game.rs:1126 lerp",
+    "rationale": "Three camera modes are reachable with obstruction clipping, partial-tick interpolation and eye-height smoothing."
+  },
+  {
+    "feature_id": "client.chat_input_and_suggestions",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:3808 open; window.rs:3079 suggestions; window.rs:4800 submit; window.rs:4848 cancel",
+    "rationale": "Keyboard editing, suggestions, submit/cancel and history work, but pointer caret interaction for chat is absent."
+  },
+  {
+    "feature_id": "client.command_execution_feedback",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:4808 encode_submission; chat.rs:114 system chat; game.rs:1774 receive",
+    "rationale": "Commands are sent and server chat feedback displayed, but parse, permission and disconnected-state handling is absent."
+  },
+  {
+    "feature_id": "client.container_interaction_semantics",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:3422 clicks; window.rs:3534 drag; inventory.rs:299 apply_packet",
+    "rationale": "Click, drag, quick-move and swap actions send packets and authoritative state is applied, but no optimistic reconciliation exists."
+  },
+  {
+    "feature_id": "client.crafting_table_container",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "game.rs:1867 open screen; inventory.rs:452 open_window; inventory.rs:1083 result slot; inventory.rs:299 apply_packet",
+    "rationale": "The reachable container path renders crafting slots/result and synchronizes moves and results with server state."
+  },
+  {
+    "feature_id": "client.creative_inventory_and_tabs",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "window.rs:3799 open_search; hud.rs:1974 tabs; hud.rs:2038 grid; window.rs:3377 send_creative_stack_to_slot",
+    "rationale": "Reachable creative UI exposes tabs, searchable items, scrolling and server-authoritative item placement."
+  },
+  {
+    "feature_id": "client.credits_and_attribution",
+    "implementation_state": "MISSING",
+    "rust_evidence": "lang_data.rs:3399 credits strings; screens.rs:10 no credits screen",
+    "rationale": "No credits screen, scrolling content or exit behavior exists in the current source."
+  },
+  {
+    "feature_id": "client.death_and_respawn",
+    "implementation_state": "MISSING",
+    "rust_evidence": "game.rs:368 respawn apply; client.rs:1082 respawn decode; screens.rs:10 no death screen",
+    "rationale": "Respawn packets only update session state; no death screen or respawn request action is implemented."
+  },
+  {
+    "feature_id": "client.direct_server_connection",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "servers.rs:86 parse_address; window.rs:2978 error; window.rs:2984 worker; window.rs:2250 timeout",
+    "rationale": "Address validation, progress feedback, timeout and recoverable error feedback are on the reachable connection path."
+  },
+  {
+    "feature_id": "client.entity_renderer_catalogue",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "frame.rs:376 generic box; frame.rs:387 kind%3 tint; frame.rs:416 draw path",
+    "rationale": "All entities render as one generic tinted box proxy; no family-specific models, poses or distance rules."
+  },
+  {
+    "feature_id": "client.entity_shadows_and_nameplates",
+    "implementation_state": "MISSING",
+    "rust_evidence": "frame.rs:376 entity proxy; frame.rs:346 quad fields; no shadow/nameplate code",
+    "rationale": "No shadow, label or overlay rendering and no team or spectator visibility rules were found."
+  },
+  {
+    "feature_id": "client.first_person_hand_and_item_rendering",
+    "implementation_state": "MISSING",
+    "rust_evidence": "hud.rs:1529 draw_hotbar_items; frame.rs:376 entity boxes; no hand/viewmodel path",
+    "rationale": "Only 2D hotbar swatches exist; there is no first-person hand or held-item world rendering/animation."
+  },
+  {
+    "feature_id": "client.font_providers_and_glyph_fallback",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "font.rs:83 global cache; hud.rs:916 glyph; hud.rs:943 missing-glyph fallback",
+    "rationale": "A pinned glyph cache renders Unicode with placeholder fallback, but configured providers and TrueType loading are absent."
+  },
+  {
+    "feature_id": "client.held_item_and_action_feedback",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "hud.rs:1033 mining progress; hud.rs:1047 hotbar items; hud.rs:1529 draw_hotbar_items",
+    "rationale": "Hotbar items and mining progress are shown, but use progress and attack cooldown feedback are absent."
+  },
+  {
+    "feature_id": "client.in_game_dialog_screens",
+    "implementation_state": "MISSING",
+    "rust_evidence": "packet_ids.rs:367 show_dialog; screens.rs:10 no dialog screen; no dialog handler",
+    "rationale": "Dialog packet IDs and strings exist without any client dialog screen or response validation."
+  },
+  {
+    "feature_id": "client.input_method_composition",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:4435 Preedit; window.rs:4467 Commit; window.rs:5247 IME allow; window.rs:4451 insert_text",
+    "rationale": "IME commits reach editable fields and focus loss disables IME, but preedit text is only traced, not displayed."
+  },
+  {
+    "feature_id": "client.key_bindings",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "options.rs:27 names; options.rs:177 conflicts; window.rs:4738 rebind; hud.rs:1150 display; options.rs:214 save",
+    "rationale": "Bindings are displayed, captured, reset, conflict-checked, persisted and consumed by gameplay input."
+  },
+  {
+    "feature_id": "client.language_and_region_options",
+    "implementation_state": "MISSING",
+    "rust_evidence": "options.rs:37 ClientOptions; screens.rs:78 options rows; lang.rs:translate only",
+    "rationale": "No language selector, persisted locale or translated-UI reload path exists."
+  },
+  {
+    "feature_id": "client.lighting_and_light_updates",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "mesher.rs:340 face_light; game.rs:1793 light update; world.rs:978 apply; frame.rs:361 entity tint",
+    "rationale": "World geometry uses block and sky light and network updates trigger remesh, but entity quads do not receive world light."
+  },
+  {
+    "feature_id": "client.mouse_pointer_and_buttons",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "window.rs:4385 wheel; window.rs:4506 clicks; window.rs:3732 grab; window.rs:5225 motion",
+    "rationale": "Pointer motion, clicks and wheel events route to screens/gameplay with capture release on menu transitions."
+  },
+  {
+    "feature_id": "client.music_playback",
+    "implementation_state": "MISSING",
+    "rust_evidence": "audio.rs:20 Music category only; no scheduler/fade path",
+    "rationale": "No contextual music selection, fade or track replacement logic was found."
+  },
+  {
+    "feature_id": "client.native_screen_family_completeness",
+    "implementation_state": "MISSING",
+    "rust_evidence": "screens.rs:10 eight ScreenIds; window.rs:1099-1293 fixed menu actions",
+    "rationale": "Only a small fixed set of menus is routable; native client and Realms screen families are largely absent."
+  },
+  {
+    "feature_id": "client.options_screen_navigation",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:1115 options; window.rs:1183 controls; hud.rs:1130 values; hud.rs:1156 paging",
+    "rationale": "Options and controls pages are reachable with current values, but only a compact non-native subset exists."
+  },
+  {
+    "feature_id": "client.particle_families",
+    "implementation_state": "MISSING",
+    "rust_evidence": "client.rs:1027 generic packets; frame.rs:409 entity-only mesh; no particle store",
+    "rationale": "No particle decoder, tick/expiry store or particle rendering path exists."
+  },
+  {
+    "feature_id": "client.player_inventory",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "window.rs:3793 toggle; inventory.rs:477 open; hud.rs:1443 slots; inventory.rs:299 apply_packet",
+    "rationale": "Player inventory is reachable and supports clicks, split, drag, quick-move and authoritative updates."
+  },
+  {
+    "feature_id": "client.realms_entry_and_status",
+    "implementation_state": "MISSING",
+    "rust_evidence": "lang_data.rs:5897 mco strings; screens.rs:10 no Realms ScreenId",
+    "rationale": "Only translation strings exist; there is no account/realm status loading or navigation screen."
+  },
+  {
+    "feature_id": "client.realms_upload_and_download_tasks",
+    "implementation_state": "MISSING",
+    "rust_evidence": "lang_data.rs:6002 mco strings; screens.rs:10 no Realms ScreenId",
+    "rationale": "No long-running Realms transfer task UI, progress or cancellation was found."
+  },
+  {
+    "feature_id": "client.recipe_book",
+    "implementation_state": "MISSING",
+    "rust_evidence": "packet_ids.rs:82 recipe IDs; creative_catalog.rs:147 search_items; no recipe UI",
+    "rationale": "No recipe state, categories, craftable filters or recipe placement action exists."
+  },
+  {
+    "feature_id": "client.resource_pack_selection",
+    "implementation_state": "MISSING",
+    "rust_evidence": "atlas.rs:1 procedural atlas; font.rs:83 font cache; item_icons.rs cache",
+    "rationale": "No pack enumeration, ordering, selection screen or reload path exists."
+  },
+  {
+    "feature_id": "client.server_status_and_ping",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "servers.rs:304 ping_server; hud.rs:1179 status line; window.rs:5249 results",
+    "rationale": "Latency, players and description are shown with timeout handling, but version display and incompatibility handling are absent."
+  },
+  {
+    "feature_id": "client.session_and_account_service_states",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "session_auth.rs:25 join; client.rs:699 login_error; window.rs:2978 feedback",
+    "rationale": "Authentication failures surface as connection errors, but entitlement state and retry/reconnect outcomes are not modeled."
+  },
+  {
+    "feature_id": "client.sound_event_playback",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "game.rs:1727 decode; audio.rs:764 sample_event; audio.rs:780 gain; audio.rs:736 stop",
+    "rationale": "Events resolve to weighted playback with pitch, attenuation, master volume and stop filters, but per-category volume is absent."
+  },
+  {
+    "feature_id": "client.spatial_and_ambient_audio",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "audio.rs:698 update_listener; audio.rs:602 ears; game.rs:1021 listener",
+    "rationale": "Listener-relative spatial audio and attenuation work, but world-context ambient sound is absent."
+  },
+  {
+    "feature_id": "client.statistics_screen",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "window.rs:1140 open; window.rs:3645 sync; statistics.rs:41 apply_packet; hud.rs:1255 rows",
+    "rationale": "Reachable grouped statistics screen shows formatted values updated from received statistics packets."
+  },
+  {
+    "feature_id": "client.survival_status_hud",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "hud.rs:1011 armor bars; hud.rs:1033 mining; window.rs:3689 sync; window.rs:3702 mode gate",
+    "rationale": "Authoritative vitals and armor render, but HUD visibility is mode-derived rather than a user-visible setting."
+  },
+  {
+    "feature_id": "client.toast_and_system_notifications",
+    "implementation_state": "MISSING",
+    "rust_evidence": "lang_data.rs:299 toast strings; hud.rs:993 build_hud_ex; no toast state",
+    "rationale": "No transient notification store, icon/duration handling or stacking and expiry exists."
+  },
+  {
+    "feature_id": "client.touch_and_gesture_controls",
+    "implementation_state": "MISSING",
+    "rust_evidence": "lang_data.rs:6684 touchscreen string; window.rs:4385 mouse wheel; no touch events",
+    "rationale": "No touch or gesture input paths or gesture state management were found."
+  },
+  {
+    "feature_id": "client.video_and_graphics_options",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:1330 distances; window.rs:1332 vsync; options.rs:154 sanitize; window.rs:1042 fov",
+    "rationale": "Some settings persist and FOV applies, but render distance, VSync and invalid display recovery lack runtime consumers."
+  },
+  {
+    "feature_id": "client.world_creation_flow",
+    "implementation_state": "IMPLEMENTED",
+    "rust_evidence": "screens.rs:190 form; window.rs:1270 settings; window.rs:2650 create; local_worlds.rs:135 validate",
+    "rationale": "Reachable form collects name, seed, game mode and difficulty, then validates, creates the world and reports failures."
+  },
+  {
+    "feature_id": "client.world_loading_and_progress",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "window.rs:2694 starting; window.rs:2723 ready; window.rs:2983 connecting; window.rs:2762 failures",
+    "rationale": "Feedback and success/failure transitions exist, but no explicit preparation progress screen is implemented."
+  },
+  {
+    "feature_id": "client.world_selection_and_management",
+    "implementation_state": "PARTIAL",
+    "rust_evidence": "local_worlds.rs:94 list; window.rs:2652 create; window.rs:2665 start; window.rs:2702 open failure",
+    "rationale": "Saves are listed, created and started, but delete confirmation, backup and recovery are absent."
+  }
+]

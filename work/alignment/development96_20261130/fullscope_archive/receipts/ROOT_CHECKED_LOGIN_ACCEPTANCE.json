@@ -1,0 +1,28 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "73e7a78c8df473832239dd009ebdb23ead21609b",
+  "feature_ids": [
+    "server.login"
+  ],
+  "implemented": [
+    "Checked Hello name, mandatory UUID16 and no trailing bytes",
+    "Phase-correct packet3 empty acknowledgement for online/offline paths",
+    "Client-supplied UUID never overrides authenticated/offline identity"
+  ],
+  "review": "Root compared StringUtil/Hello/ack codecs from pinned Native26.3; source name validation separated from temporary legacy filename restriction.",
+  "basic_cpu_tests": {
+    "unique_tests": 2,
+    "passed": 2,
+    "log": "login_packet_validation_test_attempt_001.log",
+    "log_sha256": "43BBF1277C69AD6FE9D6910EAEB4157CA2BB3578EDB968261C07C97BF8C54921",
+    "exe_sha256": "A7F5821D79AEC60333FB7C039A9B71419BCBF6076A2F19A82727769DE1E144B6",
+    "source_sha256": "757120699EE287D37109B83F602988A5A53A7E197AB09698F0AFCE5DDA73220D"
+  },
+  "remaining": [
+    "Legacy safe-name guard until UUID playerdata filenames",
+    "Native admission capacity/duplicate disconnect wait/final config gate",
+    "Bans/whitelist/IP policy and exact 600-server-tick login state loop",
+    "Normal-account runtime acceptance blocked; no GUI/live parity claim"
+  ],
+  "pushed": false
+}

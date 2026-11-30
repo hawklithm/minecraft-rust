@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "feature_id": "client.flight_abilities_and_motion",
+  "status": "IMPLEMENTED_SLICE_TESTED_PARTIAL",
+  "scope": "Connect native clientbound abilities state, mayfly-gated flight toggle, flight movement speed and vertical input, gravity bypass, and serverbound flight-state updates for creative/spectator flight.",
+  "current_source": {
+    "implemented": [
+      "client.rs retains CB 65 flags/speeds, exposes the four native ability bits, applies Native GameType ability rules to fresh state, and encodes SB 40 as only the flying bit.",
+      "game.rs applies mode changes immediately; initial state with no abilities builds fresh defaults and mode flags; respawn builds fresh .05/.1 ability speeds and applies the last known game mode before any later CB 65. Explicit CB 65 abilities remain authoritative when already supplied.",
+      "game.rs predicts spectator flight/noPhysics and mayfly double-tap locally, emits SB 40 on a true input toggle, and disables/emits flight-off after creative landing.",
+      "physics.rs consumes grounded movement speed vs airborne Abilities.flyingSpeed, jump/sneak vertical input, bypasses gravity while flying, uses 0.6 vertical damping, and bypasses collision for spectator noPhysics."
+    ],
+    "native_boundaries": [
+      "Native server handlePlayerAbilities does not echo CB 65 after each ordinary SB toggle; local flight prediction does not wait for an acknowledgement.",
+      "Respawn abilities are rebuilt from fresh defaults and the last known GameMode; this slice does not decode a differing game mode embedded only in the respawn packet if no GameModeChanged event preceded it.",
+      "Travel remains PARTIAL: grounded flight assumes the standard .6 block friction threshold and uses movement speed; airborne flight uses flying speed and air drag. Special block friction and the complete travel solver are unmodeled.",
+      "The parent entity-travel feature retains the previously documented sprint modifier prediction/overwrite shortcut."
+    ]
+  },
+  "native": {
+    "jar": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+    "references": [
+      "net.minecraft.client.multiplayer.ClientPacketListener.handlePlayerAbilities: copies flying, instabuild, invulnerable, mayfly, flyingSpeed, walkingSpeed from CB 65.",
+      "net.minecraft.client.player.LocalPlayer.onUpdateAbilities: sends ServerboundPlayerAbilitiesPacket from current Abilities; serverbound protocol ID is 40.",
+      "net.minecraft.client.player.LocalPlayer.aiStep: mayfly spectator auto-enables flight; non-spectator toggles flight on jump double-tap; toggling sends abilities and entering flight while grounded invokes jumpFromGround.",
+      "net.minecraft.world.entity.player.Player.travel: flight uses Abilities.flying and flyingSpeed with a distinct vertical damping path; exact horizontal and vertical formulas to be pinned in implementation tests.",
+      "Abilities packet flags: invulnerable=1, flying=2, mayfly=4, instabuild=8; walking/flying speeds are f32.",
+      "Player game-mode and respawn paths require server-authoritative ability state; client connection/session reset must clear stale ability data.",
+      "Native LocalPlayer.aiStep auto-disables non-spectator mayfly flight after landing and calls onUpdateAbilities.",
+      "Native spectator mode sets noPhysics, bypassing block collisions; the client consumes this as PlayerPhysics.no_physics.",
+      "Native flying entities are not affected by fluids; the flight branch bypasses the normal water travel branch.",
+      "MultiPlayerGameMode.adjustPlayer applies GameType.updatePlayerAbilities to fresh respawn LocalPlayer state; setLocalMode likewise adjusts mode ability flags without changing flying/walking speed values.",
+      "Native per-mode flags: creative sets invulnerable/mayfly/instabuild while preserving flying; spectator sets invulnerable/flying/mayfly; survival/adventure clear those four mode bits."
+    ]
+  },
+  "planned_slice": [
+    "Completed: mode adjustment for initial fresh state, mode-change events, and respawn fresh ability defaults; later CB 65 remains authoritative.",
+    "Completed: spectator noPhysics flight, creative mayfly double-tap/ground jump, SB 40 flying-bit toggles, and flight-off sync on landing.",
+    "Completed: distinct grounded movement speed and airborne Abilities.flyingSpeed consumers with vertical input and damping."
+  ],
+  "excluded": [
+    "No GUI testing, full travel solver, vehicle/fall-flying parity, or full-suite validation.",
+    "Respawn mode uses the last known GameMode; a game mode that changes only inside the respawn packet without a prior mode event is not decoded in this slice.",
+    "Grounded flight uses a hard-coded standard .6 block friction assumption; special friction blocks remain unmodeled.",
+    "No SB toggle acknowledgement is expected: Native server does not echo CB 65 for ordinary requests.",
+    "Does not use Attributes.FLYING_SPEED; native player flight reads Abilities.flyingSpeed.",
+    "Sprint modifier lifecycle remains a documented approximation outside this slice."
+  ]
+}

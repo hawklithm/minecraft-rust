@@ -1,0 +1,76 @@
+{
+  "target": {
+    "minecraft_version": "26.3",
+    "protocol": 777,
+    "pinned_jar": "D:/workspace/re_minecraft/work/server-libs/server-26.3.jar",
+    "pinned_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"
+  },
+  "slice": "Position-only dynamic collision shapes: bamboo, pointed dripstone, sulfur spike",
+  "scope": [
+    "Implement only the three verified position-only owners below. Preserve RuntimeContext classification for every other hasDynamicShape owner.",
+    "Separate native state-local collision geometry from native BlockPos offset metadata; do not use render, outline, or pick geometry.",
+    "Upgrade the shared table format and query to resolve a shape for (native state id, block position), then integrate it into existing client and server collision consumers.",
+    "Preserve all previously supported static shape entries and fallback behavior for unimplemented context owners."
+  ],
+  "native_path_binding": {
+    "bamboo": {
+      "block_class": "net.minecraft.world.level.block.BambooStalkBlock",
+      "collision_method": "getCollisionShape(BlockState, BlockGetter, BlockPos, CollisionContext)",
+      "implementation": "Returns SHAPE_COLLISION.move(state.getOffset(pos)); bytecode does not read BlockGetter or CollisionContext. The collision shape is the fixed collision constant for every Bamboo state; getShape's LEAVES-based outline selection is a separate path and must not be used.",
+      "offset_owner_method": "BlockStateBase.getOffset(BlockPos) -> BlockBehaviour.OffsetFunction.evaluate(BlockState, BlockPos)",
+      "max_horizontal_offset": 0.25,
+      "max_vertical_offset": 0.2,
+      "observed_offset_type": "XZ"
+    },
+    "pointed_dripstone": {
+      "block_class": "net.minecraft.world.level.block.PointedDripstoneBlock",
+      "collision_method": "BlockBehaviour.getCollisionShape(BlockState, BlockGetter, BlockPos, CollisionContext) delegates to BlockState.getShape(world,pos); SpeleothemBlock.getShape supplies the geometry.",
+      "implementation": "SpeleothemBlock.getShape reads THICKNESS; for the TIPPED case it also reads TIP_DIRECTION. It selects one of SHAPE_TIP_MERGE, SHAPE_TIP_DOWN, SHAPE_TIP_UP, SHAPE_FRUSTUM, SHAPE_MIDDLE, SHAPE_BASE, then moves the selected collision shape by state.getOffset(pos). The shape method does not read BlockGetter or CollisionContext.",
+      "max_horizontal_offset": 0.125,
+      "max_vertical_offset": 0.2,
+      "observed_offset_type": "XZ"
+    },
+    "sulfur_spike": {
+      "block_class": "net.minecraft.world.level.block.SulfurSpikeBlock",
+      "collision_method": "Inherits SpeleothemBlock.getShape and BlockBehaviour's default collision path; SulfurSpikeBlock itself only constructs the superclass and overrides growth/sound methods.",
+      "implementation": "Same THICKNESS and conditional TIP_DIRECTION shape selection as pointed dripstone, followed by state.getOffset(pos); no world/entity collision input is read by this shape path.",
+      "max_horizontal_offset": 0.125,
+      "max_vertical_offset": 0.2,
+      "observed_offset_type": "XZ"
+    }
+  },
+  "native_offset_formula": {
+    "method_sources": [
+      "BlockBehaviour.BlockStateBase.getOffset(BlockPos)",
+      "BlockBehaviour.Properties.offsetType(OffsetType)",
+      "BlockBehaviour.Properties.lambda$offsetType$1(BlockState, BlockPos) for OffsetType.XZ",
+      "Mth.getSeed(int,int,int)"
+    ],
+    "xz_seed": "Mth.getSeed(pos.x, 0, pos.z); Mth.getSeed wraps the x*3129871 multiply as i32 before widening, XORs with i64(pos.z)*116129781 and zero y, then wraps s*s*42317861+s*11 as i64 and arithmetic-shifts right 16.",
+    "horizontal": "Let seed be signed i64. raw_x = (((float)(seed & 15) / 15.0f) widened to f64 - 0.5) * 0.5. raw_z uses ((seed >>> 8) & 15) in the same expression. Return clamp(raw_x, -maxHorizontalOffset, +maxHorizontalOffset) and clamp(raw_z, -maxHorizontalOffset, +maxHorizontalOffset). The 0.25 values are clamped by maxHorizontalOffset; maxHorizontalOffset is not multiplied into the raw value.",
+    "vertical": "XZ mode returns y=0. OffsetType.XYZ's distinct bytecode uses (((seed >>> 4) & 15) / 15.0f - 1.0) * maxVerticalOffset; it is not selected for these three owners and will not be silently conflated with XZ.",
+    "position_inputs": ["block x", "block z"],
+    "state_inputs": ["state id determines selected base geometry for pointed dripstone and sulfur spike; bamboo collision geometry is state invariant"],
+    "world_or_entity_context": false
+  },
+  "implementation_plan": {
+    "binary": "Introduce a versioned collision table with per-state mode None, PositionXZ, PositionXYZ, or RuntimeContext; position modes carry native max-horizontal/max-vertical parameters and store base AABBs with the origin offset removed. Only the three verified owners receive PositionXZ; all other dynamic entries remain RuntimeContext.",
+    "shared_api": "Add shape_at(state_id, block_position) returning base boxes plus the exact native positional translation for state-local and supported position-only entries. RuntimeContext entries return no exact query so current explicit caller fallback remains in effect.",
+    "client_consumer": "Resolve the native state at each scanned block cell and apply shape_at's offset before testing/player collision clipping. Extend scan extents by shape and positional-offset bounds.",
+    "server_consumer": "Continue using world.state_at(position) for native state identity; apply shape_at's offset before the mob AABB overlap test. Preserve spawn candidate order/fallback.",
+    "tests": "Basic CPU checks for known native offset samples, position-shifted collision bounds at positive/negative coordinates, bamboo plus pointed-dripstone/sulfur state geometry, and unchanged RuntimeContext classification. No GUI or full-suite acceptance."
+  },
+  "runtime_context_owners_out_of_scope": [
+    "shulker_box",
+    "moving_piston",
+    "powder_snow",
+    "scaffolding"
+  ],
+  "evidence": {
+    "javap_dir": "F:/Temp/mcx_voxel_implementation_20261129/",
+    "runtime_probe_source": "F:/Temp/mcx_voxel_implementation_20261129/NativeDynamicOffsetProbe.java",
+    "runtime_probe_stdout": "F:/Temp/mcx_voxel_implementation_20261129/offset_probe_stdout.txt",
+    "native_context": "Fixed pinned official server jar only; probe bootstraps the built-in registries and calls BlockState.getOffset on five BlockPos samples per target owner."
+  },
+  "validation_boundary": "Regenerate required native table with pinned jar; run only focused CPU unit tests for shared loader and the affected client/server collision consumers. Do not run GUI/full-suite, connect public servers, touch real saves, push, or commit."
+}

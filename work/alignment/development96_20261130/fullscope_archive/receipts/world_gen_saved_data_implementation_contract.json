@@ -1,0 +1,15 @@
+{
+  "feature": "Native 26.3 world generation settings saved data",
+  "native_path": "data/minecraft/world_gen_settings.dat",
+  "evidence": "F:/Temp/mcx_java26_3_fullscope_20261129/world_gen_settings_native_contract.json plus official T0/T3 saved data; namespace path corrected from original contract",
+  "requirements": [
+    "Gzip NBT root DataVersion 5023 and data compound with long seed; preserve the complete opaque data tree including dimensions and unknown tags.",
+    "Reject unreadable, malformed, wrong-version or missing required seed without writing existing data; no global environment or cwd mutation.",
+    "Use pinned native default record for fresh world only; do not pretend non-default dimension settings are executed by world generation.",
+    "Legacy project saves may migrate only when their own old project WorldGenSettings seed is positively identified, preserving it; absent Native sidecar must not silently invent a seed for other existing worlds.",
+    "Use safe same-directory install and propagate failures; preserve prior data on failed write.",
+    "Tests must cover native fixture, preserved unknown dimensions, invalid data, creation, legacy migration and actual seed consumer across reopen."
+  ],
+  "ownership": "agent implements standalone module + pinned runtime fixture and module-only tests; root owns lib.rs, storage.rs, block_interaction.rs, integration and compile after freeze",
+  "constraints": "No builds while shared code is edited; no docs/logs/worlds committed; loopback only; no push."
+}

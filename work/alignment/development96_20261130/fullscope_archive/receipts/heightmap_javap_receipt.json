@@ -1,0 +1,42 @@
+{
+  "native_jar": "D:\\workspace\\re_minecraft\\work\\server-libs\\server-26.3.jar",
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "native_version": "26.3",
+  "protocol": 777,
+  "javap": "E:\\tools\\jdk-25\\bin\\javap.exe",
+  "javap_sha256": "2eeab1bc65c49a7b8c6a45553708c519717f1545de5909925a41a094cd4596f2",
+  "javap_version": "25.0.5.0.2",
+  "classes": [
+    {
+      "class": "net.minecraft.world.level.levelgen.Heightmap$Types",
+      "argv": [
+        "E:\\tools\\jdk-25\\bin\\javap.exe",
+        "-classpath",
+        "D:\\workspace\\re_minecraft\\work\\server-libs\\server-26.3.jar",
+        "-p",
+        "-c",
+        "net.minecraft.world.level.levelgen.Heightmap$Types"
+      ],
+      "exit_code": 0,
+      "output": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\oceanfloor.javap.txt",
+      "output_sha256": "14e4e88131f7428d9c39e966b00b07dde87def5c7949ca7ca4199fa20d453c19",
+      "finding": "WORLD_SURFACE[_WG] use Heightmap.NOT_AIR; OCEAN_FLOOR[_WG] use Heightmap.MATERIAL_MOTION_BLOCKING; MOTION_BLOCKING and NO_LEAVES use their own lambdas."
+    },
+    {
+      "class": "net.minecraft.world.level.levelgen.Heightmap",
+      "argv": [
+        "E:\\tools\\jdk-25\\bin\\javap.exe",
+        "-classpath",
+        "D:\\workspace\\re_minecraft\\work\\server-libs\\server-26.3.jar",
+        "-p",
+        "-c",
+        "net.minecraft.world.level.levelgen.Heightmap"
+      ],
+      "exit_code": 0,
+      "output": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\heightmap.javap.txt",
+      "output_sha256": "2637d1023327eed81f7d73e646d640389ef06c29cc78a4de4e5ba1ba9b892e94",
+      "finding": "MATERIAL_MOTION_BLOCKING is BLOCKS_MOTION_IN_HEIGHTMAP tag predicate only."
+    }
+  ],
+  "exact_bytecode_rule": "Heightmap$Types lambda$static$0 checks BLOCKS_MOTION_IN_HEIGHTMAP then nonempty FluidState; lambda$static$1 checks BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES then nonempty FluidState. Heightmap MATERIAL_MOTION_BLOCKING lambda checks BLOCKS_MOTION_IN_HEIGHTMAP only."
+}

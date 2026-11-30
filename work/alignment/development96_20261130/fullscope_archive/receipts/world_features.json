@@ -1,0 +1,1859 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "native_version": "26.3",
+    "protocol": 777,
+    "native_census": "F:/Temp/mcx_java26_3_fullscope_20261129/native_census",
+    "world_domain_groups": [
+      "worldgen",
+      "blocks",
+      "physics",
+      "heightmap",
+      "biome",
+      "light",
+      "fluid",
+      "redstone",
+      "scheduledticks",
+      "structures",
+      "portals",
+      "timeweather",
+      "gamerules"
+    ],
+    "server_owned_groups_excluded": [
+      "player",
+      "action",
+      "entity",
+      "AI",
+      "item",
+      "component",
+      "menu",
+      "commands",
+      "network",
+      "save lifecycle"
+    ],
+    "feature_count": 37,
+    "census_anchors": {
+      "registries": 95,
+      "registry_entries": 7053,
+      "blocks": 1286,
+      "block_states": 35723,
+      "server_classes": 7762,
+      "data_resources": 9884
+    },
+    "variant_policy": "Counts aggregate registries or states where the contract is family behavior; not every block is an equal-weight feature. Null means no defensible aggregate census count yet. UNKNOWN implementation states remain in denominator."
+  },
+  "features": [
+    {
+      "feature_id": "world.biomes.climate",
+      "group": "biome",
+      "name": "Biome climate and parameter selection",
+      "contract": [
+        "Select biome from multi-noise climate parameters across quart cells."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/biome; data/minecraft/worldgen/biome"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": "native_census/registries.json"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.biomes.effects",
+      "group": "biome",
+      "name": "Biome effects",
+      "contract": [
+        "Supply fog/water/sky/foliage/grass effects, particles, ambient sounds and music."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/biome/BiomeSpecialEffects"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.blocks.dynamic_behavior",
+      "group": "blocks",
+      "name": "Block state transitions",
+      "contract": [
+        "Evaluate neighbor/scheduled/random tick state transitions and survival rules for registered blocks."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/block; native_census/blocks.json"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 1286,
+        "covered_count": null,
+        "source": "native_census/blocks.json"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.blocks.fluid_containers",
+      "group": "blocks",
+      "name": "Fluid-container block states",
+      "contract": [
+        "Represent waterlogged/container state behavior and fluid occupancy independently of block identity."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/block/state; native_census/blocks.json"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.fluid.state"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.blocks.state_palette",
+      "group": "blocks",
+      "name": "Block registry and state identity",
+      "contract": [
+        "Map every registered block state to native identity and stable wire/palette representation."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/core/registries/BuiltInRegistries; native_census/blocks.json"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 35723,
+        "covered_count": 35723,
+        "source": "native_census/blocks.json"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.border.runtime",
+      "group": "gamerules",
+      "name": "World border state and interpolation",
+      "contract": [
+        "Load border center/size/lerp/warnings/damage and enforce timed interpolation."
+      ],
+      "native_evidence": [
+        "net/minecraft/world/level/border/WorldBorder.class",
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/dimensions/minecraft/overworld/data/minecraft/world_border.dat"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/dimensions/minecraft/overworld/data/minecraft/world_border.dat": "saved_native_fixture"
+      }
+    },
+    {
+      "feature_id": "world.fluid.flow",
+      "group": "fluid",
+      "name": "Fluid flow and scheduled updates",
+      "contract": [
+        "Compute fluid tick delays, flow directions, levels, falling, source formation and replacement."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/material/FlowingFluid; server.jar!/net/minecraft/world/level/material/Fluid"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.fluid.interaction",
+      "group": "fluid",
+      "name": "Fluid and block interactions",
+      "contract": [
+        "Apply fluid-block conversions, displacement, mixing and interaction events."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/material/FlowingFluid"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.fluid.state",
+      "group": "fluid",
+      "name": "Fluid state and occupancy",
+      "contract": [
+        "Represent native fluid state per block state, including source/flowing/waterlogged states."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/material/FluidState; native_census/blocks.json"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 35723,
+        "covered_count": null,
+        "source": "native_census/blocks.json"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.gamerules.registry",
+      "group": "gamerules",
+      "name": "Game rule registry and values",
+      "contract": [
+        "Load typed native rules, defaults, serialization and dimension/global scope."
+      ],
+      "native_evidence": [
+        "net/minecraft/world/level/gamerules/GameRules.class",
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/data/minecraft/game_rules.dat"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/data/minecraft/game_rules.dat": "saved_native_fixture"
+      }
+    },
+    {
+      "feature_id": "world.heightmap.block_tags",
+      "group": "heightmap",
+      "name": "Heightmap native tag membership",
+      "contract": [
+        "Resolve nested built-in block tags used by heightmaps and combine membership with actual native fluid occupancy."
+      ],
+      "native_evidence": [
+        "server.jar!/data/minecraft/tags/block/blocks_motion_in_heightmap.json; server.jar!/data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json"
+      ],
+      "rust_evidence": [
+        "rust_server/src/heightmap_predicates.rs",
+        "rust_server/src/worldgen.rs",
+        "rust_server/src/block_interaction.rs",
+        "tools/gen_heightmap_predicates.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PASS",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.blocks.state_palette",
+        "world.fluid.state"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "basic_unit_evidence": [
+        "F:/Temp/mcx_java26_3_fullscope_20261129/heightmap_export/ROOT_ACCEPTANCE.json"
+      ],
+      "implementation_evidence": {
+        "commit": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+        "scope": "Built-in 26.3 tags and all six predicates; native state override aware generation and one-column packed runtime updates.",
+        "remaining": "Custom datapack/tag reload and the complete generation/storage contract remain open; this slice earns no completed family credit."
+      }
+    },
+    {
+      "feature_id": "world.heightmap.types",
+      "group": "heightmap",
+      "name": "Six native heightmap types",
+      "contract": [
+        "Compute WORLD_SURFACE_WG, WORLD_SURFACE, OCEAN_FLOOR_WG, OCEAN_FLOOR, MOTION_BLOCKING and MOTION_BLOCKING_NO_LEAVES by native predicates."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/Heightmap$Types"
+      ],
+      "rust_evidence": [
+        "rust_server/src/heightmap_predicates.rs",
+        "rust_server/src/worldgen.rs",
+        "rust_server/src/block_interaction.rs",
+        "tools/gen_heightmap_predicates.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PASS",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.blocks.state_palette",
+        "world.fluid.state"
+      ],
+      "variants": {
+        "expected_count": 6,
+        "covered_count": 6,
+        "source": "server.jar!/net/minecraft/world/level/levelgen/Heightmap$Types"
+      },
+      "scoring_role": "feature",
+      "basic_unit_evidence": [
+        "F:/Temp/mcx_java26_3_fullscope_20261129/heightmap_export/ROOT_ACCEPTANCE.json"
+      ],
+      "implementation_evidence": {
+        "commit": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+        "scope": "Built-in 26.3 tags and all six predicates; native state override aware generation and one-column packed runtime updates.",
+        "remaining": "Custom datapack/tag reload and the complete generation/storage contract remain open; this slice earns no completed family credit."
+      }
+    },
+    {
+      "feature_id": "world.light.block",
+      "group": "light",
+      "name": "Block light propagation",
+      "contract": [
+        "Propagate emitted light through block opacity and section boundaries."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/lighting/BlockLightEngine"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.blocks.state_palette"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.light.sky",
+      "group": "light",
+      "name": "Sky light propagation",
+      "contract": [
+        "Propagate sky light including heightmap occlusion and section boundary behavior."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/lighting/SkyLightEngine"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.heightmap.types",
+        "world.physics.voxel_shapes"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.physics.block_support",
+      "group": "physics",
+      "name": "Block support and placement predicates",
+      "contract": [
+        "Evaluate full-support/face-support and sturdy-face predicates used by placement and survival."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/block/state/BlockState; server.jar!/net/minecraft/world/level/block/SupportType"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.physics.voxel_shapes"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.physics.entity_collision",
+      "group": "physics",
+      "name": "Entity-block collision",
+      "contract": [
+        "Resolve entity AABB collision, suffocation and support against state collision shapes."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/CollisionGetter; server.jar!/net/minecraft/world/phys/AABB"
+      ],
+      "rust_evidence": [
+        "component_core/src/voxel.rs",
+        "component_core/data/collision_shapes_26_3.bin",
+        "rust_client/src/physics.rs",
+        "rust_server/src/mob_spawn.rs",
+        "tools/gen_collision_shapes.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PARTIAL",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.physics.voxel_shapes"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "implementation_slice": {
+        "commit": "9d4846f28",
+        "implemented": "Exact native cached collision AABBs are used by client movement and server mob spawn collision; broadphase includes boxes extending out of owner cells.",
+        "bounds": {
+          "native_states": 35723,
+          "cached_state_rows": 35524,
+          "context_required_state_rows": 199,
+          "collision_AABBs": 67439
+        },
+        "remaining": "Dynamic shape context, remaining server collision consumers, outline, interaction, occlusion and complete support semantics are not completed.",
+        "basic_test_evidence": "F:/Temp/mcx_voxel_implementation_20261129/ROOT_ACCEPTANCE.json",
+        "completed_family_credit": false
+      },
+      "latest_position_slice": {
+        "commit": "4c19a9a59",
+        "native_position_only_state_rows": 52,
+        "remaining_world_entity_context_rows": 147,
+        "native_owners": [
+          "bamboo",
+          "pointed_dripstone",
+          "sulfur_spike"
+        ],
+        "basic_tests": "5 Core + 1 client + 1 server passed.",
+        "evidence": "F:/Temp/mcx_voxel_position_20261129/ROOT_ACCEPTANCE.json",
+        "family_state": "PARTIAL"
+      }
+    },
+    {
+      "feature_id": "world.physics.voxel_shapes",
+      "group": "physics",
+      "name": "Collision and outline voxel shapes",
+      "contract": [
+        "Expose per-state collision, occlusion and interaction shapes as distinct shape contracts."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/phys/shapes/VoxelShape; server.jar!/net/minecraft/world/level/block/state/BlockBehaviour"
+      ],
+      "rust_evidence": [
+        "component_core/src/voxel.rs",
+        "component_core/data/collision_shapes_26_3.bin",
+        "rust_client/src/physics.rs",
+        "rust_server/src/mob_spawn.rs",
+        "tools/gen_collision_shapes.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PARTIAL",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 35723,
+        "covered_count": null,
+        "source": "native_census/blocks.json"
+      },
+      "scoring_role": "feature",
+      "implementation_slice": {
+        "commit": "9d4846f28",
+        "implemented": "Exact native cached collision AABBs are used by client movement and server mob spawn collision; broadphase includes boxes extending out of owner cells.",
+        "bounds": {
+          "native_states": 35723,
+          "cached_state_rows": 35524,
+          "context_required_state_rows": 199,
+          "collision_AABBs": 67439
+        },
+        "remaining": "Dynamic shape context, remaining server collision consumers, outline, interaction, occlusion and complete support semantics are not completed.",
+        "basic_test_evidence": "F:/Temp/mcx_voxel_implementation_20261129/ROOT_ACCEPTANCE.json",
+        "completed_family_credit": false
+      },
+      "latest_position_slice": {
+        "commit": "4c19a9a59",
+        "native_position_only_state_rows": 52,
+        "remaining_world_entity_context_rows": 147,
+        "native_owners": [
+          "bamboo",
+          "pointed_dripstone",
+          "sulfur_spike"
+        ],
+        "basic_tests": "5 Core + 1 client + 1 server passed.",
+        "evidence": "F:/Temp/mcx_voxel_position_20261129/ROOT_ACCEPTANCE.json",
+        "family_state": "PARTIAL"
+      }
+    },
+    {
+      "feature_id": "world.portals.geometry",
+      "group": "portals",
+      "name": "Portal geometry search and creation",
+      "contract": [
+        "Find/create valid portal frames and compute portal axis/rectangle from neighboring blocks."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/portal; server.jar!/net/minecraft/world/level/block/NetherPortalBlock"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.physics.voxel_shapes"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.redstone.devices",
+      "group": "redstone",
+      "name": "Redstone device state machines",
+      "contract": [
+        "Tick and transition observers, repeaters, comparators, pistons, doors and related devices."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/block; native_census/blocks.json"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.redstone.signal",
+        "world.ticks.block"
+      ],
+      "variants": {
+        "expected_count": 1286,
+        "covered_count": null,
+        "source": "native_census/blocks.json"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.redstone.signal",
+      "group": "redstone",
+      "name": "Redstone signal strength",
+      "contract": [
+        "Compute direct/indirect signal, conductor behavior and power propagation."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/redstone; server.jar!/net/minecraft/world/level/block/RedstoneWireBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.structures.pieces",
+      "group": "structures",
+      "name": "Structure piece placement",
+      "contract": [
+        "Place structure piece block states/entities with processors, jigsaws and terrain adaptation."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/structure/templatesystem; data/minecraft/structure"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.structures.references",
+      "group": "structures",
+      "name": "Structure references and lookup",
+      "contract": [
+        "Maintain chunk structure starts/references and query structure bounds/nearest locations."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/chunk/ChunkAccess; server.jar!/net/minecraft/world/level/levelgen/structure/Structure"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.ticks.block",
+      "group": "scheduledticks",
+      "name": "Scheduled block ticks",
+      "contract": [
+        "Persist/order/execute block ticks with delay, priority, duplicate semantics and chunk scheduling."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/ticks/LevelTicks; server.jar!/net/minecraft/world/ticks/ScheduledTick"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.ticks.fluid",
+      "group": "scheduledticks",
+      "name": "Scheduled fluid ticks",
+      "contract": [
+        "Persist/order/execute fluid ticks with native delay/priority and state validation."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/ticks/LevelTicks; server.jar!/net/minecraft/world/ticks/ScheduledTick"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.fluid.flow"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.ticks.random",
+      "group": "scheduledticks",
+      "name": "Random block ticks",
+      "contract": [
+        "Sample ticking sections and execute random-tick behavior with native random source semantics."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/server/level/ServerLevel.class; server.jar!/net/minecraft/world/level/chunk/LevelChunkSection.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.time.game",
+      "group": "timeweather",
+      "name": "Game time and daylight cycle",
+      "contract": [
+        "Advance game/day time and apply daylight-cycle gamerule."
+      ],
+      "native_evidence": [
+        "net/minecraft/world/level/storage/LevelData.class",
+        "net/minecraft/world/level/gamerules/GameRules.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.weather.cycle",
+      "group": "timeweather",
+      "name": "Weather cycle and transitions",
+      "contract": [
+        "Advance rain/thunder timers, strengths and weather-cycle gamerule."
+      ],
+      "native_evidence": [
+        "net/minecraft/world/level/storage/LevelData.class",
+        "net/minecraft/world/level/gamerules/GameRules.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.world.chunk_biomes",
+      "group": "biome",
+      "name": "Quart biome container",
+      "contract": [
+        "Store/query biome cells with native quart resolution and palette encoding."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/chunk/PalettedContainer; server.jar!/net/minecraft/world/level/biome"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.world.chunk_status",
+      "group": "worldgen",
+      "name": "Chunk status progression",
+      "contract": [
+        "Advance chunks through native status dependencies and populate only required stages."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/chunk/status/ChunkStatus"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.world.heightmap_packing",
+      "group": "heightmap",
+      "name": "Heightmap packed storage and persistence",
+      "contract": [
+        "Pack 256 height values with native bit storage and serialize six named maps to chunk wire/NBT."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/Heightmap; server.jar!/net/minecraft/world/level/chunk/ProtoChunk"
+      ],
+      "rust_evidence": [
+        "rust_server/src/heightmap_predicates.rs",
+        "rust_server/src/worldgen.rs",
+        "rust_server/src/block_interaction.rs",
+        "tools/gen_heightmap_predicates.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PASS",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.heightmap.types"
+      ],
+      "variants": {
+        "expected_count": 6,
+        "covered_count": 6,
+        "source": "Heightmap$Types enum / rust_server/src/chunk_status.rs"
+      },
+      "scoring_role": "feature",
+      "basic_unit_evidence": [
+        "F:/Temp/mcx_java26_3_fullscope_20261129/heightmap_export/ROOT_ACCEPTANCE.json"
+      ],
+      "implementation_evidence": {
+        "commit": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+        "scope": "Built-in 26.3 tags and all six predicates; native state override aware generation and one-column packed runtime updates.",
+        "remaining": "Custom datapack/tag reload and the complete generation/storage contract remain open; this slice earns no completed family credit."
+      }
+    },
+    {
+      "feature_id": "world.worldgen.bedrock",
+      "group": "worldgen",
+      "name": "Bedrock floor",
+      "contract": [
+        "Generate randomized bedrock floor across configured bottom layers."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.worldgen.carvers",
+      "group": "worldgen",
+      "name": "Cave and canyon carvers",
+      "contract": [
+        "Carve configured cave/canyon masks and apply fluids/aquifer boundaries."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/carver; data/minecraft/worldgen/carver/"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "server.jar!/net/minecraft/world/level/levelgen/carver; data/minecraft/worldgen/carver/": "native_jar_resource_family"
+      }
+    },
+    {
+      "feature_id": "world.worldgen.features",
+      "group": "worldgen",
+      "name": "Placed and configured features",
+      "contract": [
+        "Run ordered biome feature steps with configured feature graphs and placement modifiers."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/feature; data/minecraft/worldgen/feature/"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.biomes.climate"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "server.jar!/net/minecraft/world/level/levelgen/feature; data/minecraft/worldgen/feature/": "native_jar_resource_family"
+      }
+    },
+    {
+      "feature_id": "world.worldgen.noise_density",
+      "group": "worldgen",
+      "name": "Noise and density terrain",
+      "contract": [
+        "Generate base terrain from noise/density functions, including configured surface and aquifer decisions."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.class; server.jar!/net/minecraft/world/level/levelgen/densityfunction/DensityFunction.class"
+      ],
+      "rust_evidence": [
+        "rust_server/src/worldgen.rs:392; rust_server/src/worldgen.rs:477; rust_server/src/density_dag.rs"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.blocks.state_palette",
+        "world.biomes.climate"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "audit_note_2026_11_29": "Density generation is reachable, while aquifer and biome surface/material rule decisions are simplified and not the full Native contract."
+    },
+    {
+      "feature_id": "world.worldgen.structures",
+      "group": "structures",
+      "name": "Structure starts and references",
+      "contract": [
+        "Select structure sets by biome/placement, generate starts, references, pieces and terrain adaptation."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/structure; data/minecraft/worldgen/structure_set/"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": "native_census/jars.json"
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "server.jar!/net/minecraft/world/level/levelgen/structure; data/minecraft/worldgen/structure_set/": "native_jar_resource_family"
+      }
+    },
+    {
+      "feature_id": "world.worldgen.surface_rules",
+      "group": "worldgen",
+      "name": "Surface rules",
+      "contract": [
+        "Apply biome/material/height-dependent surface replacement after density fill."
+      ],
+      "native_evidence": [
+        "net/minecraft/world/level/levelgen/material/MaterialRules.class",
+        "net/minecraft/data/worldgen/material/OverworldMaterialRules.class",
+        "net/minecraft/data/worldgen/material/VanillaMaterialRules.class",
+        "net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature",
+      "native_evidence_kinds": {
+        "net/minecraft/world/level/levelgen/material/MaterialRules.class": "javap: material rule/condition registration and construction APIs",
+        "net/minecraft/data/worldgen/material/OverworldMaterialRules.class": "javap: OVERWORLD rule keys and bootstrap",
+        "net/minecraft/data/worldgen/material/VanillaMaterialRules.class": "javap: bedrock rule keys and bootstrap"
+      }
+    },
+    {
+      "feature_id": "world.worldgen.surface_slime",
+      "group": "worldgen",
+      "name": "Ore and underground replacement",
+      "contract": [
+        "Apply ore vein and underground replacement rules, including rule tests and RNG streams."
+      ],
+      "native_evidence": [
+        "server.jar!/net/minecraft/world/level/levelgen/feature/OreFeature; data/minecraft/worldgen/placed_feature"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": null
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.worldgen.aquifer",
+      "group": "worldgen",
+      "name": "Aquifer pressure and fluid selection",
+      "contract": [
+        "Resolve aquifer fluid levels, pressure barriers, lava/water decisions and scheduled-fluid outcomes using the native density/noise inputs and positional random streams."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/Aquifer.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/NoiseChunk.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.noise_density"
+    },
+    {
+      "feature_id": "world.worldgen.blending",
+      "group": "worldgen",
+      "name": "Old/new terrain and biome blending",
+      "contract": [
+        "Blend old chunk density, height and biome boundaries with newly generated terrain without discontinuities; use the native blending-data neighborhood."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/blending/Blender.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.worldgen.retrogen",
+      "group": "worldgen",
+      "name": "Below-zero retrogen",
+      "contract": [
+        "Apply below-zero regeneration and old-world boundary masks while preserving existing generated blocks and chunk status."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/BelowZeroRetrogen.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.worldgen.random_streams",
+      "group": "worldgen",
+      "name": "World generation random streams",
+      "contract": [
+        "Reproduce legacy and xoroshiro sources, bounded draws, positional forks, noise factories, seed salts and consumption order used by generation."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/RandomState.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/XoroshiroRandomSource.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/LegacyRandomSource.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.noise_density"
+    },
+    {
+      "feature_id": "world.worldgen.generator_types",
+      "group": "worldgen",
+      "name": "Noise, flat and debug generators",
+      "contract": [
+        "Load each native generator codec and world preset, honor generator-specific height/biome/spawn rules, and generate the corresponding terrain."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/FlatLevelSource.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/DebugLevelSource.class",
+        "native_census/registries.json#minecraft:worldgen/chunk_generator"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 3,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/chunk_generator"
+      },
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.biomes.source_types",
+      "group": "biome",
+      "name": "Biome source algorithms",
+      "contract": [
+        "Implement fixed, multi-noise, checkerboard and End biome sources with their codecs, seed behavior and quart-coordinate queries."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/biome/MultiNoiseBiomeSource.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/biome/CheckerboardColumnBiomeSource.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/biome/FixedBiomeSource.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/biome/TheEndBiomeSource.class",
+        "native_census/registries.json#minecraft:worldgen/biome_source"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 4,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/biome_source"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.biomes.climate"
+    },
+    {
+      "feature_id": "world.worldgen.density_types",
+      "group": "worldgen",
+      "name": "Density function dispatch and evaluation",
+      "contract": [
+        "Decode and evaluate all native density-function types, noise inputs, interpolation/caching context and arithmetic/clamping boundaries."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/NoiseChunk.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/RandomState.class",
+        "native_census/registries.json#minecraft:worldgen/density_function_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 44,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/density_function_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.noise_density"
+    },
+    {
+      "feature_id": "world.worldgen.material_rules",
+      "group": "worldgen",
+      "name": "Material rule dispatch",
+      "contract": [
+        "Decode and execute native ordered material rules, context variables and nested references before selecting the final surface/underground block."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/material/MaterialRules.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/material/MaterialRuleContext.class",
+        "native_census/registries.json#minecraft:worldgen/material_rule_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 5,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/material_rule_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.surface_rules"
+    },
+    {
+      "feature_id": "world.worldgen.material_conditions",
+      "group": "worldgen",
+      "name": "Material condition dispatch",
+      "contract": [
+        "Evaluate every native material condition against biome, height, water, steepness, preliminary surface and positional random context."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/material/MaterialRules.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/material/MaterialRuleContext.class",
+        "native_census/registries.json#minecraft:worldgen/material_condition_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 11,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/material_condition_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.surface_rules"
+    },
+    {
+      "feature_id": "world.worldgen.placement_modifiers",
+      "group": "worldgen",
+      "name": "Feature placement modifiers",
+      "contract": [
+        "Compose all native placement modifiers in order, including count, rarity, height, biome, environment and block predicates, with native random consumption."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/placement/PlacementModifier.class",
+        "native_census/registries.json#minecraft:worldgen/placement_modifier_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 18,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/placement_modifier_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.worldgen.feature_types",
+      "group": "worldgen",
+      "name": "Configured feature algorithms",
+      "contract": [
+        "Decode and execute all native feature-type algorithms, nested feature references, neighborhood writes, success results and update semantics."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/feature/Feature.class",
+        "native_census/registries.json#minecraft:worldgen/feature_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 58,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/feature_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.worldgen.tree_trunks",
+      "group": "worldgen",
+      "name": "Tree trunk placement",
+      "contract": [
+        "Execute every native trunk placer with its configuration, random branches, attachment positions and replaceability/support rules."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer.class",
+        "native_census/registries.json#minecraft:worldgen/trunk_placer_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 10,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/trunk_placer_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.worldgen.tree_foliage",
+      "group": "worldgen",
+      "name": "Tree foliage placement",
+      "contract": [
+        "Execute every native foliage placer with its radius/height distributions, attachment context, leaf placement and survival behavior."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.class",
+        "native_census/registries.json#minecraft:worldgen/foliage_placer_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 12,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/foliage_placer_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.worldgen.tree_roots",
+      "group": "worldgen",
+      "name": "Tree root placement",
+      "contract": [
+        "Execute native root placement, supported growth area and waterlogged/root block substitutions."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/feature/rootplacers/RootPlacer.class",
+        "native_census/registries.json#minecraft:worldgen/root_placer_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 1,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/root_placer_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.worldgen.tree_decorators",
+      "group": "worldgen",
+      "name": "Tree decorators",
+      "contract": [
+        "Apply every native tree decorator to the generated trunk/foliage/root context using the configured probability, block state and random stream."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator.class",
+        "native_census/registries.json#minecraft:worldgen/tree_decorator_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 11,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/tree_decorator_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.features"
+    },
+    {
+      "feature_id": "world.structures.templates",
+      "group": "structures",
+      "name": "Structure template placement",
+      "contract": [
+        "Place template palettes, rotated/mirrored states, block entities and entities within the native bounding/update rules; preserve native placement data."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.structures.pieces"
+    },
+    {
+      "feature_id": "world.structures.processors",
+      "group": "structures",
+      "name": "Structure processor dispatch",
+      "contract": [
+        "Execute all native processors in order, including rule tests, positional tests, block-entity modifiers and loot/random seeds."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessor.class",
+        "native_census/registries.json#minecraft:worldgen/structure_processor"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 11,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/structure_processor"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.structures.pieces"
+    },
+    {
+      "feature_id": "world.structures.placement",
+      "group": "structures",
+      "name": "Structure placement algorithms",
+      "contract": [
+        "Select candidate chunks using every native structure-placement algorithm, seed salt, separation/spread/ring rules and biome constraints."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.class",
+        "native_census/registries.json#minecraft:worldgen/structure_placement"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 3,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/structure_placement"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.structures"
+    },
+    {
+      "feature_id": "world.structures.jigsaw_pools",
+      "group": "structures",
+      "name": "Jigsaw pools and aliases",
+      "contract": [
+        "Expand native template pools and pool aliases using weights, depth/distance limits, connectors, projection and bounding-box collision rules."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement.class",
+        "native_census/registries.json#minecraft:worldgen/structure_pool_element"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 5,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/structure_pool_element"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.structures.pieces"
+    },
+    {
+      "feature_id": "world.structures.type_algorithms",
+      "group": "structures",
+      "name": "Structure generation families",
+      "contract": [
+        "Execute each native structure-type generator with its settings, piece construction, terrain adaptation and chunk references."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/structure/Structure.class",
+        "native_census/registries.json#minecraft:worldgen/structure_type"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 16,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:worldgen/structure_type"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.structures"
+    },
+    {
+      "feature_id": "world.worldgen.ore_veins",
+      "group": "worldgen",
+      "name": "Ore vein material rule",
+      "contract": [
+        "Select ore veins, filler/raw blocks and gaps from the native material-rule context and random thresholds."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.worldgen.surface_slime"
+    },
+    {
+      "feature_id": "world.physics.shape_context",
+      "group": "physics",
+      "name": "Shape contexts and positional offsets",
+      "contract": [
+        "Evaluate collision, support and interaction shapes with the required block position, neighbors, entity/item context and positional offsets; do not substitute render or outline geometry."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/state/BlockBehaviour.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/phys/shapes/CollisionContext.class"
+      ],
+      "rust_evidence": [
+        "component_core/src/voxel.rs",
+        "component_core/data/collision_shapes_26_3.bin",
+        "rust_client/src/physics.rs",
+        "rust_server/src/mob_spawn.rs",
+        "tools/gen_collision_shapes.py"
+      ],
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PARTIAL",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.physics.voxel_shapes",
+      "implementation_slice": {
+        "commit": "9d4846f28",
+        "implemented": "Exact native cached collision AABBs are used by client movement and server mob spawn collision; broadphase includes boxes extending out of owner cells.",
+        "bounds": {
+          "native_states": 35723,
+          "cached_state_rows": 35524,
+          "context_required_state_rows": 199,
+          "collision_AABBs": 67439
+        },
+        "remaining": "Dynamic shape context, remaining server collision consumers, outline, interaction, occlusion and complete support semantics are not completed.",
+        "basic_test_evidence": "F:/Temp/mcx_voxel_implementation_20261129/ROOT_ACCEPTANCE.json",
+        "completed_family_credit": false
+      },
+      "latest_position_slice": {
+        "commit": "4c19a9a59",
+        "native_position_only_state_rows": 52,
+        "remaining_world_entity_context_rows": 147,
+        "native_owners": [
+          "bamboo",
+          "pointed_dripstone",
+          "sulfur_spike"
+        ],
+        "basic_tests": "5 Core + 1 client + 1 server passed.",
+        "evidence": "F:/Temp/mcx_voxel_position_20261129/ROOT_ACCEPTANCE.json",
+        "family_state": "PARTIAL"
+      }
+    },
+    {
+      "feature_id": "world.physics.block_contacts",
+      "group": "physics",
+      "name": "Entity/block contact movement effects",
+      "contract": [
+        "Apply native contact effects for sticky, bouncy, slowing, climbing, damaging and sinking blocks, including pose and fall-state interactions."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/state/BlockBehaviour.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/SlimeBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/HoneyBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/WebBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/PowderSnowBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.blocks.growth",
+      "group": "blocks",
+      "name": "Plant, crop and tree growth",
+      "contract": [
+        "Handle staged crops/stems/saplings/growing plants, bonemeal, light/soil/space predicates and resulting neighbor updates with native random-tick behavior."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/CropBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/SaplingBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/GrowingPlantHeadBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.blocks.dynamic_behavior"
+    },
+    {
+      "feature_id": "world.blocks.falling",
+      "group": "blocks",
+      "name": "Gravity and falling block transitions",
+      "contract": [
+        "Convert unsupported falling blocks to entities, resolve landing/replacement and block-entity data, and apply native dropping or damage outcomes."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/FallingBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.blocks.dynamic_behavior"
+    },
+    {
+      "feature_id": "world.blocks.fire",
+      "group": "blocks",
+      "name": "Fire and extinguishing behavior",
+      "contract": [
+        "Apply fire survival, age/spread, flammability, weather/fluid extinguishing and dimension-specific rules."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/FireBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/BaseFireBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.blocks.dynamic_behavior"
+    },
+    {
+      "feature_id": "world.blocks.vibration",
+      "group": "blocks",
+      "name": "Sculk and vibration propagation",
+      "contract": [
+        "Schedule and route game-event vibrations with delay, range, occlusion and listener rules; update native sensor/sculk state and emitted signals."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/gameevent/vibrations/VibrationSystem.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/SculkSensorBlock.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.blocks.dynamic_behavior"
+    },
+    {
+      "feature_id": "world.redstone.pistons",
+      "group": "redstone",
+      "name": "Piston movement and moving blocks",
+      "contract": [
+        "Resolve push limits, sticky reactions, moved block entities, collision during movement, retraction and native block-event ordering."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/piston/PistonBaseBlock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.redstone.devices"
+    },
+    {
+      "feature_id": "world.redstone.hoppers",
+      "group": "redstone",
+      "name": "Hopper transport and cooldowns",
+      "contract": [
+        "Transfer items across inventory/block/item-entity boundaries using native cooldown, power lock, slot/filter and conservation rules."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/level/block/entity/HopperBlockEntity.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.redstone.devices"
+    },
+    {
+      "feature_id": "world.time.native_clocks",
+      "group": "timeweather",
+      "name": "Native world clocks and timelines",
+      "contract": [
+        "Load native world clocks, tick/rate state and timeline references; persist and synchronize clock values and their dimension/environment consumers."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/clock/WorldClock.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/clock/WorldClocks.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.time.game"
+    },
+    {
+      "feature_id": "world.biomes.environment_attributes",
+      "group": "biome",
+      "name": "Environment attribute evaluation",
+      "contract": [
+        "Resolve registered environment attributes and layered biome/dimension/timeline values for gameplay, weather, lighting, fog and audio consumers."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/attribute/EnvironmentAttributeSystem.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/attribute/EnvironmentAttributes.class",
+        "native_census/registries.json#minecraft:environment_attribute"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": {
+        "expected_count": 51,
+        "covered_count": null,
+        "source": "native_census/registries.json#minecraft:environment_attribute"
+      },
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.biomes.effects"
+    },
+    {
+      "feature_id": "world.spawn.initial_finder",
+      "group": "physics",
+      "name": "Native initial player spawn finder",
+      "contract": [
+        "Use the complete spawn suggestion, game type, respawn-radius rule, border and native random candidate order; query native heightmaps/support/AABB/fluid predicates and apply original-suggestion height fixup on exhaustion. Saved-player placement and death respawn remain distinct consumers."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/server/level/PlayerSpawnFinder.class"
+      ],
+      "rust_evidence": "UNKNOWN",
+      "implementation_state": "UNKNOWN",
+      "basic_unit_state": "NOT_RUN",
+      "legacy_task_ids": [],
+      "dependencies": [],
+      "variants": null,
+      "scoring_role": "feature"
+    },
+    {
+      "feature_id": "world.physics.entity_travel",
+      "group": "physics",
+      "name": "Entity and player travel simulation",
+      "contract": [
+        "Integrate entity/player movement with native gravity, drag, acceleration, jump, step, support and movement attributes.",
+        "Implement the native movement modes and transitions including ground/air, water/lava, climbing, crouch/crawl, swimming, flight/gliding and riding; local player prediction must use the corresponding mechanics."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/entity/LivingEntity.class",
+        "work/server-libs/server-26.3.jar!/net/minecraft/world/entity/player/Player.class"
+      ],
+      "rust_evidence": [
+        "rust_client/src/physics.rs",
+        "rust_client/src/game.rs",
+        "rust_server/src/simulation.rs"
+      ],
+      "scoring_role": "feature",
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PARTIAL",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.physics.entity_collision",
+        "world.fluid.state"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": "Pinned native movement branches; mode catalogue still requires expansion."
+      },
+      "scope_discovery": {
+        "reason": "Full-scope completeness audit found no existing functional contract for travel integration and server movement correction. Shape collision alone does not cover these mechanics.",
+        "source_head": "9d4846f28d0b787210d177857b25c03ba3632cc0",
+        "bound_native_methods": "player_travel_native/movement_method_bindings.json",
+        "source_gap": "Current movement dispatch applies reported coordinates to player/world state without invoking a terrain collision admission solver. SimPlayer::report simply accepts position and resets velocity.",
+        "score_note": "Newly found functionality expands required scope; no completed credit."
+      },
+      "basic_unit_evidence": [
+        "ROOT_CLIENT_MOVEMENT_ATTRIBUTES_ACCEPTANCE.json",
+        "ROOT_CLIENT_FLIGHT_ACCEPTANCE.json",
+        "ROOT_SERVER_ABILITIES_ACCEPTANCE.json"
+      ],
+      "latest_development_slice": {
+        "commit": "6e9cda14f+6de964222+c4b50c11e",
+        "scope": "Client creative/spectator flight and server seven-field abilities, request permissions, mode/NBT/respawn lifecycle and loaded walking-speed base are connected. Special block friction, crawl, full movement authority/contacts and sprint modifier lifecycle remain open.",
+        "acceptance": "Changed-behavior basic CPU tests only; no full functional or visual parity claim."
+      }
+    },
+    {
+      "feature_id": "world.physics.player_movement_authority",
+      "group": "physics",
+      "name": "Server player movement admission and correction",
+      "contract": [
+        "Handle invalid values, client-loaded and teleport-ack gates before any authoritative movement mutation.",
+        "Apply native movement collision and excessive/wrong movement checks, exemptions and correction rules before publishing accepted pose, chunk visibility, movement statistics and effects."
+      ],
+      "native_evidence": [
+        "work/server-libs/server-26.3.jar!/net/minecraft/server/network/ServerGamePacketListenerImpl.class"
+      ],
+      "rust_evidence": [
+        "rust_server/src/connection.rs::decode_move_player and move_player dispatch",
+        "rust_server/src/simulation.rs::SimPlayer::report"
+      ],
+      "scoring_role": "subfeature",
+      "parent_feature_id": "world.physics.entity_travel",
+      "implementation_state": "PARTIAL",
+      "basic_unit_state": "PARTIAL",
+      "legacy_task_ids": [],
+      "dependencies": [
+        "world.physics.entity_collision",
+        "world.fluid.state"
+      ],
+      "variants": {
+        "expected_count": null,
+        "covered_count": null,
+        "source": "Pinned native movement branches; mode catalogue still requires expansion."
+      },
+      "scope_discovery": {
+        "reason": "Full-scope completeness audit found no existing functional contract for travel integration and server movement correction. Shape collision alone does not cover these mechanics.",
+        "source_head": "9d4846f28d0b787210d177857b25c03ba3632cc0",
+        "bound_native_methods": "player_travel_native/movement_method_bindings.json",
+        "source_gap": "Current movement dispatch applies reported coordinates to player/world state without invoking a terrain collision admission solver. SimPlayer::report simply accepts position and resets velocity.",
+        "score_note": "Newly found functionality expands required scope; no completed credit."
+      },
+      "basic_unit_evidence": [
+        "ROOT_MOVEMENT_INPUT_ACCEPTANCE.json",
+        "ROOT_MOVEMENT_SESSION_ACCEPTANCE.json"
+      ],
+      "latest_development_slice": {
+        "commit": "11fe114c5",
+        "scope": "Checked numeric movement input, loaded/death/respawn gates, per-client-tick position guard, latest teleport target/ack/resend and skip-MAX ID wrap. Full movement collision/speed solver, ack-reported position admission, vehicle authority and random teleport producer remain open.",
+        "acceptance": "Changed-behavior basic CPU tests only; no full functional or visual parity claim."
+      }
+    }
+  ],
+  "completeness_note": "Expanded native outline; subfeatures are explicit implementation obligations, not extra equal-weight credit for their parent. Current-source audit remains incomplete."
+}

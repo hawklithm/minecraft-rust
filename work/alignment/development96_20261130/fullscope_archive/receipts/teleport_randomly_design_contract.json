@@ -1,0 +1,51 @@
+{
+  "slice": "consume_effect_teleport_randomly",
+  "status": "design_only_waiting_root_review",
+  "native": {
+    "version": "26.3",
+    "jar": "work/server-libs/server-26.3.jar",
+    "jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6",
+    "evidence": [
+      {"path":"F:/Temp/mcx_java26_3_fullscope_20261129/consumable_native_behavior/net_minecraft_world_item_consume_effects_TeleportRandomlyConsumeEffect_bytecode.txt","sha256":"874FA08D6FCFFDB0671C74F97D6F7455DEF018F1539C9A99676DA2F072D4B15C"},
+      {"path":"F:/Temp/mcx_java26_3_fullscope_20261129/consumable_native_behavior/net_minecraft_world_entity_LivingEntity_bytecode.txt","sha256":"24E3B2AC26109853C76B9F8B6F6AADCC2C1549BBF95BB73BD29BC5A73993BF79"},
+      {"path":"F:/Temp/mcx_java26_3_fullscope_20261129/consumable_native_behavior/net_minecraft_server_level_ServerPlayer_bytecode.txt","sha256":"68453D15EF0410E4100A86F7AB53444A46E750754516F40EB964974F975A6185"},
+      {"path":"F:/Temp/mcx_java26_3_fullscope_20261129/player_travel_native/updateAwaitingTeleport.javap.txt","note":"session teleport id/ack/resend source"}
+    ]
+  },
+  "native_behavior": {
+    "effect": "TeleportRandomlyConsumeEffect.apply tries 16 candidates in order. Per try x,y,z each consume one entity RandomSource.nextDouble and add (nextDouble-0.5)*diameter; y is clamped as double to [Level.minY, minY+ServerLevel.logicalHeight-1]. After sampling the candidate in each try it stops riding if needed, captures the resulting old position, and calls randomTeleport(x,y,z,true,BlockTags.CONSUMABLE_DOES_NOT_TELEPORT_TO). The first success exits true; all failures return false; ConsumeEffect.apply result is ignored by Consumable.onConsume.",
+    "candidate_validation": "LivingEntity.randomTeleport clamps x/y/z through WorldBorder, floors to a block position, rejects unloaded target chunk, scans down while y>minY until support is in ENTITIES_CAN_TELEPORT_TO, the support cursor starts at the border-clamped candidate Y and decrements by exactly 1 after each nonmatching support block. At the first support block in ENTITIES_CAN_TELEPORT_TO, checkPositionAndTeleport uses that current cursor Y (so the resolved landing can be lower than the sampled y), together with clamped x/z. It rejects the forbidden tag on support or any AABB-intersecting block, any collision, any liquid, and !canRandomlyTeleportTo; failure at this first tagged support returns false rather than continuing lower. A successful teleport invokes virtual teleportTo, emits entity event byte 46 (showSmoke=true), and resets path navigation when the entity is PathfinderMob.",
+    "success_side_effects": "After randomTeleport success: TELEPORT game event at captured old position; for a player play CHORUS_FRUIT_TELEPORT at the new position with SoundSource.PLAYERS; if directionalParticles, level event 2017 at old block position with BlockUtil.clampedPackDifferenceInPosition(old,old,new,127,127,127); reset fall distance and current impulse context.",
+    "player_packet": "ServerPlayer.teleportTo(x,y,z) passes PositionMoveRotation(position=absolute candidate, delta=ZERO, yRot=0, xRot=0) with Relative.DELTA union Relative.ROTATION (wire flag 0x1f8). Connection resolves and sends CB_PLAYER_POSITION, updates the server position synchronously, allocates latest teleport id and retains resolved target until matching ack. Stale ack cannot replace the latest target.",
+    "tags": "Pinned jar has entities_can_teleport_to.json = [#minecraft:blocks_motion]; blocks_motion expands to blocks_motion_no_leaves plus leaves. consumable_does_not_teleport_to.json is absent in the pinned vanilla jar, so that tag is empty in vanilla resources. Project TAGS only inventories TagKey names; it does not expose resolved block-tag membership."
+  },
+  "project_call_path": {
+    "consume": "rust_server/src/block_interaction.rs BlockWorld::apply_consumable_effects (match currently ignores TeleportRandomly), called by complete_consumable_use during immediate SB_USE_ITEM or tick_all_using_items from tick_world_at.",
+    "world_position": "BlockWorld.players and set_player_pos are the current authoritative world position map; block() returns None for unloaded chunks/out-of-height positions. Existing server voxel collision helper is mob_spawn::no_collision (private, fixed mob dimensions; only block collision, not liquid/tag scan).",
+    "packet_authority": "rust_server/src/connection.rs configuration_stage owns local MovementSessionState, SimPlayer, sent_chunks/view_center and the SB_ACCEPT_TELEPORTATION handler. session::MovementSessionState::begin_teleport stores latest target/id; acknowledge returns the saved target; current ack branch updates BlockWorld and resets SimPlayer. SB_USE_ITEM calls start_using_item around connection.rs:2989; global tick_world_at is around :1599; world broadcast cursor drains around :1814.",
+    "ownership": "Only consume World methods/data/tests in block_interaction.rs plus a narrow connection.rs teleport-drain helper and its call sites after SB_USE_ITEM and after tick_world_at. Do not touch session.rs, login/auth/admission, server.rs, or movement admission/ack logic. Coordinate connection hunk boundaries with movement owner before source edits."
+  },
+  "proposed_interfaces": {
+    "world_producer": "On actual first-valid candidate success, synchronously update BlockWorld.players to the absolute target and append an ordered PlayerTeleportIntent { old_position, target, directional_particles } keyed by player. This preserves sequential effect-list position semantics while delaying socket I/O until the owning connection runs.",
+    "world_drain": "BlockWorld::take_player_teleport_intents(key) -> Vec<PlayerTeleportIntent>; this queue has a real producer and is consumed by the owning connection, not a general client packet mailbox.",
+    "connection_consumer": "flush_player_teleport_intents(conn, world, key, movement_session, sim_player, sent_chunks, view_center): for each ordered intent read current yaw/pitch, begin_teleport(target,current rotation), set SimPlayer position baseline while preserving relative velocity, clear chunk view baseline, send CB_PLAYER_POSITION with target, zero delta/angles and 0x1f8, then dispatch success sound/level/entity side effects to their Native recipients. Each intent gets a new id; only the last remains ack-pending.",
+    "call_sites": ["Immediately after SB_USE_ITEM start_using_item returns (covers nonpositive consume duration).", "Each owning connection's 20 Hz section immediately after world.tick_world_at (covers timed completion from tick_all_using_items), regardless of whether this connection advanced the shared global tick."]
+  },
+  "implementation_bounds_to_review": [
+    "Use the fixed overworld vertical limits/logical height and default world border because this project has no dimension/world-border runtime; do not claim configurable dimension or border parity.",
+    "Native Entity.random is independently initialized by RandomSource.create() and is not seed-replayable from the project World seed. Use existing crate::core::LegacyRandom::next_double with a dedicated per-player runtime seed obtained from runtime entropy (not item_rng), matching Java 48-bit nextDouble without perturbing other random consumers; document that candidate sequence is not bit-for-bit Native, while attempt count and distribution remain faithful.",
+    "Use Native player dimensions only for standing player; current World has no player pose dimensions.",
+    "Resolve built-in block tag membership from the pinned jar through a reproducible narrow exporter/table; custom datapack tag reload is not implemented and stays PARTIAL.",
+    "Reuse Voxel collision shapes but add the required block-tag, loaded-chunk, and bounding-box liquid checks; reject unknown/unloaded geometry rather than treating it as empty space.",
+    "Reuse existing World sound seed, positioned sound packet/recipient routing, entity tracking event, and level-event packet path. Native game-event vibration listeners, passenger types beyond tracked minecarts, fall-distance and impulse-context runtime are absent and must remain named limitations unless a real consumer is found."
+  ],
+  "planned_cpu_tests": [
+    "A fixed-seed valid support/clear AABB case succeeds in World, moves the authoritative player position, and yields exactly one ordered absolute intent.",
+    "Forbidden/no support/collision/liquid/unloaded candidate cases fail without changing position or leaving an intent.",
+    "Owning connection packet encodes 0x1f8 and updates latest pending id/authoritative SimPlayer baseline; two intents allocate ordered ids and stale first ack cannot move the player off the second target."
+  ]
+}
+
+
+
+

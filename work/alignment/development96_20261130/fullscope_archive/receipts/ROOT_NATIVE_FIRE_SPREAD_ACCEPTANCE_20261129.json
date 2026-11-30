@@ -1,0 +1,29 @@
+{
+  "slice": "native flammable table and fire spread",
+  "commit": "1c949526b",
+  "date": "2026-11-29",
+  "native_reference": {
+    "FireBlock.java": "bootStrap L273-478: 190 setFlammable(ignite,burn) rows; tick spread L156-180 with chance=(ignite+40+difficulty*7)/(age+30) against 1/rate, rate=100+(dy-1)*100 for dy>1, child age=age+nextInt(5)/4"
+  },
+  "changes": [
+    "Generated rust_server/src/fire_flammable_data.rs with all 190 native flammable rows (reproducible generator under F:/Temp evidence dir).",
+    "Replaced both hardcoded flammable checks with the table; fire_tick now scans air targets and ignites them using the native chance formula with per-target 30..39 tick scheduling."
+  ],
+  "checks": [
+    {"filter": "fire_spreads_to_nearby", "passed": 1, "failed": 0},
+    {"filter": "fire_", "passed": 4, "failed": 0},
+    {"filter": "block_ticks", "passed": 7, "failed": 0},
+    {"filter": "redstone", "passed": 25, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "bed_respawn", "passed": 2, "failed": 0},
+    {"filter": "daylight", "passed": 5, "failed": 0}
+  ],
+  "client_exe_sha256": "78E29156AABA12F3EF3AE13A0D811B171E9BA40C4234A53EDFFEB9C0E9FAFCAE",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/FIRE_SPREAD_VERIFY_20261129.log",
+  "limits": [
+    "Fire burn-out of flammable neighbours (checkBurnOut) and TNT ignition are not implemented.",
+    "No rain extinguish of fire blocks or soul_fire base-block handling.",
+    "Fire randomness still uses the shared crop RNG stream, not a dedicated level random."
+  ]
+}

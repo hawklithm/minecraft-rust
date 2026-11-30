@@ -1,0 +1,39 @@
+{
+  "commit": "081cd31d92ce8aa3a053bc07511e089d44729d22",
+  "feature": "Native offhand exchange, use cancellation and tracked equipment empty-slot clearing",
+  "verified_basic_cpu": 5,
+  "checks": [
+    {
+      "log": "F:\\temp\\mcx_java26_3_fullscope_20261129\\player_action_swap_attempt001_player_action_swap_sends_empty_hand_entries_to_clear_and_restore_equipment.log",
+      "sha256": "2BCE42CC19A59304B345ED7BB7600DA3830FAC65EE9CD7CCAF83E4E1B5903A82",
+      "filter": "player_action_swap_sends_empty_hand_entries_to_clear_and_restore_equipment"
+    },
+    {
+      "log": "F:\\temp\\mcx_java26_3_fullscope_20261129\\player_action_swap_attempt001_spectator_swap_does_not_mutate_hands_or_cancel_active_use.log",
+      "sha256": "490C3EB77212E3D60469E8BBB8335E7E7E08DBE231F3401A2CE3450FCCE3B446",
+      "filter": "spectator_swap_does_not_mutate_hands_or_cancel_active_use"
+    },
+    {
+      "log": "F:\\temp\\mcx_java26_3_fullscope_20261129\\player_action_swap_attempt001_player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop.log",
+      "sha256": "07807B4E9D5CB13AF92F03044E62928A13C5E0F94C3790C10053ED4E51AE7CB3",
+      "filter": "player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop"
+    },
+    {
+      "log": "F:\\temp\\mcx_java26_3_fullscope_20261129\\player_action_swap_attempt002_player_action_swap_corrects_inventory_cancels_use_and_updates_tracking_peers.log",
+      "sha256": "548302E30C33C5972E67155E5CAB08DBDBBBE8D0BAEA905D35F94D9EC155D65E",
+      "filter": "player_action_swap_corrects_inventory_cancels_use_and_updates_tracking_peers"
+    },
+    {
+      "log": "F:\\temp\\mcx_java26_3_fullscope_20261129\\player_action_swap_attempt002_player_action_swap_of_equal_hands_still_cancels_use_without_peer_update.log",
+      "sha256": "B583EDA82BF1A9BC486201CF53AE44821704199C8436682DD0760B7F3E9623FF",
+      "filter": "player_action_swap_of_equal_hands_still_cancels_use_without_peer_update"
+    }
+  ],
+  "receipt": "player_action_swap_attempt002_receipt.json",
+  "previous_failures": "attempt001 retained; full-hunger apple use fixture fixed only",
+  "gui_acceptance": "deferred",
+  "remaining": [
+    "Equipment attributes and vibration listeners",
+    "Full container-context F behavior"
+  ]
+}

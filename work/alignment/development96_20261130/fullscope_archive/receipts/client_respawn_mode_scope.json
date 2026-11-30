@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.respawn_embedded_game_mode",
+  "scope": "Parse 26.3 CommonPlayerSpawnInfo with native OPTIONAL_VAR_INT previous GameType semantics, then consume Respawn dataToKeep. The same shared parser serves login and respawn. Apply embedded Respawn mode before rebuilding fresh abilities; CB65 remains later authority.",
+  "native_evidence": [
+    "flight_native_review/CommonSpawn_Respawn_GameType.javap.txt: GameType OPTIONAL_STREAM_CODEC and native optional semantics",
+    "native_holder_codecs/ByteBufCodecs.javap.txt:533-563: OPTIONAL_VAR_INT maps None to 0 and Some(value) to value+1",
+    "26.3 ClientboundRespawnPacket / CommonPlayerSpawnInfo STREAM_CODEC: respawn body is spawn info followed by dataToKeep byte"
+  ],
+  "parser_contract": [
+    "DimensionType holder reads raw registry ID, not +1.",
+    "Current GameType is raw mode ordinal. Previous GameType OPTIONAL_VAR_INT is 0=None or mode ordinal+1 for Some; unknown Some values reject.",
+    "Last-death GlobalPos is a strict 0/1 optional with dimension identifier and packed 8-byte BlockPos.",
+    "Portal cooldown and sea level are VarInts. Respawn requires exactly one final dataToKeep byte and no trailing bytes."
+  ],
+  "implementation_paths": [
+    "rust_client/src/client.rs::decode_common_player_spawn_info",
+    "rust_client/src/client.rs::decode_login_game_mode",
+    "rust_client/src/client.rs::decode_respawn_spawn_info",
+    "rust_client/src/game.rs::PlayerModeState::apply_respawn_spawn_info",
+    "rust_client/src/game.rs::spawn_net_thread_inner CB_RESPAWN",
+    "rust_client/src/mock_server.rs login packet fixture"
+  ],
+  "fixture_note": "The checked-in login test fixture was corrected to Native-layout values; it is a synthetic protocol fixture, not claimed as a captured Java packet.",
+  "implemented_behaviors": [
+    "Decodes mode before any Respawn state mutation.",
+    "Fresh default abilities are immediately adjusted for embedded GameMode, without waiting for CB65.",
+    "Tests previous-mode None=0, Some(SPECTATOR)=4, present last-death GlobalPos, truncation, unexpected tail, mode differing from previous state, and subsequent shared login parser behavior."
+  ],
+  "explicit_remaining": [
+    "Respawn dimensional/world/player-entity replacement outside this GameMode/ability slice."
+  ],
+  "validation": {
+    "result": "pass 1/1",
+    "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib native_respawn_body_embedded_mode_rebuilds_abilities_without_cb65",
+    "excluded": "GUI, full suite, previous flight test group, complete respawn world/pose behavior.",
+    "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_native_codec_attempt3.log"
+  }
+}

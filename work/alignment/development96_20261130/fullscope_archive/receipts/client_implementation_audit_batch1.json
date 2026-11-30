@@ -1,0 +1,930 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "source_snapshot": {
+    "repository": "D:/workspace/re_minecraft",
+    "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+    "working_tree_dirty": true,
+    "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+  },
+  "scope_note": "Bounded client implementation audit of 12 feature IDs from the 91-item client catalogue. CodeGraph was used first to trace client call paths. Source existence and tests were not counted as completion; evidence is actual reachable behavior and explicit non-dispatch/missing-flow checks. The in-progress physics.rs and component_core work were excluded.",
+  "feature_count": 12,
+  "features": [
+    {
+      "feature_id": "client.multiplayer_server_list",
+      "group": "multiplayer_realms",
+      "name": "Multiplayer server list",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Load and display saved servers with name, address, status and player summary.",
+          "status": "PARTIAL",
+          "evidence_summary": "Saved entries persist name/address; selection loads the selected row; manual status ping obtains description, version, player counts and latency, then shows them in feedback. Status is not persisted per row or automatically refreshed.",
+          "limitations": [
+            "One reference to `ServerList` stores only name and address. `ping_server` is a manual action, with result placed in transient server_feedback."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Support add, edit, delete confirmation, reorder and refresh while preserving entries.",
+          "status": "PARTIAL",
+          "evidence_summary": "Add/edit/remove save the JSON list and report failures. There is no reorder action or delete-confirmation step.",
+          "limitations": [
+            "`activate_server_widget` edits an existing selection or adds a new row, and removes selected rows directly; `ServerList` has no reorder operation."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 154,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#screen_families",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+        "net/minecraft/client/gui/screens/ConnectScreen.class",
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/servers.rs",
+          "symbol": "ServerList::{load,save,add,edit,remove}",
+          "line": 37,
+          "observed_behavior": "Loads/saves JSON server records and exposes add/edit/remove; each record stores only name/address."
+        },
+        {
+          "path": "rust_client/src/renderer/servers.rs",
+          "symbol": "ping_server",
+          "line": 127,
+          "observed_behavior": "Implements a status handshake/ping and parses description/version/player counts/latency; called by the explicit Ping action."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "activate_server_widget",
+          "line": 1061,
+          "observed_behavior": "Routes add/edit/remove/manual ping and displays feedback; remove is immediate."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "connect_to_server_list_selection",
+          "line": 1962,
+          "observed_behavior": "Connect action reads selected entry address or entered text, validates it and starts a worker."
+        }
+      ],
+      "explicit_gaps": [
+        "No saved per-server status/latency or background refresh.",
+        "No row reorder controls.",
+        "Delete does not ask for confirmation."
+      ],
+      "recommended_priority": 8,
+      "minimum_complete_dev_slice": "Keep the existing JSON format; add up/down reorder controls and a delete confirmation state, then refresh each row status asynchronously with bounded timeout and retain per-row results/errors."
+    },
+    {
+      "feature_id": "client.connection_and_disconnect_errors",
+      "group": "multiplayer_realms",
+      "name": "Connection and disconnect errors",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Display connection failure reason and offer context-appropriate retry or return actions.",
+          "status": "PARTIAL",
+          "evidence_summary": "Malformed addresses and connection termination produce UI feedback and return to the server list. The terminal reason is logged but the user sees generic “CONNECTION CLOSED”; retry is possible only by selecting/connect again, with no explicit retry action.",
+          "limitations": [
+            "`poll_net_terminal` reads the worker reason but calls disconnect with generic feedback; connect is an independent server-list action."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Close connection resources when the user exits or cancels.",
+          "status": "IMPLEMENTED",
+          "evidence_summary": "Cancel/disconnect marks pending work for cancellation, stops the active network worker, clears session/HUD state, releases mouse capture and returns to the server list.",
+          "limitations": [
+            "The disconnect path cancels pending connection, stops current network and clears session; terminal path routes through it."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 154,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#screen_families",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+        "net/minecraft/client/gui/screens/ConnectScreen.class",
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "disconnect_to_server_list_with_feedback",
+          "line": 1926,
+          "observed_behavior": "Cancels worker, sets stop flag, clears session state, drops mouse capture and transitions to ServerList."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "poll_net_terminal",
+          "line": 1936,
+          "observed_behavior": "Consumes connection termination; terminal reason is logged while user-facing message is generalized."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "connect_to_server_list_selection",
+          "line": 1962,
+          "observed_behavior": "Validates address and starts asynchronous connection worker."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "cancel_connection_to_server_list",
+          "line": 1981,
+          "observed_behavior": "Cancels the pending worker and reports cancellation."
+        }
+      ],
+      "explicit_gaps": [
+        "Preserve and show actionable failure reason instead of generic connection-closed text.",
+        "Add explicit retry action that uses the prior destination and guards stale generations."
+      ],
+      "recommended_priority": 10,
+      "minimum_complete_dev_slice": "Carry a typed terminal result (connect, handshake, protocol, remote disconnect, cancellation) into the UI, render the reason plus retry/back actions, and preserve the existing generation guard and cleanup path."
+    },
+    {
+      "feature_id": "client.keyboard_and_character_input",
+      "group": "input_accessibility",
+      "name": "Keyboard and character input",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Route key presses, releases and text characters to the focused screen or gameplay action.",
+          "status": "PARTIAL",
+          "evidence_summary": "Winit key events route to chat/menu/creative/gameplay; menu/search accept text and chat accepts IME commits. Gameplay and menu actions are a fixed set of physical key matches rather than a complete action table.",
+          "limitations": [
+            "`WindowEvent::KeyboardInput` dispatches to mode-specific handlers; movement, hotbar and inventory actions are hard-coded in the same handler."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Respect focus, modifiers and repeat behavior.",
+          "status": "IMPLEMENTED",
+          "evidence_summary": "Window focus loss clears held movement and modifier state, and code explicitly handles repeats for one-shot actions and text routing.",
+          "limitations": [
+            "Focus-loss handling clears keys and control/shift state; event.repeat gates screenshot actions and UI key handling."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 8,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#input_runtime",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/client/input/KeyEvent.class",
+        "net/minecraft/client/input/MouseButtonEvent.class",
+        "net/minecraft/client/input/CharacterEvent.class",
+        "net/minecraft/client/input/PreeditEvent.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / KeyboardInput",
+          "line": 3461,
+          "observed_behavior": "Routes physical key events to chat, creative search, menus or gameplay."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / inventory and movement key matches",
+          "line": 3742,
+          "observed_behavior": "E opens/closes inventory; W/A/S/D, Space, Shift/Ctrl and digits directly change fixed input fields."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / focus loss",
+          "line": 3202,
+          "observed_behavior": "Clears held key state and modifier flags and disables IME when focus is lost."
+        },
+        {
+          "path": "rust_client/src/renderer/screens.rs",
+          "symbol": "ScreenManager::{focus_next,insert_text,backspace}",
+          "line": 214,
+          "observed_behavior": "Maintains focus and text field content for menu widgets."
+        }
+      ],
+      "explicit_gaps": [
+        "Replace scattered fixed physical-key matches with a shared action dispatcher.",
+        "Keyboard event handling does not provide a full native key mapping/configuration model."
+      ],
+      "recommended_priority": 9,
+      "minimum_complete_dev_slice": "Centralize current gameplay/UI actions behind an action-to-physical-input map while preserving event routing, repeat policy and focus cleanup; keep text input on the separate text/IME path."
+    },
+    {
+      "feature_id": "client.key_bindings",
+      "group": "input_accessibility",
+      "name": "Key bindings",
+      "status": "MISSING",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Display, rebind and reset native actions while detecting conflicting assignments.",
+          "status": "MISSING",
+          "evidence_summary": "No keybinding screen/model can display, rebind or reset actions, or detect conflicts.",
+          "limitations": [
+            "The current controls are individual `KeyCode` matches, not data-driven bindings; `ClientOptions` contains no binding map."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Persist bindings and apply them to gameplay input.",
+          "status": "MISSING",
+          "evidence_summary": "No binding data is persisted or loaded and gameplay uses hard-coded W/A/S/D, Space, Shift/Ctrl and number keys.",
+          "limitations": [
+            "The options JSON schema has no keybinding field and action dispatch compares directly against fixed keys."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 8,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#input_runtime",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/client/input/KeyEvent.class",
+        "net/minecraft/client/input/MouseButtonEvent.class",
+        "net/minecraft/client/input/CharacterEvent.class",
+        "net/minecraft/client/input/PreeditEvent.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / fixed key dispatch",
+          "line": 3742,
+          "observed_behavior": "Hard-codes inventory/menu and gameplay action keys."
+        },
+        {
+          "path": "rust_client/src/renderer/options.rs",
+          "symbol": "ClientOptions",
+          "line": 9,
+          "observed_behavior": "Persisted options have no keybinding data."
+        },
+        {
+          "path": "rust_client/src/renderer/screens.rs",
+          "symbol": "WidgetKind and ScreenManager",
+          "line": 38,
+          "observed_behavior": "Generic buttons/sliders/text fields exist, but no binding-capture widget or conflict model is present."
+        }
+      ],
+      "explicit_gaps": [
+        "Action-to-key binding model and defaults.",
+        "Rebind capture, conflict feedback and reset controls.",
+        "Binding persistence and runtime application."
+      ],
+      "recommended_priority": 2,
+      "minimum_complete_dev_slice": "Add a persisted action-to-input map for the currently supported gameplay/UI actions, route those actions through it, and provide a controls page with capture, conflict display and per-action/default reset."
+    },
+    {
+      "feature_id": "client.input_method_composition",
+      "group": "input_accessibility",
+      "name": "Input method composition",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Display and commit IME preedit text in editable controls.",
+          "status": "PARTIAL",
+          "evidence_summary": "IME commits are inserted into chat, menu text fields and creative search. Preedit events are only traced; no composition text or caret is rendered in the focused control.",
+          "limitations": [
+            "The preedit branch formats/logs event text; only Commit branches mutate editable controls."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Handle composition cancellation and committed Unicode text.",
+          "status": "PARTIAL",
+          "evidence_summary": "Committed Unicode text is appended. There is no explicit composition buffer or cancellation/reset behavior when IME composition is disabled/cancelled.",
+          "limitations": [
+            "Ime::Disabled is not connected to stored composition state because no such state exists; committed text is handled as UTF-8."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 8,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#input_runtime",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/client/input/KeyEvent.class",
+        "net/minecraft/client/input/MouseButtonEvent.class",
+        "net/minecraft/client/input/CharacterEvent.class",
+        "net/minecraft/client/input/PreeditEvent.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / Ime event handling",
+          "line": 3271,
+          "observed_behavior": "Preedit is observed for tracing; Commit routes into chat/menu/search fields."
+        },
+        {
+          "path": "rust_client/src/renderer/screens.rs",
+          "symbol": "ScreenManager::insert_text",
+          "line": 237,
+          "observed_behavior": "Inserts text into the focused text widget subject to its length bound."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / focus loss",
+          "line": 3212,
+          "observed_behavior": "Disables IME when the window loses focus."
+        }
+      ],
+      "explicit_gaps": [
+        "Store and render preedit text/caret in the focused widget.",
+        "Apply commit as replacement of the active composition, not merely append.",
+        "Clear composition on Disabled, focus loss and cancellation."
+      ],
+      "recommended_priority": 7,
+      "minimum_complete_dev_slice": "Add one composition state owned by the focused text control, render its preedit/cursor, replace it on commit, and clear it on cancellation/disable/focus changes for chat, menu fields and creative search."
+    },
+    {
+      "feature_id": "client.player_inventory",
+      "group": "containers_inventory",
+      "name": "Player inventory",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Render player inventory, equipment slots, crafting grid and item stacks.",
+          "status": "PARTIAL",
+          "evidence_summary": "E opens a player-menu window backed by 46 authoritative menu slots and a player layout; slots and stacks render. The client uses its generic slot-panel presentation rather than a complete inventory-specific screen treatment.",
+          "limitations": [
+            "`open_player_inventory`, `WindowLayout::player_inventory` and `draw_window` provide slot geometry/items; no full native player-screen art/preview path was found."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Support click, drag, split, quick-move and close actions with server-authoritative results.",
+          "status": "IMPLEMENTED",
+          "evidence_summary": "Mouse pickup/split/drag/quick-move/hotbar-swap/close actions are sent as container actions, and player/window/cursor state is updated from authoritative server packets.",
+          "limitations": [
+            "The input path encodes container actions; `InventoryState::apply_packet` applies content, slot, cursor and player inventory packets."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+        "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+        "client_completeness_inventory.json#groups.screen_families"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "window_event / KeyE",
+          "line": 3742,
+          "observed_behavior": "Opens the local player inventory and releases gameplay mouse capture; closes it on a second E."
+        },
+        {
+          "path": "rust_client/src/inventory.rs",
+          "symbol": "InventoryState::open_player_inventory",
+          "line": 474,
+          "observed_behavior": "Creates the local menu view from the authoritative 46-slot player state and cursor."
+        },
+        {
+          "path": "rust_client/src/inventory.rs",
+          "symbol": "WindowLayout::player_inventory",
+          "line": 833,
+          "observed_behavior": "Computes player-menu slot geometry, including crafting/equipment positions."
+        },
+        {
+          "path": "rust_client/src/renderer/hud.rs",
+          "symbol": "draw_window",
+          "line": 1311,
+          "observed_behavior": "Draws menu panel, slot highlights and each present stack."
+        }
+      ],
+      "explicit_gaps": [
+        "Add inventory-specific native presentation beyond generic panel/slot rendering.",
+        "Complete player preview/equipment detail and verify all player-menu slot families are visually represented."
+      ],
+      "recommended_priority": 6,
+      "minimum_complete_dev_slice": "Finish the local player menu view as a distinct inventory layout with 2x2 crafting/result, armor/offhand, selected/hovered slots and all 46 synchronized stacks, reusing existing WindowLayout and packet state."
+    },
+    {
+      "feature_id": "client.container_interaction_semantics",
+      "group": "containers_inventory",
+      "name": "Container interaction semantics",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Support cursor stack, drag distribution, quick craft, swap and quick move semantics.",
+          "status": "IMPLEMENTED",
+          "evidence_summary": "The window click path supports pickup/split, quick-move, quick-craft drag, double-click pickup-all, hotbar swap and outside drop; the open window tracks cursor and state ID.",
+          "limitations": [
+            "The renderer encodes supported actions to serverbound packets; no client-side guessed final slot result is used for ordinary clicks."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Reconcile optimistic UI changes with authoritative container updates.",
+          "status": "PARTIAL",
+          "evidence_summary": "Inbound content/slot/cursor/player-inventory packets update authoritative Rust state, but ordinary clicks do not optimistically update local slot/cursor state. Native 26.3 AbstractContainerMenu.doClick mutates Slot and carried stack before server reconciliation, so this contract is incomplete.",
+          "limitations": [
+            "Native client bytecode confirms local slot/carried mutation in AbstractContainerMenu.doClick (javap -p -c, client-26.3.jar); Rust handle_window_click_at queues a packet and returns without local prediction.",
+            "Packet application can reflect server authority, but it is not prediction/reconciliation behavior."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+        "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+        "client_completeness_inventory.json#groups.screen_families"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "handle_window_click_at",
+          "line": 2392,
+          "observed_behavior": "Maps left/right/shift/double-click/outside interactions to container actions and sends packet."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "update_container_drag / end_container_press",
+          "line": 2504,
+          "observed_behavior": "Collects dragged slots and submits quick-craft distribution on release."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "handle_window_hotbar_swap",
+          "line": 2574,
+          "observed_behavior": "Routes hotbar number swaps into menu actions."
+        },
+        {
+          "path": "rust_client/src/inventory.rs",
+          "symbol": "InventoryState::apply_packet",
+          "line": 299,
+          "observed_behavior": "Applies authoritative container contents, slot deltas, cursor and player inventory updates."
+        },
+        {
+          "path": "native client jar: net/minecraft/world/inventory/AbstractContainerMenu.class",
+          "symbol": "AbstractContainerMenu.doClick",
+          "line": null,
+          "observed_behavior": "javap -p -c shows Slot.setByPlayer / Slot.safeInsert and AbstractContainerMenu.setCarried invoked within local click processing before server response."
+        }
+      ],
+      "explicit_gaps": [
+        "The existing action loop is not a complete rendering implementation for every native menu family; specialized menu presentation is a separate feature.",
+        "Implement local slot/cursor prediction for native click actions and reconcile accepted/rejected server updates by state ID; keep server state authoritative."
+      ],
+      "recommended_priority": 5,
+      "minimum_complete_dev_slice": "Predict local carried/slot state for pickup, split, quick-move and quick-craft using the existing container state ID; apply server content/slot/cursor packets as the reconciliation source and restore authoritative state on rejection or mismatch."
+    },
+    {
+      "feature_id": "client.recipe_book",
+      "group": "containers_inventory",
+      "name": "Recipe book",
+      "status": "MISSING",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Display known recipes, categories and craftable-state filters.",
+          "status": "MISSING",
+          "evidence_summary": "No client recipe-book screen, categories, known-recipe list or craftable-state filter was found.",
+          "limitations": [
+            "Client packet IDs name recipe-book packets but no client recipe-book state/UI handler was found; creative catalog search is item search, not recipe search."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Select a recipe and populate crafting slots or craft when resources permit.",
+          "status": "MISSING",
+          "evidence_summary": "No client action selects a recipe or populates crafting slots from a recipe-book selection.",
+          "limitations": [
+            "Server crafting runtime can compute results, but no client recipe placement/book workflow exists."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+        "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+        "client_completeness_inventory.json#groups.screen_families"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/packet_ids.rs",
+          "symbol": "clientbound recipe_book_add/remove/settings identifiers",
+          "line": 82,
+          "observed_behavior": "Packet identifiers are present; no corresponding client state/UI dispatch path was found."
+        },
+        {
+          "path": "rust_client/src/creative_catalog.rs",
+          "symbol": "CreativeCatalog::search_items",
+          "line": 147,
+          "observed_behavior": "Search filters creative item terms; it does not enumerate recipes or recipe-book state."
+        },
+        {
+          "path": "rust_server/src/crafting.rs",
+          "symbol": "CraftingRuntime",
+          "line": 222,
+          "observed_behavior": "Server-side crafting runtime exists independently of a client recipe book."
+        }
+      ],
+      "explicit_gaps": [
+        "Known recipes/categories/settings state and packet application.",
+        "Recipe-book UI filters and recipe selection/place action.",
+        "Client/server reconciliation for recipe placement and craft results."
+      ],
+      "recommended_priority": 1,
+      "minimum_complete_dev_slice": "Implement recipe-book packet state for one supported crafting menu, a searchable/craftable recipe panel, and a select action that requests recipe placement while server remains authoritative for outputs."
+    },
+    {
+      "feature_id": "client.video_and_graphics_options",
+      "group": "options_persistence",
+      "name": "Video and graphics options",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Change supported graphics, view distance, effects and display settings.",
+          "status": "PARTIAL",
+          "evidence_summary": "The menu edits FOV, render distance, simulation distance, VSync, GUI scale, sensitivity and master volume. FOV, sensitivity and GUI scale have live effects; the remaining values are stored/displayed without a matching renderer, VSync or audio application path.",
+          "limitations": [
+            "`adjust_option` updates values; actual use search finds FOV/sensitivity/gui_scale but not runtime use of render/simulation distance, VSync or master volume."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Apply settings at the correct time and recover from invalid display changes.",
+          "status": "PARTIAL",
+          "evidence_summary": "Changed options are sanitized and saved; FOV/UI scale/sensitivity take effect. There is no display-mode/refresh-rate change flow or rollback/recovery screen for invalid display settings.",
+          "limitations": [
+            "The available options contain no display mode, and the runtime saves values rather than handling failed display-mode transitions."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/Options.class",
+        "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+        "net/minecraft/client/OptionInstance.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "adjust_option",
+          "line": 1037,
+          "observed_behavior": "Mutates the seven option fields."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "options_changed save loop",
+          "line": 4070,
+          "observed_behavior": "Sanitizes and persists options after a change."
+        },
+        {
+          "path": "rust_client/src/renderer/options.rs",
+          "symbol": "ClientOptions::{load,save,sanitize}",
+          "line": 36,
+          "observed_behavior": "Loads defaults on missing/invalid data, sanitizes values and writes JSON."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "mouse sensitivity application",
+          "line": 4043,
+          "observed_behavior": "Applies the saved sensitivity to mouse look."
+        }
+      ],
+      "explicit_gaps": [
+        "Connect render-distance/simulation-distance to chunk and simulation policy.",
+        "Apply VSync to swapchain/present configuration and recreate safely.",
+        "Connect master volume when audio playback exists.",
+        "No invalid display-mode rollback path."
+      ],
+      "recommended_priority": 4,
+      "minimum_complete_dev_slice": "Choose a bounded video-settings slice: wire render distance and VSync to runtime renderer state with a reversible apply flow, preserving existing JSON migration and live FOV/sensitivity/gui-scale behavior."
+    },
+    {
+      "feature_id": "client.survival_status_hud",
+      "group": "hud_debug",
+      "name": "Survival status HUD",
+      "status": "PARTIAL",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Render health, armor, hunger, air, experience and active hotbar state when applicable.",
+          "status": "PARTIAL",
+          "evidence_summary": "The HUD draws hotbar, health/hunger/air bars and authoritative experience. It does not render armor status.",
+          "limitations": [
+            "`build_hud_ex` draws health/hunger/air and XP, but no armor bar; base HUD draws hotbar."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Reflect current player state and selected HUD visibility options.",
+          "status": "PARTIAL",
+          "evidence_summary": "HUD visibility follows game mode, but health/hunger/air values are initialized as defaults and no incoming health/vitals packet updates those fields.",
+          "limitations": [
+            "`show_survival_stats` is set from game mode; source references show only demo assignments for health/hunger/air, not a network update path."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/gui/Gui.class",
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+        "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/renderer/hud.rs",
+          "symbol": "build_hud_ex",
+          "line": 935,
+          "observed_behavior": "Draws survival bars, experience bar, hotbar and other in-frame overlays."
+        },
+        {
+          "path": "rust_client/src/renderer/hud.rs",
+          "symbol": "HudState",
+          "line": 442,
+          "observed_behavior": "Stores health/hunger/air and visibility fields with defaults."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "sync_hud_from_session",
+          "line": 2610,
+          "observed_behavior": "Synchronizes experience; current vitals are not assigned from network state."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "show_survival_stats update",
+          "line": 4101,
+          "observed_behavior": "Derives visibility from active game mode."
+        }
+      ],
+      "explicit_gaps": [
+        "Decode and store current health, food and air values from the connection.",
+        "Add armor display and authoritative equipment/armor input.",
+        "Expose supported HUD visibility settings rather than a mode-only gate."
+      ],
+      "recommended_priority": 3,
+      "minimum_complete_dev_slice": "Add generation-scoped health/food/air state and packet updates, wire those values into HudState, add armor display from equipment/vitals, and preserve current mode visibility and experience path."
+    },
+    {
+      "feature_id": "client.resource_reload_lifecycle",
+      "group": "resources_language",
+      "name": "Resource reload lifecycle",
+      "status": "MISSING",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Reload assets and dependent render, font, sound and UI resources.",
+          "status": "MISSING",
+          "evidence_summary": "Assets, fonts, sound and UI resources have no client reload transaction or resource-pack overlay pipeline.",
+          "limitations": [
+            "Current client asset/font helpers load bundled/current assets; no reload manager, pack stack or resource-pack screen path was found."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Show reload status and recover to a usable state after errors.",
+          "status": "MISSING",
+          "evidence_summary": "No reload progress/error UI or rollback to the last usable resource set exists.",
+          "limitations": [
+            "No runtime reload state or error-recovery screen path was found."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": 8,
+        "covered_count": null,
+        "source": "client_completeness_inventory.json#groups#font_families",
+        "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+      },
+      "native_evidence": [
+        "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+        "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+        "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/lang.rs",
+          "symbol": "translate",
+          "line": 25,
+          "observed_behavior": "Looks up one bundled language table; no selected locale or reload state."
+        },
+        {
+          "path": "rust_client/src/lang_data.rs",
+          "symbol": "LANG_KEYS / LANG_VALUES",
+          "line": 23,
+          "observed_behavior": "Compiled translation table is static in the client binary."
+        },
+        {
+          "path": "rust_client/src/renderer/atlas.rs",
+          "symbol": "Atlas asset loading",
+          "line": 1,
+          "observed_behavior": "Texture resources are loaded through current renderer asset helpers, not a selectable pack/reload lifecycle."
+        },
+        {
+          "path": "rust_client/src/renderer/font_atlas.rs",
+          "symbol": "FontAtlas::build",
+          "line": 26,
+          "observed_behavior": "Builds a glyph atlas; no native provider/reload selection path was found."
+        }
+      ],
+      "explicit_gaps": [
+        "Discover/select/order packs and resolve overlays.",
+        "Select languages and reload translation/glyph resources.",
+        "Reload dependent assets transactionally with progress/error state and rollback."
+      ],
+      "recommended_priority": 5,
+      "minimum_complete_dev_slice": "Add a minimal reloadable resource set with built-in plus one user pack, English-only locale selection initially, a single worker-backed reload state, atomic swap on success and recoverable error on failure."
+    },
+    {
+      "feature_id": "client.sound_event_playback",
+      "group": "audio",
+      "name": "Sound event playback",
+      "status": "MISSING",
+      "contract_assessments": [
+        {
+          "contract_index": 0,
+          "contract": "Resolve sound events and play the selected weighted sound resource.",
+          "status": "MISSING",
+          "evidence_summary": "The client has no sound event resolver/player or weighted resource playback path.",
+          "limitations": [
+            "Protocol identifiers include sound packets, but no client sound engine/decoder/playback path was found in the source inventory."
+          ]
+        },
+        {
+          "contract_index": 1,
+          "contract": "Honor category volume, pitch, attenuation and stop conditions.",
+          "status": "MISSING",
+          "evidence_summary": "No category volume, pitch, attenuation, stop conditions or active playback state is applied.",
+          "limitations": [
+            "A persisted master_volume value exists, but no consumer applies it to audio output."
+          ]
+        }
+      ],
+      "variant_assessment": {
+        "status": "UNKNOWN",
+        "expected_count": null,
+        "covered_count": null,
+        "source": null,
+        "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+      },
+      "native_evidence": [
+        "net/minecraft/client/sounds/SoundEngine.class",
+        "net/minecraft/client/sounds/MusicManager.class",
+        "net/minecraft/client/sounds/SoundBufferLibrary.class",
+        "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+      ],
+      "source_evidence": [
+        {
+          "path": "rust_client/src/packet_ids.rs",
+          "symbol": "clientbound sound and stop-sound identifiers",
+          "line": 125,
+          "observed_behavior": "Protocol IDs are listed; a corresponding playback service was not found."
+        },
+        {
+          "path": "rust_client/src/renderer/options.rs",
+          "symbol": "ClientOptions::master_volume",
+          "line": 18,
+          "observed_behavior": "Master volume is persisted as a value with no audio consumer."
+        },
+        {
+          "path": "rust_client/src/renderer/window.rs",
+          "symbol": "adjust_option",
+          "line": 1048,
+          "observed_behavior": "Volume slider mutates the saved value but does not play or alter sound."
+        }
+      ],
+      "explicit_gaps": [
+        "Audio device/backend and streaming/static resource decode.",
+        "Sound event registry resolution, weighted selection and category controls.",
+        "Spatial attenuation, listener update, stop-sound and playback lifecycle."
+      ],
+      "recommended_priority": 6,
+      "minimum_complete_dev_slice": "Implement one real audio backend with clientbound sound/stop packet handling, registry-to-resource lookup, category/master volume, pitch and positional attenuation; keep music/subtitles as follow-up slices."
+    }
+  ],
+  "recommended_fix_order": [
+    {
+      "order": 1,
+      "feature_id": "client.recipe_book",
+      "status": "MISSING",
+      "reason": "Known recipes/categories/settings state and packet application."
+    },
+    {
+      "order": 2,
+      "feature_id": "client.key_bindings",
+      "status": "MISSING",
+      "reason": "Action-to-key binding model and defaults."
+    },
+    {
+      "order": 3,
+      "feature_id": "client.survival_status_hud",
+      "status": "PARTIAL",
+      "reason": "Decode and store current health, food and air values from the connection."
+    },
+    {
+      "order": 4,
+      "feature_id": "client.video_and_graphics_options",
+      "status": "PARTIAL",
+      "reason": "Connect render-distance/simulation-distance to chunk and simulation policy."
+    },
+    {
+      "order": 5,
+      "feature_id": "client.container_interaction_semantics",
+      "status": "PARTIAL",
+      "reason": "The existing action loop is not a complete rendering implementation for every native menu family; specialized menu presentation is a separate feature."
+    },
+    {
+      "order": 6,
+      "feature_id": "client.resource_reload_lifecycle",
+      "status": "MISSING",
+      "reason": "Discover/select/order packs and resolve overlays."
+    },
+    {
+      "order": 7,
+      "feature_id": "client.player_inventory",
+      "status": "PARTIAL",
+      "reason": "Add inventory-specific native presentation beyond generic panel/slot rendering."
+    },
+    {
+      "order": 8,
+      "feature_id": "client.sound_event_playback",
+      "status": "MISSING",
+      "reason": "Audio device/backend and streaming/static resource decode."
+    },
+    {
+      "order": 9,
+      "feature_id": "client.input_method_composition",
+      "status": "PARTIAL",
+      "reason": "Store and render preedit text/caret in the focused widget."
+    },
+    {
+      "order": 10,
+      "feature_id": "client.multiplayer_server_list",
+      "status": "PARTIAL",
+      "reason": "No saved per-server status/latency or background refresh."
+    },
+    {
+      "order": 11,
+      "feature_id": "client.keyboard_and_character_input",
+      "status": "PARTIAL",
+      "reason": "Replace scattered fixed physical-key matches with a shared action dispatcher."
+    },
+    {
+      "order": 12,
+      "feature_id": "client.connection_and_disconnect_errors",
+      "status": "PARTIAL",
+      "reason": "Preserve and show actionable failure reason instead of generic connection-closed text."
+    }
+  ]
+}

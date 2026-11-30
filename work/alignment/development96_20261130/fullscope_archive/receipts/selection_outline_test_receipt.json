@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "scope": "Native 26.3 selection outline GPU integration plus coordinated focused regressions",
+  "native_reference": {
+    "jar": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+    "evidence": [
+      "LevelRenderer.submitBlockOutline passes WindowRenderState.appropriateLineWidth",
+      "GameRenderer.extractWindow sources Window.getAppropriateLineWidth",
+      "Window.getAppropriateLineWidth = max(2.5f, width/1920f*2.5f)",
+      "RenderPipelines.LINES_SNIPPET uses POSITION_COLOR_NORMAL_LINE_WIDTH and PrimitiveTopology.LINES",
+      "assets/minecraft/shaders/core/rendertype_lines.vsh computes screen-space offset and VIEW_SHRINK=255/256"
+    ]
+  },
+  "implementation": {
+    "status": "source frozen; no GPU device or GUI validation",
+    "width_formula": "max(window_width/1920*2.5, 2.5)",
+    "near_clip": "homogeneous z>=0 before division; CPU equivalence test verifies expand-then-clip and clip-then-expand for a crossing segment",
+    "portable_triangle_expansion": true
+  },
+  "attempts": [
+    {
+      "exit": 1,
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib --no-run",
+      "result": "initial E0502: immutable device borrow overlapped mutable outline VBO upload; fixed by moving device borrow after fence wait/upload"
+    },
+    {
+      "exit": 0,
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib --no-run",
+      "result": "compiled test executable"
+    },
+    {
+      "exit": 1,
+      "command": "renderer::selection_outline::tests",
+      "result": "4 passed, 1 failed due to f32 assertion 0.049999997 vs 0.05; test tolerance corrected"
+    },
+    {
+      "exit": 0,
+      "command": "renderer::pipeline::tests::wgsl_compiles_depth_tested_selection_outline_shaders",
+      "result": "1 passed"
+    },
+    {
+      "exit": 1,
+      "command": "statistics::tests",
+      "result": "2 passed, 1 failed; Native minutes formatter expected min, Root corrected"
+    },
+    {
+      "exit": 0,
+      "command": "game::statistics_state_tests",
+      "result": "1 passed"
+    },
+    {
+      "exit": 0,
+      "command": "statistics_menu_tests",
+      "result": "1 passed"
+    },
+    {
+      "exit": 0,
+      "command": "menu_input_tests",
+      "result": "6 passed"
+    },
+    {
+      "exit": 0,
+      "command": "screens::tests::menu_layout_drives_hitboxes_and_preserves_server_address_text",
+      "result": "1 passed"
+    },
+    {
+      "exit": 0,
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib renderer::selection_outline::tests -- --nocapture",
+      "result": "5 passed"
+    },
+    {
+      "exit": 0,
+      "command": "statistics::tests",
+      "result": "3 passed after Native unit correction"
+    }
+  ],
+  "source_sha256": {
+    "renderer_mod": "BE951EDA0D7383EC062719DFEBC9F98FF7D00F1410DE97F95EC5AF5A561F94B2",
+    "picking": "864CB82594538C23BDE5DA0406141A7BCBE6550BEEEA4C9530D8AC1C83B43597",
+    "pipeline": "9C5F8A5096325A3B244630221FDC2427CB3F4554FAD6845FDFBD1C46ED0EC387",
+    "window": "0689651C693418C776ACCFCF82017BC628C7890C35F1AB799FA1792A4F5584CA",
+    "selection_outline": "FFA80213DF39603A51B441A81A52D662F8D471B77D0B800798ABAC5238832049",
+    "Cargo_toml": "9BF1BF9375289D9A15626A6AFC980248C5C4BB8982319CACFE56126771985777",
+    "Cargo_lock": "E4537260E0EDE20520EA345353EF5893BA76DE5FF8D9B4F999BAAB1480DD6422",
+    "test_executable": "2042E0F99C324BD5D0A0C8755DE1EEBE34C1B536D4AABA3ACE2B66FA0AB95D3A"
+  },
+  "logs": [
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\selection_outline_final.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_final.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\outline_shader_attempt_001.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_state_attempt_001.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_menu_attempt_001.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\menu_input_attempt_001.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\menu_layout_attempt_001.log"
+  ],
+  "limitations": [
+    "No real GPU/device draw verification",
+    "No GUI validation",
+    "Adventure and spectator gates fail closed because their Native per-block predicates are not represented by the client model",
+    "No Native high-contrast secondary outline or fog implementation"
+  ],
+  "test_executable": {
+    "path": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe",
+    "sha256": "2042E0F99C324BD5D0A0C8755DE1EEBE34C1B536D4AABA3ACE2B66FA0AB95D3A"
+  },
+  "compile_log": {
+    "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib --no-run",
+    "exit": 0,
+    "path": null,
+    "sha256": null,
+    "availability": "console-only output; no raw log file was retained and no rebuild was run to recreate it"
+  },
+  "focused_test_evidence": [
+    {
+      "filter": "renderer::selection_outline::tests",
+      "tests": 5,
+      "passed": 5,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"renderer::selection_outline::tests\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\selection_outline_final.log",
+      "log_sha256": "A38C789B357568B77E1677169BA97D83D8A196F15CA1EC98F548E718F150C380"
+    },
+    {
+      "filter": "renderer::pipeline::tests::wgsl_compiles_depth_tested_selection_outline_shaders",
+      "tests": 1,
+      "passed": 1,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"renderer::pipeline::tests::wgsl_compiles_depth_tested_selection_outline_shaders\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\outline_shader_attempt_001.log",
+      "log_sha256": "B0EEA56AA4AA201E72249DBD31B3E1CD2EF3D96672B853A8FF19B895D8AD64B6"
+    },
+    {
+      "filter": "statistics::tests",
+      "tests": 3,
+      "passed": 3,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"statistics::tests\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_final.log",
+      "log_sha256": "D414B4BD61E8F311BE40972580255B5323DFC6F7A2CECA100FE22BE3B4BBFE08"
+    },
+    {
+      "filter": "game::statistics_state_tests",
+      "tests": 1,
+      "passed": 1,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"game::statistics_state_tests\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_state_attempt_001.log",
+      "log_sha256": "0879D0D3A562E874D368D396F8A8B1969A59D4173677ABBD32CD1D7C9376B92B"
+    },
+    {
+      "filter": "statistics_menu_tests",
+      "tests": 1,
+      "passed": 1,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"statistics_menu_tests\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\statistics_menu_attempt_001.log",
+      "log_sha256": "C57F3D02010B4FF60DD4CD254E848C6C58FBF92D321C75F57E0B759F89B2DC43"
+    },
+    {
+      "filter": "menu_input_tests",
+      "tests": 6,
+      "passed": 6,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"menu_input_tests\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\menu_input_attempt_001.log",
+      "log_sha256": "F8698A522FF1589376D85053B93C7A4D448F657A0908BCC6F58E642EAF0C227F"
+    },
+    {
+      "filter": "screens::tests::menu_layout_drives_hitboxes_and_preserves_server_address_text",
+      "tests": 1,
+      "passed": 1,
+      "failed": 0,
+      "exit": 0,
+      "command": "\"D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe\" \"screens::tests::menu_layout_drives_hitboxes_and_preserves_server_address_text\" --nocapture",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\menu_layout_attempt_001.log",
+      "log_sha256": "7FDBCF6DF4DC1D83B00EEE1FF24F0070DF2D52B9D2DA3A9D2C8939E46F4AFB49"
+    },
+    {
+      "filter": "renderer::selection_outline::tests (initial attempt)",
+      "tests": 5,
+      "passed": 4,
+      "failed": 1,
+      "exit": 1,
+      "result": "f32 exact-equality assertion corrected to tolerance; geometry unchanged",
+      "raw_log": "not retained; failure details remain in the original tool output/attempt record"
+    },
+    {
+      "filter": "statistics::tests (initial attempt)",
+      "tests": 3,
+      "passed": 2,
+      "failed": 1,
+      "exit": 1,
+      "result": "Root corrected expected Native minutes suffix from m to min",
+      "raw_log": "not retained; failure details remain in the original tool output/attempt record"
+    }
+  ],
+  "root_owned_source_sha256": {
+    "game": "1F0D8FA70C89CFA3F46B0547DBF0ABFBD6ACF166D6DECD41ABBC1CAAEF36E920",
+    "lib": "9D22D9098D5F63652DD7176E61A3BEDA79FB06B3B791B934B631C9024011A51B",
+    "hud": "B6DC57E4285D2FE6E23B982774CF0718AA13024C6EAC5656810C2AA877A444B6",
+    "screens": "5C44649C44A4E774E921E356C92D823354EA46577E1A384816580C14D4DCC696",
+    "statistics_rs": "DF6EE6FD68AA0AC620216F46820DA55A77BD2D97E9DFCBA3A6D67D13FCD6A818",
+    "statistics_data": "081C0261B67DC1024210A1E056CCE2586EBB60EBDE184576C46D7D4436B36E62"
+  }
+}

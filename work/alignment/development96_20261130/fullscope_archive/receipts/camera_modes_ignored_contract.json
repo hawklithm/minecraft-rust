@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "status": "IGNORED_SCOPE_PROPOSAL_READ_ONLY",
+  "purpose": "Next client slice proposal only; no production source or catalogue changes are authorized by this artifact.",
+  "native_pin": {
+    "jar": "D:/workspace/re_minecraft/work/client-26.3.jar",
+    "sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+    "verified_sha256": true,
+    "evidence_method": "javap -c -p on the fixed local client jar; class-file version remains pinned to native census 26.3/protocol 777"
+  },
+  "native_findings": [
+    {
+      "class_method": "net.minecraft.client.Minecraft.handleKeybinds",
+      "finding": "Consumes Options.keyTogglePerspective; cycles Options.getCameraType() through CameraType.cycle(); detects first-person boundary for GameRenderer.checkEntityPostEffect."
+    },
+    {
+      "class_method": "net.minecraft.client.CameraType",
+      "finding": "Ordered modes are FIRST_PERSON, THIRD_PERSON_BACK, THIRD_PERSON_FRONT. THIRD_PERSON_FRONT is mirrored; cycle wraps by enum order."
+    },
+    {
+      "class_method": "net.minecraft.client.Options.<init>",
+      "finding": "keyTogglePerspective is created as the Native keyboard mapping with code 62. Preserve this Native key domain; do not reinterpret it as a winit enum ordinal."
+    },
+    {
+      "class_method": "net.minecraft.client.Camera.alignWithEntity",
+      "finding": "Interpolates entity position and eye height with partial tick; front mode rotates yaw by 180 degrees and negates pitch. Detached camera distance is limited by getMaxZoom, seeded from entity scale × CAMERA_DISTANCE attribute (or vehicle values while riding)."
+    },
+    {
+      "class_method": "net.minecraft.client.Camera.getMaxZoom",
+      "finding": "Starts from requested distance, samples 8 camera-corner rays offset by 0.1, clips against Block.VISUAL shapes with Fluid.NONE, and reduces distance to the nearest hit. This is collision clipping, not a guessed fixed zoom multiplier."
+    },
+    {
+      "class_method": "net.minecraft.client.Camera.tick",
+      "finding": "Smooths eyeHeight toward entity.getEyeHeight by half the difference per tick; alignWithEntity interpolates old/current eye height at render partial tick."
+    }
+  ],
+  "current_client_findings": [
+    {
+      "path": "rust_client/src/game.rs",
+      "symbol": "GameSession::camera_eye_target",
+      "finding": "Computes only local-player eye height and yaw/pitch target; current camera pose is first-person."
+    },
+    {
+      "path": "rust_client/src/renderer/window.rs",
+      "symbol": "session_camera",
+      "finding": "Converts that pose to the renderer Camera and carries no perspective mode or camera collision state."
+    },
+    {
+      "path": "rust_client/src/renderer/frame.rs",
+      "symbol": "append_entity_geometry",
+      "finding": "Remote entities are generic cube proxies; no local avatar renderer/skin is present for a usable third-person player view."
+    },
+    {
+      "path": "rust_client/src/renderer/picking.rs",
+      "symbol": "PickCache::shape / pick",
+      "finding": "The generated cache carries outline and interaction shape tables for block picking. CodeGraph did not establish that these tables are equivalent to Native Block.VISUAL clipping shapes; do not reuse as camera geometry without evidence."
+    },
+    {
+      "path": "rust_client/src/physics.rs",
+      "symbol": "block_aabbs",
+      "finding": "Current world collision queries expose collision AABBs, which are a distinct shape contract from Camera ClipContext Block.VISUAL."
+    }
+  ],
+  "proposed_minimal_slice": [
+    "Add runtime camera mode state and route the Native perspective key edge to the ordered first/back/front cycle.",
+    "Compute rear/front detached view direction using Native front-mode rotation, preserving existing first-person behavior.",
+    "Use loaded-world visual block shapes for the eight offset camera rays; if the current client collision shape table cannot supply this reliably, leave clipping explicitly unsupported rather than substitute a guessed fixed distance.",
+    "Interpolate player position and eye height consistently with the current render delta source where available."
+  ],
+  "explicit_remaining_scope": [
+    "Keep client.camera_modes_and_transitions PARTIAL until local avatar model/skin rendering exists; third-person camera motion alone cannot fulfill the native player-render requirement.",
+    "Vehicle/passenger camera attachment behavior is outside the minimal slice unless the client gains actual riding state.",
+    "Camera attribute scaling, spectator camera entities, camera effects/post-effects, sleeping/bed orientation, panoramas, and exact Native visual-shape clipping coverage remain unverified or deferred.",
+    "No GUI review, build, test, renderer run, or runtime camera acceptance was performed for this read-only investigation."
+  ]
+}

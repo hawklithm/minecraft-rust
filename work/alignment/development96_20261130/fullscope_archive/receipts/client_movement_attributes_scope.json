@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "feature_id": "world.physics.entity_travel.client_attribute_consumption",
+  "status": "IMPLEMENTED_SLICE_PARTIAL",
+  "scope": "Consume the local player movement attributes already received over CB 134 in the existing client land, jump, and gravity paths. Preserve native base/effective values across connection and respawn lifecycles.",
+  "native_verified": {
+    "jar": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+    "attribute_registry_ids": {
+      "minecraft:flying_speed": 15,
+      "minecraft:gravity": 18,
+      "minecraft:jump_strength": 19,
+      "minecraft:movement_speed": 26,
+      "minecraft:sneaking_speed": 31,
+      "minecraft:step_height": 33
+    },
+    "player_defaults": {
+      "movement_speed": 0.10000000149011612,
+      "gravity": 0.08,
+      "jump_strength": 0.41999998688697815,
+      "sneaking_speed": 0.3,
+      "step_height": 0.6
+    },
+    "generic_attribute_defaults": {
+      "movement_speed": 0.7,
+      "gravity": 0.08,
+      "jump_strength": 0.41999998688697815,
+      "sneaking_speed": 0.3,
+      "step_height": 0.6
+    },
+    "ranges": {
+      "movement_speed": [
+        0,
+        1024
+      ],
+      "gravity": [
+        -1,
+        1
+      ],
+      "jump_strength": [
+        0,
+        32
+      ],
+      "sneaking_speed": [
+        0,
+        1
+      ],
+      "step_height": [
+        0,
+        10
+      ]
+    },
+    "evidence": [
+      "Player.createAttributes overrides generic MOVEMENT_SPEED=.7 to widened float(.1), while LivingEntity.createLivingAttributes supplies GRAVITY=.08, JUMP_STRENGTH=.41999998688697815, STEP_HEIGHT=.6 and the player builder includes SNEAKING_SPEED.",
+      "LocalPlayer.modifyInput scales its normalized movement vector by Attributes.SNEAKING_SPEED when isMovingSlowly (crouching or visually crawling).",
+      "LivingEntity.setSprinting uses modifier id minecraft:sprinting, amount float(.3) widened to double, ADD_MULTIPLIED_TOTAL.",
+      "LivingEntity travel uses gravity and jump-strength attributes; current physics has land and water consumers for gravity and land collision step-height consumers.",
+      "Player creative-flight input uses Abilities.getFlyingSpeed() from the abilities packet (and sprint multiplier), not Attributes.FLYING_SPEED. No local flight solver exists in current PlayerPhysics, so generic FLYING_SPEED is omitted rather than added unused.",
+      "AttributeInstance.calculateValue applies ADD_VALUE, post-add ADD_MULTIPLIED_BASE, then ADD_MULTIPLIED_TOTAL; RangedAttribute.sanitizeValue clamps afterward.",
+      "AttributeInstance retains raw base for modifier calculation; RangedAttribute.sanitizeValue is applied to calculated value. Added boundary fixture: armor base 40 with ADD_VALUE -20 yields base 40/effective 20."
+    ]
+  },
+  "callers": [
+    {
+      "path": "rust_client/src/client.rs",
+      "symbols": [
+        "Conn::retain_initial_play_packet",
+        "LiveClient::local_player_entity_id"
+      ],
+      "role": "Retains CB 134 before the render/net worker; exposes local entity identity for entity filtering."
+    },
+    {
+      "path": "rust_client/src/game.rs",
+      "symbols": [
+        "decode_local_survival_attributes",
+        "spawn_net_thread_inner CB_UPDATE_ATTRIBUTES",
+        "NetState::begin_connection_generation",
+        "NetState::apply_respawn_data_to_keep",
+        "GameSession::tick"
+      ],
+      "role": "Decode local entity attributes, generation-scope state, apply keep-mask behavior, copy effective movement inputs into PlayerPhysics each tick."
+    },
+    {
+      "path": "rust_client/src/physics.rs",
+      "symbols": [
+        "rust_client/src/physics.rs PlayerPhysics::attributes",
+        "movement_speed",
+        "jump_from_ground",
+        "tick_land",
+        "tick_water",
+        "resolve_collision",
+        "rust_client/src/game.rs GameSession::tick"
+      ],
+      "role": "Consume player movement speed, jump strength, and gravity as separate mechanics."
+    }
+  ],
+  "included_attributes": {
+    "minecraft:movement_speed": "Effective local-player attribute in existing land travel. Sprint splitting avoids double application against the server snapshot, but local reapplication from sprint input is a shortcut; Native uses transient AttributeInstance modifier add/remove and server overwrite timing.",
+    "minecraft:jump_strength": "Effective attribute for existing ground jump.",
+    "minecraft:gravity": "Effective attribute for existing land gravity and water falling adjustment.",
+    "minecraft:sneaking_speed": "LocalPlayer.modifyInput equivalent for existing crouching input scaling.",
+    "minecraft:step_height": "Existing block collision step-up and water-edge probe."
+  },
+  "explicit_boundaries": [
+    "Do not add generic FLYING_SPEED as a local-player attribute consumer: native creative flight reads Abilities.flyingSpeed; existing client physics still has no creative/flight solver.",
+    "Visually crawling/input remapping, passenger and vehicle travel, full travel solver parity, jump boost, block jump factor, underwater/equipment modifiers not represented by current physics, and collision admission remain outside this slice.",
+    "Parent feature remains PARTIAL; targeted attribute tests do not establish full native travel equivalence.",
+    "Sprint modifier prediction is a shortcut: this slice splits the server sprint modifier and reapplies it from local sprint input each tick. Native uses an AttributeInstance transient modifier lifecycle and server overwrite timing; full prediction/overwrite behavior remains partial."
+  ],
+  "validation": {
+    "planned": [
+      "CPU tests for player-vs-generic defaults, protocol attribute IDs/base/effective and sprint separation, movement/sneak/jump/gravity/step consumers, and respawn keep-mask base restoration.",
+      "CB134 raw out-of-range base plus modifier returning into range verifies modifiers run before final range sanitization."
+    ],
+    "excluded": [
+      "GUI",
+      "full suite",
+      "public servers",
+      "standalone/full-platform build"
+    ],
+    "completed": [
+      "native_survival_packets_decode_health_air_and_local_attributes",
+      "survival_status_is_connection_scoped_and_clears_on_respawn_disconnect",
+      "active_connection_attributes_reach_player_physics_on_session_tick",
+      "movement_attributes_reach_speed_sneak_jump_and_gravity_consumers"
+    ],
+    "receipt": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_movement_attributes_test_receipt.json"
+  }
+}

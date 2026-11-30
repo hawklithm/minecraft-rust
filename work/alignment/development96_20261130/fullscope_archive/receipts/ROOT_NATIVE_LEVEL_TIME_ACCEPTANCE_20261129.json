@@ -1,0 +1,17 @@
+{
+  "commit": "761804ef640a11a1c60512adc24fd82df8aefc61",
+  "source_sha256": {
+    "rust_server/src/storage.rs": "c19b21452f5a1c6458eee9afaf5dd8cefda82ddba454314719cff1876b290297"
+  },
+  "log_sha256": {
+    "native_level_time_build_attempt001.log": "4b7dbcd782587894cdb7a265ab9e82ce5aaf9f17162eff15dcebf748821ac642",
+    "native_level_time_tests_attempt001.log": "6d46d45f2fdebab22fdda878eb634400e59c229fdf9af960f83249e3c0f56efc"
+  },
+  "checks": [
+    "server lib test build",
+    "native time precedence and legacy fallback: 1 passed",
+    "native worldgen consumer: 1 passed",
+    "local server: 6 passed"
+  ],
+  "limits": "Clock and weather sidecars are not yet used; only level.dat game Time was corrected."
+}

@@ -1,0 +1,11 @@
+{
+  "result": "CLIENT_MOVEMENT_ATTRIBUTE_CONSUMPTION_ACCEPTED",
+  "scope": [
+    "rust_client/src/game.rs",
+    "rust_client/src/physics.rs"
+  ],
+  "implemented": "Native Player factory movement base, raw attribute IDs and base/effective snapshots drive current movement, jump, gravity, crouch scaling and step consumers through NetState/GameSession/PlayerPhysics. Raw base is preserved; final value sanitization and respawn rules are applied.",
+  "tests": "Four focused tests passed; packet/respawn tests repeated after the raw-base correction. Log and current source hashes verified.",
+  "remaining": "Full AttributeInstance local-sprint prediction/overwrite lifecycle, creative flight, crawl/vehicle travel and remaining native travel mechanics remain PARTIAL.",
+  "no_gui": true
+}

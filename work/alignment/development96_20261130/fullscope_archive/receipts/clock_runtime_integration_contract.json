@@ -1,0 +1,27 @@
+{
+  "ownership": {
+    "server_world": [
+      "rust_server/src/block_interaction.rs",
+      "rust_server/src/worldclock.rs as necessary"
+    ],
+    "root": [
+      "rust_server/src/lib.rs",
+      "rust_server/src/storage.rs",
+      "integration and acceptance"
+    ],
+    "codec": "rust_server/src/clock_saved_data.rs frozen pending audit"
+  },
+  "contract": [
+    "Before any world writes decode existing clock and weather sidecars and preflight validate_writable; missing sidecars alone allow legacy migration.",
+    "Runtime subset: rate=1, partial_tick=0, paused=false and clear_weather_time=0; otherwise explicitly refuse before writes as unsupported rather than claim invalid native data.",
+    "Native clock total_ticks and level.dat Data.Time are independent; never use runtime network rate=0 as saved clock rate.",
+    "Save and reopen runtime state through Native sidecars while retaining unknown fields; propagate errors; do not silently replace corrupt files.",
+    "No compile during edits; root coordinates server build after freeze."
+  ],
+  "limitations": [
+    "nondefault clock semantics and clear weather timers remain unsupported",
+    "weather smoothing and initial join sync need separate implementation",
+    "unknown NBT preservation guard under independent audit",
+    "cross-file crash consistency is not established"
+  ]
+}

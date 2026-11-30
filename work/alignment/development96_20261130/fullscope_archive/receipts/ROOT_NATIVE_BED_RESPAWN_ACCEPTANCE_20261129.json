@@ -1,0 +1,31 @@
+{
+  "slice": "bed respawn points with world-spawn fallback",
+  "commit": "cffac73fa",
+  "date": "2026-11-29",
+  "native_reference": {
+    "ServerPlayer.java": "startSleepInBed L1340-1379 sets RespawnConfig at the bed head before the canSleep check (L1353-1355); findRespawnAndUseSpawnBlock L1202-1237 validates the bed before using it",
+    "Player.java": "sleeping pose / sleepCounter L1276-1298"
+  },
+  "gap_before_slice": "The sleep slice explicitly deferred bed respawn; respawn always used the fixed WORLD_SPAWN even after sleeping in a bed.",
+  "changes": [
+    "BlockWorld stores bed_respawn (head pos + yaw/pitch at sleep entry).",
+    "try_start_sleeping records the respawn after partner validation but before the darkness check, so a daytime bed click still sets the spawn.",
+    "respawn_player uses the bed position when the head block is still a valid bed head; otherwise it clears the entry and falls back to WORLD_SPAWN."
+  ],
+  "checks": [
+    {"filter": "bed_sets_respawn", "passed": 1, "failed": 0},
+    {"filter": "sleeping_in_a_bed", "passed": 1, "failed": 0},
+    {"filter": "respawn_resets_vitals", "passed": 1, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "daylight", "passed": 4, "failed": 0}
+  ],
+  "client_exe_sha256": "38C70ABB158F8597F920A0FD6A6D99A48BF3FE05EA2E5774887F3471AB9361C2",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/BED_RESPAWN_VERIFY_20261129.log",
+  "limits": [
+    "Respawn does not yet re-place a valid foot half or check that the bed is unoccupied; only the head block's type/part is validated.",
+    "No persistence of bed_respawn to playerdata across a cold restart (the vanilla `respawn` NBT key is not yet written).",
+    "Respawn anchors / forced spawn configs are not implemented."
+  ]
+}

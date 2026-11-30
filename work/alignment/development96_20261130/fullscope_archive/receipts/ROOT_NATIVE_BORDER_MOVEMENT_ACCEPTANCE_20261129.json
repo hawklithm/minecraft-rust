@@ -1,0 +1,35 @@
+{
+  "slice": "constrain player movement to the world border",
+  "commit": "3b75b60f4",
+  "date": "2026-11-29",
+  "scope": "rust_server only; client rebuilt for coordinated-build proof only",
+  "native_reference": {
+    "Entity.java": "collectCollidersIgnoringWorldBorder L1253-1265: when isInsideCloseToBorder, WorldBorder#getCollisionShape is added to the entity collider list",
+    "WorldBorder.java": "clampVec3ToBound(x,y,z) L326-330 clamps only X/Z; LivingEntity#randomTeleport L3548 applies it to teleports"
+  },
+  "changes": [
+    "rust_server/src/block_interaction.rs: BlockWorld::border_clamp_position mirrors WorldBorder#clampVec3ToBound - clamps X/Z to the current extent, leaves Y unchanged.",
+    "rust_server/src/connection.rs: TeleportAckResult::Accepted now clamps the accepted target position to the border before committing it authoritatively on the server and into sim_player; the next teleport intent corrects the client."
+  ],
+  "build": {
+    "server": "cargo test --lib --no-run, warm target F:/Temp/mcx_server_3t_target_20261128_v1, finished in 39.28s (first attempt failed on a missing `mut` in the new test; fixed and rebuilt)",
+    "server_test_exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/ff925a2d8ca41d9b/out/rust_server-ff925a2d8ca41d9b.exe",
+    "server_test_exe_sha256": "5EEF800F12EAF54727BD075C77367B2AA6EBBB5DDFD644A7E907B0B6B1D121C3",
+    "client": "cargo build, rust_client/target, finished in 25.72s",
+    "client_exe_sha256": "7E3B026BDBA93353D987238D4A44C7C230F42D5601F8B6A3BF383F3F81B4D53C"
+  },
+  "checks": [
+    {"filter": "border_clamp_position", "passed": 1, "failed": 0},
+    {"filter": "accepted_position_outside", "passed": 1, "failed": 0},
+    {"filter": "border", "passed": 23, "failed": 0},
+    {"filter": "world_border", "passed": 12, "failed": 0},
+    {"filter": "connection::", "passed": 54, "failed": 0},
+    {"filter": "movement", "passed": 15, "failed": 0},
+    {"filter": "session", "passed": 23, "failed": 0}
+  ],
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/BORDER_MOVEMENT_CLAMP_VERIFY_20261129.log",
+  "limits": [
+    "The clamp is applied to accepted teleport targets; ordinary move-player-packet positions still go through the existing movement solver, which does not yet include the world border as a collision shape.",
+    "No client-side rendering/particle warning check; GUI and vanilla-grid acceptance remain BLOCKED."
+  ]
+}

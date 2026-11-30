@@ -1,0 +1,75 @@
+{
+  "feature_id": "client.survival_status_hud",
+  "evidence_kind": "targeted_cpu_tests_console_log_and_source_hashes",
+  "tests": [
+    {
+      "command": "cargo test --quiet --lib native_survival_packets_decode_health_air_and_local_attributes",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed; 325 filtered out"
+    },
+    {
+      "command": "cargo test --quiet --lib survival_status_is_connection_scoped_and_clears_on_respawn_disconnect",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed; 325 filtered out"
+    }
+  ],
+  "test_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\survival_hud_targeted_tests.log",
+  "log_mode": "console output captured verbatim; cargo warnings retained",
+  "prior_attempts": [
+    {
+      "command": "cargo test -p rust_client --lib native_survival_packets_decode_health_air_and_local_attributes",
+      "cwd": "D:\\workspace\\re_minecraft",
+      "exit_code": 1,
+      "cause": "invoked at repo root, which has no Cargo.toml; no test executed; output was console-only and not captured"
+    },
+    {
+      "command": "cargo test --lib native_survival_packets_decode_health_air_and_local_attributes",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 1,
+      "cause": "first test run caught malformed air metadata fixture missing serializer VarInt; fixture corrected and passing rerun recorded above; initial failure output console-only and not captured"
+    }
+  ],
+  "source_sha256": {
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\client.rs": "9e9f706f69c1ff4178832289efc4af2f674fa27de10e2f71566e4a23ec3e9252",
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\game.rs": "43d619ee0f1c2ab92e14ef6b40c418aa0427cbb741b3a23ac0f2838ecca7ab60",
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\renderer\\hud.rs": "75d93a2118f917dcef51edfce883d36d8229ea95c6ebdad35505b9e1020ad949",
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\renderer\\window.rs": "695b2cb53b6417aae9262e9771ff78ca182b6d0669023152a86d3f1dad65cae5"
+  },
+  "native_26_3_jar": {
+    "path": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d"
+  },
+  "native_bindings": [
+    "AttributeInstance.calculateValue applies ADD_VALUE, then ADD_MULTIPLIED_BASE using the post-add value, then sequential ADD_MULTIPLIED_TOTAL; RangedAttribute sanitizes afterward.",
+    "ClientboundRespawnPacket masks: KEEP_ATTRIBUTE_MODIFIERS=1, KEEP_ENTITY_DATA=2, KEEP_ALL_DATA=3; ClientPacketListener copies entity metadata and attributes only when the respective bits are set.",
+    "CB_SET_HEALTH/CB_SET_ENTITY_DATA/CB_UPDATE_ATTRIBUTES/CB_RESPAWN are retained during establish because retain_initial_play_packet excludes only login, position, keepalive, ping, and chunk-batch/chunk packets.",
+    "Air counter is retained signed including negative values; HUD push_bar clamps display geometry."
+  ],
+  "scope_limit": "No GUI, full test suite, game launch, or standalone/full-platform build.",
+  "review_followup": {
+    "note": "Added native base/effective attribute storage; respawn without KEEP_ATTRIBUTE_MODIFIERS falls back to copied base values. Native keep semantics verified in ClientPacketListener.javap.txt and handleRespawn.javap.txt.",
+    "targeted_commands": [
+      {
+        "command": "cargo test --quiet --lib native_survival_packets_decode_health_air_and_local_attributes",
+        "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+        "exit_code": 0,
+        "result": "1 passed"
+      },
+      {
+        "command": "cargo test --quiet --lib survival_status_is_connection_scoped_and_clears_on_respawn_disconnect",
+        "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+        "exit_code": 0,
+        "result": "1 passed"
+      }
+    ],
+    "console_log_appended": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\survival_hud_targeted_tests.log",
+    "source_sha256": {
+      "D:\\workspace\\re_minecraft\\rust_client\\src\\client.rs": "9e9f706f69c1ff4178832289efc4af2f674fa27de10e2f71566e4a23ec3e9252",
+      "D:\\workspace\\re_minecraft\\rust_client\\src\\game.rs": "43d619ee0f1c2ab92e14ef6b40c418aa0427cbb741b3a23ac0f2838ecca7ab60",
+      "D:\\workspace\\re_minecraft\\rust_client\\src\\renderer\\hud.rs": "75d93a2118f917dcef51edfce883d36d8229ea95c6ebdad35505b9e1020ad949",
+      "D:\\workspace\\re_minecraft\\rust_client\\src\\renderer\\window.rs": "695b2cb53b6417aae9262e9771ff78ca182b6d0669023152a86d3f1dad65cae5"
+    }
+  }
+}

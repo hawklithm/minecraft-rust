@@ -1,0 +1,31 @@
+{
+  "slice": "fire age and burnout ticks",
+  "commit": "26c6e4f5b",
+  "date": "2026-11-29",
+  "native_reference": {
+    "FireBlock.java": "tick L115-181: reschedule 30+nextInt(10); age += nextInt(3)/2 capped 15; at age 15 with 1/4 chance and no fuel below, remove (L143-146)"
+  },
+  "gap_before_slice": "A placed fire block never ticked: the generic canSurvive path treats it as always surviving, so flames were static.",
+  "changes": [
+    "BlockWorld::fire_tick implements the native reschedule/age/burnout rule; hooked into tick_block_ticks before the generic survival check.",
+    "BlockTicks::reschedule_at lets a block's own cadence replace the generic 1-tick canSurvive probe.",
+    "Age changes write only the state override + prop_broadcast, avoiding an unwanted set_block re-schedule."
+  ],
+  "checks": [
+    {"filter": "fire_ages_and_burns_out", "passed": 1, "failed": 0},
+    {"filter": "flint_and_steel_places_fire", "passed": 1, "failed": 0},
+    {"filter": "placing_a_daylight_detector", "passed": 1, "failed": 0},
+    {"filter": "redstone", "passed": 25, "failed": 0},
+    {"filter": "block_ticks", "passed": 7, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "bed_respawn", "passed": 2, "failed": 0}
+  ],
+  "client_exe_sha256": "59FC488DF2990A9BF1462E8A0EC337E5EF49F3DCA911B5F219B144403510ACBB",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/FIRE_TICK_VERIFY_20261129.log",
+  "limits": [
+    "No fire spread to neighbours (checkBurnOut / ignite scan are not implemented).",
+    "No rain extinguish of fire blocks, soul_fire base blocks, or INCREASED_FIRE_BURNOUT gamerule.",
+    "The deterministic crop RNG stream is reused for fire randomness, not a dedicated level/entity random source."
+  ]
+}

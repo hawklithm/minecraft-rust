@@ -1,0 +1,25 @@
+{
+  "result": "CLIENT_FLIGHT_MECHANICS_SLICE_ACCEPTED",
+  "tests": 5,
+  "test_receipt": "client_flight_test_receipt.json",
+  "native_review": "flight_native_review",
+  "source_sha256": {
+    "rust_client/src/client.rs": "253f198e9753f65d9716f9cd5fe13933d3f008157c94d06deada457e7b4854dd",
+    "rust_client/src/game.rs": "4d8d3661b03341a761b632e16657ef0a52774ea0d7f644d134a9e3022563c7b0",
+    "rust_client/src/physics.rs": "175c4cb48bcdbe3e4d3fba78480ddad37a591b8cc1e5049f706e3747fcd72386"
+  },
+  "test_executable": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\01ee0f7ca132070c\\out\\mc_client-01ee0f7ca132070c.exe",
+  "test_executable_sha256": "4adf429190ff9c3be66cf3bb1003d4c17d65bb5195815460220c702aedbc2609",
+  "root_review": [
+    "Flight abilities reach real physics and outgoing SB40 outbox.",
+    "Checked Native flight speed, vertical damping, ground jump reuse, spectator noclip and landing disable.",
+    "Mode changes and fresh respawn abilities use Native GameType flag rules; explicit CB65 stays authoritative."
+  ],
+  "post_test_comment_only": "Added shortcut marker for known embedded Respawn mode decoding gap.",
+  "remaining": [
+    "Decode Respawn embedded game mode instead of relying on last known mode.",
+    "Special block friction, full travel/movement solver, sprint attribute instance lifecycle.",
+    "Server stateful abilities follow-up; no GUI/runtime parity claim."
+  ],
+  "parity_claim": false
+}

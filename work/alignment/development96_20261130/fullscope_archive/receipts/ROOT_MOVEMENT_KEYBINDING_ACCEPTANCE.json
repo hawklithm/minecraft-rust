@@ -1,0 +1,24 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "441a776b257add6b83c7b55e2d516bbe7add65b5",
+  "feature_ids": [
+    "client.key_bindings"
+  ],
+  "implemented": [
+    "Reachable Options to Controls route for seven consumed movement actions",
+    "Native physical key defaults and typed persistence using existing winit serde",
+    "Capture, Escape unbind, reset, duplicate detection and actual movement dispatch",
+    "Held action reset and independent physical Shift/Control UI modifiers"
+  ],
+  "basic_cpu_tests": {
+    "passed": 3,
+    "receipt": "keybinding_test_receipt.json",
+    "root_verified_source_and_exe_hashes": true
+  },
+  "remaining": [
+    "Other actually-consumed action and mouse bindings",
+    "Full Native mapping categories, scrolling and presentation",
+    "No GUI or live input parity acceptance"
+  ],
+  "pushed": false
+}

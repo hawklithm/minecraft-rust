@@ -1,0 +1,30 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "feature_id": "client.survival_status_hud",
+  "status": "QUEUED_AFTER_SERVER_LIST_COMMIT",
+  "scope": "Replace hard-coded survival status with reachable server-authoritative state and correct HUD rendering.",
+  "production_inputs": [
+    "Health/food/saturation packet",
+    "Local-player entity identity and air metadata",
+    "Armor/max-health and other relevant synced attributes or effective equipment attributes, according to the actual native HUD source",
+    "Existing experience packet state and mode/visibility state"
+  ],
+  "call_paths": [
+    "rust_client/src/client.rs GameEvent and login handoff",
+    "rust_client/src/game.rs network event reducer, NetState generation lifecycle and GameSession",
+    "rust_client/src/renderer/window.rs frame state copy",
+    "rust_client/src/renderer/hud.rs status drawing"
+  ],
+  "requirements": [
+    "Bind actual protocol-777 packet layout, attribute ids, metadata indices/types and Native HUD mechanics from fixed jars; do not copy old-version constants.",
+    "Apply status from initial retained packets and live packets to the current connection generation; stale old connections cannot overwrite new status.",
+    "Render health, armor, hunger, air and XP from state; preserve native conditions for mode, underwater air and relevant health/air maxima.",
+    "Handle reconnect, respawn and disconnect state resets without leaking old character status.",
+    "Keep overall family PARTIAL for any native status/visibility/animation behaviors still missing; code existence is not behavioral alignment."
+  ],
+  "validation": "Only a few meaningful CPU tests for native packet/state application, partial values and generation/lifecycle reset, plus basic renderer state/geometry assertions. No GUI or broad regression rounds.",
+  "ownership_note": "Assign after the current UI slice freezes and root commits it. Avoid concurrent physics/Core/server edits."
+}

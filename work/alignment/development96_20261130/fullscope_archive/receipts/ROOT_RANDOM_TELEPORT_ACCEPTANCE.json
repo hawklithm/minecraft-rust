@@ -1,0 +1,22 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "9e2178d5acbc7e8754a05a42adcd7b11665e4468",
+  "reviewed_integrated_head": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+  "scope": "Real consumable teleport producer, block support/collision/fluid checks, owner intent/ack and peer delivery",
+  "source_hashes": {
+    "rust_server/data/teleport_block_tags_26_3.txt": "e8eea2c613cbdab1dd8e5ecb9c4bf12dfe14fe4cb58a3dab59732dc14fb4bbc0",
+    "rust_server/src/block_interaction.rs": "46871ef705ef1e447b638befd6968a70a912505fe905ad95d2ad1a86e115681f",
+    "rust_server/src/connection.rs": "83ba42db09fe6b2ceff91183c5573f8affcca16a8a9daf5c49ffa1e02ea3f872",
+    "tools/gen_teleport_block_tags.py": "1c78187e74f165d617967675d6a36d7cffde40e889489796796415a4e7c2bbd2"
+  },
+  "evidence_receipts": {
+    "server_access_test_receipt_attempt004.json": "3c3764b04c6063318334369cab25d64e92054daa68d10ffffa7d4896805917db"
+  },
+  "remaining_bounds": [
+    "Dimensions/custom world borders, dynamic collision contexts and full game events remain partial."
+  ],
+  "gui": "not_run",
+  "normal_account_acceptance": "blocked_no_account",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

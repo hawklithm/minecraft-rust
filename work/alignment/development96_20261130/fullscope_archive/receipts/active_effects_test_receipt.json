@@ -1,0 +1,28 @@
+{
+  "commands": [
+    "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml active_effects -- --nocapture",
+    "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml mob_effect_layouts -- --nocapture",
+    "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml update_attributes_layout -- --nocapture",
+    "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml native_effect_update_handles_longer_weaker_and_infinite_durations -- --nocapture",
+    "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml active_effects_save_before_leave_clear_and_restore_on_join -- --nocapture"
+  ],
+  "rustc": "E:\\dev-cache\\rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustc.exe",
+  "rustdoc": "E:\\dev-cache\\rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustdoc.exe",
+  "rustup_auto_install": "0",
+  "cargo_target_dir": "F:\\Temp\\mcx_input_diag_3s_target_20261128",
+  "source_sha256": {
+    "rust_server/src/storage.rs": "8cbc15b81b605344f41d34539b6746c46355931a155cdeae13a3a21e1b1b38cb",
+    "rust_server/src/game_packets_extra.rs": "e00b9d199c96638e3295f825d9c9394c52107bca3036a5a1ad2084b808330c7f",
+    "rust_server/src/mob_effects.rs": "a66fa4a4ce11f6b888adaa9816c8106726df029996955b270fa996e370da50fd",
+    "rust_server/src/block_interaction.rs": "ff0998c6a5a97aa2350d8d0150d48685ac74cc965e3862f6a576b67c34c992fc"
+  },
+  "test_executable": "F:\\Temp\\mcx_input_diag_3s_target_20261128\\debug\\build\\rust_server\\3b6fb0f6d6ff0141\\out\\rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "36940b30f2d4443cd82d53c154ce8179ced17e625794a8ea336fc4fbd74a600a",
+  "logs": [
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\active_effects_targeted_tests.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\mob_effect_layout_test.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\update_attributes_layout_test.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\native_effect_update_edge_test.log",
+    "F:\\Temp\\mcx_java26_3_fullscope_20261129\\active_effects_unsigned_amplifier_roundtrip_test.log"
+  ]
+}

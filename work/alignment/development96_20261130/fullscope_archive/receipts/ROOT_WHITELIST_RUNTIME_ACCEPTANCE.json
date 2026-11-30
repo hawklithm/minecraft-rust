@@ -1,0 +1,23 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "d7cd788e0585e301bf842310ea600cdce4400603",
+  "source_sha256": {
+    "rust_server/src/connection.rs": "f14efe04f1f06d8ed6418c50d88ab44e884eec1b5734f11d0a5682cc6287549e",
+    "rust_server/src/main.rs": "767fe7f45fb958fd5333c34bb835dd92392488d0db0a3e68f0180549027302e0",
+    "rust_server/src/server.rs": "f5b05c8a0cfb3aece1afe200d50da42c1d08d054f88c10a2eaf87a388ab774be",
+    "rust_server/src/server_access.rs": "4878d2dc49140f5e6f63dfb7168af6709f70bd5faf3b4b5ee3ef958088a43ade",
+    "rust_server/src/session.rs": "d2e222eee3d30c391ba9c79261641ebd437e13fef9fe7eb762fe93f97cb803dd"
+  },
+  "evidence_receipt": "whitelist_runtime_attempt002_receipt.json",
+  "evidence_receipt_sha256": "2ee14835231788cce20c8b79a2e4ab39f74613f06c248da925da6dad40dc9726",
+  "scope": "Real whitelist on/off/list/reload, admin gate, persisted config and token-owned enforcement",
+  "remaining_bounds": [
+    "Whitelist add/remove and full Brigadier parser/tree filtering not implemented.",
+    "Other player command permissions remain separate work.",
+    "Lenient Gson and partial-read IO behavior differ; timestamps use existing UTC serializer."
+  ],
+  "basic_tests": "Combined shared-server compile passed; 13 exact filters each1/1 passed. Source, executable and all raw pass log hashes independently verified by Root.",
+  "gui": "not_run",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

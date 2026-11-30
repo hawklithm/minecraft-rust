@@ -1,0 +1,7 @@
+{
+  "result": "SHARED_WIRE_CODEC_SLICE_ACCEPTED",
+  "source_sha256": "e00b9d199c96638e3295f825d9c9394c52107bca3036a5a1ad2084b808330c7f",
+  "primary_binding": "native_holder_codecs/registry_methods.javap.txt; Attribute and MobEffect use holderRegistry -> ByteBufCodecs$32 raw registry IDs. ByteBufCodecs$33 direct-holder encoding remains unchanged.",
+  "tests": "Two raw-holder layout tests and translatable disconnect component test passed.",
+  "scope": "Only game_packets_extra.rs. Runtime effect state and movement handler remain separate commits."
+}

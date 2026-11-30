@@ -1,0 +1,59 @@
+{
+  "slice": "Java 26.3 server player abilities state, persistence and mode lifecycle",
+  "protocol": 777,
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "native_evidence": [
+    "F:/Temp/mcx_java26_3_fullscope_20261129/player_travel_native/ServerAbilitiesGameType.javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/client_flight_native/ServerboundPlayerAbilitiesPacket.javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/client_flight_native/ClientboundPlayerAbilitiesPacket.javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_native_behavior/net_minecraft_world_entity_player_Player_bytecode.txt (readAdditionalSaveData/addAdditionalSaveData: abilities Packed.CODEC)",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_native_behavior/net_minecraft_server_level_ServerPlayer_bytecode.txt (restoreFrom/onUpdateAbilities)",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_native_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_playerlist_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_login_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/server_abilities_minecraftserver_javap.txt"
+  ],
+  "codegraph_callers": [
+    "BlockWorld.set_player_game_mode",
+    "Vitals.set_game_mode/abilities",
+    "Vitals.changed_packets/encode_player_abilities",
+    "connection.sync_vitals",
+    "BlockWorld.try_join_player_state/save_player_state",
+    "storage.player_data_to_nbt_with_context/player_data_from_nbt_with_context",
+    "BlockWorld.respawn_player",
+    "damage::apply",
+    "food::cause_exhaustion"
+  ],
+  "interfaces": [
+    "BlockWorld::player_abilities(key) -> Option<Abilities>",
+    "BlockWorld::request_player_flying(key, requested) -> bool (true only if authorized state changes; caller sends no per-request acknowledgement)"
+  ],
+  "persisted_minimal_state": [
+    "abilities.invulnerable",
+    "abilities.flying",
+    "abilities.may_fly",
+    "abilities.instabuild",
+    "abilities.may_build",
+    "abilities.flying_speed",
+    "abilities.walking_speed"
+  ],
+  "required_native_mode_rules": [
+    "creative enables invulnerable/may_fly/instabuild and preserves flying",
+    "spectator enables invulnerable/may_fly/flying and disables may_build",
+    "survival/adventure clear flying and disable invulnerable/may_fly/instabuild",
+    "adventure and spectator mayBuild false via isBlockPlacingRestricted"
+  ],
+  "scope_exclusions": [
+    "connection/session packet wiring (movement owner)",
+    "client physics/UI",
+    "abilities command overrides beyond game mode",
+    "GUI and full test matrix"
+  ],
+  "additional_state": [
+    "Vitals.movement_speed_base initializes from Packed.walkSpeed on storage load and is retained across ServerPlayer.restoreFrom attribute-map copy"
+  ],
+  "native_lifecycle": [
+    "Player.readAdditionalSaveData reads root abilities via Abilities.Packed.CODEC and sets movement-speed base from walkSpeed; ServerPlayer.readAdditionalSaveData calls super, reads playerGameType, then setGameModeForPlayer updates mode flags.",
+    "ServerPlayer.restoreFrom copies AttributeMap base values, sets old GameType and calls onUpdateAbilities; it does not copy Abilities Packed fields. Respawn resets Packed speeds/flying from new Player defaults while preserving copied movement-speed attribute base."
+  ]
+}

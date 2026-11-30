@@ -1,0 +1,27 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "pushed": false,
+  "live_gui_acceptance": false,
+  "commit": "a0632ec61a0f142b9983e8f7255e10479f17cee9",
+  "feature_ids": [
+    "server.player_save",
+    "server.login",
+    "server.player_lifecycle"
+  ],
+  "implemented": [
+    "Real session prepare/join/save/leave/save_world load and write canonical authenticated/offline-derived UUID playerdata paths.",
+    "Same identity can reconnect under a changed profile name/runtime key; different UUIDs never discover same-name legacy inventory.",
+    "Legacy name APIs are explicitly separate safe tools; no automatic migration, fallback, deletion or rotation of legacy files.",
+    "Native printable-name acceptance no longer depends on a name-derived filesystem path."
+  ],
+  "basic_cpu_tests": {
+    "passed": 4,
+    "log": "uuid_playerdata_filters_20261129.log",
+    "log_sha256": "81a0722d5573d722114ca9d5b9e1329441938421f81b6629dfd9d06b50343c70",
+    "test_executable_sha256": "7D57A311855EAB47FE81B231A2C6E80ED66A0AE3B3307C5C8C440D8E6B40D94B"
+  },
+  "remaining": [
+    "UUID.dat_old save rollback file is retained; fallback reading from it is not implemented.",
+    "Complete player NBT, dimension transition and data-upgrade coverage remain partial."
+  ]
+}

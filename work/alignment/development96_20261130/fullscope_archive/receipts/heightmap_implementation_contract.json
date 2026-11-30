@@ -1,0 +1,31 @@
+{
+  "slice": "Native 26.3 state-aware heightmap predicates and production consumers",
+  "base_commit": "31988c77fb0a90d294a9a75534f45b7b93861563",
+  "target": {"version": "26.3", "protocol": 777, "state_count": 35723},
+  "owner": "native_spawn_contract",
+  "allowed_source_paths": [
+    "tools/gen_heightmap_predicates.py",
+    "rust_server/src/heightmap_predicates.rs",
+    "rust_server/data/heightmap_predicates_26_3.bin",
+    "rust_server/src/worldgen.rs",
+    "rust_server/src/block_interaction.rs",
+    "rust_server/src/main.rs"
+  ],
+  "scope": [
+    "Replace generic non-air/is_solid approximations for all six native heightmap kinds with exact 26.3 predicates.",
+    "Derive block-tag membership from the fixed official jar's built-in datapack, resolving nested tags and validating block names against official block reports.",
+    "Derive state.isAir and state.getFluidState().isEmpty from actual native BlockState instances, not block-name allowlists or render/pick geometry.",
+    "Preserve all 35723 native state identities, including waterlogged variants and leaves.",
+    "Integrate the predicates into reachable generation, relevant state-change/override consumers, persistence and client chunk-heightmap output; no unconsumed table.",
+    "Retain height=minY when no predicate matches and blockY+1 for the top matching block, preserving the native 9-bit packed representation."
+  ],
+  "native_anchors": [
+    "Fixed inner server jar SHA256 a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+    "net.minecraft.world.level.levelgen.Heightmap$Types actual bytecode; OCEAN_FLOOR and MOTION_BLOCKING tag predicates must be read directly before implementation.",
+    "BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP and BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES; MOTION_BLOCKING includes non-empty fluid state.",
+    "Existing Java Bootstrap exporter pattern: work/alignment/mcx_20261127/build/sky_update_3n/NativeOpticalStateExporter.java"
+  ],
+  "validation": "Basic focused unit tests only: native state/tag identity integrity, non-blocking plants, leaves, waterlogged states, empty columns/negative Y, packed heights and changed-state consumers. No GUI, game sessions, four-grid replay or platform repetition.",
+  "do_not_change": ["Old frozen binary archives", "Initial and saved evidence worlds", "Spawn candidate ordering/fallback in this slice", "Death respawn", "Other agents' files", "Cargo dependency versions"],
+  "commit": "Root reviews and commits completed source/runtime-data/basic-test slice; no docs/logs/worlds/screenshots; no push."
+}

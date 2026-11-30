@@ -1,0 +1,33 @@
+{
+  "slice": "flint-and-steel fire placement + placed daylight detector registration",
+  "commit": "9d1bee556",
+  "date": "2026-11-29",
+  "native_reference": {
+    "FlintAndSteelItem.java": "useOn places FIRE at the clicked-face neighbour (L27-55)",
+    "BaseFireBlock.java": "onPlace L139-154: portal first, then remove if !canSurvive; canBePlacedAt L172-178 requires exactly AIR",
+    "FireBlock.java": "getStateForPlacement L92-106: age=0, five direction booleans from flammable neighbours, all false above a sturdy block",
+    "DaylightDetectorBlock.java": "tickEntity L100-104 refreshes power every 20 ticks; the block is a BlockEntity"
+  },
+  "changes": [
+    "BlockWorld::place_fire implements the native initial state properties and refuses non-air targets; flint-and-steel now places fire at the face neighbour after portal lighting fails.",
+    "BlockWorld::set_block_raw registers/removes a redstone Source device when a daylight_detector is placed/replaced.",
+    "RedstoneRuntime::remove_source cleans scheduled entries when a detector disappears."
+  ],
+  "checks": [
+    {"filter": "flint_and_steel_places_fire", "passed": 1, "failed": 0},
+    {"filter": "placing_a_daylight_detector", "passed": 1, "failed": 0},
+    {"filter": "daylight_detector_power", "passed": 1, "failed": 0},
+    {"filter": "redstone", "passed": 25, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "bed_respawn", "passed": 2, "failed": 0},
+    {"filter": "daylight", "passed": 5, "failed": 0}
+  ],
+  "client_exe_sha256": "2E41293C1A4D5C0562B8B6DC1B90EFFE86534B14B6FDDE19FD81B682C61901AF",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/FIRE_DETECTOR_PLACEMENT_VERIFY_20261129.log",
+  "limits": [
+    "Fire has no per-tick age/burnout/spread yet; this slice covers only placement and initial state.",
+    "The flammable-neighbour set is a small hardcoded subset, not the full native ignite/burn odds tables.",
+    "No soul_fire base-block handling, rain extinguish for fire blocks, or fire damage to entities from the placed block."
+  ]
+}

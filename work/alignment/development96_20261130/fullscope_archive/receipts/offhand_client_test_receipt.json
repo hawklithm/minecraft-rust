@@ -1,0 +1,57 @@
+{
+  "slice": "Client configurable Native offhand swap",
+  "native": {
+    "client_jar": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "client_jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+    "method": "Minecraft.handleKeybinds",
+    "behavior": "consume swap binding; spectator skips packet; otherwise send action 7 with BlockPos.ZERO, Direction.DOWN, default sequence 0; no client inventory prediction"
+  },
+  "build": {
+    "command": "cargo test --offline --locked --manifest-path rust_client\\Cargo.toml --lib --no-run",
+    "exit_code": 0,
+    "test_executable": {
+      "path": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe",
+      "sha256": "887c2fff82679a87bc7d58a06d07ed33a485c661d4ca4648946248a497672e94"
+    }
+  },
+  "focused_tests": {
+    "total_passed": 10,
+    "failed": 0,
+    "invocations": [
+      {
+        "command": "test executable options::tests::action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse --nocapture",
+        "passed": 1,
+        "exit_code": 0
+      },
+      {
+        "command": "test executable renderer::window::menu_input_tests --nocapture",
+        "passed": 9,
+        "exit_code": 0
+      }
+    ]
+  },
+  "source_sha256": {
+    "rust_client\\src\\renderer\\window.rs": "3209034ee44e97d33471cc93649c94e16606e84d52b1104d68b2133c9fdf1eee",
+    "rust_client\\Cargo.toml": "9bf1bf9375289d9a15626a6afc980248c5c4bb8982319cacfe56126771985777",
+    "rust_client\\src\\renderer\\options.rs": "eb754e2908b469f402d1343c5f547773b9395debc324de8e2a0132c8c56ee45b",
+    "rust_client\\Cargo.lock": "e4537260e0ede20520ea345353ef5893ba76de5ff8d9b4f999baab1480dd6422"
+  },
+  "raw_logs": [
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\offhand_client_compile_attempt_001.log",
+      "sha256": "720c90dd7dfeaa15a21de6497f617de83b944cb697aede8df10a72e441e200d4"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\offhand_client_options_tests_action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse_attempt_001.log",
+      "sha256": "88c43a0dd9c90508024968dee3a9c5af3dc344bd96999be59658c2cea416d57a"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\offhand_client_renderer_window_menu_input_tests_attempt_001.log",
+      "sha256": "c697781875b09ff6c382cfdb17bca82c13f5d928fdc58f9aabe5acc1ba89aabc"
+    }
+  ],
+  "limits": [
+    "No GUI or live client/server run.",
+    "Inventory hand state remains server-authoritative; client does not optimistically swap stacks."
+  ]
+}

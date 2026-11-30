@@ -1,0 +1,23 @@
+{
+  "target": "Pinned Java26.3/protocol777 local primary classes",
+  "scope": "Replace premature post-configuration loaded marker with real login/respawn/dimension level-load epoch, chunks-load-start and render-section readiness/Native fallback.",
+  "owner": "client_scope_catalogue",
+  "requirements": [
+    "Verify exact fixed LevelLoadTracker states, eligibility shortcuts and timeout transition; no guessed timer or immediate config ACK.",
+    "Initial and every actual respawn/dimension transition create an epoch. Reject stale renderer callbacks and late packets from old connection generations.",
+    "Use actual successful production current-player section mesh compilation as readiness evidence. Mere chunk receipt, connection success or arbitrary visible mesh is insufficient.",
+    "Keep packet production in the real network/game tick and emit empty SB_PLAYER_LOADED once per ready epoch. Headless paths may only use Native eligibility/timeout, not fake rendered state.",
+    "Expose and use actual CommonPlayerSpawnInfo dimension/holder metadata and configured dimension bounds for Native out-of-build-height shortcut. Record deeper unsupported dimension-world rendering separately.",
+    "Preserve existing packet/authority state, clean owned state on disconnect. Do not touch block interaction range or ray geometry, owned by Root this slice."
+  ],
+  "ownership": [
+    "new rust_client/src/level_loading.rs + lib.rs module",
+    "rust_client/src/client.rs early loaded removal, actual login/common spawn metadata and LiveClient getter only",
+    "rust_client/src/game.rs load tracker fields/defaults/generation reset/real login+respawn+event+tick integration and focused tests only",
+    "rust_client/src/renderer/window.rs actual section mesh capture/readiness callback and load-state integration only; Root owns pick_block_for_session and all range/ray helper/callers",
+    "additional world.rs/registry context helpers only if necessary; report exact narrow API before edit"
+  ],
+  "integration": "Root simultaneously implements CB134 block_interaction_range and entity-eye ray consumers in game.rs/window.rs. Use narrow apply_patch only, no entire-file rewrite/rustfmt. Communicate overlapping hunk before modification.",
+  "validation": "No GUI. One warm client build after both owners freeze; agent sole client Cargo owner. Save original raw compiler/test output from start, per-command exit/count/hash. Never reconstruct failure logs; failed console-only output must stay labeled.",
+  "git": "Root accepts/commits source/runtime inputs locally, no push or docs/logs/media/worlds/backups in commits."
+}

@@ -1,0 +1,51 @@
+{
+  "commits": [
+    "5767a7693",
+    "8f74c2bb6"
+  ],
+  "source_sha256": {
+    "rust_server/src/anvil.rs": "d7e7ea31f518f56b0dccba85bb57fbafd318fb16df79709f31c3fb4c543bded1",
+    "rust_server/src/block_interaction.rs": "73f5786c4eee791c8797fb9516f19169364841a33afde82214db69cae55600f4",
+    "rust_server/src/connection.rs": "9180b7f34cbfb1fce6e7fa47d8be6aab4dc1e2bfce80a4d5028697d4a5251b1c",
+    "rust_server/src/dedicated.rs": "cf0b0ca0d7709785fbef0698ed0a5677e3fff01eb9b29c39567dd9489213f48f",
+    "rust_server/src/local_server.rs": "286aa808a311e2f37e17785a098f9958d353af57689a129ad03a5922b1789abc",
+    "rust_server/src/storage.rs": "2170b6194dd53b658b620d17291978094f6e012e5fd9066fd797d378ff8ffbb2"
+  },
+  "server_test_executable_sha256": "f65ec6fa242cf7bc73b522fa64953b78aeee5b677576fef725f55eb4a6a39637",
+  "client_test_executable_sha256": "ab70e002e205aca9dcc1b01dac9eec3c43c4da722201c4aa9a0c94931bd149b5",
+  "logs": {
+    "region_permissions_build_attempt001.log": "9cb1f21e227a8b4ac4b9bd7efa9ead585e01d04796ddccc15b837971e31ad167",
+    "region_permissions_build_attempt002.log": "0bfa0f74cb8f8e1cfe7cd1714533db8148bf8219ff3b8f372720ca55928bcf80",
+    "region_permissions_build_attempt003.log": "1b1a63e29ad4287f369e9f0284f83eac66a5bb51a8aec516096bfbda25bbb098",
+    "region_permissions_client_bin_attempt001.log": "b0b440a5311e5f4ec791d444d079bfc8cfe430db627df01e64a0637a12f9527d",
+    "region_permissions_client_build_attempt001.log": "d55bc231fbba7e47e66f466a07b0890b23e9bcb96ba124103a464ce51de21994",
+    "region_permissions_client_loopback_attempt001.log": "24d88b63b1f94cc26c1c7fb852115111df3b89c7be96038e4f2dd59ad557a86d",
+    "region_permissions_server_bin_attempt001.log": "5986ebef132242c2ab565802aa161805e7c691e81a20743f7691ce3f90a86259",
+    "region_permissions_server_bin_attempt002.log": "052c9cc96bc16bce800d1d1a2df86f70e94cefbae593d77acc001716b7f2d405",
+    "region_permissions_server_bin_attempt003.log": "afe4e8b8c4b7a193a0d65aab4500d2745b112f5def4b3a854763aaa9822344ad",
+    "region_permissions_test_absent_region_is_a_valid_empty_region.log": "aaa49a2e56845ed53c36f83322da37511e197ff608b411e13ff3e8e3f0796a6a",
+    "region_permissions_test_all_region_header_slots_round_trip_independently.log": "832541696eb4fb3c412ff298352edeb300028778e50f985a122178b414c45f45",
+    "region_permissions_test_all_region_header_slots_round_trip_independently_attempt002.log": "51d3a1c9ac02aae376b43f4a83a60c4bb474b5e2865e0d71e09e9a8890700a27",
+    "region_permissions_test_checked_chunk_reader_reports_invalid_records_and_missing_external_payloads.log": "936fb2f4319e8eb47bd18e7e7f1f8a34bd6d626dd6a76ac232c6e35e92c28139",
+    "region_permissions_test_checked_region_loader_attempt003.log": "ca726d0db44c59403c4acc5ad7cca454f86df2df176b21be7378c6394324350a",
+    "region_permissions_test_checked_region_loader_rejects_truncated_and_overlapping_entries.log": "06d104ec422ae80bd80ce402eb782ea1e12e0430bca74baa9a4c22108f1b902e",
+    "region_permissions_test_chunk_survives_a_full_flush_reopen_cycle.log": "c4572898f0cd14271664075eb7cbda51a90a38cb9a54dd1bdcd33b6d9de6874a",
+    "region_permissions_test_chunk_survives_a_full_flush_reopen_cycle_attempt002.log": "b4bc76d111d297fc1cf712768b680852de3bc971c8cd0876d8c03318d823d503",
+    "region_permissions_test_corrupt_region_never_generates_a_replacement_chunk.log": "5b47b664a57d33c6c4098c9ed44839091a1f7849b0c7cd6eb6c14b05fe0d88c1",
+    "region_permissions_test_corrupt_region_view_sync_returns_error_without_generating_replacement.log": "961ed89b5168537bab8a2c068dc9544eaa547949ee29b3fa2acdb08b8687214e",
+    "region_permissions_test_damaged_region_bytes_are_reported_and_never_replaced.log": "ab3272274d10d773801fda6f2a7d06794b7bba8169d905b0b7996d2aada8b035",
+    "region_permissions_test_failed_replacement_restores_previous_sector_allocation_attempt002.log": "131df1c2bcb9d1927a495edaf112c537f713421cad06249b80be953db08d7662",
+    "region_permissions_test_file_bytes_round_trip_and_invalid_entries.log": "fc6df61229314a566edb8515b472b4d04b6fc0c2051c5a916f3d3f816ce744bb",
+    "region_permissions_test_inline_write_rejects_external_sized_replacement_without_mutation_attempt002.log": "8fdc5e4e8734e9c56f920d63aca75b56108fbf9bfc3141a20c3966824bef4763",
+    "region_permissions_test_legacy_folded_slot_is_rejected_before_other_empty_slots_are_exposed.log": "c3b06a81732d559de37ab07de32c4d5c86c0f4e777ebb358f8b7cc007dec38ef",
+    "region_permissions_test_player_dispatch_gates_native_root_levels_before_side_effects.log": "04e679138212b02c3641edb99fae2c815ca54f043cfa39fcda79b61f0e5bcf1c"
+  },
+  "validation": "13 distinct server targeted tests passed across attempts; direct client loopback passed before final inline-write/trailing-length guards, and both final binaries built. Early failed production build and all raw logs retained.",
+  "limits": [
+    "Legacy folded region mismatch fails closed; already overwritten data cannot be recovered",
+    "External .mcc loading/writing absent; oversized chunks fail before replacing old data",
+    "1024-sector limit; larger region files rejected intact",
+    "Permission atoms, nested predicates, singleplayer owner and unspecified roots remain incomplete",
+    "GUI and four-grid acceptance deferred"
+  ]
+}

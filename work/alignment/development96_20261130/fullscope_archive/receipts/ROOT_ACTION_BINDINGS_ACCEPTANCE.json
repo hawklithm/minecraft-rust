@@ -1,0 +1,23 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "pushed": false,
+  "live_gui_acceptance": false,
+  "commit": "19f68d17ee6c93e729bc8443861cadc08b332d91",
+  "feature_ids": [
+    "client.key_bindings"
+  ],
+  "implemented": [
+    "17 existing gameplay actions support persisted keyboard and all winit mouse button assignments, plus7 movement key actions.",
+    "Real input consumers include attack edges, use, inventory, chat, container drop, screenshot,9hotbar slots,creative inventory pick and debug overlay.",
+    "Reachable paginated controls support capture/unbind/reset/conflicts; one-shot keys ignore repeat and held attack resets on focus/binding changes."
+  ],
+  "basic_cpu_tests": {
+    "passed": 7,
+    "receipt": "keybinding_actions_extension_test_receipt.json",
+    "source_and_executable_hashes_verified": true
+  },
+  "remaining": [
+    "Remaining Native actions and their actual consumers, including world item drop, offhand swap, perspective and fullscreen.",
+    "Movement rows remain keyboard-only; Native full mapping/context coverage remains partial."
+  ]
+}

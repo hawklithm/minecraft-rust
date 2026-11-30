@@ -1,0 +1,38 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "phase": "FUNCTION_IMPLEMENTATION",
+  "status": "QUEUED_AFTER_SHARED_CONSUMABLE_COMMIT",
+  "problem": "Current start/tick/complete item-use path admits main-hand food only and ignores the complete consumable effect list. Wire/persistence work does not implement gameplay.",
+  "entrypoints": [
+    "rust_server/src/block_interaction.rs::start_using_item",
+    "rust_server/src/block_interaction.rs::tick_using_item",
+    "rust_server/src/block_interaction.rs::consume_held_food",
+    "rust_server/src/food.rs::consume_ticks"
+  ],
+  "required_native_binding": [
+    "Consumable#canConsume, #onConsume, #consumeTicks and consume-effect runtime methods from the pinned jar",
+    "LivingEntity active hand and item identity checks; cancellation and zero-duration behavior",
+    "ItemStack applyAfterUse side effects and use remainder semantics"
+  ],
+  "required_implementation": [
+    "Use effective CONSUMABLE independently from FOOD and honor removed components. FOOD controls hunger admission only when present.",
+    "Preserve the actual used hand/slot and cancel on stack mismatch.",
+    "Apply all five consume effect dispatch variants through actual gameplay state/event paths: apply effects, remove effect holder set/tag, clear effects, random teleport, play sound.",
+    "Consume food/nutrition, stack quantity, remainder, cooldown and statistics in verified native order, including creative behavior.",
+    "Integrate persistence and sync of any newly modeled active effects; no unconsumed output events."
+  ],
+  "constraints": [
+    "Do not treat a data codec as a complete gameplay feature.",
+    "Trace existing effect/teleport/sound state paths before adding abstractions.",
+    "Use one or a few basic deterministic unit tests for changed branches; no GUI/four-grid/broad suites now.",
+    "Root owns final integration review and local commit; no push."
+  ],
+  "catalogue_ids": [
+    "server.item_use",
+    "server.food"
+  ],
+  "known_scope_note": "This is a queue contract, not an implementation or completion claim."
+}

@@ -1,0 +1,21 @@
+{
+  "result": "SERVER_NATIVE_SPAWN_CODEC_ACCEPTED",
+  "test_receipt": "server_flight_and_spawn_info_receipt.json",
+  "passing_related_tests": 6,
+  "root_primary_sources": [
+    "flight_native_review/DimensionType.javap.txt",
+    "flight_native_review/CommonSpawn_Respawn_GameType.javap.txt",
+    "native_holder_codecs/ByteBufCodecs.javap.txt"
+  ],
+  "configured_registry_sha256": "6f4b10900d3bdbcd0cb233af5401311c6fffa117c365f6257789574f92c95f62",
+  "root_review": [
+    "Confirmed configured overworld entry is raw dimension-type ID0.",
+    "Common Login/Respawn encoder uses holderRegistry raw0 and OPTIONAL_VAR_INT None0, independent of Rust-client assumptions.",
+    "Shared direct-body tests and affected login tests pass."
+  ],
+  "remaining": [
+    "Bounded overworld encoder; full dimensions and previous-mode history remain outside this slice.",
+    "Four-grid/GUI verification deferred."
+  ],
+  "parity_claim": false
+}

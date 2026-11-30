@@ -1,0 +1,63 @@
+{
+  "attempt": "player_action_swap_attempt001",
+  "command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml --no-run",
+  "environment": {
+    "CARGO_TARGET_DIR": "F:/Temp/mcx_server_3t_target_20261128_v1",
+    "RUSTUP_AUTO_INSTALL": "0",
+    "RUSTDOC": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustdoc.exe",
+    "RUSTC": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustc.exe"
+  },
+  "target": "F:/Temp/mcx_server_3t_target_20261128_v1",
+  "build_log": {
+    "exit": 0,
+    "sha256": "647F0FC182B44B83903154EC7B56086A0788A96828EDD008454B7965F8B0CEBF",
+    "path": "F:/Temp/mcx_java26_3_fullscope_20261129/player_action_swap_attempt001_build.log"
+  },
+  "sources": [
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "ECB3AED848BFDA31A46AECEAA7955DE32BE77C990E2AE38E72BD802C96F8CD9C"
+    },
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "5A485365255411BB8A162F0FC6C2F942409427047EFF40B9FF4337F07804E63C"
+    }
+  ],
+  "executable": {
+    "path": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "sha256": "9578B45C73388EC3DAFD0438A1711797285393B3EA3E76AD6FC5B291F1DF26F3"
+  },
+  "focused_tests": [
+    {
+      "filter": "player_action_swap_corrects_inventory_cancels_use_and_updates_tracking_peers",
+      "log_sha256": "DF5BB480973F396BEFBA2B00C95CE19C03C35C6D7435327305169D235DB85A1D",
+      "result": "FAIL 0/1"
+    },
+    {
+      "filter": "player_action_swap_sends_empty_hand_entries_to_clear_and_restore_equipment",
+      "log_sha256": "2BCE42CC19A59304B345ED7BB7600DA3830FAC65EE9CD7CCAF83E4E1B5903A82",
+      "result": "PASS 1/1"
+    },
+    {
+      "filter": "player_action_swap_of_equal_hands_still_cancels_use_without_peer_update",
+      "log_sha256": "22479BC78668773BDA592EFCF305ABF01160072CD4AAD193419EE7E24540F6D9",
+      "result": "FAIL 0/1"
+    },
+    {
+      "filter": "spectator_swap_does_not_mutate_hands_or_cancel_active_use",
+      "log_sha256": "490C3EB77212E3D60469E8BBB8335E7E7E08DBE231F3401A2CE3450FCCE3B446",
+      "result": "PASS 1/1"
+    },
+    {
+      "filter": "player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop",
+      "log_sha256": "07807B4E9D5CB13AF92F03044E62928A13C5E0F94C3790C10053ED4E51AE7CB3",
+      "result": "PASS 1/1"
+    }
+  ],
+  "totals": {
+    "run": 5,
+    "failed": 2,
+    "passed": 3
+  },
+  "note": "No source edits. Two focused unit failures preserved; notify owners for review."
+}

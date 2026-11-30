@@ -1,0 +1,545 @@
+[
+  {
+    "raw_id": 0,
+    "name": "water",
+    "potion_name": "water",
+    "effects": []
+  },
+  {
+    "raw_id": 1,
+    "name": "mundane",
+    "potion_name": "mundane",
+    "effects": []
+  },
+  {
+    "raw_id": 2,
+    "name": "thick",
+    "potion_name": "thick",
+    "effects": []
+  },
+  {
+    "raw_id": 3,
+    "name": "awkward",
+    "potion_name": "awkward",
+    "effects": []
+  },
+  {
+    "raw_id": 4,
+    "name": "night_vision",
+    "potion_name": "night_vision",
+    "effects": [
+      {
+        "effect_field": "NIGHT_VISION",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 5,
+    "name": "long_night_vision",
+    "potion_name": "night_vision",
+    "effects": [
+      {
+        "effect_field": "NIGHT_VISION",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 6,
+    "name": "invisibility",
+    "potion_name": "invisibility",
+    "effects": [
+      {
+        "effect_field": "INVISIBILITY",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 7,
+    "name": "long_invisibility",
+    "potion_name": "invisibility",
+    "effects": [
+      {
+        "effect_field": "INVISIBILITY",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 8,
+    "name": "leaping",
+    "potion_name": "leaping",
+    "effects": [
+      {
+        "effect_field": "JUMP_BOOST",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 9,
+    "name": "long_leaping",
+    "potion_name": "leaping",
+    "effects": [
+      {
+        "effect_field": "JUMP_BOOST",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 10,
+    "name": "strong_leaping",
+    "potion_name": "leaping",
+    "effects": [
+      {
+        "effect_field": "JUMP_BOOST",
+        "duration": 1800,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 11,
+    "name": "fire_resistance",
+    "potion_name": "fire_resistance",
+    "effects": [
+      {
+        "effect_field": "FIRE_RESISTANCE",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 12,
+    "name": "long_fire_resistance",
+    "potion_name": "fire_resistance",
+    "effects": [
+      {
+        "effect_field": "FIRE_RESISTANCE",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 13,
+    "name": "swiftness",
+    "potion_name": "swiftness",
+    "effects": [
+      {
+        "effect_field": "SPEED",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 14,
+    "name": "long_swiftness",
+    "potion_name": "swiftness",
+    "effects": [
+      {
+        "effect_field": "SPEED",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 15,
+    "name": "strong_swiftness",
+    "potion_name": "swiftness",
+    "effects": [
+      {
+        "effect_field": "SPEED",
+        "duration": 1800,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 16,
+    "name": "slowness",
+    "potion_name": "slowness",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 1800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 17,
+    "name": "long_slowness",
+    "potion_name": "slowness",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 4800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 18,
+    "name": "strong_slowness",
+    "potion_name": "slowness",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 400,
+        "amplifier": 3
+      }
+    ]
+  },
+  {
+    "raw_id": 19,
+    "name": "turtle_master",
+    "potion_name": "turtle_master",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 400,
+        "amplifier": 3
+      },
+      {
+        "effect_field": "RESISTANCE",
+        "duration": 400,
+        "amplifier": 2
+      }
+    ]
+  },
+  {
+    "raw_id": 20,
+    "name": "long_turtle_master",
+    "potion_name": "turtle_master",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 800,
+        "amplifier": 3
+      },
+      {
+        "effect_field": "RESISTANCE",
+        "duration": 800,
+        "amplifier": 2
+      }
+    ]
+  },
+  {
+    "raw_id": 21,
+    "name": "strong_turtle_master",
+    "potion_name": "turtle_master",
+    "effects": [
+      {
+        "effect_field": "SLOWNESS",
+        "duration": 400,
+        "amplifier": 5
+      },
+      {
+        "effect_field": "RESISTANCE",
+        "duration": 400,
+        "amplifier": 3
+      }
+    ]
+  },
+  {
+    "raw_id": 22,
+    "name": "water_breathing",
+    "potion_name": "water_breathing",
+    "effects": [
+      {
+        "effect_field": "WATER_BREATHING",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 23,
+    "name": "long_water_breathing",
+    "potion_name": "water_breathing",
+    "effects": [
+      {
+        "effect_field": "WATER_BREATHING",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 24,
+    "name": "healing",
+    "potion_name": "healing",
+    "effects": [
+      {
+        "effect_field": "INSTANT_HEALTH",
+        "duration": 1,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 25,
+    "name": "strong_healing",
+    "potion_name": "healing",
+    "effects": [
+      {
+        "effect_field": "INSTANT_HEALTH",
+        "duration": 1,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 26,
+    "name": "harming",
+    "potion_name": "harming",
+    "effects": [
+      {
+        "effect_field": "INSTANT_DAMAGE",
+        "duration": 1,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 27,
+    "name": "strong_harming",
+    "potion_name": "harming",
+    "effects": [
+      {
+        "effect_field": "INSTANT_DAMAGE",
+        "duration": 1,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 28,
+    "name": "poison",
+    "potion_name": "poison",
+    "effects": [
+      {
+        "effect_field": "POISON",
+        "duration": 900,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 29,
+    "name": "long_poison",
+    "potion_name": "poison",
+    "effects": [
+      {
+        "effect_field": "POISON",
+        "duration": 1800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 30,
+    "name": "strong_poison",
+    "potion_name": "poison",
+    "effects": [
+      {
+        "effect_field": "POISON",
+        "duration": 432,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 31,
+    "name": "regeneration",
+    "potion_name": "regeneration",
+    "effects": [
+      {
+        "effect_field": "REGENERATION",
+        "duration": 900,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 32,
+    "name": "long_regeneration",
+    "potion_name": "regeneration",
+    "effects": [
+      {
+        "effect_field": "REGENERATION",
+        "duration": 1800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 33,
+    "name": "strong_regeneration",
+    "potion_name": "regeneration",
+    "effects": [
+      {
+        "effect_field": "REGENERATION",
+        "duration": 450,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 34,
+    "name": "strength",
+    "potion_name": "strength",
+    "effects": [
+      {
+        "effect_field": "STRENGTH",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 35,
+    "name": "long_strength",
+    "potion_name": "strength",
+    "effects": [
+      {
+        "effect_field": "STRENGTH",
+        "duration": 9600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 36,
+    "name": "strong_strength",
+    "potion_name": "strength",
+    "effects": [
+      {
+        "effect_field": "STRENGTH",
+        "duration": 1800,
+        "amplifier": 1
+      }
+    ]
+  },
+  {
+    "raw_id": 37,
+    "name": "weakness",
+    "potion_name": "weakness",
+    "effects": [
+      {
+        "effect_field": "WEAKNESS",
+        "duration": 1800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 38,
+    "name": "long_weakness",
+    "potion_name": "weakness",
+    "effects": [
+      {
+        "effect_field": "WEAKNESS",
+        "duration": 4800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 39,
+    "name": "luck",
+    "potion_name": "luck",
+    "effects": [
+      {
+        "effect_field": "LUCK",
+        "duration": 6000,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 40,
+    "name": "slow_falling",
+    "potion_name": "slow_falling",
+    "effects": [
+      {
+        "effect_field": "SLOW_FALLING",
+        "duration": 1800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 41,
+    "name": "long_slow_falling",
+    "potion_name": "slow_falling",
+    "effects": [
+      {
+        "effect_field": "SLOW_FALLING",
+        "duration": 4800,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 42,
+    "name": "wind_charged",
+    "potion_name": "wind_charged",
+    "effects": [
+      {
+        "effect_field": "WIND_CHARGED",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 43,
+    "name": "weaving",
+    "potion_name": "weaving",
+    "effects": [
+      {
+        "effect_field": "WEAVING",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 44,
+    "name": "oozing",
+    "potion_name": "oozing",
+    "effects": [
+      {
+        "effect_field": "OOZING",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  },
+  {
+    "raw_id": 45,
+    "name": "infested",
+    "potion_name": "infested",
+    "effects": [
+      {
+        "effect_field": "INFESTED",
+        "duration": 3600,
+        "amplifier": 0
+      }
+    ]
+  }
+]

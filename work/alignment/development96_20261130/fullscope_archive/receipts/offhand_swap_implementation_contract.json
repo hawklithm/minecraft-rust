@@ -1,0 +1,32 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "phase": "FUNCTION_IMPLEMENTATION_98",
+  "scope": [
+    "Client configurable action binding with Native F default, consume gameplay key edge, send action7 through actual outbox",
+    "Server existing loaded/spectator gates, full component stacks exchange selected/offhand, cancel active use",
+    "Own inventory sync and tracked-peer MAINHAND/OFFHAND equipment update from real dispatcher"
+  ],
+  "native_rules": [
+    "No alive gate, action sequence acknowledgement, statistic award, or added cooldown",
+    "Client prediction only if supported by actual pinned Native key handler; otherwise packet-only"
+  ],
+  "owners": {
+    "client_scope_catalogue": [
+      "options.rs bindings/Controls integration",
+      "window.rs action dispatch and focused CPU checks"
+    ],
+    "consumable_effects": [
+      "block_interaction.rs swap helper/action branch and focused CPU checks",
+      "connection.rs tracked equipment sync integration only"
+    ]
+  },
+  "validation": "Meaningful changed-path CPU tests plus warm compiler, no GUI/full compatibility suite",
+  "remaining": [
+    "Native game-event vibration listeners/ITEM_INTERACT_FINISH are not modeled by current stop_using_item",
+    "Complete equipment attribute-modifier and all inventory operation families remain separately partial"
+  ],
+  "stage_rules": "Root only stages and commits accepted source. Client can begin after Native confirmation; server waits drop slice commit and Root GO."
+}

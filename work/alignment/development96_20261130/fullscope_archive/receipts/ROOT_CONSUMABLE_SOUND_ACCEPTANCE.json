@@ -1,0 +1,27 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "c20a64dd9409d4912dfa154857032df81da5eb98",
+  "feature_ids": [
+    "server.item_use"
+  ],
+  "implemented": [
+    "PlaySound consume variant is called from completed item use",
+    "Correct block center, PLAYERS category, World sound RNG and holder wire codecs",
+    "Distance-only recipients include consumer and bypass inappropriate entity chunk gate",
+    "Native built-in1991sound registry probe confirms zero fixed-range entries; direct/metadata ranges and native volume floor handled"
+  ],
+  "basic_cpu_tests": {
+    "passed": 2,
+    "logs": [
+      "consumable_sound_test_attempt_002.log",
+      "consumable_sound_packet_test_attempt_001.log"
+    ],
+    "test_executable_sha256": "06563A5D60FE4F852A39A2E104A56C6397F8D718EA09CD2ABC43472DF8513595"
+  },
+  "remaining": [
+    "UseRemainder/cooldown complete codecs and actual remainder handling",
+    "Other consume variants/statistics",
+    "No device or GUI sound acceptance"
+  ],
+  "pushed": false
+}

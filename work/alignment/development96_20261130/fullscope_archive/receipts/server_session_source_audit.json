@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "audit": "source_reachable_status_for_server_features_first_five",
+  "native_version": "26.3",
+  "protocol": 777,
+  "repository_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+  "catalogue": "F:/Temp/mcx_java26_3_fullscope_20261129/server_features.json",
+  "catalogue_sha256": "13b8495ca3f6f7cce5b688ed45cc5732f8669391396d2f708b17b9b94edbb8d8",
+  "method": {
+    "basis": "Read-only CodeGraph call-path exploration plus current-source inspection, compared to the listed Native 26.3 class/method contracts.",
+    "tests_run": false,
+    "gui_or_account_evidence": "NOT_RUN; this is separate from source implementation status and is not used to infer missing source behavior.",
+    "status_rule": "All five remain PARTIAL because each catalogue-level family contract has concrete uncovered or divergent behavior; no family is promoted from counts or isolated unit coverage."
+  },
+  "features": [
+    {
+      "feature_id": "server.login",
+      "catalogue_contract": [
+        "Negotiate protocol 777; establish identity and transition login to play exactly once."
+      ],
+      "implementation_state": "PARTIAL",
+      "native_26_3_anchors": [
+        "net.minecraft.server.network.ServerLoginPacketListenerImpl.handleHello",
+        "ServerLoginPacketListenerImpl.handleKey",
+        "ServerLoginPacketListenerImpl.handleLoginAcknowledgement",
+        "ServerLoginPacketListenerImpl.isPlayerAlreadyInWorld",
+        "ServerHandshakePacketListenerImpl.handleIntention"
+      ],
+      "reachable_source": [
+        "rust_server/src/main.rs::run_game_listener -> rust_server/src/connection.rs::handle_connection",
+        "rust_server/src/connection.rs::handshake_flow -> login_stage -> configuration_stage"
+      ],
+      "source_implemented": [
+        "Handshake intention routing includes STATUS, LOGIN and TRANSFER; protocol mismatch uses outdated/incompatible reasons.",
+        "Online mode performs RSA key exchange, CFB8 encryption, Mojang session verification, compression negotiation and login acknowledgement; offline mode derives an offline UUID.",
+        "Login ack leads into configuration; the play phase begins only after the client finish-configuration packet."
+      ],
+      "source_gaps_or_divergences": [
+        "Handshake and login body parsing do not consistently require full payload consumption; handshake intentionally retains a legacy probe fallback, and the login hello parser does not reject trailing bytes.",
+        "No login call uses ServerState::is_full, and ServerState::register_player appends without duplicate-profile/session rejection; Native has explicit duplicate-login and admission paths.",
+        "The encrypted online acknowledgement is read but its packet id is discarded instead of validating the expected login-ack packet before transition.",
+        "Offline mode is an intentional non-authenticated mode; identity/persistence behavior is not equivalent to authenticated UUID-only Native storage."
+      ],
+      "gui_evidence": "NOT_RUN; no live account/client login was used in this source audit."
+    },
+    {
+      "feature_id": "server.player_lifecycle",
+      "catalogue_contract": [
+        "Admit one player/session; initialize spawn; disconnect and restore respawn state cleanly."
+      ],
+      "implementation_state": "PARTIAL",
+      "native_26_3_anchors": [
+        "net.minecraft.server.players.PlayerList.placeNewPlayer",
+        "PlayerList.remove",
+        "PlayerList.respawn",
+        "net.minecraft.server.level.ServerPlayer.teleportTo"
+      ],
+      "reachable_source": [
+        "rust_server/src/connection.rs::login_stage -> BlockWorld::prepare_player_storage -> register_player -> join_player_entity",
+        "configuration_stage initial login/spawn and SB_CLIENT_COMMAND respawn handlers",
+        "configuration_stage loop exit -> close_container -> save_player_state -> remove_player_pos -> leave_inventory",
+        "login_stage outer cleanup -> leave_player_entity -> clear_waypoints_for -> clear_minecart_rider -> drop_broadcast_listener -> remove_player"
+      ],
+      "source_implemented": [
+        "Player NBT/vitals/effects/position are restored before admission; initial placement selects a spawn and sends login, position and chunk state.",
+        "Respawn has a server-side reset path and a connection-owned teleport id/target/ack gate.",
+        "Normal game-loop disconnect saves current state before removing the pose, and outer connection cleanup removes tracking/listener/online-list state."
+      ],
+      "source_gaps_or_divergences": [
+        "The registry is keyed by a name-derived player key; storage documents username files as an offline-mode deviation from Native UUID-keyed playerdata.",
+        "No max-player or duplicate-session admission check is reachable from login, despite ServerState exposing max_players/is_full.",
+        "Initial/respawn and save ordering are implemented, but failure exits during configuration setup can return before the game-loop save tail; only ordinary loop exits reach that save block.",
+        "Respawn and teleport positioning are bounded project behavior, not the full Native dimension/respawn/teleport lifecycle."
+      ],
+      "gui_evidence": "NOT_RUN; no rejoin/respawn client session was exercised."
+    },
+    {
+      "feature_id": "server.authority",
+      "catalogue_contract": [
+        "Validate reach, ownership, permissions and current state before client-requested mutations."
+      ],
+      "implementation_state": "PARTIAL",
+      "native_26_3_anchors": [
+        "net.minecraft.server.network.ServerGamePacketListenerImpl.handlePlayerAction",
+        "handleUseItemOn",
+        "handleInteract",
+        "handleMovePlayer",
+        "handleAcceptTeleportPacket",
+        "net.minecraft.server.level.ServerPlayerGameMode"
+      ],
+      "reachable_source": [
+        "connection.rs play-packet match -> PlayerInteraction/BlockWorld mutation methods for block actions, use-item-on, containers and entity actions",
+        "connection.rs move_player_* handler -> checked decoder -> movement session gates -> SimPlayer/BlockWorld position update",
+        "connection.rs creative slot/menu handlers -> server-side inventory and game-mode checks"
+      ],
+      "source_implemented": [
+        "There are server-side, operation-specific checks for supported block interaction, inventory/menu and game-mode mutations.",
+        "Movement rejects the Native invalid-value cases, applies native position/rotation clamps, gates on client-loaded state and duplicate position reports, and protects a pending teleport target from direct movement overwrite."
+      ],
+      "source_gaps_or_divergences": [
+        "Authority is per-handler rather than a complete shared admission contract; this family spans many client-requested mutation classes, so the implemented examples do not establish complete coverage.",
+        "The full Native player movement solver is absent: collision, speed/last-good validation and routing a matching teleport ack pose through handlePlayerPositionChange are still PARTIAL.",
+        "Stateful server flight permission/flying state is not yet implemented; SB_PLAYER_ABILITIES is not handled in the server connection match at this audit point.",
+        "Unimplemented packet families can fall through to an unknown-packet counter rather than a Native authority decision."
+      ],
+      "gui_evidence": "NOT_RUN; no adversarial gameplay/client mutation check was performed."
+    },
+    {
+      "feature_id": "server.keepalive",
+      "catalogue_contract": [
+        "Detect timeout/disconnect and release session resources without duplicate state."
+      ],
+      "implementation_state": "PARTIAL",
+      "native_26_3_anchors": [
+        "net.minecraft.server.network.ServerCommonPacketListenerImpl.keepConnectionAlive",
+        "ServerCommonPacketListenerImpl.handleKeepAlive",
+        "ServerCommonPacketListenerImpl.keepAlivePending/keepAliveChallenge/keepAliveTime",
+        "ServerCommonPacketListenerImpl constructor and config-to-play listener replacement (keepalive time/pending reset; latency retained)."
+      ],
+      "reachable_source": [
+        "configuration_stage sends configuration keepalive before game entry",
+        "configuration_stage tick loop sends play CB_KEEP_ALIVE every five seconds",
+        "read_one -> configuration_stage packet match -> generic unknown-packet branch"
+      ],
+      "source_implemented": [
+        "The server emits configuration keepalive and periodic play keepalive packets.",
+        "EOF/read errors exit the loop; the common close/save/leave path handles ordinary game-loop disconnects, followed by outer entity/listener cleanup.",
+        "The play loop currently emits keep_alive every five seconds; this is packet emission only and does not implement Native challenge validation."
+      ],
+      "source_gaps_or_divergences": [
+        "SB_KEEP_ALIVE (play id 28) has no explicit handler: the incoming response is counted as unknown instead of being checked against an outstanding challenge.",
+        "There is no pending challenge id/time or missed-response timeout close path; the 20 ms read timeout only advances the loop and does not detect an unresponsive peer.",
+        "The configuration keepalive is emitted, but no corresponding challenge/response lifecycle is tracked there either.",
+        "Configuration-stage keepalive writes keepalive_id.to_le_bytes(), but the Native 26.3 keep_alive packet codec uses a network-order long; current config challenge bytes are endian-divergent. Root Native audit: keepalive_native/ServerCommonPacketListenerImpl.javap.txt.",
+        "Native interval is 15000 ms with one outstanding challenge, exact-id response matching, timeout on later check, and 3:1 latency smoothing; the current implementation has no such two-phase lifecycle (see fixed 26.3 ServerCommonPacketListenerImpl bytecode dump)."
+      ],
+      "gui_evidence": "NOT_RUN; no idle/disconnected client timeout was exercised."
+    },
+    {
+      "feature_id": "server.play_protocol",
+      "catalogue_contract": [
+        "Decode, validate and order play packets and state transitions."
+      ],
+      "implementation_state": "PARTIAL",
+      "native_26_3_anchors": [
+        "net.minecraft.network.PacketDecoder.decode",
+        "net.minecraft.network.protocol.game.GameProtocols",
+        "net.minecraft.server.network.ServerGamePacketListenerImpl.shouldHandleMessage",
+        "ServerConfigurationPacketListenerImpl.handleConfigurationFinished",
+        "ServerGamePacketListenerImpl packet handlers"
+      ],
+      "reachable_source": [
+        "GameConnection::read_packet_plain/read_packet_encrypted -> read_one -> configuration_stage play/config match arms",
+        "login_stage -> configuration_stage -> game_entered transition on serverbound finish-configuration"
+      ],
+      "source_implemented": [
+        "The transport implements varint frames, optional compression, online-mode CFB8, protocol-specific packet ids and a configuration-to-play transition.",
+        "Several critical decoders enforce exact layouts/trailing-byte rejection; movement and session gates enforce selected Native ordering constraints."
+      ],
+      "source_gaps_or_divergences": [
+        "Play protocol coverage is a large manual packet-id match, not a complete Native listener/codec surface; many packet types are unimplemented and silently counted as unknown.",
+        "Body validation is inconsistent across handlers; some paths use exact checked decoders while others use permissive reads or only minimum lengths.",
+        "Native packet-listener phase/state acceptance is not represented as a complete protocol state machine; selected transitions such as movement are guarded, but not every packet family's ordering contract is established."
+      ],
+      "gui_evidence": "NOT_RUN; this audit has no live vanilla client protocol trace."
+    }
+  ],
+  "overall": {
+    "implementation_state": "PARTIAL",
+    "gui_acceptance": "NOT_RUN, tracked separately from source audit",
+    "test_status": "NOT_RUN by instruction",
+    "notes": [
+      "Statuses describe contract coverage from current source reachability, not class/packet/test counts.",
+      "No main catalogue was modified."
+    ]
+  }
+}

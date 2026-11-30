@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.key_bindings",
+  "scope": "Extend the existing seven movement bindings to all currently consumed Native-remappable keyboard and mouse actions, preserving the existing movement JSON field and physical UI modifiers.",
+  "compatibility": {
+    "preserve": "movement_key_bindings remains the existing seven-element optional KeyCode array. action_bindings grows by appending DEBUG OVERLAY; older absent or 16-entry action arrays receive the Native F3 default.",
+    "devices": "Every action entry accepts keyboard KeyCode or mouse Left/Right/Middle/Back/Forward/Other buttons, and the same action consumer handles either source. Movement rows remain keyboard-only; mouse capture is ignored and does not mutate them.",
+    "modifiers": "Physical Shift/Ctrl remain independent for container quick-move and text-edit modifiers."
+  },
+  "actions": [
+    {"id":"inventory", "native_default":"E", "consumer":"Toggle player inventory screen"},
+    {"id":"chat", "native_default":"T", "consumer":"Open chat input"},
+    {"id":"container_drop", "native_default":"Q", "consumer":"Throw hovered container slot; world drop remains unsupported without a world-drop consumer"},
+    {"id":"screenshot", "native_default":"F2", "consumer":"Queue current-frame screenshot"},
+    {"id":"hotbar_1_to_9", "native_default":"1..9", "consumer":"Select or container-swap corresponding hotbar slot"},
+    {"id":"attack", "native_default":"Mouse Left", "consumer":"Existing block attack/dig press and release path; keyboard and mouse route to the same AttackEdge queue"},
+    {"id":"use", "native_default":"Mouse Right", "consumer":"Existing block use/interact target resolution"},
+    {"id":"creative_pick", "native_default":"Mouse Middle", "consumer":"Existing creative inventory middle-click clone action; no world pick-block action is added"},
+    {"id":"debug_overlay", "native_default":"F3", "native_evidence":"Pinned Java 26.3 Options keyDebugOverlay mapping", "consumer":"Toggle the existing in-frame F3 debug overlay"}
+  ],
+  "excluded_native_mappings_without_current_rust_consumers": ["swap_offhand", "drop_world_item", "pick_world_item", "perspective", "fullscreen", "other debug actions"],
+  "controls_ui": "Controls pages every movement and action binding; capture consumes the input. Keyboard or mouse bindings route through the same action consumer. Escape unbinds only during capture and otherwise returns. Conflict labels are fitted to row width.",
+  "validation": {"basic_cpu_only": ["actual keyboard attack press/release enters the production AttackEdge queue", "keyboard/mouse binding route and hotbar remap", "legacy seven-key JSON and prior 16-entry action JSON migrate and persist"], "excluded": ["GUI", "full test suite", "full platform build"]}
+}

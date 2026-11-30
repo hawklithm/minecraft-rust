@@ -1,0 +1,1175 @@
+diff --git a/rust_server/src/block_interaction.rs b/rust_server/src/block_interaction.rs
+index 743d119c9..385b5594e 100644
+--- a/rust_server/src/block_interaction.rs
++++ b/rust_server/src/block_interaction.rs
+@@ -6407,6 +6407,86 @@ impl BlockWorld {
+         }
+     }
+ 
++    fn loot_block_entity_components(&self, pos: Pos) -> Result<Option<crate::loot_tables::BlockEntityComponents>, String> {
++        let (x, y, z) = pos;
++        let Some(be) = self.chunks.get(&(x >> 4, z >> 4))
++            .and_then(|chunk| chunk.block_entities.iter().find(|be| (be.x, be.y, be.z) == pos)) else {
++            return Ok(None);
++        };
++        let mut values = std::collections::BTreeMap::new();
++        let shared = |tag: &crate::nbt::Tag| tag.to_shared().map_err(|error| format!("loot component NBT bridge: {error:?}"));
++        if let Some(name) = be.data.get("CustomName").or_else(|| be.data.get("custom_name")) {
++            values.insert(component_core::component_ids::CUSTOM_NAME, shared(name)?);
++        }
++        if let Some(lock) = be.data.get("Lock") {
++            values.insert(component_core::component_ids::LOCK, shared(lock)?);
++        }
++        if let Some(items) = self.block_entities.contents(pos) {
++            let mut encoded = Vec::new();
++            for stack in items.iter().filter(|stack| !stack.is_empty()) {
++                let mut entry = crate::nbt::Compound::new();
++                entry.put_string("id", &format!("minecraft:{}", crate::items::item_registry()
++                    .name_of(stack.item.unwrap_or(0) as usize).unwrap_or("air")));
++                entry.put_int("count", stack.count as i32);
++                if let Some(components) = crate::inventory::components_to_nbt(stack, self.component_context.as_ref())? {
++                    entry.put_compound("components", components);
++                }
++                encoded.push(crate::nbt::Tag::Compound(entry));
++            }
++            values.insert(component_core::component_ids::CONTAINER, shared(&crate::nbt::Tag::List(encoded))?);
++        } else if let Some(items) = be.data.get("Items") {
++            let items = match items {
++                crate::nbt::Tag::List(entries) => crate::nbt::Tag::List(entries.iter().map(|entry| match entry {
++                    crate::nbt::Tag::Compound(fields) => {
++                        let mut fields = fields.clone();
++                        fields.remove("Slot");
++                        crate::nbt::Tag::Compound(fields)
++                    }
++                    other => other.clone(),
++                }).collect()),
++                other => other.clone(),
++            };
++            values.insert(component_core::component_ids::CONTAINER, shared(&items)?);
++        } else if be.id.rsplit(':').next().is_some_and(|name| name == "shulker_box" || name.ends_with("_shulker_box")) {
++            values.insert(component_core::component_ids::CONTAINER, component_core::Tag::List(10, Vec::new()));
++        } else if be.id == "minecraft:decorated_pot" {
++            values.insert(component_core::component_ids::CONTAINER, component_core::Tag::List(10, Vec::new()));
++            if let Some(item) = be.data.get("item") {
++                values.insert(component_core::component_ids::CONTAINER,
++                    shared(&crate::nbt::Tag::List(vec![item.clone()]))?);
++            }
++        }
++        if let Some(bees) = be.data.get("Bees") {
++            values.insert(component_core::component_ids::BEES, shared(bees)?);
++        } else if matches!(be.id.as_str(), "minecraft:beehive" | "minecraft:bee_nest") {
++            values.insert(component_core::component_ids::BEES, component_core::Tag::List(10, Vec::new()));
++        }
++        if let Some(patterns) = be.data.get("patterns") {
++            values.insert(component_core::component_ids::BANNER_PATTERNS, shared(patterns)?);
++        } else if be.id.rsplit(':').next().is_some_and(|name| name.ends_with("_banner")) {
++            values.insert(component_core::component_ids::BANNER_PATTERNS, component_core::Tag::List(10, Vec::new()));
++        }
++        if let Some(table) = be.data.get("LootTable") {
++            let mut loot = crate::nbt::Compound::new();
++            loot.put("loot_table", table.clone());
++            loot.put("seed", be.data.get("LootTableSeed").cloned().unwrap_or(crate::nbt::Tag::Long(0)));
++            values.insert(component_core::component_ids::CONTAINER_LOOT,
++                shared(&crate::nbt::Tag::Compound(loot))?);
++        }
++        if let Some(sherds) = be.data.get("sherds") {
++            values.insert(component_core::component_ids::POT_DECORATIONS, shared(sherds)?);
++        } else if be.id == "minecraft:decorated_pot" {
++            values.insert(component_core::component_ids::POT_DECORATIONS, component_core::Tag::List(8, Vec::new()));
++        }
++        if let Some(profile) = be.data.get("profile") {
++            values.insert(component_core::component_ids::PROFILE, shared(profile)?);
++        }
++        if let Some(sound) = be.data.get("note_block_sound") {
++            values.insert(component_core::component_ids::NOTE_BLOCK_SOUND, shared(sound)?);
++        }
++        Ok(Some(crate::loot_tables::BlockEntityComponents { values }))
++    }
++
+     fn block_drops_at(
+         &mut self,
+         name: &'static str,
+@@ -6417,6 +6497,7 @@ impl BlockWorld {
+         can_harvest: bool,
+         has_this_entity: bool,
+         tool_name: Option<&'static str>,
++        block_entity: Option<crate::loot_tables::BlockEntityComponents>,
+     ) -> Option<Vec<BlockDrop>> {
+         let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
+         let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
+@@ -6431,6 +6512,7 @@ impl BlockWorld {
+             tool_name,
+             above,
+             below,
++            block_entity,
+             rng,
+         )
+     }
+@@ -6677,6 +6759,13 @@ impl BlockWorld {
+                 .clamp(0.0, crate::mob_spawn::max_health("villager"));
+             world.mob_vitals.insert(id, vitals);
+         }
++        match crate::storage::WorldStorage::load_dropped_items_checked(storage.root(),world.component_context.as_ref()){
++            Ok(items)=>for saved in items{
++                let id=world.take_entity_id();
++                world.dropped_items.insert(id,saved.into_runtime(id));
++            },
++            Err(error)=>{eprintln!("component storage: {error}");world.component_storage_error=Some(error);}
++        }
+         // Experience orbs are saved in a temporary world sidecar until R22d
+         // moves entities into their vanilla region storage. As for chunk
+         // entities, runtime ids and packet sync baselines are assigned anew.
+@@ -6931,6 +7020,7 @@ impl BlockWorld {
+             .map(|(key, runtime)| (*key, runtime.clone()))
+             .collect();
+         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
++        let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
+         // The persisted settings carry the live size; a still-running lerp keeps
+         // its remaining time so a reopen continues the same move. Computed before
+         // `storage` is mutably borrowed below.
+@@ -6961,6 +7051,7 @@ impl BlockWorld {
+         self.brewing_stands_dirty = false;
+         storage.save_experience_orbs(&xp_orbs)?;
+         self.xp_orbs_dirty = false;
++        storage.save_dropped_items(&dropped_items)?;
+         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
+         // compounds for every live villager (mobs are level-global here, so the
+         // per-entity NBT lives in a sidecar instead of the chunk `Entities`
+@@ -7833,9 +7924,16 @@ impl BlockWorld {
+             // vanish with
+ // it.
+             let state_id = self.state_at(pos);
++            let block_entity = match self.loot_block_entity_components(pos) {
++                Ok(source) => source,
++                Err(error) => {
++                    self.component_storage_error = Some(error);
++                    continue;
++                }
++            };
+             if self.set_block(pos, 0) {
+                 let name = block_name_of(id);
+-                let drops: Vec<(String, u32)> = self.block_drops_at(
++                let drops: Vec<BlockDrop> = self.block_drops_at(
+                     name,
+                     state_id,
+                     pos,
+@@ -7844,36 +7942,22 @@ impl BlockWorld {
+                     true,
+                     false,
+                     None,
++                    block_entity,
+                 )
+-                .unwrap_or_default()
+-                .into_iter()
+-                .map(|d| (d.item.to_string(), d.count))
+-                .collect();
++                .unwrap_or_default();
+                 if !drops.is_empty() {
+                     let (bx, by, bz) = pos;
+                     let stack_pos = (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5);
+-                    for (item_name, count) in drops {
++                    for d in drops {
+                         let entity_id = self.take_entity_id();
+-                        if let Some(item_id) = item_id_of(&item_name) {
++                        if let Some(item_id) = item_id_of(d.item) {
+                             self.dropped_items.insert(
+                                 entity_id,
+-                                crate::inventory::DroppedItem {
++                                crate::inventory::DroppedItem::from_stack(
+                                     entity_id,
+-                                    pos: stack_pos,
+-                                    age: 0,
+-                                    pickup_delay: crate::inventory::DEFAULT_PICKUP_DELAY_TICKS,
+-                                    stack: crate::inventory::Stack::of(item_id as u32,count),
+-                                    vy: 0.0,
+-                                    vx: 0.0,
+-                                    vz: 0.0,
+-                                    on_ground: false,
+-                                    last_sent_y: stack_pos.1,
+-                                    sync_ticks: 0,
+-                                    unlimited_lifetime: false,
+-                                    extended_lifetime: false,
+-                                    tick_count: 0,
+-                                    moved_this_tick: false,
+-                                },
++                                    stack_pos,
++                                    crate::inventory::Stack::with_patch(item_id as u32, d.count, d.components.clone()),
++                                ),
+                             );
+                             self.pending_item_spawns.push(entity_id);
+                         }
+@@ -9563,11 +9647,11 @@ fn requires_correct_tool(block_name: &str) -> bool {
+ 
+ /// One dropped
+ /// stack (vanilla loot `minecraft:item` entries).
+-/// #[derive(Debug, Clone, Copy, PartialEq)]
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct BlockDrop {
+     pub item: &'static str,
+     pub count: u32,
++    pub components: component_core::Patch,
+ }
+ 
+ /// Resolve the block loot table
+@@ -9600,6 +9684,7 @@ pub fn block_drops_with_random(
+         tool_name,
+         None,
+         None,
++        None,
+         rng,
+     )
+ }
+@@ -9614,6 +9699,7 @@ fn block_drops_with_neighbors(
+     tool_name: Option<&'static str>,
+     above: Option<crate::loot_tables::BlockProbe>,
+     below: Option<crate::loot_tables::BlockProbe>,
++    block_entity: Option<crate::loot_tables::BlockEntityComponents>,
+     rng: &mut dyn crate::loot_tables::LootRandom,
+ ) -> Option<Vec<BlockDrop>> {
+     if matches!(block_name, "air" | "water" | "lava" | "bedrock") || !can_harvest {
+@@ -9638,20 +9724,21 @@ fn block_drops_with_neighbors(
+         has_this_entity,
+         above,
+         below,
++        block_entity,
+     };
+     let evaluation = crate::loot_tables::evaluate_with_random_status(json, &ctx, rng);
+     if !evaluation.complete {
+         return Some(Vec::new());
+     }
+     let mut out = Vec::with_capacity(evaluation.drops.len());
+-    for (item, count) in evaluation.drops {
++    for ((item, count), components) in evaluation.drops.into_iter().zip(evaluation.component_patches) {
+         if count == 0 {
+             continue;
+         }
+         let Some(drop) = crate::items_data::ITEM_DATA.iter().find(|(name, _, _, _)| *name == item) else {
+             return Some(Vec::new());
+         };
+-        out.push(BlockDrop { item: drop.0, count });
++        out.push(BlockDrop { item: drop.0, count, components });
+     }
+     Some(out)
+ }
+@@ -9700,7 +9787,7 @@ pub enum Effect {
+     /// CB 6.
+     Destruction { breaker_id: u32, pos: Pos, progress: u8 },
+     /// CB 2 + CB 90 pair (item entity spawn with its DATA_ITEM stack).
+-    SpawnItem { entity_id: u32, pos: (f64, f64, f64), item: &'static str, count: u32 },
++    SpawnItem { entity_id: u32, pos: (f64, f64, f64), item: &'static str, count: u32, components: component_core::Patch },
+     /// Client-side break sound; `data` = the destroyed state id.
+     LevelEvent { event: i32, pos: Pos, data: i32 },
+     /// CB 119 (E109): positioned sound (`Level.playSound`). The key is
+@@ -10121,6 +10208,13 @@ impl PlayerInteraction {
+         // the break sound from its own registry, so no CB 119 goes out
+ // here.
+         let state_id = world.state_at(pos);
++        let block_entity = match world.loot_block_entity_components(pos) {
++            Ok(source) => source,
++            Err(error) => {
++                world.component_storage_error = Some(error);
++                return effects;
++            }
++        };
+         world.set_block(pos, crate::worldgen::AIR);
+         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
+         effects.push(Effect::LevelEvent { event: 2001, pos, data: state_id as i32 });
+@@ -10146,6 +10240,7 @@ impl PlayerInteraction {
+                 self.can_harvest(held, name),
+                 true,
+                 held,
++                block_entity,
+             ) {
+                 let (bx, by, bz) = pos;
+                 for d in drops {
+@@ -10156,11 +10251,10 @@ impl PlayerInteraction {
+                     if let Some(item_id) = item_id_of(d.item) {
+                         world.dropped_items.insert(
+                             entity_id,
+-                            crate::inventory::DroppedItem::new(
++                            crate::inventory::DroppedItem::from_stack(
+                                 entity_id,
+                                 stack_pos,
+-                                item_id as u32,
+-                                d.count,
++                                crate::inventory::Stack::with_patch(item_id as u32, d.count, d.components.clone()),
+                             ),
+                         );
+                     }
+@@ -10169,6 +10263,7 @@ impl PlayerInteraction {
+                         pos: stack_pos,
+                         item: d.item,
+                         count: d.count,
++                        components: d.components,
+                     });
+                 }
+             }
+@@ -10960,14 +11055,211 @@ mod tests {
+         assert_eq!(w.block(pos), Some(crate::worldgen::AIR));
+     }
+ 
++    #[test]
++    fn production_loot_copies_container_name_contents_and_block_state() {
++        use component_core::{Tag, Value};
++        let pos = (5, 70, 5);
++        let mut world = world_with_surface_block(pos, block_registry().id_of("chest").unwrap() as u32);
++        world.get_or_generate(0, 0).block_entities.iter_mut()
++            .find(|be| (be.x, be.y, be.z) == pos).unwrap()
++            .data.put_string("CustomName", "Relic Chest");
++        let mut interaction = PlayerInteraction::new();
++        interaction.held_override = Some("wooden_pickaxe");
++        let effects = interaction.destroy_block(&mut world, pos);
++        let dropped = effects.iter().find_map(|effect| match effect {
++            Effect::SpawnItem { item: "chest", components, .. } => Some(components.clone()),
++            _ => None,
++        }).expect("chest drop components");
++        assert_eq!(dropped.added_value(component_core::component_ids::CUSTOM_NAME),
++            Some(&Value::Component(Tag::literal("Relic Chest"))));
++        assert!(dropped.added_value(component_core::component_ids::CONTAINER).is_none(),
++            "ordinary chests drop their contents separately, not as a container component");
++        assert_eq!(world.dropped_items.len(), 1);
++        let server_stack = world.dropped_items.values().next().unwrap().stack.clone();
++        assert_eq!(server_stack.count, 1);
++        assert_eq!(crate::inventory::component_patch(&server_stack), dropped);
++        let wire = encode_item_entity_stack(42, &server_stack);
++        let mut offset = 0;
++        assert_eq!(crate::protocol::read_varint(&wire, &mut offset), 42);
++        assert_eq!(wire[offset], 8);
++        offset += 1;
++        assert_eq!(crate::protocol::read_varint(&wire, &mut offset), 7);
++        let decoded = component_core::read_stack(&wire, &mut offset, crate::items::item_registry().len() as u32).unwrap();
++        assert_eq!(decoded.item, server_stack.item);
++        assert_eq!(decoded.count, server_stack.count);
++        assert_eq!(decoded.patch, dropped);
++        assert_eq!(wire[offset], 0xFF);
++
++        let shulker = (6, 70, 6);
++        world.set_block(shulker, block_registry().id_of("shulker_box").unwrap() as u32);
++        let mut item_components = crate::nbt::Compound::new();
++        item_components.put_string("minecraft:custom_name", "Relic");
++        let mut entry = crate::nbt::Compound::new();
++        entry.put_byte("Slot", 3);
++        entry.put_string("id", "minecraft:diamond_sword");
++        entry.put_int("count", 1);
++        entry.put_compound("components", item_components);
++        let mut data = crate::nbt::Compound::new();
++        data.put_list("Items", vec![crate::nbt::Tag::Compound(entry)]);
++        world.get_or_generate(0, 0).block_entities.push(crate::feature_placement::BlockEntity {
++            x: shulker.0, y: shulker.1, z: shulker.2, id: "minecraft:shulker_box".into(), data,
++        });
++        let effects = interaction.destroy_block(&mut world, shulker);
++        let contents = effects.iter().find_map(|effect| match effect {
++            Effect::SpawnItem { item: "shulker_box", components, .. } => Some(components.clone()),
++            _ => None,
++        }).expect("shulker drop components");
++        let Some(Value::Component(Tag::List(_, items))) = contents.added_value(component_core::component_ids::CONTAINER) else {
++            panic!("copied shulker container must be an item list");
++        };
++        assert_eq!(items.len(), 1);
++        let Tag::Compound(entry) = &items[0] else { panic!("container item") };
++        let field = |name: &str| entry.get(&name.encode_utf16().collect::<Vec<u16>>());
++        assert!(matches!(field("id"), Some(Tag::String(id)) if String::from_utf16(id).unwrap() == "minecraft:diamond_sword"));
++        assert!(matches!(field("components"), Some(Tag::Compound(_))), "nested item components must survive the copy");
++        let shulker_stack = world.dropped_items.values().find(|drop| drop.stack.item == Some(item_id_of("shulker_box").unwrap() as u32)).unwrap().stack.clone();
++        assert_eq!(crate::inventory::component_patch(&shulker_stack), contents);
++        let wire = encode_item_entity_stack(43, &shulker_stack);
++        let mut offset = 0;
++        assert_eq!(crate::protocol::read_varint(&wire, &mut offset), 43);
++        offset += 1;
++        assert_eq!(crate::protocol::read_varint(&wire, &mut offset), 7);
++        let decoded = component_core::read_stack(&wire, &mut offset, crate::items::item_registry().len() as u32).unwrap();
++        assert_eq!(decoded.patch, contents);
++
++        let hive = (7, 70, 7);
++        world.set_block_with_props(hive, block_registry().id_of("beehive").unwrap() as u32, &[("honey_level", "4")]);
++        interaction.silk_touch = true;
++        let effects = interaction.destroy_block(&mut world, hive);
++        let state = effects.iter().find_map(|effect| match effect {
++            Effect::SpawnItem { item: "beehive", components, .. } => Some(components.clone()),
++            _ => None,
++        }).expect("silk-touched beehive");
++        let Some(Value::Component(Tag::Compound(state))) = state.added_value(component_core::component_ids::BLOCK_STATE) else {
++            panic!("copied block state");
++        };
++        let Some(Tag::Compound(properties)) = state.get(&"Properties".encode_utf16().collect::<Vec<u16>>()) else { panic!("state properties") };
++        assert!(matches!(properties.get(&"honey_level".encode_utf16().collect::<Vec<u16>>()),
++            Some(Tag::String(value)) if String::from_utf16(value).unwrap() == "4"));
++    }
++
++    #[test]
++    fn production_loot_component_drops_survive_world_save_and_cold_reopen() {
++        use component_core::component_ids::CUSTOM_NAME;
++        use component_core::{Tag, Value};
++        let dir=std::env::temp_dir().join(format!("re_minecraft_loot_drop_save_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
++        let mut world=BlockWorld::with_storage(4248,&dir);
++        world.get_or_generate(0,0);
++        let pos=(5,70,5);
++        world.set_block(pos,block_registry().id_of("chest").unwrap() as u32);
++        let mut chest_data=crate::nbt::Compound::new();
++        chest_data.put_string("CustomName","Saved Relic");
++        let chunk=world.get_or_generate(0,0);
++        if let Some(be)=chunk.block_entities.iter_mut().find(|be|(be.x,be.y,be.z)==pos){
++            be.id="minecraft:chest".into();
++            be.data=chest_data;
++        }else{
++            chunk.block_entities.push(crate::feature_placement::BlockEntity{
++                x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:chest_data,
++            });
++        }
++        let mut interaction=PlayerInteraction::new();
++        interaction.held_override=Some("wooden_pickaxe");
++        interaction.destroy_block(&mut world,pos);
++        let chest=world.dropped_items.values().find(|drop|drop.stack.item==Some(item_id_of("chest").unwrap() as u32)).cloned().expect("real chest loot drop");
++        assert_eq!(chest.stack.count,1);
++        assert_eq!(crate::inventory::component_patch(&chest.stack).added_value(CUSTOM_NAME),
++            Some(&Value::Component(Tag::literal("Saved Relic"))));
++        let chest_id=chest.entity_id;
++        let chest_patch=crate::inventory::component_patch(&chest.stack);
++        let chest_pos=chest.pos;
++        let mut chest=chest;
++        chest.age=37;chest.pickup_delay=9;chest.vx=-0.125;chest.vy=0.25;chest.vz=0.5;chest.on_ground=true;
++        chest.tick_count=88;chest.sync_ticks=20;chest.last_sent_y=-10.0;chest.moved_this_tick=true;
++        world.dropped_items.insert(chest_id,chest);
++
++        let diamond=item_id_of("diamond").unwrap() as u32;
++        let mut extended=crate::inventory::DroppedItem::new(900,(10.5,64.0,11.5),diamond,2);
++        extended.extended_lifetime=true;extended.age=5999;extended.pickup_delay=crate::inventory::INFINITE_PICKUP_DELAY_TICKS;
++        world.dropped_items.insert(900,extended);
++        let mut unlimited=crate::inventory::DroppedItem::new(901,(12.5,65.0,13.5),diamond,3);
++        unlimited.unlimited_lifetime=true;
++        world.dropped_items.insert(901,unlimited);
++        world.save_world().unwrap();
++        assert!(dir.join("dropped_items.dat").is_file());
++        drop(world);
++
++        let world=BlockWorld::with_storage(4248,&dir);
++        assert!(world.component_storage_error.is_none());
++        assert_eq!(world.dropped_items.len(),3);
++        let restored=world.dropped_items.values().find(|drop|drop.stack.item==Some(item_id_of("chest").unwrap() as u32)).unwrap();
++        assert_eq!(restored.stack.count,1);
++        assert_eq!(crate::inventory::component_patch(&restored.stack),chest_patch);
++        assert_eq!(restored.pos,chest_pos);
++        assert_eq!((restored.vx,restored.vy,restored.vz),(-0.125,0.25,0.5));
++        assert_eq!((restored.age,restored.pickup_delay,restored.on_ground),(37,9,true));
++        assert_eq!((restored.tick_count,restored.sync_ticks,restored.moved_this_tick),(0,0,false));
++        assert_eq!(restored.last_sent_y,restored.pos.1);
++        let restored=world.dropped_items.values().find(|drop|drop.stack.item==Some(diamond)&&drop.extended_lifetime).unwrap();
++        assert_eq!(restored.age,5999);
++        assert_eq!(restored.pickup_delay,crate::inventory::INFINITE_PICKUP_DELAY_TICKS);
++        let restored=world.dropped_items.values().find(|drop|drop.stack.item==Some(diamond)&&drop.unlimited_lifetime).unwrap();
++        assert_eq!(restored.stack.count,3);
++        assert_eq!((restored.pos.0,restored.pos.1,restored.pos.2),(12.5,65.0,13.5));
++        let _=std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn loot_component_sources_include_native_empty_defaults_and_decorated_pot_item() {
++        use component_core::Tag;
++        use component_core::component_ids::{BANNER_PATTERNS, BEES, CONTAINER, CONTAINER_LOOT, POT_DECORATIONS};
++        let mut world = BlockWorld::new(42);
++        world.get_or_generate(0, 0);
++        fn add(world: &mut BlockWorld, id: &str, data: crate::nbt::Compound, y: i32) -> Pos {
++            let pos = (8, y, 8);
++            world.get_or_generate(0, 0).block_entities.push(crate::feature_placement::BlockEntity {
++                x: pos.0, y: pos.1, z: pos.2, id: id.into(), data,
++            });
++            pos
++        }
++        let pot = add(&mut world, "minecraft:decorated_pot", crate::nbt::Compound::new(), 70);
++        let pot_components = world.loot_block_entity_components(pot).unwrap().unwrap();
++        assert_eq!(pot_components.values[&CONTAINER], Tag::List(10, Vec::new()));
++        assert_eq!(pot_components.values[&POT_DECORATIONS], Tag::List(8, Vec::new()));
++
++        let mut item = crate::nbt::Compound::new();
++        item.put_string("id", "minecraft:diamond");
++        item.put_int("count", 2);
++        let mut pot_data = crate::nbt::Compound::new();
++        pot_data.put_compound("item", item);
++        pot_data.put_string("LootTable", "minecraft:chests/simple_dungeon");
++        let pot = add(&mut world, "minecraft:decorated_pot", pot_data, 71);
++        let pot_components = world.loot_block_entity_components(pot).unwrap().unwrap();
++        let Tag::List(10, items) = &pot_components.values[&CONTAINER] else { panic!("pot container") };
++        assert_eq!(items.len(), 1);
++        assert!(matches!(&items[0], Tag::Compound(fields) if matches!(fields.get(&"count".encode_utf16().collect::<Vec<_>>()), Some(Tag::Int(2)))));
++        let Tag::Compound(loot) = &pot_components.values[&CONTAINER_LOOT] else { panic!("pot loot") };
++        assert!(matches!(loot.get(&"seed".encode_utf16().collect::<Vec<_>>()), Some(Tag::Long(0))));
++
++        let shulker = add(&mut world, "minecraft:shulker_box", crate::nbt::Compound::new(), 72);
++        assert_eq!(world.loot_block_entity_components(shulker).unwrap().unwrap().values[&CONTAINER],
++            Tag::List(10, Vec::new()));
++        let banner = add(&mut world, "minecraft:white_banner", crate::nbt::Compound::new(), 73);
++        assert_eq!(world.loot_block_entity_components(banner).unwrap().unwrap().values[&BANNER_PATTERNS],
++            Tag::List(10, Vec::new()));
++        let hive = add(&mut world, "minecraft:beehive", crate::nbt::Compound::new(), 74);
++        assert_eq!(world.loot_block_entity_components(hive).unwrap().unwrap().values[&BEES],
++            Tag::List(10, Vec::new()));
++    }
++
+     #[test]
+     fn block_drops_uses_pinned_native_loot_tables(){
+         // Silk-touch alternatives come straight from the pinned JSON.
+-        assert_eq!(block_drops("stone", true, true), Some(vec![BlockDrop { item: "stone", count: 1 }]));
+-        assert_eq!(block_drops("stone", false, true), Some(vec![BlockDrop { item: "cobblestone", count: 1 }]));
+-        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+-        assert_eq!(block_drops("deepslate", true, true), Some(vec![BlockDrop { item: "deepslate", count: 1 }]));
+-        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
++        assert_eq!(block_drops("stone", true, true), Some(vec![BlockDrop { item: "stone", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("stone", false, true), Some(vec![BlockDrop { item: "cobblestone", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("deepslate", true, true), Some(vec![BlockDrop { item: "deepslate", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1, ..Default::default() }]));
+         // Tool-gated / noLootTable / uncovered blocks still drop nothing.
+         assert_eq!(block_drops("stone", false, false), None);
+         assert_eq!(block_drops("bedrock", false, true), None);
+@@ -11096,7 +11388,7 @@ mod tests {
+         let mut rng = crate::core::LegacyRandom::new(42);
+         assert_eq!(
+             block_drops_with_random("redstone_ore", lit, true, 0, true, true, Some("diamond_pickaxe"), &mut rng),
+-            Some(vec![BlockDrop { item: "redstone_ore", count: 1 }])
++            Some(vec![BlockDrop { item: "redstone_ore", count: 1, ..Default::default() }])
+         );
+         let drops = block_drops_with_random(
+             "redstone_ore", lit, false, 0, true, true, Some("diamond_pickaxe"), &mut rng,
+@@ -16354,10 +16646,10 @@ mod tests {
+ 
+     #[test]
+     fn loot_verified_subset() {
+-        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+-        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1 }]));
+-        assert_eq!(block_drops("sand", false, true), Some(vec![BlockDrop { item: "sand", count: 1 }]));
+-        assert_eq!(block_drops("oak_log", false, true), Some(vec![BlockDrop { item: "oak_log", count: 1 }]));
++        assert_eq!(block_drops("dirt", false, true), Some(vec![BlockDrop { item: "dirt", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("grass_block", false, true), Some(vec![BlockDrop { item: "dirt", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("sand", false, true), Some(vec![BlockDrop { item: "sand", count: 1, ..Default::default() }]));
++        assert_eq!(block_drops("oak_log", false, true), Some(vec![BlockDrop { item: "oak_log", count: 1, ..Default::default() }]));
+         // stone: bare hand cannot
+ // harvest (no drop); with the tool it drops
+         // cobblestone unless silk
+@@ -17036,7 +17328,7 @@ mod e66_tests {
+         for slot in 0..SLOT_COUNT{inv.set_slot(slot,crate::inventory::Stack::of(1,64));}
+         inv.set_slot(0,stack.with_count(61));
+         let mut dropped=DroppedItem::from_stack(700,(8.0,62.0,8.0),stack.clone());dropped.pickup_delay=0;world.dropped_items.insert(700,dropped);
+-        let outcome=world.tick_pickup();assert_eq!(outcome.taken,vec![(700,key,3)]);
++        let outcome=world.tick_pickup();assert_eq!(outcome.taken,vec![(700,key,10)]);
+         assert_eq!(world.inventories[&key].slot(0),stack.with_count(64));
+         assert_eq!(world.dropped_items[&700].stack,stack.with_count(7));assert_eq!(outcome.updated[0].stack,stack.with_count(7));
+         let wire=encode_item_entity_stack(700,&world.dropped_items[&700].stack);
+@@ -18040,7 +18332,7 @@ mod e71_tests {
+             ("white_wall_banner", "white_banner"),
+         ] {
+             let drops = block_drops(wall, false, true).unwrap();
+-            assert!(drops.contains(&BlockDrop { item, count: 1 }), "{wall}: {drops:?}");
++            assert!(drops.contains(&BlockDrop { item, count: 1, ..Default::default() }), "{wall}: {drops:?}");
+         }
+     }
+ 
+diff --git a/rust_server/src/connection.rs b/rust_server/src/connection.rs
+index 0077ab598..b893bd4ab 100644
+--- a/rust_server/src/connection.rs
++++ b/rust_server/src/connection.rs
+@@ -6338,7 +6338,7 @@ async fn send_effects(
+ ) {
+     use crate::block_interaction::{
+         encode_block_changed_ack, encode_block_destruction, encode_block_update,
+-        encode_item_entity_add, encode_item_entity_data, item_entity_type_id, item_id_of, Effect,
++        encode_item_entity_add, item_entity_type_id, item_id_of, Effect,
+         CB_ADD_ENTITY, CB_BLOCK_CHANGED_ACK, CB_BLOCK_DESTRUCTION, CB_BLOCK_UPDATE,
+         CB_SET_ENTITY_DATA,
+     };
+@@ -6365,11 +6365,12 @@ async fn send_effects(
+                     Some(player_key),
+                 );
+             }
+-            Effect::SpawnItem { entity_id, pos, item, count } => {
++            Effect::SpawnItem { entity_id, pos, item, count, components } => {
+                 let Some(item_id) = item_id_of(item) else { continue };
+                 // 掉落实体：item 的 tracking range（10 区块 = 160 格）。
+                 let add = encode_item_entity_add(*entity_id, pos.0, pos.1, pos.2);
+-                let data = encode_item_entity_data(*entity_id, item_id as u32, *count);
++                let stack = crate::inventory::Stack::with_patch(item_id as u32, *count, components.clone());
++                let data = crate::block_interaction::encode_item_entity_stack(*entity_id, &stack);
+                 let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                 let range = entity_range(item_entity_type_id());
+                 world.broadcast_entity(CB_ADD_ENTITY, add, *pos, range);
+diff --git a/rust_server/src/inventory.rs b/rust_server/src/inventory.rs
+index cfb099625..a827ae846 100644
+--- a/rust_server/src/inventory.rs
++++ b/rust_server/src/inventory.rs
+@@ -261,6 +261,7 @@ pub(crate) fn modeled_component(id:u32)->bool{
+     // INTANGIBLE_PROJECTILE was added with its codec (R04.4.1 E307).
+     // `server_admission_covers_every_owned_codec` pins the two lists together.
+     matches!(id,CUSTOM_DATA|MAX_STACK_SIZE|MAX_DAMAGE|DAMAGE|UNBREAKABLE|CUSTOM_NAME|ITEM_NAME|LORE|RARITY|ENCHANTMENTS|REPAIR_COST|STORED_ENCHANTMENTS|POTION_CONTENTS|DYED_COLOR|TRIM|FIREWORK_EXPLOSION|INTANGIBLE_PROJECTILE|FOOD|CONSUMABLE)
++        || component_core::persistent::raw_component(id)
+ }
+ 
+ /// Ids the shared persistent codec can encode, i.e. the contract
+@@ -272,7 +273,8 @@ pub(crate) fn owned_codec_ids() -> Vec<u32> {
+         CUSTOM_DATA, MAX_STACK_SIZE, MAX_DAMAGE, DAMAGE, UNBREAKABLE, CUSTOM_NAME,
+         ITEM_NAME, LORE, RARITY, ENCHANTMENTS, REPAIR_COST, STORED_ENCHANTMENTS,
+         POTION_CONTENTS, DYED_COLOR, TRIM, FIREWORK_EXPLOSION, INTANGIBLE_PROJECTILE,
+-        FOOD, CONSUMABLE,
++        FOOD, CONSUMABLE, BLOCK_ENTITY_DATA, PROFILE, NOTE_BLOCK_SOUND, BANNER_PATTERNS,
++        POT_DECORATIONS, CONTAINER, BLOCK_STATE, BEES, LOCK, CONTAINER_LOOT,
+     ]
+ }
+ pub fn components_to_nbt(stack:&Stack,context:&impl component_core::value_hash::RegistryNames)->Result<Option<crate::nbt::Compound>,String>{
+@@ -785,6 +787,193 @@ impl DroppedItem {
+             moved_this_tick: false,
+         }
+     }
++
++    fn persisted(&self) -> Result<PersistedDroppedItem, String> {
++        let age = if self.unlimited_lifetime {
++            INFINITE_LIFETIME_AGE
++        } else if self.extended_lifetime {
++            EXTENDED_LIFETIME_AGE.checked_add(
++                i32::try_from(self.age).map_err(|_| "dropped item age exceeds native short")?,
++            ).ok_or("dropped item age exceeds native short")?
++        } else {
++            i32::try_from(self.age).map_err(|_| "dropped item age exceeds native short")?
++        };
++        if !(i16::MIN as i32..=i16::MAX as i32).contains(&age) {
++            return Err("dropped item age exceeds native short".into());
++        }
++        if self.pickup_delay > INFINITE_PICKUP_DELAY_TICKS {
++            return Err("dropped item pickup delay exceeds native sentinel".into());
++        }
++        if self.pos.0.is_finite() && self.pos.1.is_finite() && self.pos.2.is_finite()
++            && self.vx.is_finite() && self.vy.is_finite() && self.vz.is_finite()
++        {
++            Ok(PersistedDroppedItem {
++                pos: self.pos,
++                motion: (self.vx, self.vy, self.vz),
++                age,
++                pickup_delay: self.pickup_delay,
++                on_ground: self.on_ground,
++                stack: self.stack.clone(),
++            })
++        } else {
++            Err("dropped item has non-finite position or motion".into())
++        }
++    }
++
++    pub fn to_nbt_with_context(
++        &self,
++        context: &impl component_core::value_hash::RegistryNames,
++    ) -> Result<crate::nbt::Compound, String> {
++        self.persisted()?.to_nbt(context)
++    }
++
++    pub fn from_nbt_with_context(
++        entity_id: u32,
++        tag: &crate::nbt::Compound,
++        context: &impl component_core::persistent::RegistryIds,
++    ) -> Result<Self, String> {
++        PersistedDroppedItem::from_nbt(tag, context).map(|saved| saved.into_runtime(entity_id))
++    }
++}
++
++const INFINITE_LIFETIME_AGE: i32 = -32768;
++const EXTENDED_LIFETIME_AGE: i32 = -6000;
++
++#[derive(Debug, Clone, PartialEq)]
++pub struct PersistedDroppedItem {
++    pub pos: (f64, f64, f64),
++    pub motion: (f64, f64, f64),
++    pub age: i32,
++    pub pickup_delay: u32,
++    pub on_ground: bool,
++    pub stack: Stack,
++}
++
++impl PersistedDroppedItem {
++    fn to_nbt(
++        &self,
++        context: &impl component_core::value_hash::RegistryNames,
++    ) -> Result<crate::nbt::Compound, String> {
++        use crate::nbt::{Compound, Tag};
++        if self.stack.is_empty() || self.stack.count == 0 {
++            return Err("cannot persist an empty dropped stack".into());
++        }
++        validate_persistent_stack(&self.stack)?;
++        let item = self.stack.item.ok_or("dropped stack has no item")? as usize;
++        let name = crate::items::item_registry().name_of(item)
++            .ok_or_else(|| format!("unknown dropped item id {item}"))?;
++        let mut item_tag = Compound::new();
++        item_tag.put_string("id", &format!("minecraft:{name}"));
++        item_tag.put_int("count", self.stack.count as i32);
++        if let Some(components) = components_to_nbt(&self.stack, context)? {
++            item_tag.put_compound("components", components);
++        }
++        let mut tag = Compound::new();
++        tag.put_string("id", "minecraft:item");
++        tag.put_short("Health", 5);
++        tag.put_short("Age", self.age as i16);
++        tag.put_short("PickupDelay", self.pickup_delay as i16);
++        tag.put_bool("OnGround", self.on_ground);
++        tag.put_list("Pos", vec![
++            Tag::Double(self.pos.0), Tag::Double(self.pos.1), Tag::Double(self.pos.2),
++        ]);
++        tag.put_list("Motion", vec![
++            Tag::Double(self.motion.0), Tag::Double(self.motion.1), Tag::Double(self.motion.2),
++        ]);
++        tag.put_compound("Item", item_tag);
++        Ok(tag)
++    }
++
++    pub fn from_nbt(
++        tag: &crate::nbt::Compound,
++        context: &impl component_core::persistent::RegistryIds,
++    ) -> Result<Self, String> {
++        use crate::nbt::Tag;
++        if tag.get_string("id") != Some("minecraft:item") {
++            return Err("dropped entity id must be minecraft:item".into());
++        }
++        let position = tag.get_list("Pos").ok_or("dropped entity is missing Pos")?;
++        if position.len() != 3 {
++            return Err("dropped entity Pos must have three coordinates".into());
++        }
++        let coordinate = |index: usize| match position[index] {
++            Tag::Double(value) if value.is_finite() => Some(value),
++            _ => None,
++        };
++        let pos = (coordinate(0), coordinate(1), coordinate(2));
++        let pos = match pos {
++            (Some(x), Some(y), Some(z)) => (x, y, z),
++            _ => return Err("dropped entity Pos must contain finite doubles".into()),
++        };
++        let mut motion = (0.0, 0.0, 0.0);
++        if let Some(values) = tag.get_list("Motion") {
++            if values.len() != 3 {
++                return Err("dropped entity Motion must have three coordinates".into());
++            }
++            let coordinate = |index: usize| match values[index] {
++                Tag::Double(value) if value.is_finite() => Some(value),
++                _ => None,
++            };
++            motion = match (coordinate(0), coordinate(1), coordinate(2)) {
++                (Some(x), Some(y), Some(z)) => (x, y, z),
++                _ => return Err("dropped entity Motion must contain finite doubles".into()),
++            };
++        }
++        let item = tag.get_compound("Item").ok_or("dropped entity is missing Item")?;
++        let name = item.get_string("id").ok_or("dropped entity Item is missing id")?;
++        let item_id = crate::items::item_registry().id_of_persisted(name)
++            .ok_or_else(|| format!("unknown dropped item {name}"))?;
++        let count = item.get_int("count").unwrap_or(1);
++        if count <= 0 || count > 99 {
++            return Err(format!("invalid dropped item count {count}"));
++        }
++        let mut stack = Stack::of(item_id as u32, count as u32);
++        if let Some(components) = item.get_compound("components") {
++            apply_components_nbt(&mut stack, components, context)?;
++        }
++        validate_persistent_stack(&stack)?;
++        let pickup_delay = tag.get_short("PickupDelay").unwrap_or(0);
++        if pickup_delay < 0 {
++            return Err(format!("invalid dropped entity PickupDelay {pickup_delay}"));
++        }
++        Ok(Self {
++            pos,
++            motion,
++            age: i32::from(tag.get_short("Age").unwrap_or(0)),
++            pickup_delay: pickup_delay as u32,
++            on_ground: tag.get_bool("OnGround").unwrap_or(false),
++            stack,
++        })
++    }
++
++    pub fn into_runtime(self, entity_id: u32) -> DroppedItem {
++        let unlimited_lifetime = self.age == INFINITE_LIFETIME_AGE;
++        let extended_lifetime = !unlimited_lifetime && (EXTENDED_LIFETIME_AGE..0).contains(&self.age);
++        let age = if unlimited_lifetime {
++            0
++        } else if extended_lifetime {
++            (self.age - EXTENDED_LIFETIME_AGE) as u32
++        } else {
++            self.age.max(0) as u32
++        };
++        DroppedItem {
++            entity_id,
++            pos: self.pos,
++            age,
++            pickup_delay: self.pickup_delay,
++            stack: self.stack,
++            vx: self.motion.0,
++            vy: self.motion.1,
++            vz: self.motion.2,
++            on_ground: self.on_ground,
++            last_sent_y: self.pos.1,
++            sync_ticks: 0,
++            unlimited_lifetime,
++            extended_lifetime,
++            tick_count: 0,
++            moved_this_tick: false,
++        }
++    }
+ }
+ 
+ /// What one pickup pass changed.
+@@ -808,6 +997,66 @@ pub const PICKUP_RADIUS_SQR: f64 = 1.0;
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn dropped_item_native_age_sentinels_and_components_round_trip() {
++        use component_core::component_ids::{BANNER_PATTERNS, CONTAINER};
++        use component_core::{Patch, Tag, Value};
++        let context = component_core::registry_context::RegistryContext::default();
++        let mut patch = Patch::default();
++        patch.set(BANNER_PATTERNS, Value::Component(Tag::List(0, Vec::new())));
++        patch.set(CONTAINER, Value::Component(Tag::List(0, Vec::new())));
++        let item = crate::items::item_registry().id_of("white_banner").unwrap() as u32;
++
++        let mut normal = DroppedItem::from_stack(1, (1.5, 70.25, -2.75), Stack::with_patch(item, 2, patch));
++        normal.age = 123;
++        normal.pickup_delay = 7;
++        normal.vx = -0.125;
++        normal.vy = 0.03125;
++        normal.vz = 0.5;
++        normal.on_ground = true;
++        normal.tick_count = 99;
++        normal.last_sent_y = -100.0;
++        normal.sync_ticks = 20;
++        normal.moved_this_tick = true;
++        let tag = normal.to_nbt_with_context(&context).unwrap();
++        assert_eq!(tag.get_short("Age"), Some(123));
++        assert_eq!(tag.get_short("PickupDelay"), Some(7));
++        let restored = DroppedItem::from_nbt_with_context(80, &tag, &context).unwrap();
++        assert_eq!(restored.entity_id, 80);
++        assert_eq!(restored.stack, normal.stack);
++        assert_eq!((restored.pos, restored.vx, restored.vy, restored.vz, restored.on_ground),
++            ((1.5, 70.25, -2.75), -0.125, 0.03125, 0.5, true));
++        assert_eq!((restored.age, restored.pickup_delay), (123, 7));
++        assert_eq!((restored.tick_count, restored.sync_ticks, restored.moved_this_tick), (0, 0, false));
++        assert_eq!(restored.last_sent_y, restored.pos.1);
++
++        let mut lists = crate::nbt::Compound::new();
++        lists.put("compounds", crate::nbt::Tag::List(Vec::new()));
++        lists.put("strings", crate::nbt::Tag::List(Vec::new()));
++        let bytes = crate::nbt::to_bytes_checked(&lists, "").unwrap();
++        let (_, decoded) = crate::nbt::from_bytes_utf16(&bytes).unwrap();
++        assert_eq!(decoded, lists, "native empty lists canonicalize to element type zero");
++
++        let mut extended = DroppedItem::new(2, (0.0, 64.0, 0.0), item, 1);
++        extended.extended_lifetime = true;
++        extended.age = 5999;
++        let tag = extended.to_nbt_with_context(&context).unwrap();
++        assert_eq!(tag.get_short("Age"), Some(-1));
++        let restored = DroppedItem::from_nbt_with_context(81, &tag, &context).unwrap();
++        assert!(restored.extended_lifetime && !restored.unlimited_lifetime);
++        assert_eq!(restored.age, 5999);
++
++        let mut unlimited = DroppedItem::new(3, (0.0, 64.0, 0.0), item, 1);
++        unlimited.unlimited_lifetime = true;
++        unlimited.pickup_delay = INFINITE_PICKUP_DELAY_TICKS;
++        let tag = unlimited.to_nbt_with_context(&context).unwrap();
++        assert_eq!(tag.get_short("Age"), Some(-32768));
++        assert_eq!(tag.get_short("PickupDelay"), Some(32767));
++        let restored = DroppedItem::from_nbt_with_context(82, &tag, &context).unwrap();
++        assert!(restored.unlimited_lifetime && !restored.extended_lifetime);
++        assert_eq!(restored.pickup_delay, INFINITE_PICKUP_DELAY_TICKS);
++    }
++
+     /// R04.4.1: the server's runtime admission list must cover **every** id the shared
+     /// persistent codec can encode.
+     ///
+diff --git a/rust_server/src/loot_tables.rs b/rust_server/src/loot_tables.rs
+index 3b5f076a1..128f5e336 100644
+--- a/rust_server/src/loot_tables.rs
++++ b/rust_server/src/loot_tables.rs
+@@ -127,6 +127,7 @@ pub struct LootContext {
+     pub block_properties: Vec<(&'static str, &'static str)>,
+     pub above: Option<BlockProbe>,
+     pub below: Option<BlockProbe>,
++    pub block_entity: Option<BlockEntityComponents>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -555,10 +556,16 @@ impl<'de> Deserialize<'de> for Function {
+     }
+ }
+ 
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, Default)]
++pub struct BlockEntityComponents {
++    pub values: std::collections::BTreeMap<u32, component_core::Tag>,
++}
++
++#[derive(Debug, Clone, Default)]
+ struct RawItem {
+     name: String,
+     count: i32,
++    components: component_core::Patch,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -575,7 +582,7 @@ impl PendingItem {
+     }
+ 
+     fn apply(self, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> RawItem {
+-        let mut item = RawItem { name: self.name, count: 1 };
++        let mut item = RawItem { name: self.name, count: 1, components: Default::default() };
+         Function::apply_all(&self.functions, std::slice::from_mut(&mut item), ctx, rng, state);
+         item
+     }
+@@ -585,47 +592,86 @@ impl Function {
+     fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
+         for function in functions {
+             for item in items.iter_mut() {
+-                item.count = function.apply(item.count, ctx, rng, state);
++                function.apply_to(item, ctx, rng, state);
+             }
+         }
+     }
+ 
+-    fn apply(&self, count: i32, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> i32 {
++    fn apply_to(&self, item: &mut RawItem, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
+         if let Function::Array(functions) = self {
+-            let mut item = RawItem { name: String::new(), count };
+-            Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
+-            return item.count;
++            Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state);
++            return;
+         }
+-        let Function::Typed(TypedFunction { kind, condition, count: provider, functions, enchantment,
+-            formula, parameters, limit, add, source, include, exclude, block, properties, extra }) = self else {
++        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, extra, .. }) = self else {
+             unreachable!()
+         };
+         if !extra.is_empty() {
+             state.unsupported();
+-            return count;
++            return;
+         }
+         if let Some(condition) = condition {
+             let (matched, supported) = condition.matches(ctx, rng, state);
+-            if !supported || !matched { return count; }
++            if !supported || !matched { return; }
+         }
+         match kind.rsplit(':').next().unwrap_or(kind) {
+             "copy_components" => {
+                 if source.as_deref() != Some("block_entity") || (!include.is_empty() && !exclude.is_empty()) {
+                     state.unsupported();
++                    return;
++                }
++                let Some(components) = ctx.block_entity.as_ref() else { return };
++                let selected = |name: &str| {
++                    let id = component_core::component_ids::COMPONENT_PATHS.iter().position(|path| *path == bare_name(name)).map(|id| id as u32);
++                    let selected = if !include.is_empty() { include.iter().any(|value| value == name) } else { !exclude.iter().any(|value| value == name) };
++                    selected.then_some(id).flatten()
++                };
++                let ids: Vec<u32> = if !include.is_empty() {
++                    include.iter().filter_map(|name| selected(name)).collect()
++                } else {
++                    components.values.keys().copied().filter(|id| exclude.iter().all(|name| {
++                        component_core::component_ids::COMPONENT_PATHS.get(*id as usize).copied() != Some(bare_name(name))
++                    })).collect()
++                };
++                for id in ids {
++                    if let Some(value) = components.values.get(&id) {
++                        item.components.set(id, component_core::Value::Component(value.clone()));
++                    }
+                 }
+-                count
+             }
+             "copy_state" => {
+-                if block.is_none() || properties.is_empty() {
++                let Some(block) = block else { state.unsupported(); return };
++                if properties.is_empty() || bare_name(block) != ctx.block_name.unwrap_or("") {
+                     state.unsupported();
++                    return;
+                 }
+-                count
+-            }
+-            "sequence" => {
+-                let mut item = RawItem { name: String::new(), count };
+-                Self::apply_all(functions, std::slice::from_mut(&mut item), ctx, rng, state);
+-                item.count
++                let mut values = crate::nbt::Compound::new();
++                for property in properties {
++                    let Some((_, value)) = ctx.block_properties.iter().find(|(name, _)| name == property) else {
++                        state.unsupported();
++                        return;
++                    };
++                    values.put_string(property, value);
++                }
++                let mut state_tag = crate::nbt::Compound::new();
++                state_tag.put_compound("Properties", values);
++                item.components.set(component_core::component_ids::BLOCK_STATE,
++                    component_core::Value::Component(crate::nbt::Tag::Compound(state_tag).to_shared().expect("bounded block state component")));
+             }
++            "sequence" => Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state),
++            _ => item.count = self.apply_count(item.count, ctx, rng, state),
++        }
++    }
++
++    fn apply_count(&self, count: i32, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> i32 {
++        let Function::Typed(TypedFunction { kind, count: provider, functions, enchantment,
++            formula, parameters, limit, add, extra, .. }) = self else {
++            unreachable!()
++        };
++        if !extra.is_empty() {
++            state.unsupported();
++            return count;
++        }
++        match kind.rsplit(':').next().unwrap_or(kind) {
+             "set_count" => {
+                 let Some(provider) = provider else { state.unsupported(); return count; };
+                 let Some(value) = provider.get(rng, state) else { return count; };
+@@ -847,6 +893,7 @@ fn block_table_type() -> String {
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct LootEvaluation {
+     pub drops: Vec<(String, u32)>,
++    pub component_patches: Vec<component_core::Patch>,
+     /// False when a table used a structure outside the evaluator's supported
+     /// subset. Callers must not treat those drops as a complete native result.
+     pub complete: bool,
+@@ -883,11 +930,16 @@ pub fn evaluate_with_random_status(json: &str, ctx: &LootContext, rng: &mut (imp
+     }
+     if let Some(modifier) = &table.modifier {
+         for item in &mut items {
+-            item.count = modifier.apply(item.count, ctx, rng, &mut state);
++            modifier.apply_to(item, ctx, rng, &mut state);
+         }
+     }
+-    let drops = items.into_iter().map(|item| (item.name, item.count.max(0) as u32)).collect();
+-    LootEvaluation { drops, complete: state.complete }
++    let mut drops = Vec::with_capacity(items.len());
++    let mut component_patches = Vec::with_capacity(items.len());
++    for item in items {
++        drops.push((item.name, item.count.max(0) as u32));
++        component_patches.push(item.components);
++    }
++    LootEvaluation { drops, component_patches, complete: state.complete }
+ }
+ 
+ pub fn table_random_sequence(json: &str) -> Option<String> {
+@@ -1004,7 +1056,12 @@ mod tests {
+         for (name, _) in crate::loot_tables_data::BLOCK_LOOT_JSON {
+             let Some(json) = crate::loot_tables_data::table_for(name) else { continue };
+             for ctx in &contexts {
+-                let result = evaluate_with_random_status(json, ctx, &mut crate::core::LegacyRandom::new(ctx.seed));
++                let state_id = crate::worldgen::block_id(name)
++                    .map(|id| crate::state_props::state_id_or_default(id, &[]));
++                let properties = state_id.and_then(crate::state_props::state_values)
++                    .map(|(_, values)| values).unwrap_or_default();
++                let ctx = LootContext { block_name: Some(name), block_properties: properties, ..ctx.clone() };
++                let result = evaluate_with_random_status(json, &ctx, &mut crate::core::LegacyRandom::new(ctx.seed));
+                 if !result.complete {
+                     unsupported.push(format!("{name} (silk={}, fortune={})", ctx.silk_touch, ctx.fortune));
+                 }
+@@ -1283,6 +1340,15 @@ mod tests {
+         assert_eq!(rng.float_calls, 2);
+     }
+ 
++    #[test]
++    fn numeric_modifier_condition_consumes_randomness_once() {
++        let json = table(r#"{"type":"minecraft:item","name":"minecraft:stone","modifier":{"type":"minecraft:set_count","count":4,"condition":{"type":"minecraft:survives_explosion"}}}"#);
++        let mut rng = ScriptedRandom { floats: VecDeque::from([0.1, 0.9]), ..Default::default() };
++        let ctx = LootContext { explosion_radius: Some(2.0), ..Default::default() };
++        assert_eq!(evaluate_with_random(&json, &ctx, &mut rng), vec![("stone".to_string(), 4)]);
++        assert_eq!(rng.float_calls, 1);
++    }
++
+     #[test]
+     fn binomial_bonus_adds_one_success_per_fortune_round() {
+         let json = table(r#"{"type":"minecraft:item","name":"minecraft:beetroot","modifier":{"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune","formula":"minecraft:binomial_with_bonus_count","parameters":{"extra":3,"probability":0.5}}}"#);
+diff --git a/rust_server/src/nbt/mod.rs b/rust_server/src/nbt/mod.rs
+index 1ebc774ed..df83fb412 100644
+--- a/rust_server/src/nbt/mod.rs
++++ b/rust_server/src/nbt/mod.rs
+@@ -334,6 +334,9 @@ fn read_tag(
+             if n as u64 > quota {
+                 return Err(NbtError::QuotaExceeded);
+             }
++            if elem > TAG_LONG_ARRAY {
++                return Err(NbtError::BadType(elem));
++            }
+             let mut items = Vec::with_capacity(n.min(4096));
+             for _ in 0..n {
+                 let tag=read_tag(buf, off, elem, depth + 1, used, quota)?;
+diff --git a/rust_server/src/storage.rs b/rust_server/src/storage.rs
+index 772ececbb..3650332d2 100644
+--- a/rust_server/src/storage.rs
++++ b/rust_server/src/storage.rs
+@@ -1931,8 +1931,61 @@ impl WorldStorage {
+         Ok(())
+     }
+ 
+-    /// Read the saved entities. A missing, malformed or foreign sidecar is
+-    /// treated as an empty entity list, matching the other world sidecars.
++    /// Persist item entities with native ItemEntity field names and ItemStack codecs.
++    pub fn save_dropped_items(&self, items: &[crate::inventory::DroppedItem]) -> Result<(), String> {
++        let mut entries = Vec::with_capacity(items.len());
++        for item in items {
++            entries.push(Tag::Compound(item.to_nbt_with_context(self.component_context.as_ref())?));
++        }
++        let mut root = Compound::new();
++        root.put_list("items", entries);
++        let raw = nbt::to_bytes_checked(&root, "")
++            .map_err(|error| format!("encode dropped item NBT: {error:?}"))?;
++        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
++        std::io::Write::write_all(&mut encoder, &raw).map_err(|error| error.to_string())?;
++        let gz = encoder.finish().map_err(|error| error.to_string())?;
++        install_component_file(
++            &self.root().join("dropped_items.dat"),
++            &gz,
++            Some(&self.root().join("dropped_items.dat_old")),
++        )
++    }
++
++    pub fn load_dropped_items_checked(
++        root: &Path,
++        context: &impl component_core::persistent::RegistryIds,
++    ) -> Result<Vec<crate::inventory::PersistedDroppedItem>, String> {
++        let path = root.join("dropped_items.dat");
++        let bytes = match std::fs::read(&path) {
++            Ok(bytes) => bytes,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
++            Err(error) => return Err(format!("read {}: {error}", path.display())),
++        };
++        if bytes.len() > 16 * 1024 * 1024 {
++            return Err(format!("dropped item sidecar is too large: {}", path.display()));
++        }
++        let mut decoder = std::io::Read::take(
++            flate2::read::GzDecoder::new(&bytes[..]),
++            64 * 1024 * 1024 + 1,
++        );
++        let mut raw = Vec::new();
++        std::io::Read::read_to_end(&mut decoder, &mut raw)
++            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
++        if raw.len() > 64 * 1024 * 1024 {
++            return Err(format!("dropped item NBT is too large: {}", path.display()));
++        }
++        let (_, root) = nbt::from_bytes_utf16(&raw)
++            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
++        let entries = root.get_list("items").ok_or("dropped item sidecar is missing items")?;
++        entries.iter().enumerate().map(|(index, entry)| {
++            let Tag::Compound(entry) = entry else {
++                return Err(format!("dropped item entry {index} must be a compound"));
++            };
++            crate::inventory::PersistedDroppedItem::from_nbt(entry, context)
++        }).collect()
++    }
++
++    /// Read the saved entities. A missing file means an empty entity list.
+     pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
+         let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {
+             return Vec::new();
+@@ -3277,11 +3330,9 @@ mod tests {
+     #[test]
+     fn e249_bad_player_never_becomes_new_or_overwrites_file(){
+         let dir=temp_dir("E249_player_reject");let mut storage=WorldStorage::open(&dir);let mut root=e249_player_root();
+-        // NOTE: this must name a component with NO owned codec.  `minecraft:food` was
+-        // used until FOOD (id 23) gained a codec in R04.4.1 E311.  `minecraft:bees`
+-        // (id 79) is in the official registry but has no owned codec, so it still
+-        // fails closed with Unsupported.
+-        let mut unknown=Compound::new();unknown.put_string("minecraft:bees","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
++        // CREATIVE_SLOT_LOCK (id 20) is registered but deliberately excluded from
++        // the owned persistent codec, so malformed content still fails closed.
++        let mut unknown=Compound::new();unknown.put_string("minecraft:creative_slot_lock","unsupported");let mut entry=Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);entry.put_compound("components",unknown);root.put_list("Inventory",vec![Tag::Compound(entry)]);
+         e249_write_player_file(&storage,"Unsupported",&root);let path=storage.player_path("Unsupported");let original=std::fs::read(&path).unwrap();
+         assert!(storage.load_player_checked("Unsupported").unwrap_err().contains("Unsupported"));assert!(storage.save_player("Unsupported",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),original);assert!(!path.with_extension("dat_old").exists());
+         std::fs::write(storage.player_path("Broken"),b"broken gzip").unwrap();assert!(storage.load_player_checked("Broken").is_err());assert!(storage.save_player("Broken",&StoredPlayer::default()).is_err());assert_eq!(std::fs::read(storage.player_path("Broken")).unwrap(),b"broken gzip");assert!(storage.load_player_checked("New").unwrap().is_none());

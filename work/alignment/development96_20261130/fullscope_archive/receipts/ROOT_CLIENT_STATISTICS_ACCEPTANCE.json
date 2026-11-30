@@ -1,0 +1,26 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "1f631ad71e225f60d55ecf22fe01bab728bce3bd",
+  "scope": "Generation-owned Native statistic deltas and actual request/loading, three lists, scrolling and item sorting",
+  "source_sha256": {
+    "rust_client/data/statistics_26_3.json": "081c0261b67dc1024210a1e056cce2586ebb60ebde184576c46d7d4436b36e62",
+    "rust_client/src/game.rs": "1f0d8fa70c89cfa3f46b0547dbf0abfbd6acf166d6decd41abbc1caaef36e920",
+    "rust_client/src/lib.rs": "9d22d9098d5f63652dd7176e61a3beda79fb06b3b791b934b631c9024011a51b",
+    "rust_client/src/renderer/hud.rs": "b6dc57e4285d2fe6e23b982774cf0718aa13024c6eac5656810c2aa877a444b6",
+    "rust_client/src/renderer/screens.rs": "5c44649c44a4e774e921e356c92d823354ea46577e1a384816580c14d4dcc696",
+    "rust_client/src/renderer/window.rs": "0689651c693418c776accfcf82017bc628c7890c35f1ab799fa1792a4f5584ca",
+    "rust_client/src/statistics.rs": "df6ee6fd68aa0ac620216f46820da55a77bd2d97e9dfcba3a6d67d13fcd6a818"
+  },
+  "receipt": "selection_outline_test_receipt.json",
+  "receipt_sha256": "af685ea32be669fa22c2ad5f982449c7d0ad499dba510ded5ea20843709710e9",
+  "basic_validation": "Combined client test executable:18 tests passed across7 final filters. Root independently checked each raw pass log/count/hash and renderer+Root source hashes.",
+  "compile_log": "Successful compile originally returned in tool console; no saved raw compile file. Initial failure summaries are not raw log evidence.",
+  "remaining_bounds": [
+    "Full Native visual layout, narration, row widgets/scrollbar dragging and resource/language reload remain incomplete.",
+    "Server statistic producers beyond actual ITEM_USED remain ongoing; older stats datafix not implemented.",
+    "No GUI/live parity claim; only meaningful basic source/CPU checks."
+  ],
+  "entire_parent_feature_complete": false,
+  "gui": "not_run",
+  "push": "not_performed"
+}

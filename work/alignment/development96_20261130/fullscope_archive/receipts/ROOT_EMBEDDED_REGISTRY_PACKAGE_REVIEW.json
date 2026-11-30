@@ -1,0 +1,34 @@
+{
+  "result": "PACKAGED_NATIVE_CONFIGURATION_PROFILE_VERIFIED",
+  "registry_packets": 32,
+  "tags_bytes": 58754,
+  "binary_bytes": 216702,
+  "sources": [
+    {
+      "path": "tools/pack_registry_profile.py",
+      "sha256": "362b3c6eaae2ff8725974041b5cc7bc34ed7b643c3200248690ae47ba5261391"
+    },
+    {
+      "path": "rust_server/src/registry_snapshot.rs",
+      "sha256": "202f16344195f869452151f26309f6b7cb6df5fc9734b8eadcf42b02e4b708ef"
+    },
+    {
+      "path": "rust_server/data/registry_profile_26_3.bin",
+      "sha256": "d3e7e791bd604e7fb4cad99b99dbd45c1396297e13e262fa4393fc702d96ee26"
+    },
+    {
+      "path": "rust_server/src/testdata/registry_context_26_3.json",
+      "sha256": "39bca75323bac45e5d49303e060b2d5dc68ff3adf7ace2cb96a68435edfccebf"
+    },
+    {
+      "path": "work/registry_data/manifest.txt",
+      "sha256": "554a8683fd5fb9fc831e84e0a8417559b56de29c16bdfed3b3fe565e0685da4b"
+    },
+    {
+      "path": "work/server-libs/server-26.3.jar",
+      "sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"
+    }
+  ],
+  "cpu_compile_test": "pending coordinated server source freeze",
+  "GUI": "not run"
+}

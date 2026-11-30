@@ -1,0 +1,6 @@
+{
+ "feature":"Native external Anvil chunk reads",
+ "contract":["For a flagged existing slot, read c.<absolute chunk x>.<absolute chunk z>.mcc from the region directory and decompress using the record's version; preserve the original file while reading and when saving unrelated chunks.","Missing/unreadable/corrupt external data must return an error before world generation or region write; never treat an external slot as absent.","New external-sized writes remain explicitly refused until a crash-safe multi-file write path is implemented; no fake success.","Validate exact coordinates and existing known compression bounds; no environment mutation or real saves.","Test positive read via actual WorldStorage load and reopen, missing/corrupt external data fail closed, unchanged external bytes after unrelated chunk save; use isolated temporary directories only."],
+ "ownership":"anvil agent: anvil.rs flag/access API, storage agent: storage.rs read/validation/tests. Root integrates and independently verifies. Do not compile or commit while editing.",
+ "limits":"Existing 1024-sector maximum and native LZ4 details remain separate; no claims of full Anvil parity."
+}

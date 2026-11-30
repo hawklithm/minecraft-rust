@@ -1,0 +1,317 @@
+{
+  "phase": "A_FUNCTION_IMPLEMENTATION",
+  "threshold_percent": 98,
+  "implementation_percentage": null,
+  "head": "081cd31d92ce8aa3a053bc07511e089d44729d22",
+  "local_completed_slices": [
+    {
+      "commit": "2adb153eb",
+      "feature": "Saved server list lifecycle/status/scroll",
+      "tests": 4
+    },
+    {
+      "commit": "a70283c8c",
+      "feature": "Both-hand timed/instant Consumable admission/tracking",
+      "tests": 7,
+      "remaining": "effects/remainder/stats"
+    },
+    {
+      "commit": "4c19a9a59",
+      "feature": "Native position-only block collision;52 state rows",
+      "tests": 7,
+      "remaining_context_rows": 147
+    },
+    {
+      "commit": "b7b856dad",
+      "feature": "Authoritative survival HUD inputs and lifecycle",
+      "evidence": "ROOT_SURVIVAL_HUD_ACCEPTANCE.json"
+    },
+    {
+      "commit": "7bf6e3f03",
+      "feature": "Native raw registry references and translatable disconnect",
+      "evidence": "ROOT_SHARED_WIRE_ACCEPTANCE.json"
+    },
+    {
+      "commit": "4067b6b6a",
+      "feature": "Checked movement input before mutation; disconnect cleanup",
+      "evidence": "ROOT_MOVEMENT_INPUT_ACCEPTANCE.json"
+    },
+    {
+      "commit": "bba2d13b7",
+      "feature": "Consumed active-effect state, expiry and persistence",
+      "evidence": "ROOT_ACTIVE_EFFECTS_ACCEPTANCE.json"
+    },
+    {
+      "commit": "c4b50c11e",
+      "feature": "Client authoritative movement attribute consumers",
+      "evidence": "ROOT_CLIENT_MOVEMENT_ATTRIBUTES_ACCEPTANCE.json"
+    },
+    {
+      "commit": "11fe114c5",
+      "feature": "Native loaded/tick and teleport session lifecycle; effect replay",
+      "evidence": "ROOT_MOVEMENT_SESSION_ACCEPTANCE.json"
+    },
+    {
+      "commit": "64e4681ba",
+      "feature": "Native player status effect gameplay consumers",
+      "evidence": "ROOT_PLAYER_EFFECT_CONSUMER_ACCEPTANCE.json"
+    },
+    {
+      "commit": "6de964222",
+      "feature": "Client creative/spectator flight mechanics and ability mode lifecycle",
+      "evidence": "ROOT_CLIENT_FLIGHT_ACCEPTANCE.json"
+    },
+    {
+      "commit": "f719056ab",
+      "feature": "Native statistic type/value registry ID and count wire codec",
+      "evidence": "ROOT_AWARD_STATS_WIRE_ACCEPTANCE.json"
+    },
+    {
+      "commit": "dbdf50f7f",
+      "feature": "Native shared spawn codec and embedded client respawn mode",
+      "evidence": "ROOT_CLIENT_RESPAWN_MODE_ACCEPTANCE.json"
+    },
+    {
+      "commit": "b99693b7a",
+      "feature": "Server raw dimension holder and optional previous-mode spawn encoding",
+      "evidence": "ROOT_SERVER_SPAWN_CODEC_ACCEPTANCE.json"
+    },
+    {
+      "commit": "6e9cda14f",
+      "feature": "Stateful server abilities, persistence, mode/respawn and actual flight request consumer",
+      "evidence": "ROOT_SERVER_ABILITIES_ACCEPTANCE.json"
+    },
+    {
+      "commit": "6e375fa4f",
+      "feature": "Native dedicated KeepAlive lifecycle and actual player latency consumers",
+      "evidence": "ROOT_KEEPALIVE_ACCEPTANCE.json"
+    },
+    {
+      "commit": "73e7a78c8df473832239dd009ebdb23ead21609b",
+      "feature": "Checked exact login Hello and acknowledgement codecs",
+      "evidence": "ROOT_CHECKED_LOGIN_ACCEPTANCE.json"
+    },
+    {
+      "commit": "4f634da15e4e45f21738369ea407e14af5cf7191",
+      "feature": "Real client sound playback backend and lifecycle",
+      "evidence": "ROOT_CLIENT_AUDIO_ACCEPTANCE.json"
+    },
+    {
+      "commit": "3547a19bc47bb608eab677d2837d19a4c73146fb",
+      "feature": "Real PotionContents consumption and native duration/default component data",
+      "evidence": "ROOT_POTION_CONSUMPTION_ACCEPTANCE.json"
+    },
+    {
+      "commit": "441a776b257add6b83c7b55e2d516bbe7add65b5",
+      "feature": "Real movement key customization and persisted Controls loop",
+      "evidence": "keybinding_test_receipt.json"
+    },
+    {
+      "commit": "c20a64dd9409d4912dfa154857032df81da5eb98",
+      "feature": "Real consumable sound dispatcher and audible recipient delivery",
+      "evidence": "ROOT_CONSUMABLE_SOUND_ACCEPTANCE.json"
+    },
+    {
+      "commit": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+      "feature": "Consumed UUID/token admission and isolated config/session cleanup",
+      "evidence": "ROOT_PLAYER_ADMISSION_ACCEPTANCE.json"
+    },
+    {
+      "commit": "19f68d17ee6c93e729bc8443861cadc08b332d91",
+      "feature": "Real keyboard/mouse action binding consumers",
+      "evidence": "ROOT_ACTION_BINDINGS_ACCEPTANCE.json"
+    },
+    {
+      "commit": "a0632ec61a0f142b9983e8f7255e10479f17cee9",
+      "feature": "Actual UUID-keyed playerdata session persistence",
+      "evidence": "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json"
+    },
+    {
+      "commit": "5be63a74855e43c012c16c16c9772ac85253056b",
+      "feature": "Native full use-remainder component codecs, defaults and consumption",
+      "evidence": "ROOT_USE_REMAINDER_ACCEPTANCE.json"
+    },
+    {
+      "commit": "c3d6107d216c3ba9381f462280e7bc15d426f503",
+      "feature": "Native RSA1024/CFB8/checked login encryption, signed SHA1 and authorized session join/verify routes",
+      "evidence": "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json",
+      "remaining": [
+        "Normal-account acceptance blocked: no authorized account session.",
+        "Profile properties, discovery cache/retry and complete online lifecycle remain partial."
+      ]
+    },
+    {
+      "commit": "764ce10ecd2779c4773b70f1f57ae9bd1ca176e0",
+      "feature": "Startup UUID bans, whitelist/operator exemption, IP bans, expiry and typed disconnect reasons",
+      "evidence": "ROOT_SERVER_ACCESS_ACCEPTANCE.json",
+      "remaining": [
+        "Runtime command mutation/reload/writeback not implemented.",
+        "Date leniency and local-zone expiry display remain partial."
+      ]
+    },
+    {
+      "commit": "9e2178d5acbc7e8754a05a42adcd7b11665e4468",
+      "feature": "Real consumable teleport producer, block support/collision/fluid checks, owner intent/ack and peer delivery",
+      "evidence": "ROOT_RANDOM_TELEPORT_ACCEPTANCE.json",
+      "remaining": [
+        "Dimensions/custom world borders, dynamic collision contexts and full game events remain partial."
+      ]
+    },
+    {
+      "commit": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+      "feature": "Runtime perspective input, authoritative camera distance/scale and detached VISUAL camera clipping",
+      "evidence": "ROOT_CAMERA_MODES_ACCEPTANCE.json",
+      "remaining": [
+        "Local avatar model, vehicle camera, context-dependent visual shapes and effects remain partial."
+      ]
+    },
+    {
+      "commit": "d7cd788e0585e301bf842310ea600cdce4400603",
+      "feature": "Real whitelist on/off/list/reload, admin gate, persisted config and token-owned enforcement",
+      "evidence": "ROOT_WHITELIST_RUNTIME_ACCEPTANCE.json",
+      "remaining": [
+        "Whitelist add/remove and full Brigadier parser/tree filtering not implemented.",
+        "Other player command permissions remain separate work.",
+        "Lenient Gson and partial-read IO behavior differ; timestamps use existing UTC serializer."
+      ]
+    },
+    {
+      "commit": "48d65273a85077a3d489e392baa9ce7a4b44b757",
+      "feature": "Actual default Consumable ITEM_USED award; UUID stats file, lifecycle and REQUEST_STATS deltas",
+      "evidence": "ROOT_ITEM_USED_STATS_ACCEPTANCE.json",
+      "remaining": [
+        "Other Native statistic producers remain absent.",
+        "Older/invalid/unknown-stat files are refused intact; complete Native Stats DataFixer not implemented.",
+        "Client GUI acceptance is deferred; CPU checks do not establish live parity."
+      ]
+    },
+    {
+      "commit": "34e964f461213052a4c7526e1714c9efdc5c4195",
+      "feature": "Actual selected-block OUTLINE shape, merged voxel edges, depth-tested pixel-width triangles and ownership-safe GPU lifetime",
+      "evidence": "ROOT_SELECTION_OUTLINE_ACCEPTANCE.json",
+      "remaining": [
+        "Adventure/spectator predicates fail closed. High contrast and fog not implemented.",
+        "HUD hide option and dynamic interaction reach/pose picking still require full consumers; current outline uses existing player pick path.",
+        "No GPU device or GUI comparison; current pass is source/CPU only."
+      ]
+    },
+    {
+      "commit": "1f631ad71e225f60d55ecf22fe01bab728bce3bd",
+      "feature": "Generation-owned Native statistic deltas and actual request/loading, three lists, scrolling and item sorting",
+      "evidence": "ROOT_CLIENT_STATISTICS_ACCEPTANCE.json",
+      "remaining": [
+        "Full Native visual layout, narration, row widgets/scrollbar dragging and resource/language reload remain incomplete.",
+        "Server statistic producers beyond actual ITEM_USED remain ongoing; older stats datafix not implemented.",
+        "No GUI/live parity claim; only meaningful basic source/CPU checks."
+      ]
+    },
+    {
+      "commit": "cb759b59f",
+      "feature": "Shared pinned Native view-vector and trigonometric table/math",
+      "evidence": "ROOT_NATIVE_INTERACTION_MATH_ACCEPTANCE.json"
+    },
+    {
+      "commit": "9aa28bd93",
+      "feature": "Native client load epochs, camera readiness and authoritative block reach/pose picker",
+      "evidence": "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+    },
+    {
+      "commit": "fc33e80ac36e5ca75634c2fe1ebcad7c6d2165fd",
+      "feature": "Authoritative Q/CtrlQ item spawn/motion/pickup and statistics",
+      "evidence": "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+    },
+    {
+      "commit": "29f6fdc2d",
+      "feature": "Configurable gameplay F/offhand input, authoritative packet-only inventory and UI context",
+      "evidence": "ROOT_CLIENT_OFFHAND_ACCEPTANCE.json"
+    },
+    {
+      "commit": "081cd31d9",
+      "feature": "Native hand swap, active-use cancellation and tracked equipment empty-slot clearing",
+      "evidence": "ROOT_SERVER_OFFHAND_ACCEPTANCE.json"
+    }
+  ],
+  "active_agents": {
+    "root": "Documentation handoff only; development remains paused",
+    "client_scope_catalogue": "STOPPED on user pause; current UI/controller source and offline-resolved lock retained, uncompiled",
+    "consumable_effects": "STOPPED on user pause; local runtime/library/settings/storage-callers WIP retained, uncompiled",
+    "movement_admission": "STOPPED on user pause; storage source plus incomplete connection shutdown hunks retained, uncompiled"
+  },
+  "integration_contract": {
+    "effect_packets": "Committed API and real pairing/self-entry callers in 11fe114c5; full effect behavior still partial.",
+    "ordinary_effect_sync": "Reuse existing BlockWorld::send_to/broadcast -> connection::take_broadcast. No new unconsumed queue.",
+    "movement_speed": "Do not multiply the current no-collision projection to fake native travel. Actual client movement attributes / native solver consumption remain required.",
+    "server_compilation": "Both server agents coordinate a source-can-compile checkpoint before tests; no repetitive cargo failures against half-written World/storage types.",
+    "teleport": "Committed World producer, actual owner connection drains, latest-id acknowledgement and peer synchronization in9e2178d5a; full dimension/collision/game-event support remains partial."
+  },
+  "quota_note": "Old source_only_client_build and voxel_physics turns hit usage limits and were retired. Current fresh fork-none gpt-6-luna development agents are producing code; do not automatically retry errored old contexts.",
+  "constraints": [
+    "No GUI/four-grid/visual acceptance before98.",
+    "Basic meaningful CPU units for changed behavior only.",
+    "Commit completed source/runtime-input slices locally; do not push.",
+    "No project docs/logs/media/worlds/snapshots/temp backups in code commits.",
+    "Normal-account acceptance separately blocked.",
+    "Full catalogue remains audit-open; partial/unknown do not count as completed."
+  ],
+  "next_native_work": [
+    "Complete reachable owned world creation and integrated singleplayer start/connect/disconnect/save/reopen chain",
+    "Resolve full Native world settings and remaining lifecycle/pause/autosave details without claiming parent completion",
+    "Continue full actor command, item entity, pose and catalogue audit gaps"
+  ],
+  "source_audit_receipt": "server_session_source_audit.json",
+  "latest_commits": [
+    "29f6fdc2d",
+    "081cd31d9"
+  ],
+  "current_source_in_progress": [
+    "20 retained dirty/untracked paths; see HANDOFF_STATE_20261129.json",
+    "Client exports local_worlds/integrated_server and server dependency now present; no actual build validation",
+    "Embedded registry32packets+58754tags verified as bytes; runtime compilation pending",
+    "Current code and fresh tasklist supersede older agent frozen-hash notices"
+  ],
+  "audio_cleanup_receipt": "audio_formatting_cleanup_receipt_applied.json",
+  "root_review_current": {
+    "status": "F client10 and server5 targeted checks accepted; two local source commits; no GUI/push",
+    "percentage": null
+  },
+  "current_validation": {
+    "core": "native_interaction_math_test_attempt002.log:1passed",
+    "client": "level_load_lifecycle_test_receipt.json20passed plusROOT_apply_mouse_changed_function.log1passed",
+    "server": "drop_pickup_motion_attempt004_receipt.json12passed",
+    "failed_attempts": "Original compile failures and targeted failed logs retained separately; not counted as passes",
+    "runtime": "GUI/detail/four-grid deferred before98implementation",
+    "offhand": "offhand_client_test_receipt.json10pass; server swap attempt0013pass plus attempt0022pass after fixture-only food correction; failed raw logs retained",
+    "registry_package": "ROOT_EMBEDDED_REGISTRY_PACKAGE_REVIEW.json:32 exact Native RegistryData packets plus58754 UpdateTags bytes verified; CPU compile pending",
+    "handoff_refresh": "Read-only current source/git/receipt/Nativejar hash inspection; no compile/tests/GUI or source commit/push"
+  },
+  "known_native_world_gaps": [
+    "Native seed storage is data/world_gen_settings.dat; current Rust keeps project-specific WorldGenSettings in level.dat",
+    "Native WorldClocks vs project-specific DayTime/GameTime persisted fields remain different",
+    "allow_commands metadata does not supply actor-aware command permissions; existing gate protects whitelist only",
+    "Hardcore death behavior, advanced creation settings, datapacks/presets and full visual layout remain incomplete"
+  ],
+  "shared_freeze_before_compile": {
+    "root_registry": "registry_snapshot.rs embedded_26_3, runtimeprofilebinary, tools/pack_registry_profile.py; frozenpendingCPU",
+    "root_local_worlds": "WorldSettings includes hardcore/allow_commands/difficulty_locked, ownedmarker and reparse/path guards, unitready; frozenpendingCPU",
+    "storage_source_sha256": "7AF503E6DCDF3DAAC2218298CEC5B1254BC5FB15A5122B773D88CBC645509944",
+    "runtime_config": "world_dir,level_name,seed:String,game_mode,difficulty,hardcore,allow_commands,difficulty_locked; exactlatestsourceauthoritative",
+    "server_build": "--lib --no-run; freshly emitted newlib testexe, never oldbinaryharness path",
+    "required_review": "checkedlevelread+DataVersion5023 validation before storagewrites underOSlease; shutdownread/write/auth nevercancelouterplaybeforetokencleanup; savesmustpropagateerrors"
+  },
+  "goal_status": "USER_PAUSED",
+  "resume_boundary": {
+    "accepted_head": "081cd31d9",
+    "uncommitted": "Integrated local-world creation/runtime work retained; no compile approval given",
+    "agents": "client_scope_catalogue, consumable_effects, movement_admission interrupted on user pause",
+    "client_lock": "Root independently compared Cargo.lock package tuples:41 additions,0 removals; metadata only, not compile",
+    "pending_review": [
+      "Finish connection shutdown borrow structure, IO/auth interruption and cleanup result propagation",
+      "Review runtime settings normalization (including hardcore mode) and dedicated difficulty/gamemode initialization coupling",
+      "Add missing runtime/controller/real admitted socket basic units; freeze shared source before one coordinated build",
+      "Run new --lib harness and basic changed-path checks, independently accept, then source-only local commits"
+    ],
+    "resume_instruction": "Resume from current worktree and existing ignored checkpoint; do not restart builds from old binary harness, do not push or GUI-test before98."
+  },
+  "current_tasklist": "D:\\workspace\\re_minecraft\\RE_MINECRAFT_GAP_TASKLIST_2026-11-29_LATEST.md",
+  "next_agent_prompt": "D:\\workspace\\re_minecraft\\work\\alignment\\development95_20261129\\NEXT_AGENT_PROMPT_2026-11-29.md"
+}

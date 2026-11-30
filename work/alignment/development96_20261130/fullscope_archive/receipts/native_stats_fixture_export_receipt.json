@@ -1,0 +1,17 @@
+{
+  "exit_code": 0,
+  "arguments": [
+    "rust_server/tests/fixtures/player_stats_26_3.json",
+    "rust_server/data/stat_registries_26_3.json",
+    "rust_client/data/statistics_26_3.json"
+  ],
+  "source_sha256": {
+    "tools/NativeStatsFixture.java": "68b4756658204cb860fd2b5e4e0e82c367e52c5684fed013acb73fe7e93cc673",
+    "rust_server/tests/fixtures/player_stats_26_3.json": "21e31752b160a05808bbeae04c4605e54166badc5adb08c48c796cba3b489ae5",
+    "rust_server/data/stat_registries_26_3.json": "f63aed9f6543157c7dff31e69338985daea2078d3e710068e1d1a211526e1c1d",
+    "rust_client/data/statistics_26_3.json": "081c0261b67dc1024210a1e056cce2586ebb60ebde184576c46d7d4436b36e62",
+    "work/server-libs/server-26.3.jar": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"
+  },
+  "log_sha256": "8cc6bff44dc981e66faeaf530788bfa12562d0940ad09fc264f624d48493932f",
+  "scope": "Native statistics JSON/dirty/increment/formatters, full9type/78custom registries, Native item/block/entity UI mapping. No game client/server/world session started."
+}

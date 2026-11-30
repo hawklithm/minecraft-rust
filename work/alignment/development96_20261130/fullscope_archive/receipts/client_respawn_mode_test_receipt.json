@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "final_respawn_attempt": "attempt3",
+  "final_respawn_result": "1 passed, 0 failed, 333 filtered out",
+  "final_respawn_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_native_codec_attempt3.log",
+  "old_caller_regression": {
+    "command": "cargo test --manifest-path rust_client/Cargo.toml --locked --offline --lib native_survival_packets_decode_health_air_and_local_attributes",
+    "exit_code": 0,
+    "result": "1 passed, 0 failed, 333 filtered out",
+    "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_old_caller_attempt1.log",
+    "changed_assertion": "The former three-byte fragment [0,0,3] now correctly rejects as an incomplete Native Respawn body."
+  },
+  "source_sha256": {
+    "rust_client/src/client.rs": "430cc712695b67ad229a57650565de596be8cdde7e02741cbca173436031f123",
+    "rust_client/src/game.rs": "79cf11efa2a3b98be7088c7717558f52620b3f8c47754f5fe439ac83bb353485",
+    "rust_client/src/mock_server.rs": "6afa186b0acd679f46dcb7c22b1de5e00330344697f9a3205400cfd5c8bd2ef3",
+    "rust_client/tests/fixtures/clientbound_login_creative_26_3.hex": "7f9d1f9084b3934332314c0cb0d8d3edb4db6f7bf2e3c28bfda63f8f84505614"
+  },
+  "target_dir": "rust_client/target (existing warm target)",
+  "native_sources": [
+    "flight_native_review/CommonSpawn_Respawn_GameType.javap.txt",
+    "native_holder_codecs/ByteBufCodecs.javap.txt lines 533-563"
+  ],
+  "prior_attempts": [
+    {
+      "status": "superseded: pre-audit fixture assumptions",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_targeted_attempt1.log"
+    },
+    {
+      "status": "failed: old non-native fixture exposed; corrected fixture then passed attempt3",
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_native_codec_attempt2.log"
+    }
+  ],
+  "scope_file": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_respawn_mode_scope.json"
+}

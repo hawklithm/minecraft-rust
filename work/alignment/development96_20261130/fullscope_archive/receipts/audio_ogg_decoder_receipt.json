@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "task": "client sound playback; supplemental native OGG CPU decoder check",
+  "created_at": "2026-11-28T21:31:11.1754751Z",
+  "command": "MC_SOUND_TEST_OGG=<verified harp2.ogg object> <existing test executable> audio::tests::cached_native_ogg_decodes_on_cpu_when_fixture_path_is_supplied --exact --nocapture",
+  "test_executable": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\c0a4025899c0abc3\\out\\mc_client-c0a4025899c0abc3.exe",
+  "executable_sha256": "2455af092bb06f160f5b691292352f05897e1e350c6e751f8bdbaa6be84716d3",
+  "test": "audio::tests::cached_native_ogg_decodes_on_cpu_when_fixture_path_is_supplied",
+  "result": "PASS",
+  "exit_code": 0,
+  "output_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\audio_ogg_decoder_attempt2.log",
+  "test_observed": "Decoded 4096 samples from the pinned OGG and asserted nonempty, all finite.",
+  "previous_targeted_run": "Session 75197: 5 audio module tests passed; OGG decoder test returned early because MC_SOUND_TEST_OGG was unset, so this attempt is the actual decoder pass.",
+  "ogg_path": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\sound_asset_cache\\objects\\4a\\4a2b2aca57376ac8daf67a9c339914d2ffbe9828",
+  "ogg_sha1": "4a2b2aca57376ac8daf67a9c339914d2ffbe9828",
+  "ogg_sha256": "d9a974978dcfd065a77123ef5ff36e97bd450880a09b64adf3ac4bc7d3096279",
+  "asset_index_id": "34",
+  "asset_index_sha1": "331e5c80937c9cd79647ab34bdc1cbb5ef09f456",
+  "asset_indexed_object": "minecraft/sounds/note/harp2.ogg",
+  "source_sha256": {
+    "rust_client\\src\\audio.rs": "9ece695bf384d2218ca3f28a4c84fbdcef51220e28002d47943d4914b23b8703",
+    "rust_client\\src\\lib.rs": "b9ce542c4aa89a6a218b7e1b9f680ef8ec98824bffd15df7b5047b7a7749ed59",
+    "rust_client\\Cargo.lock": "959ee98980911aa2cd82d7b9cc27464dc549f9ab97f1b1900e67575ac3de590c",
+    "rust_client\\Cargo.toml": "46b6b9cd1d6124cee9fd0e6b570570679989bb51e58348243a3e66ae30b32685",
+    "rust_client\\src\\renderer\\window.rs": "eb30889d2cabe51feb7d35778ec2e9cdb8582636f88b07592949e1150cabc842",
+    "rust_client\\src\\game.rs": "cfa0ef59010712143bd50143d66ab63defaf15ba871856d6d98530d783015cde"
+  },
+  "primary_docs": [
+    "https://docs.rs/rodio/0.21.1/rodio/stream/struct.OutputStreamBuilder.html",
+    "https://docs.rs/rodio/0.21.1/rodio/decoder/struct.Decoder.html",
+    "https://docs.rs/rodio/0.21.1/rodio/source/trait.Source.html"
+  ],
+  "boundaries": [
+    "CPU OGG decoding only; no audio device opened by this test.",
+    "No GUI, listening, full suite, or Native audible parity validation.",
+    "The checked OGG is one sample from the pinned Java 26.3 asset index; no Mojang asset was copied into the repository."
+  ]
+}

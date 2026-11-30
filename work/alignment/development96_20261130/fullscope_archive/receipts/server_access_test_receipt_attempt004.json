@@ -1,0 +1,77 @@
+{
+  "attempt": 4,
+  "build_command": "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml --no-run",
+  "environment": {
+    "RUSTUP_AUTO_INSTALL": "0",
+    "CARGO_TARGET_DIR": "F:\\Temp\\mcx_server_3t_target_20261128_v1"
+  },
+  "compile_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\server_access_compile_attempt_004.log",
+  "compile_log_sha256": "300DA3C8F776CB03FF69CED04F944B9FD3ACC60E9029D0D659276CD7C2E558EA",
+  "test_executable": "F:\\Temp\\mcx_server_3t_target_20261128_v1\\debug\\build\\rust_server\\3b6fb0f6d6ff0141\\out\\rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "FB67FB0639837A338B8C5E5C0A7834C73E367D88832CE9537C7482B8D86BCBCB",
+  "sources": [
+    {
+      "path": "rust_server/src/server_access.rs",
+      "sha256": "B12F67D240F6AC92A710651E12C716FDA0B0640E735B7FD1C211011D6BBEED43"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "83BA42DB09FE6B2CEFF91183C5573F8AFFCCA16A8A9DAF5C49FFA1E02EA3F872"
+    },
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "46871EF705EF1E447B638BEFD6968A70A912505FE905AD95D2AD1A86E115681F"
+    },
+    {
+      "path": "rust_server/src/server.rs",
+      "sha256": "ADD18E68FE092E69E2174DBCD3BB000AEDC2A47A21CEC2CEF4837E1D147C0BFD"
+    },
+    {
+      "path": "rust_server/src/session.rs",
+      "sha256": "34EEBBF0F9763A9647F35E825F38E071C0684B5CD5E6E02F353BE9ED36FA4428"
+    },
+    {
+      "path": "rust_server/src/main.rs",
+      "sha256": "9A3615124807B1F010BF8F888647ACC01DEE7C79061ED10B0601D5C1AFF1223E"
+    },
+    {
+      "path": "rust_server/src/crypt.rs",
+      "sha256": "7C8F86ABFB98E7BBFC58073293B46C3EA2D277E7283DDDFD19A9D210C3A374D2"
+    },
+    {
+      "path": "rust_server/src/mojang_session.rs",
+      "sha256": "9703D8941A6EDEDACAE5E2B5DFB5CE35B39C54F74BC5AB900E7C3B1B589BA6B6"
+    },
+    {
+      "path": "component_core/src/login_crypto.rs",
+      "sha256": "5B5E59219E89B89605AAC479BFE1E171DAB57141FCEA1EA0A9C3FD5411EDCFB3"
+    }
+  ],
+  "filters": [
+    {
+      "filter": "ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_attempt004_ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack.log",
+      "log_sha256": "85A8A02758372D9BCF937748858571BEF521020C8B2AA7957D2EEED56B4A7D8F"
+    },
+    {
+      "filter": "completed_use_runs_random_teleport_and_resolves_native_support_scan",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_attempt004_completed_use_runs_random_teleport_and_resolves_native_support_scan.log",
+      "log_sha256": "FDECB8DB0FFF25806FE9C32890B0CF1B969F0190B52441792C7C710BDF21C189"
+    },
+    {
+      "filter": "random_teleport_rejects_collision_without_mutating_world_position",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_attempt004_random_teleport_rejects_collision_without_mutating_world_position.log",
+      "log_sha256": "579B64A7F4F44CE2C1D589D3559C7814B0A1AD2AEA7E4C7C60FA0478C928B71A"
+    },
+    {
+      "filter": "playerdata_prepare_is_isolated_until_token_owned_commit_and_leave",
+      "passed": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_attempt004_playerdata_prepare_is_isolated_until_token_owned_commit_and_leave.log",
+      "log_sha256": "E7E67AAB0FCAE6C88596BF4FD56FEF0867810A18A2DFAE097F5D5A965D398E40"
+    }
+  ],
+  "note": "Build succeeded. All 4 requested Core teleport/playerdata filters passed 1/1. Access 5/5 and Root crypto/session 2/2 remain evidenced against attempt 002, whose access/auth sources did not change."
+}

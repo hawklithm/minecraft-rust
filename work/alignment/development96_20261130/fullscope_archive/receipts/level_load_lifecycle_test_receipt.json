@@ -1,0 +1,119 @@
+{
+  "slice": "Native client level-load lifecycle",
+  "build": {
+    "command": "cargo test --offline --locked --manifest-path rust_client\\Cargo.toml --lib --no-run",
+    "attempts": [
+      {
+        "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_level_load_compile_attempt_001.log",
+        "exit_code": 101,
+        "status": "failed",
+        "finding": "E0597 in renderer/window.rs level-load target/upload callback; fixed with local temporary and semicolon"
+      },
+      {
+        "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_level_load_compile_attempt_002.log",
+        "exit_code": 0,
+        "status": "passed"
+      }
+    ],
+    "test_executable": {
+      "path": "D:\\workspace\\re_minecraft\\rust_client\\target\\debug\\build\\rust_client\\bd25a1658884a5bf\\out\\mc_client-bd25a1658884a5bf.exe",
+      "sha256": "cccbe8936f6f7a36cc86701c56585883beb9543cab0a5ebca0e85056710b3126"
+    }
+  },
+  "focused_tests": {
+    "total_passed": 20,
+    "failed": 0,
+    "invocations": [
+      {
+        "filter": "level_loading::tests",
+        "passed": 4
+      },
+      {
+        "filter": "game::level_load_packet_tests",
+        "passed": 3
+      },
+      {
+        "filter": "client::spawn_dimension_context_tests",
+        "passed": 1
+      },
+      {
+        "filter": "renderer::frame::c4_3_tests",
+        "passed": 4
+      },
+      {
+        "filter": "game::interaction_range_tests",
+        "passed": 3
+      },
+      {
+        "filter": "game::camera_mode_tests",
+        "passed": 1
+      },
+      {
+        "filter": "view_dir_matches_vanilla_yaw_pitch",
+        "passed": 1
+      },
+      {
+        "filter": "renderer::picking::tests",
+        "passed": 3
+      }
+    ]
+  },
+  "source_sha256": {
+    "rust_client\\Cargo.lock": "e4537260e0ede20520ea345353ef5893ba76de5ff8d9b4f999baab1480dd6422",
+    "rust_client\\Cargo.toml": "9bf1bf9375289d9a15626a6afc980248c5c4bb8982319cacfe56126771985777",
+    "rust_client\\src\\lib.rs": "2a1941ccffa1f6019331a6a8105ef2d1ee9642b6374872ef5f2bb3f760877b15",
+    "rust_client\\src\\client.rs": "02f355df08de34346b3e444ca871d74cb60a80ceac32119d190ba3ad3fee5c79",
+    "rust_client\\src\\level_loading.rs": "654baaeb5d7462ae14c7646969365d25b661e8e295420b6f1bc994ca5e83eed9",
+    "rust_client\\src\\renderer\\frame.rs": "cb05313abe618bbcc4424713801dbb3d0a449139f7572f6f103857b139a01743",
+    "rust_client\\src\\renderer\\window.rs": "3bc8e1678121030b7cca24e0146e30a4010bfc05152f607f9a5cbbccc32bd23d",
+    "rust_client\\src\\world.rs": "415ceec6b79e00363f3bc0c0502dd449be73af934d272efe77aea24737af33f7",
+    "rust_client\\src\\game.rs": "bac37f6b835609a4113eadd18aba952e58d9ff097dc3a7541ce476bcffe85cd5"
+  },
+  "raw_logs": [
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_compile_attempt_001.log",
+      "sha256": "ec41bafff7b514968d609963bcfee6873621d53323e685205143e72c3d625a2a"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_compile_attempt_002.log",
+      "sha256": "1e838f10b6f9cc157629032a16b6a99bf13726ccc9c4019712b493f5efddd4aa"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_client_spawn_dimension_context_tests_attempt_001.log",
+      "sha256": "1d4c3f01f393f0d9448504a5a94296a61226dd5662cf4a74ec42a86602fb1fad"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_game_camera_mode_tests_attempt_001.log",
+      "sha256": "735b4893ece2b8e653d75b32a0103ba10b361604c53eb76bace7bd6fe8aa0d18"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_game_interaction_range_tests_attempt_001.log",
+      "sha256": "dd47db6acfed0a3be5fd1f4a34c4a4440c549610161c4fed9b3a34c13c60d5b4"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_game_level_load_packet_tests_attempt_001.log",
+      "sha256": "9685196ef3922d8cd35fc88b28e9a7c7f93a89fa35397372287d1503ba8f05e7"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_level_loading_tests_attempt_001.log",
+      "sha256": "dc154cf31e39c5c12d1cef77d6b74cbaf8adba158ae126378aade41357d67794"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_renderer_frame_c4_3_tests_attempt_001.log",
+      "sha256": "b18953433db7d199ee5f97b249be8007e6d52ec4df7a3f470a3a7fb5e2505fc0"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_renderer_picking_tests_attempt_001.log",
+      "sha256": "a6e2a1726789864c11253b35de6a8ed25afd180c76ac887f2aebbceb0a461fa8"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\client_level_load_test_view_dir_matches_vanilla_yaw_pitch_attempt_001.log",
+      "sha256": "dad6fc42a5bb521c039261e29080bfa52b54113f876c5b74426731b689edb962"
+    }
+  ],
+  "limits": [
+    "No GUI or live server/client run.",
+    "Renderer readiness uses aggregate chunk meshing and existing visible-chunk filters; no per-section visibility/fade parity claim.",
+    "World bounds remain the fixed Java 26.3 dimension-height model."
+  ]
+}

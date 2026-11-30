@@ -1,0 +1,30 @@
+{
+  "slice": "daylight detector power follows the world clock",
+  "commit": "ca0c8dc25",
+  "date": "2026-11-29",
+  "native_reference": {
+    "DaylightDetectorBlock.java": "updateSignalStrength L47-61: target = getEffectiveSkyBrightness; inverted -> 15-target; else round(target*cos(adjusted sunAngle)); clamp 0..15. tickEntity L100-104 refreshes every 20 ticks.",
+    "Timelines.java": "SUN_ANGLE track L43-45 wraps 360->0 at dayTime 6000, so noon is 0 degrees and midnight 180 degrees.",
+    "Level.java": "skyDarken = 15 - SKY_LIGHT_LEVEL L559"
+  },
+  "changes": [
+    "WorldClock::effective_sky_light() = 15 - sky_darken; WorldClock::sun_angle_degrees() maps dayTime 6000 -> 0deg, 18000 -> 180deg.",
+    "RedstoneRuntime::tick refreshes Source devices every 20 ticks with the native daylight-detector formula and prevents scheduled ticks from overwriting computed source power."
+  ],
+  "checks": [
+    {"filter": "daylight_detector_power", "passed": 1, "failed": 0},
+    {"filter": "redstone", "passed": 24, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "daylight", "passed": 4, "failed": 0},
+    {"filter": "the_world_clock_advances", "passed": 1, "failed": 0}
+  ],
+  "server_test_exe_sha256": "from DAYLIGHT_DETECTOR_VERIFY_20261129.log final_exe_sha256",
+  "client_exe_sha256": "06CC916DC18A41EDFF8B46DBD8CB066D7B63195461E69A33E853A4B9B487B21B",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/DAYLIGHT_DETECTOR_VERIFY_20261129.log",
+  "limits": [
+    "Source devices are still a redstone side table populated by debug/demo commands; placing a daylight_detector block in the world does not yet register it as a Source device, so this closes the runtime computation gap but not block-placement reachability.",
+    "The native symmetric cubic-bezier easing of the SUN_ANGLE timeline is approximated linearly.",
+    "No client-side POWER state broadcast from world placement; only the runtime outcome's block_updates are produced."
+  ]
+}

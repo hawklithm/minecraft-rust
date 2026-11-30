@@ -1,0 +1,18 @@
+{
+  "slice": "Java 26.3 player active status-effect gameplay consumers",
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "native_method_dumps": [
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_RegenerationMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_PoisonMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_WitherMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_HungerMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_HealOrHarmMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_SaturationMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/native_InstantaneousMobEffect_javap.txt",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/mob_effect_instance_javap_readonly.txt"
+  ],
+  "callers": ["BlockWorld.tick_world_at", "BlockWorld.tick_all_active_effects", "BlockWorld.hurt_player", "Vitals.heal", "food::cause_exhaustion", "food::eat"],
+  "slice_interfaces": ["BlockWorld::tick_all_active_effects applies active player effect ticks before duration decrement; finite cadence receives current duration, infinite cadence receives player tickCount", "Player-only consumers reuse Vitals.heal, BlockWorld.hurt_player with magic/wither sources, and FoodData helpers"],
+  "included": ["regeneration", "poison", "wither", "hunger", "instant_health", "instant_damage", "saturation"],
+  "excluded": ["mob effect gameplay", "PotionContents listener wiring", "PlaySound", "TeleportRandomly producer and connection consumer", "flight abilities", "GUI and full suite"]
+}

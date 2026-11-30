@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.multiplayer_server_list",
+  "record_type": "targeted_test_receipt",
+  "run_date": "2026-11-29",
+  "commands": [
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --lib server_list_add_edit_remove_and_persists",
+      "passed": 1,
+      "failed": 0,
+      "console_log": "test renderer::servers::tests::server_list_add_edit_remove_and_persists ... ok"
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --lib row_ping_results_keep_row_ownership_and_discard_canceled_or_stale_work",
+      "passed": 1,
+      "failed": 0,
+      "console_log": "test renderer::servers::tests::row_ping_results_keep_row_ownership_and_discard_canceled_or_stale_work ... ok"
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --lib ping_worker_batch_returns_tagged_local_failure",
+      "passed": 1,
+      "failed": 0,
+      "console_log": "test renderer::servers::tests::ping_worker_batch_returns_tagged_local_failure ... ok"
+    },
+    {
+      "command": "cargo test --manifest-path rust_client/Cargo.toml --lib server_page_layout_exposes_name_address_actions_and_saved_rows",
+      "passed": 1,
+      "failed": 0,
+      "console_log": "test renderer::screens::tests::server_page_layout_exposes_name_address_actions_and_saved_rows ... ok"
+    }
+  ],
+  "totals": {
+    "passed": 4,
+    "failed": 0
+  },
+  "log_capture": "console-only; no separate log artifact was written",
+  "execution_note": "cargo test compiled the rust_client lib test target as required for these targeted tests. No standalone/full-platform build was run.",
+  "network_note": "Worker test probes loopback 127.0.0.1 port 0 only; no public server was contacted.",
+  "lifecycle_source_paths": [
+    "rust_client/src/renderer/window.rs:1096-1143 add/edit/delete handlers call refresh_all_server_pings after successful list mutation",
+    "rust_client/src/renderer/window.rs:1935-1950 set_application_state cancels worker/tokens when menu_page 2 transitions to any state other than ServerList",
+    "rust_client/src/renderer/window.rs:2002-2012 disconnect returns to the list and refreshes row statuses",
+    "rust_client/src/renderer/window.rs:2041-2059 connect enters Connecting through centralized cancellation",
+    "rust_client/src/renderer/window.rs:2061-2076 cancel/back and close paths invalidate/cancel; canceled connection refreshes statuses on return",
+    "rust_client/src/renderer/window.rs:2094-2101 failed connection refreshes the visible list"
+  ],
+  "diff_check": {
+    "command": "git diff --check -- rust_client/src/renderer/servers.rs rust_client/src/renderer/screens.rs rust_client/src/renderer/hud.rs rust_client/src/renderer/window.rs",
+    "passed": true
+  },
+  "source_sha256": {
+    "rust_client/src/renderer/servers.rs": "c30b045747b55f46211714d97d0684612e27213731e1c40f4378980925b911e4",
+    "rust_client/src/renderer/screens.rs": "0dc09d0e189383feb624b7b12625a29c46b53762c6d32c0b96f3807649b1a5df",
+    "rust_client/src/renderer/hud.rs": "950abdc19a80a6ecbb5a80f2e7b5f503252aea94068960c8f45249708da60f14",
+    "rust_client/src/renderer/window.rs": "6a13d80350aa56a932f011fa94617b2528183d264581f06f8a7045eab522553c"
+  }
+}

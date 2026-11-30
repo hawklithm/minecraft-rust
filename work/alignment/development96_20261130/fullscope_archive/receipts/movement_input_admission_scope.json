@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "source_head": "4c19a9a59cc1ab7136a0fcaab816688cc9adf07f",
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "slice": "movement_input_admission_v1",
+  "delivered": [
+    "checked fixed-layout decoder for move_player_pos, pos_rot, rot, status_only",
+    "reject NaN coordinates and non-finite rotations according to containsInvalidValues",
+    "disconnect rejected/malformed movement before player, rotation, world-position, statistics, or visibility mutation",
+    "clamp position coordinates to native horizontal +/-3.0E7 and vertical +/-2.0E7 bounds",
+    "wrap accepted yaw/pitch with native wrapDegrees behavior",
+    "require exact packet payload lengths; Native PacketDecoder rejects unconsumed bytes",
+    "send invalid movement disconnect reason as a translatable Component"
+  ],
+  "explicitly_partial": [
+    "per-tick received-position rate gate",
+    "hasClientLoaded and awaiting-teleport gates",
+    "collision resolution and excessive/wrong movement checks",
+    "movement-mode/passenger exemptions and correction semantics",
+    "authoritative pose and movement statistics ordering beyond input validation"
+  ],
+  "native_evidence": [
+    "player_travel_native/containsInvalidValues.javap.txt",
+    "player_travel_native/handleMovePlayer.javap.txt",
+    "player_travel_native/handlePlayerPositionChange.javap.txt",
+    "player_travel_native/ServerGamePacketListenerImpl.javap.txt",
+    "Native net.minecraft.network.PacketDecoder.decode from server-26.3.jar"
+  ],
+  "changed_files": [
+    "rust_server/src/movement_packets.rs",
+    "rust_server/src/connection.rs",
+    "rust_server/src/game_packets_extra.rs"
+  ],
+  "no_claim": "Both world.physics.entity_travel and world.physics.player_movement_authority remain PARTIAL; this input-layer slice does not claim movement parity."
+}

@@ -1,0 +1,30 @@
+{
+  "native_target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "threshold": 98,
+  "scope": [
+    "CB134 attribute raw ID8 and modifiers with Native0..64 sanitization and connection/respawn lifecycle",
+    "current scaled pose entity eye interpolation, shared Native view vector and rotLerp",
+    "real block picker used by outline, attack, mining and use-item-on"
+  ],
+  "owners": {
+    "root": [
+      "game.rs range/ray and tests",
+      "window.rs pick/ray paths"
+    ]
+  },
+  "checks": [
+    "interaction_range_tests",
+    "view_dir_matches_vanilla_yaw_pitch",
+    "camera_mode_tests"
+  ],
+  "remaining": [
+    "entity targeting distance and AABB semantics",
+    "unmodeled player poses and general world scale support",
+    "GUI comparison deferred until functionality threshold"
+  ],
+  "status": "SOURCE_FROZEN_PENDING_CLIENT_BUILD",
+  "not_behavior_acceptance": true
+}

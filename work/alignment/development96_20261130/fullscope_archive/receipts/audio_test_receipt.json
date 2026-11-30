@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "target": "client Java 26.3 audio native semantics correction",
+  "native_pin": {
+    "client_jar_sha256": "4508D006323F24FA02876310C192D739AF56516EB259000AC50F0909A68C9A2D",
+    "protocol": 777,
+    "version": "26.3"
+  },
+  "attempts": [
+    {
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_fix_attempt1.log",
+      "command": "cargo test --locked --offline --manifest-path rust_client/Cargo.toml --lib audio -- --nocapture",
+      "result": "initial attempt failed in test setup: fixture sound directory did not exist; corrected test setup"
+    },
+    {
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_fix_attempt2.log",
+      "command": "cargo test --locked --offline --manifest-path rust_client/Cargo.toml --lib audio -- --nocapture",
+      "result": "PASS: 14 passed, 0 failed, 334 filtered; included actual OGG decode (no skip), FIFO/generation, constants/event nesting/path/orientation/entity position"
+    },
+    {
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/audio_core_oracle_attempt1.log",
+      "command": "cargo test --locked --offline --manifest-path rust_client/Cargo.toml --test component_prototype_oracle -- --nocapture",
+      "result": "PARTIAL: 1 passed, 1 failed; normalization passed, modeled-item reencode failed at write_stack_checked(...).unwrap() with Invalid (oracle line 17); failing row ID not yet isolated"
+    }
+  ],
+  "source_hashes_sha256": {
+    "rust_client/Cargo.toml": "46B6B9CD1D6124CEE9FD0E6B570570679989BB51E58348243A3E66AE30B32685",
+    "rust_client/src/renderer/window.rs": "47DC9C0DD9CF99CDCB18B617A710B84E49040A3A2DEDBF752A9F8C8E87D6203C",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/SoundManagerEventWrapper.javap.txt": "443721760477BB851257CFCE80D78AD24709E3523CC1F444E398A8C23F9E63FC",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/SoundManagerPreparations.javap.txt": "3CDE11AD16AD8EBD22E5F4F56E500DE6C1E7B44772417C4E487CA5589F69DD92",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/SoundEngine.javap.txt": "72F296CC0ED6BC57346BD66230B9C01E3760E88FCF9A4ACF1A6328C2B437490E",
+    "work/client-26.3.jar": "4508D006323F24FA02876310C192D739AF56516EB259000AC50F0909A68C9A2D",
+    "rust_client/Cargo.lock": "959EE98980911AA2CD82D7B9CC27464DC549F9AB97F1B1900E67575AC3DE590C",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/SoundEventRegistrationSerializer.javap.txt": "4BBF28D39A75D6068553D0BF520F4205E9EC7B80AFDC235F8EAF89E8D605470D",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/Camera.javap.txt": "DF8F278D811E54773959F5AA52C0D3C81FEEB151C4870375F4696CE941F0B28F",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_fix_attempt2.log": "2665BC5979240B7D33DC9E3801E8DE7B26153C7D2D9174B082C9595A48DA5CD2",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/sound_asset_cache/objects/4a/4a2b2aca57376ac8daf67a9c339914d2ffbe9828": "D9A974978DCFD065A77123EF5FF36E97BD450880A09B64ADF3AC4BC7D3096279",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_core_oracle_attempt1.log": "5A60A112601C95506C037D2653C24493E84B90B055492DF728B03EF353AC800A",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/Sound.javap.latest.txt": "31F26AC78733FB69440EDE6029432A39B89242598ECD02F26054CF91935CDCA6",
+    "rust_client/target/debug/build/rust_client/5b304fe11aac81a0/out/component_prototype_oracle-5b304fe11aac81a0.exe": "EAFBA81CAE6494BC6128C0B8EBA57782704B3EA662585BECDC0B1F173E5DD815",
+    "rust_client/src/lib.rs": "97C5C75D2F7E46B3FF0617A1CF8967B98790897F9C13928820C85AE12FBAB36E",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/ConstantFloat.javap.txt": "C476C8D00ACEA2363A7A162B933421132699DF2964663A8DBD4E0732201478AA",
+    "rust_client/src/audio.rs": "54CA3429D97D63EAB9EFBAB4C544AB9696B50EAB2C0B9D3E47D3E3F57B3E040C",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_fix_attempt1.log": "3A040851CC095536D3711F7F795CB807C682266897531F42BDD5980C13DF1D89",
+    "rust_client/target/debug/build/rust_client/c0a4025899c0abc3/out/mc_client-c0a4025899c0abc3.exe": "105179B19CA329A690C6EA64DED382AE0C132A7B1C4600433E2EEAA779F8922C",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/audio_native_review/AbstractSoundInstance.javap.txt": "D764FB9E1E9E724A424497F798A139BE77FAAB388F458421957948B72B1AD1C9",
+    "rust_client/src/game.rs": "3D373B1B6ECD819164C20F3E30B55E9FE2CCCF5F81D62C1DE0A74AD02A248D07"
+  },
+  "core_checkpoint_sha256": {
+    "lib_rs": "1A909FEF0D78A65823C025C8F83173D9FD1248A074A6AF731BDD45700674085A",
+    "prototypes_bin": "0D891C27503D291C35BF2AB593D8060E6EE97FBB2EC3FFB7CF6DBCFA10408001",
+    "persistent_rs": "7B8978FB576D74E1906AADD86B302B49756DA61C59636CDA99ACD4EAEABBCA78",
+    "prototypes_data": "A31D60683A530B5FEE880A4C4C457B45FC796F79144CA5FB39D003A9D6CEE5D8"
+  },
+  "ogg_fixture": {
+    "path": "F:/Temp/mcx_java26_3_fullscope_20261129/sound_asset_cache/objects/4a/4a2b2aca57376ac8daf67a9c339914d2ffbe9828",
+    "sha1": "4a2b2aca57376ac8daf67a9c339914d2ffbe9828",
+    "sha256": "D9A974978DCFD065A77123EF5FF36E97BD450880A09B64ADF3AC4BC7D3096279",
+    "env": "MC_SOUND_TEST_OGG"
+  },
+  "native_evidence": [
+    "SoundEventRegistrationSerializer: numeric volume/pitch become ConstantFloat providers; positive value validation",
+    "AbstractSoundInstance: sampled Sound volume/pitch multiply packet instance values",
+    "SoundManager Preparations event wrapper: effective weight follows target weighed-event total; returned Sound multiplies providers and inherits selected child attenuation",
+    "Camera.setRotation + SoundEngine.updateSource: listener orientation derives from camera forward/up; ear handedness regression follows camera left vector"
+  ],
+  "boundaries": {
+    "gui_or_listen_test": false,
+    "audio_device_opened": false,
+    "pitch_orientation": "yaw handedness implemented, listener pitch/up-vector tilt remains omitted",
+    "component_oracle": "one non-audio modeled item writer failure remains unresolved",
+    "category_options_and_stream_preload": "not implemented",
+    "selected_resource_pack_reload_layering": "not implemented"
+  },
+  "separate_core_oracle_followup": {
+    "result": "PASS2/2 after FOOD size correction",
+    "log": "prototype_oracle_after_food_fix.log",
+    "log_sha256": "5E11BD7AD5B0AAE40BF5C9D4655E8CE2FDC3213979FF1810431C5EF57D2B7D2D",
+    "note": "Historical failed attempt retained; audio14test source and tested checkpoint unchanged."
+  }
+}

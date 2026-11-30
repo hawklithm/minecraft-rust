@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "source_file": "rust_server/src/game_packets_extra.rs",
+  "source_sha256": "e00b9d199c96638e3295f825d9c9394c52107bca3036a5a1ad2084b808330c7f",
+  "scope": "raw_registry_holder_ids_for_attribute_and_mob_effect_packets",
+  "native_contract": {
+    "attribute_stream_codec": "Attribute.STREAM_CODEC uses ByteBufCodecs.holderRegistry(Registries.ATTRIBUTE).",
+    "mob_effect_stream_codec": "MobEffect.STREAM_CODEC uses ByteBufCodecs.holderRegistry(Registries.MOB_EFFECT).",
+    "holder_registry_codec_32": "ByteBufCodecs$32 encode calls IdMap.getIdOrThrow and writes that raw integer as VarInt; no +1 offset.",
+    "direct_capable_holder_codec_33": "ByteBufCodecs$33 encodes direct holders as 0 and registry holders as raw id+1. This codec is distinct; leave direct-capable sound-event encoding unchanged."
+  },
+  "changed": [
+    "encode_update_attributes now writes raw ATTRIBUTE registry IDs.",
+    "encode_update_mob_effect and encode_remove_mob_effect now write raw MOB_EFFECT registry IDs.",
+    "Updated existing packet layout assertions to raw IDs 16, 5, and 10."
+  ],
+  "unchanged": [
+    "encode_disconnect remains a literal component encoder; the separate encode_translatable_disconnect helper is used for invalid movement keys.",
+    "Sound-event holder encoding is untouched."
+  ],
+  "verification_reported_by_effects_owner": {
+    "active_effects": "2 passed, 0 failed",
+    "mob_effect_layouts": "1 passed, 0 failed",
+    "update_attributes_layout": "1 passed, 0 failed",
+    "execution": "--offline --locked; target F:/Temp/mcx_input_diag_3s_target_20261128",
+    "evidence_limit": "Test command filters and receipt were supplied by the effects owner; this agent did not rerun Cargo.",
+    "exact_commands": [
+      "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml active_effects -- --nocapture",
+      "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml mob_effect_layouts -- --nocapture",
+      "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml update_attributes_layout -- --nocapture"
+    ],
+    "receipt": "F:/Temp/mcx_java26_3_fullscope_20261129/active_effects_test_receipt.json"
+  },
+  "native_evidence": [
+    "native_holder_codecs/ByteBufCodecs.javap.txt",
+    "native_holder_codecs/net_minecraft_network_codec_ByteBufCodecs$32.txt",
+    "native_holder_codecs/net_minecraft_network_codec_ByteBufCodecs$33.txt",
+    "native_holder_codecs/Attribute.javap.txt",
+    "native_holder_codecs/MobEffect.javap.txt"
+  ]
+}

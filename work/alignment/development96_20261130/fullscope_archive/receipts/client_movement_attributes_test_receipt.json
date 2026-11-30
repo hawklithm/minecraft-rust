@@ -1,0 +1,47 @@
+{
+  "feature_id": "world.physics.entity_travel.client_attribute_consumption",
+  "scope_contract": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_movement_attributes_scope.json",
+  "evidence_kind": "targeted_cpu_tests_console_log_and_source_hashes",
+  "tests": [
+    {
+      "command": "cargo test --quiet --lib native_survival_packets_decode_health_air_and_local_attributes",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed; includes raw base 40 + ADD_VALUE -20 => effective 20 before final sanitization"
+    },
+    {
+      "command": "cargo test --quiet --lib survival_status_is_connection_scoped_and_clears_on_respawn_disconnect",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed"
+    },
+    {
+      "command": "cargo test --quiet --lib active_connection_attributes_reach_player_physics_on_session_tick",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed"
+    },
+    {
+      "command": "cargo test --quiet --lib movement_attributes_reach_speed_sneak_jump_and_gravity_consumers",
+      "cwd": "D:\\workspace\\re_minecraft\\rust_client",
+      "exit_code": 0,
+      "result": "1 passed; 0 failed"
+    }
+  ],
+  "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\client_movement_attributes_tests.log",
+  "log_mode": "Cargo console output captured verbatim; warnings retained",
+  "source_sha256": {
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\game.rs": "2bb8a5fb2ac4c038f6132ffae68dbae36d5e7e88403562225bba0a68ea539c4f",
+    "D:\\workspace\\re_minecraft\\rust_client\\src\\physics.rs": "64d8ac146c69409b37039b3e3f596bffe976a48c9f1795f65215d435e471e7f9"
+  },
+  "native_jar": {
+    "path": "D:\\workspace\\re_minecraft\\work\\client-26.3.jar",
+    "sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d"
+  },
+  "native_bindings": [
+    "Player.createAttributes movement_speed base=.10000000149011612 vs generic .7; gravity=.08; jump_strength=.41999998688697815; sneaking_speed=.3; step_height=.6.",
+    "Protocol registry IDs: movement_speed26, gravity18, jump_strength19, sneaking_speed31, step_height33.",
+    "Creative flight reads Abilities.flyingSpeed, not Attributes.FLYING_SPEED."
+  ],
+  "scope_limit": "No GUI, public server, full suite, or standalone/full-platform build; native travel parity remains PARTIAL."
+}

@@ -1,0 +1,37 @@
+{
+  "slice": "restore game-rule runtime consumers on load and wire fluid conversion rules",
+  "commit": "4ea8a498c",
+  "date": "2026-11-29",
+  "native_reference": {
+    "GameRules.java": "LAVA_SOURCE_CONVERSION default false L110, WATER_SOURCE_CONVERSION default true L149, set() calls server.onGameRuleChanged L202",
+    "ServerGamePacketListenerImpl.java": "player-set gamerules also route through GameRules#set with server (L824-828)"
+  },
+  "gap_before_slice": "Water/lava source conversion had a real FluidRuntime implementation but no write path from the rule table; random_tick_speed and locator_bar only reached their runtime consumers after a same-session set; crop speed was explicitly left at default on cold reopen.",
+  "changes": [
+    "BlockWorld::apply_game_rule now forwards water_source_conversion and lava_source_conversion into FluidRuntime.",
+    "World load re-applies stored water/lava source conversion, random_tick_speed and locator_bar values to their runtime consumers.",
+    "Updated cold-reopen test expectation from default 3 to the persisted 7; added a dedicated fluid-conversion rule write/reopen test."
+  ],
+  "build": {
+    "server_test_exe_sha256": "from GAMERULE_CONSUMERS_VERIFY_20261129.log (final_exe_sha256 line)",
+    "client_exe_sha256": "84B0861CA05DD59B067F3558166BB3C47BAD73625FE76D217900277A8829143E"
+  },
+  "checks": [
+    {"filter": "fluid_conversion_rules", "passed": 1, "failed": 0},
+    {"filter": "native_game_rules_survive", "passed": 1, "failed": 0},
+    {"filter": "advance_time", "passed": 2, "failed": 0},
+    {"filter": "advance_weather", "passed": 2, "failed": 0},
+    {"filter": "game_rules", "passed": 14, "failed": 0},
+    {"filter": "fluid", "passed": 30, "failed": 0}
+  ],
+  "pre_existing_failures_verified_on_clean_head": [
+    "potion_contents_listener_applies_scaled_base_custom_and_instant_effects_on_completion",
+    "potion_instant_harm_keeps_player_source_through_damage_pipeline",
+    "shared_drop_partial_pickup_and_metadata_keep_payload"
+  ],
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/GAMERULE_CONSUMERS_VERIFY_20261129.log",
+  "limits": [
+    "Still only 9 of 59 rules have direct runtime consumers; the remaining 50 are persisted and synced without gameplay effects.",
+    "The load-time consumer restoration reads individually rather than via a generic rule-change dispatcher."
+  ]
+}

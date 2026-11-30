@@ -1,0 +1,46 @@
+{
+  "slice": "native /time pause|resume|rate + SB 58 set_game_rule + SB 12 REQUEST_GAMERULE_VALUES",
+  "commit": "ba5c4e460",
+  "date": "2026-11-29",
+  "scope": "rust_server only; client rebuilt for coordinated-build proof only",
+  "native_reference": {
+    "TimeCommand.java": "setPaused (L221-235), setRate (L239-249), MAX_CLOCK_RATE=1000, FloatArgumentType.floatArg(1.0E-5f, 1000.0f) at L94",
+    "ServerClockManager.java": "setPaused L126-130, setRate L132-136, modifyClock L138-147 broadcasts ClientboundSetTimePacket, packNetworkState L221-225",
+    "ServerGamePacketListenerImpl.java": "handleSetGameRule L807-822 (COMMANDS_GAMEMASTERS gate, unknown rule skip), sendGameRuleValues L1973-1984 (SB 12 action 2 only, not on join)",
+    "ServerboundSetGameRulePacket.java": "SB 58 = [varint count] {Identifier key, utf8 value}x count",
+    "PlayerList.java": "sendLevelInfo L617-629 does NOT include ClientboundGameRuleValuesPacket"
+  },
+  "changes": [
+    "rust_server/src/block_interaction.rs: BlockWorld::set_clock_paused / set_clock_rate set the clock state and queue a full clock sync (time_update_pending), matching ServerClockManager#modifyClock.",
+    "rust_server/src/connection.rs: /time pause|resume|rate with native already_paused/already_running/already_same guards and the [1e-5,1000] range; SB 12 action 2 answers CB 40 for operator level >= 2; SB 58 decodes entries and applies them through apply_game_rule, gated on level >= 2 and skipping unknown rules; game_rule_values_payload factored out and shared with the gamerules_sync debug command.",
+    "rust_server/src/game_packets_extra.rs: decode_set_game_rule with a bounded varint reader and per-entry bounded strings; malformed payloads decode to an empty list."
+  ],
+  "correction_to_prior_audit": "The earlier audit said 'CB 40 never sent on join'. Vanilla PlayerList#sendLevelInfo (L617-629) sends only CB 44, clock sync, spawn position, rain events and LEVEL_CHUNKS_LOAD_START; ClientboundGameRuleValuesPacket is sent only from ServerGamePacketListenerImpl#sendGameRuleValues on SB 12 action 2. The gap was the missing SB 12 action 2 handler (and SB 58), both now implemented.",
+  "build": {
+    "server": "cargo test --lib --no-run, warm target F:/Temp/mcx_server_3t_target_20261128_v1, finished in 21.71s",
+    "server_test_exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/ff925a2d8ca41d9b/out/rust_server-ff925a2d8ca41d9b.exe",
+    "server_test_exe_sha256": "63687276486318790E90BB9924BD29DAC40DD5AA771C5F98ABA5632EB03C7BCE",
+    "client": "cargo build, rust_client/target, finished in 43.11s",
+    "client_exe": "D:/workspace/re_minecraft/rust_client/target/debug/mc_client.exe",
+    "client_exe_sha256": "0757C0A9877667662851D31724868D3AE3862CBA258ED7C6E269D9B7F1E79CB6"
+  },
+  "checks": [
+    {"filter": "set_game_rule_decodes", "passed": 1, "failed": 0},
+    {"filter": "time_command", "passed": 5, "failed": 0},
+    {"filter": "game_rule_values_payload", "passed": 1, "failed": 0},
+    {"filter": "game_packets_extra", "passed": 63, "failed": 0},
+    {"filter": "connection::", "passed": 53, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "game_rules", "passed": 14, "failed": 0},
+    {"filter": "world_border", "passed": 12, "failed": 0},
+    {"filter": "border", "passed": 21, "failed": 0},
+    {"filter": "clock_saved_data", "passed": 20, "failed": 0}
+  ],
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/TIME_RATE_GAMERULE_SB58_VERIFY_20261129.log",
+  "limits": [
+    "SB 58 and SB 12 action 2 are exercised at the decoder/payload/command level, not through a live loopback socket in this slice.",
+    "gamerule consumers still cover only natural regeneration, random tick speed and locator bar; the other stored rules persist and report but have no runtime consumer.",
+    "No time markers, timelines or per-dimension clocks; the overworld clock is the only live clock.",
+    "No GUI/vanilla-grid or real-account acceptance; those remain BLOCKED separately."
+  ]
+}

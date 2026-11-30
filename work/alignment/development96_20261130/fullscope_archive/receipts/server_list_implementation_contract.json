@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.multiplayer_server_list",
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "scope": "Implement the listed multiplayer server-list lifecycle in the existing Rust client. Preserve current servers.json compatibility and do not contact public servers during development checks.",
+  "deliverables": [
+    {
+      "id": "persistence_reorder",
+      "contract": "Add move-up and move-down operations on saved rows; preserve row data and order across existing JSON load/save."
+    },
+    {
+      "id": "delete_confirmation",
+      "contract": "Deleting a selected row first enters a confirmation state; confirm removes and persists the selected row, cancel leaves it intact."
+    },
+    {
+      "id": "per_row_status",
+      "contract": "Each saved row displays its own asynchronous status, latency, player counts, and failure reason. A single worker processes at most five status requests concurrently."
+    },
+    {
+      "id": "refresh_stale_guard",
+      "contract": "Refresh atomically replaces the current bounded probe batch; canceled, superseded, removed, or no-longer-current row results are discarded, and closing the screen cancels outstanding probes."
+    },
+    {
+      "id": "selection_connect_compat",
+      "contract": "Keep existing selection, add/edit, direct connect, list load/save, and row activation behavior compatible."
+    },
+    {
+      "id": "saved_row_navigation",
+      "contract": "Saved rows beyond the visible six can be reached by scrolling and keyboard focus; selection is revealed, and offsets clamp after list changes."
+    }
+  ],
+  "ownership": {
+    "rust_client/src/renderer/servers.rs": "saved list reordering and lightweight status/result ownership primitives; preserve serialized JSON shape",
+    "rust_client/src/renderer/screens.rs": "widgets for move/delete-confirm/refresh actions",
+    "rust_client/src/renderer/window.rs": "input dispatch, asynchronous request lifecycle, cancellation/stale-result handling, list persistence",
+    "rust_client/src/renderer/hud.rs": "row status and confirmation rendering",
+    "options.rs": "not required; existing server_list_path already resolves compatible servers.json"
+  },
+  "native_reference": {
+    "jar": "D:/workspace/re_minecraft/work/client-26.3.jar",
+    "classes": [
+      "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen",
+      "net/minecraft/client/gui/screens/multiplayer/ServerSelectionList",
+      "net/minecraft/client/multiplayer/ServerStatusPinger"
+    ],
+    "verified_declarations": [
+      "JoinMultiplayerScreen owns ServerSelectionList and getPinger/getServers; tick/removed lifecycle",
+      "ServerSelectionList.updateOnlineServers and removed lifecycle",
+      "ServerStatusPinger.pingServer/tick/removeAll"
+    ]
+  },
+  "validation": {
+    "allowed": "Targeted basic unit tests for reorder/persistence, per-row status ownership, and cancel/stale completion.",
+    "excluded": [
+      "GUI",
+      "full test suite",
+      "standalone/full-platform build",
+      "public server network calls"
+    ]
+  },
+  "compatibility_constraints": [
+    "No new dependencies.",
+    "Do not change servers.json schema.",
+    "Do not modify physics.rs or component_core."
+  ],
+  "scope_note": "The 154-screen-family native census is a global completeness anchor, not a per-feature variant denominator; this server-list feature has no 154-variant requirement."
+}

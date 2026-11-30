@@ -1,0 +1,47 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "3547a19bc47bb608eab677d2837d19a4c73146fb",
+  "feature_ids": [
+    "server.item_use",
+    "server.effects",
+    "server.components"
+  ],
+  "implemented": [
+    "Real completion invokes PotionContents base then ordered custom effects before generic effects",
+    "Native visible duration scaling and effective component override/removal",
+    "Instant heal/harm/saturation use actual player pipelines and indirectMagic owner/source",
+    "Component54 raw float wire, Native Float equality/hash, numeric NBT coercion and persistent range",
+    "Native default food/consumable/scale data and reproducible exporter for1658items",
+    "Correct FOOD preflight encoding size"
+  ],
+  "validation": {
+    "server_potion_filter": {
+      "passed": 5,
+      "receipt": "potion_consume_test_receipt.json",
+      "note": "Server exe predates only subsequent FOOD size correction; not relabeled as final dependency build."
+    },
+    "core_scale_filter": {
+      "passed": 1,
+      "log": "potion_core_attempt_007.log"
+    },
+    "core_food_size_filter": {
+      "passed": 1,
+      "log": "potion_core_food_checked_output_attempt_001.log"
+    },
+    "existing_client_prototype_oracle": {
+      "passed": 2,
+      "item_defaults": 1658,
+      "normalization_cases": 224,
+      "log": "prototype_oracle_after_food_fix.log",
+      "log_sha256": "5E11BD7AD5B0AAE40BF5C9D4655E8CE2FDC3213979FF1810431C5EF57D2B7D2D"
+    }
+  },
+  "remaining": [
+    "UseRemainder, consumption sounds/random teleport/statistics",
+    "Full40effect gameplay and mob consumers plus client presentation",
+    "Fatal instantaneous-consumption inventory/death alias semantics",
+    "Dynamic potion registry reload"
+  ],
+  "gui_or_live_parity_claim": false,
+  "pushed": false
+}

@@ -1,0 +1,28 @@
+{
+  "result": "ACTIVE_EFFECT_STATE_SLICE_ACCEPTED",
+  "scope": [
+    "rust_server/src/block_interaction.rs",
+    "rust_server/src/mob_effects.rs",
+    "rust_server/src/storage.rs"
+  ],
+  "unique_passing_tests": 5,
+  "tests": [
+    "block_interaction::tests::active_effects_save_before_leave_clear_and_restore_on_join",
+    "game_packets_extra::tests::mob_effect_layouts",
+    "game_packets_extra::tests::update_attributes_layout",
+    "mob_effects::tests::active_effects_merge_hidden_effect_and_expire_in_order",
+    "mob_effects::tests::native_effect_update_handles_longer_weaker_and_infinite_durations"
+  ],
+  "dependency": "7bf6e3f03 native raw-holder codecs",
+  "implemented": "Consume-effect active state merge/hidden countdown/infinite durations, player Resistance damage context, active_effects NBT with unsigned amplifier/Details hidden chain, save-before-leave removal and restore, existing send_to update path.",
+  "remaining": [
+    "Pairing/self-login full replay integration",
+    "Tag holder-set removal",
+    "Other attribute modifiers and complete equipment/local sprint merge",
+    "Periodic/instant effect gameplay handlers",
+    "PlaySound and TeleportRandomly consume effects",
+    "Statistics and Use Remainder",
+    "Native full effect callback, visual and timing parity"
+  ],
+  "parity_claim": false
+}

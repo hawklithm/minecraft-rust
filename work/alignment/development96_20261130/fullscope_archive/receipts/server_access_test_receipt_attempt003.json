@@ -1,0 +1,61 @@
+{
+  "attempt": 3,
+  "build_command": "cargo test --offline --locked --manifest-path rust_server\\Cargo.toml --no-run",
+  "compile_log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\server_access_compile_attempt_003.log",
+  "compile_log_sha256": "323035CA345DA26D79D2F9DE51D71586E8702787514BF0DE41A850F159AF1FB9",
+  "test_executable": "F:\\Temp\\mcx_server_3t_target_20261128_v1\\debug\\build\\rust_server\\3b6fb0f6d6ff0141\\out\\rust_server-3b6fb0f6d6ff0141.exe",
+  "test_executable_sha256": "DA8D2A31E8E4246884B33BFCAAE698FFCED0317F7484B29A579CBD19510F5345",
+  "sources": [
+    {
+      "path": "rust_server/src/server_access.rs",
+      "sha256": "B12F67D240F6AC92A710651E12C716FDA0B0640E735B7FD1C211011D6BBEED43"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "83BA42DB09FE6B2CEFF91183C5573F8AFFCCA16A8A9DAF5C49FFA1E02EA3F872"
+    },
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "53D04E6C436B05CA5AF8F4B521E42246B6A01B80AA1D190256F5B5711203C6B1"
+    },
+    {
+      "path": "rust_server/src/server.rs",
+      "sha256": "ADD18E68FE092E69E2174DBCD3BB000AEDC2A47A21CEC2CEF4837E1D147C0BFD"
+    },
+    {
+      "path": "rust_server/src/session.rs",
+      "sha256": "34EEBBF0F9763A9647F35E825F38E071C0684B5CD5E6E02F353BE9ED36FA4428"
+    }
+  ],
+  "filters": [
+    {
+      "filter": "ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack",
+      "expected_pass": true,
+      "actual_pass": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_final_ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack.log",
+      "log_sha256": "85A8A02758372D9BCF937748858571BEF521020C8B2AA7957D2EEED56B4A7D8F"
+    },
+    {
+      "filter": "completed_use_runs_random_teleport_and_resolves_native_support_scan",
+      "expected_pass": false,
+      "actual_pass": false,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_final_completed_use_runs_random_teleport_and_resolves_native_support_scan.log",
+      "log_sha256": "1F526E81030720200A5F979ADE03546CD37EAAB9D298FB59A38CE803B164C314"
+    },
+    {
+      "filter": "random_teleport_rejects_collision_without_mutating_world_position",
+      "expected_pass": true,
+      "actual_pass": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_final_random_teleport_rejects_collision_without_mutating_world_position.log",
+      "log_sha256": "CEE9C91D63C1F5AADA3265ED614A6216727589333C66F548A82936C9D11A5C9F"
+    },
+    {
+      "filter": "playerdata_prepare_is_isolated_until_token_owned_commit_and_leave",
+      "expected_pass": true,
+      "actual_pass": true,
+      "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\access_final_playerdata_prepare_is_isolated_until_token_owned_commit_and_leave.log",
+      "log_sha256": "E7E67AAB0FCAE6C88596BF4FD56FEF0867810A18A2DFAE097F5D5A965D398E40"
+    }
+  ],
+  "note": "Build succeeded. Core teleport/entity and playerdata filters: 3/4 passed; random teleport side-effect test is currently blocked on missing CB_SOUND ID 119. Access filters and Root filters passed in attempt 002."
+}

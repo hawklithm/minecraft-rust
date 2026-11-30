@@ -1,0 +1,28 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "feature_id": "world.physics.player_movement_authority",
+  "status": "QUEUED_AFTER_CURRENT_SERVER_USE_SLICE",
+  "priority": "CORE_GAMEPLAY",
+  "native_evidence": "player_travel_native/movement_method_bindings.json",
+  "current_source": {
+    "dispatch": "rust_server/src/connection.rs move_player_* branch calls player.report then world.set_player_pos before any collision admission",
+    "simulation": "rust_server/src/simulation.rs SimPlayer::report overwrites position and resets velocity"
+  },
+  "implementation_requirements": [
+    "Decode all native movement packet variants with the correct presence fields/flags and reject invalid layout without mutating world state.",
+    "Port handleMovePlayer and handlePlayerPositionChange admission in native order: invalid values, client-loaded gate, pending teleport gate, old/new pose and velocity references, rate allowance, collision movement, moved-wrongly/new-collision decision, correction, then accepted pose and downstream state.",
+    "Keep native exemptions and PLAYER_MOVEMENT_CHECK/ELYTRA_MOVEMENT_CHECK gamerules. Do not replace exact native gates with a globally stricter rejection policy.",
+    "Use shared native shape queries in collision movement with the proper entity/context and movement box; do not sample only destination feet or treat dynamic shapes as empty.",
+    "Feed accepted pose only to chunk/entity visibility, fall/contact/food statistics and authoritative persistence; rejected requests must retain old pose and use native correction/ack state."
+  ],
+  "verified_native_details": {
+    "containsInvalidValues": "Positions are tested with Double.isNaN; rotation floats use Floats.isFinite. Native clamping and remaining gates must be bound separately; blanket position-finite rejection is not established by this method.",
+    "movement_exemptions": "shouldCheckPlayerMovement skips singleplayer owner and dimension transition; reads PLAYER_MOVEMENT_CHECK then ELYTRA_MOVEMENT_CHECK for fall-flying."
+  },
+  "ownership_constraint": "connection.rs/block_interaction.rs are currently owned by the consume-gameplay agent. Start implementation after that slice freezes or agree explicit nonoverlap. New movement module may be used if it is the real production path; no test-only mirror.",
+  "validation": "A few deterministic CPU tests covering accepted movement, collision/correction and preserved pose on rejection using actual production admission. No GUI or broad four-grid runs in phase A.",
+  "scope_guard": "This is an implementation queue, not a completion claim. Parent entity travel still requires all locomotion modes."
+}

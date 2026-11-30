@@ -1,0 +1,40 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777,
+    "server_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"
+  },
+  "status": "REVIEW_IN_PROGRESS_NOT_ACCEPTANCE",
+  "primary_source": "player_travel_native/ServerGamePacketListenerImpl.javap.txt",
+  "findings": [
+    {
+      "method": "handleAcceptTeleportPacket",
+      "rule": "A latest matching ID without a pending target disconnects; other IDs are stale.",
+      "native_offsets": "12..66"
+    },
+    {
+      "method": "teleport(PositionMoveRotation,Set)",
+      "rule": "Increment first; reset ID to zero when incremented ID equals Integer.MAX_VALUE.",
+      "native_offsets": "8..30"
+    },
+    {
+      "method": "handleMovePlayer",
+      "rule": "Second position report before client_tick_end disconnects; pending teleport still applies wrapped incoming rotation.",
+      "native_offsets": "54..81;138..160"
+    },
+    {
+      "method": "handlePlayerAbilities",
+      "rule": "Only writes flying=requested&&mayfly, with no immediate CB65 echo.",
+      "native_offsets": "12..47"
+    },
+    {
+      "method": "ChatType.static",
+      "rule": "Uses ByteBufCodecs.holder(key,directCodec); reference ID plus one is correct, unlike Attribute/MobEffect raw holderRegistry."
+    },
+    {
+      "method": "ClientboundAwardStatsPacket/Stat/StatType",
+      "rule": "Map entry is raw stat-type ID, raw stat-value ID, then count VarInt; current pair encoder incomplete."
+    }
+  ],
+  "testing_policy": "Only focused basic CPU tests during feature implementation; no GUI acceptance."
+}

@@ -1,0 +1,77 @@
+{
+  "native_extra_codecs_nbtop_review_sha256": "9425AE0025E20E01ECF6847C95203CAFACB5CCF5B4DD9ED819286C4B3CE29154",
+  "status": "verified_partial_parent_feature",
+  "server_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "tests": [
+    {
+      "passed": 1,
+      "failed": 0,
+      "filter": "potion_duration_scale_uses_native_float_codecs_hash_and_prototype_defaults",
+      "log_sha256": "50B8DCDE032C715EE0ABAD15664CA89C5582045B3F0118C9DF3DA92DD122C665",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_core_attempt_007.log",
+      "kind": "component_core cargo"
+    },
+    {
+      "test_exe_sha256": "A7F5821D79AEC60333FB7C039A9B71419BCBF6076A2F19A82727769DE1E144B6",
+      "log_sha256": "E7D76455E520413461257E734C8750C86AF21EBC11A731969D7172D9D71CF793",
+      "passed": 1,
+      "test_exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+      "kind": "rust_server cargo compile + listener filter",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_server_test_attempt_001.log",
+      "filter": "potion_contents_listener_applies_scaled_base_custom_and_instant_effects_on_completion",
+      "failed": 0
+    },
+    {
+      "passed": 5,
+      "failed": 0,
+      "filter": "potion_",
+      "log_sha256": "BEA4640BCACBC783B9289F24977B8C99570B76DA6E632357471093595D06D7DF",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_server_direct_test_attempt_001.log",
+      "kind": "rust_server reused test exe"
+    },
+    {
+      "passed": 2,
+      "test_exe_sha256": "A7F5821D79AEC60333FB7C039A9B71419BCBF6076A2F19A82727769DE1E144B6",
+      "failed": 0,
+      "filter": "login_packet_validation_tests",
+      "log_sha256": "43BBF1277C69AD6FE9D6910EAEB4157CA2BB3578EDB968261C07C97BF8C54921",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/login_packet_validation_test_attempt_001.log",
+      "kind": "checked login reused test exe"
+    },
+    {
+      "kind": "component_core cargo final FOOD checked-output regression",
+      "filter": "food_component_round_trips_wire_persistent_and_hash",
+      "passed": 1,
+      "failed": 0,
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/potion_core_food_checked_output_attempt_001.log",
+      "log_sha256": "2D39FF51FEB062441114B1067363BA0A5E8C3804B4038A6B49270C1F8068D43A",
+      "source_checked_output_sha256": "37F82DF7A433060965B136320BF0ACE5BB2E6AF46C0520C9295B58C2F47656F0"
+    },
+    {
+      "kind": "rust_client existing fixture oracle",
+      "filter": "--test component_prototype_oracle",
+      "passed": 2,
+      "failed": 0,
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/prototype_oracle_after_food_fix.log",
+      "log_sha256": "5E11BD7AD5B0AAE40BF5C9D4655E8CE2FDC3213979FF1810431C5EF57D2B7D2D",
+      "test_exe_sha256": "550D0C9A8962AF8C91C03CFE90E231717D835365AF1C10B86C4FEADD2729214D",
+      "core_checked_output_sha256": "37F82DF7A433060965B136320BF0ACE5BB2E6AF46C0520C9295B58C2F47656F0",
+      "fixture_sha256": "27051BD3B6F3A0C54EBFD91B6088BFC088245554AD76C5439F13243E2D0BF57C",
+      "normalization_fixture_sha256": "E8060A51846A8007741E0CB33C32FF281531DAD41AB00DD38A937FF9F2DD6F45"
+    }
+  ],
+  "native_potion_contents_dump_sha256": "344DFE97ECDFD4FE5EF73B1DEFBF87A150AB379DEC914F9B28F2F24909FBF31F",
+  "notes": [
+    "The potion_ filter has one incidental entity_types::potion_pair_out_of_alphabetical_order test in addition to four focused potion tests.",
+    "Client oracle test remains pending audio-owner execution.",
+    "Fatal instant-harm inventory-drop alias semantics remain outside this modeled boundary; tested nonfatal harm.",
+    "No GUI or full test suite run."
+  ],
+  "native_potion_registry_sha256": "4DF817DE88B7B74B7AD34F3B953BED30272722C988B6A4341005DFAB9C98DE48",
+  "slice": "potion_contents_consume_listener",
+  "source_identity_notes": [
+    "Server potion compile/test executable was built before the final FOOD checked-output size correction: it used checked_output.rs SHA 00503AEC12B17F679435AD075970A0309EF882B9CDF7C911FD2332ECAED17E92. It validates potion listener/runtime but not the final FOOD writer-size fix.",
+    "The final FOOD checked-output correction has its own passing component_core filter. Movement is editing shared server sources, so no server rebuild was run after this Core-only correction. A later coordinated server compile is needed to include the final Core hash.",
+    "Client component_prototype_oracle final rerun passed 2/2 using Core checked-output FOOD fix, updated Native fixtures, and exact server jar export."
+  ]
+}

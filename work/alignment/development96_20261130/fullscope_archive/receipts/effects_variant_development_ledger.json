@@ -1,0 +1,251 @@
+{
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "parent": "server.effects",
+  "state_scope": "ActiveEffect merge, expiry, persistence and wire state are shared; each effect still needs its real gameplay and client consumer.",
+  "percentage_credit": false,
+  "variants": [
+    {
+      "name": "minecraft:speed",
+      "raw_id": 0,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:slowness",
+      "raw_id": 1,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:haste",
+      "raw_id": 2,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:mining_fatigue",
+      "raw_id": 3,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:strength",
+      "raw_id": 4,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:instant_health",
+      "raw_id": 5,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:instant_damage",
+      "raw_id": 6,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:jump_boost",
+      "raw_id": 7,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:nausea",
+      "raw_id": 8,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:regeneration",
+      "raw_id": 9,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:resistance",
+      "raw_id": 10,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:fire_resistance",
+      "raw_id": 11,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:water_breathing",
+      "raw_id": 12,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:invisibility",
+      "raw_id": 13,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:blindness",
+      "raw_id": 14,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:night_vision",
+      "raw_id": 15,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:hunger",
+      "raw_id": 16,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:weakness",
+      "raw_id": 17,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:poison",
+      "raw_id": 18,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:wither",
+      "raw_id": 19,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:health_boost",
+      "raw_id": 20,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:absorption",
+      "raw_id": 21,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:saturation",
+      "raw_id": 22,
+      "gameplay_state": "PARTIAL",
+      "remaining": "Player gameplay consumer implemented and covered by a targeted CPU test. Still PARTIAL: mob runtime consumer, PotionContents listener/source wiring, complete client attribute/status presentation and remaining lifecycle behavior are not complete."
+    },
+    {
+      "name": "minecraft:glowing",
+      "raw_id": 23,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:levitation",
+      "raw_id": 24,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:luck",
+      "raw_id": 25,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:unluck",
+      "raw_id": 26,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:slow_falling",
+      "raw_id": 27,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:conduit_power",
+      "raw_id": 28,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:dolphins_grace",
+      "raw_id": 29,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:bad_omen",
+      "raw_id": 30,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:hero_of_the_village",
+      "raw_id": 31,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:darkness",
+      "raw_id": 32,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:trial_omen",
+      "raw_id": 33,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:raid_omen",
+      "raw_id": 34,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:wind_charged",
+      "raw_id": 35,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:weaving",
+      "raw_id": 36,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:oozing",
+      "raw_id": 37,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:infested",
+      "raw_id": 38,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    },
+    {
+      "name": "minecraft:breath_of_the_nautilus",
+      "raw_id": 39,
+      "gameplay_state": "UNREVIEWED",
+      "remaining": "Requires source-bound server and client behavior audit; shared state-only transport gives no variant completion credit."
+    }
+  ]
+}

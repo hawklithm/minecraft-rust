@@ -1,0 +1,62 @@
+{
+  "slice": "native game rule saved data and gamerule command consumer",
+  "date": "2026-11-29",
+  "commit": "6ef907b66",
+  "base_head": "1a07d609b",
+  "push": false,
+  "target": {"minecraft": "26.3", "protocol": 777, "data_version": 5023},
+  "sources": [
+    {"path": "rust_server/src/game_rules_saved_data.rs", "status": "new", "sha256": "ea561deec59f130f58d7063396229f38a2b5f5ff86b966e64c3d9be7acb3a0ea"},
+    {"path": "rust_server/src/block_interaction.rs", "sha256": "be8de83f511046802038cb29599ddddb5571237cbed28432d761c7d435b02f32"},
+    {"path": "rust_server/src/connection.rs", "sha256": "3d0995bbee879c1a48057c59e117aead6f426cadb555b9628c5ce4b9364958d2"},
+    {"path": "rust_server/src/clock_saved_data.rs", "sha256": "aceaba4dcaf897cab9653596355df7a8e767740455847ac2a809834617ad3ba1"},
+    {"path": "rust_server/src/lib.rs", "sha256": "28f13da5657a6f3e784c680dd65caacd0915b86a9f14f03e30938242a2781283"}
+  ],
+  "vanilla_ground_truth": [
+    "net/minecraft/world/level/gamerules/GameRuleMap.java: SavedDataType TYPE = new SavedDataType(Identifier.withDefaultNamespace(\"game_rules\"), GameRuleMap::of, CODEC, DataFixTypes.SAVED_DATA_GAME_RULES) — file name is data/minecraft/game_rules.dat",
+    "GameRuleMap.java CODEC = Codec.dispatchedMap(BuiltInRegistries.GAME_RULE.byNameCodec(), rule -> rule.valueCodec()) — the data payload is a flat map keyed by the full rule identifier, with no extra wrapper",
+    "GameRuleMap#of fills every registered rule with its default; #get/#set/#contains operate on that one map",
+    "local 26.3 world sample E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/data/minecraft/game_rules.dat (819 bytes gzip, 1966 bytes NBT, sha256 3e40c990770f991b2400234824adbf58349e8b21bd0b897df191d5917b5a74f7) confirms the layout {data:{59 rules}, DataVersion:5023} with TAG_Byte for bool rules and TAG_Int for int rules"
+  ],
+  "implemented": [
+    "GameRulesSavedData decodes and encodes data/minecraft/game_rules.dat with the native envelope and native value types; a value that is neither TAG_Byte nor TAG_Int is an error rather than a coercion",
+    "bounded compressed and decompressed reads, same-directory temp+sync+rename install, and a stale-temp retry so one crash cannot permanently break saving",
+    "the lossless-or-fail-closed NBT scanner is shared in behaviour with the clock sidecar: duplicate names, non-canonical modified UTF, untyped empty lists, list-compound collapse, negative zero and non-canonical NaN payloads are readable but block every write",
+    "unknown rules of a legal type are preserved verbatim across a rewrite",
+    "a wrong DataVersion is refused with an explicit 5023 message",
+    "BlockWorld loads the rule map before WorldStorage opens (so a corrupt file fails before any world write), seeds a fresh world from GAME_RULE_DEFAULTS, and saves the map with the clock and weather sidecars",
+    "the legacy level.dat naturalRegeneration flag is migrated into the rule on first load and the native rule wins on later opens",
+    "/gamerule now reads and writes the native map: no-arg lists every stored rule, `gamerule <name>` reports the stored value or unknown, `gamerule <name> <value>` validates against the declared registry type and errors on mismatch",
+    "the two existing production consumers stay wired: natural regeneration mirrors to the old field, randomTickSpeed drives the crop sampler, locatorBar drives the waypoint gate",
+    "CB 40 gamerule_values sync now reports the world's stored rules instead of the pinned table with one hardcoded override"
+  ],
+  "checks": [
+    {"filter": "game_rules_saved_data", "run": 13, "passed": 13},
+    {"filter": "native_game_rules", "run": 1, "passed": 1},
+    {"filter": "a_native_rule_file", "run": 1, "passed": 1},
+    {"filter": "legacy_natural_regen", "run": 1, "passed": 1},
+    {"filter": "worldclock", "run": 21, "passed": 21},
+    {"filter": "clock_saved_data", "run": 20, "passed": 20},
+    {"filter": "local_server::tests", "run": 6, "passed": 6},
+    {"filter": "storage::tests", "run": 59, "passed": 59},
+    {"filter": "time_command", "run": 4, "passed": 4},
+    {"filter": "gamerule", "run": 1, "passed": 1},
+    {"filter": "whitelist", "run": 7, "passed": 7}
+  ],
+  "checks_log": "F:/Temp/mcx_java26_3_fullscope_20261129/GAMERULES_VERIFY3_20261129.log",
+  "builds": [
+    {"command": "cargo test --lib --no-run --offline --target-dir F:/Temp/mcx_server_3t_target_20261128_v1", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/GAMERULES_BUILD7_20261129.log", "new_lib_test_executable_sha256": "5e8b1a219ee9ada49fdd7dd8d11d89427300e95eb13c72dff2834b528854c847"},
+    {"command": "cargo build --offline --target-dir D:/workspace/re_minecraft/rust_client/target", "result": "success", "log": "F:/Temp/mcx_java26_3_fullscope_20261129/CLIENT_COORDINATED_BUILD6_20261129.log", "binary_sha256": "6d749d1fafdbda81a2e3caf7a702d3795004396866b0466e0edb47ef7feb01f3"}
+  ],
+  "failed_attempts_kept": [
+    "2 compile errors: &&str comparison against a literal in from_defaults, and a non-exhaustive match on the declared rule kind (now an explicit Some(other) arm)",
+    "1 wrong test of mine: a negative-zero float placed inside `data` is rejected as an illegal rule type, which is correct; the loss-scan case moved to a future root-level field and a separate test now covers legal-type unknown rules being preserved"
+  ],
+  "limitations": [
+    "only the rules the runtime already consumed are re-applied on load (natural regeneration); randomTickSpeed and locatorBar are written and persisted but their runtime state starts at the module defaults until the rule is next set",
+    "the remaining 56 pinned rules have no consumer yet, so a stored value is faithfully persisted and reported but does not change behaviour",
+    "gamerule name aliases are limited to the ones the command already accepted (naturalRegeneration plus snake_case fallback); the full native alias/argument grammar is not implemented",
+    "no GUI, no real client packet assertion, no vanilla grid; CPU and isolated storage only",
+    "cross-file crash consistency between game_rules.dat, the clock/weather sidecars and level.dat is still not transactional"
+  ]
+}

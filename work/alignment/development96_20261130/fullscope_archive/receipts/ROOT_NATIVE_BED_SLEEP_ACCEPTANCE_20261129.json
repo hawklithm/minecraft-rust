@@ -1,0 +1,39 @@
+{
+  "slice": "bed sleeping, sleepCounter and dawn skip",
+  "commit": "7ccdb93ae",
+  "date": "2026-11-29",
+  "native_reference": {
+    "ServerPlayer.java": "startSleepInBed L1340-1379, respawn point set before canSleep L1353-1355, stopSleepInBed L1409-1417",
+    "Player.java": "sleepCounter L161, SLEEP_DURATION=100 L135-136, tick L244-263, isSleepingLongEnough L1297-1298",
+    "LivingEntity.java": "startSleeping L3651-3671, stopSleeping L3712-3739, isSleeping L3647-3649",
+    "ServerLevel.java": "tick sleep check L347-357, wakeUpAllPlayers L461-468, resetWeatherCycle L742-748",
+    "ServerGamePacketListenerImpl.java": "handlePlayerCommand action 0 STOP_SLEEPING L1775-1794",
+    "AbstractBedBlock.java": "useWithoutItem L84-116",
+    "Timelines.java": "WAKE_UP_FROM_SLEEP marker at ticks 0, period 24000 L43"
+  },
+  "correction_to_earlier_assumption": "26.3 has no increaseSleepTime/decreaseSleepTime; waking is NOT client_command. client_command SB 12 only handles respawn/stats/gamerules. Manual wake is SB 42 player_command action 0.",
+  "changes": [
+    "BlockWorld: per-player sleeping_pos/sleep_counter; try_start_sleeping with bed HEAD/foot, OCCUPIED, range, dark-outside checks; stop_sleeping with forceful/peaceful counter reset and OCCUPIED cleared.",
+    "World tick increments sleepCounter (cap 100) and, when all non-spectator players are deep sleepers and ADVANCE_TIME is on, moves the clock to the next 24000-multiple, wakes all sleepers and resets weather with ADVANCE_WEATHER.",
+    "connection.rs: bed empty-hand use enters sleep and sends CB 73 player_position; SB 42 action 0 wakes with CB 2 animate action 0 and a standing-position CB 73."
+  ],
+  "checks": [
+    {"filter": "sleeping_in_a_bed", "passed": 1, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0},
+    {"filter": "daylight", "passed": 4, "failed": 0},
+    {"filter": "redstone", "passed": 24, "failed": 0},
+    {"filter": "fluid", "passed": 30, "failed": 0},
+    {"filter": "the_world_clock_advances", "passed": 1, "failed": 0}
+  ],
+  "server_test_exe_sha256": "8AAE46B4C7A65361F42BA46F440C1698BC103A16ECA5CB88C85C58E26C8F669B",
+  "client_exe_sha256": "EC3DE21F826CE78A529B4123388478C488CEBB37F17DDEAC00BE42ACFE9461A5",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/BED_SLEEP_VERIFY_20261129.log",
+  "limits": [
+    "No sync of SLEEPING_POS_ID / Pose.SLEEPING via CB 101 set_entity_data; other players do not visually see the sleeping pose.",
+    "No bed respawn point: respawn still uses the fixed WORLD_SPAWN; the research contract notes where to add it.",
+    "No villager-kick on OCCUPIED, no BedRule variants (DESTROY_ON_USE / NEVER), monster-proximity guard, obstruction check, or overlay messages.",
+    "Dawn uses all non-spectator vitals entries as the active player count rather than the full SleepStatus with spectators excluded from active players.",
+    "No forceful-wake paths (bed broken, disconnect, dimension transfer, rule change)."
+  ]
+}

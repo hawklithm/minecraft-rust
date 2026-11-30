@@ -1,0 +1,105 @@
+{
+  "feature": "login_state_and_session_admission",
+  "protocol": 777,
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "native_evidence": {
+    "login_listener": "login_admission_native/ServerLoginPacketListenerImpl.javap.txt",
+    "player_list": "login_admission_native/PlayerList.javap.txt",
+    "configuration_listener": "login_admission_native/ServerConfigurationPacketListenerImpl.javap.txt",
+    "hello_codec": "login_admission_native/net$minecraft$network$protocol$login$ServerboundHelloPacket.javap.txt",
+    "login_ack_codec": "login_admission_native/net$minecraft$network$protocol$login$ServerboundLoginAcknowledgedPacket.javap.txt",
+    "prepare_spawn": "login_admission_native/net$minecraft$server$network$config$PrepareSpawnTask.javap.txt"
+  },
+  "native_contract": {
+    "hello": "Login listener begins HELLO; handleHello requires HELLO and calls StringUtil.isValidPlayerName. ServerboundHelloPacket codec reads readUtf(16) followed by UUID; the handler uses the authenticated/offline profile identity, not the client UUID. StringUtil rule from fixed jar: Java String.length<=16 and no UTF-16 code unit <=32 or >=127; empty and printable punctuation pass this method.",
+    "capacity_before_login_finished": "verifyLoginAndFinishConnectionSetup calls PlayerList.canPlayerLogin after profile authentication and before compression/LoginFinished. Policy order: user ban, whitelist, IP ban, then current player count >= max unless canBypassPlayerLimit. PlayerList base implementation returns false, but dedicated DedicatedPlayerList overrides it to consult ops.json OperatorList.canBypassPlayerLimit(NameAndId), keyed by authenticated UUID and the bypassesPlayerLimit field. Do not treat the base false as the dedicated-server contract.",
+    "duplicate_at_login": "Only after canPlayerLogin passes, disconnectAllPlayersWithProfile(UUID) disconnects every matching listed player and returns whether any existed. If true listener enters WAITING_FOR_DUPE_DISCONNECT and waits until PlayerList.getPlayer(UUID) is null before sending LoginFinished. If none existed it sends LoginFinished immediately.",
+    "login_timeout": "ServerLoginPacketListenerImpl.tick increments one listener counter each server tick; when it equals 600 it disconnects multiplayer.disconnect.slow_login. While waiting for duplicate disconnect it polls getPlayer(UUID) before increment/timeout.",
+    "login_ack": "ServerboundLoginAcknowledgedPacket is StreamCodec.unit. It is accepted only in PROTOCOL_SWITCHING; Native switches to ConfigurationProtocols and creates a new ServerConfigurationPacketListenerImpl with CommonListenerCookie.",
+    "configuration_finish": "PrepareSpawnTask.start is a pre-finish prepare phase: it calls PlayerList.loadPlayerData(NameAndId), derives saved position/dimension/rotation, and asynchronously prepares destination chunks. It does not place/register a ServerPlayer. On client finish, Native finishes JoinWorldTask, switches outbound protocol to GAME, rejects if PlayerList.getPlayer(UUID) exists, repeats canPlayerLogin, then calls ready PrepareSpawnTask.spawnPlayer; actual placeNewPlayer/PlayerList registration occurs there.",
+    "duplicate_identity": "duplicate matching is UUID-based, not username-based. Native disconnects old and waits before login-finished; config finish has a separate reject-new duplicate guard if a UUID is still present.",
+    "cleanup": "Native old-session removal remains UUID keyed and precedes LoginFinished for duplicate replacement. PrepareSpawnTask may read playerdata during configuration after the old player is removed but before final config-finish checks. The final duplicate guard protects actual place; concurrent same-UUID config sessions can have prepared snapshots, but only one can place. Do not equate preloading with shared World registration or player visibility.",
+    "configuration_task_order": "startConfiguration enqueues SynchronizeRegistriesTask, then addOptionalTasks may enqueue code-of-conduct and server-resource-pack tasks; returnToWorld then enqueues PrepareSpawnTask followed by JoinWorldTask and calls startNextTask. startNextTask runs only the queue head and starts the next task after finishCurrentTask. Therefore PrepareSpawnTask.start runs after earlier configuration tasks complete but before JoinWorldTask is finished by the client configuration-finished packet."
+  },
+  "current_rust_flow": {
+    "reachable_calls": "connection_flow -> handshake_flow -> login_stage. Authenticated/offline UUID passes capacity-before-kick preflight; duplicate active UUID receives kick and login waits for token-owned cleanup completion. After login ack, configuration_stage loads an isolated PreparedPlayerState before finish_configuration. Exact empty config-finish triggers atomic duplicate/capacity/runtime-key checks, World commit/entity setup, active UUID registration and profile publication. Common post-loop cleanup saves/leaves World only for the matching session token.",
+    "hello_gap": "Implemented in committed 73e7a78c8: checked readUtf(16)-bounded UTF-8 name + exact UUID16/no tail and Native StringUtil rule; a separate legacy_storage_name_is_safe guard still restricts names to [A-Za-z0-9_]{3,16} because playerdata remains name-keyed (explicit PARTIAL).",
+    "ack_gap": "Implemented in committed 73e7a78c8: online encrypted and offline plain login acknowledgement must be packet id 3 with empty unit body.",
+    "admission_gap": "WIP source now implements authenticated UUID preflight capacity-before-kick, consumed kick/done channels, final duplicate then capacity check, and startup ops.json bypassPlayerLimit lookup. Native 600 server-tick login timeout is still only a 30-second wall-clock wait projection. Bans, whitelist, IP bans and live /op /deop list mutation remain MISSING.",
+    "resource_gap": "WIP source loads playerdata during configuration into connection-local PreparedPlayerState without changing shared World maps. At exact config finish, admission -> profiles -> World locks protect final validation, snapshot commit, entity/tracking setup, active-session registration and profile publication. Token-validated cleanup saves/leaves World before UUID/profile removal and done notification. Storage remains name-keyed with legacy safe-name guard; UUID-based playerdata migration remains PARTIAL.",
+    "cleanup_hazard": "The unconditional configuration-tail save/leave and name-based ServerState removal are removed from the connection path. finish_player_session requires the runtime key token, performs World cleanup under the same admission -> profiles -> World lock order, removes profile by UUID only after active token release, and signals done after World cleanup. A rejected candidate cannot clean/save the winner’s name-keyed state."
+  },
+  "minimum_next_slice": {
+    "first_safe_packet_slice": "Completed and committed 73e7a78c8; targeted login_packet_validation_tests passed 2/2 using the shared test exe.",
+    "admission_work_after_packet_slice": "Implemented in current WIP source; awaiting one shared compile and focused filters. UUID/token lifecycle, capacity-before-kick, consumed kick/done signals, isolated pre-finish playerdata snapshot and atomic final World/profile activation are connected to real login/config/cleanup callers. Native 600-tick timeout, bans/whitelist/IP policy, live ops mutation and UUID-file migration remain partial/missing.",
+    "world_ownership": "WIP now uses BlockWorld prepare_player_session_state, commit_player_session_state and token-owned leave_player_session. A final name-key collision check runs only at activation. Storage remains name-keyed with legacy safe-name restrictions until a separate UUID-path migration.",
+    "server_api_candidate": "A connection-token-owned active session entry keyed by authenticated UUID, with a consumed kick signal and completion notification; cleanup removes only matching token. Pair with existing PlayerList profile mutation under one ServerState mutex or equivalent. Do not add an unconsumed lease/reservation.",
+    "capacity_api_candidate": "ServerState::can_player_login(profile_uuid) using current online-list size and max_players, with Native's false bypass result. Call at login verification and again at config finish in Native order; bans/whitelist/IP remain MISSING until implemented.",
+    "timeout_limit": "Native counts server ticks, whereas current login_stage blocks on async reads without a login tick loop. Any wall-time wrapper is a temporary approximation and must be labeled PARTIAL; exact tick timeout needs an active login-stage tick/packet loop."
+  },
+  "status": "admission lifecycle source compiled; ops.json Native-entry review correction compiled; ops filter and three reused admission/session filters passed; awaiting root final review/commit",
+  "implemented_packet_slice": {
+    "file": "rust_server/src/connection.rs",
+    "functions": [
+      "decode_login_hello: checked varint, readUtf(16)-bounded UTF-8 name, UUID16, no tail, Native StringUtil character/length rule",
+      "is_login_ack_packet: id 3 and empty unit payload, used for both encrypted online and plain offline login flow",
+      "legacy_storage_name_is_safe: separate temporary current filename guard before any playerdata/world mutation; not Native name semantics"
+    ],
+    "tests_added": [
+      "login_packet_validation_tests::login_hello_requires_valid_name_uuid_and_no_tail",
+      "login_packet_validation_tests::login_ack_must_be_packet_three_with_unit_body"
+    ],
+    "status": "source implemented; awaiting shared Core compile checkpoint"
+  },
+  "session_api_design": {
+    "key": "authenticated profile UUID [u8;16] for online session matching; runtime World/storage key remains legacy player_key(name), protected by a final collision guard",
+    "token": "monotonic per-connection u64 allocated locally before configuration; it becomes shared runtime-key ownership only during atomic final activation",
+    "registration": "At final configuration finish only: hold admission -> online profiles -> World locks; reject active UUID duplicate, then capacity, then legacy runtime-key collision; commit isolated PreparedPlayerState, create World entity/tracking, activate UUID/token registry and publish GameProfile before releasing locks. Earlier prepare does not reserve a runtime key or mutate shared World player maps.",
+    "control": "PlayerSessionLease owns kick watch receiver and done sender; active UUID registry stores kick/done senders. Login preflight sends duplicate disconnect signal only after capacity passes, and awaits done. Config/game loop consumes kick and sends game disconnect, then the common token-checked cleanup saves/clears World, removes UUID/profile, and signals done.",
+    "pre_login": "After profile authentication and before compression/LoginFinished, check online capacity with authenticated UUID ops.json bypassPlayerLimit; if allowed, signal matching active UUID sessions and wait for completed cleanup. Capacity is checked first, so max=1 with the old player online rejects without kicking it.",
+    "config_finish": "At exact empty finish-configuration packet: reject active duplicate UUID first; then recheck capacity; then run final legacy runtime-key collision guard; commit prepared state, entity/tracking, active UUID registry and online profile while admission/profile/World locks are held. Losers discard local snapshots without touching World.",
+    "cleanup_order": "After packet loop, finish_player_session holds admission -> profiles -> World, validates runtime key UUID/token ownership, saves/leaves World and removes entity/tracking, releases active UUID/runtime owner, removes online profile by UUID, then signals done. Stale/unadmitted lease cannot save or clear another session.",
+    "capacity": "At startup, ops.json entries must contain a string name and valid UUID; name is required by Native NameAndId.fromJson but is not used to match authenticated users. Entries are folded by UUID in file order so the last valid entry controls bypassesPlayerLimit, including false overriding true. /op and /deop updates, bans, whitelist and IP bans remain MISSING.",
+    "timeout": "Native listener counts 600 server ticks. Current active duplicate wait uses a 30-second wall-clock timeout, explicitly an approximation; exact login tick processing remains MISSING."
+  },
+  "latest_admission_validation": {
+    "shared_compile_command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml consumable_play_sound_broadcasts_at_block_center_to_audible_players_including_source -- --nocapture",
+    "shared_compile_env": {
+      "RUSTUP_AUTO_INSTALL": "0",
+      "CARGO_TARGET_DIR": "F:/Temp/mcx_server_3t_target_20261128_v1"
+    },
+    "shared_compile_result": "pass; Core owner ran the one shared compile and its PlaySound filter 1/1 passed",
+    "shared_compile_log": "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_sound_test_attempt_002.log",
+    "shared_compile_log_sha256": "99ACB5F148ADC2989189EF3FC250F2397EEA7C44D12036B5E73ED1446D4C6DE2",
+    "test_executable": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "test_executable_sha256": "06563A5D60FE4F852A39A2E104A56C6397F8D718EA09CD2ABC43472DF8513595",
+    "owner_filters": [
+      "session::tests::login_capacity_precedes_duplicate_kick_and_done_follows_release 1/1",
+      "session::tests::final_admission_checks_duplicate_then_capacity_and_runtime_key 1/1",
+      "server::tests::ops_json_parses_only_authenticated_uuid_limit_bypass_flags 1/1",
+      "block_interaction::player_session_admission_tests::playerdata_prepare_is_isolated_until_token_owned_commit_and_leave 1/1"
+    ],
+    "owner_filter_log": "F:/Temp/mcx_java26_3_fullscope_20261129/login_admission_owner_tests_20261129.log",
+    "owner_filter_log_sha256": "6FC6287538A6489CDA80E83399D9FAC6254C3C1EE5FB98E5EFF70FCA0DF8995E",
+    "source_sha256": {
+      "rust_server/src/connection.rs": "B0D117D5F0EB6EC170C3E5C74ECEA09BAB4266B7A127D0E73454566D1B30809A",
+      "rust_server/src/server.rs": "BE8917922229C2B9F654ED7F00F1FDB5B60BEE9F06D6C0F33851C7738088825B",
+      "rust_server/src/session.rs": "3B6E3C51090703171B120A2C554894122651CA0C5AF875AE0C2D4CEC1FF63ABC",
+      "rust_server/src/block_interaction.rs": "B7DB41688B7DB24BD63A33B84E91F933F4A383193849C13B1266E37DCBFC4931",
+      "rust_server/src/game_packets_extra.rs": "2B56E1A0D99D21CA6FFFC9E2640F2A5BB722D2A0108FAD858ED8FAA21B289049"
+    },
+    "ops_correction_compile_command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml ops_json_parses_only_authenticated_uuid_limit_bypass_flags -- --nocapture",
+    "ops_correction_compile_result": "pass; corrected ops filter 1/1 passed",
+    "ops_correction_compile_log": "F:/Temp/mcx_java26_3_fullscope_20261129/ops_json_parser_test_attempt_001.log",
+    "ops_correction_compile_log_sha256": "E6E243C143B6E32253436EAD698292470F683FB31E817FF4F2D76EBF93C4B282",
+    "ops_correction_test_executable_sha256": "6D0BE529D1EA7D01E8F968618FF3229B25E210B08CB79346D069D72724B53676",
+    "ops_correction_owner_filters": [
+      "server::tests::ops_json_parses_only_authenticated_uuid_limit_bypass_flags 1/1",
+      "session::tests::login_capacity_precedes_duplicate_kick_and_done_follows_release 1/1",
+      "session::tests::final_admission_checks_duplicate_then_capacity_and_runtime_key 1/1",
+      "block_interaction::player_session_admission_tests::playerdata_prepare_is_isolated_until_token_owned_commit_and_leave 1/1"
+    ],
+    "ops_correction_owner_filter_log": "F:/Temp/mcx_java26_3_fullscope_20261129/login_admission_reuse_tests_20261129.log",
+    "ops_correction_owner_filter_log_sha256": "A9199DA635014CE548E70C306DC88DE372D9444D491F1023FDA4CF539DCACDD8"
+  }
+}

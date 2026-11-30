@@ -1,0 +1,29 @@
+{
+  "slice": "fire burns out flammable neighbours",
+  "commit": "e8720ca0e",
+  "date": "2026-11-29",
+  "native_reference": {
+    "FireBlock.java": "checkBurnOut L201-216 and the six-neighbour call L148-155: burn odds / (300|250) roll; 5/(age+10) to ignite the neighbour at an older age, else remove it; TNT primes"
+  },
+  "changes": [
+    "fire_tick now rolls burn-out for the six direct neighbours before the ignite scan, using the pinned flammable table's burn odds.",
+    "A hit neighbour becomes older fire with probability 5/(age+10), otherwise it is removed; both outcomes broadcast state."
+  ],
+  "checks": [
+    {"filter": "fire_burns_out_flammable", "passed": 1, "failed": 0},
+    {"filter": "fire_", "passed": 5, "failed": 0},
+    {"filter": "block_ticks", "passed": 7, "failed": 0},
+    {"filter": "redstone", "passed": 25, "failed": 0},
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "bed_respawn", "passed": 2, "failed": 0},
+    {"filter": "daylight", "passed": 5, "failed": 0}
+  ],
+  "client_exe_sha256": "A83A990D373B6D4BB89547E2671D5A1B5916CCFD00127C3AFC0464903DFF3917",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/FIRE_BURNOUT_VERIFY_20261129.log",
+  "limits": [
+    "TNT priming on burn-out is not implemented.",
+    "Rain suppression of neighbour burn-out is not implemented (needs isRainingAt at the neighbour).",
+    "INCREASED_FIRE_BURNOUT gamerule reduction of chances is not applied."
+  ]
+}

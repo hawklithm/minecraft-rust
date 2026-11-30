@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "feature_id": "client.sound_event_playback",
+  "target": {
+    "version": "26.3",
+    "protocol": 777,
+    "native_jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d"
+  },
+  "native_packet_contract": {
+    "packet_ids": {
+      "CB_SOUND": 119,
+      "CB_SOUND_ENTITY": 118,
+      "CB_STOP_SOUND": 121
+    },
+    "play_body": "Holder<SoundEvent>, SoundSource enum, fixed position or entity ID, volume f32, pitch f32, seed i64",
+    "stop_body": "bit 0 optional SoundSource enum; bit 1 optional Identifier; absent filters match all",
+    "sound_holder": "SoundEvent.STREAM_CODEC is direct-capable: wire 0 carries DIRECT_STREAM_CODEC (Identifier + optional range); nonzero is a registry reference with wire value registryId+1",
+    "native_classes": [
+      "net.minecraft.network.protocol.game.ClientboundSoundPacket",
+      "net.minecraft.network.protocol.game.ClientboundSoundEntityPacket",
+      "net.minecraft.network.protocol.game.ClientboundStopSoundPacket",
+      "net.minecraft.sounds.SoundEvent",
+      "net.minecraft.sounds.SoundSource",
+      "net.minecraft.client.sounds.SoundManager",
+      "net.minecraft.client.sounds.SoundEngine",
+      "net.minecraft.client.resources.sounds.SoundEventRegistrationSerializer",
+      "net.minecraft.client.resources.sounds.SoundEventRegistration",
+      "net.minecraft.client.resources.sounds.Sound"
+    ]
+  },
+  "call_chain": [
+    "LiveClient::poll_game_events_with_status forwards unsupported sound IDs as GameEvent::Packet",
+    "game::spawn_net_thread_inner dispatches GameEvent::Packet; CB_SOUND/118/121 currently have no consumer",
+    "renderer::window::run_windowed owns live session/render lifecycle and options state",
+    "renderer::atlas::assets_dir/MC_ASSETS resolves compiled atlas content, not raw sound resources"
+  ],
+  "asset_findings": {
+    "jar": "Fixed client jar contains native Sound* classes but no assets/minecraft/sounds.json or OGG entries.",
+    "work_mc_assets": "Contains generated compiled texture/font/mesh assets; no asset_index.json, raw sounds.json, or OGG sound objects.",
+    "default_minecraft_cache": "APPDATA .minecraft assets/indexes/34.json and assets/objects are absent.",
+    "local_audibility": "Initial project and default Java cache had no sounds.json/OGG. A controlled, hash-verified 26.3 metadata/index/sounds.json plus one OGG sample is now in the external F: cache only for implementation/decoder verification; no Mojang resource is in the repository. No device listening performed.",
+    "verified_pinned_metadata": {
+      "asset_index_sha1_verified": "331e5c80937c9cd79647ab34bdc1cbb5ef09f456",
+      "external_cache": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\sound_asset_cache",
+      "metadata_sha1_verified": true,
+      "repository_assets_changed": false,
+      "local_client_jar_sha1": "e877b6a07acd633fb3bb475002175cec036e7b87",
+      "sound_ogg_objects": 4961,
+      "local_client_jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d",
+      "sample_sound_size": 7648,
+      "metadata_url": "https://piston-meta.mojang.com/v1/packages/80608ff6753705b6a82e2cb86a5937d4d233abd4/26.3.json",
+      "metadata_client_jar_sha1": "e877b6a07acd633fb3bb475002175cec036e7b87",
+      "indexed_objects": 5147,
+      "sounds_json_sha1": "7975165ad4a3c0cb3c05078b914eac0f2c3b5f5f",
+      "sample_sound": "minecraft/sounds/note/harp2.ogg",
+      "manifest": "work/_manifest.json exact id 26.3; metadata SHA1 80608ff6753705b6a82e2cb86a5937d4d233abd4",
+      "asset_index_id": "34",
+      "sample_sound_sha1": "4a2b2aca57376ac8daf67a9c339914d2ffbe9828"
+    }
+  },
+  "dependency": {
+    "crate": "rodio",
+    "version": "=0.21.1",
+    "features": [
+      "playback",
+      "vorbis"
+    ],
+    "reason": "Stable documented output builder and OGG Vorbis decoder; 0.23 docs/repository describe an active core-engine rewrite, so 0.21.1 is preferred for this first production backend slice.",
+    "official_docs": [
+      "https://docs.rs/rodio/0.21.1/rodio/stream/struct.OutputStreamBuilder.html",
+      "https://docs.rs/rodio/0.21.1/rodio/decoder/struct.Decoder.html",
+      "https://docs.rs/rodio/0.21.1/rodio/source/trait.Source.html"
+    ],
+    "public_fetch_authorized": true
+  },
+  "first_slice": [
+    "Decode all three native sound packets, including direct/reference holder distinction, category, fixed/entity source position, packet volume/pitch/seed, and stop filters.",
+    "Resolve sound event registrations from a raw resource pack or standard 26.3 asset index/object cache; handle weighted file/event entries, replace/subtitle metadata, volume/pitch, stream flag, attenuation distance, and seed-based weighted choice.",
+    "Decode actual OGG Vorbis through Rodio and submit to a real OS audio output/mixer with positional attenuation/panning and tracked cancellable players; handle missing asset/device errors without beep or false success.",
+    "Apply persisted master volume and category identity; category sliders/UI and full Native moving-entity listener updates remain outside this first slice if absent from current options path.",
+    "Basic CPU tests for packet codecs, holder mapping, deterministic weighted choice, resolver lookup, stop filters, and volume/position math; no GUI, full suite, live listening, or audio-device parity assertion."
+  ],
+  "boundaries": [
+    "Sound packets are client-driven and consumed by the GameSession/network-to-render audio path, not server/component_core.",
+    "The asset store resolves explicit raw pack first, then a pinned, locally installed Java 26.3 index/object cache (index 34). No runtime network downloads are planned.",
+    "No audible Native parity claim without later device listening; this environment has no local sound assets and no listening validation."
+  ]
+}

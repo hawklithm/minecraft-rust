@@ -1,0 +1,38 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "commit": "4f634da15e4e45f21738369ea407e14af5cf7191",
+  "feature_ids": [
+    "client.sound_event_playback",
+    "client.audio_resource_loading",
+    "client.spatial_and_ambient_audio"
+  ],
+  "implemented": [
+    "Sound/event/entity/stop packets reach real Rodio Vorbis backend",
+    "Explicit raw pack or pinned local cache resource lookup with path/hash validation",
+    "Native constant values, nested weighting and child attenuation, pitch/volume order",
+    "Entity following, local base vs eye listener position and yaw handedness",
+    "FIFO stop, connection generation and disconnect all-stop, persisted master gain"
+  ],
+  "basic_cpu_tests": {
+    "unique_tests": 14,
+    "passed": 14,
+    "receipt": "audio_test_receipt.json",
+    "actual_ogg_decode": true
+  },
+  "root_review": "Compared fixed Native classes, corrected invented jitter and spatial/lifecycle consumer mistakes; verified all six staged source hashes against passing receipt.",
+  "source_hashes": {
+    "rust_client/Cargo.toml": "46B6B9CD1D6124CEE9FD0E6B570570679989BB51E58348243A3E66AE30B32685",
+    "rust_client/src/renderer/window.rs": "47DC9C0DD9CF99CDCB18B617A710B84E49040A3A2DEDBF752A9F8C8E87D6203C",
+    "rust_client/Cargo.lock": "959EE98980911AA2CD82D7B9CC27464DC549F9AB97F1B1900E67575AC3DE590C",
+    "rust_client/src/lib.rs": "97C5C75D2F7E46B3FF0617A1CF8967B98790897F9C13928820C85AE12FBAB36E",
+    "rust_client/src/audio.rs": "54CA3429D97D63EAB9EFBAB4C544AB9696B50EAB2C0B9D3E47D3E3F57B3E040C",
+    "rust_client/src/game.rs": "3D373B1B6ECD819164C20F3E30B55E9FE2CCCF5F81D62C1DE0A74AD02A248D07"
+  },
+  "remaining": [
+    "No device listening or GUI parity acceptance",
+    "Exact Native stereo/HRTF, pitch/up listener tilt and channel pool",
+    "Category settings, streaming/preload, music/ambient producers, subtitles",
+    "Selected pack/reload layering and full installed sound resource coverage"
+  ],
+  "pushed": false
+}

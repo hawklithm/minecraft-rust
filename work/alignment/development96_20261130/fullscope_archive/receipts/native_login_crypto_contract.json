@@ -1,0 +1,32 @@
+{
+  "target": "Minecraft Java26.3 protocol777",
+  "native_jar": "work/server-libs/server-26.3.jar",
+  "native_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "owner": "Root",
+  "source_ownership": [
+    "rust_server/src/crypt.rs",
+    "rust_server/src/connection.rs login crypto helpers and handshake subsection only",
+    "rust_server/src/server.rs keypair startup call only",
+    "rust_client/src/cfb8.rs",
+    "rust_client/src/client.rs login crypto subsection if required",
+    "tools/NativeLoginCryptoFixture.java",
+    "runtime fixture data and basic tests"
+  ],
+  "contract": [
+    "Native Crypt.generateKeyPair initializes RSA1024, encoded public key is X509 SPKI.",
+    "ClientboundHello encodes serverId string, public-key byte array, challenge byte array and shouldAuthenticate bool.",
+    "ServerboundKey is two RSA PKCS1 v1.5 encrypted byte arrays:16byte secret then original challenge. No extra serverId or AES challenge structure.",
+    "Before enabling stream encryption validate exact challenge by RSA decryption, then decrypt16byte key; preserve feedback continuously per direction including frame prefix.",
+    "CFB8 feedback register shifts left by one byte and appends ciphertext byte.",
+    "Session serverId is signed Java BigInteger hex of SHA1(serverId ISO8859_1 || secret || server public SPKI).",
+    "Online auth errors or invalid verified UUID reject; controlled offline is explicit online-mode=false, not online failure fallback.",
+    "Existing real entry points must call checked codecs and actual cipher; synthetic tests cannot establish normal-account acceptance."
+  ],
+  "verification": [
+    "Native jar-backed deterministic-plaintext fixtures for cipher/signed digest/wire format/RSA decode.",
+    "Focused basic CPU test filters only; no GUI/server four-grid, no external auth session calls or public game servers."
+  ],
+  "remaining_auth_blocker": "No authorized normal Java account/session is available; normal authentication acceptance remains blocked separately.",
+  "native_authlib": "work/server-libs/authlib-10.0.77.jar",
+  "native_session_service": "MinecraftServicesSessionService resolves SESSION join/verify through MinecraftServicesDiscoveryService, not a hardcoded legacy join GET URL"
+}

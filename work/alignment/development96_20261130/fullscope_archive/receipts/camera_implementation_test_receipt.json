@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "scope": "client camera modes, camera-distance/scale consumers, native Block.VISUAL detached-camera clipping, and root crypto regressions",
+  "target": {
+    "minecraft_version": "26.3",
+    "protocol": 777,
+    "client_jar_sha256": "4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d"
+  },
+  "commands": [
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib game::camera_mode_tests -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "log": "camera_focus_game_camera_mode_tests.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib renderer::visual_shapes::tests -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 4,
+      "tests_failed": 0,
+      "log": "camera_focus_renderer_visual_shapes_tests.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib menu_input_tests -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 6,
+      "tests_failed": 0,
+      "log": "camera_focus_menu_input_tests.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "log": "camera_focus_action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib cfb8_matches_native_cipher_across_packet_boundaries -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "log": "camera_focus_cfb8_matches_native_cipher_across_packet_boundaries.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib encryption_response_uses_native_rsa_challenge_packet -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "log": "camera_focus_encryption_response_uses_native_rsa_challenge_packet.log"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib native_session_hash_and_authorized_join_body -- --nocapture",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "log": "camera_focus_native_session_hash_and_authorized_join_body.log"
+    },
+    {
+      "command": "cargo check --offline --locked --manifest-path rust_client/Cargo.toml --bin mc_mock_server",
+      "exit_code": 0,
+      "tests_passed": null,
+      "tests_failed": null,
+      "log": "camera_mock_server_check.log"
+    }
+  ],
+  "totals": {
+    "targeted_tests_passed": 15,
+    "targeted_tests_failed": 0,
+    "mock_server_check": "passed",
+    "gui_or_device_test": "not_run",
+    "full_suite": "not_run"
+  },
+  "compile_history": [
+    {
+      "log": "camera_client_lib_camera_mode_tests.log",
+      "exit_code": 101,
+      "reason": "first compile exposed window.rs partial_tick out-of-scope and root-owned client.rs missing Sha1 import; both were corrected by owners before passing final run"
+    },
+    {
+      "log": "camera_visual_shapes_attempt001.log",
+      "exit_code": 101,
+      "reason": "3/4 tests passed; wall-distance expected value corrected to Native center-to-hit distance sqrt(0.5^2+0.1^2+0.1^2)"
+    },
+    {
+      "log": "camera_client_lib_camera_mode_tests_attempt002.log",
+      "exit_code": 0,
+      "reason": "camera test and warm lib build passed after source fixes"
+    },
+    {
+      "log": "camera_visual_shapes_attempt002.log",
+      "exit_code": 0,
+      "reason": "4/4 native visual table and ray tests passed"
+    }
+  ],
+  "test_executable": {
+    "path": "D:/workspace/re_minecraft/rust_client/target/debug/build/rust_client/bd25a1658884a5bf/out/mc_client-bd25a1658884a5bf.exe",
+    "sha256": "30aaecdcb75b701c359e0c7eb42d52e726356c9de9cd05e9efd770338c186da0"
+  },
+  "source_sha256": {
+    "rust_client/src/game.rs": "c42c0c53b0d0a77addc988a7b5db1255c5183322d48623bf4b8747b1ee57ab04",
+    "rust_client/src/renderer/options.rs": "8e254f8024f196ee7734682ec4f70657e1e9ab8c676fab157be076beff853cec",
+    "rust_client/src/renderer/window.rs": "a4190415e1b012b917701172d7fafd7489252102aacb4dd0f8de58cd2f66faf2",
+    "rust_client/src/renderer/mod.rs": "1b8671003580418cdfd3d1bc3bd34561517424a155f64aeb60cecfe2785cf4c6",
+    "rust_client/src/renderer/visual_shapes.rs": "fb9bd71910001f4a100ee62890ef701569ae4d0600650e305b3d548ed43604c3",
+    "rust_client/data/visual_shapes_26_3.bin": "ba08db9f40c0f3b57f91c1784413092470bf7b2c420dc23fa7712df836b37990",
+    "tools/gen_visual_shapes.py": "9e11ddd16e75c5fd99f0d0128324c47139ab862dc12ec36c428b44a832d448bb",
+    "rust_client/src/client.rs": "788a23e69d07627cd50534f1de838c33d4aa96fe3c3c6c75abba0a7839574a1a",
+    "rust_client/src/cfb8.rs": "55aa415aee0a8660270cdbdd0f172b879288405173429feba54c51d8dc497a63",
+    "rust_client/src/session_auth.rs": "6d3c5028ad1eea79f57b0fe5a155e794b30e7a7251daaae25047e7020d835e35",
+    "rust_client/src/mock_server.rs": "fd81abe03e09158178b4f1abd4902e409acc0f0e11a5a0d0892828b2a1c44a83",
+    "rust_client/Cargo.toml": "9bf1bf9375289d9a15626a6afc980248c5c4bb8982319cacfe56126771985777",
+    "rust_client/Cargo.lock": "e4537260e0ede20520ea345353ef5893ba76de5ff8d9b4f999baab1480dd6422"
+  },
+  "native_visual_data": {
+    "states": 35723,
+    "boxes": 66002,
+    "dynamic_owners_supported": [
+      "BambooStalkBlock position-only offset",
+      "PointedDripstoneBlock position-only offset",
+      "SulfurSpikeBlock position-only offset",
+      "PowderSnowBlock native constant empty visual shape"
+    ],
+    "context_limited_owners_skipped": [
+      "ShulkerBoxBlock (requires live block/entity animation context)",
+      "MovingPistonBlock (moving block entity context)",
+      "ScaffoldingBlock (Native CollisionContext predicates include holding item, placement, isAbove, and descending)"
+    ],
+    "limitation": "The context-limited 26.3 rows retain their empty-context sample for census only and are skipped during exact ray clipping; this does not claim general native dynamic-shape parity."
+  },
+  "remaining_bounds": [
+    "No local player model is rendered, so avatar visibility in third person is not implemented.",
+    "Vehicle camera distance/scale max branch is not represented because this client has no vehicle camera entity path.",
+    "Dynamic VISUAL cases requiring neighboring/block-entity/entity CollisionContext are skipped; detached camera remains partial.",
+    "No GUI, GPU-device, or real-world camera comparison was run."
+  ]
+}

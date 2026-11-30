@@ -1,0 +1,79 @@
+{
+  "attempt": "drop_pickup_motion_attempt004",
+  "command": "cargo test --offline --locked --manifest-path rust_server/Cargo.toml --no-run",
+  "target": "F:/Temp/mcx_server_3t_target_20261128_v1",
+  "exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "exe_sha256": "840AB4B7A7D64E48D9C3127D1AAD0BCD5F5CD0958086DE33FD400BBC6847634B",
+  "build_exit": 0,
+  "source_hashes": [
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "3A6ABAE7BB4B9B678DD9A81E9679B4B49645A914A123AEDD01247887A2495B97"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "6BBB5AC5C55638874491BF034122E36F90CA00483A5FAC562E3B7C64ADE3CBFD"
+    },
+    {
+      "path": "rust_server/src/player_stats.rs",
+      "sha256": "0738845924C35D6DD372598D3D7475D8AECD7F815D250B3409E13BF51B51D5E4"
+    }
+  ],
+  "logs": [
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_attempt004_build.log",
+      "sha256": "68B1C1BC07A92FB373A7BCF8DDFED8392B947A43FE4E67003327D0C89BEE6A0B"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_creative_partial_pickup_keeps_the_uninserted_entity_remainder.log",
+      "sha256": "3A563709FB9372287E757B4BE7A4C6194198C4BF21FBE0078979D20A45D8B0FD"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_creative_pickup_consumes_item_even_when_inventory_has_no_space.log",
+      "sha256": "59D4DAB356A2E4EFD69526287D5626ECC78618859D9CFC7113AE41C795DCA4FC"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_e392_death_drops_use_the_random_impulse.log",
+      "sha256": "F057A105B8D92D4D7820BB9CD4C04AC0BF447000CCD17D9880ECBD950A6F90B9"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_e392_player_drop_uses_the_hand_position_and_rotation.log",
+      "sha256": "6619229B04CEF3C03FBC2684682F34604B2F3306947700F3E7BEE13A4E5958F1"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_item_entity_data_wire_shape.log",
+      "sha256": "D488B0888913173FBBCBC8F2C296028B9614656413923BD25D7765594066DEEE"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_join_level_chunks_load_start_matches_reference_bytes.log",
+      "sha256": "79407C6BB9EC17A24C4926FA69EE9652B725E5E8780CA440DAB5D7693C6159FB"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_native_item_drop_and_pickup_stats_use_registry_ids_and_counts.log",
+      "sha256": "1F29D2F3D9B965BBB7FE06EDE936D3245CF3A5EF531173AA0880BED4910B5874"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_pickup_records_original_count_after_partial_inventory_insert.log",
+      "sha256": "DF1674CADE34B2A1F362897E2D659F285A241CCA892D3EACECA21D45FD4A7E5F"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_player_action_drop_one_and_all_preserve_stack_patch_and_native_stats.log",
+      "sha256": "1E5B142B50E97BA3D1C3CC976AC9C40026D5C31E41FD97275BE7975727684029"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop.log",
+      "sha256": "E6FCD197DA22071CDE9AFBD77345028756B88156D0B6DAE2D083A5CACFE6E086"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_spectator_and_empty_hand_drops_do_not_spawn_or_award_stats.log",
+      "sha256": "F334D9DE2276B89537F8EEF4931BBCFDFFEF62B4FE2C6B85692BF78B5F0DD1FE"
+    },
+    {
+      "path": "F:\\temp\\mcx_java26_3_fullscope_20261129\\drop_pickup_motion_attempt004_spectator_does_not_collect_touching_items.log",
+      "sha256": "F6C1A2DA97C510430AFB8A85A0A407633AE6C7A6E90F698B4D49A89B828A8606"
+    }
+  ],
+  "filters_total": 12,
+  "filters_passed": 12,
+  "filters_failed": 0
+}

@@ -1,0 +1,54 @@
+{
+  "attempt": "player_action_swap_attempt002",
+  "command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml --no-run",
+  "build_log": {
+    "path": "F:/Temp/mcx_java26_3_fullscope_20261129/player_action_swap_attempt002_build.log",
+    "sha256": "319DB1F71D3E940AAA85417985E3175209CE970C57FE7C9DB7BE8812FB0D80D8",
+    "exit": 0
+  },
+  "target": "F:/Temp/mcx_server_3t_target_20261128_v1",
+  "sources": [
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "020D21BD48BA7C9F31FFFE998E9019F2758A4F9F36BB970089517D2F9239ADB4"
+    },
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "5A485365255411BB8A162F0FC6C2F942409427047EFF40B9FF4337F07804E63C"
+    }
+  ],
+  "final_executable": {
+    "path": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "sha256": "0B5ED23C8335C8548504B3C770A77E3A60775A77A93E457387396A5218957743"
+  },
+  "prior_unchanged_production_results": [
+    {
+      "result": "PASS 1/1",
+      "filter": "player_action_swap_sends_empty_hand_entries_to_clear_and_restore_equipment",
+      "attempt001_log_sha256": "2BCE42CC19A59304B345ED7BB7600DA3830FAC65EE9CD7CCAF83E4E1B5903A82"
+    },
+    {
+      "result": "PASS 1/1",
+      "filter": "spectator_swap_does_not_mutate_hands_or_cancel_active_use",
+      "attempt001_log_sha256": "490C3EB77212E3D60469E8BBB8335E7E7E08DBE231F3401A2CE3450FCCE3B446"
+    },
+    {
+      "result": "PASS 1/1",
+      "filter": "player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop",
+      "attempt001_log_sha256": "07807B4E9D5CB13AF92F03044E62928A13C5E0F94C3790C10053ED4E51AE7CB3"
+    }
+  ],
+  "rerun_after_fixture_fix": [
+    {
+      "result": "PASS 1/1",
+      "log_sha256": "548302E30C33C5972E67155E5CAB08DBDBBBE8D0BAEA905D35F94D9EC155D65E",
+      "filter": "player_action_swap_corrects_inventory_cancels_use_and_updates_tracking_peers"
+    },
+    {
+      "result": "PASS 1/1",
+      "log_sha256": "B583EDA82BF1A9BC486201CF53AE44821704199C8436682DD0760B7F3E9623FF",
+      "filter": "player_action_swap_of_equal_hands_still_cancels_use_without_peer_update"
+    }
+  ],
+  "summary": "All five focused tests pass across attempt001 unchanged-production tests plus attempt002 reruns of the two prior fixture failures. No production code edits by this agent."
+}

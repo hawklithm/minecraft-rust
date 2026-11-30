@@ -1,0 +1,33 @@
+{
+  "commit": "fc33e80ac36e5ca75634c2fe1ebcad7c6d2165fd",
+  "receipt": "drop_pickup_motion_attempt004_receipt.json",
+  "root_verified_passed": 12,
+  "source_hashes": [
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "3A6ABAE7BB4B9B678DD9A81E9679B4B49645A914A123AEDD01247887A2495B97"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "6BBB5AC5C55638874491BF034122E36F90CA00483A5FAC562E3B7C64ADE3CBFD"
+    },
+    {
+      "path": "rust_server/src/player_stats.rs",
+      "sha256": "0738845924C35D6DD372598D3D7475D8AECD7F815D250B3409E13BF51B51D5E4"
+    }
+  ],
+  "exe_sha256": "840AB4B7A7D64E48D9C3127D1AAD0BCD5F5CD0958086DE33FD400BBC6847634B",
+  "scope": [
+    "Actual SB_PLAYER_ACTION Q/CtrlQ loaded-gated selected-stack drop, no block sequence ack",
+    "Full stack components, Native player RNG/trig/drop impulse and LPVec3 tracking packet consumers",
+    "Survival and infinite-material pickup counts, original-count statistics, spectator exclusion",
+    "UUID stats dirty awards for dropped/picked-up/custom DROP via actual producer paths"
+  ],
+  "remaining": [
+    "Server player pose eye height beyond standing is not modeled",
+    "Thrown-item advancement trigger and complete owner/target UUID lifecycle unimplemented",
+    "Pickup currently selects one nearest candidate and uses standing contact bounds; complete Native entity contact iteration remains incomplete",
+    "Item entity renderer, physics, hazard and persistence families are not fully audited",
+    "No GUI or behavioral parity acceptance"
+  ]
+}

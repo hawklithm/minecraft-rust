@@ -1,0 +1,73 @@
+{
+  "slice": "use_remainder_and_use_cooldown_checked_output",
+  "status": "implemented_partial",
+  "native": {
+    "version": "26.3",
+    "jar": "work/server-libs/server-26.3.jar",
+    "jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6",
+    "template_hash_fixture": "component_core/data/use_remainder_hash_26_3.json",
+    "template_hash_fixture_sha256": "AFFF0C15FDC6FEAFA7E3648ACF439C7FFCA4C795853E3AEF747BEE391AB58EB0",
+    "exporter": "work/PrototypeFixturePotionScale.java",
+    "exporter_sha256": "0DD397986B64759295E38C5062426C22BD092D968CB3C27DB062EC592A641F05"
+  },
+  "commit": "5be63a74855e43c012c16c16c9772ac85253056b",
+  "core_source_sha256": {
+    "component_core/src/lib.rs": "7D99C127A1CDC17D7110CCF610D7E64A424EFA14D734C398929A5BF8E82EE884",
+    "component_core/src/persistent.rs": "62B3018E08247BD1B3C11F5DAC17A82FB97FF504930560CB7C272420A945AB9C",
+    "component_core/src/checked_output.rs": "4E7B1B18B0E4B2A64BDD1A5F929536B640AEFA6B84DD434D616E2F271888489A",
+    "component_core/src/value_hash.rs": "B8CBC884CC647701BB3C93004FC97BDDCF20662D99C458ECE01E829FE34FEC5B",
+    "component_core/src/item_prototypes.bin": "855FC803A3D6CD4C8E7E6D7635CABD6D6E17B4A45F0290B7B833815AC4281364",
+    "component_core/src/item_prototypes_data.rs": "B69F024C541B845D647F6DEE2AE3EA91CBCAAA35FCCF283C9D39B0974D55FA5D",
+    "rust_server/src/block_interaction.rs": "02734DD6402373603F9029FBD8DAB615C4524A2A8515ACACAB8E96F42C99B9F6"
+  },
+  "core_tests": {
+    "command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path component_core/Cargo.toml use_ -- --nocapture",
+    "environment": {
+      "RUSTUP_AUTO_INSTALL": "0",
+      "CARGO_TARGET_DIR": "F:/Temp/mcx_use_remainder_core_target_20261129"
+    },
+    "result": "2 passed, 0 failed, 21 filtered out",
+    "log": "F:/Temp/mcx_java26_3_fullscope_20261129/use_remainder_core_attempt_004.log",
+    "log_sha256": "6A703801BF9D0B70F0EA4297D15FB38FE2C6E4B84235E6720E09A2EF149A5825"
+  },
+  "additional_core_boundary_test": {
+    "owner": "root",
+    "filter": "use_remainder_bounds",
+    "result": "1 passed",
+    "log": "F:/Temp/mcx_java26_3_fullscope_20261129/use_remainder_bounds_root.log"
+  },
+  "server_test_executable": {
+    "path": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "sha256": "7D57A311855EAB47FE81B231A2C6E80ED66A0AE3B3307C5C8C440D8E6B40D94B"
+  },
+  "server_tests": [
+    {
+      "filter": "completed_use_applies_template_remainder_with_patch_to_inventory_or_drop",
+      "result": "1 passed",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/uuid_playerdata_filters_20261129.log"
+    },
+    {
+      "filter": "completed_use_does_not_overwrite_inventory_changed_by_listener",
+      "result": "1 passed",
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/uuid_playerdata_filters_20261129.log"
+    },
+    {
+      "filters": [
+        "timed_offhand_use_keeps_its_hand_slot_when_hotbar_selection_changes",
+        "consumable_without_food_uses_offhand_and_zero_ticks_complete_immediately",
+        "e359_held_food_uses_stack_components_and_keeps_patch",
+        "e365_switching_slots_mid_use_cancels_without_consuming"
+      ],
+      "result": "1 passed each",
+      "logs": "F:/Temp/mcx_java26_3_fullscope_20261129/use_remainder_regression_*_attempt002.log"
+    }
+  ],
+  "scope_limits": [
+    "ItemStackTemplate strict validation for CONTAINER, BUNDLE_CONTENTS, and CHARGED_PROJECTILES is not modeled.",
+    "The existing player drop path preserves the full remainder stack and position, but its thrown-from-hand flag does not model Native Prediction.PREDICTED.",
+    "A listener inventory-slot mutation is guarded against stale snapshot overwrite; fatal-consume death/drop alias behavior is not fully modeled.",
+    "Full item_use behavior remains PARTIAL."
+  ],
+  "non_counted_attempt": "One regression command mistakenly used --exact and matched zero tests; logs are retained as attempt001 and not counted. The subsequent non-exact attempt002 filters each ran one passing test.",
+  "environment_boundary": "CPU tests only; no GUI, live server, or saved-world acceptance."
+}

@@ -1,0 +1,29 @@
+{
+  "slice": "player-lit nether portal frame search and creation",
+  "commit": "f1539256f",
+  "date": "2026-11-29",
+  "native_reference": {
+    "PortalShape.java": "constants L27-30; FRAME predicate L31-33; findEmptyPortalShape L52-56; preferred/other axis L58-65; calculateBottomLeft L82-93; width L95-120; height/top L122-163; isEmpty L165-167; createPortalBlocks L173-178",
+    "BaseFireBlock.java": "onPlace L139-154: in overworld/nether, findEmptyPortalShape with Axis.X, createPortalBlocks and skip fire canSurvive"
+  },
+  "changes": [
+    "New rust_server/src/portals.rs implements the native PortalShape search and portal-block creation.",
+    "BlockWorld::try_light_portal wraps find_empty_portal_shape(Axis::X) + create_portal_blocks.",
+    "handle_use_item_on checks flint_and_steel first and lights a complete empty frame instead of placing fire."
+  ],
+  "checks": [
+    {"filter": "portals::", "passed": 4, "failed": 0},
+    {"filter": "connection::", "passed": 55, "failed": 0},
+    {"filter": "sleeping_in_a_bed", "passed": 1, "failed": 0},
+    {"filter": "daylight", "passed": 4, "failed": 0},
+    {"filter": "worldclock", "passed": 23, "failed": 0}
+  ],
+  "client_exe_sha256": "4EEBD8B69034C335FC86A73DB177EB5B33A8B4084E8E3D99E1617385CED76176",
+  "raw_log": "F:/Temp/mcx_java26_3_fullscope_20261129/PORTAL_FRAME_VERIFY_20261129.log",
+  "limits": [
+    "Only player-lit frame creation is implemented; PortalForcer auto-generation of exit portals, portal cooldown, POI reuse and cross-dimension travel are NOT implemented.",
+    "The frame tag is approximated with the two vanilla frame blocks (obsidian/crying_obsidian); datapack tag membership is not consulted.",
+    "No portal block collapse (NetherPortalBlock#updateShape) when nearby blocks change.",
+    "No fire placement when no frame is present: flint-and-steel falls through to the generic block-item path, which does not yet place fire."
+  ]
+}

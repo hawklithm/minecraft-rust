@@ -1,0 +1,65 @@
+{
+  "slice": "consumable_play_sound",
+  "status": "PARTIAL",
+  "native": {
+    "jar": "D:/workspace/re_minecraft/work/server-libs/server-26.3.jar",
+    "jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6",
+    "dump": "F:/Temp/mcx_java26_3_fullscope_20261129/native_consume_sound_remainder_next.txt",
+    "dump_sha256": "B6CF8759928880846552E06A365E1BC46C8C2DB8C28181C4FE3198AC75758639",
+    "semantics": "Level.playSound(null, blockPosition, holder.value, PLAYERS, 1, 1); block center; seeded world RNG; listener distance strictly less than SoundEvent.getRange(1)^2; fixed range independent of volume, otherwise 16 * max(volume,1).",
+    "fixed_range_builtin_probe": {
+      "log": "F:/Temp/mcx_java26_3_fullscope_20261129/builtin_sound_ranges_probe.log",
+      "log_sha256": "87AC674ECADD9C0C379C39CFBCC8E40E1D40A3C200E1F20C1B47DF4F70FD8DE4",
+      "registry_size": 1991,
+      "fixed_range_count": 0
+    }
+  },
+  "implementation": {
+    "files": [
+      {
+        "path": "rust_server/src/block_interaction.rs",
+        "sha256": "B7DB41688B7DB24BD63A33B84E91F933F4A383193849C13B1266E37DCBFC4931"
+      },
+      {
+        "path": "rust_server/src/game_packets_extra.rs",
+        "sha256": "2B56E1A0D99D1CA6FFFC9E2640F2A5BB722D2A0108FAD858ED8FAA21B289049"
+      }
+    ],
+    "behavior": "Dispatches typed PlaySound consume effects on completed use. Encodes ref holder as registry ID + 1, direct holder marker/payload, CB_SOUND source 7, fixed-point block center, volume/pitch 1, and one SoundSeedGenerator nextLong. Recipients are active listeners with known player positions and strict Native radius; send_to avoids entity/chunk filtering and includes the consumer."
+  },
+  "verification": {
+    "build_command": "E:/dev-cache/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe test --offline --locked --manifest-path rust_server/Cargo.toml consumable_play_sound_broadcasts_at_block_center_to_audible_players_including_source -- --nocapture",
+    "env": {
+      "RUSTUP_AUTO_INSTALL": "0",
+      "CARGO_TARGET_DIR": "F:/Temp/mcx_server_3t_target_20261128_v1"
+    },
+    "test_exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+    "test_exe_sha256": "06563A5D60FE4F852A39A2E104A56C6397F8D718EA09CD2ABC43472DF8513595",
+    "attempts": [
+      {
+        "id": 1,
+        "result": "compile_failed_before_test",
+        "log": "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_sound_test_attempt_001.log",
+        "note": "Found incorrect test type path and concurrent movement compile errors; retained as failed attempt."
+      },
+      {
+        "id": 2,
+        "result": "passed_1_of_1",
+        "filter": "block_interaction::tests::consumable_play_sound_broadcasts_at_block_center_to_audible_players_including_source",
+        "log": "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_sound_test_attempt_002.log",
+        "log_sha256": "99ACB5F148ADC2989189EF3FC250F2397EEA7C44D12036B5E73ED1446D4C6DE2"
+      },
+      {
+        "id": 3,
+        "result": "passed_1_of_1_direct_existing_exe",
+        "filter": "game_packets_extra::tests::consumable_sound_reference_uses_dynamic_registry_id_plus_one",
+        "log": "F:/Temp/mcx_java26_3_fullscope_20261129/consumable_sound_packet_test_attempt_001.log",
+        "log_sha256": "080E855528CBE60C672F76AB1761B5F2EBBCF82D349ADCE56EE429C14D3571CB"
+      }
+    ]
+  },
+  "remaining": [
+    "UseRemainder and USE_COOLDOWN checked-output work are not part of this slice. Sound behavior has targeted CPU coverage only; no GUI or full-suite verification."
+  ]
+}
+

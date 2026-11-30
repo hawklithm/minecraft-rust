@@ -1,0 +1,68 @@
+{
+  "status": "ACCEPTED_DEVELOPMENT_SLICE",
+  "pushed": false,
+  "live_gui_acceptance": false,
+  "commit": "5be63a74855e43c012c16c16c9772ac85253056b",
+  "feature_ids": [
+    "server.components",
+    "server.item_use"
+  ],
+  "implemented": [
+    "Full modeled ItemStackTemplate raw-item/signed-count/nested-patch wire and direct persistent CODEC, including bare item-string alternative.",
+    "Native HashedPatchMap TypedDataComponent CRC32C fixtures for default and nonempty nested templates; bounded recursive reader/writer/persistence/hash.",
+    "Created remainder normalizes a separate copy against prototype while preserving the exact template identity; result replaces hand, adds full component stack or drops full overflow stack.",
+    "Cooldown uses pre-use stack and raw wire FLOAT is kept separate from positive persistent constraints.",
+    "1658Native modeled defaults and252normalization cases regenerate from pinned Java26.3 exporter."
+  ],
+  "basic_cpu_tests": {
+    "core": 2,
+    "root_bounds": 1,
+    "world_consumer": 2,
+    "related_use_regressions": 4,
+    "native_prototype_integration": 2,
+    "unique_total": 11,
+    "logs": [
+      {
+        "path": "use_remainder_core_attempt_004.log",
+        "sha256": "6a703801bf9d0b70f0ea4297d15fb38fe2c6e4b84235e6720e09a2ef149a5825"
+      },
+      {
+        "path": "use_remainder_bounds_root.log",
+        "sha256": "9e6e70f2a676f3856a3671dffac069267c26e6ee8e6eb26fcc8ef3d7a1851785"
+      },
+      {
+        "path": "uuid_playerdata_filters_20261129.log",
+        "sha256": "81a0722d5573d722114ca9d5b9e1329441938421f81b6629dfd9d06b50343c70"
+      },
+      {
+        "path": "use_remainder_regression_consumable_without_food_uses_offhand_and_zero_ticks_complete_immediately_attempt002.log",
+        "sha256": "94b267b6fef50eb854fdc07e249f3f7475aef1fe9088778a21aebfa09d9a846f"
+      },
+      {
+        "path": "use_remainder_regression_e359_held_food_uses_stack_components_and_keeps_patch_attempt002.log",
+        "sha256": "a3b11f0642ad18a1bb3a1a5c93154881b0b5c06a4400dfba554494014dc47c9b"
+      },
+      {
+        "path": "use_remainder_regression_e365_switching_slots_mid_use_cancels_without_consuming_attempt002.log",
+        "sha256": "0558da1aaf43d6c17da35bf67c5281bc948083eed8f1faa4397ba7d6aa252ac6"
+      },
+      {
+        "path": "use_remainder_regression_timed_offhand_use_keeps_its_hand_slot_when_hotbar_selection_changes_attempt002.log",
+        "sha256": "ef5c3ffcb3475b833c96ac9c066ad9d0370fd0bc0b39fb1ce546664e5a6de041"
+      }
+    ],
+    "prototype_receipt": "keybinding_actions_extension_test_receipt.json"
+  },
+  "native_inputs": {
+    "server_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+    "exporter": "work/PrototypeFixturePotionScale.java",
+    "exporter_sha256": "0dd397986b64759295e38c5062426c22bd092d968cb3c27db062ec592a641f05",
+    "hash_fixture_sha256": "afff0c15fdc6feafa7e3648acf439c7ffca4c795853e3aef747bee391ab58eb0"
+  },
+  "remaining": [
+    "Unmodeled component types and contained-stack validation remain explicitly unsupported.",
+    "Random teleport/remove-effects tag/statistics and complete consumption/gameplay effects remain incomplete.",
+    "Listener-mutation test covers stale snapshot protection, not Native fatal-consumption object-alias parity.",
+    "Drop Prediction.PREDICTED/thrower behavior has no complete current helper model."
+  ]
+}

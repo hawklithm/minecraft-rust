@@ -1,0 +1,68 @@
+{
+  "attempt": "drop_pickup_motion_attempt002",
+  "command": "cargo test --offline --locked --manifest-path rust_server/Cargo.toml --no-run",
+  "target": "F:/Temp/mcx_server_3t_target_20261128_v1",
+  "exe": "F:/Temp/mcx_server_3t_target_20261128_v1/debug/build/rust_server/3b6fb0f6d6ff0141/out/rust_server-3b6fb0f6d6ff0141.exe",
+  "exe_sha256": "4BECC9AF5645D84A9AAF40CF1D6F631BB9E858CEB4A2864D96231DAFA964C0F1",
+  "build_exit": 0,
+  "source_hashes": [
+    {
+      "path": "rust_server/src/block_interaction.rs",
+      "sha256": "2CFAA30194FA30B80EAD6EA2EBF6E593234D6578DF82445F785C7EF53BF6BB98"
+    },
+    {
+      "path": "rust_server/src/connection.rs",
+      "sha256": "6BBB5AC5C55638874491BF034122E36F90CA00483A5FAC562E3B7C64ADE3CBFD"
+    },
+    {
+      "path": "rust_server/src/player_stats.rs",
+      "sha256": "0738845924C35D6DD372598D3D7475D8AECD7F815D250B3409E13BF51B51D5E4"
+    }
+  ],
+  "logs": [
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_attempt002_build.log",
+      "sha256": "370DF084C8B6AA6569AE20B92D241D5DBE7499900FD8C4167B9C3418A693FCFD"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_player_action_drop_one_and_all_preserve_stack_patch_and_native_stats.log",
+      "sha256": "B3DE19999DF5233D33D2A0FEC837326A1D50CDE8954F1EF0C8737ED2F3574F21"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_player_action_drop_requires_loaded_client_and_dispatches_authoritative_drop.log",
+      "sha256": "54C719C45127300CD0852C9AEA50B3DD0F575C62B4F23AC87555685E73A99D19"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_native_item_drop_and_pickup_stats_use_registry_ids_and_counts.log",
+      "sha256": "1F29D2F3D9B965BBB7FE06EDE936D3245CF3A5EF531173AA0880BED4910B5874"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_e392_player_drop_uses_the_hand_position_and_rotation.log",
+      "sha256": "90DCBA8CED4FC8DF58550094D373635ACB4422324F3765A015D1BC1DF7B42D74"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_e392_death_drops_use_the_random_impulse.log",
+      "sha256": "29ADE2BEBF1AEF35CE23D07635609001FAF3B346508AD0B064A3CDEF27BB47A1"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_item_entity_data_wire_shape.log",
+      "sha256": "D488B0888913173FBBCBC8F2C296028B9614656413923BD25D7765594066DEEE"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_creative_partial_pickup_keeps_the_uninserted_entity_remainder.log",
+      "sha256": "FAD59E8CC1B3068C559750B240165DC89E0BBD82958BB3E4AA27C16442786365"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_spectator_does_not_collect_touching_items.log",
+      "sha256": "F6C1A2DA97C510430AFB8A85A0A407633AE6C7A6E90F698B4D49A89B828A8606"
+    },
+    {
+      "path": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_join_level_chunks_load_start_matches_reference_bytes.log",
+      "sha256": "79407C6BB9EC17A24C4926FA69EE9652B725E5E8780CA440DAB5D7693C6159FB"
+    }
+  ],
+  "filters_total": 9,
+  "filters_passed": 6,
+  "filters_failed": 3,
+  "compile_attempt001_failure_log": "F:/Temp/mcx_java26_3_fullscope_20261129/drop_pickup_motion_attempt001_build.log"
+}

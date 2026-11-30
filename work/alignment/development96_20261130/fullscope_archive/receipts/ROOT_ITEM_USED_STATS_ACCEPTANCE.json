@@ -1,0 +1,26 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "48d65273a85077a3d489e392baa9ce7a4b44b757",
+  "source_sha256": {
+    "rust_server/data/stat_registries_26_3.json": "f63aed9f6543157c7dff31e69338985daea2078d3e710068e1d1a211526e1c1d",
+    "rust_server/src/block_interaction.rs": "0a5c877bc3534dfcba1b08dfe512536cec5c7defb93c0e8516fede305607e83e",
+    "rust_server/src/connection.rs": "f14efe04f1f06d8ed6418c50d88ab44e884eec1b5734f11d0a5682cc6287549e",
+    "rust_server/src/main.rs": "767fe7f45fb958fd5333c34bb835dd92392488d0db0a3e68f0180549027302e0",
+    "rust_server/src/player_stats.rs": "f600ed2fcdbcaa3dd47e2a6d562dec298464aca95a46d6ed3771aab157b2fccc",
+    "rust_server/src/storage.rs": "6852f179a1dc128f2a36638741dad94a62217dbdfc500ddfc1a06affbe77880b",
+    "rust_server/tests/fixtures/player_stats_26_3.json": "21e31752b160a05808bbeae04c4605e54166badc5adb08c48c796cba3b489ae5",
+    "tools/NativeStatsFixture.java": "68b4756658204cb860fd2b5e4e0e82c367e52c5684fed013acb73fe7e93cc673"
+  },
+  "evidence_receipt": "whitelist_runtime_attempt002_receipt.json",
+  "evidence_receipt_sha256": "2ee14835231788cce20c8b79a2e4ab39f74613f06c248da925da6dad40dc9726",
+  "scope": "Actual default Consumable ITEM_USED award; UUID stats file, lifecycle and REQUEST_STATS deltas",
+  "remaining_bounds": [
+    "Other Native statistic producers remain absent.",
+    "Older/invalid/unknown-stat files are refused intact; complete Native Stats DataFixer not implemented.",
+    "Client GUI acceptance is deferred; CPU checks do not establish live parity."
+  ],
+  "basic_tests": "Combined shared-server compile passed; 13 exact filters each1/1 passed. Source, executable and all raw pass log hashes independently verified by Root.",
+  "gui": "not_run",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

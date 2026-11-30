@@ -1,0 +1,26 @@
+{
+  "commit": "cb759b59f4f38db4cb66d10b4935215a1d282884",
+  "scope": "Exact pinned Native Mth table/double indexing and float view-vector arithmetic shared by server item throw and client block picking",
+  "files": {
+    "component_core\\src\\minecraft_math.rs": "fe61d70394f83a05e3a5a401431b465f6687e297a73361114ec489913af45d46",
+    "component_core\\data\\mth_sin_26_3.bin": "87a67a39fff59636acb04edcda4ef622831037291f11fb61586c57596771dac2",
+    "tools\\NativeInteractionFixture.java": "363d4cef5d09f9af4ba0cfae95b2ddd79c27fce34d109d7b48431d2edb4be0b0"
+  },
+  "cpu_tests": {
+    "log": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\native_interaction_math_test_attempt002.log",
+    "sha256": "6bc42f883ba33b8f41d53225c97cdc9561d03835205d13f64acee2736756fe15",
+    "passed": 1,
+    "failed": 0,
+    "executable": "F:\\Temp\\mcx_use_remainder_core_target_20261129\\debug\\build\\component_core\\722657edebc8e37e\\out\\component_core-722657edebc8e37e.exe",
+    "executable_sha256": "74a628ec35023da2f387f9e8f7c4b3ad782f5ea7b416af35339c360de81ab1fc"
+  },
+  "fixtures": {
+    "trig_inputs": 17,
+    "view_vectors": 9,
+    "oracle": "actual Native 26.3 Mth and Entity.calculateViewVector invoked by reproducible exporter"
+  },
+  "limits": [
+    "CPU only; no GUI or full behavioral parity claim"
+  ],
+  "original_failed_attempt_retained": "F:\\Temp\\mcx_java26_3_fullscope_20261129\\native_interaction_math_test.log"
+}

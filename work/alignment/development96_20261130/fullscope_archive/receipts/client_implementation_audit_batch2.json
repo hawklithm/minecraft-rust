@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "target": {"version": "26.3", "protocol": 777},
+  "audit_kind": "read_only_current_client_source_audit",
+  "scope_note": "Eight still-UNKNOWN client catalogue features were traced through CodeGraph and current Rust client consumers. Status describes source behavior only; no GUI, build, runtime, or test acceptance is implied. Native screen/entity/particle counts are family completeness anchors, not per-feature proof of coverage.",
+  "native_contract_source": "F:/Temp/mcx_java26_3_fullscope_20261129/client_features.json",
+  "features": [
+    {
+      "feature_id": "client.world_creation_flow",
+      "status": "MISSING",
+      "contract_coverage": [
+        {"statement": "Collect world name, game mode, difficulty and world-generation choices.", "status": "MISSING"},
+        {"statement": "Validate choices, create the world, and report creation or loading failures.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "activate_menu_item", "observation": "The reachable menu action handles pause resume/options/server list/quit and options/controls; it has no singleplayer create-world or world-selection action."},
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "start_connection_worker", "observation": "The existing connection worker opens a network LiveClient connection and constructs a session from server login/chunks; this is not a local world-creation path."}
+      ],
+      "gaps": ["No world-name/game-mode/difficulty/generation form or validation path was found.", "No client-triggered local world creation/loading workflow or corresponding failure screen was found."],
+      "recommended_slice": "Add a reachable Singleplayer/world-selection flow, then a create-world form whose validated settings drive one local integrated-world start path; keep load failures visible and return to selection."
+    },
+    {
+      "feature_id": "client.integrated_singleplayer_lifecycle",
+      "status": "MISSING",
+      "contract_coverage": [
+        {"statement": "Start and stop the local integrated server with correct screen transitions.", "status": "MISSING"},
+        {"statement": "Return cleanly to title or world selection after disconnect.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "start_connection_worker", "observation": "Only the remote host/port connection worker is present in the reachable play flow."},
+        {"path": "rust_client/src/game.rs", "symbol": "GameSession::new", "observation": "Constructs a client session around an already-provided World and spawn position; no local server ownership/start/stop is part of this constructor."}
+      ],
+      "gaps": ["No integrated server lifecycle owner or local save selection flow was found in the traced client path.", "No singleplayer disconnect transition back to title/world selection exists in the inspected menu/session entry points."],
+      "recommended_slice": "Implement local-server ownership and cancellation first, then connect its completion/failure/disconnect events to title, loading, in-game and world-selection transitions."
+    },
+    {
+      "feature_id": "client.video_and_graphics_options",
+      "status": "PARTIAL",
+      "contract_coverage": [
+        {"statement": "Change supported graphics, view distance, effects and display settings.", "status": "PARTIAL"},
+        {"statement": "Apply settings at the correct time and recover from invalid display changes.", "status": "UNKNOWN"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "activate_menu_item", "observation": "Options-page actions mutate FOV, render distance, simulation distance, vsync and GUI scale; no effects or display-mode rows appear in this reachable action table."},
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "adjust_option", "observation": "Slider/key navigation mutates sensitivity and master volume along with the option-page state."},
+        {"path": "rust_client/src/renderer/options.rs", "symbol": "ClientOptions", "observation": "The current options value supports bounded persisted fields, but the traced menu exposes only a small subset of native graphics settings."},
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "session_camera", "observation": "FOV is passed into the current camera construction path; this confirms one live graphics consumer."}
+      ],
+      "gaps": ["The implemented menu is a compact subset of native graphics/display/effects options.", "No source evidence here establishes full settings application timing or recovery from invalid display changes."],
+      "recommended_slice": "Trace each currently exposed graphics value to its render/swapchain consumer and persist it; add only settings with real consumers, with rollback for display changes."
+    },
+    {
+      "feature_id": "client.language_and_region_options",
+      "status": "MISSING",
+      "contract_coverage": [
+        {"statement": "Select an installed language and update translated UI text.", "status": "MISSING"},
+        {"statement": "Persist selection and handle missing or invalid language resources.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/screens.rs", "symbol": "pause_menu_widgets_scrolled", "observation": "The current options page has a small fixed row set for FOV, render/simulation distance, vsync, GUI scale, sensitivity, master volume, controls and back; it has no language selector."},
+        {"path": "rust_client/src/renderer/hud.rs", "symbol": "build_hud_ex", "observation": "Current visible menu/HUD labels are assembled by the local HUD renderer; no selected-language resource table is wired into that path."},
+        {"path": "rust_client/src/renderer/font.rs", "symbol": "global", "observation": "Font glyphs are loaded from one generated font cache; this path is not a language selection or translation reload mechanism."}
+      ],
+      "gaps": ["No installed-language list, persisted selection, translation lookup, or live language reload path was found."],
+      "recommended_slice": "Add a persisted language choice connected to a real translation resource loader and invalidate/rebuild visible UI after selection; preserve readable fallback for missing keys."
+    },
+    {
+      "feature_id": "client.resource_pack_selection",
+      "status": "MISSING",
+      "contract_coverage": [
+        {"statement": "List built-in and user resource packs with enabled order and metadata.", "status": "MISSING"},
+        {"statement": "Enable, disable and reorder packs with confirmation for incompatibilities.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/atlas.rs", "symbol": "assets_dir", "observation": "The current client renderer resolves a generated local atlas directory, rather than enumerating and layering selected resource packs."},
+        {"path": "rust_client/src/renderer/item_icons.rs", "symbol": "global", "observation": "Item icon loading consumes a prebuilt cache from MC_ASSETS/default local paths; it does not select, order, or reload resource packs."},
+        {"path": "rust_client/src/renderer/font.rs", "symbol": "global", "observation": "Font loading similarly reads a generated font_cache.bin and has no pack-selection caller."}
+      ],
+      "gaps": ["No reachable pack-selection screen, enabled-order persistence, metadata list, or incompatibility confirmation was found.", "Existing generated caches are not evidence of selected resource-pack support."],
+      "recommended_slice": "Introduce a selected-pack model with deterministic precedence and metadata discovery, wire it to a reachable screen, then reload asset/font/sound consumers from that model."
+    },
+    {
+      "feature_id": "client.camera_modes_and_transitions",
+      "status": "PARTIAL",
+      "contract_coverage": [
+        {"statement": "Support first-person, rear third-person and front third-person camera modes.", "status": "PARTIAL"},
+        {"statement": "Handle collision, interpolation and camera transitions without invalid world view.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/game.rs", "symbol": "GameSession::camera_eye_target", "observation": "Computes an eye-height position and target from the local player yaw/pitch, establishing the current first-person camera path."},
+        {"path": "rust_client/src/renderer/window.rs", "symbol": "session_camera", "observation": "Packages that eye/target directly into the single renderer Camera; no perspective-mode state is consumed here."},
+        {"path": "rust_client/src/renderer/frame.rs", "symbol": "Camera", "observation": "Renderer camera is a simple eye/target pinhole projection value, not a third-person collision/interpolation controller."}
+      ],
+      "gaps": ["No rear/front third-person perspective state or toggle consumer was found.", "No camera obstruction collision or mode transition interpolation path was found."],
+      "recommended_slice": "Add a persisted/runtime perspective mode and camera controller that computes first/rear/front views and resolves obstruction before passing the view to the renderer."
+    },
+    {
+      "feature_id": "client.entity_renderer_catalogue",
+      "status": "PARTIAL",
+      "contract_coverage": [
+        {"statement": "Select and invoke the matching renderer for each supported entity family.", "status": "PARTIAL"},
+        {"statement": "Render entities with correct pose, lighting, visibility and distance behavior.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/renderer/frame.rs", "symbol": "append_entity_geometry", "observation": "Every ClientEntity is rendered as a generic 0.6×1.8×0.6 double-sided box; tint is chosen by entity kind modulo three. Source comments explicitly call it a bounded proxy with no model/skin/animation."},
+        {"path": "rust_client/src/renderer/frame.rs", "symbol": "collect_world_meshes_with_entities", "observation": "The proxy geometry is appended into the world opaque mesh and reaches the existing draw path."},
+        {"path": "rust_client/src/world.rs", "symbol": "ClientEntity / EntityTable", "observation": "Client entity state stores ID, registry kind and position; the renderer has no family-specific model state in this path."}
+      ],
+      "gaps": ["Native completeness anchor is 132 renderer families; the current renderer maps none of those to their actual family models.", "Entity pose, lighting layers, visibility rules and per-family distance behavior are not represented by the generic proxy."],
+      "recommended_slice": "Replace proxy selection with a family registry and first implement a small high-visibility renderer set with pose/light/visibility inputs; track coverage against the 132-family anchor."
+    },
+    {
+      "feature_id": "client.particle_families",
+      "status": "MISSING",
+      "contract_coverage": [
+        {"statement": "Spawn, tick, render and expire supported particle effects.", "status": "MISSING"},
+        {"statement": "Respect particle settings, distance and world lifecycle.", "status": "MISSING"}
+      ],
+      "source_evidence": [
+        {"path": "rust_client/src/client.rs", "symbol": "LiveClient::poll_game_events_with_status", "observation": "Known position/mode/abilities packets are decoded; remaining packet IDs are emitted as generic GameEvent::Packet without a particle-specific decoder."},
+        {"path": "rust_client/src/game.rs", "symbol": "spawn_net_thread_inner", "observation": "The client network-to-session path consumes event types for chunks/entities/player state; no particle simulation state is present in the traced session data."},
+        {"path": "rust_server/src/game_packets_extra.rs", "symbol": "encode_level_particles", "observation": "The server can emit Native-layout CB 48 particles, but a server encoder is not a client spawn/tick/render consumer."}
+      ],
+      "gaps": ["No client decoder or particle instance store/tick loop/render pass was found.", "No particle setting/distance/world-lifecycle policy is consumed by the client renderer.", "Native family anchor lists 72 particle families; zero client renderer coverage was established in this audit."],
+      "recommended_slice": "Decode CB 48 into typed particle events, add a generation-scoped particle store with tick/expiry, and render a first supported family set through the frame path while tracking the 72-family anchor."
+    }
+  ]
+}

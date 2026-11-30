@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "target": {"version":"26.3","protocol":777},
+  "scope": "Keybinding consumer extension + Core prototype fixture integration compatibility; focused tests only.",
+  "offline_locked": true,
+  "formatter_run": false,
+  "gui_or_runtime_run": false,
+  "test_log_mode": "console_only; command output was observed in tool output and not saved as a separate raw log file",
+  "attempts": [
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib menu_input_tests -- --nocapture",
+      "exit_code": 1,
+      "tests_started": 0,
+      "result": "compile_failed",
+      "detail": "Initial compilation exposed three E0499 borrow conflicts at window.rs chat/creative helper call sites. Fixed by moving IME mutation before whole-self helper calls and capturing creative view dimensions before invocation; no test body ran on this attempt."
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib menu_input_tests -- --nocapture",
+      "exit_code": 0,
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 347,
+      "tests": [
+        "action_binding_dispatch_uses_saved_keyboard_mouse_and_hotbar_assignments",
+        "options_menu_controls_persisted_settings_model",
+        "main_menu_navigation_opens_pages_and_resumes",
+        "options_menu_changes_camera_fov_instead_of_only_changing_label",
+        "remapped_keyboard_attack_enqueues_press_and_release_edges",
+        "remapped_movement_dispatch_releases_old_state_and_activates_duplicate_bindings"
+      ],
+      "test_executable": "rust_client/target/debug/build/rust_client/0964584f67ce7168/out/mc_client-0964584f67ce7168.exe",
+      "test_executable_sha256": "CBE247F728802BF3EF4093A01B9E98AC091887717A57C2355827A2FCE30ABE67"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --lib action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse -- --nocapture",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 352,
+      "tests": ["renderer::options::tests::action_bindings_preserve_legacy_json_and_round_trip_keyboard_and_mouse"],
+      "test_executable": "rust_client/target/debug/build/rust_client/0964584f67ce7168/out/mc_client-0964584f67ce7168.exe",
+      "test_executable_sha256": "CBE247F728802BF3EF4093A01B9E98AC091887717A57C2355827A2FCE30ABE67"
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path rust_client/Cargo.toml --test component_prototype_oracle -- --nocapture",
+      "exit_code": 0,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 0,
+      "tests": [
+        "actual_runtime_patch_normalization_cases_and_override_isolation",
+        "all_official_modeled_item_defaults_match_and_reencode"
+      ],
+      "test_executable": "rust_client/target/debug/build/rust_client/b162a43ed347483f/out/component_prototype_oracle-b162a43ed347483f.exe",
+      "test_executable_sha256": "BD268F16053CEE3655DD40060F0F650224190BEB5485EC8A5AE6E7E1F738172E"
+    }
+  ],
+  "summary": {"unique_tests_passed":9,"unique_tests_failed":0,"note":"menu_input_tests covers the remapped keyboard AttackEdge press/release and mouse hotbar selected-slot consumer; the options filter covers legacy JSON compatibility and binding persistence; prototype oracle ran the two existing all-native defaults and normalization integration cases."},
+  "source_sha256": {
+    "rust_client/src/renderer/window.rs":"82E02583E56BB070A7976E96941CBEFBBA2EC00A2299883A0163EF4E0ECEB655",
+    "rust_client/src/renderer/options.rs":"9A03CCAAF4C813768F6797DDF8A71691A30764E14CAB2DCA789BE21D80BDB101",
+    "rust_client/src/renderer/hud.rs":"3399C9CA480D759EE3D71F98017797C0A5CB27DA35B3A9F41F01AA31D47A8868",
+    "rust_client/src/renderer/screens.rs":"0CB43AC3E790D403F3D1AC55B6B8C54A00D5D36A32D1C48103157AF68BC4D186",
+    "rust_client/Cargo.toml":"B329B81FDE137C9C9E2E4678136B56284DA4BBF21C8C6D7DFA9AF2CFA5E2373D",
+    "rust_client/Cargo.lock":"DFEADE858C3A5F1388C9F8674BF8608CA296459DD3D6846BB90E185B827FCC4E",
+    "component_core/src/lib.rs":"7D99C127A1CDC17D7110CCF610D7E64A424EFA14D734C398929A5BF8E82EE884",
+    "component_core/src/persistent.rs":"62B3018E08247BD1B3C11F5DAC17A82FB97FF504930560CB7C272420A945AB9C",
+    "component_core/src/checked_output.rs":"4E7B1B18B0E4B2A64BDD1A5F929536B640AEFA6B84DD434D616E2F271888489A",
+    "component_core/Cargo.lock":"46788227527FCA9708D79299C2095FCB27675CCB877ED8AF40299912AF8EAC12",
+    "rust_client/tests/component_prototype_oracle.rs":"1104C63EE0D99791EBFB0396158B3FCBCEFF997B5DB2197337BB6CF6206E7E5F",
+    "rust_client/tests/fixtures/modeled_item_prototypes_26_3.json":"D5343FC4D772044E0BD07E081B0B0C67E6BE2503E8E385E9286AFC56ACFBD1E4",
+    "rust_client/tests/fixtures/item_normalization_26_3.json":"88F4A69F2470EFA737137E3E763AFFF08A643950E823616324E5AD419E0B0C55"
+  },
+  "dependency_scope": "No dependency or lockfile edits in this slice; component_core source/fixtures were frozen inputs owned by Core agent during verification."
+}

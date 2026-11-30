@@ -1,0 +1,37 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "c3d6107d216c3ba9381f462280e7bc15d426f503",
+  "reviewed_integrated_head": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+  "scope": "Native RSA1024/CFB8/checked login encryption, signed SHA1 and authorized session join/verify routes",
+  "source_hashes": {
+    "component_core/data/login_crypto_26_3.json": "e758c6d48b6ffb72a07996380f6ea4d4180553516cec296e65a32bc9dbd7ae01",
+    "component_core/src/lib.rs": "dc076227b2550488588f3fb211328262c6c4081c0951cce433d9595c28bee9a7",
+    "component_core/src/login_crypto.rs": "5b5e59219e89b89605aac479bfe1e171dab57141fcea1ea0a9c3fd5411edcfb3",
+    "rust_client/Cargo.lock": "e4537260e0ede20520ea345353ef5893ba76de5ff8d9b4f999baab1480dd6422",
+    "rust_client/Cargo.toml": "9bf1bf9375289d9a15626a6afc980248c5c4bb8982319cacfe56126771985777",
+    "rust_client/src/cfb8.rs": "55aa415aee0a8660270cdbdd0f172b879288405173429feba54c51d8dc497a63",
+    "rust_client/src/client.rs": "788a23e69d07627cd50534f1de838c33d4aa96fe3c3c6c75abba0a7839574a1a",
+    "rust_client/src/lib.rs": "e2aebc4473712e2289307271de5fad0b5c07efec1cdaadb8ae5ab3d0a7ea9384",
+    "rust_client/src/mock_server.rs": "fd81abe03e09158178b4f1abd4902e409acc0f0e11a5a0d0892828b2a1c44a83",
+    "rust_client/src/renderer/window.rs": "a4190415e1b012b917701172d7fafd7489252102aacb4dd0f8de58cd2f66faf2",
+    "rust_client/src/session_auth.rs": "6d3c5028ad1eea79f57b0fe5a155e794b30e7a7251daaae25047e7020d835e35",
+    "rust_server/src/connection.rs": "83ba42db09fe6b2ceff91183c5573f8affcca16a8a9daf5c49ffa1e02ea3f872",
+    "rust_server/src/crypt.rs": "7c8f86abfb98e7bbfc58073293b46c3ea2d277e7283dddfd19a9d210c3a374d2",
+    "rust_server/src/mojang_session.rs": "9703d8941a6ededacae5e2b5dfb5ce35b39c54f74bc5ab900e7c3b1b589ba6b6",
+    "rust_server/src/server.rs": "add18e68fe092e69e2174dbcd3bb000aedc2a47a21cec2cef4837e1d147c0bfd",
+    "tools/NativeLoginCryptoFixture.java": "1a7469b85b5d8c7d60f471963e5a09a590c326823f181d23cb5d2960fc5e81af"
+  },
+  "evidence_receipts": {
+    "login_crypto_core_tests.log": "a4d526d58ba3fbdd36f93abc96a55b837c8c4f0c236d226881ee5d32931b528e",
+    "camera_implementation_test_receipt.json": "fa13194febbfa490da93601ec1f0e737289c0fcf3a832ca09e9e7dfc30ee1b32",
+    "server_access_test_receipt.json": "caeb8375f22d409dbac7c21966afbc1036685659d1e056ae99f618b6daf3a1ef"
+  },
+  "remaining_bounds": [
+    "Normal-account acceptance blocked: no authorized account session.",
+    "Profile properties, discovery cache/retry and complete online lifecycle remain partial."
+  ],
+  "gui": "not_run",
+  "normal_account_acceptance": "blocked_no_account",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

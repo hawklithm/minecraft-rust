@@ -1,0 +1,11 @@
+{
+  "result": "MOVEMENT_INPUT_ADMISSION_SLICE_ACCEPTED",
+  "scope": [
+    "rust_server/src/movement_packets.rs",
+    "rust_server/src/connection.rs"
+  ],
+  "dependency": "7bf6e3f03 shared wire codec/helper",
+  "tests": "10 packet codec tests and translatable component test passed; cleanup followup helper compilation/test passed after handler change.",
+  "source_review": "Rejects truncated/trailing bodies and native invalid values before mutation. Disconnect leaves through existing shared save/leave cleanup even if reason writing fails.",
+  "limitations": "No runtime connection persistence test was claimed. Collision admission, teleport/client-loaded gates and full native movement remain PARTIAL."
+}

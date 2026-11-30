@@ -1,0 +1,25 @@
+{
+  "result": "PLAYER_EFFECT_CONSUMER_SLICE_ACCEPTED",
+  "source_files": [
+    "rust_server/src/mob_effects.rs",
+    "rust_server/src/block_interaction.rs"
+  ],
+  "test_receipt": "active_effects_consumer_test_receipt.json",
+  "unique_passing_tests": 3,
+  "root_review": [
+    "Bound finite duration and infinite entity tick cadence to Native tickServer and effect subclasses.",
+    "Checked real World tick callers before food tick, damage pipeline use and player-only scope.",
+    "Verified poison 1.5 to 0.5 and <=1 gate; invalid duration plus hidden chain is removed at tick entry.",
+    "Verified current source and test executable hashes and nonzero pass logs."
+  ],
+  "remaining": [
+    "Mob effect gameplay and immunity/undead behavior.",
+    "PotionContents listener.",
+    "Other effects, full attribute instance model, client presentation.",
+    "PlaySound, TeleportRandomly, statistics and UseRemainder."
+  ],
+  "evidence_limitations": [
+    "Original older scope JSON and first failed assertion log were overwritten by agent; reconstructed records are explicitly labelled, preserved acceptance/pass receipts remain original."
+  ],
+  "parity_claim": false
+}

@@ -1,0 +1,32 @@
+{
+  "commit": "d0dd7f694",
+  "source_sha256": {
+    "rust_server/data/minecraft/world_gen_settings_default_26_3.dat": "eb3ba852d0612223fd7633f918335ee2f5f2e1f489b8b87d82a33eb29b393ac8",
+    "rust_server/src/block_interaction.rs": "1a6dc7d1395e4606376a89c6a4c9812011c3babcf4d91620c222357c17831e35",
+    "rust_server/src/lib.rs": "b57bcd532895e922e8ef41a9bdea2e8537999bfc264297c6ee3cb203bbfde579",
+    "rust_server/src/server.rs": "7bf837406cd62f2afd702dc05aeaa5aa858e5d0685d8f00b950794505f6c2369",
+    "rust_server/src/storage.rs": "2f9c43bfd2ff06c2dca57240da4ac1767b6d808a617f414b5f517be3b213d058",
+    "rust_server/src/world_gen_saved_data.rs": "158c34987d9e0b26fd02fbb7899ddf83970fc8746fe3f2311603b40d9da8732f"
+  },
+  "logs": {
+    "world_gen_saved_data_build_attempt001.log": "43e0d4610580d3addcf83ca40bfc1762e6a1bb55e0d47bf5917ac39f72dd33b2",
+    "world_gen_saved_data_build_attempt002.log": "f5add8b1049fad9b09f06646537e2c97011dfd2e93184f82aeb103b1219eee1b",
+    "world_gen_saved_data_client_build_attempt001.log": "91c7c3240ec40b7514d77de6ab916d56e9ad9f132075dccdce65ef7129f6ca65",
+    "world_gen_saved_data_client_loopback_attempt001.log": "2786dc7386bd8150aec67812b1813e6b3b24aadff7d3263f8de0fc7a47f8fca2",
+    "world_gen_saved_data_implementation_contract.json": "c1834a6ed0c62f255625bddb6ea1ed4a4d38e854ef7899a187616851de8af2f8",
+    "world_gen_saved_data_test_fresh_level_uses_configured_seed_and_reopen_keeps_persisted_seed.log": "8f9fb7cd001f24f8afd7d44c0b6f71f0380f53dc4e5739c28cbba64a4d2f890a",
+    "world_gen_saved_data_test_legacy_project_seed_migrates_but_missing_native_settings_fails_closed.log": "0fa11794154e74b1ea204beb63ef50a16ff0ecee428f6c2cacf292446d612378",
+    "world_gen_saved_data_test_level_dat_round_trip_keeps_seed_and_spawn.log": "bd2e418d3d6c619e61b0084f02c9cb5310011a2a75f5da58376e64308fbc7c59",
+    "world_gen_saved_data_test_module_attempt002.log": "5611b39c1b4e41a24ccf9c74605710641461d232459133b5c02cceeec74fbac5",
+    "world_gen_saved_data_test_native_worldgen_seed_reaches_world_and_corruption_never_rewrites_level.log": "8a18bc3493def15f7998b74dca8fb5411d7a0e19425a8e317b8c3674ef1320eb",
+    "world_gen_saved_data_test_saved_world_settings_win_and_are_saved_again_on_shutdown.log": "c741f7f380d9db3dd4d3f832f5d38038ba3fe205cd9a2b16b6fc19bc1c3c26a6",
+    "world_gen_saved_data_test_world_gen_saved_data__tests.log": "6f7558509e1554cee2c4ebb9f2e85e7b308c0fe5e79a2d64ea68e96f8e2271a8"
+  },
+  "server_lib_test_exe_sha256": "a0dfe4c6d98724ff4ee23fe94767c2444b0b4a2f5fcb68b2a717d8b8487b39ae",
+  "validation": "7 module tests, four storage/seed tests, one local server reopen test, and one direct client loopback test passed. The first set used identical production code before a test-only addition.",
+  "limits": [
+    "Opaque custom dimensions are preserved but not executed",
+    "level.dat and other world systems are still incomplete",
+    "GUI and native parity not established"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "result": "LOCAL_FULL_SCOPE_BASELINE_VALIDATED",
+  "output": "D:\\workspace\\re_minecraft\\work\\alignment\\development95_20261129\\RE_MINECRAFT_JAVA_26_3_FULL_FEATURE_CATALOGUE_2026-11-29.json",
+  "sha256": "f8ed532f87f8f68d2ec1751e2184b5e0159737bff082fe5b9a48efa2e1f37b6b",
+  "summary": {
+    "catalogue_entries": 253,
+    "main_functional_families": 225,
+    "required_subfeatures": 28,
+    "domains": {
+      "client": {
+        "entries": 91,
+        "main_families": 91,
+        "subfeatures": 0,
+        "states": {
+          "UNKNOWN": 65,
+          "MISSING": 7,
+          "PARTIAL": 18,
+          "IMPLEMENTED": 1
+        }
+      },
+      "server": {
+        "entries": 91,
+        "main_families": 91,
+        "subfeatures": 0,
+        "states": {
+          "PARTIAL": 15,
+          "UNKNOWN": 76
+        }
+      },
+      "world": {
+        "entries": 71,
+        "main_families": 43,
+        "subfeatures": 28,
+        "states": {
+          "UNKNOWN": 63,
+          "PARTIAL": 8
+        }
+      }
+    },
+    "implementation_percentage": null,
+    "percentage_reason": "Current-source implementation audit and catalogue completeness review remain open; UNKNOWN is not absent or completed.",
+    "native_registry_categories_accounted_for": 95,
+    "unresolved_dependencies": []
+  },
+  "git_head": "081cd31d92ce8aa3a053bc07511e089d44729d22",
+  "docs_tracked": false,
+  "production_functionality_completed_by_catalogue": false
+}

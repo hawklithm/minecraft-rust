@@ -1,0 +1,25 @@
+{
+  "status": "ACCEPTED_FUNCTIONAL_SLICE_WITH_EXPLICIT_REMAINING_BOUNDS",
+  "commit": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+  "reviewed_integrated_head": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+  "scope": "Runtime perspective input, authoritative camera distance/scale and detached VISUAL camera clipping",
+  "source_hashes": {
+    "rust_client/data/visual_shapes_26_3.bin": "ba08db9f40c0f3b57f91c1784413092470bf7b2c420dc23fa7712df836b37990",
+    "rust_client/src/game.rs": "c42c0c53b0d0a77addc988a7b5db1255c5183322d48623bf4b8747b1ee57ab04",
+    "rust_client/src/renderer/mod.rs": "1b8671003580418cdfd3d1bc3bd34561517424a155f64aeb60cecfe2785cf4c6",
+    "rust_client/src/renderer/options.rs": "8e254f8024f196ee7734682ec4f70657e1e9ab8c676fab157be076beff853cec",
+    "rust_client/src/renderer/visual_shapes.rs": "fb9bd71910001f4a100ee62890ef701569ae4d0600650e305b3d548ed43604c3",
+    "rust_client/src/renderer/window.rs": "a4190415e1b012b917701172d7fafd7489252102aacb4dd0f8de58cd2f66faf2",
+    "tools/gen_visual_shapes.py": "9e11ddd16e75c5fd99f0d0128324c47139ab862dc12ec36c428b44a832d448bb"
+  },
+  "evidence_receipts": {
+    "camera_implementation_test_receipt.json": "fa13194febbfa490da93601ec1f0e737289c0fcf3a832ca09e9e7dfc30ee1b32"
+  },
+  "remaining_bounds": [
+    "Local avatar model, vehicle camera, context-dependent visual shapes and effects remain partial."
+  ],
+  "gui": "not_run",
+  "normal_account_acceptance": "blocked_no_account",
+  "push": "not_performed",
+  "entire_parent_feature_complete": false
+}

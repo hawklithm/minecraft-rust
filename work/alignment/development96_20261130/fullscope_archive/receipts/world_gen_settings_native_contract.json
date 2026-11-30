@@ -1,0 +1,32 @@
+{
+  "native_version": "26.3 / protocol 777",
+  "jar": "D:/workspace/re_minecraft/work/server-libs/server-26.3.jar",
+  "jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6",
+  "storage": {
+    "saved_data_id": "minecraft:world_gen_settings",
+    "path": "world/data/world_gen_settings.dat",
+    "root_nbt": {"data": "WorldGenSettings.CODEC result", "DataVersion": "root tag added by NbtUtils.addCurrentDataVersion"},
+    "compression": "NbtIo.writeCompressed",
+    "data_folder": "LevelStorageAccess.getLevelPath(LevelResource.DATA)"
+  },
+  "codec_shape": {
+    "data": {
+      "seed": "TAG_Long required",
+      "generate_structures": "TAG_Byte/bool, optional-always-present default true",
+      "bonus_chest": "TAG_Byte/bool, optional-always-present default false",
+      "legacy_custom_options": "TAG_String optional",
+      "dimensions": "compound map from dimension ResourceKey identifiers to LevelStem"
+    },
+    "dimension_value": {"type": "DimensionType.CODEC", "generator": "ChunkGenerator.CODEC"}
+  },
+  "read_shape": "SavedDataStorage.readSavedData reads compressed root, then parses root.data with SavedDataType.codec and RegistryOps",
+  "source_artifacts": [
+    {"path": "world_creation_WorldGenSettings.javap.txt", "sha256": "8B81FC271801BC8C7C0429B70EE2703A83D2AA4AE48D20B3E1BE3EECCCAF469C", "anchor": "static initializer TYPE id; lambda$static$0 composes WorldOptions.CODEC + WorldDimensions.CODEC"},
+    {"path": "world_creation_WorldOptions.javap.txt", "sha256": "BA9A94E9343CD59BA47B767D468D721CC03F841BDC78745680B3482891D7AD98", "anchor": "lambda$static$0 seed/generate_structures/bonus_chest/legacy_custom_options"},
+    {"path": "world_creation_WorldDimensions.javap.txt", "anchor": "lambda$static$0 dimensions unbounded map"},
+    {"path": "world_creation_LevelStem.javap.txt", "anchor": "lambda$static$0 type/generator"},
+    {"path": "world_creation_SavedDataStorage.javap.txt", "anchor": "getDataFile, readSavedData, encodeUnchecked, tryWrite"},
+    {"path": "world_creation_MinecraftServer.javap.txt", "anchor": "constructs SavedDataStorage from LevelResource.DATA and sets WorldGenSettings.TYPE"}
+  ],
+  "project_gap": "Rust currently stores seed under level.dat Data.WorldGenSettings.seed; this does not match Native file envelope or registry-backed dimensions map."
+}

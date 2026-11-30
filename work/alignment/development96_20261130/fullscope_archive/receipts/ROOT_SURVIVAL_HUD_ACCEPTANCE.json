@@ -1,0 +1,14 @@
+{
+  "result": "AUTHORITATIVE_HUD_STATE_SLICE_ACCEPTED",
+  "files": [
+    "rust_client/src/client.rs",
+    "rust_client/src/game.rs",
+    "rust_client/src/renderer/hud.rs",
+    "rust_client/src/renderer/window.rs"
+  ],
+  "tests": "Two focused nonzero CPU tests passed with captured log; source hashes verified.",
+  "log_sha256": "075129807f640aedc9549fa93ce12339e9b30aa7ac878677fc71800706483585",
+  "root_native_audit": "handleRespawn uses assignAllValues if bit1, otherwise assignBaseValues; implementation now retains both base/effective state.",
+  "remaining": "Native high-max-health multirow hearts, absorption, hurt blink and full HUD visibility/visual behavior remain open. Overall client.survival_status_hud PARTIAL.",
+  "no_gui": true
+}

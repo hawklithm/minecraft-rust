@@ -1,0 +1,759 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "26.3",
+    "protocol": 777
+  },
+  "scope": "Native evidence reference corrections only. Contracts, feature IDs and denominator were retained. No Rust/source implementation was audited.",
+  "changes": [
+    {
+      "domain": "client",
+      "feature_id": "client.bootstrap_and_runtime_readiness",
+      "feature_name": "Bootstrap and runtime readiness",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.bootstrap_and_runtime_readiness",
+      "feature_name": "Bootstrap and runtime readiness",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.title_screen_navigation",
+      "feature_name": "Title screen navigation",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.title_screen_navigation",
+      "feature_name": "Title screen navigation",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_creation_flow",
+      "feature_name": "World creation flow",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_creation_flow",
+      "feature_name": "World creation flow",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_generation_presets",
+      "feature_name": "World generation presets",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_generation_presets",
+      "feature_name": "World generation presets",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_selection_and_management",
+      "feature_name": "World selection and management",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_selection_and_management",
+      "feature_name": "World selection and management",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_loading_and_progress",
+      "feature_name": "World loading and progress",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_loading_and_progress",
+      "feature_name": "World loading and progress",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.integrated_singleplayer_lifecycle",
+      "feature_name": "Integrated singleplayer lifecycle",
+      "original_native_reference": "net/minecraft/client/gui/screens/SelectWorldScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.integrated_singleplayer_lifecycle",
+      "feature_name": "Integrated singleplayer lifecycle",
+      "original_native_reference": "net/minecraft/client/gui/screens/WorldOpenFlows.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.multiplayer_server_list",
+      "feature_name": "Multiplayer server list",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.direct_server_connection",
+      "feature_name": "Direct server connection",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.server_status_and_ping",
+      "feature_name": "Server status and ping",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.connection_and_disconnect_errors",
+      "feature_name": "Connection and disconnect errors",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.server_transfer",
+      "feature_name": "Server transfer",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.realms_entry_and_status",
+      "feature_name": "Realms entry and status",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.realms_membership_and_invitations",
+      "feature_name": "Realms membership and invitations",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.realms_world_configuration",
+      "feature_name": "Realms world configuration",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.realms_upload_and_download_tasks",
+      "feature_name": "Realms upload and download tasks",
+      "original_native_reference": "com/mojang/realmsclient/gui/screens/RealmsMainScreen.class",
+      "replacement_native_references": [
+        "com/mojang/realmsclient/RealmsMainScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.survival_status_hud",
+      "feature_name": "Survival status HUD",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.crosshair_and_target_indicators",
+      "feature_name": "Crosshair and target indicators",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.held_item_and_action_feedback",
+      "feature_name": "Held item and action feedback",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.boss_and_mount_hud",
+      "feature_name": "Boss and mount HUD",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.debug_information_overlay",
+      "feature_name": "Debug information overlay",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.tutorial_hints_and_prompts",
+      "feature_name": "Tutorial hints and prompts",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.tooltips_and_item_details",
+      "feature_name": "Tooltips and item details",
+      "original_native_reference": "net/minecraft/client/gui/DebugScreenOverlay.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/DebugScreenOverlay.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.chunk_visibility_and_terrain_rendering",
+      "feature_name": "Chunk visibility and terrain rendering",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.block_and_model_rendering",
+      "feature_name": "Block and model rendering",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.fluid_rendering",
+      "feature_name": "Fluid rendering",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.lighting_and_light_updates",
+      "feature_name": "Lighting and light updates",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.sky_and_celestial_rendering",
+      "feature_name": "Sky and celestial rendering",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.weather_fog_and_atmosphere",
+      "feature_name": "Weather, fog and atmosphere",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.particle_families",
+      "feature_name": "Particle families",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.world_overlays_and_post_effects",
+      "feature_name": "World overlays and post effects",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.block_entity_rendering",
+      "feature_name": "Block entity rendering",
+      "original_native_reference": "net/minecraft/client/renderer/BlockEntityRenderDispatcher.class",
+      "replacement_native_references": [
+        "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.statistics_screen",
+      "feature_name": "Statistics screen",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.statistics_screen",
+      "feature_name": "Statistics screen",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.advancement_screen",
+      "feature_name": "Advancement screen",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.advancement_screen",
+      "feature_name": "Advancement screen",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.advancement_toast_and_cues",
+      "feature_name": "Advancement toast and cues",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.advancement_toast_and_cues",
+      "feature_name": "Advancement toast and cues",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.in_game_dialog_screens",
+      "feature_name": "In-game dialog screens",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.in_game_dialog_screens",
+      "feature_name": "In-game dialog screens",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.privacy_and_consent_screens",
+      "feature_name": "Privacy and consent screens",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.privacy_and_consent_screens",
+      "feature_name": "Privacy and consent screens",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.session_and_account_service_states",
+      "feature_name": "Session and account service states",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.session_and_account_service_states",
+      "feature_name": "Session and account service states",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.crash_and_client_error_reporting_ui",
+      "feature_name": "Crash and client error reporting UI",
+      "original_native_reference": "net/minecraft/client/gui/screens/StatsScreen.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/achievement/StatsScreen.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.crash_and_client_error_reporting_ui",
+      "feature_name": "Crash and client error reporting UI",
+      "original_native_reference": "net/minecraft/client/gui/screens/dialogs/",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/screens/dialog/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.crafting",
+      "feature_name": "Crafting",
+      "original_native_reference": "server-26.3.jar:net.minecraft.world.item.crafting.CraftingMenu",
+      "replacement_native_references": [
+        "net/minecraft/world/inventory/CraftingMenu.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.villagers",
+      "feature_name": "Villager jobs/gossip",
+      "original_native_reference": "server-26.3.jar:net.minecraft.world.entity.npc.Villager",
+      "replacement_native_references": [
+        "net/minecraft/world/entity/npc/villager/Villager.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.predicates_conditions",
+      "feature_name": "Predicates and loot conditions",
+      "original_native_reference": "net.minecraft.advancements.critereon",
+      "replacement_native_references": [
+        "net/minecraft/advancements/predicates/"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.gamerules.registry",
+      "feature_name": "Game rule registry and values",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/GameRules; data/minecraft/game_rules.dat",
+      "replacement_native_references": [
+        "net/minecraft/world/level/gamerules/GameRules.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.time.game",
+      "feature_name": "Game time and daylight cycle",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/LevelData; server.jar!/net/minecraft/world/level/GameRules",
+      "replacement_native_references": [
+        "net/minecraft/world/level/storage/LevelData.class",
+        "net/minecraft/world/level/gamerules/GameRules.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.weather.cycle",
+      "feature_name": "Weather cycle and transitions",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/LevelData; server.jar!/net/minecraft/world/level/GameRules",
+      "replacement_native_references": [
+        "net/minecraft/world/level/storage/LevelData.class",
+        "net/minecraft/world/level/gamerules/GameRules.class"
+      ],
+      "evidence_check": "exact jar class path or matching 26.3 family prefix verified"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.redstone.signal",
+      "feature_name": "Redstone signal strength",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/redstone; server.jar!/net/minecraft/world/level/block/RedStoneWireBlock",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/world/level/redstone; server.jar!/net/minecraft/world/level/block/RedstoneWireBlock.class"
+      ],
+      "evidence_check": "26.3 native class paths verified; moved package/casing candidates unique in census"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.ticks.random",
+      "feature_name": "Random block ticks",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/ServerLevel; server.jar!/net/minecraft/world/level/chunk/LevelChunkSection",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/server/level/ServerLevel.class; server.jar!/net/minecraft/world/level/chunk/LevelChunkSection.class"
+      ],
+      "evidence_check": "26.3 native class paths verified; moved package/casing candidates unique in census"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.worldgen.noise_density",
+      "feature_name": "Noise and density terrain",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator; server.jar!/net/minecraft/world/level/levelgen/DensityFunction",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.class; server.jar!/net/minecraft/world/level/levelgen/densityfunction/DensityFunction.class"
+      ],
+      "evidence_check": "26.3 native class paths verified; moved package/casing candidates unique in census"
+    },
+    {
+      "domain": "client",
+      "feature_id": "client.toast_and_system_notifications",
+      "feature_name": "Toast and system notifications",
+      "original_native_reference": "net/minecraft/client/gui/components/toasts/ToastComponent.class",
+      "replacement_native_references": [
+        "net/minecraft/client/gui/components/toasts/ToastManager.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.travel",
+      "feature_name": "Dimension travel",
+      "original_native_reference": "server-26.3.jar:net.minecraft.world.level.portal.DimensionTransition",
+      "replacement_native_references": [
+        "net/minecraft/world/level/portal/TeleportTransition.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.chunk_nbt",
+      "feature_name": "Chunk NBT persistence",
+      "original_native_reference": "server-26.3.jar:net.minecraft.world.level.chunk.storage.ChunkSerializer",
+      "replacement_native_references": [
+        "net/minecraft/world/level/chunk/storage/SerializableChunkData.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.network_framing",
+      "feature_name": "Transport framing/compression",
+      "original_native_reference": "net.minecraft.network.Varint21LengthFieldDecoder",
+      "replacement_native_references": [
+        "net/minecraft/network/Varint21FrameDecoder.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "server",
+      "feature_id": "server.function_macros",
+      "feature_name": "Datapack functions and macros",
+      "original_native_reference": "data/<namespace>/function/",
+      "replacement_native_references": [
+        "net/minecraft/server/ServerFunctionLibrary.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.border.runtime",
+      "feature_name": "World border state and interpolation",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/border/WorldBorder; data/minecraft/dimension/overworld/world_border.dat",
+      "replacement_native_references": [
+        "net/minecraft/world/level/border/WorldBorder.class",
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/dimensions/minecraft/overworld/data/minecraft/world_border.dat"
+      ],
+      "evidence_kind": "saved_native_fixture",
+      "mapping_basis": "T0 saved-native fixture verified to exist; not a universal/default rules source"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.gamerules.registry",
+      "feature_name": "Game rule registry and values",
+      "original_native_reference": "data/minecraft/game_rules.dat",
+      "replacement_native_references": [
+        "E:/Temp/re_minecraft_mcx_20261127_t0_seed42/snapshot_pose_after_transfer/world/data/minecraft/game_rules.dat"
+      ],
+      "evidence_kind": "saved_native_fixture",
+      "mapping_basis": "T0 saved-native fixture verified to exist; not a universal/default rules source"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.worldgen.surface_rules",
+      "feature_name": "Surface rules",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/levelgen/SurfaceRules; server.jar!/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator",
+      "replacement_native_references": [
+        "net/minecraft/world/level/levelgen/material/MaterialRules.class",
+        "net/minecraft/data/worldgen/material/OverworldMaterialRules.class",
+        "net/minecraft/data/worldgen/material/VanillaMaterialRules.class",
+        "net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.class"
+      ],
+      "evidence_kind": "native_jar_class",
+      "mapping_basis": "26.3 javap -p declarations inspected for role and class path verified in jar inventory"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.worldgen.carvers",
+      "feature_name": "Cave and canyon carvers",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/levelgen/carver; data/minecraft/worldgen/configured_carver",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/world/level/levelgen/carver; data/minecraft/worldgen/carver/"
+      ],
+      "evidence_kind": "native_jar_resource_family",
+      "mapping_basis": "26.3 native data prefix verified with 4 resources"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.worldgen.features",
+      "feature_name": "Placed and configured features",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/levelgen/feature; data/minecraft/worldgen/configured_feature",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/world/level/levelgen/feature; data/minecraft/worldgen/feature/"
+      ],
+      "evidence_kind": "native_jar_resource_family",
+      "mapping_basis": "26.3 native data prefix verified with 240 resources"
+    },
+    {
+      "domain": "world",
+      "feature_id": "world.worldgen.structures",
+      "feature_name": "Structure starts and references",
+      "original_native_reference": "server.jar!/net/minecraft/world/level/levelgen/structure; data/minecraft/worldgen/structure_sets",
+      "replacement_native_references": [
+        "server.jar!/net/minecraft/world/level/levelgen/structure; data/minecraft/worldgen/structure_set/"
+      ],
+      "evidence_kind": "native_jar_resource_family",
+      "mapping_basis": "26.3 native data prefix verified with 21 resources"
+    }
+  ],
+  "unresolved_preserved": [],
+  "feature_count_unchanged": 250
+}

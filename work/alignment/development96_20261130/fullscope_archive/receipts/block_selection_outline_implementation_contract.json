@@ -1,0 +1,22 @@
+{
+  "target": "Minecraft Java26.3/protocol777 fixed Native client jar",
+  "scope": "Add the visible selected-block shape outline through the current production pick and renderer path.",
+  "requirements": [
+    "Verify Native line color/alpha, expansion, edge semantics and depth behavior from pinned classes before choosing implementation.",
+    "Consume current frame Exact PickResult and the same OUTLINE NPS1 shape/state/position offset; never draw a unit-cube substitute for unknown or context-limited shapes.",
+    "Use actual 3D depth-tested camera-aware geometry through existing Vulkan renderer; no screen-space fake rectangle or debug-only output.",
+    "Hide on miss/unloaded/unrepresentable hit and relevant screens; verify Native spectator/fluid/worldborder branches and record unsupported conditions.",
+    "No changes to mining reach, hit packets, collision tables or camera dynamics.",
+    "Basic unit must cover selected-shape box edge geometry/transforms and actual visibility gating; no GUI yet."
+  ],
+  "ownership": [
+    "rust_client/src/renderer/selection_outline.rs (new)",
+    "rust_client/src/renderer/picking.rs (shape accessor only)",
+    "rust_client/src/renderer/window.rs (selection state + actual GPU render integration only)",
+    "rust_client/src/renderer/mod.rs",
+    "Required focused Vulkan draw-pipeline/shader files, report list before modification."
+  ],
+  "validation": "Agent sole client Cargo owner. Use existing rust_client/target; meaningful changed-behavior units only; no new target directory/no GUI. Freeze and report before build so Root can review integration.",
+  "remaining": "Full entity/avatar model pipeline remains missing and must not be marked complete by this slice.",
+  "git": "Root reviews and locally commits source; no push/logs/docs/media/worlds/backups."
+}

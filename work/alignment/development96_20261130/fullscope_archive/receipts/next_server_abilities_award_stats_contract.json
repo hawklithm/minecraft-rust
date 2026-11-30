@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "native_version": "26.3",
+  "protocol": 777,
+  "status": "READ_ONLY_NEXT_SLICE_DESIGN",
+  "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+  "server_abilities": {
+    "native": {
+      "serverbound_packet_id": 40,
+      "payload": "one byte; isFlying reads bit 1 (mask 0x02), other flags are ignored by the accessor",
+      "handler": "ServerGamePacketListenerImpl.handlePlayerAbilities sets abilities.flying = packet.isFlying() && abilities.mayfly; it sends no per-request clientbound echo",
+      "clientbound_packet_id": 65,
+      "outbound_source": "ServerPlayer.onUpdateAbilities / game-mode/login update paths, not the SB40 request handler",
+      "game_mode_rules": "Creative has mayfly+instabuild+invulnerable; spectator has mayfly+invulnerable and no build; survival/adventure do not grant mayfly. Native preserves/clears current flying according to the mode update rules."
+    },
+    "current_source": {
+      "reachable": "connection.rs has a CB65 login send via vitals::encode_player_abilities and vitals::changed_packets may emit CB65 on changed game-mode abilities; no SB_PLAYER_ABILITIES handler is present.",
+      "gap": "Vitals::Abilities has a flying field but Vitals::abilities derives a fresh value from GameMode, leaving no persisted authoritative requested-flight state; client flight is a separate owner slice.",
+      "implementation_boundary": "Core must provide World/Vitals state API before connection adds SB40. Handler must decode the exact one-byte Native flag, set requested && mayfly, and not emit CB65 directly. Normal CB65 remains tied to login/mode/ability update sources. Movement collision/flight travel remains separate and PARTIAL."
+    },
+    "next_source_slice": [
+      "Core-owned Vitals/World flying state and persistence API",
+      "connection.rs exact SB40 decode and state mutation, no request echo",
+      "CB65 emission only from authoritative ability-update causes",
+      "small unit tests for mayfly gate and packet bit; no GUI acceptance claim"
+    ]
+  },
+  "award_stats": {
+    "native_codec": "CB_AWARD_STATS: VarInt entry count, then for each entry Stat.STREAM_CODEC (StatType registry raw id + inner stat registry raw id) followed by VarInt value.",
+    "current_gap": "encode_award_stats currently emits only (stat_type,value); its debug caller has two-field pairs and omits each stat registry id.",
+    "proposed_api": "encode_award_stats(&[(stat_type_id, stat_id, value)]) with documented Native registry ordering; update the debug caller to known valid ids.",
+    "verified_native_binding": {
+      "stat_type": "minecraft:custom",
+      "stat_type_registry_id": 8,
+      "stat_entries": [
+        {"key":"minecraft:leave_game","registry_id":0},
+        {"key":"minecraft:play_time","registry_id":1},
+        {"key":"minecraft:total_world_time","registry_id":2}
+      ],
+      "verification": "Local 26.3 jar bootstrap probe; Bootstrap.bootStrap after SharedConstants.tryDetectVersion; no server source changed."
+    },
+    "wire_test": "A minimal two-entry custom-stat body should be [02,08,01,03,08,02,01] for play_time=3 and total_world_time=1; also assert decode boundaries/length.",
+    "native_codec_evidence": "Stat.STREAM_CODEC maps StatType.STREAM_CODEC + VarInt; StatType uses raw registry id and its selected registry codec. Root-provided javap evidence: F:/Temp/mcx_java26_3_fullscope_20261129/native_stats_chat/Native.javap.txt."
+  },
+  "ownership": {
+    "connection.rs": "movement_admission/root-owned",
+    "game_packets_extra.rs": "movement_admission/root-owned",
+    "vitals.rs and BlockWorld state API": "Core owner; coordinate before connection integration",
+    "client.rs/game.rs/physics.rs": "client flight owner; do not modify in server slice"
+  },
+  "constraints": [
+    "No server source changed while Core's compile checkpoint was active.",
+    "Stats encoder and abilities changes must be separate reviewable slices; do not combine a partial flight state API with the independent stats wire correction.",
+    "Do not claim server flying travel or Native movement collision parity from packet-state work."
+  ]
+}

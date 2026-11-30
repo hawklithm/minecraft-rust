@@ -1,0 +1,26 @@
+{
+  "result": "DEDICATED_KEEPALIVE_SLICE_ACCEPTED",
+  "source_files": {
+    "connection": "rust_server/src/connection.rs",
+    "session": "rust_server/src/session.rs",
+    "block_interaction": "rust_server/src/block_interaction.rs"
+  },
+  "source_sha256": {
+    "connection": "69894D34549F8657C1C51567B85F8ABE55A18C62BB82B4497DF80E34630B2B07",
+    "session": "C3254CE7610166277E14C07A1AB849FE43F4F112D1C0481ED27E2C41380ECF33",
+    "block_interaction": "08895E1EB0BC3D7139A4C8972A0788FE0053DE000243B1B011755215AB5CBB1B"
+  },
+  "scope": "keepalive_scope.json",
+  "unique_passing_tests": 7,
+  "root_review": [
+    "Independent Native CommonListener timing, response and phase-cookie rules checked.",
+    "Dedicated config/play consumers use exact BE long; timeout and invalid responses use common cleanup.",
+    "Native PlayerList.tick source confirms 601 global ticks; actual latency-only broadcaster and pairing use values.",
+    "Exact new latency-only encoder basic filter supplemented; existing five state/phase tests plus real World cadence test passed."
+  ],
+  "remaining": [
+    "Singleplayer-owner identity/exemption runtime and closed-listener grace state have no existing implementation.",
+    "No GUI/current-client idle/disconnect acceptance or full protocol parity claim."
+  ],
+  "parity_claim": false
+}

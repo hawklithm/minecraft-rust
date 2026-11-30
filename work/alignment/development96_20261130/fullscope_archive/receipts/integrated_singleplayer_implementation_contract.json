@@ -1,0 +1,49 @@
+{
+  "phase": "development_before_gui_acceptance",
+  "target": "Minecraft Java 26.3 / protocol 777 / DataVersion 5023",
+  "feature": "Owned local worlds and integrated singleplayer lifecycle",
+  "completion": "Functional development remains below unproven 98%; no parity credit from scaffolding",
+  "server": {
+    "requirements": [
+      "Library owns one shared implementation; dedicated binary is a thin frontend, avoid duplicate module compilation",
+      "Typed explicit world path and settings; no process cwd or environment mutation; dedicated universe/level path must actually select storage",
+      "Local bind loopback 127.0.0.1 port 0 only, report actual port; explicitly offline local profile; no RCON/query/management listeners",
+      "Handle owns accept task and connection tasks; shutdown closes admission and signals every network stage, permits token-owned cleanup, joins all tasks and persists before success",
+      "Do not abort a live play future before finish_player_session cleanup; do not swallow storage or shutdown errors",
+      "Drop/cancel cannot orphan an accepting server; durable shutdown is awaited before returning to menu",
+      "Meaningful basic CPU tests: owned temp path isolation and config, idle socket shutdown, real local connection cleanup and persisted reopen; no GUI/four-grid"
+    ],
+    "ownership": [
+      "rust_server/src/lib.rs",
+      "rust_server/src/main.rs",
+      "rust_server/src/dedicated.rs",
+      "rust_server/src/local_server.rs",
+      "rust_server/src/server.rs",
+      "rust_server/src/connection.rs runtime shutdown hunks",
+      "rust_server/Cargo.toml"
+    ]
+  },
+  "client": {
+    "requirements": [
+      "App-owned saves root with opaque IDs and marker; list and open only owned directories; create-new never overwrites existing files",
+      "Human display name separate from directory ID; seed and mode/difficulty persisted; errors returned to UI",
+      "Title -> world list -> create -> local server start -> normal LiveClient connect",
+      "Owned pending/active handle survives async connect and cancellation; disconnect client then await server cleanup/save on return or close",
+      "Production UI exposes game choices only, no Cargo commands or management debug controls",
+      "Preserve remote multiplayer workflow and direct CLI connect",
+      "World creation detail/customization remains partial until Native options are implemented"
+    ],
+    "ownership": [
+      "rust_client/src/local_worlds.rs",
+      "rust_client/src/integrated_server.rs",
+      "rust_client/src/lib.rs declarations",
+      "rust_client/Cargo.toml"
+    ]
+  },
+  "coordination": [
+    "Server and client F source frozen during respective builds",
+    "Root only stages and commits accepted source slices; no push",
+    "No docs/logs/evidence/worlds committed",
+    "No new target directories; no broad tests or GUI before 98%"
+  ]
+}

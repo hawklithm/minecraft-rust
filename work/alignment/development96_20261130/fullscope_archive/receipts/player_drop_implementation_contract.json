@@ -1,0 +1,27 @@
+{
+  "target": "Pinned Minecraft Java26.3/protocol777",
+  "scope": "Implement the currently missing real gameplay SB_PLAYER_ACTION DROP_ITEM / DROP_ALL_ITEMS path, authoritative inventory+item entity delivery, pickup eligibility, and ITEM_DROPPED statistic. Native other producer families remain queued.",
+  "owner": "consumable_effects",
+  "native_requirements": [
+    "Trace fixed ServerGamePacketListenerImpl.handlePlayerAction -> ServerPlayer/Player.drop overloads, Inventory.removeFromSelected, and ItemEntity. Determine boolean meaning from actual callers, not guessed parameter names.",
+    "Match Native hand/selected-slot, alive/spectator/loaded guards, spam/rate gates, remainder/component preservation, inventory corrections and required packet/sequence behavior where present.",
+    "Use actual successful authority mutation and spawned entity; do not award stats on empty/no-op/failure, death drops, consumable remainders or generic helper calls.",
+    "Verify exact Native throw position, eye/pose, velocity/randomness, owner/target and pickup-delay rules. Reuse existing real entity RNG semantics where Native shares it with consumable teleport; no fixed fake world-seed replay.",
+    "Complete world visible recipient flow through existing entity spawn/metadata/motion/removal consumers; do not stop at inserting a local item map.",
+    "Pickup partial-insertion statistic count must be resolved from fixed Native ItemEntity.playerTouch and Inventory.add, independently of ITEM_DROPPED. Do not silently use actual taken amount if Native awards original amount."
+  ],
+  "ownership": [
+    "rust_server/src/connection.rs SB_PLAYER_ACTION dispatch and directly related helper/tests only; no login/run_command/chat-permission hunks",
+    "rust_server/src/block_interaction.rs actual player drop/pickup paths, item RNG/owned session cleanup and focused units only",
+    "rust_server/src/player_stats.rs generic/native ITEM_DROPPED award API as needed",
+    "rust_server/src/inventory.rs selected removal/tool helper only if actual caller needs; report exact new hunks first",
+    "rust_server/src/items.rs or item_entities.rs only as necessary for existing world item runtime; report additional owned files first"
+  ],
+  "validation": [
+    "Test encoded real drop action through production dispatch helper, one/all counts and immutable component survival, non-owner recipients and authoritative inventory update.",
+    "No-op empty slot/invalid state does not mutate or award; successful drop awards Native count, later pickup uses actual world item state and cannot dupe.",
+    "Only targeted basic CPU tests using existing warm server target; no GUI. Source freeze then shared compiler coordination."
+  ],
+  "compiler": "movement_admission remains sole server Cargo owner; do not launch Cargo yourself.",
+  "git": "Root reviews and locally commits source/runtime facts only. No push/docs/logs/media/worlds/backups."
+}
