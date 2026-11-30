@@ -1,0 +1,1895 @@
+{
+ "candidates": [
+  {
+   "feature_id": "client.audio_resource_loading",
+   "current": "PARTIAL",
+   "receipts": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json",
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.spatial_and_ambient_audio",
+   "current": "PARTIAL",
+   "receipts": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json",
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.sound_event_playback",
+   "current": "PARTIAL",
+   "receipts": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json",
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_audio_scope.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.boss_and_mount_hud",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.language_selection_and_reload",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.block_entity_rendering",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.accessibility_options",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.controls_and_mouse_options",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.fluid_rendering",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.entity_animation_and_pose",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.horse_and_mount_inventory",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.equipment_and_held_item_layers",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.entity_rendering_variants",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.chat_display_and_history",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.chunk_visibility_and_terrain_rendering",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.crosshair_and_target_indicators",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.crash_and_client_error_reporting_ui",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.debug_information_overlay",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.advancement_toast_and_cues",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.connection_and_disconnect_errors",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.in_game_pause_menu",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_3.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.tutorial_hints_and_prompts",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.merchant_trading_screen",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.pack_discovery_and_metadata",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.sound_subtitles",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.title_screen_navigation",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.weather_fog_and_atmosphere",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.registry_backed_client_content",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.specialized_workstation_containers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.tooltips_and_item_details",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.resource_reload_lifecycle",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.server_transfer",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.realms_world_configuration",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.narration_and_screen_reader_feedback",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.world_overlays_and_post_effects",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.player_and_skin_rendering",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.privacy_and_consent_screens",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.sky_and_celestial_rendering",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.world_generation_presets",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.realms_membership_and_invitations",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_4.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.particle_families",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.options_screen_navigation",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.credits_and_attribution",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.server_status_and_ping",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.toast_and_system_notifications",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.resource_pack_selection",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.death_and_respawn",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.video_and_graphics_options",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.world_selection_and_management",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.entity_shadows_and_nameplates",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.block_and_model_rendering",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.accessibility_onboarding_and_controls",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.bootstrap_and_runtime_readiness",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.command_execution_feedback",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.native_screen_family_completeness",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.audio_options",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.chat_input_and_suggestions",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.touch_and_gesture_controls",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.in_game_dialog_screens",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.lighting_and_light_updates",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.input_method_composition",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.language_and_region_options",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.recipe_book",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.font_providers_and_glyph_fallback",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.advancement_screen",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.music_playback",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.entity_renderer_catalogue",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.survival_status_hud",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch1.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "survival_hud_next_contract.json",
+    "survival_hud_test_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.held_item_and_action_feedback",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.realms_upload_and_download_tasks",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.realms_entry_and_status",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.session_and_account_service_states",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.world_loading_and_progress",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "client.first_person_hand_and_item_rendering",
+   "current": "MISSING",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "native_anchor_audit.json"
+   ]
+  },
+  {
+   "feature_id": "client.world_creation_flow",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_client_even.json",
+    "audit_client_odd.json",
+    "client_features.json",
+    "client_implementation_audit_batch2.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json"
+   ]
+  },
+  {
+   "feature_id": "server.damage_death",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.command_families",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.scoreboards",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.loom",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.recipe_serializers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.portals",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.enchantments",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.projectiles",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.function_macros",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.beacon",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.chunk_lifecycle",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.datapack_reload",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.cookies_transfer",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.equipment",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.brewing",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.drops",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.tick_control",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.sleep",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.travel",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.melee",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.loot_tables",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.anvil_smithing",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.mob_ai",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.bosses",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.command_tree",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.menu_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.integrated_lan",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.entity_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.vehicles",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_even.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.enchanting",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.environment_attributes",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.dialog_commands",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.villagers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.maps",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.placement",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.loot_functions",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.chests",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.block_entity",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.resource_pack_negotiation",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.creative_catalog",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.control_inputs",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.data_upgrade_recovery",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.mining",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.scheduled_ticks",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.predicates_conditions",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.event_triggers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.selectors",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.crafter",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.chunk_nbt",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.raids",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.authority",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json",
+    "server_session_source_audit.json"
+   ]
+  },
+  {
+   "feature_id": "server.cartography",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.advancement_stats",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.decorative_display_entities",
+   "current": "MISSING",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "server.signed_chat",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_server_odd.json",
+    "native_anchor_audit.json",
+    "server_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.light.block",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.portals.geometry",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.ore_veins",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.growth",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.random_streams",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.light.sky",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.features",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.bedrock",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.redstone.pistons",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.tree_decorators",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.surface_rules",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.feature_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.fluid.flow",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.redstone.hoppers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.carvers",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.aquifer",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.fluid_containers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.material_rules",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.biomes.environment_attributes",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.biomes.climate",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.biomes.source_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.voxel_shapes",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.dynamic_behavior",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.block_contacts",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.biomes.effects",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.ticks.fluid",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.fire",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.block_support",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.retrogen",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.structures",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.state_palette",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.density_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.tree_roots",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.blending",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.noise_density",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.redstone.devices",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.shape_context",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.weather.cycle",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.ticks.block",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.gamerules.registry",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.pieces",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.type_algorithms",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.tree_trunks",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.world.heightmap_packing",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.player_movement_authority",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "player_movement_implementation_contract.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.heightmap.block_tags",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.spawn.initial_finder",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.generator_types",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.tree_foliage",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.surface_slime",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.vibration",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.placement_modifiers",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.placement",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.fluid.state",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.world.chunk_status",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.fluid.interaction",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.worldgen.material_conditions",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.processors",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.entity_collision",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.jigsaw_pools",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.references",
+   "current": "MISSING",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.ticks.random",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "native_anchor_correction_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.structures.templates",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.physics.entity_travel",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "world_features.json"
+   ]
+  },
+  {
+   "feature_id": "world.blocks.falling",
+   "current": "PARTIAL",
+   "receipts": [
+    "audit_world.json",
+    "native_anchor_audit.json",
+    "world_catalogue_expansion_receipt.json",
+    "world_features.json"
+   ]
+  }
+ ]
+}
