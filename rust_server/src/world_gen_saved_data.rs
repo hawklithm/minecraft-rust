@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 
 pub const NATIVE_DATA_VERSION: i32 = 5023;
 pub const NATIVE_SEED: i64 = 42;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldPreset { Normal, Flat }
+
+impl Default for WorldPreset {
+    fn default() -> Self { Self::Normal }
+}
 const MAX_UNCOMPRESSED: u64 = 16 * 1024 * 1024;
 const DEFAULT_NATIVE: &[u8] =
     include_bytes!("../data/minecraft/world_gen_settings_default_26_3.dat");
@@ -65,24 +71,63 @@ impl WorldGenSavedData {
     /// Build a fresh world record from the pinned native default, overriding
     /// only its seed. Native default dimensions remain opaque and unchanged.
     pub fn fresh(seed: i64) -> Result<Self, String> {
+        Self::fresh_with_preset(seed, WorldPreset::Normal)
+    }
+
+    pub fn fresh_with_preset(seed: i64, preset: WorldPreset) -> Result<Self, String> {
         let mut data = Self::decode_gzip(DEFAULT_NATIVE)?;
-        let seed_marker = [4, 0, 4, b's', b'e', b'e', b'd', 0, 0, 0, 0, 0, 0, 0, 42];
-        let offset = data
-            .raw_nbt
-            .windows(seed_marker.len())
-            .position(|window| window == seed_marker)
-            .ok_or("pinned native default seed field changed")?;
-        data.raw_nbt[offset + seed_marker.len() - 8..offset + seed_marker.len()]
-            .copy_from_slice(&seed.to_be_bytes());
-        let mut payload = data
-            .root
-            .get_compound("data")
-            .ok_or("native default lacks data")?
-            .clone();
-        let mut payload = payload;
+        if preset == WorldPreset::Flat {
+            data.apply_default_flat_preset()?;
+            data.raw_nbt = nbt::to_bytes_checked(&data.root, "")
+                .map_err(|e| format!("encode flat world_gen_settings NBT: {e:?}"))?;
+        }
+        if preset == WorldPreset::Normal {
+            let seed_marker = [4, 0, 4, b's', b'e', b'e', b'd', 0, 0, 0, 0, 0, 0, 0, 42];
+            let offset = data.raw_nbt.windows(seed_marker.len())
+                .position(|window| window == seed_marker)
+                .ok_or("pinned native default seed field changed")?;
+            data.raw_nbt[offset + seed_marker.len() - 8..offset + seed_marker.len()]
+                .copy_from_slice(&seed.to_be_bytes());
+        }
+        let mut payload = data.root.get_compound("data").ok_or("native default lacks data")?.clone();
         payload.put_long("seed", seed);
         data.root.put_compound("data", payload);
+        if preset == WorldPreset::Flat {
+            data.raw_nbt = nbt::to_bytes_checked(&data.root, "")
+                .map_err(|e| format!("encode flat world_gen_settings NBT: {e:?}"))?;
+        }
         Ok(data)
+    }
+
+    fn apply_default_flat_preset(&mut self) -> Result<(), String> {
+        let mut data = self.root.get_compound("data").ok_or("native default lacks data")?.clone();
+        let mut dimensions = data.get_compound("dimensions").ok_or("native default lacks dimensions")?.clone();
+        let mut overworld = dimensions.get_compound("minecraft:overworld").ok_or("native default lacks overworld")?.clone();
+        let mut generator = Compound::new();
+        generator.put_string("type", "minecraft:flat");
+        let mut settings = Compound::new();
+        settings.put_string("biome", "minecraft:plains");
+        settings.put_byte("features", 0);
+        settings.put_byte("lakes", 0);
+        settings.put_list("layers", vec![
+            Tag::Compound(flat_layer("minecraft:bedrock", 1)),
+            Tag::Compound(flat_layer("minecraft:dirt", 2)),
+            Tag::Compound(flat_layer("minecraft:grass_block", 1)),
+        ]);
+        settings.put_list("structure_overrides", vec![
+            Tag::String("minecraft:strongholds".into()),
+            Tag::String("minecraft:villages".into()),
+        ]);
+        generator.put_compound("settings", settings);
+        let mut biome = Compound::new();
+        biome.put_string("type", "minecraft:fixed");
+        biome.put_string("biome", "minecraft:plains");
+        generator.put_compound("biome_source", biome);
+        overworld.put_compound("generator", generator);
+        dimensions.put_compound("minecraft:overworld", overworld);
+        data.put_compound("dimensions", dimensions);
+        self.root.put_compound("data", data);
+        Ok(())
     }
 
     /// Read an existing record, or construct a fresh/migrated in-memory record
@@ -152,6 +197,13 @@ impl WorldGenSavedData {
         }
         Ok(())
     }
+}
+
+fn flat_layer(block: &str, height: i8) -> Compound {
+    let mut layer = Compound::new();
+    layer.put_string("block", block);
+    layer.put_byte("height", height);
+    layer
 }
 
 /// Locate the sidecar using the corrected native namespace path.
@@ -348,6 +400,27 @@ mod tests {
             round_trip, original,
             "opaque saved data bytes must survive load/save"
         );
+    }
+
+    #[test]
+    fn default_flat_preset_preserves_native_dimensions_and_round_trips() {
+        let normal = WorldGenSavedData::fresh(-123).unwrap();
+        let flat = WorldGenSavedData::fresh_with_preset(-123, WorldPreset::Flat).unwrap();
+        let normal_data = normal.root().get_compound("data").unwrap();
+        let flat_data = flat.root().get_compound("data").unwrap();
+        let normal_dimensions = normal_data.get_compound("dimensions").unwrap();
+        let flat_dimensions = flat_data.get_compound("dimensions").unwrap();
+        for key in ["minecraft:the_nether", "minecraft:the_end"] {
+            assert_eq!(normal_dimensions.get_compound(key), flat_dimensions.get_compound(key));
+        }
+        assert_eq!(flat_data.get_long("seed"), Some(-123));
+        assert_eq!(flat_data.get_bool("generate_structures"), Some(true));
+        assert_eq!(flat_data.get_bool("bonus_chest"), Some(false));
+        let mut raw = Vec::new();
+        GzDecoder::new(flat.encode_gzip().unwrap().as_slice()).read_to_end(&mut raw).unwrap();
+        let (_, decoded) = nbt::from_bytes_utf16(&raw).unwrap();
+        assert_eq!(&decoded, flat.root());
+        assert!(crate::worldgen_plan::WorldgenPlan::from_saved_data(&flat).is_ok());
     }
 
     #[test]

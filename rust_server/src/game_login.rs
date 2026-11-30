@@ -57,10 +57,16 @@ fn write_global_pos(out: &mut Vec<u8>, dim: &str, x: i32, y: i32, z: i32) {
     write_block_pos(out, x, y, z);
 }
 
-/// `CommonPlayerSpawnInfo` with a bounded-but-structurally-correct overworld
-/// payload and the authoritative current player mode.
-fn common_player_spawn_info(seed: i64, game_mode: u8) -> Vec<u8> {
-    encode_common_player_spawn_info(seed, game_mode, None)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnMetadata {
+    pub is_flat: bool,
+    pub sea_level: i32,
+}
+
+impl Default for SpawnMetadata {
+    fn default() -> Self {
+        Self { is_flat: false, sea_level: crate::terrain::DimensionProfile::OVERWORLD.sea_level }
+    }
 }
 
 /// `CommonPlayerSpawnInfo.STREAM_CODEC`（`CommonPlayerSpawnInfo.java:20-44`）：
@@ -72,6 +78,7 @@ pub fn encode_common_player_spawn_info(
     seed: i64,
     game_mode: u8,
     last_death: Option<(i32, i32, i32)>,
+    metadata: SpawnMetadata,
 ) -> Vec<u8> {
     let mut c = Vec::new();
     // holderRegistry writes the raw DIMENSION_TYPE registry id; configured
@@ -85,7 +92,7 @@ pub fn encode_common_player_spawn_info(
     // GameType.OPTIONAL_STREAM_CODEC: empty is varint 0; present is id + 1.
     p::write_varint(&mut c, 0);
     write_bool(&mut c, false); // isDebug
-    write_bool(&mut c, false); // isFlat
+    write_bool(&mut c, metadata.is_flat);
     // Optional<GlobalPos> lastDeathLocation
     match last_death {
         Some((x, y, z)) => {
@@ -103,7 +110,7 @@ pub fn encode_common_player_spawn_info(
     // here produced exactly 6 extra bytes (3+3) and the vanilla client
     // rejected CB 50 with "found 6 bytes extra whilst reading login".
     p::write_varint(&mut c, 0); // portalCooldown
-    p::write_varint(&mut c, 64); // seaLevel
+    p::write_varint(&mut c, metadata.sea_level as u32);
     c
 }
 
@@ -116,17 +123,24 @@ pub fn encode_respawn(
     game_mode: u8,
     last_death: Option<(i32, i32, i32)>,
     data_to_keep: u8,
+    metadata: SpawnMetadata,
 ) -> Vec<u8> {
-    let mut out = encode_common_player_spawn_info(seed, game_mode, last_death);
+    let mut out = encode_common_player_spawn_info(seed, game_mode, last_death, metadata);
     out.push(data_to_keep);
     out
 }
 
 /// `login` first batch (CB id 46).
-pub fn encode_login(player_id: i32, seed: i64, game_mode: u8) -> Vec<u8> {
+pub fn encode_login(
+    player_id: i32,
+    seed: i64,
+    game_mode: u8,
+    hardcore: bool,
+    metadata: SpawnMetadata,
+) -> Vec<u8> {
     let mut b = Vec::new();
     write_i32(&mut b, player_id);
-    write_bool(&mut b, false); // hardcore
+    write_bool(&mut b, hardcore);
     // set<ResourceKey<DIMENSION>>: overworld only.
     p::write_varint(&mut b, 1);
     write_identifier(&mut b, "minecraft:overworld");
@@ -136,7 +150,7 @@ pub fn encode_login(player_id: i32, seed: i64, game_mode: u8) -> Vec<u8> {
     write_bool(&mut b, false); // reducedDebugInfo
     write_bool(&mut b, true); // showDeathScreen
     write_bool(&mut b, false); // doLimitedCrafting
-    b.extend_from_slice(&common_player_spawn_info(seed, game_mode));
+    b.extend_from_slice(&encode_common_player_spawn_info(seed, game_mode, None, metadata));
     write_bool(&mut b, false); // onlineMode (offline server)
     write_bool(&mut b, false); // enforcesSecureChat
     b
@@ -160,7 +174,7 @@ mod tests {
 
     #[test]
     fn login_packet_layout_is_structurally_correct() {
-        let b = encode_login(1, 42, 0);
+        let b = encode_login(1, 42, 0, false, SpawnMetadata::default());
         let mut off = 0usize;
         // int playerId
         let pid = i32::from_be_bytes(b[off..off + 4].try_into().unwrap());
@@ -196,13 +210,13 @@ mod tests {
 
     #[test]
     fn login_packet_carries_authoritative_survival_and_creative_modes() {
-        assert_eq!(login_game_mode(&encode_login(1, 42, 0)), 0);
-        assert_eq!(login_game_mode(&encode_login(1, 42, 1)), 1);
+        assert_eq!(login_game_mode(&encode_login(1, 42, 0, false, SpawnMetadata::default())), 0);
+        assert_eq!(login_game_mode(&encode_login(1, 42, 1, false, SpawnMetadata::default())), 1);
     }
 
     #[test]
     fn common_spawn_info_uses_native_holder_and_optional_game_type_ids() {
-        let common = encode_common_player_spawn_info(42, 0, None);
+        let common = encode_common_player_spawn_info(42, 0, None, SpawnMetadata::default());
         let mut off = 0usize;
         assert_eq!(p::read_varint(&common, &mut off), 0); // raw dimension holder id
         assert_eq!(p::read_string(&common, &mut off), "minecraft:overworld");
@@ -215,9 +229,35 @@ mod tests {
         assert_eq!(p::read_varint(&common, &mut off), 64); // sea level
         assert_eq!(off, common.len());
 
-        let respawn = encode_respawn(42, 0, None, 0);
+        let respawn = encode_respawn(42, 0, None, 0, SpawnMetadata::default());
         assert_eq!(&respawn[..common.len()], common.as_slice());
         assert_eq!(respawn[common.len()], 0);
+    }
+
+    #[test]
+    fn flat_spawn_metadata_keeps_overworld_holder_and_native_sea_level() {
+        let metadata = SpawnMetadata { is_flat: true, sea_level: -63 };
+        let login = encode_login(7, 123, 1, true, metadata);
+        let mut off = 4;
+        assert_eq!(login[off], 1);
+        off += 1;
+        assert_eq!(p::read_varint(&login, &mut off), 1);
+        assert_eq!(p::read_string(&login, &mut off), "minecraft:overworld");
+        for expected in [20, 5, 10] {
+            assert_eq!(p::read_varint(&login, &mut off), expected);
+        }
+        off += 3;
+        assert_eq!(p::read_varint(&login, &mut off), 0);
+        assert_eq!(p::read_string(&login, &mut off), "minecraft:overworld");
+        assert_eq!(i64::from_be_bytes(login[off..off + 8].try_into().unwrap()), 123);
+        off += 8;
+        assert_eq!(p::read_varint(&login, &mut off), 1);
+        assert_eq!(p::read_varint(&login, &mut off), 0);
+        assert_eq!(&login[off..off + 3], &[0, 1, 0]);
+        off += 3;
+        assert_eq!(p::read_varint(&login, &mut off), 0);
+        assert_eq!(p::read_varint(&login, &mut off) as i32, -63);
+        assert_eq!(off, login.len() - 2);
     }
 
     #[test]

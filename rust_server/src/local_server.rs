@@ -27,6 +27,7 @@ pub struct LocalWorldConfig {
     pub hardcore: bool,
     pub allow_commands: bool,
     pub difficulty_locked: bool,
+    pub world_preset: crate::world_gen_saved_data::WorldPreset,
 }
 
 impl LocalWorldConfig {
@@ -40,7 +41,19 @@ impl LocalWorldConfig {
         allow_commands: bool,
         difficulty_locked: bool,
     ) -> Self {
-        Self { world_dir, level_name, seed, game_mode, difficulty, hardcore, allow_commands, difficulty_locked }
+        Self {
+            world_dir, level_name, seed, game_mode, difficulty, hardcore,
+            allow_commands, difficulty_locked,
+            world_preset: crate::world_gen_saved_data::WorldPreset::Normal,
+        }
+    }
+
+    pub fn with_world_preset(
+        mut self,
+        world_preset: crate::world_gen_saved_data::WorldPreset,
+    ) -> Self {
+        self.world_preset = world_preset;
+        self
     }
 }
 
@@ -93,6 +106,7 @@ impl LocalServerHandle {
         let world_lock = acquire_world_lock(&world_dir)?;
         let saved_level = crate::storage::WorldStorage::read_level_checked(&world_dir)
             .map_err(LocalServerError::Initialization)?;
+        let fresh_world = saved_level.is_none();
         let (effective_name, effective_mode, effective_difficulty, effective_hardcore, effective_commands, effective_difficulty_locked) =
             if let Some(level) = saved_level {
                 if level.data_version != crate::server::WORLD_VERSION as i32 {
@@ -133,6 +147,22 @@ impl LocalServerHandle {
         } else {
             seed_text.to_owned()
         };
+
+        if fresh_world {
+            let seed = crate::server::parse_level_seed(Some(&seed_text));
+            let mut storage = crate::storage::WorldStorage::try_open_with_seed_and_preset(
+                &world_dir,
+                seed,
+                config.world_preset,
+            ).map_err(LocalServerError::Initialization)?;
+            storage.level.level_name = effective_name.clone();
+            storage.level.game_type = effective_mode.id();
+            storage.level.difficulty = effective_difficulty.id();
+            storage.level.hardcore = effective_hardcore;
+            storage.level.allow_commands = effective_commands;
+            storage.level.difficulty_locked = effective_difficulty_locked;
+            storage.save_level().map_err(LocalServerError::Initialization)?;
+        }
 
         let mut properties: BTreeMap<String, String> = crate::properties::default_properties("local");
         properties.insert("server-ip".into(), "127.0.0.1".into());
@@ -284,6 +314,78 @@ mod tests {
         assert!(level.hardcore);
         assert!(!level.allow_commands);
         assert!(level.difficulty_locked);
+
+        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        reopened.shutdown().await.unwrap();
+        let cold = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(cold.level_name, "Hardcore Test");
+        assert_eq!(cold.game_type, GameMode::Survival.id());
+        assert_eq!(cold.difficulty, Difficulty::Hard.id());
+        assert!(cold.hardcore);
+        assert!(!cold.allow_commands);
+        assert!(cold.difficulty_locked);
+        let _ = std::fs::remove_dir_all(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn fresh_flat_hardcore_settings_are_written_before_the_second_open() {
+        let world_dir = temp_world("flat_hardcore");
+        let server = LocalServerHandle::start(LocalWorldConfig::new(
+            world_dir.clone(), "Flat Hardcore".into(), "55".into(),
+            GameMode::Creative, Difficulty::Easy, true, true, false,
+        ).with_world_preset(crate::world_gen_saved_data::WorldPreset::Flat)).await.unwrap();
+        server.shutdown().await.unwrap();
+        let level = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(level.level_name, "Flat Hardcore");
+        assert_eq!(level.game_type, GameMode::Survival.id());
+        assert_eq!(level.difficulty, Difficulty::Hard.id());
+        assert!(level.hardcore);
+        assert!(!level.allow_commands);
+        assert!(level.difficulty_locked);
+        assert_eq!((level.shared_spawn.x, level.shared_spawn.y, level.shared_spawn.z), (8, -60, 8));
+
+        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        reopened.shutdown().await.unwrap();
+        let cold = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(cold.level_name, "Flat Hardcore");
+        assert_eq!(cold.game_type, GameMode::Survival.id());
+        assert_eq!(cold.difficulty, Difficulty::Hard.id());
+        assert!(cold.hardcore);
+        assert!(!cold.allow_commands);
+        assert!(cold.difficulty_locked);
+        let _ = std::fs::remove_dir_all(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn flat_world_creation_saves_and_reopens_the_saved_preset() {
+        use crate::world_gen_saved_data::WorldPreset;
+        let world_dir = temp_world("flat_create_reopen");
+        let mut flat = config(world_dir.clone());
+        flat.world_preset = WorldPreset::Flat;
+        let server = LocalServerHandle::start(flat).await.unwrap();
+        server.shutdown().await.unwrap();
+        let sidecar = crate::world_gen_saved_data::sidecar_path(&world_dir);
+        let saved = crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar).unwrap();
+        assert_eq!(saved.seed(), 8675309);
+        assert_eq!(
+            crate::worldgen_plan::WorldgenPlan::from_saved_data(&saved).unwrap().profile(),
+            crate::terrain::DimensionProfile::FLAT,
+        );
+
+        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        reopened.shutdown().await.unwrap();
+        assert_eq!(
+            crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar).unwrap().root(),
+            saved.root(),
+        );
+        let mut storage = WorldStorage::try_open_with_seed(&world_dir, 1).unwrap();
+        let chunk = storage.load_chunk_checked(0, 0).unwrap().expect("spawn chunk saved");
+        assert_eq!(chunk.block_at(0, -61, 0), crate::worldgen::GRASS_BLOCK);
+        assert_eq!(chunk.height_surface(0, 0), -60);
+        let level = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
+        assert_eq!(level.shared_spawn.x, 8);
+        assert_eq!(level.shared_spawn.y, -60);
+        assert_eq!(level.shared_spawn.z, 8);
         let _ = std::fs::remove_dir_all(&world_dir);
     }
 

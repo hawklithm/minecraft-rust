@@ -547,7 +547,7 @@ fn current_time_millis() -> i64 {
 
 /// Mirrors Native `WorldOptions.parseSeed` for explicit server.properties values.
 /// Empty/absent values retain the repository's reproducible seed-42 default.
-fn parse_level_seed(value: Option<&str>) -> i64 {
+pub(crate) fn parse_level_seed(value: Option<&str>) -> i64 {
     let Some(value) = value
         .map(|value| value.trim_matches(|ch: char| (ch as u32) <= 0x20))
         .filter(|value| !value.is_empty())

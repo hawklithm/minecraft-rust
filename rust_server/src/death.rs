@@ -42,8 +42,6 @@ pub const CLIENT_COMMAND_PERFORM_RESPAWN: u32 = 0;
 pub const KEEP_NOTHING: u8 = 0;
 /// `Relative.SET_STREAM_CODEC` 的空集。
 pub const RELATIVE_NONE: i32 = 0;
-/// 重生落点（= `set_default_spawn_position` 广播的 BlockPos(0,64,0) 中心）。
-pub const WORLD_SPAWN: (f64, f64, f64) = (0.5, 64.0, 0.5);
 
 /// `DamageSource#getLocalizedDeathMessage` 用的翻译键。
 pub fn death_message_key(damage_type: &str) -> String {
@@ -208,8 +206,9 @@ mod tests {
 
     #[test]
     fn respawn_packet_appends_the_keep_byte_to_the_spawn_info() {
-        let info = crate::game_login::encode_common_player_spawn_info(42, 2, Some((1, 64, -3)));
-        let packet = crate::game_login::encode_respawn(42, 2, Some((1, 64, -3)), KEEP_NOTHING);
+        let metadata = crate::game_login::SpawnMetadata::default();
+        let info = crate::game_login::encode_common_player_spawn_info(42, 2, Some((1, 64, -3)), metadata);
+        let packet = crate::game_login::encode_respawn(42, 2, Some((1, 64, -3)), KEEP_NOTHING, metadata);
         assert_eq!(packet.len(), info.len() + 1);
         assert_eq!(&packet[..info.len()], &info[..]);
         assert_eq!(*packet.last().unwrap(), KEEP_NOTHING);

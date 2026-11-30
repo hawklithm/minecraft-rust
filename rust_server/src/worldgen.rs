@@ -420,6 +420,44 @@ pub fn generate_chunk_with_profile(
     generate_chunk_from_densities(chunk_x, chunk_z, seed, profile, &densities, &temperatures, &climate_grid)
 }
 
+pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
+        .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
+        .collect();
+    for section in &mut sections {
+        for y in 0..16usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let world_y = section.y as i32 * 16 + y as i32;
+                    let id = if world_y == MIN_Y {
+                        BEDROCK
+                    } else if (MIN_Y + 1..=MIN_Y + 2).contains(&world_y) {
+                        DIRT
+                    } else if world_y == MIN_Y + 3 {
+                        GRASS_BLOCK
+                    } else {
+                        AIR
+                    };
+                    section.set(x, y, z, id);
+                    if world_y >= MIN_Y + 4 {
+                        section.sky_light.set(x as u8, y as u8, z as u8, 15);
+                    }
+                }
+            }
+        }
+    }
+    crate::light_engine::recompute(&mut sections);
+    let heightmaps = compute_heightmaps_for_min_y(&sections, MIN_Y, &std::collections::HashMap::new());
+    WorldChunk {
+        x: chunk_x,
+        z: chunk_z,
+        seed,
+        sections,
+        heightmaps,
+        block_entities: Vec::new(),
+    }
+}
+
 /// Sample the six climate roots over the 4×96×4 cell grid and resolve each
 /// cell to a vanilla biome name via `climate::BiomeClimate`. Returns 1536
 /// names indexed `((yq << 2) | zq) << 2 | xq` per section (4×4×4 cells).
@@ -637,13 +675,12 @@ pub fn send_to_client(h: HeightmapType) -> bool {
 
 /// `Heightmap.primeHeightmaps` (L103-140) + `SimpleBitStorage(9, 256)`.
 pub fn compute_heightmaps(sections: &[WorldSection]) -> Vec<(HeightmapType, Vec<i64>)> {
-    compute_heightmaps_with_state_overrides(sections, &std::collections::HashMap::new())
+    compute_heightmaps_for_min_y(sections, MIN_Y, &std::collections::HashMap::new())
 }
 
-/// Same native heightmap scan, with the world's out-of-band block-state
-/// overrides applied by flattened chunk cell index `y*256 + z*16 + x`.
-pub fn compute_heightmaps_with_state_overrides(
+pub fn compute_heightmaps_for_min_y(
     sections: &[WorldSection],
+    min_y: i32,
     state_overrides: &std::collections::HashMap<usize, u32>,
 ) -> Vec<(HeightmapType, Vec<i64>)> {
     let mut raws: Vec<Vec<i64>> = HeightmapType::ALL
@@ -654,13 +691,13 @@ pub fn compute_heightmaps_with_state_overrides(
 
     for lz in 0..16usize {
         for lx in 0..16usize {
-            let heights = height_values_for_column(|yi| {
+            let heights = height_values_for_column(min_y, |yi| {
                 let id = sections[yi / 16].get(lx, yi % 16, lz);
                 let cell = yi * 256 + lz * 16 + lx;
                 state_overrides.get(&cell).copied().unwrap_or_else(|| crate::block_states::state_of(id))
             });
             for i in 0..HeightmapType::ALL.len() {
-                let stored = (heights[i] - MIN_Y) as i64;
+                let stored = (heights[i] - min_y) as i64;
                 let idx = lx + lz * 16;
                 let cell = idx / values_per_long;
                 let off = ((idx - cell * values_per_long) * 9) as u32;
@@ -671,19 +708,26 @@ pub fn compute_heightmaps_with_state_overrides(
     HeightmapType::ALL.iter().copied().zip(raws).collect()
 }
 
-fn height_values_for_column<F>(state_at: F) -> [i32; 6]
+pub fn compute_heightmaps_with_state_overrides(
+    sections: &[WorldSection],
+    state_overrides: &std::collections::HashMap<usize, u32>,
+) -> Vec<(HeightmapType, Vec<i64>)> {
+    compute_heightmaps_for_min_y(sections, MIN_Y, state_overrides)
+}
+
+fn height_values_for_column<F>(min_y: i32, state_at: F) -> [i32; 6]
 where F: Fn(usize) -> u32 {
     use crate::heightmap_predicates::Predicate as P;
     let predicates = [P::NotAir, P::NotAir, P::OceanFloor, P::OceanFloor,
         P::MotionBlocking, P::MotionBlockingNoLeaves];
-    let mut heights = [MIN_Y; 6];
+    let mut heights = [min_y; 6];
     let mut found = [false; 6];
     for yi in (0..HEIGHT as usize).rev() {
         let state = state_at(yi);
         let mut all_found = true;
         for i in 0..predicates.len() {
             if !found[i] && crate::heightmap_predicates::matches(state, predicates[i]) {
-                heights[i] = MIN_Y + yi as i32 + 1;
+                heights[i] = min_y + yi as i32 + 1;
                 found[i] = true;
             }
             all_found &= found[i];
@@ -727,27 +771,35 @@ where
 }
 
 impl WorldChunk {
+    pub fn min_y(&self) -> i32 {
+        self.sections.first().map_or(MIN_Y, |section| section.y as i32 * 16)
+    }
+
+    pub fn max_y(&self) -> i32 {
+        self.min_y() + HEIGHT
+    }
+
     pub fn block_at(&self, lx: usize, block_y: i32, lz: usize) -> u32 {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16].get(lx, yi % 16, lz)
     }
 
     /// S3 (E57): biome global registry id at a block position
     /// (`Level#getBiome`), from the 4×4×4 biome container cell.
     pub fn biome_at(&self, lx: usize, block_y: i32, lz: usize) -> u32 {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16].biomes[WorldSection::biome_index(lx, yi % 16, lz)]
     }
 
     /// S3 (E57): raw sky light (`Level#getBrightness(SKY, pos)`).
     pub fn sky_light_at(&self, lx: usize, block_y: i32, lz: usize) -> u8 {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16].sky_light.get(lx as u8, (yi % 16) as u8, lz as u8)
     }
 
     /// S3 (E57): raw block light (`Level#getBrightness(BLOCK, pos)`).
     pub fn block_light_at(&self, lx: usize, block_y: i32, lz: usize) -> u8 {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16].block_light.get(lx as u8, (yi % 16) as u8, lz as u8)
     }
 
@@ -764,15 +816,15 @@ impl WorldChunk {
         let per_long = 7;
         let cell = index / per_long;
         if cell >= values.len() {
-            return MIN_Y;
+            return self.min_y();
         }
         let shift = (index % per_long) * 9;
-        MIN_Y + (((values[cell] as u64 >> shift) & 0x1FF) as i32)
+        self.min_y() + (((values[cell] as u64 >> shift) & 0x1FF) as i32)
     }
 
     /// Test/lighting helper: overwrite one sky-light nibble.
     pub fn set_sky_light(&mut self, lx: usize, block_y: i32, lz: usize, v: u8) {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16]
             .sky_light
             .set(lx as u8, (yi % 16) as u8, lz as u8, v);
@@ -787,7 +839,7 @@ impl WorldChunk {
     pub fn set_block_in_section_with_state_overrides(
         &mut self, lx: usize, block_y: i32, lz: usize, id: u32, state_overrides: &[Option<u32>],
     ) {
-        let yi = (block_y - MIN_Y) as usize;
+        let yi = (block_y - self.min_y()) as usize;
         self.sections[yi / 16].set(lx, yi % 16, lz, id);
         self.update_heightmap_column_with_state_overrides(lx, lz, state_overrides);
     }
@@ -796,11 +848,12 @@ impl WorldChunk {
         &mut self, lx: usize, lz: usize, state_overrides: &[Option<u32>],
     ) {
         assert!(state_overrides.is_empty() || state_overrides.len() == HEIGHT as usize);
-        let heights = height_values_for_column(|yi| {
+        let heights = height_values_for_column(self.min_y(), |yi| {
             let block = self.sections[yi / 16].get(lx, yi % 16, lz);
             state_overrides.get(yi).copied().flatten()
                 .unwrap_or_else(|| crate::block_states::state_of(block))
         });
+        let min_y = self.min_y();
         let index = lx + lz * 16;
         let cell = index / 7;
         let shift = ((index % 7) * 9) as u32;
@@ -808,7 +861,7 @@ impl WorldChunk {
         for (kind, data) in &mut self.heightmaps {
             let height = heights[*kind as usize];
             if let Some(value) = data.get_mut(cell) {
-                *value = ((*value as u64 & !mask) | (((height - MIN_Y) as u64 & 0x1ff) << shift)) as i64;
+                *value = ((*value as u64 & !mask) | (((height - min_y) as u64 & 0x1ff) << shift)) as i64;
             }
         }
     }
@@ -875,11 +928,20 @@ impl WorldChunk {
     /// (vanilla stores all six) but re-derived only when the tag is missing, so
     /// a chunk written by the vanilla server keeps its own heightmaps.
     pub fn from_full_chunk_nbt(c: &Compound, seed: u64) -> Result<WorldChunk, String> {
+        Self::from_full_chunk_nbt_with_profile(c, seed, DimensionProfile::OVERWORLD)
+    }
+
+    pub fn from_full_chunk_nbt_with_profile(
+        c: &Compound,
+        seed: u64,
+        profile: DimensionProfile,
+    ) -> Result<WorldChunk, String> {
         use crate::chunk_status::HeightmapType;
         let nbt = crate::chunk_nbt::full_chunk_from_nbt(c)?;
+        let min_section_y = profile.min_y / 16;
         let mut sections: Vec<Option<WorldSection>> = vec![None; SECTION_COUNT];
         for (y, blocks, biomes, block_light, sky_light) in nbt.sections {
-            let si = (y as i32) - MIN_Y / 16;
+            let si = (y as i32) - min_section_y;
             if si < 0 || si as usize >= SECTION_COUNT {
                 // A section outside this world's height range (e.g. a chunk
                 // written by another data pack) is dropped rather than
@@ -907,7 +969,7 @@ impl WorldChunk {
                 .map(|&i| biome_ids.get(i as usize).copied().unwrap_or(BIOME_PLAINS))
                 .collect::<Vec<u32>>();
             sections[si as usize] = Some(WorldSection {
-                y: (si as i32 + MIN_Y / 16) as i8,
+                y: (si as i32 + min_section_y) as i8,
                 blocks: mapped,
                 biomes: mapped_biomes,
                 block_light,
@@ -917,14 +979,15 @@ impl WorldChunk {
         let sections: Vec<WorldSection> = sections
             .into_iter()
             .enumerate()
-            .map(|(i, s)| s.unwrap_or_else(|| WorldSection::empty((i as i32 + MIN_Y / 16) as i8)))
+            .map(|(i, s)| s.unwrap_or_else(|| WorldSection::empty((i as i32 + min_section_y) as i8)))
             .collect();
+        let section_min_y = sections.first().map_or(profile.min_y, |section| section.y as i32 * 16);
         // Canonical order matters: `heightmaps_for_client` walks this vec, and
         // the NBT compound iterates in key order, so a loaded chunk would emit
         // the three client heightmaps in a different order than a generated one
         // (and the wire bytes would stop matching the pinned SHA).
         let heightmaps: Vec<(HeightmapType, Vec<i64>)> = if nbt.heightmaps.is_empty() {
-            compute_heightmaps(&sections)
+            compute_heightmaps_for_min_y(&sections, section_min_y, &std::collections::HashMap::new())
         } else {
             HeightmapType::ALL
                 .into_iter()
@@ -991,8 +1054,8 @@ impl WorldChunk {
         F: Fn(i32, i32, i32) -> Option<u32>,
     {
         let mut buf = Vec::new();
-        for (si, section) in self.sections.iter().enumerate() {
-            let base_y = MIN_Y + (section.y as i32) * 16;
+        for section in self.sections.iter() {
+            let base_y = section.y as i32 * 16;
             // Section index layout is `(y << 8) | (z << 4) | x` (see `Section::set`).
             let mut states: Vec<u32> = Vec::with_capacity(section.blocks.len());
             for (i, id) in section.blocks.iter().enumerate() {
@@ -1200,6 +1263,48 @@ mod tests {
         ] {
             assert_eq!(reg.id_of(name), Some(id as usize), "block {name}");
         }
+    }
+
+    #[test]
+    fn native_default_flat_chunk_uses_overworld_bounds_layers_light_and_heightmaps() {
+        assert_eq!(DimensionProfile::FLAT.min_y, -64);
+        assert_eq!(DimensionProfile::FLAT.height, 384);
+        assert_eq!(DimensionProfile::FLAT.sea_level, -63);
+        let chunk = generate_flat_chunk(-2, 3, 42);
+        assert_eq!(chunk.sections.len(), 24);
+        assert_eq!(chunk.sections[0].y, -4);
+        assert_eq!(chunk.sections[23].y, 19);
+        assert_eq!(chunk.min_y(), -64);
+        assert_eq!(chunk.max_y(), 320);
+        for y in [-64, -63, -62, -61, -60, 100, 319] {
+            for (x, z) in [(0, 0), (7, 9), (15, 15)] {
+                let expected = match y {
+                    -64 => BEDROCK, -63..=-62 => DIRT, -61 => GRASS_BLOCK, _ => AIR,
+                };
+                assert_eq!(chunk.block_at(x, y, z), expected, "({x},{y},{z})");
+                assert_eq!(chunk.biome_at(x, y, z), BIOME_PLAINS);
+                assert_eq!(chunk.sky_light_at(x, y, z), if y >= -60 { 15 } else { 0 });
+                assert_eq!(chunk.block_light_at(x, y, z), 0);
+            }
+        }
+        assert_eq!(chunk.height_surface(0, 0), -60);
+        assert!(chunk.block_entities.is_empty());
+        let restored = WorldChunk::from_full_chunk_nbt_with_profile(
+            &chunk.to_full_chunk_nbt(), 42, DimensionProfile::FLAT,
+        ).unwrap();
+        for (actual, expected) in restored.sections.iter().zip(&chunk.sections) {
+            assert_eq!(actual.y, expected.y);
+            assert_eq!(actual.blocks, expected.blocks);
+            assert_eq!(actual.biomes, expected.biomes);
+            assert_eq!(actual.sky_light, expected.sky_light);
+            assert_eq!(actual.block_light, expected.block_light);
+        }
+        assert_eq!(restored.heightmaps, chunk.heightmaps);
+        let mut changed = restored;
+        changed.set_block_in_section(0, -61, 0, AIR);
+        assert_eq!(changed.height_surface(0, 0), -61);
+        changed.set_block_in_section(0, -61, 0, GRASS_BLOCK);
+        assert_eq!(changed.height_surface(0, 0), -60);
     }
 
     #[test]

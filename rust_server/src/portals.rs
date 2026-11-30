@@ -76,7 +76,7 @@ fn step(pos: Pos, dir: (i32, i32), n: i32) -> Pos {
 
 /// `calculateBottomLeft` (`PortalShape.java:82-93`)。
 fn calculate_bottom_left(world: &BlockWorld, right: (i32, i32), mut pos: Pos) -> Option<Pos> {
-    let min_y = i32::max(crate::worldgen::MIN_Y, pos.1 - 21);
+    let min_y = i32::max(world.min_y(), pos.1 - 21);
     while pos.1 > min_y && is_empty(world, (pos.0, pos.1 - 1, pos.2)) {
         pos.1 -= 1;
     }

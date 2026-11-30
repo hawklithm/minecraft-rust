@@ -136,5 +136,10 @@ pub mod dedicated;
 pub mod local_server;
 
 pub use food::Difficulty;
+pub use storage::WorldStorage;
+pub use terrain::DimensionProfile;
+pub use world_gen_saved_data::{sidecar_path, WorldGenSavedData, WorldPreset};
+pub use worldgen::GRASS_BLOCK;
+pub use worldgen_plan::WorldgenPlan;
 pub use local_server::{LocalServerError, LocalServerHandle, LocalWorldConfig};
 pub use vitals::GameMode;

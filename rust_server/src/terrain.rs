@@ -45,6 +45,11 @@ impl DimensionProfile {
         has_skylight: true, has_fixed_time: false,
         cardinal_lighting: "default", fast_lava: false,
     };
+    pub const FLAT: Self = Self {
+        min_y: -64, height: 384, logical_height: 384, sea_level: -63,
+        has_skylight: true, has_fixed_time: false,
+        cardinal_lighting: "default", fast_lava: false,
+    };
     pub const THE_END: Self = Self {
         min_y: 0, height: 256, logical_height: 256, sea_level: 0,
         has_skylight: true, has_fixed_time: true,

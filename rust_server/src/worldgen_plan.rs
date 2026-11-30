@@ -8,6 +8,7 @@ pub struct WorldgenPlan {
     pub overworld_noise_settings: String,
     pub overworld_biome_source: String,
     pub preserved_unexecuted_dimensions: Vec<String>,
+    pub profile: DimensionProfile,
 }
 
 impl WorldgenPlan {
@@ -27,104 +28,63 @@ impl WorldgenPlan {
         let dimensions = data
             .get_compound("dimensions")
             .ok_or("world_gen_settings data.dimensions must be a compound")?;
-        let expected = [
-            (
-                "minecraft:overworld",
-                "minecraft:overworld",
-                "minecraft:overworld",
-                "minecraft:overworld",
-            ),
-            (
-                "minecraft:the_nether",
-                "minecraft:the_nether",
-                "minecraft:nether",
-                "minecraft:nether",
-            ),
-            (
-                "minecraft:the_end",
-                "minecraft:the_end",
-                "minecraft:end",
-                "minecraft:the_end",
-            ),
-        ];
-        if dimensions.len() != expected.len() {
+        if dimensions.len() != 3 {
             return Err(format!(
                 "unsupported world_gen_settings dimension set: expected exactly the three Native default dimensions, found {}",
                 dimensions.len()
             ));
         }
-        for (key, dimension_type, noise_settings, biome_source) in expected {
-            let dimension = dimensions
-                .get_compound(key)
+        let overworld = dimensions.get_compound("minecraft:overworld")
+            .ok_or("world_gen_settings lacks dimension minecraft:overworld")?;
+        validate_dimension_type(overworld, "minecraft:overworld", "minecraft:overworld")?;
+        let generator = overworld.get_compound("generator")
+            .ok_or("dimension minecraft:overworld lacks generator")?;
+        let generator_type = string_field(generator, "type", "minecraft:overworld")?;
+        let (noise_settings, biome_source, profile) = match generator_type {
+            "minecraft:noise" => {
+                validate_noise_generator(generator, "minecraft:overworld", "minecraft:overworld", "minecraft:overworld", 2)?;
+                ("minecraft:overworld".to_string(), "minecraft:overworld".to_string(), DimensionProfile::OVERWORLD)
+            }
+            "minecraft:flat" => {
+                validate_default_flat_generator(generator)?;
+                (String::new(), "minecraft:plains".to_string(), DimensionProfile::FLAT)
+            }
+            other => return Err(format!("unsupported overworld generator: {other}")),
+        };
+        for (key, dimension_type, noise, biome, fields) in [
+            ("minecraft:the_nether", "minecraft:the_nether", "minecraft:nether", "minecraft:nether", 2),
+            ("minecraft:the_end", "minecraft:the_end", "minecraft:end", "minecraft:the_end", 1),
+        ] {
+            let dimension = dimensions.get_compound(key)
                 .ok_or_else(|| format!("world_gen_settings lacks dimension {key}"))?;
-            if dimension.len() != 2 {
-                return Err(format!("unsupported fields in dimension {key}"));
-            }
-            let actual_type = string_field(dimension, "type", key)?;
-            if actual_type != dimension_type {
-                return Err(format!(
-                    "unsupported dimension type for {key}: {actual_type} (expected {dimension_type})"
-                ));
-            }
-            let generator = dimension
-                .get_compound("generator")
+            validate_dimension_type(dimension, key, dimension_type)?;
+            let generator = dimension.get_compound("generator")
                 .ok_or_else(|| format!("dimension {key} lacks generator"))?;
-            if generator.len() != 3 {
-                return Err(format!("unsupported fields in generator for {key}"));
-            }
-            let generator_type = string_field(generator, "type", key)?;
-            if generator_type != "minecraft:noise" {
-                return Err(format!(
-                    "unsupported generator for {key}: {generator_type}; only the pinned Native noise generator is executable"
-                ));
-            }
-            let settings = string_field(generator, "settings", key)?;
-            if settings != noise_settings {
-                return Err(format!(
-                    "unsupported noise settings for {key}: {settings} (expected {noise_settings})"
-                ));
-            }
-            let biome = generator
-                .get_compound("biome_source")
-                .ok_or_else(|| format!("dimension {key} lacks biome_source"))?;
-            let expected_biome_fields = if key == "minecraft:the_end" { 1 } else { 2 };
-            if biome.len() != expected_biome_fields {
-                return Err(format!("unsupported fields in biome source for {key}"));
-            }
-            let biome_type = string_field(biome, "type", key)?;
-            let expected_biome_type = if key == "minecraft:the_end" {
-                "minecraft:the_end"
-            } else {
-                "minecraft:multi_noise"
-            };
-            if biome_type != expected_biome_type {
-                return Err(format!("unsupported biome source for {key}: {biome_type}"));
-            }
-            let actual_biome_source = if key == "minecraft:the_end" {
-                biome_type.to_string()
-            } else {
-                string_field(biome, "preset", key)?.to_string()
-            };
-            if actual_biome_source != biome_source {
-                return Err(format!(
-                    "unsupported biome source preset for {key}: {actual_biome_source} (expected {biome_source})"
-                ));
-            }
+            validate_noise_generator(generator, key, noise, biome, fields)?;
         }
         Ok(Self {
             overworld_dimension_type: "minecraft:overworld".to_string(),
-            overworld_generator_type: "minecraft:noise".to_string(),
-            overworld_noise_settings: "minecraft:overworld".to_string(),
-            overworld_biome_source: "minecraft:overworld".to_string(),
+            overworld_generator_type: generator_type.to_string(),
+            overworld_noise_settings: noise_settings,
+            overworld_biome_source: biome_source,
             preserved_unexecuted_dimensions: vec![
                 "minecraft:the_nether".to_string(),
                 "minecraft:the_end".to_string(),
             ],
+            profile,
         })
     }
 
     pub fn profile(&self) -> DimensionProfile {
-        DimensionProfile::OVERWORLD
+        self.profile
+    }
+
+    pub fn is_flat(&self) -> bool {
+        self.overworld_generator_type == "minecraft:flat"
+    }
+
+    pub fn sea_level(&self) -> i32 {
+        self.profile.sea_level
     }
 
     pub fn generate_chunk(
@@ -133,8 +93,102 @@ impl WorldgenPlan {
         chunk_z: i32,
         seed: u64,
     ) -> crate::worldgen::WorldChunk {
-        crate::worldgen::generate_chunk_with_profile(chunk_x, chunk_z, seed, self.profile())
+        if self.overworld_generator_type == "minecraft:flat" {
+            crate::worldgen::generate_flat_chunk(chunk_x, chunk_z, seed)
+        } else {
+            crate::worldgen::generate_chunk_with_profile(chunk_x, chunk_z, seed, self.profile)
+        }
     }
+}
+
+fn validate_dimension_type(dimension: &Compound, key: &str, expected: &str) -> Result<(), String> {
+    if dimension.len() != 2 {
+        return Err(format!("unsupported fields in dimension {key}"));
+    }
+    let actual = string_field(dimension, "type", key)?;
+    if actual != expected {
+        return Err(format!("unsupported dimension type for {key}: {actual} (expected {expected})"));
+    }
+    Ok(())
+}
+
+fn validate_noise_generator(
+    generator: &Compound,
+    key: &str,
+    noise_settings: &str,
+    biome_source: &str,
+    biome_fields: usize,
+) -> Result<(), String> {
+    if generator.len() != 3 {
+        return Err(format!("unsupported fields in generator for {key}"));
+    }
+    let generator_type = string_field(generator, "type", key)?;
+    if generator_type != "minecraft:noise" {
+        return Err(format!("unsupported generator for {key}: {generator_type}"));
+    }
+    let settings = string_field(generator, "settings", key)?;
+    if settings != noise_settings {
+        return Err(format!("unsupported noise settings for {key}: {settings} (expected {noise_settings})"));
+    }
+    let biome = generator.get_compound("biome_source")
+        .ok_or_else(|| format!("dimension {key} lacks biome_source"))?;
+    if biome.len() != biome_fields {
+        return Err(format!("unsupported fields in biome source for {key}"));
+    }
+    let biome_type = string_field(biome, "type", key)?;
+    let expected_type = if key == "minecraft:the_end" { "minecraft:the_end" } else { "minecraft:multi_noise" };
+    if biome_type != expected_type {
+        return Err(format!("unsupported biome source for {key}: {biome_type}"));
+    }
+    let actual = if key == "minecraft:the_end" { biome_type.to_string() } else {
+        string_field(biome, "preset", key)?.to_string()
+    };
+    if actual != biome_source {
+        return Err(format!("unsupported biome source preset for {key}: {actual} (expected {biome_source})"));
+    }
+    Ok(())
+}
+
+fn validate_default_flat_generator(generator: &Compound) -> Result<(), String> {
+    if generator.len() != 3 {
+        return Err("unsupported fields in flat generator".into());
+    }
+    let settings = generator.get_compound("settings").ok_or("unsupported flat generator lacks settings")?;
+    if settings.len() != 5 {
+        return Err("unsupported fields in default flat settings".into());
+    }
+    if string_field(settings, "biome", "flat settings")? != "minecraft:plains" {
+        return Err("unsupported flat biome: expected minecraft:plains".into());
+    }
+    for flag in ["features", "lakes"] {
+        if !matches!(settings.get(flag), Some(Tag::Byte(0))) {
+            return Err(format!("unsupported flat settings {flag}: expected TAG_Byte 0"));
+        }
+    }
+    let layers = settings.get_list("layers").ok_or("flat settings layers must be a list")?;
+    if layers.len() != 3 {
+        return Err("unsupported default flat layers".into());
+    }
+    for (layer, (block, height)) in layers.iter().zip([
+        ("minecraft:bedrock", 1), ("minecraft:dirt", 2), ("minecraft:grass_block", 1),
+    ]) {
+        let Tag::Compound(layer) = layer else { return Err("flat layer must be a compound".into()) };
+        if layer.len() != 2 || string_field(layer, "block", "flat layer")? != block
+            || !matches!(layer.get("height"), Some(Tag::Byte(value)) if *value == height) {
+            return Err(format!("unsupported default flat layer: expected {block} height {height}"));
+        }
+    }
+    let structures = settings.get_list("structure_overrides").ok_or("flat structure_overrides must be a list")?;
+    let expected = [Tag::String("minecraft:strongholds".into()), Tag::String("minecraft:villages".into())];
+    if structures != &expected {
+        return Err("unsupported flat structure_overrides".into());
+    }
+    let biome = generator.get_compound("biome_source").ok_or("flat generator lacks biome_source")?;
+    if biome.len() != 2 || string_field(biome, "type", "flat biome_source")? != "minecraft:fixed"
+        || string_field(biome, "biome", "flat biome_source")? != "minecraft:plains" {
+        return Err("unsupported flat biome_source".into());
+    }
+    Ok(())
 }
 
 fn string_field<'a>(compound: &'a Compound, name: &str, context: &str) -> Result<&'a str, String> {
@@ -169,6 +223,24 @@ mod tests {
         change(&mut root);
         let raw = crate::nbt::to_bytes(&root, "");
         WorldGenSavedData::from_root(root, raw).unwrap()
+    }
+
+    #[test]
+    fn valid_default_flat_plan_uses_native_overworld_bounds() {
+        let saved = WorldGenSavedData::fresh_with_preset(
+            42, crate::world_gen_saved_data::WorldPreset::Flat,
+        ).unwrap();
+        let plan = WorldgenPlan::from_saved_data(&saved).unwrap();
+        assert_eq!(plan.overworld_dimension_type, "minecraft:overworld");
+        assert_eq!(plan.overworld_generator_type, "minecraft:flat");
+        assert_eq!(plan.overworld_biome_source, "minecraft:plains");
+        assert_eq!(plan.profile(), DimensionProfile::FLAT);
+        assert!(plan.is_flat());
+        assert_eq!(plan.sea_level(), -63);
+        let chunk = plan.generate_chunk(0, 0, 42);
+        assert_eq!(chunk.min_y(), -64);
+        assert_eq!(chunk.block_at(0, -61, 0), crate::worldgen::GRASS_BLOCK);
+        assert_eq!(chunk.height_surface(0, 0), -60);
     }
 
     #[test]

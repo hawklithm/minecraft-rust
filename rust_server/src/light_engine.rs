@@ -345,7 +345,7 @@ where F: FnMut(i32, i32, i32) -> u32 {
             let index = cell_index(x, gy, z);
             let wx = chunk.0 * 16 + x as i32;
             let wz = chunk.1 * 16 + z as i32;
-            let wy = crate::worldgen::MIN_Y + gy as i32;
+            let wy = sections.first().map_or(crate::worldgen::MIN_Y, |section| section.y as i32 * 16) + gy as i32;
             ids[index] = state_at(wx, wy, wz);
         }}
     }
@@ -432,7 +432,7 @@ where F: FnMut(i32, i32, i32) -> u32 {
         let oz=((p.1-(center.1-1)) as usize)*WIDTH;
         for gy in 0..WORLD_CELLS_Y {
             for z in 0..WIDTH { for x in 0..WIDTH {
-                let wx=p.0*16+x as i32; let wz=p.1*16+z as i32; let wy=crate::worldgen::MIN_Y+gy as i32;
+                let wx=p.0*16+x as i32; let wz=p.1*16+z as i32; let wy=chunk.min_y()+gy as i32;
                 ids[region_index(ox+x,gy,oz+z)]=state_at(wx,wy,wz);
             }}
         }

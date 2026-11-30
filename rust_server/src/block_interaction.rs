@@ -1149,6 +1149,9 @@ pub struct BlockWorld {
 }
 
 impl BlockWorld {
+    pub fn min_y(&self) -> i32 { self.worldgen_plan.profile().min_y }
+    pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
+
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
@@ -2095,7 +2098,7 @@ impl BlockWorld {
             let x = origin.0 + (rng.next_double() - 0.5) * diameter;
             let raw_y = origin.1 + (rng.next_double() - 0.5) * diameter;
             let z = origin.2 + (rng.next_double() - 0.5) * diameter;
-            let y = raw_y.clamp(MIN_Y as f64, (MIN_Y + HEIGHT - 1) as f64);
+            let y = raw_y.clamp(self.min_y() as f64, (self.max_y() - 1) as f64);
 
             // Native calls stopRiding on every attempt, even if all candidates
             // fail. Minecarts are the only passenger relation currently modeled.
@@ -2151,7 +2154,7 @@ impl BlockWorld {
             return None;
         }
         let mut target_y = sampled_y;
-        while support_y >= MIN_Y {
+        while support_y >= self.min_y() {
             let support_pos = (block_x, support_y, block_z);
             let support_id = self.block(support_pos)?;
             if teleport_tag_contains("entities_can_teleport_to", support_id) {
@@ -2198,7 +2201,7 @@ impl BlockWorld {
             for by in min_y..=max_y {
                 for bz in min_z..=max_z {
                     // LevelReader returns void-air outside the build height.
-                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    if !(self.min_y()..self.max_y()).contains(&by) { continue; }
                     let pos = (bx, by, bz);
                     if self.block(pos).is_none() { return false; }
                     let Some(shape) = table.shape_at(self.state_at(pos), [bx, by, bz]) else {
@@ -2232,7 +2235,7 @@ impl BlockWorld {
                 for bz in z0.floor() as i32..=z1.floor() as i32 {
                     // Out-of-height reads are void-air; in-range missing chunks
                     // remain a fail-closed boundary for this world model.
-                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    if !(self.min_y()..self.max_y()).contains(&by) { continue; }
                     let pos = (bx, by, bz);
                     if self.block(pos).is_none() { return true; }
                     // Native LevelReader.containsAnyLiquid scans every block
@@ -2254,7 +2257,7 @@ impl BlockWorld {
         for bx in (x - 0.3).floor() as i32..=(x + 0.3).floor() as i32 {
             for by in y.floor() as i32..=(y + 1.8).floor() as i32 {
                 for bz in (z - 0.3).floor() as i32..=(z + 0.3).floor() as i32 {
-                    if !(MIN_Y..MIN_Y + HEIGHT).contains(&by) { continue; }
+                    if !(self.min_y()..self.max_y()).contains(&by) { continue; }
                     let Some(block) = self.block((bx, by, bz)) else { return true };
                     if teleport_tag_contains("consumable_does_not_teleport_to", block) {
                         return true;
@@ -4824,9 +4827,15 @@ impl BlockWorld {
             self.player_rot.insert(key, (yaw, pitch));
         } else {
             self.bed_respawn.remove(&key);
-            // E75: respawn at the world spawn (death::WORLD_SPAWN), facing zero.
-            self.players.insert(key, crate::death::WORLD_SPAWN);
-            self.player_rot.insert(key, (0.0, 0.0));
+            let spawn = self.shared_spawn();
+            let rotation = (spawn.yaw, spawn.pitch);
+            let target = self.resolved_world_spawn().unwrap_or((
+                spawn.x as f64 + 0.5,
+                spawn.y as f64,
+                spawn.z as f64 + 0.5,
+            ));
+            self.players.insert(key, target);
+            self.player_rot.insert(key, rotation);
         }
         self.clear_player_active_effects(key);
         true
@@ -7281,7 +7290,7 @@ impl BlockWorld {
 /// world.
     pub fn block(&self, pos: Pos) -> Option<u32> {
         let (x, y, z) = pos;
-        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+        if y < self.min_y() || y >= self.max_y() {
             return None;
         }
         let chunk = self.chunks.get(&(x >> 4, z >> 4))?;
@@ -7298,7 +7307,7 @@ impl BlockWorld {
 /// world.
     pub fn set_block(&mut self, pos: Pos, id: u32) -> bool {
         let (x, y, z) = pos;
-        if !(MIN_Y..MIN_Y + HEIGHT).contains(&y) {
+        if !(self.min_y()..self.max_y()).contains(&y) {
             return false;
         }
         // Clear a stale property override before the raw write updates this
@@ -7387,7 +7396,7 @@ impl BlockWorld {
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
         let overrides: Vec<Option<u32>> = (0..HEIGHT as usize).map(|yi| {
-            let pos = (x, MIN_Y + yi as i32, z);
+            let pos = (x, self.min_y() + yi as i32, z);
             self.states.get(&pos).copied().filter(|state| {
                 self.block(pos).is_some_and(|id| crate::block_states::block_of_state(*state) == Some(id))
             })
@@ -8423,7 +8432,7 @@ impl BlockWorld {
     /// `Level#setBlock` without the UPDATE_NEIGHBORS flag).
     pub fn set_block_raw(&mut self, pos: Pos, id: u32) -> bool {
         let (x, y, z) = pos;
-        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+        if y < self.min_y() || y >= self.max_y() {
             return false;
         }
         let cx = x >> 4;
@@ -8441,7 +8450,7 @@ impl BlockWorld {
             };
             let lx = (x & 15) as usize;
             let lz = (z & 15) as usize;
-            let yi = (y - MIN_Y) as usize;
+            let yi = (y - chunk.min_y()) as usize;
             chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
             // Register persistent containers at placement, independently of menu
             // opening. Generated/loaded records and their contents stay intact.
@@ -8737,7 +8746,7 @@ impl BlockWorld {
 /// cell.
     pub fn biome_at(&self, pos: Pos) -> u32 {
         let (x, y, z) = pos;
-        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+        if y < self.min_y() || y >= self.max_y() {
             return 0;
         }
         match self.chunks.get(&(x >> 4, z >> 4)) {
@@ -8750,7 +8759,7 @@ impl BlockWorld {
 /// mob.
     pub fn sky_light_at(&self, pos: Pos) -> u8 {
         let (x, y, z) = pos;
-        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+        if y < self.min_y() || y >= self.max_y() {
             return 15;
         }
         match self.chunks.get(&(x >> 4, z >> 4)) {
@@ -8763,7 +8772,7 @@ impl BlockWorld {
     /// recomputed block-light nibble; unloaded/out-of-range positions are dark.
     pub fn block_light_at(&self, pos: Pos) -> u8 {
         let (x, y, z) = pos;
-        if y < MIN_Y || y >= MIN_Y + HEIGHT {
+        if y < self.min_y() || y >= self.max_y() {
             return 0;
         }
         self.chunks
@@ -8788,7 +8797,7 @@ impl BlockWorld {
         let (x, _, z) = pos;
         match self.chunks.get(&(x >> 4, z >> 4)) {
             Some(c) => c.height_surface((x & 15) as usize, (z & 15) as usize),
-            None => MIN_Y,
+            None => self.min_y(),
         }
     }
 
@@ -9157,6 +9166,105 @@ impl BlockWorld {
 
     pub fn can_spawn_entities_in_chunk(&self, pos: Pos) -> bool {
         self.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4))
+    }
+
+    pub fn shared_spawn(&self) -> crate::storage::SharedSpawn {
+        self.storage.as_ref()
+            .map(|storage| storage.level.shared_spawn.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_shared_spawn(&mut self, spawn: crate::storage::SharedSpawn) {
+        if let Some(storage) = self.storage.as_mut() {
+            storage.level.shared_spawn = spawn;
+        }
+    }
+
+    pub fn find_player_spawn_with_radius_from(
+        &mut self,
+        anchor: (i32, i32),
+        search_radius: i32,
+    ) -> Result<Option<(f64, f64, f64)>, String> {
+        let profile = self.worldgen_plan.profile();
+        let min_acceptable = profile.sea_level + 1;
+        for radius in 0..=search_radius {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if radius > 0 && dx.abs() != radius && dz.abs() != radius {
+                        continue;
+                    }
+                    let Some(x) = anchor.0.checked_add(dx) else { continue };
+                    let Some(z) = anchor.1.checked_add(dz) else { continue };
+                    self.try_get_or_generate(x >> 4, z >> 4)?;
+                    let mut top = None;
+                    for y in (profile.min_y..profile.min_y + profile.height).rev() {
+                        match self.block((x, y, z)) {
+                            Some(id) if crate::worldgen::is_solid(id) => {
+                                top = Some((y, id));
+                                break;
+                            }
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
+                    let Some((top, support)) = top else { continue };
+                    if top < min_acceptable
+                        || top + 2 >= self.max_y()
+                        || !Self::is_spawn_support_block(support)
+                        || self.block((x, top + 1, z)) != Some(crate::worldgen::AIR)
+                        || self.block((x, top + 2, z)) != Some(crate::worldgen::AIR)
+                    {
+                        continue;
+                    }
+                    return Ok(Some((x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn is_spawn_support_block(id: u32) -> bool {
+        matches!(
+            crate::worldgen::block_name(id).as_str(),
+            "minecraft:stone"
+                | "minecraft:granite"
+                | "minecraft:diorite"
+                | "minecraft:andesite"
+                | "minecraft:deepslate"
+                | "minecraft:tuff"
+                | "minecraft:calcite"
+                | "minecraft:dirt"
+                | "minecraft:coarse_dirt"
+                | "minecraft:rooted_dirt"
+                | "minecraft:grass_block"
+                | "minecraft:podzol"
+                | "minecraft:mycelium"
+                | "minecraft:sand"
+                | "minecraft:red_sand"
+                | "minecraft:gravel"
+                | "minecraft:clay"
+                | "minecraft:snow_block"
+                | "minecraft:sandstone"
+                | "minecraft:red_sandstone"
+                | "minecraft:netherrack"
+                | "minecraft:basalt"
+                | "minecraft:blackstone"
+                | "minecraft:end_stone"
+        )
+    }
+
+    pub fn resolved_world_spawn(&mut self) -> Option<(f64, f64, f64)> {
+        let spawn = self.shared_spawn();
+        if spawn.dimension != "minecraft:overworld" {
+            return None;
+        }
+        match self.find_player_spawn_with_radius_from((spawn.x, spawn.z), 64) {
+            Ok(position) => position.or(Some((spawn.x as f64 + 0.5, spawn.y as f64, spawn.z as f64 + 0.5))),
+            Err(error) => {
+                eprintln!("failed to resolve world spawn: {error}");
+                None
+            }
+        }
     }
 
     ///
@@ -10015,7 +10123,7 @@ impl PlayerInteraction {
         let pos = packet.pos;
         // vanilla:
 // pos.getY() > maxY -> echo the current state (L168-171).
-        if pos.1 >= MIN_Y + HEIGHT {
+        if pos.1 >= world.max_y() {
             if let Some(b) = world.block(pos) {
                 effects.push(Effect::BlockUpdate { pos, block_id: b });
             }
@@ -10944,10 +11052,11 @@ mod tests {
         assert_eq!(w.player_rot.get(&1), Some(&(90.0, -10.0)));
 
         // Removing the bed invalidates the respawn: fall back to world spawn.
+        let world_spawn = w.resolved_world_spawn().unwrap();
         w.set_block_raw(head, crate::worldgen::AIR);
         w.set_player_pos(1, (200.0, 20.0, 200.0));
         assert!(w.respawn_player(1));
-        assert_eq!(w.players.get(&1), Some(&crate::death::WORLD_SPAWN));
+        assert_eq!(w.players.get(&1), Some(&world_spawn));
         assert_eq!(w.player_rot.get(&1), Some(&(0.0, 0.0)));
         assert!(!w.bed_respawn.contains_key(&1));
     }

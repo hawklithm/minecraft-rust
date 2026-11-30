@@ -1074,6 +1074,7 @@ pub struct WorldStorage {
     /// Regions whose in-memory image differs from the file on disk.
     dirty: BTreeMap<(i32, i32), ()>,
     pub level: LevelData,
+    dimension_profile: crate::terrain::DimensionProfile,
     /// Diagnostics for the probes / F3-style reporting.
     pub chunks_loaded: u64,
     pub chunks_saved: u64,
@@ -1218,6 +1219,18 @@ impl WorldStorage {
     }
 
     pub fn try_open_with_seed(root: impl AsRef<Path>, fresh_seed: i64) -> Result<Self, String> {
+        Self::try_open_with_seed_and_preset(
+            root,
+            fresh_seed,
+            crate::world_gen_saved_data::WorldPreset::Normal,
+        )
+    }
+
+    pub fn try_open_with_seed_and_preset(
+        root: impl AsRef<Path>,
+        fresh_seed: i64,
+        preset: crate::world_gen_saved_data::WorldPreset,
+    ) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
         let stored = Self::read_level_checked(&root)?;
         let level_created = stored.is_none();
@@ -1234,12 +1247,27 @@ impl WorldStorage {
                 Err(error) => return Err(format!("inspect {}: {error}", path.display())),
             }
         }
-        let (world_gen, missing) = crate::world_gen_saved_data::WorldGenSavedData::read_or_fresh(&path, fallback_seed)?;
+        let (world_gen, missing) = if level_created {
+            (crate::world_gen_saved_data::WorldGenSavedData::fresh_with_preset(fresh_seed, preset)?, true)
+        } else {
+            crate::world_gen_saved_data::WorldGenSavedData::read_or_fresh(&path, fallback_seed)?
+        };
+        let dimension_profile = crate::worldgen_plan::WorldgenPlan::from_saved_data(&world_gen)?.profile();
         let mut level = stored.unwrap_or_else(|| LevelData {
             seed: fresh_seed,
             ..LevelData::default()
         });
         level.seed = world_gen.seed();
+        if level_created && dimension_profile == crate::terrain::DimensionProfile::FLAT {
+            level.shared_spawn = SharedSpawn {
+                dimension: "minecraft:overworld".to_string(),
+                x: 8,
+                y: dimension_profile.min_y + 4,
+                z: 8,
+                yaw: 0.0,
+                pitch: 0.0,
+            };
+        }
         std::fs::create_dir_all(region_dir(&root))
             .map_err(|error| format!("create region directory: {error}"))?;
         if missing { world_gen.save(&path)?; }
@@ -1249,6 +1277,7 @@ impl WorldStorage {
             regions: BTreeMap::new(),
             dirty: BTreeMap::new(),
             level,
+            dimension_profile,
             chunks_loaded: 0,
             chunks_saved: 0,
             flushes: 0,
@@ -1704,7 +1733,7 @@ impl WorldStorage {
             if (nbt_x, nbt_z) != (chunk_x, chunk_z) {
                 return Err(format!("region {} header slot ({local_x},{local_z}) contains chunk NBT ({nbt_x},{nbt_z}); expected ({chunk_x},{chunk_z}); refusing legacy/misindexed region", path.display()));
             }
-            WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64)
+            WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.level.seed as u64, self.dimension_profile)
                 .map_err(|error| format!("validate chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display()))?;
         }
         Ok(rf)
@@ -1738,7 +1767,7 @@ impl WorldStorage {
         })? else { return Ok(None) };
         let compound = chunk_nbt::chunk_from_bytes(&raw)
             .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
-        let chunk = WorldChunk::from_full_chunk_nbt(&compound, self.level.seed as u64)
+        let chunk = WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.level.seed as u64, self.dimension_profile)
             .map_err(|error| format!("decode chunk ({chunk_x},{chunk_z}): {error}"))?;
         self.chunks_loaded += 1;
         Ok(Some((chunk, external)))
@@ -2792,6 +2821,65 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), level_before);
         assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_flat_chunks_reopen_with_overworld_sections_and_saved_sidecar_authority() {
+        use crate::world_gen_saved_data::WorldPreset;
+        let dir = temp_dir("native_flat_reopen");
+        let mut storage = WorldStorage::try_open_with_seed_and_preset(&dir, 1234, WorldPreset::Flat).unwrap();
+        let mut chunk = crate::worldgen::generate_flat_chunk(0, 0, 1234);
+        chunk.set_block_in_section(4, 100, 5, crate::worldgen::STONE);
+        storage.save_chunk(&chunk).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        let mut reopened = WorldStorage::try_open_with_seed(&dir, 99).unwrap();
+        assert_eq!(reopened.level.seed, 1234);
+        assert_eq!(reopened.level.shared_spawn, SharedSpawn {
+            dimension: "minecraft:overworld".to_string(),
+            x: 8, y: -60, z: 8, yaw: 0.0, pitch: 0.0,
+        });
+        let loaded = reopened.load_chunk_checked(0, 0).unwrap().unwrap();
+        assert_eq!(loaded.sections[0].y, -4);
+        assert_eq!(loaded.sections[23].y, 19);
+        assert_eq!(loaded.block_at(4, -61, 5), crate::worldgen::GRASS_BLOCK);
+        assert_eq!(loaded.block_at(4, 100, 5), crate::worldgen::STONE);
+        assert_eq!(loaded.height_surface(4, 5), 101);
+        assert_eq!(loaded.biome_at(4, 100, 5), crate::worldgen::BIOME_PLAINS);
+        drop(reopened);
+
+        let saved = crate::world_gen_saved_data::WorldGenSavedData::read(
+            &crate::world_gen_saved_data::sidecar_path(&dir),
+        ).unwrap();
+        let mut root = saved.root().clone();
+        let mut data = root.get_compound("data").unwrap().clone();
+        let mut dimensions = data.get_compound("dimensions").unwrap().clone();
+        let mut overworld = dimensions.get_compound("minecraft:overworld").unwrap().clone();
+        let mut generator = overworld.get_compound("generator").unwrap().clone();
+        let mut settings = generator.get_compound("settings").unwrap().clone();
+        settings.put_byte("features", 1);
+        generator.put_compound("settings", settings);
+        overworld.put_compound("generator", generator);
+        dimensions.put_compound("minecraft:overworld", overworld);
+        data.put_compound("dimensions", dimensions);
+        root.put_compound("data", data);
+        let raw = crate::nbt::to_bytes(&root, "");
+        crate::world_gen_saved_data::WorldGenSavedData::from_root(root, raw)
+            .unwrap().save(&crate::world_gen_saved_data::sidecar_path(&dir)).unwrap();
+        let level_before = std::fs::read(dir.join("level.dat")).unwrap();
+        let sidecar_before = std::fs::read(crate::world_gen_saved_data::sidecar_path(&dir)).unwrap();
+        let error = WorldStorage::try_open_with_seed(&dir, 99).err().expect("custom flat must fail closed");
+        assert!(error.contains("unsupported flat settings features"), "{error}");
+        assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), level_before);
+        assert_eq!(std::fs::read(crate::world_gen_saved_data::sidecar_path(&dir)).unwrap(), sidecar_before);
+
+        let normal_dir = temp_dir("native_normal_overrides_requested_flat");
+        WorldStorage::try_open_with_seed(&normal_dir, 42).unwrap();
+        let normal = WorldStorage::try_open_with_seed_and_preset(&normal_dir, 42, WorldPreset::Flat).unwrap();
+        assert_eq!(normal.dimension_profile, crate::terrain::DimensionProfile::OVERWORLD);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(normal_dir);
     }
 
     #[test]

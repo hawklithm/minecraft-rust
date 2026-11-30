@@ -146,7 +146,7 @@ pub fn loot_for(path: &str) -> &'static [(&'static str, u32, u32)] {
         _ => &[],
     }
 }
-use crate::worldgen::{is_solid, AIR, LAVA, WATER, WorldChunk, HEIGHT, MIN_Y, SEA_LEVEL};
+use crate::worldgen::{is_solid, AIR, LAVA, WATER, WorldChunk, MIN_Y};
 
 /// `NaturalSpawner.MAGIC_NUMBER` = 17².
 pub const MAGIC_NUMBER: i32 = 289;
@@ -169,9 +169,6 @@ pub const MAX_SPAWN_CLUSTER_SIZE: i32 = 4;
 /// `MobSpawnSettings.DEFAULT_CREATURE_WORLD_GEN_SPAWN_PROBABILITY` (unused here,
 /// kept as evidence for the chunk-generation spawn pass).
 pub const CREATURE_WORLD_GEN_SPAWN_PROBABILITY: f32 = 0.1;
-/// World spawn point this server sends in `set_default_spawn_position` (0,64,0).
-pub const WORLD_SPAWN: (i32, i32, i32) = (0, 64, 0);
-
 const CATEGORIES: [&str; 8] = [
     "monster",
     "creature",
@@ -491,7 +488,7 @@ impl MobSpawner {
         outcome: &mut SpawnOutcome,
     ) {
         let start = self.get_random_pos_within(world, cx, cz);
-        if start.1 < MIN_Y + 1 {
+        if start.1 < world.min_y() + 1 {
             return;
         }
         self.spawn_category_for_position(world, category, start, pass_counts, outcome);
@@ -504,9 +501,9 @@ impl MobSpawner {
         let top_empty_y = world
             .chunk(cx, cz)
             .map(|c| c.height_surface((x & 15) as usize, (z & 15) as usize))
-            .unwrap_or(MIN_Y + 1)
+            .unwrap_or(world.min_y() + 1)
             + 1;
-        let y = self.random_between_inclusive(MIN_Y, top_empty_y);
+        let y = self.random_between_inclusive(world.min_y(), top_empty_y);
         (x, y, z)
     }
 
@@ -681,8 +678,8 @@ impl MobSpawner {
             Rule::WaterSurface | Rule::Axolotl => {
                 // WaterAnimal/AgeableWaterCreature surface rule.
                 let (_, y, _) = pos;
-                y >= SEA_LEVEL - 13
-                    && y <= SEA_LEVEL
+                y >= world.worldgen_plan.profile().sea_level - 13
+                    && y <= world.worldgen_plan.profile().sea_level
                     && world.fluid_kind_at((pos.0, y - 1, pos.2)) == Some(crate::fluids::FluidKind::Water)
                     && world.block((pos.0, y + 1, pos.2)) == Some(WATER)
             }
@@ -698,13 +695,13 @@ impl MobSpawner {
                 water_below
                     && water_above
                     && (lush_caves
-                        || (y >= SEA_LEVEL - 13
-                            && y <= SEA_LEVEL
+                        || (y >= world.worldgen_plan.profile().sea_level - 13
+                            && y <= world.worldgen_plan.profile().sea_level
                             && world.block(pos) == Some(WATER)))
             }
             Rule::GlowSquid => {
                 let (_, y, _) = pos;
-                y <= SEA_LEVEL - 33 && world.raw_brightness(pos) == 0 && world.block(pos) == Some(WATER)
+                y <= world.worldgen_plan.profile().sea_level - 33 && world.raw_brightness(pos) == 0 && world.block(pos) == Some(WATER)
             }
             Rule::Bat => {
                 let surface = world.surface_height(pos);
@@ -789,10 +786,10 @@ fn is_right_distance_to_player_and_spawn_point(world: &BlockWorld, pos: Pos, dis
     if dist_sqr <= MIN_SPAWN_DISTANCE_SQR {
         return false;
     }
-    let (sx, sy, sz) = WORLD_SPAWN;
-    let dx = pos.0 as f64 + 0.5 - sx as f64;
-    let dy = pos.1 as f64 - sy as f64;
-    let dz = pos.2 as f64 + 0.5 - sz as f64;
+    let spawn = world.shared_spawn();
+    let dx = (pos.0 - spawn.x) as f64;
+    let dy = (pos.1 - spawn.y) as f64;
+    let dz = (pos.2 - spawn.z) as f64;
     if dx * dx + dy * dy + dz * dz < 24.0 * 24.0 {
         return false;
     }

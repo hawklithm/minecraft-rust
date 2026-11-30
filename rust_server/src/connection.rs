@@ -2191,30 +2191,62 @@ async fn configuration_stage(
                     }
                 };
                 player_entity_id = Some(admitted_entity_id);
+                let login_spawn = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shared_spawn = world.shared_spawn();
+                    let restored_pose = world.take_restored_pose(player_key);
+                    let placement = select_initial_player_placement(
+                        &mut world,
+                        &shared_spawn,
+                        restored_pose,
+                        64,
+                    ).map_err(std::io::Error::other)?;
+                    if let Some((position, rotation)) = placement {
+                        if restored_pose.is_none() {
+                            let mut updated = shared_spawn.clone();
+                            updated.x = position.0.floor() as i32;
+                            updated.y = position.1.floor() as i32;
+                            updated.z = position.2.floor() as i32;
+                            world.set_shared_spawn(updated.clone());
+                            shared_spawn = updated;
+                        }
+                        let plan = world.worldgen_plan.clone();
+                        let hardcore = world.storage.as_ref()
+                            .map_or(false, |storage| storage.level.hardcore);
+                        let metadata = crate::game_login::SpawnMetadata {
+                            is_flat: plan.is_flat(),
+                            sea_level: plan.sea_level(),
+                        };
+                        Some((position, rotation, shared_spawn, world.seed as i64, hardcore, metadata))
+                    } else {
+                        None
+                    }
+                };
+                let Some((mut spawn_pos, mut spawn_rot, shared_spawn, login_seed, hardcore, spawn_metadata)) = login_spawn else {
+                    let payload = crate::game_packets_extra::encode_disconnect(
+                        "No safe spawn position is available in this world.",
+                    );
+                    conn.write_packet_plain(crate::game_packets_data::CB_DISCONNECT, &payload)
+                        .await?;
+                    return Ok(());
+                };
                 // E45: the vanilla game-phase login first batch, sent before the
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
-                // player_info_update (CB 66). Bounded-but-structurally-correct
-                // overworld values; see game_login.rs + ledger E45.
+                // player_info_update (CB 66).
                 let _ = conn.write_packet_plain(
                     CB_LOGIN,
                     &crate::game_login::encode_login(
                         admitted_entity_id as i32,
-                        42,
+                        login_seed,
                         initial_vitals.game_mode.id(),
+                        hardcore,
+                        spawn_metadata,
                     ),
                 ).await;
                 // Vanilla sends PlayerAbilities unconditionally after login, including
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
                 let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
-                let shared_spawn = {
-                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world
-                        .storage
-                        .as_ref()
-                        .map(|storage| storage.level.shared_spawn.clone())
-                        .unwrap_or_default()
-                };
                 let default_spawn_packet =
                     crate::game_login::encode_set_default_spawn_position(&shared_spawn);
                 let _ = conn
@@ -2402,13 +2434,6 @@ async fn configuration_stage(
                     let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.player_vitals(player_key)
                 });
-                // E79: 从 `playerdata` 恢复出来的位姿 —— 登录包里的出生点是
-                // 固定的，重连必须再补一条 CB 68，否则客户端站在出生点而
-                // 服务端认为它在存档位置（下一个移动包就会打架）。
-                let restored_pose = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.take_restored_pose(player_key)
-                };
                 // E399 (T2): vanilla `PlayerList#placeNewPlayer` always calls
                 // `ServerPlayer#teleport(...)` for the initial placement, which
                 // sends `ClientboundPlayerPositionPacket` (CB 73) right after the
@@ -2420,23 +2445,6 @@ async fn configuration_stage(
                 // position sync arrives. The reference capture (same-version
                 // vanilla server, one real client) shows id=73 as the 10th play
                 // packet, 61 bytes, teleport id 1.
-                let initial_placement = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    select_initial_player_placement(
-                        &mut world,
-                        &shared_spawn,
-                        restored_pose,
-                        64,
-                    ).map_err(std::io::Error::other)?
-                };
-                let Some((spawn_pos, spawn_rot)) = initial_placement else {
-                    let payload = crate::game_packets_extra::encode_disconnect(
-                        "No safe spawn position is available in this world.",
-                    );
-                    conn.write_packet_plain(crate::game_packets_data::CB_DISCONNECT, &payload)
-                        .await?;
-                    return Ok(());
-                };
                 // Match Native teleport ordering: resolve the authoritative
                 // player pose before queuing the position packet/ack target.
                 let spawn_vec = Vec3::new(spawn_pos.0, spawn_pos.1, spawn_pos.2);
@@ -3182,35 +3190,40 @@ async fn configuration_stage(
                         let seed = world.seed as i64;
                         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
                         let last_death = world.death_position(player_key);
-                        restored.then_some((seed, mode, last_death))
+                        let metadata = crate::game_login::SpawnMetadata {
+                            is_flat: world.worldgen_plan.is_flat(),
+                            sea_level: world.worldgen_plan.sea_level(),
+                        };
+                        let target = world.players.get(&player_key).copied();
+                        let rotation = world.player_rot.get(&player_key).copied();
+                        restored.then_some((seed, mode, last_death, metadata, target, rotation))
                     };
-                    if let Some((seed, mode, last_death)) = respawn {
+                    if let Some((seed, mode, last_death, metadata, target, rotation)) = respawn {
                         let payload = crate::game_login::encode_respawn(
                             seed,
                             mode,
                             last_death,
                             crate::death::KEEP_NOTHING,
+                            metadata,
                         );
                         let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
+                        let shared_spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
+                        let _ = conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
+                            &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await;
                         movement_session.restart_client_load_timer_after_respawn();
-                        let target = crate::death::WORLD_SPAWN;
-                        let pending = movement_session.begin_teleport(target, 0.0, 0.0);
+                        let (Some(target), Some((yaw, pitch))) = (target, rotation) else { continue };
+                        let pending = movement_session.begin_teleport(target, yaw, pitch);
                         let respawn_vec = Vec3::new(target.0, target.1, target.2);
                         sim_player = Some(crate::simulation::SimPlayer::new(respawn_vec));
-                        {
-                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            world.set_player_pos(player_key, target);
-                            world.set_player_rot(player_key, 0.0, 0.0);
-                        }
                         let payload = crate::death::encode_player_position(
                             pending.teleport_id,
                             target,
                             (0.0, 0.0, 0.0),
-                            0.0,
-                            0.0,
+                            yaw,
+                            pitch,
                             crate::death::RELATIVE_NONE,
                         );
-                        e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw=0.00 pitch=0.00 reason=respawn", player_key, pending.teleport_id, target.0, target.1, target.2));
+                        e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw={:.2} pitch={:.2} reason=respawn", player_key, pending.teleport_id, target.0, target.1, target.2, yaw, pitch));
                         let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
@@ -5894,107 +5907,27 @@ fn select_initial_player_placement(
     } else {
         ((0, 0), (0.0, 0.0))
     };
-    Ok(find_player_spawn_with_radius_from(world, anchor, search_radius)?
+    Ok(world.find_player_spawn_with_radius_from(anchor, search_radius)?
         .map(|position| (position, rotation)))
-}
-
-fn find_player_spawn_with_radius_from(
-    world: &mut crate::block_interaction::BlockWorld,
-    anchor: (i32, i32),
-    search_radius: i32,
-) -> Result<Option<(f64, f64, f64)>, String> {
-    use crate::worldgen::{is_solid, MAX_Y, MIN_Y, SEA_LEVEL};
-
-    // Never accept a surface at or below sea level: that column is underwater.
-    let min_acceptable = SEA_LEVEL + 1;
-
-    // Candidate columns in search order; the chunks they live in are generated
-    // on demand below so the scan works even on a fresh world where nothing has
-    // been streamed yet.
-    for radius in 0..=search_radius {
-        for dx in -radius..=radius {
-            for dz in -radius..=radius {
-                if radius > 0 && dx.abs() != radius && dz.abs() != radius {
-                    continue;
-                }
-                let Some(x) = anchor.0.checked_add(dx) else { continue };
-                let Some(z) = anchor.1.checked_add(dz) else { continue };
-                // A bad region is an error, never permission to generate a replacement.
-                world.try_get_or_generate(x >> 4, z >> 4)?;
-                let mut top = None;
-                for y in (MIN_Y..MAX_Y).rev() {
-                    match world.block((x, y, z)) {
-                        Some(id) if is_solid(id) => {
-                            top = Some((y, id));
-                            break;
-                        }
-                        Some(_) => {}
-                        None => break,
-                    }
-                }
-                let Some((top, support)) = top else { continue };
-                if top < min_acceptable {
-                    continue;
-                }
-                if !is_safe_spawn_column(world, x, z, top, support) {
-                    continue;
-                }
-                return Ok(Some((x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5)));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn is_safe_spawn_column(
-    world: &crate::block_interaction::BlockWorld,
-    x: i32,
-    z: i32,
-    top: i32,
-    support: u32,
-) -> bool {
-    // shortcut: only known full terrain blocks and two air cells are modeled;
-    // expand when the server has collision shapes and vanilla spawn parity.
-    top + 2 < crate::worldgen::MAX_Y
-        && is_spawn_support_block(support)
-        && world.block((x, top + 1, z)) == Some(crate::worldgen::AIR)
-        && world.block((x, top + 2, z)) == Some(crate::worldgen::AIR)
-}
-
-fn is_spawn_support_block(id: u32) -> bool {
-    matches!(
-        crate::worldgen::block_name(id).as_str(),
-        "minecraft:stone"
-            | "minecraft:granite"
-            | "minecraft:diorite"
-            | "minecraft:andesite"
-            | "minecraft:deepslate"
-            | "minecraft:tuff"
-            | "minecraft:calcite"
-            | "minecraft:dirt"
-            | "minecraft:coarse_dirt"
-            | "minecraft:rooted_dirt"
-            | "minecraft:grass_block"
-            | "minecraft:podzol"
-            | "minecraft:mycelium"
-            | "minecraft:sand"
-            | "minecraft:red_sand"
-            | "minecraft:gravel"
-            | "minecraft:clay"
-            | "minecraft:snow_block"
-            | "minecraft:sandstone"
-            | "minecraft:red_sandstone"
-            | "minecraft:netherrack"
-            | "minecraft:basalt"
-            | "minecraft:blackstone"
-            | "minecraft:end_stone"
-    )
 }
 
 #[cfg(test)]
 mod spawn_safety_tests {
     use super::*;
     use crate::worldgen::{AIR, MIN_Y, STONE, WATER};
+
+    fn is_safe_spawn_column(
+        world: &crate::block_interaction::BlockWorld,
+        _x: i32,
+        _z: i32,
+        top: i32,
+        support: u32,
+    ) -> bool {
+        top + 2 < world.max_y()
+            && crate::block_interaction::BlockWorld::is_spawn_support_block(support)
+            && world.block((_x, top + 1, _z)) == Some(AIR)
+            && world.block((_x, top + 2, _z)) == Some(AIR)
+    }
 
     fn column_world() -> crate::block_interaction::BlockWorld {
         let mut world = crate::block_interaction::BlockWorld::new(42);
@@ -6019,6 +5952,19 @@ mod spawn_safety_tests {
     }
 
     #[test]
+    fn flat_spawn_uses_grass_top_minus_sixty_one_and_feet_minus_sixty() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.worldgen_plan = crate::worldgen_plan::WorldgenPlan::from_saved_data(
+            &crate::world_gen_saved_data::WorldGenSavedData::fresh_with_preset(
+                42, crate::world_gen_saved_data::WorldPreset::Flat,
+            ).unwrap(),
+        ).unwrap();
+        let spawn = world.find_player_spawn_with_radius_from((8, 8), 0)
+            .unwrap().expect("flat grass is a safe spawn support");
+        assert_eq!(spawn, (8.5, -60.0, 8.5));
+    }
+
+    #[test]
     fn seed_42_spawn_has_full_support_and_clear_feet_and_head() {
         let mut world = crate::block_interaction::BlockWorld::new(42);
         let spawn = select_initial_player_placement(
@@ -6029,7 +5975,7 @@ mod spawn_safety_tests {
         ).unwrap().expect("seed 42 should have a safe candidate").0;
         let (x, y, z) = (spawn.0.floor() as i32, spawn.1 as i32, spawn.2.floor() as i32);
         assert!(y > crate::worldgen::SEA_LEVEL);
-        assert!(is_spawn_support_block(world.block((x, y - 1, z)).unwrap()));
+        assert!(crate::block_interaction::BlockWorld::is_spawn_support_block(world.block((x, y - 1, z)).unwrap()));
         assert_eq!(world.block((x, y, z)), Some(AIR));
         assert_eq!(world.block((x, y + 1, z)), Some(AIR));
         // The vanilla 26.3 oracle is (-32, 71, 0); this bounded safety search
@@ -6154,7 +6100,7 @@ mod spawn_safety_tests {
         world.set_block((0, top + 1, 0), AIR);
         world.set_block((0, top + 2, 0), AIR);
         let mud = crate::worldgen::block_id("mud").unwrap();
-        assert!(!is_spawn_support_block(mud));
+        assert!(!crate::block_interaction::BlockWorld::is_spawn_support_block(mud));
         assert!(!is_safe_spawn_column(&world, 0, 0, top, mud));
     }
 }
