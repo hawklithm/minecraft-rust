@@ -241,6 +241,16 @@ work/**/rust_client_tests
 /rust_client/.cargo/config.toml
 /work/**
 !/work/alignment/
+!/work/alignment/development96_20261130/
+!/work/alignment/development96_20261130/**
+/work/alignment/development96_20261130/**/*.jar
+/work/alignment/development96_20261130/**/*.exe
+/work/alignment/development96_20261130/**/*.dll
+/work/alignment/development96_20261130/**/*.pdb
+/work/alignment/development96_20261130/**/*.class
+/work/alignment/development96_20261130/**/target/
+/work/alignment/development96_20261130/**/test-runs/
+/work/alignment/development96_20261130/**/worlds/
 !/work/alignment/evidence/
 !/work/alignment/evidence/A03/
 !/work/alignment/evidence/A03/vanilla_seed42_chunk00.bin
