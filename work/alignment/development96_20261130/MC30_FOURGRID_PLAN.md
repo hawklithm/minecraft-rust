@@ -42,3 +42,10 @@ account/online auth cannot be used locally, that stays a listed blocker.
 ## Report
 - Feature numerator/denominator first (from apply_receipts.py APPLY_REPORT.json), then grid table,
   then Q3 delta list, then blockers. Update COVERAGE_MATRIX.md blockers column.
+
+## Local launch recipes (from work/NEXT_HANDOFF.md + capture_vanilla_join_e398.ps1, verified 2026-11-30)
+- JDK 25: `E:\tools\jdk-25\bin\java.exe` (26.3 requires Java 25).
+- Vanilla server: `cd work/vanilla-run && E:\tools\jdk-25\bin\java.exe -Xms512M -Xmx1500M -jar ../../server.jar nogui` (world dir = work/vanilla-run). Copy this dir per-quadrant; never reuse one world across quadrants.
+- Vanilla server alternative classpath form: `-cp <iso>/server.jar;<work>/server-libs/*.jar net.minecraft.server.Main --nogui` (work/server-libs currently present: see ls count in receipt).
+- Vanilla client jar: `work/client-26.3.jar` (41 MB). RISK (blocker candidate): `work/mc-client-libs/` is EMPTY — the E94 client library set (LWJGL/icu4c extracts) must be re-derived before any vanilla-client quadrant runs; rebuild steps live in work/NEXT_HANDOFF.md §24 environment notes.
+- Replica regression baseline probes (python, order matters): `test_client.py` (SHA-pinned) → `test_client_26.py` → `test_s3_spawning.py` → `test_s4_s7_runtime.py` → `test_chunk_streaming.py` → `test_s1_interaction.py` → `test_s2_fluids.py` (mining last). Historical green: server 549/549, client 101/101 — re-baseline at merge before/after integration.
