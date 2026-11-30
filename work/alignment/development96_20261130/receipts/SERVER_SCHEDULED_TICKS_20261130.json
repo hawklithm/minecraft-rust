@@ -1,0 +1,54 @@
+{
+  "family": "server",
+  "slice": "scheduled-tick-persistence",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "43483fef2",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Built rust_server/target/release/rust_server.exe (17049600 bytes, 2026-11-30T23:29:55+08:00)."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_ticks -- --nocapture",
+      "action": "Run queue and sidecar tests.",
+      "observable_output": "8/8 passed: queue dedupe/priority/order, drain cap, and SavedTick-shaped sidecar round trip.",
+      "log_ref": "terminal: 8 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_interaction::tests::scheduled_ticks_survive_save_and_reopen_without_duplicate_execution -- --nocapture",
+      "action": "Drive production world save and cold reopen with pending block and fluid ticks at distinct priorities.",
+      "observable_output": "1/1 passed: game time, absolute triggers, priorities and sub-tick order restored; due drain returns exactly [(7,70,7),(6,70,6)] once, and a second drain is empty.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid -- --nocapture",
+      "action": "Regression-run fluid flow and scheduling suite after restoring fluid ticks from persistence.",
+      "observable_output": "30/30 passed.",
+      "log_ref": "terminal: 30 passed; 0 failed"
+    },
+    {
+      "entry_point": "isolated local rust_server with RCON 25896, seed 42, world mc30ticks",
+      "action": "setblock water, save-all, stop, cold reopen, getblock.",
+      "observable_output": "RCON returned 'Changed the block at 8,70,8 to water', 'Saved the game'; sidecar data/re_minecraft_scheduled_ticks.dat was created; cold reopen reached 'Done' with no stderr failure and getblock returned minecraft:water.",
+      "log_ref": "E:/Temp/mc30_scheduled_ticks_20261130/server_stdout*.log and server_stderr*.log (local scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.scheduled_ticks",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/block_ticks_saved_data.rs:1-220 (native-shaped sidecar codec), rust_server/src/block_ticks.rs:146-181 (save/restore view), rust_server/src/fluid_dynamics.rs:347-390 (fluid save/restore), rust_server/src/block_interaction.rs:6562-6690 (cold-load restore), :7184-7197 (save-all write), :11555-11580 (production save/reopen test)",
+      "rationale": "The written contract is to persist order/delay/priority and restore pending ticks exactly once. The replica now writes a bounded gzip NBT sidecar with SavedTick-shaped fields, absolute triggers derived from game time, priorities and sub-tick order; cold load rebuilds both block and fluid queues and a production save/reopen test proves one ordered drain with no duplicate. Real RCON save-all/cold-reopen confirms the entry point. Byte-identical placement in vanilla chunk NBT is a storage-format concern tracked separately and is not part of this feature's written contract.",
+      "verification_ref": "verification[1]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

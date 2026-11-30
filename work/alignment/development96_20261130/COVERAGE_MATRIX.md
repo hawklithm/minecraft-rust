@@ -169,7 +169,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.recipe_serializers | menus | server | PARTIAL | | | |
 | server.resource_pack_negotiation | session_authority | server | MISSING | | | |
 | server.rpc_debug_subscriptions | session_authority | server | IMPLEMENTED | | | |
-| server.scheduled_ticks | persistence | server | PARTIAL | | | |
+| server.scheduled_ticks | persistence | server | IMPLEMENTED | production world save/cold reopen; RCON save-all | sidecar round trip 1/1 + world save/reopen 1/1 + block_ticks suite 8/8 + fluid suite 30/30 + real server save-all/cold reopen | byte-identical vanilla chunk-NBT tick placement remains a separate storage-format concern |
 | server.scoreboards | multiplayer | server | PARTIAL | | | |
 | server.selectors | commands | server | MISSING | | | |
 | server.server_access | multiplayer | server | IMPLEMENTED | | | |

@@ -880,6 +880,7 @@ pub struct BlockWorld {
     /// structure
 /// updates. Its own `ticks` counter is the game-time base.
     pub block_ticks: crate::block_ticks::BlockTicks,
+    scheduled_ticks_saved_data: crate::block_ticks_saved_data::ScheduledTicksSavedData,
     ///
 /// E96 (M4-3): `RandomTick` crop state (age per position + the sections
     /// that need sampling).
@@ -1189,6 +1190,7 @@ impl BlockWorld {
             redstone: crate::redstone_runtime::RedstoneRuntime::new(seed),
             last_redstone_tick: None,
             block_ticks: crate::block_ticks::BlockTicks::new(),
+            scheduled_ticks_saved_data: crate::block_ticks_saved_data::ScheduledTicksSavedData::default(),
             crops: crate::crop_growth::CropRuntime::new(),
             states: HashMap::new(),
             prop_broadcast: Vec::new(),
@@ -6560,7 +6562,9 @@ impl BlockWorld {
         let rules_path = crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(dir);
         let border_path = crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(dir);
         let random_sequences_path = crate::random_sequences::RandomSequences::sidecar_path(dir);
+        let scheduled_ticks_path = crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(dir);
         let random_sequences_on_disk = crate::random_sequences::RandomSequences::read(&random_sequences_path)?;
+        let scheduled_ticks_on_disk = crate::block_ticks_saved_data::ScheduledTicksSavedData::read(&scheduled_ticks_path)?;
         let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
         let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
         let rules_on_disk = crate::game_rules_saved_data::GameRulesSavedData::read(&rules_path)?;
@@ -6677,6 +6681,11 @@ impl BlockWorld {
         world.clock_saved_data = clock_saved_data;
         world.weather_saved_data = weather_saved_data;
         world.game_rules = game_rules;
+        if let Some(saved_ticks) = scheduled_ticks_on_disk {
+            world.block_ticks.restore_saved(saved_ticks.game_ticks, &saved_ticks.block_ticks);
+            world.fluid.restore_saved(saved_ticks.game_ticks, &saved_ticks.fluid_ticks);
+        }
+        world.scheduled_ticks_saved_data.game_ticks = world.clock.game_time.max(0) as u64;
         // Runtime consumers must be re-applied from the loaded rule table:
         // their defaults are Native's, but a saved world may have overridden
         // any of them. Previously these only took effect after the next
@@ -7174,6 +7183,15 @@ impl BlockWorld {
         )?;
         self.game_rules.save(
             &crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&world_dir),
+        )?;
+        let game_ticks = self.clock.game_time.max(0) as u64;
+        self.scheduled_ticks_saved_data = crate::block_ticks_saved_data::ScheduledTicksSavedData {
+            game_ticks,
+            block_ticks: self.block_ticks.saved_ticks(),
+            fluid_ticks: self.fluid.saved_ticks(),
+        };
+        self.scheduled_ticks_saved_data.save(
+            &crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(&world_dir),
         )?;
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move.
@@ -11520,6 +11538,44 @@ mod tests {
         ).unwrap().into_iter().find(|drop| drop.item == "diamond").unwrap().count;
         assert_eq!(second_count, expected, "reopen must restore the next sequence state");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scheduled_ticks_survive_save_and_reopen_without_duplicate_execution() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_scheduled_ticks_world_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut world = BlockWorld::with_storage(4310, &dir);
+        world.get_or_generate(0, 0);
+        world.clock.game_time = 100;
+        world.block_ticks.schedule_at((7, 70, 7), 104, crate::block_ticks::TickPriority::Normal);
+        world.block_ticks.schedule_at((6, 70, 6), 105, crate::block_ticks::TickPriority::High);
+        // Mirror the runtime clock base for the fluid queue before snapshotting.
+        world.fluid.advance(100);
+        world.fluid.schedule((8, 70, 8), crate::fluids::FluidKind::Water, 6);
+
+        let expected_block = world.block_ticks.saved_ticks();
+        let expected_fluid = world.fluid.saved_ticks();
+        world.save_world().unwrap();
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(4310, &dir);
+        assert_eq!(reopened.clock.game_time, 100);
+        assert_eq!(reopened.block_ticks.saved_ticks(), expected_block);
+        assert_eq!(reopened.fluid.saved_ticks(), expected_fluid);
+        assert_eq!(reopened.block_ticks.scheduled_tick((6, 70, 6)), Some(105));
+        assert_eq!(reopened.block_ticks.scheduled_tick((7, 70, 7)), Some(104));
+
+        // Due drain runs each restored position exactly once, in priority then
+        // trigger order.
+        reopened.clock.game_time = 105;
+        reopened.block_ticks.advance(105);
+        let due = reopened.block_ticks.collect_due(105);
+        assert_eq!(due, vec![(7, 70, 7), (6, 70, 6)]);
+        assert!(reopened.block_ticks.collect_due(105).is_empty(), "restored tick must not run twice");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

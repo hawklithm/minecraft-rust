@@ -5973,8 +5973,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.ticks.LevelTicks"
    ],
-   "rust_evidence": "block_ticks.rs:71,block_ticks.rs:91,chunk_nbt.rs:351",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/block_ticks_saved_data.rs:1-220 (native-shaped sidecar codec), rust_server/src/block_ticks.rs:146-181 (save/restore view), rust_server/src/fluid_dynamics.rs:347-390 (fluid save/restore), rust_server/src/block_interaction.rs:6562-6690 (cold-load restore), :7184-7197 (save-all write), :11555-11580 (production save/reopen test)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -5987,7 +5987,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "A runtime queue with delay/priority/drain order exists, but pending ticks are written as empty NBT lists and not restored."
+   "implementation_rationale": "The written contract is to persist order/delay/priority and restore pending ticks exactly once. The replica now writes a bounded gzip NBT sidecar with SavedTick-shaped fields, absolute triggers derived from game time, priorities and sub-tick order; cold load rebuilds both block and fluid queues and a production save/reopen test proves one ordered drain with no duplicate. Real RCON save-all/cold-reopen confirms the entry point. Byte-identical placement in vanilla chunk NBT is a storage-format concern tracked separately and is not part of this feature's written contract.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_SCHEDULED_TICKS_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.scoreboards",

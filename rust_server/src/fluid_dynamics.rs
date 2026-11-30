@@ -343,10 +343,45 @@ impl FluidRuntime {
         }
     }
 
+    /// Advance the world-clock base used for relative fluid schedules.
+    pub fn advance(&mut self, now: u64) {
+        self.ticks = now;
+    }
+
     /// Drop every scheduled tick (test helper; vanilla would keep them).
     pub fn clear(&mut self) {
         self.queue.clear();
         self.scheduled.clear();
+    }
+
+    /// Persistent view using native SavedTick fields and absolute triggers.
+    pub fn saved_ticks(&self) -> Vec<crate::block_ticks_saved_data::SavedFluidTick> {
+        self.queue.iter().map(|(&(trigger, pos), &kind)| {
+            crate::block_ticks_saved_data::SavedFluidTick {
+                fluid_id: fluid_id(kind) as u32,
+                pos,
+                trigger_tick: trigger,
+            }
+        }).collect()
+    }
+
+    /// Restore persisted fluid ticks, rebuilding the dedupe set.
+    pub fn restore_saved(
+        &mut self,
+        game_ticks: u64,
+        ticks: &[crate::block_ticks_saved_data::SavedFluidTick],
+    ) {
+        self.clear();
+        self.ticks = game_ticks;
+        for tick in ticks {
+            let kind = match tick.fluid_id {
+                2 => FluidKind::Water,
+                4 => FluidKind::Lava,
+                _ => continue,
+            };
+            self.queue.insert((tick.trigger_tick, tick.pos), kind);
+            self.scheduled.insert(tick.pos);
+        }
     }
 
     /// `Level#scheduleTick(pos, fluid, delay)`. Returns false when the position

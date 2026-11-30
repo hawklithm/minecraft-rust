@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 63,
-  "partial": 124,
+  "implemented": 64,
+  "partial": 123,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 24.9
+  "percent": 25.3
  },
  "applied": [
   {
-   "feature_id": "server.placement",
+   "feature_id": "server.scheduled_ticks",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_PLACEMENT_REACH_20261130.json"
+   "receipt": "SERVER_SCHEDULED_TICKS_20261130.json"
   }
  ],
  "skipped": []

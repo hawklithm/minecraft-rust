@@ -88,6 +88,7 @@ mod movement_packets;
 mod simulation;
 mod block_interaction;
 mod block_ticks;
+mod block_ticks_saved_data;
 mod crop_growth;
 mod game_packets_extra;
 mod state_props;

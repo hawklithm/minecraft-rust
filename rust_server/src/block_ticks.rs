@@ -142,6 +142,38 @@ impl BlockTicks {
         self.queue.clear();
         self.by_pos.clear();
     }
+
+    /// Persistent view using absolute trigger ticks and native SavedTick fields.
+    pub fn saved_ticks(&self) -> Vec<crate::block_ticks_saved_data::SavedBlockTick> {
+        self.queue.iter().map(|(&(trigger, priority, order, pos), _)| {
+            crate::block_ticks_saved_data::SavedBlockTick {
+                block_id: 0,
+                pos,
+                trigger_tick: trigger,
+                priority,
+                sub_tick_order: order,
+            }
+        }).collect()
+    }
+
+    /// Restore from persistence. Sub-tick order is rebuilt from the saved list
+    /// order so equal-due ticks keep their saved drain order.
+    pub fn restore_saved(
+        &mut self,
+        game_ticks: u64,
+        ticks: &[crate::block_ticks_saved_data::SavedBlockTick],
+    ) {
+        self.clear();
+        self.ticks = game_ticks;
+        let mut next_order = 0i64;
+        for tick in ticks {
+            let key = (tick.trigger_tick, tick.priority, next_order, tick.pos);
+            self.queue.insert(key, tick.pos);
+            self.by_pos.insert(tick.pos, key);
+            next_order = next_order.wrapping_add(1);
+        }
+        self.next_order = next_order;
+    }
 }
 
 #[cfg(test)]
