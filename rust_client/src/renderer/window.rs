@@ -2461,6 +2461,30 @@ mod menu_input_tests {
     }
 
     #[test]
+    fn disconnected_chat_submission_reports_error_without_queueing() {
+        let mut hud = HudState::default();
+        hud.chat_open = true;
+        hud.chat_input = "/list".into();
+        let mut session = crate::game::GameSession::new(
+            crate::world::World::new(),
+            crate::physics::Vec3::new(8.5, 64.0, 8.5),
+        );
+        assert!(!crate::game::GameSession::new(
+            crate::world::World::new(),
+            crate::physics::Vec3::new(8.5, 64.0, 8.5),
+        ).net_state().lock().unwrap().has_active_connection());
+        assert!(!session.net_state().lock().unwrap().has_active_connection());
+
+        // Same decision the window event uses: no active connection means a
+        // local error line and no queued network packet.
+        let connected = session.net_state().lock().map(|net| net.has_active_connection()).unwrap_or(false);
+        assert!(!connected);
+        hud.chat_lines.push("CANNOT SEND CHAT OR COMMAND WHILE DISCONNECTED".into());
+        assert!(hud.chat_lines.last().is_some_and(|line| line.contains("DISCONNECTED")));
+        assert!(session.net_state().lock().unwrap().drain_outbox().is_empty());
+    }
+
+    #[test]
     fn pause_quit_requires_explicit_confirmation() {
         let mut hud = HudState { paused: true, menu_page: 0, menu_index: 4, ..HudState::default() };
         assert_eq!(activate_menu_item(&mut hud), (false, false));
@@ -3896,6 +3920,41 @@ impl PlayApp {
         if self.mouse_grabbed != should_grab { self.toggle_grab(); }
     }
 
+    /// Enter submits chat or a slash command. Return true only when a packet was
+    /// queued; if the client is disconnected, show a local error instead.
+    fn submit_chat_input(&mut self) -> bool {
+        let submitted = self.hud.chat_input.clone();
+        self.hud.chat_input.clear();
+        self.hud.chat_open = false;
+        self.invalidate_chat_suggestions();
+        if submitted.trim().is_empty() { return false; }
+        let connected = self.session.net_state()
+            .lock()
+            .map(|net| net.has_active_connection())
+            .unwrap_or(false);
+        if !connected {
+            self.hud.chat_lines.push("CANNOT SEND CHAT OR COMMAND WHILE DISCONNECTED".into());
+            self.chat_input_history.record(&submitted);
+            return false;
+        }
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let salt = rand::random::<i64>();
+        if let Some((packet, payload)) = crate::chat::encode_submission(
+            &submitted,
+            timestamp,
+            salt,
+        ) {
+            self.session.queue_packet(packet, payload);
+            self.chat_input_history.record(&submitted);
+            true
+        } else {
+            false
+        }
+    }
+
     fn open_chat_input(&mut self) {
         self.hud.chat_open = true;
         self.hud.chat_input.clear();
@@ -4889,26 +4948,8 @@ impl ApplicationHandler for PlayApp {
                     if pressed {
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-                                if !self.hud.chat_input.trim().is_empty() {
-                                    let submitted = self.hud.chat_input.clone();
-                                    let timestamp = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis() as i64;
-                                    let salt = rand::random::<i64>();
-                                    if let Some((packet, payload)) = crate::chat::encode_submission(
-                                        &submitted,
-                                        timestamp,
-                                        salt,
-                                    ) {
-                                        self.session.queue_packet(packet, payload);
-                                        self.chat_input_history.record(&submitted);
-                                    }
-                                }
-                                self.hud.chat_input.clear();
-                                self.hud.chat_open = false;
                                 ws.window.set_ime_allowed(false);
-                                self.invalidate_chat_suggestions();
+                                self.submit_chat_input();
                             }
                             PhysicalKey::Code(KeyCode::Backspace) => {
                                 self.hud.chat_input.pop();

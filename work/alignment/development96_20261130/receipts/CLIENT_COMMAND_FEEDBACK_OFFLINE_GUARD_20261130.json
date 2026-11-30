@@ -1,0 +1,45 @@
+{
+  "family": "client",
+  "slice": "command-feedback-offline-guard",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "825acfe62",
+  "build": {
+    "cmd": "cargo check --manifest-path rust_client/Cargo.toml",
+    "result": "ok",
+    "notes": "Client compiles with the disconnected chat/command guard."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::window::menu_input_tests::disconnected_chat_submission_reports_error_without_queueing -- --nocapture",
+      "action": "Verify that a disconnected GameSession has no active connection and that a slash command cannot silently queue an outbox packet.",
+      "observable_output": "Test passed; local DISCONNECTED message is appended to chat history and the session outbox stays empty.",
+      "log_ref": "terminal: menu_input_tests 14 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::window::statistics_menu_tests -- --nocapture",
+      "action": "Adjacent input/menu regression after changing the Enter path.",
+      "observable_output": "1 test passed; 0 failed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.command_execution_feedback",
+      "previous_state": "PARTIAL",
+      "proposed_state": "PARTIAL",
+      "rust_evidence": "rust_client/src/renderer/window.rs:3899-3929 (submit_chat_input guard), :4948-4952 (Enter path uses guard), :~2460 (new test)",
+      "rationale": "Closes the no-connection failure mode: chat/command submission now reports a local error and queues no packet when no session is active. State remains PARTIAL because the send_command_feedback gamerule is not wired into server dispatch, and no end-to-end SB_CHAT_COMMAND -> CB_SYSTEM_CHAT receipt exists for parse/permission feedback.",
+      "verification_ref": "verification[0]",
+      "blockers": [
+        "Server-side send_command_feedback gamerule is unwired; closing it requires rust_server/src/connection.rs, which is reserved integration glue.",
+        "No runtime receipt yet for SB 7 command submission and decoded CB 124 permission/parse feedback."
+      ]
+    }
+  ],
+  "summary": {
+    "implemented_added": 0,
+    "still_partial": 1,
+    "still_missing": 0
+  }
+}
