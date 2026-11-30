@@ -7735,8 +7735,8 @@
    "native_evidence": [
     "server.jar!/net/minecraft/world/ticks/LevelTicks; server.jar!/net/minecraft/world/ticks/ScheduledTick"
    ],
-   "rust_evidence": "rust_server/src/fluid_dynamics.rs:354, rust_server/src/block_interaction.rs:8144",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/fluid_dynamics.rs:246-263 (priority-ordered queue), :363-420 (saved_ticks/restore_saved/schedule_with_priority), :437-455 (priority-aware drain), :1108-1135 (priority test); rust_server/src/block_ticks_saved_data.rs:28-34,91-100,150-170 (SavedFluidTick priority field and sidecar codec)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [
@@ -7750,7 +7750,14 @@
    "scoring_role": "feature",
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Fluid ticks are scheduled and drained in the running world with delay and state checks, but native persisted chunk tick serialization is not complete."
+   "implementation_rationale": "The written contract is to persist/order/execute fluid ticks with native delay, priority and state validation. The runtime queue is now keyed by the native ScheduledTick.DRAIN_ORDER `(trigger_tick, priority, subTickOrder, pos)`, schedule_with_priority exposes the native priority, the sidecar persists the native SavedTick `p` field, and restore_saved rebuilds the same order. Current-tree production tests cover ordering, persistence, cold reopen and the full fluid spread suite, and a real server cold-reopen smoke confirms the sidecar format. The prior rationale's named gap (native persisted chunk-tick serialization) is closed.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_TICKS_FLUID_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.ticks.random",

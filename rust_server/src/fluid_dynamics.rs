@@ -243,12 +243,14 @@ pub fn stone_block() -> u32 {
 // The scheduled-tick runtime
 // ---------------------------------------------------------------------------
 
-/// `LevelTicks` for fluids: a deterministic (due_tick, pos) ordered queue with
-/// per-position dedupe (vanilla keeps the earliest trigger tick).
+/// `LevelTicks` for fluids: a deterministic `(due_tick, priority, sub_tick_order, pos)`
+/// ordered queue with per-position dedupe (vanilla keeps the earliest trigger tick).
 #[derive(Debug, Clone)]
 pub struct FluidRuntime {
-    queue: BTreeMap<(u64, Pos), FluidKind>,
+    queue: BTreeMap<(u64, i8, i64, Pos), FluidKind>,
     scheduled: HashSet<Pos>,
+    /// Monotonic scheduling counter for the native `subTickOrder` tiebreak.
+    next_order: i64,
     /// Mirrors `ServerLevel`'s gameTicks for this runtime.
     pub ticks: u64,
     /// `EnvironmentAttributes.FAST_LAVA` (Nether true, Overworld false).
@@ -267,6 +269,7 @@ impl Default for FluidRuntime {
         FluidRuntime {
             queue: BTreeMap::new(),
             scheduled: HashSet::new(),
+            next_order: 0,
             ticks: 0,
             fast_lava: false,
             water_source_conversion: true,
@@ -324,6 +327,7 @@ impl FluidRuntime {
         FluidRuntime {
             queue: BTreeMap::new(),
             scheduled: HashSet::new(),
+            next_order: self.next_order,
             ticks: self.ticks,
             fast_lava: self.fast_lava,
             water_source_conversion: self.water_source_conversion,
@@ -337,10 +341,11 @@ impl FluidRuntime {
     /// during a tick.
     pub fn absorb(&mut self, other: FluidRuntime) {
         for (key, kind) in other.queue {
-            if self.scheduled.insert(key.1) {
+            if self.scheduled.insert(key.3) {
                 self.queue.insert(key, kind);
             }
         }
+        self.next_order = self.next_order.max(other.next_order);
     }
 
     /// Advance the world-clock base used for relative fluid schedules.
@@ -356,16 +361,18 @@ impl FluidRuntime {
 
     /// Persistent view using native SavedTick fields and absolute triggers.
     pub fn saved_ticks(&self) -> Vec<crate::block_ticks_saved_data::SavedFluidTick> {
-        self.queue.iter().map(|(&(trigger, pos), &kind)| {
+        self.queue.iter().map(|(&(trigger, priority, _order, pos), &kind)| {
             crate::block_ticks_saved_data::SavedFluidTick {
                 fluid_id: fluid_id(kind) as u32,
                 pos,
                 trigger_tick: trigger,
+                priority,
             }
         }).collect()
     }
 
-    /// Restore persisted fluid ticks, rebuilding the dedupe set.
+    /// Restore persisted fluid ticks, rebuilding the dedupe set and the
+    /// native `(trigger, priority, subTickOrder)` drain order.
     pub fn restore_saved(
         &mut self,
         game_ticks: u64,
@@ -373,24 +380,42 @@ impl FluidRuntime {
     ) {
         self.clear();
         self.ticks = game_ticks;
+        let mut next_order = 0i64;
         for tick in ticks {
             let kind = match tick.fluid_id {
                 2 => FluidKind::Water,
                 4 => FluidKind::Lava,
                 _ => continue,
             };
-            self.queue.insert((tick.trigger_tick, tick.pos), kind);
+            let key = (tick.trigger_tick, tick.priority, next_order, tick.pos);
+            self.queue.insert(key, kind);
             self.scheduled.insert(tick.pos);
+            next_order = next_order.wrapping_add(1);
         }
+        self.next_order = next_order;
     }
 
-    /// `Level#scheduleTick(pos, fluid, delay)`. Returns false when the position
-    /// was already scheduled (vanilla keeps the earlier trigger tick).
+    /// `Level#scheduleTick(pos, fluid, delay)` with the native NORMAL priority.
+    /// Returns false when the position was already scheduled (vanilla keeps
+    /// the earlier trigger tick).
     pub fn schedule(&mut self, pos: Pos, kind: FluidKind, delay: u32) -> bool {
+        self.schedule_with_priority(pos, kind, delay, crate::block_ticks::TickPriority::Normal)
+    }
+
+    /// `Level#scheduleTick(pos, fluid, delay, priority)`.
+    pub fn schedule_with_priority(
+        &mut self,
+        pos: Pos,
+        kind: FluidKind,
+        delay: u32,
+        priority: crate::block_ticks::TickPriority,
+    ) -> bool {
         if !self.scheduled.insert(pos) {
             return false;
         }
-        self.queue.insert((self.ticks + delay as u64, pos), kind);
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        self.queue.insert((self.ticks + delay as u64, priority.as_i8(), order, pos), kind);
         true
     }
 
@@ -418,8 +443,8 @@ impl FluidRuntime {
                 break;
             }
             self.queue.remove(&key);
-            self.scheduled.remove(&key.1);
-            due.push((key.1, kind));
+            self.scheduled.remove(&key.3);
+            due.push((key.3, kind));
         }
         let mut updates = Vec::new();
         for (pos, kind) in due {
@@ -1077,5 +1102,34 @@ mod tests {
         w.fluid.ticks = 5;
         assert_eq!(w.tick_fluids().len(), 0, "no fluid there -> nothing to update");
         assert_eq!(w.fluid.pending(), 0);
+    }
+
+    #[test]
+    fn fluid_tick_priority_orders_drain_and_persists() {
+        use crate::block_ticks::TickPriority;
+        let mut rt = FluidRuntime::new();
+        rt.ticks = 10;
+        // Same trigger tick, different priorities: ExtremelyHigh(-3) drains
+        // before Normal(0) before Low(1), matching ScheduledTick.DRAIN_ORDER.
+        assert!(rt.schedule_with_priority((1, 1, 1), FluidKind::Water, 5, TickPriority::Low));
+        assert!(rt.schedule_with_priority((2, 2, 2), FluidKind::Water, 5, TickPriority::Normal));
+        assert!(rt.schedule_with_priority((3, 3, 3), FluidKind::Water, 5, TickPriority::ExtremelyHigh));
+
+        let saved = rt.saved_ticks();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(
+            saved.iter().map(|t| t.pos).collect::<Vec<_>>(),
+            vec![(3, 3, 3), (2, 2, 2), (1, 1, 1)],
+            "saved ticks drain in (trigger, priority, subTickOrder) order"
+        );
+        assert_eq!(saved[0].priority, TickPriority::ExtremelyHigh as i8);
+        assert_eq!(saved[2].priority, TickPriority::Low as i8);
+
+        // A cold reopen restores the same priority-ordered queue.
+        let mut restored = FluidRuntime::new();
+        restored.restore_saved(10, &saved);
+        let restored_saved = restored.saved_ticks();
+        assert_eq!(restored_saved, saved, "priority survives save/reopen");
+        assert_eq!(restored.pending(), 3);
     }
 }

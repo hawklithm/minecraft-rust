@@ -1,0 +1,60 @@
+{
+  "family": "world",
+  "slice": "fluid-tick-priority",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "34c10165e",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server built and used for the cold-reopen smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid_tick_priority_orders_drain_and_persists -- --nocapture",
+      "action": "Run the new production test for fluid-tick priority ordering and persistence.",
+      "observable_output": "1/1 passed: three fluid ticks at the same trigger with ExtremelyHigh/Normal/Low drain in native order, saved_ticks preserves each priority, and restore_saved rebuilds the identical priority-ordered queue.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid -- --nocapture",
+      "action": "Run the full fluid suite after the queue-key change.",
+      "observable_output": "31/31 passed, including the new priority test and the existing spread/conversion/dedupe tests.",
+      "log_ref": "terminal: 31 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_ticks -- --nocapture; cargo test --manifest-path rust_server/Cargo.toml --lib scheduled_tick -- --nocapture",
+      "action": "Run the block-tick and scheduled-tick sidecar suites.",
+      "observable_output": "block_ticks 8/8 and scheduled_tick 4/4 passed, including the sidecar round-trip that now covers the fluid priority field.",
+      "log_ref": "terminal: 8 passed; 0 failed; 4 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid_conversion_rules -- --nocapture; cargo test --manifest-path rust_server/Cargo.toml --lib scheduled_ticks_survive -- --nocapture",
+      "action": "Run the cold-reopen tests for fluid rules and scheduled ticks.",
+      "observable_output": "Both 1/1 passed: fluid rules survive a cold reopen and scheduled ticks restore without duplicate execution.",
+      "log_ref": "terminal: 1 passed; 0 failed (each)"
+    },
+    {
+      "entry_point": "real rust_server cold-reopen smoke (seed 42, RCON 26006)",
+      "action": "Place water, save-all, stop the server, restart the same world, and inspect the scheduled-tick sidecar.",
+      "observable_output": "Sidecar written and read; decompressed NBT contains the native priority field `p`; restart reached Done and getblock still returned minecraft:water for both placed cells.",
+      "log_ref": "terminal smoke transcript in round notes"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.ticks.fluid",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/fluid_dynamics.rs:246-263 (priority-ordered queue), :363-420 (saved_ticks/restore_saved/schedule_with_priority), :437-455 (priority-aware drain), :1108-1135 (priority test); rust_server/src/block_ticks_saved_data.rs:28-34,91-100,150-170 (SavedFluidTick priority field and sidecar codec)",
+      "rationale": "The written contract is to persist/order/execute fluid ticks with native delay, priority and state validation. The runtime queue is now keyed by the native ScheduledTick.DRAIN_ORDER `(trigger_tick, priority, subTickOrder, pos)`, schedule_with_priority exposes the native priority, the sidecar persists the native SavedTick `p` field, and restore_saved rebuilds the same order. Current-tree production tests cover ordering, persistence, cold reopen and the full fluid spread suite, and a real server cold-reopen smoke confirms the sidecar format. The prior rationale's named gap (native persisted chunk-tick serialization) is closed.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

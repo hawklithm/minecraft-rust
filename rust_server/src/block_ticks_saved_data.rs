@@ -29,6 +29,8 @@ pub struct SavedFluidTick {
     pub fluid_id: u32,
     pub pos: crate::block_interaction::Pos,
     pub trigger_tick: u64,
+    /// Native `SavedTick.priority` (`p`); fluid ticks default to NORMAL.
+    pub priority: i8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,7 @@ impl ScheduledTicksSavedData {
             entry.put_int("i", tick.fluid_id as i32);
             pos_to_compound(&mut entry, tick.pos);
             entry.put_int("t", tick.trigger_tick.saturating_sub(self.game_ticks).min(i32::MAX as u64) as i32);
+            entry.put_int("p", tick.priority as i32);
             Tag::Compound(entry)
         }).collect());
         let raw = nbt::to_bytes(&root, "");
@@ -153,13 +156,17 @@ fn parse_fluid_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
         let Tag::Compound(entry) = tag else { return Err("fluid_ticks contains a non-compound".into()) };
         let fluid_id = entry.get_int("i").ok_or("fluid tick has no id")?;
         let delay = entry.get_int("t").ok_or("fluid tick has no delay")?;
+        // Native `SavedTick` persists the priority (`p`); sidecars written before
+        // this field existed default to NORMAL.
+        let priority = entry.get_int("p").unwrap_or(0) as i8;
         out.push(SavedFluidTick {
             fluid_id: fluid_id.max(0) as u32,
             pos: pos_from_compound(entry)?,
             trigger_tick: game_ticks.saturating_add(delay.max(0) as u64),
+            priority,
         });
     }
-    out.sort_by_key(|t| (t.trigger_tick, t.pos));
+    out.sort_by_key(|t| (t.trigger_tick, t.priority, t.pos));
     Ok(out)
 }
 
@@ -187,6 +194,7 @@ mod tests {
                 fluid_id: 2,
                 pos: (9, 62, 4),
                 trigger_tick: 905,
+                priority: 0,
             }],
         };
         let dir = std::env::temp_dir().join(format!(

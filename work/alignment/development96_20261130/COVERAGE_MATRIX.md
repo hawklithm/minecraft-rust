@@ -227,7 +227,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.structures.templates | structures | world | PARTIAL | | | |
 | world.structures.type_algorithms | structures | world | MISSING | | | |
 | world.ticks.block | scheduledticks | world | PARTIAL | | | |
-| world.ticks.fluid | scheduledticks | world | PARTIAL | | | |
+| world.ticks.fluid | scheduledticks | world | IMPLEMENTED | native (trigger,priority,subTickOrder) queue + SavedTick `p` sidecar | fluid 31/31 + block_ticks 8/8 + scheduled_tick 4/4 + cold-reopen 1/1 each + real server smoke | chunk-section bucketing still approximated by a deterministic BTreeMap |
 | world.ticks.random | scheduledticks | world | PARTIAL | | | |
 | world.time.game | timeweather | world | IMPLEMENTED | | | |
 | world.time.native_clocks | timeweather | world | IMPLEMENTED | | | |

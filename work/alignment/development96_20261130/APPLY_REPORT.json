@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 79,
-  "partial": 108,
+  "implemented": 80,
+  "partial": 107,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 31.23
+  "percent": 31.62
  },
  "applied": [
   {
-   "feature_id": "server.projectiles",
+   "feature_id": "world.ticks.fluid",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_PROJECTILES_20261130.json"
+   "receipt": "WORLD_TICKS_FLUID_20261130.json"
   }
  ],
  "skipped": []
