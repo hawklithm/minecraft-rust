@@ -1098,6 +1098,15 @@ fn pick_block_for_session(
 /// Activate the currently selected pause-menu row. Returns true when the
 /// action resumes gameplay and therefore requires releasing the mouse grab.
 fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
+    if hud.pause_quit_confirm && hud.menu_page == 0 {
+        if hud.menu_index == 0 {
+            hud.pause_quit_confirm = false;
+            return (false, true);
+        }
+        hud.pause_quit_confirm = false;
+        hud.menu_index = 4;
+        return (false, false);
+    }
     if hud.menu_page == 7 {
         if let Some(name) = hud.screen_manager.text_value(0) { hud.create_world_settings.name = name.to_owned(); }
         if let Some(seed) = hud.screen_manager.text_value(1) { hud.create_world_settings.seed = seed.to_owned(); }
@@ -1151,7 +1160,11 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.screen_manager.push(crate::renderer::screens::ScreenId::Statistics);
             (false, false)
         }
-        (0, 4) => (false, true),
+        (0, 4) => {
+            hud.pause_quit_confirm = true;
+            hud.menu_index = 0;
+            (false, false)
+        }
         (4, 0..=2) => {
             hud.statistics.select_tab(hud.menu_index);
             (false, false)
@@ -1359,7 +1372,9 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
 }
 
 fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::renderer::screens::Widget> {
-    if hud.menu_page == 4 {
+    if hud.pause_quit_confirm && hud.menu_page == 0 {
+        crate::renderer::screens::quit_confirm_widgets(width, height)
+    } else if hud.menu_page == 4 {
         crate::renderer::screens::statistics_widgets(width, height, hud.statistics.tab, hud.statistics.loading)
     } else if hud.menu_page == 2 {
         crate::renderer::screens::server_list_widgets_scrolled(width, height, hud.servers.servers.len(), hud.server_scroll)
@@ -1407,6 +1422,15 @@ mod statistics_menu_tests {
         hud.menu_index = 3; activate_menu_item(&mut hud);
         assert_eq!(hud.menu_page, 0);
         hud.menu_index = 4;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert!(hud.pause_quit_confirm);
+        hud.menu_index = 1;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert!(!hud.pause_quit_confirm);
+        assert_eq!(hud.menu_index, 4);
+        hud.menu_index = 4;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        hud.menu_index = 0;
         assert_eq!(activate_menu_item(&mut hud), (false, true));
     }
 }
@@ -2434,6 +2458,29 @@ mod menu_input_tests {
         hud.menu_index = 0;
         assert_eq!(activate_menu_item(&mut hud), (true, false));
         assert!(!hud.paused);
+    }
+
+    #[test]
+    fn pause_quit_requires_explicit_confirmation() {
+        let mut hud = HudState { paused: true, menu_page: 0, menu_index: 4, ..HudState::default() };
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert!(hud.pause_quit_confirm);
+        assert_eq!(hud.menu_index, 0);
+        let widgets = super::widgets_for_menu(1024, 768, &hud);
+        assert_eq!(widgets.len(), 2);
+        assert_eq!(widgets[0].id, 0);
+        assert_eq!(widgets[1].id, 1);
+
+        hud.menu_index = 1;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        assert!(!hud.pause_quit_confirm);
+        assert_eq!(hud.menu_index, 4);
+
+        hud.menu_index = 4;
+        assert_eq!(activate_menu_item(&mut hud), (false, false));
+        hud.menu_index = 0;
+        assert_eq!(activate_menu_item(&mut hud), (false, true));
+        assert!(!hud.pause_quit_confirm);
     }
 
     #[test]
@@ -5019,6 +5066,9 @@ impl ApplicationHandler for PlayApp {
                                     self.hud.screen_manager.pop();
                                 } else if self.hud.menu_page == 5 {
                                     self.pending_window_close = true;
+                                } else if self.hud.pause_quit_confirm && self.hud.menu_page == 0 {
+                                    self.hud.pause_quit_confirm = false;
+                                    self.hud.menu_index = 4;
                                 } else if self.hud.menu_page != 0 {
                                     let was_server_list = self.hud.menu_page == 2;
                                     if was_server_list {

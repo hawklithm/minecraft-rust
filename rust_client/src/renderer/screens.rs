@@ -75,6 +75,13 @@ pub fn title_menu_widgets(width: u32, height: u32) -> Vec<Widget> {
     (0..4).map(|id| Widget::button(id, Rect { x, y: y + id as f32 * 34.0, width: 316.0, height: 28.0 })).collect()
 }
 
+pub fn quit_confirm_widgets(width: u32, height: u32) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let x = cx - 158.0;
+    let y = height as f32 / 2.0 - 76.0;
+    (0..2).map(|id| Widget::button(id, Rect { x, y: y + id as f32 * 34.0, width: 316.0, height: 28.0 })).collect()
+}
+
 pub fn pause_menu_widgets_scrolled(width: u32, height: u32, page: u8, options: &ClientOptions, controls_page: usize) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let row_x = cx - 158.0;

@@ -1,0 +1,20 @@
+{
+ "summary": {
+  "entries": 253,
+  "implemented": 59,
+  "partial": 128,
+  "missing": 66,
+  "applied": 1,
+  "skipped": 0,
+  "percent": 23.32
+ },
+ "applied": [
+  {
+   "feature_id": "client.in_game_pause_menu",
+   "from": "PARTIAL",
+   "to": "IMPLEMENTED",
+   "receipt": "CLIENT_PAUSE_QUIT_CONFIRM_20261130.json"
+  }
+ ],
+ "skipped": []
+}

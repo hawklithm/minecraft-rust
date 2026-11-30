@@ -43,7 +43,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.held_item_and_action_feedback | hud_debug | client | PARTIAL | | | |
 | client.horse_and_mount_inventory | containers_inventory | client | PARTIAL | | | |
 | client.in_game_dialog_screens | progression_services | client | MISSING | | | |
-| client.in_game_pause_menu | session_chat | client | PARTIAL | | | |
+| client.in_game_pause_menu | session_chat | client | IMPLEMENTED | in-game Esc menu → QUIT GAME → QUIT GAME/CANCEL confirmation | cargo tests: pause_quit_requires_explicit_confirmation + hud/window/menu regressions; release mc_client window smoke | none; title QUIT is intentionally unchanged |
 | client.input_method_composition | input_accessibility | client | PARTIAL | | | |
 | client.integrated_singleplayer_lifecycle | startup_title | client | IMPLEMENTED | | | |
 | client.key_bindings | input_accessibility | client | IMPLEMENTED | | | |

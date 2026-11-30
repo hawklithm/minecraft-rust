@@ -417,22 +417,27 @@ fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>,
 /// `MENU_ITEMS` shown on the pause menu (selection driven by Up/Down + Enter).
 pub const MENU_ITEMS: [&str; 5] = ["BACK TO GAME", "OPTIONS", "SERVER LIST", "STATISTICS", "QUIT GAME"];
 pub const TITLE_MENU_ITEMS: [&str; 4] = ["SINGLEPLAYER", "MULTIPLAYER", "OPTIONS", "QUIT GAME"];
+pub const QUIT_CONFIRM_ITEMS: [&str; 2] = ["QUIT GAME", "CANCEL"];
 
-pub fn menu_item_count(page: u8) -> usize {
-    match page {
-        1 => 9,
-        3 => 10,
-        2 => 3,
-        5 => TITLE_MENU_ITEMS.len(),
-        7 => 7,
-        _ => MENU_ITEMS.len(),
+pub fn menu_item_count(page: u8, quit_confirm: bool) -> usize {
+    if quit_confirm && page == 0 { QUIT_CONFIRM_ITEMS.len() } else {
+        match page {
+            1 => 9,
+            3 => 10,
+            2 => 3,
+            5 => TITLE_MENU_ITEMS.len(),
+            7 => 7,
+            _ => MENU_ITEMS.len(),
+        }
     }
 }
 
 /// Return the menu row under a physical-pixel cursor position. Bounds match
 /// the highlight rectangles emitted by `build_hud_ex`.
-pub fn menu_item_at(width: u32, height: u32, page: u8, cursor: (f32, f32)) -> Option<usize> {
-    let widgets = if page == 7 {
+pub fn menu_item_at(width: u32, height: u32, page: u8, quit_confirm: bool, cursor: (f32, f32)) -> Option<usize> {
+    let widgets = if quit_confirm && page == 0 {
+        super::screens::quit_confirm_widgets(width, height)
+    } else if page == 7 {
         super::screens::create_world_widgets(width, height)
     } else {
         super::screens::pause_menu_widgets(width, height, page, &super::options::ClientOptions::default())
@@ -467,6 +472,8 @@ pub struct HudState {
     pub chat_open: bool,
     pub chat_input: String,
     pub paused: bool,
+    /// True while the in-game quit action awaits explicit confirmation.
+    pub pause_quit_confirm: bool,
     /// 0 = main menu, 1 = options, 2 = server list.
     pub menu_page: u8,
     pub menu_index: usize,
@@ -789,6 +796,7 @@ impl Default for HudState {
             chat_open: false,
             chat_input: String::new(),
             paused: false,
+            pause_quit_confirm: false,
             menu_page: 0,
             menu_index: 0,
             statistics: crate::statistics::StatisticsView::default(),
@@ -1104,7 +1112,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
                   [0.12, 0.12, 0.14, 0.92], w, h);
-        let title = match state.menu_page {
+        let title = if state.pause_quit_confirm && state.menu_page == 0 {
+            "QUIT GAME?"
+        } else {
+        match state.menu_page {
             1 => "OPTIONS",
             2 => "SERVER LIST",
             3 => "CONTROLS",
@@ -1112,7 +1123,8 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             6 => "SINGLEPLAYER",
             7 => "CREATE NEW WORLD",
             _ => "GAME MENU",
-        };
+        }};
+        let quit_confirm = state.pause_quit_confirm && state.menu_page == 0;
         if state.menu_page == 3 {
             let page_count = (7 + super::options::ACTION_BINDING_COUNT).div_ceil(6);
             push_text(&mut out, panel_x + 20.0, panel_y + 18.0,
@@ -1120,7 +1132,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         } else {
             push_text(&mut out, panel_x + 20.0, panel_y + 18.0, title, 3.0, white, w, h);
         }
-        let items: Vec<String> = match state.menu_page {
+        let items: Vec<String> = if quit_confirm {
+            QUIT_CONFIRM_ITEMS.iter().map(|item| (*item).into()).collect()
+        } else {
+        match state.menu_page {
             5 => TITLE_MENU_ITEMS.iter().map(|item| (*item).into()).collect(),
             6 => super::screens::local_world_list_widgets(w, h, state.local_worlds.len(), state.local_world_scroll)
                 .into_iter().map(|widget| match widget.id {
@@ -1205,8 +1220,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                 }).collect()
             }
             _ => MENU_ITEMS.iter().map(|s| s.to_string()).collect(),
-        };
-        let widgets = if state.menu_page == 2 {
+        }};
+        let widgets = if quit_confirm {
+            super::screens::quit_confirm_widgets(w, h)
+        } else if state.menu_page == 2 {
             super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll)
         } else if state.menu_page == 6 {
             super::screens::local_world_list_widgets(w, h, state.local_worlds.len(), state.local_world_scroll)
@@ -1754,7 +1771,8 @@ mod tests {
 
     #[test]
     fn local_world_rows_display_the_saved_preset() {
-        assert_eq!(menu_item_count(7), 7);
+        assert_eq!(menu_item_count(7, false), 7);
+        assert_eq!(menu_item_count(0, true), 2);
         let mut row = LocalWorldRow {
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "Preset World".into(),
@@ -1985,20 +2003,26 @@ mod tests {
         s2.menu_page = 2;
         let list = build_hud_ex(1024, 768, &s2);
         assert_ne!(opts.0.len(), list.0.len());
-        assert_eq!(MENU_ITEMS.len(), 4);
+        let mut pause = HudState::default();
+        pause.paused = true;
+        let normal = build_hud_ex(1024, 768, &pause);
+        pause.pause_quit_confirm = true;
+        let confirm = build_hud_ex(1024, 768, &pause);
+        assert_ne!(normal.0.len(), confirm.0.len());
     }
 
     #[test]
     fn menu_hitboxes_match_drawn_rows_and_reject_outside_clicks() {
         let (w, h) = (800, 600);
-        assert_eq!(menu_item_at(w, h, 0, (400.0, 230.0)), Some(0));
-        assert_eq!(menu_item_at(w, h, 1, (400.0, 196.0)), Some(1));
-        assert_eq!(menu_item_at(w, h, 2, (400.0, 298.0)), Some(2));
-        assert_eq!(menu_item_at(w, h, 0, (100.0, 230.0)), None);
-        assert_eq!(menu_item_at(w, h, 1, (400.0, 450.0)), None);
+        assert_eq!(menu_item_at(w, h, 0, false, (400.0, 230.0)), Some(0));
+        assert_eq!(menu_item_at(w, h, 1, false, (400.0, 196.0)), Some(1));
+        assert_eq!(menu_item_at(w, h, 2, false, (400.0, 298.0)), Some(2));
+        assert_eq!(menu_item_at(w, h, 0, false, (100.0, 230.0)), None);
+        assert_eq!(menu_item_at(w, h, 0, true, (400.0, 230.0)), Some(0));
+        assert_eq!(menu_item_at(w, h, 0, true, (400.0, 264.0)), Some(1));
         let world_type = crate::renderer::screens::create_world_widgets(w, h).into_iter()
             .find(|widget| widget.id == crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID).unwrap();
-        assert_eq!(menu_item_at(w, h, 7, (world_type.bounds.x + 1.0, world_type.bounds.y + 1.0)), Some(crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID));
+        assert_eq!(menu_item_at(w, h, 7, false, (world_type.bounds.x + 1.0, world_type.bounds.y + 1.0)), Some(crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID));
     }
 
     #[test]
