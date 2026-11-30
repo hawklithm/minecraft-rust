@@ -1,0 +1,42 @@
+{
+  "family": "world",
+  "slice": "fluid-flow-evidence-refresh",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "03056d963",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests covering fluid runtime, flow, source formation, falling, replacement and scheduled ticks."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib fluid -- --nocapture",
+      "action": "Run the full current-tree fluid-related production test filter.",
+      "observable_output": "30/30 passed. Relevant checks include fluid_state_heights_and_levels, water_spreads_exactly_seven_blocks_on_flat_ground, falling_water_column_then_seven_wide_ring, two_adjacent_water_sources_make_a_new_source, removing_the_source_drains_the_whole_puddle, two_adjacent_lava_sources_do_not_make_a_source, lava_spreads_three_blocks_in_the_overworld, lava_spread_delay_quadruples_on_three_of_four_rolls, lava_poured_onto_water_makes_stone, water_above_lava_turns_the_lava_into_obsidian, flowing_lava_touching_water_turns_into_cobblestone, schedule_dedupes_to_the_earliest_tick and ocean_hole_refills_and_settles.",
+      "log_ref": "terminal: 30 passed; 0 failed"
+    },
+    {
+      "entry_point": "rust_server/src/fluid_dynamics.rs and rust_server/src/fluids.rs",
+      "action": "Confirm these tests exercise the production FluidRuntime scheduling/tick path and registry-derived delays/drop-off/slope distance rather than mocks.",
+      "observable_output": "FluidRuntime::schedule/tick/tick_cell drives spread and replacement; flow parameters come from the pinned 26.3 FluidRegistry with water tick delay 5, lava 30/10 and dimension-dependent slope distances.",
+      "log_ref": "source inspection"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.fluid.flow",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/fluid_dynamics.rs:285-395 (tick delays, scheduling and production tick), :397-495 (tick_cell/spread), : tests at 15 tests; rust_server/src/fluids.rs (registry-derived flow params)",
+      "rationale": "The written contract is tick delays, flow directions, levels, falling, source formation and replacement. Current-tree production tests cover each of those mechanics in the live FluidRuntime path: 30/30 fluid-related tests pass, including exact water spread distance, falling ring, source formation/drain, lava delay/spread and lava-water replacement. Broader per-block fluid state, container occupancy and native tick-NBT parity are separate ledger entries and are not claimed here.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

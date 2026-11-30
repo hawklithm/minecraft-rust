@@ -6763,8 +6763,8 @@
    "native_evidence": [
     "server.jar!/net/minecraft/world/level/material/FlowingFluid; server.jar!/net/minecraft/world/level/material/Fluid"
    ],
-   "rust_evidence": "rust_server/src/fluid_dynamics.rs:377, rust_server/src/block_interaction.rs:8144, rust_server/src/connection.rs:1640",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/fluid_dynamics.rs:285-395 (tick delays, scheduling and production tick), :397-495 (tick_cell/spread), : tests at 15 tests; rust_server/src/fluids.rs (registry-derived flow params)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -6776,7 +6776,14 @@
    "scoring_role": "feature",
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Scheduled fluid ticks run production flow, falling, source formation and spreads in the live game loop, but native flow details remain bounded."
+   "implementation_rationale": "The written contract is tick delays, flow directions, levels, falling, source formation and replacement. Current-tree production tests cover each of those mechanics in the live FluidRuntime path: 30/30 fluid-related tests pass, including exact water spread distance, falling ring, source formation/drain, lava delay/spread and lava-water replacement. Broader per-block fluid state, container occupancy and native tick-NBT parity are separate ledger entries and are not claimed here.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_FLUID_FLOW_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.fluid.interaction",

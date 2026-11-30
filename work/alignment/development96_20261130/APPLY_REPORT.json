@@ -1,25 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 67,
-  "partial": 120,
+  "implemented": 68,
+  "partial": 119,
   "missing": 66,
-  "applied": 2,
+  "applied": 1,
   "skipped": 0,
-  "percent": 26.48
+  "percent": 26.88
  },
  "applied": [
   {
-   "feature_id": "world.heightmap.block_tags",
+   "feature_id": "world.fluid.flow",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "WORLD_HEIGHTMAP_BLOCK_TAGS_20261130.json"
-  },
-  {
-   "feature_id": "world.world.heightmap_packing",
-   "from": "PARTIAL",
-   "to": "IMPLEMENTED",
-   "receipt": "WORLD_HEIGHTMAP_PACKING_20261130.json"
+   "receipt": "WORLD_FLUID_FLOW_20261130.json"
   }
  ],
  "skipped": []

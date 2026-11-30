@@ -198,7 +198,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.blocks.state_palette | blocks | world | PARTIAL | | | |
 | world.blocks.vibration | blocks | world | MISSING | | | |
 | world.border.runtime | gamerules | world | IMPLEMENTED | | | |
-| world.fluid.flow | fluid | world | PARTIAL | | | |
+| world.fluid.flow | fluid | world | IMPLEMENTED | production FluidRuntime schedule/tick/spread | fluid test filter 30/30 incl. exact water/lava spread, falling, source formation and replacement | per-block fluid state, containers and tick-NBT parity are separate entries |
 | world.fluid.interaction | fluid | world | PARTIAL | | | |
 | world.fluid.state | fluid | world | PARTIAL | | | |
 | world.gamerules.registry | gamerules | world | PARTIAL | | | |
