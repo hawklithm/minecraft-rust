@@ -1113,6 +1113,16 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
         if let Some(seed) = hud.screen_manager.text_value(1) { hud.create_world_settings.seed = seed.to_owned(); }
     }
     match (hud.menu_page, hud.menu_index) {
+        (8, 0) => {
+            // Death-screen RESPAWN: the controller sends PERFORM_RESPAWN.
+            hud.respawn_request = true;
+            (false, false)
+        }
+        (8, 1) => {
+            // Death-screen TITLE: the controller disconnects to the title screen.
+            hud.title_request = true;
+            (false, false)
+        }
         (5, 0) => {
             hud.menu_page = 6;
             hud.menu_index = 0;
@@ -1420,6 +1430,8 @@ fn adjust_option(hud: &mut HudState, steps: i32) {
 fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::renderer::screens::Widget> {
     if hud.pause_quit_confirm && hud.menu_page == 0 {
         crate::renderer::screens::quit_confirm_widgets(width, height)
+    } else if hud.menu_page == 8 {
+        crate::renderer::screens::death_widgets(width, height)
     } else if hud.menu_page == 4 {
         crate::renderer::screens::statistics_widgets(width, height, hud.statistics.tab, hud.statistics.loading)
     } else if hud.menu_page == 2 {
@@ -2489,7 +2501,7 @@ mod chat_pointer_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_mouse_motion, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, AttackEdge};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_mouse_motion, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, widgets_for_menu, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::renderer::options::ClientOptions;
     use crate::game::{GameSession, InputState};
@@ -2677,6 +2689,19 @@ mod menu_input_tests {
         activate_menu_item(&mut hud);
         assert_eq!(hud.menu_page, 5);
         assert_eq!(hud.world_delete_confirmation, None);
+    }
+
+    #[test]
+    fn death_screen_respawn_and_title_actions_queue_requests() {
+        let mut hud = HudState { paused: true, menu_page: 8, menu_index: 0, ..HudState::default() };
+        assert!(widgets_for_menu(1024, 768, &hud).iter().any(|w| w.id == 0));
+        assert!(widgets_for_menu(1024, 768, &hud).iter().any(|w| w.id == 1));
+        activate_menu_item(&mut hud);
+        assert!(hud.respawn_request, "RESPAWN queues the respawn request");
+        assert!(!hud.title_request);
+        hud.menu_index = 1;
+        activate_menu_item(&mut hud);
+        assert!(hud.title_request, "TITLE queues the title request");
     }
 
     #[test]
@@ -3210,6 +3235,36 @@ impl PlayApp {
         self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Servers);
         refresh_all_server_pings(&mut self.hud, &self.server_ping_worker);
         self.set_application_state(crate::renderer::session_state::ApplicationState::ServerList);
+    }
+
+    /// Disconnect the current session and return to the title screen. Used by
+    /// the death-screen TITLE action.
+    fn disconnect_to_title(&mut self) {
+        if self.integrated_server.is_some() {
+            self.begin_local_server_shutdown("DISCONNECTED".into(), false);
+            return;
+        }
+        if !self.set_application_state(crate::renderer::session_state::ApplicationState::Disconnecting) { return; }
+        if self.mouse_grabbed { self.toggle_grab(); }
+        self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
+        self.hud.paused = true; self.hud.menu_page = 5; self.hud.menu_index = 1;
+        self.hud.dead = false; self.hud.death_message.clear();
+        self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+        self.set_application_state(crate::renderer::session_state::ApplicationState::Title);
+    }
+
+    /// Apply the death-screen choices: RESPAWN sends the native respawn request,
+    /// TITLE disconnects to the title screen.
+    fn process_death_requests(&mut self) {
+        if self.hud.respawn_request {
+            self.hud.respawn_request = false;
+            // SB 12 `client_command` with `PERFORM_RESPAWN` (0).
+            self.session.queue_packet(crate::packet_ids::SB_CLIENT_COMMAND, vec![0]);
+        }
+        if self.hud.title_request {
+            self.hud.title_request = false;
+            self.disconnect_to_title();
+        }
     }
 
     fn poll_net_terminal(&mut self) {
@@ -5610,6 +5665,7 @@ impl ApplicationHandler for PlayApp {
         self.poll_connection_result();
         self.poll_net_terminal();
         self.process_local_world_ui_requests();
+        self.process_death_requests();
         self.progress_local_server_shutdown();
         self.poll_integrated_server(elwt);
         self.sync_inventory_hud();
@@ -5799,6 +5855,26 @@ impl ApplicationHandler for PlayApp {
         self.hud.selected_slot = self.session.selected_slot;
         self.hud.show_survival_stats = self.session.shows_survival_hud();
         self.hud.animation_tick = self.session.ticks;
+        // Death screen: mirror the authoritative death state and route the
+        // menu to the death page while dead; return to the game menu on respawn.
+        {
+            let net_state = self.session.net_state();
+            if let Ok(net) = net_state.lock() {
+                self.hud.dead = net.is_dead();
+                if net.is_dead() {
+                    self.hud.death_message = net.death_message().to_owned();
+                }
+            }
+            if self.hud.dead {
+                self.hud.paused = true;
+                self.hud.menu_page = 8;
+                self.hud.menu_index = 0;
+            } else if self.hud.menu_page == 8 {
+                self.hud.paused = false;
+                self.hud.menu_page = 0;
+                self.hud.menu_index = 0;
+            }
+        }
         // F3 text is refreshed at 20-frame intervals, not every frame: the
         // HUD geometry upload destroys/recreates its VBO+IBO, so rebuilding
         // on every frame would free a buffer the GPU may still be reading

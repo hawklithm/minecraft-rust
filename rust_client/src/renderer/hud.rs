@@ -530,6 +530,14 @@ pub struct HudState {
     pub use_cooldown_ticks: u32,
     /// Name of the active server cooldown group, for feedback text.
     pub use_cooldown_group: String,
+    /// True while the local player is dead and the death screen is shown.
+    pub dead: bool,
+    /// Death context text shown on the death screen.
+    pub death_message: String,
+    /// Death-screen RESPAWN was chosen; the controller sends the respawn request.
+    pub respawn_request: bool,
+    /// Death-screen TITLE was chosen; the controller disconnects to the title.
+    pub title_request: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,6 +858,10 @@ impl Default for HudState {
             attack_cooldown_ticks: 0,
             use_cooldown_ticks: 0,
             use_cooldown_group: String::new(),
+            dead: false,
+            death_message: String::new(),
+            respawn_request: false,
+            title_request: false,
         }
     }
 }
@@ -1046,6 +1058,27 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     let cx = w as f32 / 2.0;
     let bar_w = 9.0 * SLOT_PX + 8.0 * SLOT_GAP_PX;
 
+    // Death screen: a darkened full-screen overlay with the death context and
+    // the permitted RESPAWN / TITLE actions.
+    if state.dead {
+        push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.72], w, h);
+        let panel_w = 340.0;
+        let panel_x = cx - panel_w / 2.0;
+        let panel_y = h as f32 / 2.0 - 110.0;
+        push_quad(&mut out, panel_x, panel_y, panel_x + panel_w, panel_y + 220.0,
+                  [0.10, 0.10, 0.12, 0.95], w, h);
+        push_text(&mut out, panel_x + 20.0, panel_y + 24.0, "YOU DIED", 3.0, white, w, h);
+        let message = if state.death_message.is_empty() { "YOU DIED".to_owned() } else { state.death_message.clone() };
+        push_text(&mut out, panel_x + 20.0, panel_y + 70.0, &message, 2.0, white, w, h);
+        // RESPAWN (0) and TITLE (1) buttons, matching the death widget ids.
+        for (index, label) in [(0usize, "RESPAWN"), (1usize, "TITLE")] {
+            let bx = panel_x + 30.0 + index as f32 * 140.0;
+            let by = panel_y + 150.0;
+            push_quad(&mut out, bx, by, bx + 120.0, by + 34.0, [0.35, 0.35, 0.40, 1.0], w, h);
+            push_text(&mut out, bx + 14.0, by + 10.0, label, 2.0, white, w, h);
+        }
+    }
+
     if state.show_survival_stats {
         // Health / hunger bars above the hotbar (vanilla order: left/right).
         let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
@@ -1148,8 +1181,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         push_text(&mut out, cancel.0 + 6.0, cancel.1 + 3.0, "CANCEL", 1.5, white, w, h);
     }
 
-    // Pause menu + options / server list pages.
-    if state.paused {
+    // Pause menu + options / server list pages. The death screen replaces the
+    // pause menu while the local player is dead.
+    if state.paused && !state.dead {
         push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.62], w, h);
         let wide_panel = matches!(state.menu_page, 2 | 6);
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
@@ -2067,6 +2101,22 @@ mod tests {
         let both = build_hud_ex(1024, 768, &s);
         assert!(both.0.len() > attack.0.len(), "use cooldown bar must draw");
         assert_eq!(both.1.len(), both.0.len() / 4 * 6);
+    }
+
+    #[test]
+    fn death_screen_adds_overlay_geometry_and_suppresses_the_pause_menu() {
+        let alive = build_hud_ex(1024, 768, &HudState::default());
+        let mut s = HudState::default();
+        s.dead = true;
+        s.death_message = "Steve was slain".into();
+        let dead = build_hud_ex(1024, 768, &s);
+        assert!(dead.0.len() > alive.0.len(), "the death overlay must draw");
+        assert_eq!(dead.1.len(), dead.0.len() / 4 * 6);
+        // The death screen replaces the pause menu, so a paused+dead state draws
+        // the overlay rather than the pause panel.
+        s.paused = true;
+        let dead_paused = build_hud_ex(1024, 768, &s);
+        assert_eq!(dead_paused.0.len(), dead.0.len(), "dead state suppresses the pause menu");
     }
 
     #[test]

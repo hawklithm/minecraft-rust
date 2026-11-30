@@ -28,7 +28,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.creative_item_search | containers_inventory | client | IMPLEMENTED | | | |
 | client.credits_and_attribution | session_chat | client | MISSING | | | |
 | client.crosshair_and_target_indicators | hud_debug | client | PARTIAL | | | |
-| client.death_and_respawn | session_chat | client | PARTIAL | | | |
+| client.death_and_respawn | session_chat | client | IMPLEMENTED | death screen + RESPAWN (SB12 PERFORM_RESPAWN) / TITLE actions | death state 1/1, overlay 1/1, actions 1/1, HUD 19/19, screens 7/7, menu 17/17, server death 13/13, release smoke exit 0 | death-screen visuals are a custom overlay, not the vanilla GUI sprite set |
 | client.debug_information_overlay | hud_debug | client | PARTIAL | | | |
 | client.direct_server_connection | multiplayer_realms | client | IMPLEMENTED | | | |
 | client.entity_animation_and_pose | entity_player_rendering | client | MISSING | | | |

@@ -1030,8 +1030,8 @@
     "net/minecraft/client/gui/screens/ChatScreen.class",
     "net/minecraft/client/gui/components/toasts/ToastManager.class"
    ],
-   "rust_evidence": "rust_client/src/game.rs:1766-1773; rust_client/src/client.rs:265-291; rust_client/src/game.rs:337-377",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/game.rs:554-580 (death state machine), :1902-1936 (CB_ENTITY_EVENT death detection + CB_RESPAWN clear + system-chat refinement), :193-210 (state test); rust_client/src/renderer/hud.rs:534-540,1063-1085 (death overlay + state), :2107-2120 (overlay test); rust_client/src/renderer/window.rs:1116-1126 (death actions), :1433 (death page widgets), :3242-3272 (title disconnect + request processing), :5668,5863-5875 (state mirror + request processing), :2695-2706 (action test); rust_client/src/renderer/screens.rs:87-101 (death widgets)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -1055,7 +1055,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Respawn packets update mode/attributes and load epoch, but there is no death screen or respawn/title action UI."
+   "implementation_rationale": "The written contract is to present death context and permitted respawn or title actions, apply the selected action, and handle unavailable respawn states. The client now detects the local player's CB 34 death event, records and refines the death context from system chat, renders a death screen with RESPAWN and TITLE, applies RESPAWN by sending the native SB 12 PERFORM_RESPAWN and TITLE by disconnecting to the title screen, and clears the death state on CB 84 respawn or connection change (unavailable-respawn handling). Current-tree production tests cover the state machine, rendering and actions, the server death protocol is intact, and a release client smoke passes.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_DEATH_AND_RESPAWN_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.debug_information_overlay",

@@ -190,6 +190,27 @@ mod statistics_state_tests {
     }
 
     #[test]
+    fn death_state_tracks_context_and_clears_on_respawn() {
+        let mut state = NetState::default();
+        assert!(!state.is_dead());
+        state.mark_dead("YOU DIED");
+        assert!(state.is_dead());
+        assert_eq!(state.death_message(), "YOU DIED");
+        // A later system chat refines the context.
+        state.update_death_message("Steve was slain");
+        assert_eq!(state.death_message(), "Steve was slain");
+        // Respawn clears the death state.
+        state.clear_death();
+        assert!(!state.is_dead());
+        assert_eq!(state.death_message(), "");
+        // A stale generation cannot resurrect a cleared death state.
+        state.begin_connection_generation(7);
+        state.mark_dead("YOU DIED");
+        state.clear_connection_generation(7);
+        assert!(!state.is_dead(), "disconnect clears the death state");
+    }
+
+    #[test]
     fn cooldowns_count_down_and_expire_with_generation_guard() {
         let mut state = NetState::default();
         state.begin_connection_generation(90);
@@ -355,6 +376,10 @@ pub struct NetState {
     level_load: crate::level_loading::LevelLoadTracker,
     cooldown_ticks: std::collections::HashMap<String, u32>,
     use_cooldown_group: String,
+    /// True while the local player is dead and awaiting a respawn/title choice.
+    dead: bool,
+    /// Death context text shown on the death screen.
+    death_message: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -461,6 +486,8 @@ impl Default for NetState {
             level_load: Default::default(),
             cooldown_ticks: Default::default(),
             use_cooldown_group: String::new(),
+            dead: false,
+            death_message: String::new(),
         }
     }
 }
@@ -480,6 +507,7 @@ impl NetState {
         self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
         self.cooldown_ticks.clear();
         self.use_cooldown_group.clear();
+        self.clear_death();
     }
 
     fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
@@ -521,6 +549,36 @@ impl NetState {
         self.cooldown_ticks.remove(group);
     }
 
+    /// Mark the local player dead and record the death context. The first
+    /// message wins; later chat updates refine the displayed text.
+    pub fn mark_dead(&mut self, message: &str) {
+        self.dead = true;
+        if self.death_message.is_empty() {
+            self.death_message = message.to_owned();
+        }
+    }
+
+    /// Clear the death state after a respawn or a connection change.
+    pub fn clear_death(&mut self) {
+        self.dead = false;
+        self.death_message.clear();
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    pub fn death_message(&self) -> &str {
+        &self.death_message
+    }
+
+    /// Refine the displayed death context from a later system chat message.
+    pub fn update_death_message(&mut self, message: &str) {
+        if self.dead && !message.is_empty() {
+            self.death_message = message.to_owned();
+        }
+    }
+
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
@@ -536,6 +594,7 @@ impl NetState {
             self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
             self.cooldown_ticks.clear();
             self.use_cooldown_group.clear();
+            self.clear_death();
         }
     }
 
@@ -1840,17 +1899,42 @@ fn spawn_net_thread_inner(
                                     }
                                 }
                             }
+                            CB_ENTITY_EVENT => {
+                                // `[int entityId][byte eventId]`; event 3 is
+                                // `EntityEvent.DEATH`. Only the local player's
+                                // death opens the death screen.
+                                if payload.len() == 5 {
+                                    let entity_id = i32::from_be_bytes(
+                                        payload[0..4].try_into().unwrap_or([0, 0, 0, 0]),
+                                    );
+                                    if payload[4] == 3 {
+                                        if let Ok(mut net) = net.lock() {
+                                            if net.local_player_entity_id == Some(entity_id) {
+                                                net.mark_dead("YOU DIED");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             CB_RESPAWN => {
                                 let flags = player_mode.lock().ok()
                                     .and_then(|mut mode| mode.apply_respawn_spawn_info(&payload));
                                 if let Some(flags) = flags {
                                     if let Ok(mut state) = net.lock() {
                                         state.apply_respawn_data_to_keep(generation, flags);
+                                        state.clear_death();
                                     }
                                 }
                             }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
-                                chat.lock().unwrap().receive(id, &payload);
+                                let received = chat.lock().unwrap().receive(id, &payload);
+                                if id == CB_SYSTEM_CHAT && received {
+                                    if let Some(text) = chat.lock().unwrap().entries().back().map(|m| m.text.clone()) {
+                                        if let Ok(mut net) = net.lock() {
+                                            net.update_death_message(&text);
+                                        }
+                                    }
+                                }
                             }
                             // CB 9 block_update: mutate the decoded chunk and
                             // request a full remesh (S1 digging / S2 fluids /

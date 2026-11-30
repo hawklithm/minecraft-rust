@@ -1,0 +1,66 @@
+{
+  "family": "client",
+  "slice": "death-screen-and-respawn-actions",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "2baa32727",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_client/Cargo.toml --bin mc_client",
+    "result": "ok",
+    "notes": "Release client built and used for the menu-entry smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib death_state_tracks_context_and_clears_on_respawn -- --nocapture",
+      "action": "Run the new production test for the client death state machine.",
+      "observable_output": "1/1 passed: mark_dead records the context, a later system chat refines it, clear_death resets it, and a connection change clears it.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib death_screen_adds_overlay_geometry_and_suppresses_the_pause_menu -- --nocapture",
+      "action": "Run the new HUD test for the death overlay.",
+      "observable_output": "1/1 passed: the death overlay adds geometry and suppresses the pause menu while dead.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib death_screen_respawn_and_title_actions_queue_requests -- --nocapture",
+      "action": "Run the new menu test for the death-screen actions.",
+      "observable_output": "1/1 passed: RESPAWN and TITLE queue their requests and the death widgets are present.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::hud::tests renderer::screens renderer::window::menu_input_tests -- --nocapture",
+      "action": "Regression-run the HUD, screens and menu suites after the death-screen changes.",
+      "observable_output": "HUD 19/19, screens 7/7, menu 17/17 passed.",
+      "log_ref": "terminal: 19/7/17 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib death -- --nocapture",
+      "action": "Confirm the server-side death protocol (CB 34 death event, SB 12 PERFORM_RESPAWN, CB 84 respawn) is intact.",
+      "observable_output": "13/13 passed, including the entity-event, system-chat, respawn and client-command codec tests.",
+      "log_ref": "terminal: 13 passed; 0 failed"
+    },
+    {
+      "entry_point": "mc_client.exe --title --frames 2 with MC_C4_HUD=menu MC_C4_DEBUG=1",
+      "action": "Run the real windowed client entry point.",
+      "observable_output": "Exit code 0; frames 1-3 presented at 1024x768 with hud 516 idx.",
+      "log_ref": "work/mc30_death_smoke.err (gitignored scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.death_and_respawn",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/game.rs:554-580 (death state machine), :1902-1936 (CB_ENTITY_EVENT death detection + CB_RESPAWN clear + system-chat refinement), :193-210 (state test); rust_client/src/renderer/hud.rs:534-540,1063-1085 (death overlay + state), :2107-2120 (overlay test); rust_client/src/renderer/window.rs:1116-1126 (death actions), :1433 (death page widgets), :3242-3272 (title disconnect + request processing), :5668,5863-5875 (state mirror + request processing), :2695-2706 (action test); rust_client/src/renderer/screens.rs:87-101 (death widgets)",
+      "rationale": "The written contract is to present death context and permitted respawn or title actions, apply the selected action, and handle unavailable respawn states. The client now detects the local player's CB 34 death event, records and refines the death context from system chat, renders a death screen with RESPAWN and TITLE, applies RESPAWN by sending the native SB 12 PERFORM_RESPAWN and TITLE by disconnecting to the title screen, and clears the death state on CB 84 respawn or connection change (unavailable-respawn handling). Current-tree production tests cover the state machine, rendering and actions, the server death protocol is intact, and a release client smoke passes.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

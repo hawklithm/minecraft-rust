@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 81,
-  "partial": 106,
+  "implemented": 82,
+  "partial": 105,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 32.02
+  "percent": 32.41
  },
  "applied": [
   {
-   "feature_id": "client.world_selection_and_management",
+   "feature_id": "client.death_and_respawn",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_WORLD_SELECTION_MANAGEMENT_20261130.json"
+   "receipt": "CLIENT_DEATH_AND_RESPAWN_20261130.json"
   }
  ],
  "skipped": []
