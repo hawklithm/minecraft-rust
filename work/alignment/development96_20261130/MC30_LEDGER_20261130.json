@@ -4602,8 +4602,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.item.enchantment"
    ],
-   "rust_evidence": "enchantments.rs:99 damage_bonus,:197 efficiency_level,:219 has_silk_touch; block_interaction.rs:4732 unbreaking; :2390 protection",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/enchantments.rs:29-45 (costs), :47-89 (registry constants), :101-243 (effect hooks), :245+ (unbreaking); rust_server/src/enchantments_data.rs (pinned native definitions)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -4616,7 +4616,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Enchantment levels, compatibility and effect hooks exist in combat/mining; no enchanting-table cost/interaction."
+   "implementation_rationale": "The written contract is levels, compatibility, costs and effect hooks. Current-tree production tests cover all four from the pinned 26.3 registry and real item-stack components (20/20). Enchanting-table menu interaction/offer generation is a separate MISSING entry (server.enchanting) and is not claimed here.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_ENCHANTMENTS_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.entity_lifecycle",

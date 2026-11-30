@@ -128,7 +128,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.durability | items_components | server | IMPLEMENTED | | | |
 | server.effects | player_survival | server | IMPLEMENTED | | | |
 | server.enchanting | menus | server | MISSING | | | |
-| server.enchantments | items_components | server | PARTIAL | | | |
+| server.enchantments | items_components | server | IMPLEMENTED | production registry/effect hooks in combat and mining | enchantments suite 20/20 (levels, conflicts, costs, effect hooks from real stacks) | enchanting-table interaction/offer generation is separate server.enchanting MISSING entry |
 | server.entity_lifecycle | entities_ai | server | IMPLEMENTED | | | |
 | server.entity_types | entities_ai | server | PARTIAL | | | |
 | server.environment_attributes | player_survival | server | PARTIAL | | | |

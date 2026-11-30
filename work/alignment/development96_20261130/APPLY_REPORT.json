@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 71,
-  "partial": 116,
+  "implemented": 72,
+  "partial": 115,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 28.06
+  "percent": 28.46
  },
  "applied": [
   {
-   "feature_id": "server.melee",
+   "feature_id": "server.enchantments",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_MELEE_KNOCKBACK_20261130.json"
+   "receipt": "SERVER_ENCHANTMENTS_20261130.json"
   }
  ],
  "skipped": []

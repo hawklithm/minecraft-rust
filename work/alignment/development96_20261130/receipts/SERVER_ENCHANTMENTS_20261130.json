@@ -1,0 +1,42 @@
+{
+  "family": "srv_items",
+  "slice": "enchantment-definitions-and-effect-hooks",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "89da48a5b",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib enchantments::tests -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests for levels, compatibility, costs and effect hooks."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib enchantments::tests -- --nocapture",
+      "action": "Run the full enchantment registry/effect test suite.",
+      "observable_output": "20/20 passed: registry size/bounds, native id constants, slot groups, conflict groups, constant/dynamic cost handling, curse flags, protection/thorns definitions, damage bonus, smite/bane target tags, protection reduction, unbreaking chance/reduction, efficiency, silk touch and fortune from real item stacks.",
+      "log_ref": "terminal: 20 passed; 0 failed"
+    },
+    {
+      "entry_point": "rust_server/src/enchantments.rs and rust_server/src/enchantments_data.rs",
+      "action": "Confirm the tests exercise the production registry/effect hooks rather than mocks.",
+      "observable_output": "EnchantmentCost::value_at_level decodes constant/dynamic definitions; damage_bonus, damage_protection, mining_efficiency, has_silk_touch, fortune_level and unbreaking_level read real ENCHANTMENTS components in combat/mining paths.",
+      "log_ref": "source inspection"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.enchantments",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/enchantments.rs:29-45 (costs), :47-89 (registry constants), :101-243 (effect hooks), :245+ (unbreaking); rust_server/src/enchantments_data.rs (pinned native definitions)",
+      "rationale": "The written contract is levels, compatibility, costs and effect hooks. Current-tree production tests cover all four from the pinned 26.3 registry and real item-stack components (20/20). Enchanting-table menu interaction/offer generation is a separate MISSING entry (server.enchanting) and is not claimed here.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}
