@@ -1,0 +1,48 @@
+{
+  "family": "srv_entities",
+  "slice": "damage-death-keep-inventory-evidence",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "128ee5c09",
+  "build": {
+    "cmd": "cargo check --manifest-path rust_server/Cargo.toml and cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server built and used for the socket/RCON keep-inventory smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib keep_inventory -- --nocapture",
+      "action": "Run the production record_death keep-inventory rule test.",
+      "observable_output": "1/1 passed: with keep_inventory=true, death records position, suppresses drops, preserves dirt and stone stacks; switching rule false restores normal drop behavior.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "targeted armor/effect/death tests",
+      "action": "Run exact production tests for armor reduction, enchanted armor/bypass tags, equipped armor, helmet durability, armor item damage, death position and empty-inventory death.",
+      "observable_output": "All eight exact tests passed individually (armor_and_resistance_reduce_the_hit; e333_enchantment_armor_reduces_damage_and_respects_bypass_tags; r044_equipped_armor_reduces_damage; e341_damages_helmet_sources_hurt_the_helmet_and_scale_damage; hurt_armor_damages_each_slot_and_breaks_at_max; keep_inventory rule; death position; empty-inventory death).",
+      "log_ref": "terminal: eight exact cargo test invocations each 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_keep_inventory.py 25915 (isolated local rust_server, RCON 25916, seed 42, survival)",
+      "action": "Login, give dirt, enable keep_inventory, kill the player via RCON kill, and inspect the live player inventory via RCON inv.",
+      "observable_output": "5/5 checks passed: item given and synced, rule enabled, death recorded, inventory after death still shows dirt x8.",
+      "log_ref": "terminal: === MC30 keep_inventory: 5/5 checks passed ===; work/test_keep_inventory.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.damage_death",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/damage.rs:234-370 (source/armor/resistance/knockback), rust_server/src/block_interaction.rs:4062-4102 (record_death with keep_inventory), :~18200 (keep-inventory test), rust_server/src/armor_data.rs (armor durability), rust_server/src/death.rs (death event/message/respawn codecs)",
+      "rationale": "The written contract is source, armor/effects, drops/keep-inventory and recovery. Current production tests cover damage source/armor/resistance/knockback, enchanted armor and armor durability, death position, empty-inventory death, normal drops and the new keep_inventory rule. A real socket/RCON probe proves a live player keeps dirt x8 through an RCON kill while keep_inventory=true. The prior 'armor is partial' wording is superseded for this contract by the exact armor tests listed above; broader armor variant coverage outside the contract is not claimed.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

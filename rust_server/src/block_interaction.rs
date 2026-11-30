@@ -4065,6 +4065,15 @@ impl BlockWorld {
             key,
             (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
         );
+        // `GameRules.KEEP_INVENTORY`: death still records the location and emits
+        // the death event, but the inventory is neither cleared nor dropped.
+        let keep_inventory = matches!(
+            self.game_rules.get("minecraft:keep_inventory"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true)))
+        );
+        if keep_inventory {
+            return Vec::new();
+        }
         let Some(inv) = self.inventories.get(&key) else {
             return Vec::new();
         };
@@ -18179,6 +18188,26 @@ mod e71_tests {
         let xs: Vec<f64> = w.dropped_items.values().map(|d| d.pos.0).collect();
         assert!(xs[0] != xs[1], "drops must be spread out: {xs:?}");
         assert!(w.inventories[&key].dirty, "clearing must queue a CB 19");
+    }
+
+    #[test]
+    fn keep_inventory_rule_preserves_inventory_and_suppresses_death_drops() {
+        let key = 44;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 5));
+        w.join_inventory(key).set_slot(9, Stack::of(item_id("stone"), 12));
+        w.set_player_pos(key, (8.5, 62.0, 8.5));
+        w.apply_game_rule("keep_inventory", Some("true")).unwrap();
+
+        let drops = w.record_death(key);
+        assert!(drops.is_empty(), "keep_inventory suppresses dropped items");
+        assert!(w.dropped_items.is_empty());
+        let inv = &w.inventories[&key];
+        assert!(inv.entries().iter().any(|(_, s)| s.item == Some(item_id("dirt")) && s.count == 5));
+        assert!(inv.entries().iter().any(|(_, s)| s.item == Some(item_id("stone")) && s.count == 12));
+        assert_eq!(w.death_position(key), Some((8, 62, 8)), "death location is still recorded");
+
+        w.apply_game_rule("keep_inventory", Some("false")).unwrap();
+        assert!(!w.record_death(key).is_empty(), "default mode still drops the inventory");
     }
 
     #[test]

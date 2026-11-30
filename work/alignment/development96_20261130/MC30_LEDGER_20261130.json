@@ -4300,8 +4300,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.entity.LivingEntity"
    ],
-   "rust_evidence": "damage.rs:234 apply (armor/resist/knockback); block_interaction.rs:3769 record_death; :4507 respawn_player",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/damage.rs:234-370 (source/armor/resistance/knockback), rust_server/src/block_interaction.rs:4062-4102 (record_death with keep_inventory), :~18200 (keep-inventory test), rust_server/src/armor_data.rs (armor durability), rust_server/src/death.rs (death event/message/respawn codecs)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -4314,7 +4314,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Damage sources, armor/effects, drops and recovery exist; no keep-inventory death rule and armor is partial."
+   "implementation_rationale": "The written contract is source, armor/effects, drops/keep-inventory and recovery. Current production tests cover damage source/armor/resistance/knockback, enchanted armor and armor durability, death position, empty-inventory death, normal drops and the new keep_inventory rule. A real socket/RCON probe proves a live player keeps dirt x8 through an RCON kill while keep_inventory=true. The prior 'armor is partial' wording is superseded for this contract by the exact armor tests listed above; broader armor variant coverage outside the contract is not claimed.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_DAMAGE_DEATH_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.data_upgrade_recovery",

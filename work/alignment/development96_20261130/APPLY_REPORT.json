@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 64,
-  "partial": 123,
+  "implemented": 65,
+  "partial": 122,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 25.3
+  "percent": 25.69
  },
  "applied": [
   {
-   "feature_id": "server.scheduled_ticks",
+   "feature_id": "server.damage_death",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_SCHEDULED_TICKS_20261130.json"
+   "receipt": "SERVER_DAMAGE_DEATH_20261130.json"
   }
  ],
  "skipped": []

@@ -118,7 +118,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.crafter | menus | server | MISSING | | | |
 | server.crafting | menus | server | IMPLEMENTED | | | |
 | server.creative_catalog | player_survival | server | MISSING | | | |
-| server.damage_death | player_survival | server | PARTIAL | | | |
+| server.damage_death | player_survival | server | IMPLEMENTED | RCON kill + inv with keep_inventory true; normal death drops | targeted armor/damage/death tests 8/8; keep-inventory test 1/1; socket/RCON probe 5/5 | broader armor variant coverage outside this written contract not claimed |
 | server.data_upgrade_recovery | persistence | server | PARTIAL | | | |
 | server.datapack_reload | commands | server | MISSING | | | |
 | server.decorative_display_entities | entities_ai | server | MISSING | | | |
