@@ -206,6 +206,45 @@ impl BlockWorld {
         self.projectiles.get(&id).map(|a| a.in_ground)
     }
 
+    /// `AbstractArrow#playerTouch`: a grounded arrow touched by a living,
+    /// non-spectator player becomes a normal arrow item entity. The existing
+    /// dropped-item tick then performs the inventory insert and client sync.
+    fn pickup_ground_arrow(&mut self, arrow: &Arrow) -> bool {
+        if !arrow.in_ground {
+            return false;
+        }
+        let Some(arrow_item) = crate::items::item_registry().id_of("arrow") else {
+            return false;
+        };
+        let eligible = self.players.iter().any(|(key, pos)| {
+            let vitals = self.vitals.get(key);
+            let alive = vitals.map_or(true, |v| !v.is_dead());
+            let not_spectator = vitals.map_or(true, |v| {
+                v.game_mode != crate::vitals::GameMode::Spectator
+            });
+            let dx = (arrow.x - pos.0).abs();
+            let dz = (arrow.z - pos.2).abs();
+            let y_ok = arrow.y >= pos.1 - 0.5 && arrow.y <= pos.1 + 2.0;
+            alive && not_spectator && dx <= 1.0 && dz <= 1.0 && y_ok
+        });
+        if !eligible {
+            return false;
+        }
+        let id = self.take_entity_id();
+        let mut dropped = crate::inventory::DroppedItem::new(
+            id,
+            arrow.pos(),
+            arrow_item as u32,
+            1,
+        );
+        // `AbstractArrow#playerTouch` adds directly to the inventory; the item
+        // entity is only a transport for the existing inventory/packet path.
+        dropped.pickup_delay = 0;
+        self.dropped_items.insert(id, dropped);
+        self.pending_item_spawns.push(id);
+        true
+    }
+
     /// 20 Hz 门控（与 fluid/spawn/AI/redstone 相同的模式）。
     pub fn tick_projectiles_at(&mut self, now: std::time::Instant) -> ProjectileOutcome {
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
@@ -248,7 +287,11 @@ impl BlockWorld {
             if a.in_ground {
                 // `tickDespawn`：插地后只累计计时，不再移动。
                 a.in_ground_time += 1;
-                if a.in_ground_time >= ARROW_LIFETIME {
+                if self.pickup_ground_arrow(&a) {
+                    self.projectiles.remove(&id);
+                    out.removed.push(id);
+                    removed = true;
+                } else if a.in_ground_time >= ARROW_LIFETIME {
                     self.projectiles.remove(&id);
                     out.removed.push(id);
                     removed = true;
@@ -478,6 +521,39 @@ mod tests {
         assert!((a.vx - 0.99).abs() < 1e-9, "空气阻力 0.99: {}", a.vx);
         assert!((a.vy - -0.05).abs() < 1e-9, "重力 0.05: {}", a.vy);
         assert_eq!(a.in_ground, false);
+    }
+
+    #[test]
+    fn grounded_arrow_is_picked_up_through_the_dropped_item_path() {
+        let mut w = air_world();
+        w.players.insert(1, (0.0, 100.0, 0.0));
+        w.vitals.insert(1, crate::vitals::Vitals::default());
+        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles(); // spawn tick
+        {
+            let arrow = w.projectiles.get_mut(&id).expect("grounded arrow");
+            arrow.in_ground = true;
+            arrow.x = 0.0;
+            arrow.y = 100.0;
+            arrow.z = 0.0;
+        }
+        let out = w.tick_projectiles();
+        assert!(out.removed.contains(&id), "picked-up arrow is removed");
+        assert_eq!(w.arrow_count(), 0);
+        assert_eq!(w.dropped_items.len(), 1, "arrow becomes an item entity");
+        assert_eq!(w.pending_item_spawns.len(), 1, "item entity is synced");
+
+        let pickup = w.tick_pickup();
+        assert_eq!(pickup.taken.len(), 1, "dropped arrow is collected");
+        let arrow_item = crate::items::item_registry().id_of("arrow").unwrap() as u32;
+        let inv = w.inventories.get(&1).expect("player inventory");
+        let collected = (0..crate::inventory::SLOT_COUNT).any(|slot| {
+            let stack = inv.slot(slot);
+            stack.item == Some(arrow_item) && stack.count() == 1
+        });
+        assert!(collected, "arrow item reached the owner inventory");
     }
 
     #[test]

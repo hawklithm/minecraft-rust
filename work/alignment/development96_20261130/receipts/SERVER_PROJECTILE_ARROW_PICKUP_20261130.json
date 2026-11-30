@@ -1,0 +1,44 @@
+{
+  "family": "srv_entities",
+  "slice": "arrow-ground-pickup",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "d9177a4a3",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server built and used for the local socket/RCON smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib projectile -- --nocapture",
+      "action": "Run the projectile suite, including a production save of a grounded arrow through the dropped-item pickup path.",
+      "observable_output": "6/6 passed. New test proves a grounded arrow becomes a zero-delay dropped arrow item, is removed from the projectile map, emits a pending item spawn, is collected by the nearby player's inventory, and does not affect other projectile tests.",
+      "log_ref": "terminal: 6 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_arrow_pickup.py 25905 (isolated local rust_server, RCON 25906, seed 42, survival)",
+      "action": "Login, acknowledge spawn teleport, move to the arrow landing area, use RCON shoot 0 0 0, then observe inventory sync and RCON arrows state.",
+      "observable_output": "5/5 checks passed: floor placed, arrow shot, CB_CONTAINER_SET_CONTENT arrived after pickup, a non-empty stack was present, and RCON arrows reported no active projectile.",
+      "log_ref": "terminal: === MC30 arrow pickup: 5/5 checks passed ===; work/test_arrow_pickup.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.projectiles",
+      "previous_state": "PARTIAL",
+      "proposed_state": "PARTIAL",
+      "rust_evidence": "rust_server/src/projectile.rs:236-260 (grounded pickup branch), :205-247 (pickup_ground_arrow helper), :~525-565 (production-path test)",
+      "rationale": "Closes the explicit arrow pickup gap by routing grounded arrows through the existing dropped-item inventory/sync path; an owner-nearby pickup is observable over a real socket and RCON. State remains PARTIAL because the ledger also lists other projectile types as absent, which this slice does not implement.",
+      "verification_ref": "verification[0]",
+      "blockers": [
+        "Other projectile types (beyond arrows) remain unimplemented, so the full server.projectiles family cannot be marked IMPLEMENTED."
+      ]
+    }
+  ],
+  "summary": {
+    "implemented_added": 0,
+    "still_partial": 1,
+    "still_missing": 0
+  }
+}
