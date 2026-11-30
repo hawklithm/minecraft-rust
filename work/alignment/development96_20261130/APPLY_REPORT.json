@@ -1,25 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 78,
-  "partial": 109,
+  "implemented": 79,
+  "partial": 108,
   "missing": 66,
-  "applied": 2,
+  "applied": 1,
   "skipped": 0,
-  "percent": 30.83
+  "percent": 31.23
  },
  "applied": [
   {
-   "feature_id": "world.gamerules.registry",
+   "feature_id": "server.projectiles",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "WORLD_GAMERULES_REGISTRY_20261130.json"
-  },
-  {
-   "feature_id": "world.portals.geometry",
-   "from": "PARTIAL",
-   "to": "IMPLEMENTED",
-   "receipt": "WORLD_PORTALS_GEOMETRY_20261130.json"
+   "receipt": "SERVER_PROJECTILES_20261130.json"
   }
  ],
  "skipped": []

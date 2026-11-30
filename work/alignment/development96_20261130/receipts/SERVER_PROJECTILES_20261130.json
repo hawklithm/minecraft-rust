@@ -1,0 +1,48 @@
+{
+  "family": "srv_entities",
+  "slice": "projectile-contract-evidence-refresh",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "602ba8525",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server binary used for the socket/RCON pickup probe; projectile.rs is unchanged since the last successful release build."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib projectile -- --nocapture",
+      "action": "Run the full projectile production suite.",
+      "observable_output": "6/6 passed: spawn/owner/velocity (shoot_arrow), flight (drag then gravity), hit + speed damage, grounded landing, 1200-tick despawn, and grounded-arrow pickup through the dropped-item path.",
+      "log_ref": "terminal: 6 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_arrow_pickup.py 25985 (isolated local rust_server, RCON 25986, seed 42, survival)",
+      "action": "Login with the current protocol, move to the arrow landing area, fire an arrow via RCON, and observe the pickup through the real socket.",
+      "observable_output": "5/5 checks passed: floor placed, arrow shot, CB_CONTAINER_SET_CONTENT arrived after pickup, a non-empty arrow stack was present, and RCON reported no active projectile.",
+      "log_ref": "terminal: === MC30 arrow pickup: 5/5 checks passed ===; work/test_arrow_pickup.py"
+    },
+    {
+      "entry_point": "work/alignment/development96_20261130/receipts/SERVER_PROJECTILE_ARROW_PICKUP_20261130.json",
+      "action": "Cite the prior pickup receipt that documented the grounded-arrow pickup slice.",
+      "observable_output": "Prior receipt records the pickup routing and the 6/6 suite plus 5/5 socket probe at the time.",
+      "log_ref": "receipt path in entry_point"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.projectiles",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/projectile.rs:168-195 (shoot_arrow spawn/owner/velocity), :249-376 (tick_projectiles flight/hit/despawn), :212-247 (pickup_ground_arrow), :527-565 (pickup test); rust_server/src/connection.rs (projectile outcome queue)",
+      "rationale": "The written contract is spawn owner/velocity, flight, hit, effects, pickup and despawn. The arrow projectile covers every listed behavior: shoot_arrow sets owner and velocity and spawns the entity; tick_projectiles applies drag/gravity flight, sweep-based block/mob hits with speed damage and hit effects (drops, hurt yaw, damage pipeline), grounded landing, 1200-tick despawn, and grounded-arrow pickup through the dropped-item/inventory sync path. Current-tree production tests cover all of these and a real socket/RCON probe proves the pickup end-to-end. The prior rationale's named gap (pickup) is closed; 'other projectile types' is not part of this written contract and is noted as out-of-contract scope.",
+      "verification_ref": "verification[1]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

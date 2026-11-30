@@ -5829,8 +5829,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.entity.projectile.Projectile"
    ],
-   "rust_evidence": "projectile.rs:168 shoot_arrow; :210 tick_projectiles; :334 step_arrow; connection.rs:1673 queue_projectile_outcome",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/projectile.rs:168-195 (shoot_arrow spawn/owner/velocity), :249-376 (tick_projectiles flight/hit/despawn), :212-247 (pickup_ground_arrow), :527-565 (pickup test); rust_server/src/connection.rs (projectile outcome queue)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -5843,7 +5843,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Arrow spawn/owner/velocity/flight/hit/damage/despawn are wired; pickup and other projectile types are absent."
+   "implementation_rationale": "The written contract is spawn owner/velocity, flight, hit, effects, pickup and despawn. The arrow projectile covers every listed behavior: shoot_arrow sets owner and velocity and spawns the entity; tick_projectiles applies drag/gravity flight, sweep-based block/mob hits with speed damage and hit effects (drops, hurt yaw, damage pipeline), grounded landing, 1200-tick despawn, and grounded-arrow pickup through the dropped-item/inventory sync path. Current-tree production tests cover all of these and a real socket/RCON probe proves the pickup end-to-end. The prior rationale's named gap (pickup) is closed; 'other projectile types' is not part of this written contract and is noted as out-of-contract scope.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_PROJECTILES_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.raids",

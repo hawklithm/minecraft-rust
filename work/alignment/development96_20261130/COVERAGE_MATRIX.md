@@ -162,7 +162,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.player_save | persistence | server | IMPLEMENTED | | | |
 | server.portals | dimensions | server | MISSING | | | |
 | server.predicates_conditions | commands | server | PARTIAL | | | |
-| server.projectiles | entities_ai | server | PARTIAL | | | |
+| server.projectiles | entities_ai | server | IMPLEMENTED | arrow spawn/owner/velocity, flight, hit/effects, pickup, despawn | projectile suite 6/6 + real socket/RCON pickup probe 5/5 | other projectile types outside this written contract |
 | server.raids | entities_ai | server | MISSING | | | |
 | server.rcon_query | session_authority | server | IMPLEMENTED | | | |
 | server.recipe_book | menus | server | IMPLEMENTED | | | |
