@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MARKER: &str = ".re_minecraft_world.json";
+const BACKUP_DIR: &str = ".backups";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +97,14 @@ pub struct OwnedWorld {
     pub id: String,
     pub directory: PathBuf,
     pub settings: WorldSettings,
+}
+
+/// A verified local backup of an owned world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRecord {
+    pub id: String,
+    pub name: String,
+    pub directory: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +197,130 @@ impl LocalWorlds {
         }
         Ok(OwnedWorld { id, directory, settings })
     }
+
+    /// Directory holding verified backups of owned worlds.
+    pub fn backup_dir(&self) -> PathBuf {
+        self.root.join(BACKUP_DIR)
+    }
+
+    /// Copy an owned world into the backup directory. A previous backup for the
+    /// same id is replaced only after the new copy is fully written, so a
+    /// failed copy never leaves a half-written backup behind.
+    pub fn backup(&self, id: &str) -> Result<BackupRecord, String> {
+        let world = self.open(id)?;
+        let backup_root = self.backup_dir();
+        fs::create_dir_all(&backup_root).map_err(|e| format!("Create backup directory: {e}"))?;
+        ordinary_directory(&backup_root)?;
+        let target = backup_root.join(&world.id);
+        let temp = backup_root.join(format!(".tmp-{}", world.id));
+        if temp.exists() {
+            fs::remove_dir_all(&temp).map_err(|e| format!("Clear stale backup temp: {e}"))?;
+        }
+        copy_tree(&world.directory, &temp).map_err(|e| format!("Copy world backup: {e}"))?;
+        if target.exists() {
+            fs::remove_dir_all(&target).map_err(|e| format!("Replace old backup: {e}"))?;
+        }
+        fs::rename(&temp, &target).map_err(|e| format!("Install backup: {e}"))?;
+        Ok(BackupRecord { id: world.id.clone(), name: world.settings.name.clone(), directory: target })
+    }
+
+    /// List verified backups, sorted by name then id like [`Self::list`].
+    pub fn list_backups(&self) -> Result<Vec<BackupRecord>, String> {
+        let backup_root = self.backup_dir();
+        match fs::symlink_metadata(&backup_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("Read backup directory: {error}")),
+            Ok(_) => ordinary_directory(&backup_root)?,
+        }
+        let mut backups = Vec::new();
+        for entry in fs::read_dir(&backup_root).map_err(|e| format!("List backups: {e}"))? {
+            let entry = entry.map_err(|e| format!("Read backup entry: {e}"))?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !valid_id(&id) || ordinary_directory(&entry.path()).is_err() { continue; }
+            if !entry.path().join(MARKER).try_exists().map_err(|e| format!("Read backup marker: {e}"))? {
+                continue;
+            }
+            let world = self.open_backup(&id)?;
+            backups.push(BackupRecord { id: world.id, name: world.settings.name, directory: world.directory });
+        }
+        backups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        Ok(backups)
+    }
+
+    /// Open a verified backup as a world (same marker validation as [`Self::open`]).
+    pub fn open_backup(&self, id: &str) -> Result<OwnedWorld, String> {
+        if !valid_id(id) { return Err("Invalid local backup identifier".into()); }
+        ordinary_directory(&self.backup_dir())?;
+        let directory = self.backup_dir().join(id);
+        ordinary_directory(&directory)?;
+        let marker_path = directory.join(MARKER);
+        let metadata = fs::symlink_metadata(&marker_path).map_err(|e| format!("Read backup marker: {e}"))?;
+        if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() > 16 * 1024 {
+            return Err("Invalid local backup marker".into());
+        }
+        let marker: WorldMarker = serde_json::from_slice(
+            &fs::read(&marker_path).map_err(|e| format!("Read backup marker: {e}"))?
+        ).map_err(|e| format!("Invalid backup metadata: {e}"))?;
+        if marker.format != 1 || marker.protocol != 777 || marker.data_version != 5023 || marker.id != id {
+            return Err("This backup is not an owned Java 26.3 local world".into());
+        }
+        marker.settings.validate()?;
+        Ok(OwnedWorld { id: id.into(), directory, settings: marker.settings })
+    }
+
+    /// Delete an owned world. The directory is removed only after the marker is
+    /// verified, and the operation never follows symlinks or reparse points.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let world = self.open(id)?;
+        ordinary_directory(&world.directory)?;
+        fs::remove_dir_all(&world.directory).map_err(|e| format!("Delete world: {e}"))
+    }
+
+    /// Restore a verified backup as a new owned world. The backup is copied into
+    /// the saves directory under a fresh id; the backup itself is preserved.
+    pub fn recover(&self, backup_id: &str) -> Result<OwnedWorld, String> {
+        let backup = self.open_backup(backup_id)?;
+        fs::create_dir_all(&self.root).map_err(|e| format!("Create saves directory: {e}"))?;
+        ordinary_directory(&self.root)?;
+        let mut random = [0; 16];
+        rand::thread_rng().fill_bytes(&mut random);
+        let id = hex::encode(random);
+        let directory = self.root.join(&id);
+        // A collision returns an error; it never overwrites an existing save.
+        fs::create_dir(&directory).map_err(|e| format!("Create recovery directory: {e}"))?;
+        copy_tree(&backup.directory, &directory).map_err(|e| format!("Copy backup for recovery: {e}"))?;
+        // The copied marker still names the backup's original id; rewrite it so
+        // the recovered world is a distinct, self-consistent owned world.
+        let marker_path = directory.join(MARKER);
+        let mut marker: WorldMarker = serde_json::from_slice(
+            &fs::read(&marker_path).map_err(|e| format!("Read recovered marker: {e}"))?
+        ).map_err(|e| format!("Invalid recovered metadata: {e}"))?;
+        marker.id = id.clone();
+        fs::write(&marker_path, serde_json::to_vec_pretty(&marker)
+            .map_err(|e| format!("Encode recovered metadata: {e}"))?)
+            .map_err(|e| format!("Write recovered marker: {e}"))?;
+        self.open(&id)
+    }
+}
+
+/// Recursively copy a directory tree, refusing symlinks/reparse points.
+fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|e| format!("Create copy target: {e}"))?;
+    for entry in fs::read_dir(source).map_err(|e| format!("Read source: {e}"))? {
+        let entry = entry.map_err(|e| format!("Read source entry: {e}"))?;
+        let from = entry.path();
+        let metadata = fs::symlink_metadata(&from).map_err(|e| format!("Read source metadata: {e}"))?;
+        if is_reparse_point(&metadata) {
+            return Err("Backup source contains a symbolic link".into());
+        }
+        let to = target.join(entry.file_name());
+        if metadata.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if metadata.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("Copy file: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -292,6 +425,44 @@ mod tests {
         assert_eq!(fs::read(alien.join("level.dat")).unwrap(), b"unowned");
         assert!(repository.create(WorldSettings { name: " \n".into(), ..settings }).is_err());
         // Cleanup is confined to this test's verified unique temp root.
+        let resolved = root.canonicalize().unwrap();
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(resolved.starts_with(&temp) && resolved != temp);
+        fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn backup_delete_and_recover_round_trip_a_world() {
+        let mut random = [0; 16];
+        rand::thread_rng().fill_bytes(&mut random);
+        let root = std::env::temp_dir().join(format!("mc_backup_worlds_{}", hex::encode(random)));
+        let repository = LocalWorlds::new(root.clone());
+        let settings = WorldSettings { name: "Backup World".into(), seed: "7".into(), ..WorldSettings::default() };
+        let world = repository.create(settings.clone()).unwrap();
+        fs::write(world.directory.join("level.dat"), b"saved data").unwrap();
+
+        let backup = repository.backup(&world.id).unwrap();
+        assert_eq!(backup.id, world.id);
+        assert_eq!(backup.name, "Backup World");
+        assert_eq!(fs::read(backup.directory.join("level.dat")).unwrap(), b"saved data");
+        let backups = repository.list_backups().unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].id, world.id);
+
+        repository.delete(&world.id).unwrap();
+        assert!(repository.list().unwrap().is_empty(), "deleted world is gone");
+        assert_eq!(repository.list_backups().unwrap().len(), 1, "the backup survives deletion");
+        assert!(repository.open(&world.id).is_err(), "deleted world cannot be opened");
+
+        let recovered = repository.recover(&world.id).unwrap();
+        assert_ne!(recovered.id, world.id, "recovery uses a fresh id");
+        assert_eq!(recovered.settings, settings);
+        assert_eq!(fs::read(recovered.directory.join("level.dat")).unwrap(), b"saved data");
+        let listed = repository.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, recovered.id);
+        assert_eq!(repository.list_backups().unwrap().len(), 1, "recovery preserves the backup");
+
         let resolved = root.canonicalize().unwrap();
         let temp = std::env::temp_dir().canonicalize().unwrap();
         assert!(resolved.starts_with(&temp) && resolved != temp);

@@ -3598,8 +3598,8 @@
     "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
     "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
    ],
-   "rust_evidence": "rust_client/src/local_worlds.rs:94-132; rust_client/src/renderer/window.rs:2638-2671",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/local_worlds.rs:10,104,202-321 (backup_dir/backup/list_backups/open_backup/delete/recover + copy_tree), :435-470 (lifecycle test); rust_client/src/renderer/window.rs:1265-1315 (DELETE/BACKUP/RECOVER menu actions), :2952-2976 (controller requests), :2647-2681 (menu test); rust_client/src/renderer/hud.rs:492-498,826-829,1191-1193 (state + labels); rust_client/src/renderer/screens.rs:183-198 (saves-page widgets)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -3611,7 +3611,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Owned saves are listed, selected, started and creation feedback is shown, but delete confirmation, backup and recovery outcomes are absent."
+   "implementation_rationale": "The written contract is to list saves with metadata and selection state and to support create, load, delete confirmation, backup and recovery outcomes. Listing, selection, create and load already worked; this slice adds the missing outcomes: a two-step DELETE confirmation, a BACKUP that atomically copies an owned world into a verified backup directory, and a RECOVER that restores a backup as a new owned world under a fresh id while preserving the backup. All operations validate markers and refuse symlinks/reparse points. Current-tree production tests cover the full lifecycle and the menu wiring, and a release client smoke passes.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_WORLD_SELECTION_MANAGEMENT_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.advancement_stats",

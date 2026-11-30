@@ -191,6 +191,9 @@ pub fn local_world_list_widgets(width: u32, height: u32, world_count: usize, off
     widgets.extend((0..3).map(|index| Widget::button(index, Rect {
         x: x + index as f32 * 174.0, y: cy + 100.0, width: 166.0, height: 30.0,
     })));
+    widgets.extend((3..6).map(|index| Widget::button(index, Rect {
+        x: x + (index - 3) as f32 * 174.0, y: cy + 138.0, width: 166.0, height: 30.0,
+    })));
     widgets
 }
 
@@ -464,7 +467,7 @@ mod tests {
     #[test]
     fn menu_layout_drives_hitboxes_and_preserves_server_address_text() {
         let options = pause_menu_widgets(800, 600, 1, &ClientOptions::default());
-        assert_eq!(options.len(), 9);
+        assert_eq!(options.len(), 11);
         assert!(matches!(options[0].kind, WidgetKind::Slider { .. }));
         assert!(options[1].bounds.contains((400.0, 196.0)));
         let controls = pause_menu_widgets(800, 600, 3, &ClientOptions::default());

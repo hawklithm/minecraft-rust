@@ -94,7 +94,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.world_generation_presets | startup_title | client | MISSING | | | |
 | client.world_loading_and_progress | startup_title | client | PARTIAL | | | |
 | client.world_overlays_and_post_effects | world_rendering | client | PARTIAL | | | |
-| client.world_selection_and_management | startup_title | client | PARTIAL | | | |
+| client.world_selection_and_management | startup_title | client | IMPLEMENTED | saves list + create/load + two-step DELETE + BACKUP + RECOVER | local_worlds 4/4 + menu 16/16 + screens 7/7 + HUD 18/18 + release client smoke exit 0 | arbitrary Java-world import remains separate |
 | server.advancement_stats | player_survival | server | PARTIAL | | | |
 | server.anvil_smithing | menus | server | PARTIAL | | | |
 | server.authority | session_authority | server | PARTIAL | | | |

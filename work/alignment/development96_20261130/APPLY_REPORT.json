@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 80,
-  "partial": 107,
+  "implemented": 81,
+  "partial": 106,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 31.62
+  "percent": 32.02
  },
  "applied": [
   {
-   "feature_id": "world.ticks.fluid",
+   "feature_id": "client.world_selection_and_management",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "WORLD_TICKS_FLUID_20261130.json"
+   "receipt": "CLIENT_WORLD_SELECTION_MANAGEMENT_20261130.json"
   }
  ],
  "skipped": []

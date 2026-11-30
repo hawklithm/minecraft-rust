@@ -488,6 +488,14 @@ pub struct HudState {
     pub server_runtime: super::servers::ServerListRuntime,
     pub selected_server: Option<usize>,
     pub delete_confirmation: Option<usize>,
+    /// Index of the owned world pending delete confirmation on the saves page.
+    pub world_delete_confirmation: Option<usize>,
+    /// Owned-world id queued for deletion.
+    pub delete_local_world_request: Option<String>,
+    /// Owned-world id queued for backup.
+    pub backup_local_world_request: Option<String>,
+    /// Backup id queued for recovery.
+    pub recover_local_world_request: Option<String>,
     pub server_scroll: usize,
     pub server_feedback: String,
     pub local_worlds: Vec<LocalWorldRow>,
@@ -815,6 +823,10 @@ impl Default for HudState {
             server_runtime: super::servers::ServerListRuntime::default(),
             selected_server: None,
             delete_confirmation: None,
+            world_delete_confirmation: None,
+            delete_local_world_request: None,
+            backup_local_world_request: None,
+            recover_local_world_request: None,
             server_scroll: 0,
             server_feedback: String::new(),
             local_worlds: Vec::new(),
@@ -1176,6 +1188,9 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                     0 => "CREATE NEW WORLD".into(),
                     1 => if state.selected_local_world.is_some() { "PLAY SELECTED WORLD".into() } else { "SELECT A WORLD".into() },
                     2 => "BACK".into(),
+                    3 => if state.world_delete_confirmation.is_some() { "CONFIRM DELETE".into() } else { "DELETE".into() },
+                    4 => "BACKUP".into(),
+                    5 => "RECOVER".into(),
                     row_id => state.local_worlds.get(row_id.saturating_sub(1000)).map(LocalWorldRow::display_name).unwrap_or_default(),
                 }).collect(),
             7 => {

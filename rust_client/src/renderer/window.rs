@@ -1118,6 +1118,7 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.menu_index = 0;
             hud.local_world_feedback.clear();
             hud.selected_local_world = None;
+            hud.world_delete_confirmation = None;
             hud.local_world_scroll = 0;
             hud.reload_local_worlds = true;
             hud.screen_manager.push(crate::renderer::screens::ScreenId::LocalWorlds);
@@ -1266,7 +1267,49 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             hud.menu_page = 5;
             hud.menu_index = 0;
             hud.local_world_feedback.clear();
+            hud.world_delete_confirmation = None;
             hud.screen_manager.pop();
+            (false, false)
+        }
+        (6, 3) => {
+            // Two-step delete: the first press arms the confirmation, the second
+            // queues the actual deletion.
+            let Some(index) = hud.selected_local_world else {
+                hud.local_world_feedback = "SELECT A SAVED WORLD FIRST".into();
+                return (false, false);
+            };
+            if hud.world_delete_confirmation == Some(index) {
+                if let Some(world) = hud.local_worlds.get(index) {
+                    hud.delete_local_world_request = Some(world.id.clone());
+                    hud.world_delete_confirmation = None;
+                    hud.local_world_feedback = "DELETING WORLD...".into();
+                }
+            } else {
+                hud.world_delete_confirmation = Some(index);
+                hud.local_world_feedback = "CONFIRM DELETE? PRESS DELETE AGAIN".into();
+            }
+            (false, false)
+        }
+        (6, 4) => {
+            let Some(index) = hud.selected_local_world else {
+                hud.local_world_feedback = "SELECT A SAVED WORLD FIRST".into();
+                return (false, false);
+            };
+            if let Some(world) = hud.local_worlds.get(index) {
+                hud.backup_local_world_request = Some(world.id.clone());
+                hud.local_world_feedback = "BACKING UP WORLD...".into();
+            }
+            (false, false)
+        }
+        (6, 5) => {
+            let Some(index) = hud.selected_local_world else {
+                hud.local_world_feedback = "SELECT A SAVED WORLD FIRST".into();
+                return (false, false);
+            };
+            if let Some(world) = hud.local_worlds.get(index) {
+                hud.recover_local_world_request = Some(world.id.clone());
+                hud.local_world_feedback = "RESTORING BACKUP...".into();
+            }
             (false, false)
         }
         (6, row) if row >= 1000 => {
@@ -2601,6 +2644,42 @@ mod menu_input_tests {
     }
 
     #[test]
+    fn world_list_delete_confirmation_and_backup_recover_requests() {
+        let mut hud = HudState { paused: true, menu_page: 6, menu_index: 0, ..HudState::default() };
+        hud.local_worlds.push(crate::renderer::hud::LocalWorldRow {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "Saves World".into(),
+            world_preset: crate::local_worlds::LocalWorldPreset::Normal,
+        });
+
+        // Select the world, then arm and confirm the delete.
+        hud.menu_index = 1000;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.selected_local_world, Some(0));
+        hud.menu_index = 3;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.world_delete_confirmation, Some(0), "first DELETE arms confirmation");
+        assert!(hud.delete_local_world_request.is_none());
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.delete_local_world_request.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(hud.world_delete_confirmation, None, "confirmed delete clears the arm");
+
+        // Backup and recovery queue their requests for the selected world.
+        hud.menu_index = 4;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.backup_local_world_request.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        hud.menu_index = 5;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.recover_local_world_request.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+
+        // Leaving the page clears the armed confirmation.
+        hud.menu_index = 2;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.menu_page, 5);
+        assert_eq!(hud.world_delete_confirmation, None);
+    }
+
+    #[test]
     fn local_world_preset_maps_client_choices_to_server_choices() {
         assert!(matches!(server_world_preset(crate::local_worlds::LocalWorldPreset::Normal), rust_server::WorldPreset::Normal));
         assert!(matches!(server_world_preset(crate::local_worlds::LocalWorldPreset::Flat), rust_server::WorldPreset::Flat));
@@ -2868,6 +2947,30 @@ impl PlayApp {
                     }
                 }
                 Err(error) => self.hud.local_world_feedback = format!("WORLD COULD NOT BE OPENED: {error}"),
+            }
+        }
+        if let Some(id) = self.hud.delete_local_world_request.take() {
+            match self.local_worlds.delete(&id) {
+                Ok(()) => {
+                    self.hud.reload_local_worlds = true;
+                    self.hud.local_world_feedback = "WORLD DELETED".into();
+                }
+                Err(error) => self.hud.local_world_feedback = format!("WORLD NOT DELETED: {error}"),
+            }
+        }
+        if let Some(id) = self.hud.backup_local_world_request.take() {
+            match self.local_worlds.backup(&id) {
+                Ok(record) => self.hud.local_world_feedback = format!("BACKUP CREATED FOR {}", record.name),
+                Err(error) => self.hud.local_world_feedback = format!("BACKUP FAILED: {error}"),
+            }
+        }
+        if let Some(id) = self.hud.recover_local_world_request.take() {
+            match self.local_worlds.recover(&id) {
+                Ok(world) => {
+                    self.hud.reload_local_worlds = true;
+                    self.hud.local_world_feedback = format!("WORLD RESTORED FROM BACKUP: {}", world.settings.name);
+                }
+                Err(error) => self.hud.local_world_feedback = format!("RECOVERY FAILED: {error}"),
             }
         }
         if let Some(ws) = self.state.as_ref() {
