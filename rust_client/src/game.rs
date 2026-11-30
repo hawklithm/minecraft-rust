@@ -579,6 +579,11 @@ impl NetState {
         }
     }
 
+    /// Current dimension key from the level-load tracker.
+    pub fn dimension_key(&self) -> Option<&str> {
+        self.level_load.dimension().map(|dimension| dimension.dimension_key.as_str())
+    }
+
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;

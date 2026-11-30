@@ -5883,28 +5883,42 @@ impl ApplicationHandler for PlayApp {
         // on every frame would free a buffer the GPU may still be reading
         // (observed as VK_ERROR_DEVICE_LOST in the C4-2 window run).
         if self.hud.show_f3 && self.frames_done % 20 == 0 {
-        self.hud.f3_lines = vec![
-            format!("MC CLIENT 26.3  FPS {}", self.fps),
-            format!(
-                "XYZ {:.2} / {:.2} / {:.2}",
-                self.session.player.position.x,
-                self.session.player.position.y,
-                self.session.player.position.z
-            ),
-            format!(
-                "CHUNKS {}  ENTITIES {}  TICKS {}",
-                self.session.world.lock().unwrap().chunk_count(),
-                self.session.entities.lock().unwrap().len(),
-                self.session.ticks
-            ),
-            format!(
-                "PACKETS {}  FRAME {}  CHUNK {:?}",
-                self.net_packets.load(Ordering::Relaxed),
-                self.frames_done,
-                cam_chunk
-            ),
-            "F3 DEBUG  T CHAT  ESC MENU".into(),
-        ];
+            let player = &self.session.player;
+            let dimension = self.session.net_state().lock().ok()
+                .and_then(|net| net.dimension_key().map(str::to_owned));
+            self.hud.f3_lines = vec![
+                format!("MC CLIENT 26.3  FPS {}", self.fps),
+                format!(
+                    "XYZ {:.2} / {:.2} / {:.2}",
+                    player.position.x, player.position.y, player.position.z
+                ),
+                format!(
+                    "VEL {:.2} / {:.2} / {:.2}",
+                    player.velocity.x, player.velocity.y, player.velocity.z
+                ),
+                format!(
+                    "HEALTH {:.0}/{:.0}  HUNGER {:.0}/{:.0}",
+                    self.hud.health, self.hud.max_health, self.hud.hunger, self.hud.max_hunger
+                ),
+                format!(
+                    "AIR {:.0}/{:.0}  FALL {:.1}",
+                    self.hud.air, self.hud.max_air, player.fall_distance
+                ),
+                format!(
+                    "CHUNKS {}  ENTITIES {}  TICKS {}",
+                    self.session.world.lock().unwrap().chunk_count(),
+                    self.session.entities.lock().unwrap().len(),
+                    self.session.ticks
+                ),
+                format!("DIMENSION {}", dimension.as_deref().unwrap_or("<none>")),
+                format!(
+                    "PACKETS {}  FRAME {}  CHUNK {:?}",
+                    self.net_packets.load(Ordering::Relaxed),
+                    self.frames_done,
+                    cam_chunk
+                ),
+                "F3 DEBUG  T CHAT  ESC MENU".into(),
+            ];
         }
         if self.hud != ws.hud_state {
             ws.hud_state = self.hud.clone();

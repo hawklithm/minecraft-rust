@@ -1,0 +1,48 @@
+{
+  "family": "client",
+  "slice": "f3-diagnostic-expansion",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "a577dee4b",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_client/Cargo.toml --bin mc_client",
+    "result": "ok",
+    "notes": "Release client built and used for the menu-entry smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib f3_overlay_grows_with_the_diagnostic_line_count -- --nocapture",
+      "action": "Run the new production test for the F3 overlay geometry.",
+      "observable_output": "1/1 passed: the overlay grows with the diagnostic line count and the index buffer stays consistent.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::hud::tests renderer::screens renderer::window::menu_input_tests -- --nocapture",
+      "action": "Regression-run the HUD, screens and menu suites after the F3 expansion.",
+      "observable_output": "HUD 20/20, screens 7/7, menu 17/17 passed.",
+      "log_ref": "terminal: 20/7/17 passed; 0 failed"
+    },
+    {
+      "entry_point": "mc_client.exe --title --frames 2 with MC_C4_HUD=menu MC_C4_DEBUG=1",
+      "action": "Run the real windowed client entry point.",
+      "observable_output": "Exit code 0; frames 1-3 presented at 1024x768 with hud 516 idx.",
+      "log_ref": "work/mc30_f3_smoke.err (gitignored scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.debug_information_overlay",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/renderer/window.rs:5885-5922 (expanded F3 lines: FPS, XYZ, VEL, HEALTH/HUNGER, AIR/FALL, CHUNKS/ENTITIES/TICKS, DIMENSION, PACKETS/FRAME/CHUNK), :4255-4256 (F3 toggle); rust_client/src/game.rs:583-586 (NetState.dimension_key); rust_client/src/renderer/hud.rs:1148-1156 (F3 panel rendering), :2128-2138 (overlay growth test)",
+      "rationale": "The written contract is to toggle native diagnostic information and present live player, world and rendering values, respecting debug visibility controls and avoiding stale measurements. The F3 toggle and the 20-frame refresh already existed; this slice expands the diagnostic set from five to nine lines covering live player values (position, velocity, health, hunger, air, fall distance), world values (chunks, entities, ticks, dimension) and rendering values (FPS, packets, frame, camera chunk), all refreshed on the existing 20-frame cadence. Current-tree production tests cover the overlay geometry and the full HUD/screens/menu regression suites, and a release client smoke passes.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

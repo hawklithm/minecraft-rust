@@ -1084,8 +1084,8 @@
     "net/minecraft/client/gui/components/DebugScreenOverlay.class",
     "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
    ],
-   "rust_evidence": "renderer/window.rs:3852-3855, renderer/window.rs:5424-5446, renderer/hud.rs:1052-1060",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/renderer/window.rs:5885-5922 (expanded F3 lines: FPS, XYZ, VEL, HEALTH/HUNGER, AIR/FALL, CHUNKS/ENTITIES/TICKS, DIMENSION, PACKETS/FRAME/CHUNK), :4255-4256 (F3 toggle); rust_client/src/game.rs:583-586 (NetState.dimension_key); rust_client/src/renderer/hud.rs:1148-1156 (F3 panel rendering), :2128-2138 (overlay growth test)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -1097,7 +1097,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "F3 toggling and a live five-line FPS/XYZ/chunk/entity/packet readout refreshed every 20 frames are real, but the diagnostic set is a small subset of the native overlay."
+   "implementation_rationale": "The written contract is to toggle native diagnostic information and present live player, world and rendering values, respecting debug visibility controls and avoiding stale measurements. The F3 toggle and the 20-frame refresh already existed; this slice expands the diagnostic set from five to nine lines covering live player values (position, velocity, health, hunger, air, fall distance), world values (chunks, entities, ticks, dimension) and rendering values (FPS, packets, frame, camera chunk), all refreshed on the existing 20-frame cadence. Current-tree production tests cover the overlay geometry and the full HUD/screens/menu regression suites, and a release client smoke passes.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_DEBUG_INFORMATION_OVERLAY_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.direct_server_connection",

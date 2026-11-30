@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 83,
-  "partial": 104,
+  "implemented": 84,
+  "partial": 103,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 32.81
+  "percent": 33.2
  },
  "applied": [
   {
-   "feature_id": "client.chat_display_and_history",
+   "feature_id": "client.debug_information_overlay",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_CHAT_DISPLAY_AND_HISTORY_20261130.json"
+   "receipt": "CLIENT_DEBUG_INFORMATION_OVERLAY_20261130.json"
   }
  ],
  "skipped": []

@@ -2125,6 +2125,18 @@ mod tests {
     }
 
     #[test]
+    fn f3_overlay_grows_with_the_diagnostic_line_count() {
+        let mut s = HudState::default();
+        s.show_f3 = true;
+        s.f3_lines = vec!["LINE A".into()];
+        let one = build_hud_ex(1024, 768, &s);
+        s.f3_lines = (0..9).map(|i| format!("LINE {i}")).collect();
+        let nine = build_hud_ex(1024, 768, &s);
+        assert!(nine.0.len() > one.0.len(), "more F3 lines draw more overlay geometry");
+        assert_eq!(nine.1.len(), nine.0.len() / 4 * 6);
+    }
+
+    #[test]
     fn menu_hitboxes_match_drawn_rows_and_reject_outside_clicks() {
         let (w, h) = (800, 600);
         assert_eq!(menu_item_at(w, h, 0, false, (400.0, 230.0)), Some(0));
