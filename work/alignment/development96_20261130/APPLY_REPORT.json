@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 62,
-  "partial": 125,
+  "implemented": 63,
+  "partial": 124,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 24.51
+  "percent": 24.9
  },
  "applied": [
   {
-   "feature_id": "world.weather.cycle",
+   "feature_id": "server.placement",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "WORLD_WEATHER_CYCLE_20261130.json"
+   "receipt": "SERVER_PLACEMENT_REACH_20261130.json"
   }
  ],
  "skipped": []

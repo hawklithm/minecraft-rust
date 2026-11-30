@@ -155,7 +155,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.mob_ai | entities_ai | server | PARTIAL | | | |
 | server.network_encryption | session_authority | server | IMPLEMENTED | | | |
 | server.network_framing | session_authority | server | IMPLEMENTED | | | |
-| server.placement | block_interaction | server | PARTIAL | | | |
+| server.placement | block_interaction | server | IMPLEMENTED | real socket SB use_item_on near/far with RCON getblock | production test 1/1 + dig reach suite 4/4 + local socket probe 11/11 | arbitrary attribute-modified reach is outside this default-box contract |
 | server.play_protocol | session_authority | server | IMPLEMENTED | | | |
 | server.player_lifecycle | session_authority | server | IMPLEMENTED | | | |
 | server.player_list | multiplayer | server | IMPLEMENTED | | | |

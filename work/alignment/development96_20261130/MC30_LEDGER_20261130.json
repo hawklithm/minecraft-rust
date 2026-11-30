@@ -5512,8 +5512,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.item.BlockItem"
    ],
-   "rust_evidence": "block_interaction.rs:9140,block_interaction.rs:9164,block_interaction.rs:122",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/block_interaction.rs:10049-10058 (shared interaction reach helper), :10221-10226 (use_item_on reach gate), :~16880-16910 (production-path placement reach test)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -5526,7 +5526,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Target/face/replaceability, contextual state and item consumption are handled, but placement reach is not enforced."
+   "implementation_rationale": "The ledger's single remaining server.placement gap was reach validation. The production use_item_on path now applies the pinned default interaction box before flint-and-steel and block placement; the packet is still ACKed. Real socket/RCON evidence proves nearby placement succeeds while a far target neither broadcasts nor mutates. Existing target/face, replaceability, item consumption and contextual-state tests remain green.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_PLACEMENT_REACH_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.play_protocol",

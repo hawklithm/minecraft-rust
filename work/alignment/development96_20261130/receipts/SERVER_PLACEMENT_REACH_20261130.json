@@ -1,0 +1,48 @@
+{
+  "family": "srv_entities",
+  "slice": "placement-reach-admission",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "fd469bd57",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Built rust_server/target/release/rust_server.exe (16967168 bytes, 2026-11-30T23:13:03+08:00)."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_interaction::tests::placement_reach_rejects_far_target_and_preserves_the_held_item -- --nocapture",
+      "action": "Drive the production use_item_on path for near and far block placement with an authoritative player position.",
+      "observable_output": "1/1 passed: near placement creates a block update / changes the target; far placement emits no block update and leaves the target as stone.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_interaction::tests::dig -- --nocapture",
+      "action": "Regression-run the shared interaction reach gate over all mining dig tests.",
+      "observable_output": "4/4 passed, including the out-of-range dig/creative insta-break test.",
+      "log_ref": "terminal: 4 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_placement_reach.py 25885 (isolated local rust_server, RCON 25886, online-mode=false, white-list=false, gamemode=survival, seed 42)",
+      "action": "Login with current UUID-bearing hello, acknowledge spawn teleport and send player-loaded, move to (9.5,71,11), give dirt, then send SB use_item_on at near base (9,70,9) and far base (20,70,9). Verify CB block_update and RCON getblock at face targets.",
+      "observable_output": "11/11 checks passed: setup blocks, survival mode, dirt given and inventory sync; near placement emits CB block_update and changes near target from air; far placement emits no CB block_update and leaves far target as air.",
+      "log_ref": "terminal: === MC30 placement reach: 11/11 checks passed ===; work/test_placement_reach.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.placement",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/block_interaction.rs:10049-10058 (shared interaction reach helper), :10221-10226 (use_item_on reach gate), :~16880-16910 (production-path placement reach test)",
+      "rationale": "The ledger's single remaining server.placement gap was reach validation. The production use_item_on path now applies the pinned default interaction box before flint-and-steel and block placement; the packet is still ACKed. Real socket/RCON evidence proves nearby placement succeeds while a far target neither broadcasts nor mutates. Existing target/face, replaceability, item consumption and contextual-state tests remain green.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

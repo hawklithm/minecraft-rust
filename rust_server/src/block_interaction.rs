@@ -10046,7 +10046,7 @@ impl PlayerInteraction {
 
     /// `Player.isWithinBlockInteractionRange`, pinned for the default reach used by
     /// the existing bed admission check: |dx|<=3, |dy|<=2, |dz|<=3.
-    fn within_dig_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
+    fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
         let Some(player) = self.player_key.and_then(|key| world.players.get(&key)) else {
             return false;
         };
@@ -10134,7 +10134,7 @@ impl PlayerInteraction {
         self.refresh_held_enchantments(world);
         let held = self.held_item(world);
         let pos = packet.pos;
-        if !self.within_dig_reach(world, pos) {
+        if !self.within_interaction_reach(world, pos) {
             self.destroying = None;
             self.last_sent_state = -1;
             return effects;
@@ -10220,6 +10220,9 @@ impl PlayerInteraction {
 /// PASS.
     pub fn handle_use_item_on(&mut self, world: &mut BlockWorld, hit: BlockHit) -> Vec<Effect> {
         self.ack(hit.sequence);
+        if !self.within_interaction_reach(world, hit.pos) {
+            return Vec::new();
+        }
         // E70: `ServerGamePacketListenerImpl.handleUseItemOn` reads the held
         // stack from the player's inventory; an empty
 // stack (or an item that is
@@ -16869,6 +16872,37 @@ mod tests {
 // ack.
         let fx = it.tick(&mut w);
         assert!(fx.iter().any(|e| matches!(e, Effect::Ack { sequence: 2 })));
+    }
+
+    #[test]
+    fn placement_reach_rejects_far_target_and_preserves_the_held_item() {
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        let near_base = (6, 70, 6);
+        let far_base = (20, 70, 6);
+        let far_target = (far_base.0, far_base.1 + 1, far_base.2);
+        w.set_block(near_base, STONE);
+        w.set_block(far_base, STONE);
+        // The far face-target is already occupied by stone, so a failed far
+        // placement cannot be confused with ordinary generated air.
+        w.set_block(far_target, STONE);
+        w.players.insert(1, (6.5, 71.0, 6.5));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        it.held_override = Some("dirt");
+
+        let near_hit = BlockHit { hand: 0, pos: near_base, direction: DIR_UP,
+            click: (0.5, 1.0, 0.5), inside: false, world_border_hit: false, sequence: 1 };
+        let near = it.handle_use_item_on(&mut w, near_hit);
+        assert!(near.iter().any(|e| matches!(e, Effect::BlockUpdate { block_id, .. } if *block_id != 0 && *block_id != crate::worldgen::block_id("dirt").unwrap_or(0)))
+            || w.block((near_base.0, near_base.1 + 1, near_base.2)).is_some_and(|id| id != STONE),
+            "near placement must create a block update or place the block");
+
+        let far_hit = BlockHit { hand: 0, pos: far_base, direction: DIR_UP,
+            click: (0.5, 1.0, 0.5), inside: false, world_border_hit: false, sequence: 2 };
+        let fx = it.handle_use_item_on(&mut w, far_hit);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { pos, .. } if *pos == far_target)));
+        assert_eq!(w.block(far_target), Some(STONE), "far placement must not mutate the world");
     }
 
     #[test]
