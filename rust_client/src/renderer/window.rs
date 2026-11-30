@@ -30,8 +30,8 @@ use crate::game::{GameSession, TICK_MS};
 use crate::renderer::atlas::{Atlas, ATLAS_PX};
 use crate::renderer::frame::{
     camera_ubo_bytes, collect_world_mesh, collect_world_mesh_with_entities,
-    collect_world_meshes_with_entities_for_target, make_buffer, make_image,
-    make_image_view, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
+    collect_world_meshes_with_entities_for_target_with_distance, make_buffer, make_image,
+    make_image_view, render_distance_chunks, upload_host, vk_res, Camera, CAMERA_UBO_BYTES, CLEAR_COLOR,
 };
 use crate::renderer::hud::{
     adjust_fov, build_hud_ex, HudPipeline, HudState, HudVertex,
@@ -356,7 +356,7 @@ impl GpuState {
     }
 
     /// Rebuild the world mesh + vertex/index buffers from the session world.
-    fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32, partial_tick: f32) -> Result<(), String> {
+    fn rebuild_mesh(&mut self, session: &GameSession, fov_degrees: f32, partial_tick: f32, render_distance: u8) -> Result<(), String> {
         vk_res(
             self.ctx.device.wait_for_fences(&[self.fence], true, u64::MAX),
             "wait fence before mesh buffer replacement",
@@ -376,8 +376,9 @@ impl GpuState {
         let (mesh, fluids, target_compiled) = {
             let world = session.world.lock().unwrap();
             let entities = session.entities.lock().unwrap();
-            let (m, target_compiled) = collect_world_meshes_with_entities_for_target(
+            let (m, target_compiled) = collect_world_meshes_with_entities_for_target_with_distance(
                 &world, &cam, aspect, &entities, target.map(|t| t.camera_section),
+                render_distance_chunks(render_distance),
             );
             (m.opaque, m.fluids, target_compiled)
         };
@@ -4427,7 +4428,7 @@ impl ApplicationHandler for PlayApp {
                     elwt.exit();
                     return;
                 }
-                if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, 1.0) {
+                if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, 1.0, self.options.render_distance) {
                     let message = format!("initial mesh failed: {e}");
                     eprintln!("{message}");
                     self.fatal_error.get_or_insert(message);
@@ -5530,7 +5531,7 @@ impl ApplicationHandler for PlayApp {
             || camera_view_changed
             || entity_due;
         if needs_mesh {
-            if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, partial_tick) {
+            if let Err(e) = ws.rebuild_mesh(&self.session, self.hud.fov_degrees, partial_tick, self.options.render_distance) {
                 let message = format!("mesh rebuild failed: {e}");
                 eprintln!("{message}");
                 self.fatal_error.get_or_insert(message);

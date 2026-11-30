@@ -282,6 +282,11 @@ pub fn collect_world_meshes(world: &World, cam: &Camera, aspect: f32) -> WorldMe
     collect_world_meshes_for_target(world, cam, aspect, None).0
 }
 
+/// Clamp a user-selected render distance into the supported mesh range.
+pub fn render_distance_chunks(setting: u8) -> i32 {
+    (setting as i32).clamp(2, 32)
+}
+
 /// Existing chunk meshing plus one readiness bit for the Native camera section.
 /// The bit is true only when that section belongs to a chunk which passed the
 /// same visibility gates and completed the production mesher call.
@@ -291,6 +296,17 @@ pub fn collect_world_meshes_for_target(
     aspect: f32,
     target: Option<crate::level_loading::SectionPos>,
 ) -> (WorldMeshes, bool) {
+    collect_world_meshes_for_target_with_distance(world, cam, aspect, target, VIEW_DISTANCE_CHUNKS)
+}
+
+pub fn collect_world_meshes_for_target_with_distance(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    target: Option<crate::level_loading::SectionPos>,
+    view_distance: i32,
+) -> (WorldMeshes, bool) {
+    let view_distance = view_distance.clamp(1, 32);
     let (_, _, vp) = camera_matrices(cam, aspect);
     let cam_cx = (cam.eye[0] / 16.0).floor() as i32;
     let cam_cz = (cam.eye[2] / 16.0).floor() as i32;
@@ -299,8 +315,8 @@ pub fn collect_world_meshes_for_target(
     let mut used = 0usize;
     let mut target_compiled = false;
     for chunk in world.chunks() {
-        if (chunk.x - cam_cx).abs() > VIEW_DISTANCE_CHUNKS
-            || (chunk.z - cam_cz).abs() > VIEW_DISTANCE_CHUNKS
+        if (chunk.x - cam_cx).abs() > view_distance
+            || (chunk.z - cam_cz).abs() > view_distance
         {
             continue;
         }
@@ -426,7 +442,22 @@ pub fn collect_world_meshes_with_entities_for_target(
     entities: &EntityTable,
     target: Option<crate::level_loading::SectionPos>,
 ) -> (WorldMeshes, bool) {
-    let (mut meshes, target_compiled) = collect_world_meshes_for_target(world, cam, aspect, target);
+    collect_world_meshes_with_entities_for_target_with_distance(
+        world, cam, aspect, entities, target, VIEW_DISTANCE_CHUNKS,
+    )
+}
+
+pub fn collect_world_meshes_with_entities_for_target_with_distance(
+    world: &World,
+    cam: &Camera,
+    aspect: f32,
+    entities: &EntityTable,
+    target: Option<crate::level_loading::SectionPos>,
+    view_distance: i32,
+) -> (WorldMeshes, bool) {
+    let (mut meshes, target_compiled) = collect_world_meshes_for_target_with_distance(
+        world, cam, aspect, target, view_distance,
+    );
     append_entity_geometry(&mut meshes.opaque, entities);
     (meshes, target_compiled)
 }
@@ -1572,6 +1603,32 @@ mod tests {
         let (_, _, vp) = camera_matrices(&cam, DEFAULT_WIDTH as f32 / DEFAULT_HEIGHT as f32);
         let chunk = empty_chunk_at(-64);
         assert!(!frustum_culls_chunk(vp, cam.eye, &chunk), "default camera culled chunk (0,0)");
+    }
+
+    #[test]
+    fn render_distance_setting_controls_chunk_visibility() {
+        let mut world = World::new();
+        let near = empty_chunk_at(-64);
+        let mut far = empty_chunk_at(-64);
+        far.z = 16;
+        world.insert_chunk(near);
+        world.insert_chunk(far);
+        let cam = Camera {
+            eye: [8.0, 100.0, -8.0],
+            target: [8.0, 100.0, 1000.0],
+            far: 4096.0,
+            ..Camera::default()
+        };
+        assert_eq!(render_distance_chunks(2), 2);
+        assert_eq!(render_distance_chunks(32), 32);
+        let near_meshes = collect_world_meshes_for_target_with_distance(
+            &world, &cam, 1.0, None, render_distance_chunks(2),
+        ).0;
+        let far_meshes = collect_world_meshes_for_target_with_distance(
+            &world, &cam, 1.0, None, render_distance_chunks(32),
+        ).0;
+        assert_eq!(near_meshes.chunks, 1, "render distance 2 must cull the far chunk");
+        assert_eq!(far_meshes.chunks, 2, "render distance 32 must include both chunks");
     }
 
     /// Evidence pin: the real rust_server sends 24 all-zero sky-light layers,

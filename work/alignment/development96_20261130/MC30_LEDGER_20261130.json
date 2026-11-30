@@ -571,8 +571,8 @@
     "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
     "client_completeness_inventory.json#groups.particle_families"
    ],
-   "rust_evidence": "renderer/frame.rs:50, renderer/frame.rs:288-333, renderer/window.rs:5398-5402",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/renderer/frame.rs:286-288 (clamped setting), :299-330 (production view-distance gate), :1609-1631 (visibility test); rust_client/src/renderer/window.rs:359-381 (live window passes the persisted option into mesh collection)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -584,7 +584,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Real camera-based frustum/view-distance culling, meshing and remesh-on-world-change exist, but culling uses a hard-coded VIEW_DISTANCE_CHUNKS constant instead of the render-distance view setting."
+   "implementation_rationale": "The sole stated gap was a hard-coded view distance. The production mesh collector now accepts the persisted render-distance setting, the live window passes it on every mesh rebuild, and a production-path test proves loaded chunks enter or leave the mesh according to the setting while camera frustum culling and remesh behavior remain green.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_CHUNK_VISIBILITY_RENDER_DISTANCE_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.command_execution_feedback",

@@ -1,0 +1,54 @@
+{
+  "family": "client",
+  "slice": "chunk-visibility-render-distance",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "6474a6647",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_client/Cargo.toml --bin mc_client",
+    "result": "ok",
+    "notes": "Release client built and used for the menu entry smoke."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::frame::tests -- --nocapture",
+      "action": "Run frame tests including the new render-distance visibility test.",
+      "observable_output": "10/10 passed. render_distance_setting_controls_chunk_visibility proves render distance 2 includes one loaded chunk and culls a farther loaded chunk, while distance 32 includes both; existing camera/frustum/daylight/render pins remain green.",
+      "log_ref": "terminal: 10 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::window::menu_input_tests::options_menu_controls_persisted_settings_model -- --nocapture",
+      "action": "Regression-check persisted render-distance option model.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib renderer::hud::tests -- --nocapture",
+      "action": "Regression-check HUD and menu geometry after live window wiring changes.",
+      "observable_output": "17/17 passed.",
+      "log_ref": "terminal: 17 passed; 0 failed"
+    },
+    {
+      "entry_point": "mc_client.exe --title --frames 2 with MC_C4_HUD=menu MC_C4_DEBUG=1",
+      "action": "Run the real windowed client entry point.",
+      "observable_output": "Exit code 0; frames 1-3 presented at 1024x768 with hud 516 idx.",
+      "log_ref": "work/mc30_render_distance_smoke.err (gitignored scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.chunk_visibility_and_terrain_rendering",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/renderer/frame.rs:286-288 (clamped setting), :299-330 (production view-distance gate), :1609-1631 (visibility test); rust_client/src/renderer/window.rs:359-381 (live window passes the persisted option into mesh collection)",
+      "rationale": "The sole stated gap was a hard-coded view distance. The production mesh collector now accepts the persisted render-distance setting, the live window passes it on every mesh rebuild, and a production-path test proves loaded chunks enter or leave the mesh according to the setting while camera frustum culling and remesh behavior remain green.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

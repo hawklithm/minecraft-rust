@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 68,
-  "partial": 119,
+  "implemented": 69,
+  "partial": 118,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 26.88
+  "percent": 27.27
  },
  "applied": [
   {
-   "feature_id": "world.fluid.flow",
+   "feature_id": "client.chunk_visibility_and_terrain_rendering",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "WORLD_FLUID_FLOW_20261130.json"
+   "receipt": "CLIENT_CHUNK_VISIBILITY_RENDER_DISTANCE_20261130.json"
   }
  ],
  "skipped": []

@@ -17,7 +17,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.camera_modes_and_transitions | entity_player_rendering | client | IMPLEMENTED | | | |
 | client.chat_display_and_history | session_chat | client | PARTIAL | | | |
 | client.chat_input_and_suggestions | session_chat | client | PARTIAL | | | |
-| client.chunk_visibility_and_terrain_rendering | world_rendering | client | PARTIAL | | | |
+| client.chunk_visibility_and_terrain_rendering | world_rendering | client | IMPLEMENTED | live mesh collector uses persisted RENDER_DISTANCE option | frame suite 10/10 incl. near/far visibility; options 1/1; HUD 17/17; release client smoke exit 0 | particle families are separate ledger entries |
 | client.command_execution_feedback | session_chat | client | PARTIAL | | | |
 | client.connection_and_disconnect_errors | multiplayer_realms | client | PARTIAL | | | |
 | client.container_interaction_semantics | containers_inventory | client | IMPLEMENTED | | | |
