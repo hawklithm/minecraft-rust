@@ -187,6 +187,8 @@ pub fn local_world_list_widgets(width: u32, height: u32, world_count: usize, off
     widgets
 }
 
+pub const CREATE_WORLD_WORLD_TYPE_WIDGET_ID: usize = 6;
+
 pub fn create_world_widgets(width: u32, height: u32) -> Vec<Widget> {
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
@@ -196,8 +198,9 @@ pub fn create_world_widgets(width: u32, height: u32) -> Vec<Widget> {
         Widget::text_field(1, Rect { x, y: cy - 72.0, width: 440.0, height: 30.0 }, "", 128),
         Widget::button(2, Rect { x, y: cy - 22.0, width: 440.0, height: 30.0 }),
         Widget::button(3, Rect { x, y: cy + 18.0, width: 440.0, height: 30.0 }),
-        Widget::button(4, Rect { x, y: cy + 80.0, width: 214.0, height: 30.0 }),
-        Widget::button(5, Rect { x: x + 226.0, y: cy + 80.0, width: 214.0, height: 30.0 }),
+        Widget::button(CREATE_WORLD_WORLD_TYPE_WIDGET_ID, Rect { x, y: cy + 56.0, width: 440.0, height: 30.0 }),
+        Widget::button(4, Rect { x, y: cy + 94.0, width: 214.0, height: 30.0 }),
+        Widget::button(5, Rect { x: x + 226.0, y: cy + 94.0, width: 214.0, height: 30.0 }),
     ]
 }
 
@@ -216,11 +219,23 @@ mod local_world_layout_tests {
     }
 
     #[test]
-    fn create_world_layout_exposes_two_fields_and_settings_actions() {
+    fn create_world_layout_exposes_fields_world_type_and_existing_action_ids() {
         let widgets = create_world_widgets(1024, 768);
         assert!(matches!(widgets.iter().find(|widget| widget.id == 0).unwrap().kind, WidgetKind::TextField { .. }));
         assert!(matches!(widgets.iter().find(|widget| widget.id == 1).unwrap().kind, WidgetKind::TextField { .. }));
-        assert_eq!(widgets.len(), 6);
+        assert_eq!(widgets.iter().map(|widget| widget.id).collect::<Vec<_>>(), vec![0, 1, 2, 3, CREATE_WORLD_WORLD_TYPE_WIDGET_ID, 4, 5]);
+        assert!(matches!(widgets.iter().find(|widget| widget.id == CREATE_WORLD_WORLD_TYPE_WIDGET_ID).unwrap().kind, WidgetKind::Button));
+        assert!(matches!(widgets.iter().find(|widget| widget.id == 4).unwrap().kind, WidgetKind::Button));
+        assert!(matches!(widgets.iter().find(|widget| widget.id == 5).unwrap().kind, WidgetKind::Button));
+
+        let mut ui = ScreenManager::default();
+        let world_type = widgets.iter().find(|widget| widget.id == CREATE_WORLD_WORLD_TYPE_WIDGET_ID).unwrap().clone();
+        assert_eq!(ui.pointer_down((world_type.bounds.x + 1.0, world_type.bounds.y + 1.0)), None);
+        ui.set_widgets(widgets.clone());
+        assert_eq!(ui.pointer_down((world_type.bounds.x + 1.0, world_type.bounds.y + 1.0)), Some(WidgetAction::Activate(CREATE_WORLD_WORLD_TYPE_WIDGET_ID)));
+        ui.set_text_value(0, "Kept while rebuilding");
+        ui.set_widgets(widgets);
+        assert_eq!(ui.text_value(0), Some("Kept while rebuilding"));
     }
 }
 

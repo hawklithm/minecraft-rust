@@ -139,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let chunk = ChunkData {
             x: 0,
             z: 0,
+            min_y: -64,
             sections,
             heightmaps: Vec::new(),
             sky_light: Vec::new(),

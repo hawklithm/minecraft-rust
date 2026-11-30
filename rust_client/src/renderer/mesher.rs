@@ -15,7 +15,7 @@
 //!
 //! Evidence: Pomme `renderer/chunk/mesher.rs` (greedy quads + face shading);
 //! `renderer/pipeline.rs` (vertex packing constants, laid down in E51);
-//! `rust_client/src/world.rs` (24 sections, index 0 = y -64..-49).
+//! `rust_client/src/world.rs` (section zero begins at the chunk's dimension Y).
 //!
 //! Bounded boundary (honest): every non-air block is treated as an opaque
 //! full cube with one sprite per face — no glass/leaves/fluid transparency, no
@@ -30,8 +30,6 @@ use crate::renderer::pipeline::{BlockVertex, SPRITE_BITS, pack_uv, quantize_coor
 use crate::world::{ChunkData, SectionData, World};
 
 pub const AIR: u32 = 0;
-pub const SECTION_COUNT: usize = 24;
-pub const SECTION_Y_MIN: i32 = -64;
 
 /// The six cube faces. `code()` is 1..=6 and indexes `lighter::FACE_SHADE`;
 /// it also occupies the top 3 bits of the packed sprite field.
@@ -173,11 +171,6 @@ pub fn is_fluid_state(state: u32) -> bool {
     fluid_ranges().iter().any(|&(s, e)| state >= s && state <= e)
 }
 
-/// Absolute block Y of a section's bottom layer.
-pub fn section_y(si: usize) -> i32 {
-    SECTION_Y_MIN + si as i32 * 16
-}
-
 /// Block id of the neighbour of `p` along `n`, in absolute terms.
 /// In-section neighbours are read directly; out-of-section ones go through
 /// `World` (unloaded chunks / out-of-world Y count as air).
@@ -190,8 +183,8 @@ fn neighbour_block(chunk: &ChunkData, world: &World, si: usize, p: [usize; 3], n
     if q.iter().all(|&c| (0..16).contains(&c)) {
         return chunk.sections[si].block(q[0] as usize, q[1] as usize, q[2] as usize);
     }
-    let wy = section_y(si) + q[1];
-    if !(-64..320).contains(&wy) {
+    let wy = chunk.section_y(si) + q[1];
+    if !(chunk.min_y()..chunk.max_y()).contains(&wy) {
         return AIR;
     }
     let wx = chunk.x * 16 + q[0];
@@ -254,7 +247,7 @@ fn face_tint(
         return [1.0, 1.0, 1.0];
     }
     let wx = chunk.x * 16 + cell[0] as i32;
-    let wy = section_y(si) + cell[1] as i32;
+    let wy = chunk.section_y(si) + cell[1] as i32;
     let wz = chunk.z * 16 + cell[2] as i32;
     let c = faces::blended_biome_colors(world, wx, wy, wz);
     let rgb = c.color_for(kind);
@@ -581,8 +574,8 @@ pub fn mesh_chunk_split(chunk: &ChunkData, world: &World) -> (ChunkMesh, ChunkMe
 fn mesh_chunk_filtered(chunk: &ChunkData, world: &World, split: bool) -> (ChunkMesh, ChunkMesh) {
     let mut opaque = ChunkMesh::default();
     let mut fluids = ChunkMesh::default();
-    for si in 0..SECTION_COUNT.min(chunk.sections.len()) {
-        let origin = [chunk.x * 16, section_y(si), chunk.z * 16];
+    for si in 0..chunk.sections.len() {
+        let origin = [chunk.x * 16, chunk.section_y(si), chunk.z * 16];
         // E126: 先把本 section 里需要"多盒形状"的方块单独发射（台阶/楼梯/栅栏…），
         // 整块 greedy 路径随后会跳过它们（否则同一个方块会被画两遍）。
         for y in 0..16usize {
@@ -698,11 +691,12 @@ mod tests {
 
     /// A 24-section all-air chunk with no light layers (so `light_at` falls
     /// back to sky=15 / block=0, as a fully exposed section would be).
-    fn empty_chunk() -> ChunkData {
+    fn empty_chunk_at(min_y: i32, section_count: usize) -> ChunkData {
         ChunkData {
             x: 0,
             z: 0,
-            sections: (0..SECTION_COUNT)
+            min_y,
+            sections: (0..section_count)
                 .map(|_| SectionData { blocks: vec![AIR; 4096], biomes: vec![0; 64] })
                 .collect(),
             heightmaps: Vec::new(),
@@ -713,6 +707,10 @@ mod tests {
             empty_sky_y_mask: (1u64 << 24) - 1,
             empty_block_y_mask: 0,
         }
+    }
+
+    fn empty_chunk() -> ChunkData {
+        empty_chunk_at(-64, 24)
     }
 
     fn world_with(chunk: ChunkData) -> World {
@@ -1242,6 +1240,43 @@ mod tests {
         let mesh = mesh_chunk(&chunk, &world);
         let origins: std::collections::BTreeSet<i32> = mesh.vertices.iter().map(|v| v.origin[1]).collect();
         assert_eq!(origins, [-64, 256].into_iter().collect());
+    }
+
+    #[test]
+    fn native_flat_mesh_uses_actual_section_origins_and_vertical_bounds() {
+        let mut chunk = empty_chunk();
+        set_block(&mut chunk, 0, 8, 3, 8, 9); // native flat grass at absolute Y=-61 (local y=3 of section 0)
+        set_block(&mut chunk, 23, 8, 15, 8, 1);
+        assert_eq!(chunk.section_y(0), -64);
+        assert_eq!(chunk.section_y(3), -16);
+        assert_eq!(chunk.section_y(23), 304);
+        assert_eq!(chunk.section_index(-65), None);
+        assert_eq!(chunk.section_index(320), None);
+        assert_eq!(chunk.block_at(8, -61, 8), 9);
+        assert_eq!(chunk.block_at(8, 319, 8), 1);
+        assert_eq!(neighbour_block(&chunk, &World::new(), 0, [8, 0, 8], [0, -1, 0]), AIR);
+        assert_eq!(neighbour_block(&chunk, &World::new(), 23, [8, 15, 8], [0, 1, 0]), AIR);
+
+        let world = world_with(chunk.clone());
+        let mesh = mesh_chunk(&chunk, &world);
+        let origins: std::collections::BTreeSet<i32> =
+            mesh.vertices.iter().map(|v| v.origin[1]).collect();
+        assert_eq!(origins, [-64, 304].into_iter().collect());
+        for (q, &code) in mesh.face_codes.iter().enumerate() {
+            if code != 4 {
+                continue;
+            }
+            let origin_y = mesh.vertices[q * 4].origin[1];
+            let expected_local_y = if origin_y == -64 { 4.0 } else { 16.0 };
+            for vertex in &mesh.vertices[q * 4..q * 4 + 4] {
+                assert_eq!(vertex.origin[1], origin_y);
+                assert!(
+                    (decode_pos(vertex)[1] - expected_local_y).abs() < 1e-4,
+                    "native flat top face local Y: {}",
+                    decode_pos(vertex)[1]
+                );
+            }
+        }
     }
 
     /// Real-data cross-check: mesh the 67717-byte chunk(0,0)/seed 42 wire that

@@ -134,7 +134,6 @@ pub fn clip_distance(
             origin[2] - forward[2] * requested,
         ];
         for (x, y, z) in ray_cells(origin, end) {
-            if !(-64..320).contains(&y) { continue; }
             let Some(state_id) = world.block(x, y, z) else { continue };
             let Some(shape) = table.shape_at(state_id, [x, y, z]) else { continue };
             // EmptyBlockGetter/empty CollisionContext samples cannot stand in
@@ -233,11 +232,46 @@ mod tests {
     }
 
     #[test]
+    fn native_flat_camera_clip_reaches_y319_and_rejects_y320() {
+        use crate::world::{ChunkData, SectionData, World};
+        let mut world = World::new();
+        world.insert_chunk(ChunkData {
+            x: 0,
+            z: 0,
+            min_y: -64,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] })
+                .collect(),
+            heightmaps: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
+        });
+        assert!(world.set_block(1, 319, 0, 1));
+        assert!(!world.set_block(1, 320, 0, 1));
+        // clip_distance casts the ray opposite to `forward`, so aim it at +X.
+        let clipped = clip_distance(&world, [0.5, 319.5, 0.5], [-1.0, 0.0, 0.0], 4.0);
+        assert!(
+            (clipped - 0.519_615_242_270_663).abs() < 1e-6,
+            "native flat upper-section wall clips zoom: {clipped}"
+        );
+        assert_eq!(
+            clip_distance(&world, [0.5, 320.5, 0.5], [-1.0, 0.0, 0.0], 4.0),
+            4.0,
+            "out-of-range Y=320 has no visual collider"
+        );
+    }
+
+    #[test]
     fn camera_clip_uses_native_visual_boxes_for_eight_corner_rays() {
         use crate::world::{ChunkData, SectionData, World};
         let mut world = World::new();
         world.insert_chunk(ChunkData {
             x: -1, z: 0,
+            min_y: -64,
             sections: (0..24).map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] }).collect(),
             heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
             sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,

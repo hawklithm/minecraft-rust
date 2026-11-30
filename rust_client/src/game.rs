@@ -27,7 +27,7 @@ use crate::packet_ids::*;
 use crate::physics::{self, PlayerPhysics, Vec3};
 use crate::world::{
     decode_add_entity, decode_block_update, decode_forget_level_chunk,
-    decode_level_chunk_with_light, decode_light_update, decode_move_entity_pos, decode_remove_entities,
+    decode_level_chunk_with_light_at, decode_light_update, decode_move_entity_pos, decode_remove_entities,
     decode_teleport_entity_pos, EntityTable, World,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -664,6 +664,8 @@ mod level_load_packet_tests {
                 min_y: Some(-64),
                 height: Some(384),
             },
+            is_flat: false,
+            sea_level: 64,
         };
         state.begin_level_load_epoch(17, spawn).unwrap();
         assert!(state.level_chunks_load_start(17));
@@ -690,6 +692,8 @@ mod level_load_packet_tests {
                 min_y: Some(-64),
                 height: Some(384),
             },
+            is_flat: false,
+            sea_level: 64,
         }).unwrap();
         assert!(state.level_chunks_load_start(18));
         let section = crate::level_loading::SectionPos { x: 0, y: 4, z: 0 };
@@ -716,6 +720,8 @@ mod level_load_packet_tests {
         state.begin_level_load_epoch(19, CommonSpawnInfo {
             game_mode: GameMode::Survival,
             dimension: dimension.clone(),
+            is_flat: false,
+            sea_level: 64,
         }).unwrap();
         assert!(state.level_chunks_load_start(19));
         let now = crate::level_loading::monotonic_millis();
@@ -724,6 +730,8 @@ mod level_load_packet_tests {
         assert_eq!(state.begin_level_load_epoch(19, CommonSpawnInfo {
             game_mode: GameMode::Survival,
             dimension,
+            is_flat: false,
+            sea_level: 64,
         }), Some(false), "same dimension still starts a fresh respawn epoch");
         assert!(state.drain_outbox().is_empty(), "the previous epoch's queued ack must not escape");
         assert!(state.level_chunks_load_start(19));
@@ -1192,7 +1200,7 @@ mod interaction_range_tests {
     fn authoritative_range_reaches_a_real_block_past_the_old_constant() {
         use crate::world::{ChunkData, SectionData};
         let mut world = World::new();
-        world.insert_chunk(ChunkData { x:0, z:0,
+        world.insert_chunk(ChunkData { x:0, z:0, min_y: -64,
             sections: vec![SectionData { blocks:vec![0;4096], biomes:vec![0;64] };24],
             heightmaps:Vec::new(), sky_light:Vec::new(), block_light:Vec::new(),
             sky_y_mask:0, block_y_mask:0, empty_sky_y_mask:0, empty_block_y_mask:0 });
@@ -1420,7 +1428,7 @@ mod player_mode_state_tests {
     fn spectator_mayfly_auto_enables_and_syncs_flight() {
         let mut world = World::new();
         world.insert_chunk(crate::world::ChunkData {
-            x: 0, z: 0,
+            x: 0, z: 0, min_y: -64,
             sections: (0..24).map(|_| crate::world::SectionData {
                 blocks: vec![0; 4096], biomes: vec![0; 64],
             }).collect(),
@@ -1462,7 +1470,7 @@ mod player_mode_state_tests {
     fn creative_flight_landing_disables_and_sends_ability_update() {
         let mut world = World::new();
         world.insert_chunk(crate::world::ChunkData {
-            x: 0, z: 0,
+            x: 0, z: 0, min_y: -64,
             sections: (0..24).map(|_| crate::world::SectionData {
                 blocks: vec![0; 4096], biomes: vec![0; 64],
             }).collect(),
@@ -1700,7 +1708,10 @@ fn spawn_net_thread_inner(
                             player_mode.lock().unwrap().apply(event);
                         }
                         GameEvent::Chunk { payload, .. } => {
-                            let chunk = decode_level_chunk_with_light(&payload);
+                            let min_y = net.lock().unwrap().level_load.dimension()
+                                .and_then(|dimension| dimension.valid_bounds())
+                                .map_or(-64, |(min_y, _)| min_y);
+                            let chunk = decode_level_chunk_with_light_at(&payload, min_y);
                             world.lock().unwrap().insert_chunk(chunk);
                             chunks_seen.fetch_add(1, Ordering::Relaxed);
                             dirty.store(true, Ordering::Relaxed);
@@ -2068,6 +2079,7 @@ mod tests {
         world.insert_chunk(crate::world::ChunkData {
             x: 0,
             z: 0,
+            min_y: -64,
             sections,
             heightmaps: Vec::new(),
             sky_light: Vec::new(),

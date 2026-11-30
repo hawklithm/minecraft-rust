@@ -424,6 +424,7 @@ pub fn menu_item_count(page: u8) -> usize {
         3 => 10,
         2 => 3,
         5 => TITLE_MENU_ITEMS.len(),
+        7 => 7,
         _ => MENU_ITEMS.len(),
     }
 }
@@ -431,8 +432,12 @@ pub fn menu_item_count(page: u8) -> usize {
 /// Return the menu row under a physical-pixel cursor position. Bounds match
 /// the highlight rectangles emitted by `build_hud_ex`.
 pub fn menu_item_at(width: u32, height: u32, page: u8, cursor: (f32, f32)) -> Option<usize> {
-    super::screens::pause_menu_widgets(width, height, page, &super::options::ClientOptions::default())
-        .into_iter().find(|widget| widget.bounds.contains(cursor)).map(|widget| widget.id)
+    let widgets = if page == 7 {
+        super::screens::create_world_widgets(width, height)
+    } else {
+        super::screens::pause_menu_widgets(width, height, page, &super::options::ClientOptions::default())
+    };
+    widgets.into_iter().find(|widget| widget.bounds.contains(cursor)).map(|widget| widget.id)
 }
 
 /// Keep FOV controls in the same range and five-degree increments as the
@@ -510,6 +515,13 @@ pub struct HudState {
 pub struct LocalWorldRow {
     pub id: String,
     pub name: String,
+    pub world_preset: crate::local_worlds::LocalWorldPreset,
+}
+
+impl LocalWorldRow {
+    pub fn display_name(&self) -> String {
+        format!("{}  |  {}", self.name, self.world_preset.property().to_uppercase())
+    }
 }
 
 /// E68: HUD-side snapshot of an open container window.
@@ -1115,7 +1127,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                     0 => "CREATE NEW WORLD".into(),
                     1 => if state.selected_local_world.is_some() { "PLAY SELECTED WORLD".into() } else { "SELECT A WORLD".into() },
                     2 => "BACK".into(),
-                    row_id => state.local_worlds.get(row_id.saturating_sub(1000)).map(|world| world.name.clone()).unwrap_or_default(),
+                    row_id => state.local_worlds.get(row_id.saturating_sub(1000)).map(LocalWorldRow::display_name).unwrap_or_default(),
                 }).collect(),
             7 => {
                 let name = state.screen_manager.text_value(0).unwrap_or("");
@@ -1125,6 +1137,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                     format!("SEED  {}", if seed.is_empty() { "<OPTIONAL>" } else { seed }),
                     format!("GAME MODE  {}  (CLICK TO CHANGE)", state.create_world_settings.game_mode.property().to_uppercase()),
                     format!("DIFFICULTY  {}  (CLICK TO CHANGE)", state.create_world_settings.difficulty.property().to_uppercase()),
+                    format!("WORLD TYPE  {}  (CLICK TO CHANGE)", state.create_world_settings.world_preset.property().to_uppercase()),
                     "CREATE WORLD".into(),
                     "BACK".into(),
                 ]
@@ -1740,6 +1753,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_world_rows_display_the_saved_preset() {
+        assert_eq!(menu_item_count(7), 7);
+        let mut row = LocalWorldRow {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "Preset World".into(),
+            world_preset: crate::local_worlds::LocalWorldPreset::Normal,
+        };
+        assert_eq!(row.display_name(), "Preset World  |  DEFAULT");
+        row.world_preset = crate::local_worlds::LocalWorldPreset::Flat;
+        assert_eq!(row.display_name(), "Preset World  |  FLAT");
+    }
+
+    #[test]
     fn creative_layout_uses_vanilla_logical_slots_and_auto_scale() {
         let at_1024 = CreativeLayout::for_viewport(1024, 768, 0);
         assert_eq!(at_1024.scale, 3);
@@ -1970,6 +1996,9 @@ mod tests {
         assert_eq!(menu_item_at(w, h, 2, (400.0, 298.0)), Some(2));
         assert_eq!(menu_item_at(w, h, 0, (100.0, 230.0)), None);
         assert_eq!(menu_item_at(w, h, 1, (400.0, 450.0)), None);
+        let world_type = crate::renderer::screens::create_world_widgets(w, h).into_iter()
+            .find(|widget| widget.id == crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID).unwrap();
+        assert_eq!(menu_item_at(w, h, 7, (world_type.bounds.x + 1.0, world_type.bounds.y + 1.0)), Some(crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID));
     }
 
     #[test]

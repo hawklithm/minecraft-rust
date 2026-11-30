@@ -561,7 +561,7 @@ mod tests {
                 checked_override += 1;
             } else if state.flags & OUTLINE_EXACT != 0 {
                 let result = pick(cache, from, to, |x, y, z| {
-                    if [x, y, z] == pos && (-64..320).contains(&y) {
+                    if [x, y, z] == pos {
                         Some(state_id)
                     } else {
                         Some(0)
@@ -576,7 +576,7 @@ mod tests {
                 checked_exact_geometry += 1;
             } else {
                 let result = pick(cache, from, to, |x, y, z| {
-                    if [x, y, z] == pos && (-64..320).contains(&y) {
+                    if [x, y, z] == pos {
                         Some(state_id)
                     } else {
                         Some(0)
@@ -606,7 +606,7 @@ mod tests {
                 vec3_f64(&case["from"]),
                 vec3_f64(&case["to"]),
                 |x, y, z| {
-                    if [x, y, z] == pos && (-64..320).contains(&y) {
+                    if [x, y, z] == pos {
                         Some(state_id)
                     } else {
                         Some(0)
@@ -651,6 +651,43 @@ mod tests {
                 assert!((h.world[2] - -0.9375).abs() < 1e-7);
             }
             other => panic!("expected exact chest hit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_flat_picking_uses_absolute_y_through_y319() {
+        use crate::world::{ChunkData, SectionData, World};
+        let cache = PickCache::embedded().expect("NPS1 cache validated");
+        let mut world = World::new();
+        world.insert_chunk(ChunkData {
+            x: 0,
+            z: 0,
+            min_y: -64,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] })
+                .collect(),
+            heightmaps: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
+        });
+        assert!(world.set_block(8, -61, 8, 9)); // native flat grass
+        assert!(world.set_block(8, 319, 8, 1));
+        assert_eq!(world.block(8, 320, 8), None);
+        let state_at = |x: i32, y: i32, z: i32| world.block(x, y, z);
+        match pick(&cache, [8.5, -59.5, 8.5], [8.5, -63.5, 8.5], state_at) {
+            PickResult::Exact(hit) => {
+                assert_eq!(hit.block, [8, -61, 8]);
+                assert_eq!(hit.face, Face::Up);
+            }
+            other => panic!("expected native flat grass hit, got {other:?}"),
+        }
+        match pick(&cache, [8.5, 323.0, 8.5], [8.5, 316.0, 8.5], state_at) {
+            PickResult::Exact(hit) => assert_eq!(hit.block, [8, 319, 8]),
+            other => panic!("expected native flat upper-block hit, got {other:?}"),
         }
     }
 

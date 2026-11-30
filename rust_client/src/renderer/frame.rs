@@ -216,16 +216,16 @@ pub fn camera_ubo_bytes(cam: &Camera, aspect: f32) -> [u8; CAMERA_UBO_BYTES] {
 /// A corner-by-corner clip-space test is NOT correct here — a chunk is 384
 /// blocks tall, so the frustum can pass straight through its middle while all
 /// eight corners are outside (this exact bug was caught by the unit test).
-pub fn frustum_culls_chunk(vp: Mat4, eye: [f32; 3], cx: i32, cz: i32) -> bool {
+pub fn frustum_culls_chunk(vp: Mat4, eye: [f32; 3], chunk: &ChunkData) -> bool {
     let c = vp.to_cols_array();
     let row = |i: usize| Vec4::new(c[i], c[4 + i], c[8 + i], c[12 + i]);
     let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
     let planes = [r0 + r3, r3 - r0, r1 + r3, r3 - r1, r2, r3 - r2];
-    let x0 = (cx * 16) as f32 - eye[0];
+    let x0 = (chunk.x * 16) as f32 - eye[0];
     let x1 = x0 + 16.0;
-    let y0 = -64.0 - eye[1];
-    let y1 = 320.0 - eye[1];
-    let z0 = (cz * 16) as f32 - eye[2];
+    let y0 = chunk.min_y() as f32 - eye[1];
+    let y1 = chunk.max_y() as f32 - eye[1];
+    let z0 = (chunk.z * 16) as f32 - eye[2];
     let z1 = z0 + 16.0;
     for p in planes {
         let px = if p.x >= 0.0 { x1 } else { x0 };
@@ -304,14 +304,14 @@ pub fn collect_world_meshes_for_target(
         {
             continue;
         }
-        if frustum_culls_chunk(vp, cam.eye, chunk.x, chunk.z) {
+        if frustum_culls_chunk(vp, cam.eye, chunk) {
             continue;
         }
         let (mut m, mut f) = mesh_chunk_split(chunk, world);
         if let Some(target) = target {
             if chunk.x == target.x && chunk.z == target.z {
-                let section_base_y = target.y.saturating_mul(16);
-                target_compiled = crate::world::ChunkData::section_index(section_base_y)
+                target_compiled = target.y.checked_mul(16)
+                    .and_then(|section_base_y| chunk.section_index(section_base_y))
                     .and_then(|index| chunk.sections.get(index))
                     .is_some();
             }
@@ -443,6 +443,26 @@ pub fn collect_world_mesh_with_entities(
 }
 
 #[cfg(test)]
+fn empty_chunk_at(min_y: i32) -> ChunkData {
+    ChunkData {
+        x: 0,
+        z: 0,
+        min_y,
+        sections: (0..24).map(|_| crate::world::SectionData {
+            blocks: vec![0; 4096],
+            biomes: vec![0; 64],
+        }).collect(),
+        heightmaps: Vec::new(),
+        sky_light: Vec::new(),
+        block_light: Vec::new(),
+        sky_y_mask: 0,
+        block_y_mask: 0,
+        empty_sky_y_mask: 0,
+        empty_block_y_mask: 0,
+    }
+}
+
+#[cfg(test)]
 mod c4_3_tests {
     use super::*;
     use crate::world::ClientEntity;
@@ -450,21 +470,7 @@ mod c4_3_tests {
     #[test]
     fn target_collection_reports_only_a_loaded_camera_section() {
         let mut world = World::new();
-        world.insert_chunk(crate::world::ChunkData {
-            x: 0,
-            z: 0,
-            sections: (0..24).map(|_| crate::world::SectionData {
-                blocks: vec![0; 4096],
-                biomes: vec![0; 64],
-            }).collect(),
-            heightmaps: Vec::new(),
-            sky_light: Vec::new(),
-            block_light: Vec::new(),
-            sky_y_mask: 0,
-            block_y_mask: 0,
-            empty_sky_y_mask: 0,
-            empty_block_y_mask: 0,
-        });
+        world.insert_chunk(empty_chunk_at(-64));
         let cam = Camera { eye: [8.0, 80.0, -8.0], target: [8.0, 80.0, 8.0], ..Camera::default() };
         let target = crate::level_loading::SectionPos { x: 0, y: 5, z: 0 };
         let (_, compiled) = collect_world_meshes_for_target(&world, &cam, 1.0, Some(target));
@@ -473,6 +479,27 @@ mod c4_3_tests {
             &world, &cam, 1.0, Some(crate::level_loading::SectionPos { x: 0, y: 20, z: 0 }),
         );
         assert!(!missing, "out-of-range target sections are not reported compiled");
+    }
+
+    #[test]
+    fn native_flat_target_uses_chunk_section_coordinates() {
+        let mut world = World::new();
+        world.insert_chunk(empty_chunk_at(-64));
+        let cam = Camera {
+            eye: [8.0, 319.5, -8.0],
+            target: [8.0, 319.5, 8.0],
+            ..Camera::default()
+        };
+        let target = crate::level_loading::SectionPos { x: 0, y: 19, z: 0 };
+        let (_, compiled) = collect_world_meshes_for_target(&world, &cam, 1.0, Some(target));
+        assert!(compiled, "native flat section 19 covers Y=304..319");
+        let (_, missing) = collect_world_meshes_for_target(
+            &world,
+            &cam,
+            1.0,
+            Some(crate::level_loading::SectionPos { x: 0, y: 20, z: 0 }),
+        );
+        assert!(!missing, "Y=320 is outside the native flat chunk");
     }
 
     #[test]
@@ -1527,8 +1554,11 @@ mod tests {
             ..Camera::default()
         };
         let (_, _, vp) = camera_matrices(&cam, 1.0);
-        assert!(!frustum_culls_chunk(vp, cam.eye, 0, 0), "chunk (0,0) must be visible");
-        assert!(frustum_culls_chunk(vp, cam.eye, 0, -20), "chunk far behind must be culled");
+        let chunk = empty_chunk_at(-64);
+        let mut behind = empty_chunk_at(-64);
+        behind.z = -20;
+        assert!(!frustum_culls_chunk(vp, cam.eye, &chunk), "chunk (0,0) must be visible");
+        assert!(frustum_culls_chunk(vp, cam.eye, &behind), "chunk far behind must be culled");
     }
 
     /// Evidence pin: the CLI's default camera must actually see the one chunk
@@ -1540,7 +1570,8 @@ mod tests {
         let cam_cz = (cam.eye[2] / 16.0).floor() as i32;
         assert!((0 - cam_cz).abs() <= VIEW_DISTANCE_CHUNKS, "view distance too small");
         let (_, _, vp) = camera_matrices(&cam, DEFAULT_WIDTH as f32 / DEFAULT_HEIGHT as f32);
-        assert!(!frustum_culls_chunk(vp, cam.eye, 0, 0), "default camera culled chunk (0,0)");
+        let chunk = empty_chunk_at(-64);
+        assert!(!frustum_culls_chunk(vp, cam.eye, &chunk), "default camera culled chunk (0,0)");
     }
 
     /// Evidence pin: the real rust_server sends 24 all-zero sky-light layers,
@@ -1551,6 +1582,7 @@ mod tests {
         let blank = ChunkData {
             x: 0,
             z: 0,
+            min_y: -64,
             sections: Vec::new(),
             heightmaps: Vec::new(),
             sky_light: vec![vec![0i8; 2048]; 24],

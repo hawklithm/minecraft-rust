@@ -251,6 +251,85 @@ mod tests {
         wait_stopped(&mut reopened).expect("reopened world shuts down cleanly");
     }
 
+    fn connect_flat_spawn(address: SocketAddr) -> (crate::client::ClientResult, crate::client::PlayerPosition) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, mut live) = crate::client::LiveClient::connect(
+                &address.ip().to_string(), address.port(), "IntegratedTest", false,
+            ).await;
+            assert!(result.connected && result.logged_in && result.finish_configuration,
+                "normal LiveClient connection failed: {result:?}");
+            let min_y = result.initial_spawn_info.as_ref()
+                .and_then(|spawn| spawn.dimension.valid_bounds())
+                .map_or(-64, |(min_y, _)| min_y);
+            assert_eq!(min_y, -64, "Native default flat keeps overworld dimension bounds");
+            let spawn_info = result.initial_spawn_info.as_ref().unwrap();
+            assert!(spawn_info.is_flat);
+            assert_eq!(spawn_info.sea_level, -63);
+            assert_eq!(spawn_info.dimension.dimension_key, "minecraft:overworld");
+            assert_eq!(spawn_info.dimension.holder_id, 0);
+            let mut decoded = crate::world::World::new();
+            for payload in &result.chunk_payloads {
+                decoded.insert_chunk(crate::world::decode_level_chunk_with_light_at(payload, min_y));
+            }
+            // Wire chunk palettes carry block-state ids, not block ids:
+            // grass_block default state is 9 (block id 8).
+            assert_eq!(decoded.block(8, -61, 8), Some(9),
+                "real flat chunk payload must decode grass at absolute Y=-61");
+            assert_eq!(decoded.block(8, -60, 8), Some(crate::mining::AIR));
+            assert_eq!(decoded.block(8, -65, 8), None);
+            assert_eq!(decoded.block(8, 320, 8), None);
+            let mut live = live.expect("successful login keeps the live connection");
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                assert!(Instant::now() < deadline, "flat client did not receive authoritative spawn");
+                for event in live.poll_game_events(Duration::from_millis(100)).await {
+                    if let crate::client::GameEvent::PlayerPosition(position) = event {
+                        return (result, position);
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn flat_world_live_client_saves_and_cold_reopens_at_native_spawn() {
+        let world = TestWorld::new();
+        let mut flat = config(&world);
+        flat.world_preset = rust_server::WorldPreset::Flat;
+        let mut server = IntegratedServerController::start(flat.clone()).unwrap();
+        let (_, spawn) = connect_flat_spawn(wait_ready(&mut server));
+        let (x, y, z) = spawn.pos;
+        assert_eq!((x, y, z), (8.5, -60.0, 8.5));
+        wait_stopped(&mut server).expect("flat world normal-exit save succeeds");
+
+        let sidecar = rust_server::sidecar_path(&world.0);
+        let saved = rust_server::WorldGenSavedData::read(&sidecar).unwrap();
+        assert_eq!(saved.seed(), 42);
+        assert_eq!(
+            rust_server::WorldgenPlan::from_saved_data(&saved).unwrap().profile(),
+            rust_server::DimensionProfile::FLAT,
+        );
+        let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 99).unwrap();
+        let chunk = storage.load_chunk_checked(0, 0).unwrap().expect("flat spawn chunk saved");
+        assert_eq!(chunk.sections[0].y, -4);
+        assert_eq!(chunk.sections[23].y, 19);
+        assert_eq!(chunk.block_at(8, -61, 8), rust_server::GRASS_BLOCK);
+        assert_eq!(chunk.height_surface(8, 8), -60);
+        let level = rust_server::WorldStorage::read_level_checked(&world.0).unwrap().unwrap();
+        assert_eq!((level.shared_spawn.x, level.shared_spawn.y, level.shared_spawn.z), (8, -60, 8));
+
+        flat.world_preset = rust_server::WorldPreset::Normal;
+        let mut reopened = IntegratedServerController::start(flat).unwrap();
+        let (_, spawn) = connect_flat_spawn(wait_ready(&mut reopened));
+        assert_eq!(spawn.pos, (8.5, -60.0, 8.5));
+        wait_stopped(&mut reopened).expect("cold flat reopen succeeds");
+        assert_eq!(
+            rust_server::WorldGenSavedData::read(&sidecar).unwrap().root(),
+            saved.root(),
+        );
+    }
+
     #[test]
     fn startup_failure_is_joined_and_a_new_controller_can_retry() {
         let world = TestWorld::new();

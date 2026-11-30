@@ -61,7 +61,8 @@ impl SectionData {
 pub struct ChunkData {
     pub x: i32,
     pub z: i32,
-    /// 24 sections, index 0 = y -64..-49, index 23 = y 320..335.
+    pub min_y: i32,
+    /// 24 sections beginning at `min_y`; Native overworld flat starts at Y=-64.
     pub sections: Vec<SectionData>,
     /// Heightmaps (id, values) — id 1=WORLD_SURFACE, 4=MOTION_BLOCKING,
     /// 5=MOTION_BLOCKING_NO_LEAVES. Values are per-column (256 columns).
@@ -80,19 +81,35 @@ pub struct ChunkData {
 }
 
 impl ChunkData {
+    pub fn min_y(&self) -> i32 {
+        self.min_y
+    }
+
+    pub fn max_y(&self) -> i32 {
+        self.min_y + self.sections.len() as i32 * 16
+    }
+
+    pub fn section_y(&self, si: usize) -> i32 {
+        self.min_y + si as i32 * 16
+    }
+
     /// Section index for an absolute block Y.
-    pub fn section_index(y: i32) -> Option<usize> {
-        if y < -64 || y >= 320 {
+    pub fn section_index(&self, y: i32) -> Option<usize> {
+        if y < self.min_y || y >= self.max_y() {
             return None;
         }
-        Some(((y + 64) >> 4) as usize)
+        Some(((y - self.min_y) >> 4) as usize)
     }
 
     /// Block-state id at absolute block coords.
     pub fn block(&self, x: usize, y: i32, z: usize) -> u32 {
-        let si = Self::section_index(y).expect("y out of bounds");
-        let ly = (y + 64) & 15;
+        let si = self.section_index(y).expect("y out of bounds");
+        let ly = (y - self.min_y) & 15;
         self.sections[si].block(x, ly as usize, z)
+    }
+
+    pub fn block_at(&self, x: usize, y: i32, z: usize) -> u32 {
+        self.block(x, y, z)
     }
 }
 
@@ -131,13 +148,16 @@ impl World {
 
     /// Block-state id at absolute block coords, if the chunk is loaded.
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        let section = ChunkData::section_index(y)?;
         let chunk_x = (x as i32) >> 4;
         let chunk_z = (z as i32) >> 4;
         self.chunks
             .get(&(chunk_x, chunk_z))
-            .and_then(|c| c.sections.get(section))
-            .map(|s| s.block((x as u32 & 15) as usize, (y & 15) as usize, (z as u32 & 15) as usize))
+            .and_then(|chunk| {
+                let section = chunk.section_index(y)?;
+                chunk.sections.get(section).map(|s| {
+                    s.block((x & 15) as usize, ((y - chunk.min_y) & 15) as usize, (z & 15) as usize)
+                })
+            })
     }
 
     /// E125: biome registry id at absolute block coords (the section's 4×4×4
@@ -145,11 +165,11 @@ impl World {
     /// matching `BiomeColors`' "no chunk → no tint" behaviour closely enough for
     /// terrain rendering (chunk borders are inside the loaded view anyway).
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u32 {
-        let Some(si) = ChunkData::section_index(y) else { return 0 };
         let Some(chunk) = self.chunks.get(&(x >> 4, z >> 4)) else { return 0 };
+        let Some(si) = chunk.section_index(y) else { return 0 };
         match chunk.sections.get(si) {
             Some(sec) => {
-                let ly = ((y + 64) & 15) as usize;
+                let ly = ((y - chunk.min_y) & 15) as usize;
                 sec.biome((x & 15) as usize, ly, (z & 15) as usize)
             }
             None => 0,
@@ -168,11 +188,11 @@ impl World {
     /// world. Returns false for an unloaded chunk / out-of-range Y (the
     /// update is dropped rather than panicking).
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u32) -> bool {
-        let Some(si) = ChunkData::section_index(y) else { return false };
         let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else { return false };
+        let Some(si) = chunk.section_index(y) else { return false };
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
-        let ly = ((y + 64) & 15) as usize;
+        let ly = ((y - chunk.min_y) & 15) as usize;
         let idx = ((ly << 4) | lz) << 4 | lx;
         if si >= chunk.sections.len() || idx >= chunk.sections[si].blocks.len() {
             return false;
@@ -406,7 +426,7 @@ mod e91_tests {
     fn chunk(x: i32, z: i32) -> ChunkData {
         let world_section_mask = (1u64 << 25) - 2; // official wire bits 1..=24; bit 0/25 are padding
         ChunkData {
-            x, z,
+            x, z, min_y: -64,
             sections: (0..24)
                 .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
                 .collect(),
@@ -546,7 +566,7 @@ mod e64_tests {
 
     fn empty_chunk(x: i32, z: i32) -> ChunkData {
         ChunkData {
-            x, z,
+            x, z, min_y: -64,
             sections: (0..24)
                 .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
                 .collect(),
@@ -583,7 +603,7 @@ mod c4_3_tests {
 
     fn chunk() -> ChunkData {
         ChunkData {
-            x: 0, z: 0,
+            x: 0, z: 0, min_y: -64,
             sections: (0..24).map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] }).collect(),
             heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
             sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
@@ -1001,6 +1021,10 @@ impl World {
 /// The payload does NOT include the packet-id varint (that is stripped by the
 /// frame layer before this is called).
 pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
+    decode_level_chunk_with_light_at(payload, -64)
+}
+
+pub fn decode_level_chunk_with_light_at(payload: &[u8], min_y: i32) -> ChunkData {
     let mut off = 0usize;
     let x = i32::from_be_bytes(payload[off..off + 4].try_into().unwrap());
     off += 4;
@@ -1047,7 +1071,7 @@ pub fn decode_level_chunk_with_light(payload: &[u8]) -> ChunkData {
         read_light_layers(payload, &mut off);
 
     ChunkData {
-        x, z, sections, heightmaps, sky_light, block_light,
+        x, z, min_y, sections, heightmaps, sky_light, block_light,
         sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask,
     }
 }
@@ -1202,6 +1226,40 @@ mod tests {
         assert_eq!(chunk.sky_light.len(), 1);
         assert_eq!(chunk.sky_light[0][100], 12);
         assert_eq!(chunk.block_light.len(), 0);
+    }
+
+    #[test]
+    fn zero_based_dimension_maps_blocks_biomes_and_updates_by_absolute_y() {
+        let payload = build_cb42_payload(&all_air_section_buffer(), &[vec![15i8; 2048]]);
+        let mut chunk = decode_level_chunk_with_light_at(&payload, 0);
+        assert_eq!(chunk.section_y(0), 0);
+        assert_eq!(chunk.section_y(23), 368);
+        assert_eq!(chunk.section_index(-1), None);
+        assert_eq!(chunk.section_index(0), Some(0));
+        assert_eq!(chunk.section_index(383), Some(23));
+        assert_eq!(chunk.section_index(384), None);
+        chunk.sections[0].blocks[((3 << 4) | 2) << 4 | 1] = 37;
+        chunk.sections[0].biomes[0] = 7;
+        let mut world = World::new();
+        world.insert_chunk(chunk);
+        assert_eq!(world.block(1, 3, 2), Some(37));
+        assert_eq!(world.biome(1, 3, 2), 7);
+        assert!(world.set_block(1, 3, 2, 42));
+        assert_eq!(world.block(1, 3, 2), Some(42));
+        assert_eq!(world.block(1, -1, 2), None);
+        assert_eq!(world.block(1, 384, 2), None);
+        assert!(!world.set_block(1, -1, 2, 1));
+    }
+
+    #[test]
+    fn zero_based_chunk_decode_retains_wire_section_zero_at_world_y_zero() {
+        let payload = build_cb42_payload(&all_air_section_buffer(), &[vec![15i8; 2048]]);
+        let chunk = decode_level_chunk_with_light_at(&payload, 0);
+        assert_eq!(chunk.min_y, 0);
+        assert_eq!(chunk.block(0, 0, 0), 0);
+        assert_eq!(chunk.block(0, 383, 15), 0);
+        assert_eq!(crate::renderer::lighter::light_at(&chunk, 0, 0, 0, 0), (15, 0));
+        assert_eq!(decode_level_chunk_with_light(&payload).min_y, -64);
     }
 
     #[test]

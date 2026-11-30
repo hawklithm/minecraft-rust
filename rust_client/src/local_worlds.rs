@@ -31,12 +31,28 @@ impl LocalDifficulty {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalWorldPreset {
+    #[default]
+    Normal,
+    Flat,
+}
+
+impl LocalWorldPreset {
+    pub fn property(self) -> &'static str {
+        match self { Self::Normal => "default", Self::Flat => "flat" }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSettings {
     pub name: String,
     pub seed: String,
     pub game_mode: LocalGameMode,
     pub difficulty: LocalDifficulty,
+    #[serde(default)]
+    pub world_preset: LocalWorldPreset,
     #[serde(default)]
     pub hardcore: bool,
     #[serde(default)]
@@ -49,6 +65,7 @@ impl Default for WorldSettings {
     fn default() -> Self {
         Self { name: "New World".into(), seed: String::new(),
             game_mode: LocalGameMode::Survival, difficulty: LocalDifficulty::Normal,
+            world_preset: LocalWorldPreset::Normal,
             hardcore: false, allow_commands: false, difficulty_locked: false }
     }
 }
@@ -198,6 +215,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_settings_default_and_legacy_marker_use_normal_preset() {
+        assert_eq!(WorldSettings::default().world_preset, LocalWorldPreset::Normal);
+        let legacy = r#"{
+            "format":1,
+            "protocol":777,
+            "data_version":5023,
+            "id":"0123456789abcdef0123456789abcdef",
+            "settings":{
+                "name":"Legacy World",
+                "seed":"42",
+                "game_mode":"survival",
+                "difficulty":"normal",
+                "hardcore":false,
+                "allow_commands":false,
+                "difficulty_locked":false
+            }
+        }"#;
+        let marker: WorldMarker = serde_json::from_str(legacy).unwrap();
+        assert_eq!(marker.settings.world_preset, LocalWorldPreset::Normal);
+    }
+
+    #[test]
+    fn flat_world_preset_roundtrips_in_marker_json() {
+        let settings = WorldSettings { world_preset: LocalWorldPreset::Flat, ..WorldSettings::default() };
+        let marker = WorldMarker {
+            format: 1,
+            protocol: 777,
+            data_version: 5023,
+            id: "0123456789abcdef0123456789abcdef".into(),
+            settings,
+        };
+        let encoded = serde_json::to_value(&marker).unwrap();
+        assert_eq!(encoded["format"], 1);
+        assert_eq!(encoded["protocol"], 777);
+        assert_eq!(encoded["data_version"], 5023);
+        assert_eq!(encoded["settings"]["world_preset"], "flat");
+        let decoded: WorldMarker = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.settings.world_preset, LocalWorldPreset::Flat);
+    }
+
+    #[test]
     fn owned_worlds_preserve_settings_and_ignore_unowned_saves() {
         let mut random = [0; 16];
         rand::thread_rng().fill_bytes(&mut random);
@@ -206,7 +264,7 @@ mod tests {
         assert!(repository.list().unwrap().is_empty());
         let settings = WorldSettings { name: "本地世界 / ..".into(), seed: "-9223372036854775808".into(),
             game_mode: LocalGameMode::Creative, difficulty: LocalDifficulty::Hard,
-            allow_commands: true, ..WorldSettings::default() };
+            world_preset: LocalWorldPreset::Flat, allow_commands: true, ..WorldSettings::default() };
         let world = repository.create(settings.clone()).unwrap();
         assert_eq!(world.directory.parent(), Some(root.as_path()));
         assert_eq!(repository.open(&world.id).unwrap().settings, settings);
@@ -219,7 +277,9 @@ mod tests {
         fs::write(alien.join("level.dat"), b"unowned").unwrap();
         assert!(repository.open("../world").is_err());
         assert!(repository.open("0123456789abcdef0123456789abcdef").is_err());
-        assert_eq!(repository.list().unwrap().len(), 2);
+        let listed = repository.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.iter().find(|listed| listed.id == world.id).unwrap().settings.world_preset, LocalWorldPreset::Flat);
         let hardcore = repository.create(WorldSettings {
             hardcore: true, ..settings.clone()
         }).unwrap();

@@ -98,8 +98,11 @@ fn main() {
 
     if render {
         let mut world = mc_client::world::World::new();
+        let min_y = result.initial_spawn_info.as_ref()
+            .and_then(|spawn| spawn.dimension.valid_bounds())
+            .map_or(-64, |(min_y, _)| min_y);
         for payload in &result.chunk_payloads {
-            let chunk = mc_client::world::decode_level_chunk_with_light(payload);
+            let chunk = mc_client::world::decode_level_chunk_with_light_at(payload, min_y);
             println!("decoded chunk          : ({}, {})", chunk.x, chunk.z);
             world.insert_chunk(chunk);
         }
@@ -155,8 +158,11 @@ fn run_play(
 
     // 2. decode the initial chunk batch into the shared world
     let mut world = mc_client::world::World::new();
+    let min_y = result.initial_spawn_info.as_ref()
+        .and_then(|spawn| spawn.dimension.valid_bounds())
+        .map_or(-64, |(min_y, _)| min_y);
     for payload in &result.chunk_payloads {
-        let chunk = mc_client::world::decode_level_chunk_with_light(payload);
+        let chunk = mc_client::world::decode_level_chunk_with_light_at(payload, min_y);
         println!("decoded chunk          : ({}, {})", chunk.x, chunk.z);
         world.insert_chunk(chunk);
     }

@@ -867,28 +867,15 @@ mod tests {
     use super::*;
     use crate::world::{ChunkData, SectionData};
 
-    fn flat_world(floor_y: i32, block_id: u32) -> World {
+    fn flat_world_at(min_y: i32, floor_y: i32, block_id: u32) -> World {
         let mut world = World::new();
-        // one chunk: fill sections below floor_y with block_id, above air.
-        let mut sections = Vec::with_capacity(24);
-        for si in 0..24usize {
-            let y0 = -64 + si as i32 * 16;
-            let mut blocks = vec![0u32; 4096];
-            for local in 0..16usize {
-                if (y0 + local as i32) < floor_y {
-                    for z in 0..16usize {
-                        for x in 0..16usize {
-                            blocks[((local << 4) | z) << 4 | x] = block_id;
-                        }
-                    }
-                }
-            }
-            sections.push(SectionData { blocks, biomes: vec![0u32; 64] });
-        }
-        world.insert_chunk(ChunkData {
+        let mut chunk = ChunkData {
             x: 0,
             z: 0,
-            sections,
+            min_y,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
+                .collect(),
             heightmaps: Vec::new(),
             sky_light: Vec::new(),
             block_light: Vec::new(),
@@ -896,7 +883,37 @@ mod tests {
             block_y_mask: 0,
             empty_sky_y_mask: 0,
             empty_block_y_mask: 0,
-        });
+        };
+        for si in 0..chunk.sections.len() {
+            let y0 = chunk.section_y(si);
+            let section = &mut chunk.sections[si];
+            for local in 0..16usize {
+                if (y0 + local as i32) < floor_y {
+                    for z in 0..16usize {
+                        for x in 0..16usize {
+                            section.blocks[((local << 4) | z) << 4 | x] = block_id;
+                        }
+                    }
+                }
+            }
+        }
+        world.insert_chunk(chunk);
+        world
+    }
+
+    fn flat_world(floor_y: i32, block_id: u32) -> World {
+        flat_world_at(-64, floor_y, block_id)
+    }
+
+    fn native_flat_world() -> World {
+        let mut world = flat_world_at(-64, -64, 1);
+        for (y, id) in [(-63, 2), (-62, 2), (-61, 9)] {
+            for z in 0..16 {
+                for x in 0..16 {
+                    assert!(world.set_block(x, y, z, id));
+                }
+            }
+        }
         world
     }
 
@@ -965,10 +982,24 @@ mod tests {
     /// Stone below `water_bottom`, water in `[water_bottom, water_top)`, air above.
     fn water_world(water_bottom: i32, water_top: i32) -> World {
         let mut world = World::new();
-        let mut sections = Vec::with_capacity(24);
-        for si in 0..24usize {
-            let y0 = -64 + si as i32 * 16;
-            let mut blocks = vec![0u32; 4096];
+        let mut chunk = ChunkData {
+            x: 0,
+            z: 0,
+            min_y: -64,
+            sections: (0..24)
+                .map(|_| SectionData { blocks: vec![0u32; 4096], biomes: vec![0u32; 64] })
+                .collect(),
+            heightmaps: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+            sky_y_mask: 0,
+            block_y_mask: 0,
+            empty_sky_y_mask: 0,
+            empty_block_y_mask: 0,
+        };
+        for si in 0..chunk.sections.len() {
+            let y0 = chunk.section_y(si);
+            let section = &mut chunk.sections[si];
             for local in 0..16usize {
                 let y = y0 + local as i32;
                 let id = if y < water_bottom {
@@ -983,24 +1014,12 @@ mod tests {
                 }
                 for z in 0..16usize {
                     for x in 0..16usize {
-                        blocks[((local << 4) | z) << 4 | x] = id;
+                        section.blocks[((local << 4) | z) << 4 | x] = id;
                     }
                 }
             }
-            sections.push(SectionData { blocks, biomes: vec![0u32; 64] });
         }
-        world.insert_chunk(ChunkData {
-            x: 0,
-            z: 0,
-            sections,
-            heightmaps: Vec::new(),
-            sky_light: Vec::new(),
-            block_light: Vec::new(),
-            sky_y_mask: 0,
-            block_y_mask: 0,
-            empty_sky_y_mask: 0,
-            empty_block_y_mask: 0,
-        });
+        world.insert_chunk(chunk);
         world
     }
 
@@ -1089,6 +1108,62 @@ mod tests {
     }
 
     #[test]
+    fn native_flat_player_falls_and_lands_on_grass() {
+        let world = native_flat_world();
+        let mut p = PlayerPhysics::new(Vec3::new(8.5, -57.0, 8.5));
+        for _ in 0..40 {
+            tick(&mut p, &world, 0.0, 0.0, 0.0, 0.0, false, false);
+        }
+        assert!((p.position.y - -60.0).abs() < 1e-7, "native flat grass top is Y=-60: {}", p.position.y);
+        assert!(p.on_ground, "player must collide with the Y=-61 grass block");
+    }
+
+    #[test]
+    fn native_flat_collision_blocks_horizontal_movement() {
+        let mut world = native_flat_world();
+        // The wall must occupy the feet layer (Y=-60), not the grass layer below.
+        assert!(world.set_block(9, -60, 8, 1));
+        let player = Aabb::player(Vec3::new(8.5, -60.0, 8.5), STANDING_HEIGHT);
+        let (resolved, _) = resolve_collision(
+            &world,
+            player,
+            Vec3::new(1.0, 0.0, 0.0),
+            STEP_HEIGHT as f64,
+            true,
+        );
+        assert!((resolved.x - 0.2).abs() < 1e-7, "wall at X=9 stops the player: {resolved:?}");
+        assert_eq!(resolved.y, 0.0);
+        assert_eq!(resolved.z, 0.0);
+    }
+
+    #[test]
+    fn native_flat_out_of_range_and_unloaded_y_are_safe_air() {
+        let mut world = native_flat_world();
+        assert!(world.set_block(8, 319, 8, 1));
+        assert_eq!(world.block(8, 319, 8), Some(1));
+        for y in [-65, 320] {
+            assert_eq!(world.block(8, y, 8), None);
+            assert!(!world.set_block(8, y, 8, 1));
+            let region = Aabb::new(
+                Vec3::new(8.2, y as f64, 8.2),
+                Vec3::new(8.8, y as f64 + 0.6, 8.8),
+            );
+            assert!(block_aabbs(&world, &region).is_empty(), "Y={y} must have no colliders");
+        }
+        let below = Aabb::player(Vec3::new(8.5, -67.0, 8.5), STANDING_HEIGHT);
+        let (movement, on_ground) = resolve_collision(
+            &world,
+            below,
+            Vec3::new(0.0, -1.0, 0.0),
+            STEP_HEIGHT as f64,
+            false,
+        );
+        assert_eq!(movement, Vec3::new(0.0, -1.0, 0.0));
+        assert!(!on_ground);
+        assert!(no_collision(&World::new(), &below));
+    }
+
+    #[test]
     fn jump_rises_then_lands() {
         let world = flat_world(64, 1);
         let mut p = PlayerPhysics::new(Vec3::new(8.0, 64.0, 8.0));
@@ -1145,6 +1220,7 @@ mod tests {
         let mut negative = World::new();
         negative.insert_chunk(ChunkData {
             x: -1, z: -1,
+            min_y: -64,
             sections: (0..24).map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] }).collect(),
             heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
             sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,

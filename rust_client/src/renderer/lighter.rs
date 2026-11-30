@@ -132,25 +132,23 @@ fn face_normal(code: u32) -> [i32; 3] {
 /// the light sampler must agree, otherwise every exposed chunk-border cliff
 /// is rendered black. `Some` = an in-chunk cell (possibly a different section).
 fn outside_cell(
+    chunk: &ChunkData,
     si: usize,
     x: usize,
     y: usize,
     z: usize,
     n: [i32; 3],
 ) -> Option<(usize, usize, usize, usize)> {
-    const MIN_Y: i32 = -64;
-    const MAX_Y: i32 = 320;
-    let abs_y = MIN_Y + si as i32 * 16 + y as i32 + n[1];
+    let abs_y = chunk.section_y(si) + y as i32 + n[1];
     let nx = x as i32 + n[0];
     let nz = z as i32 + n[2];
     if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
         return None; // border of this chunk → sky-exposed in our world model
     }
-    if abs_y < MIN_Y || abs_y >= MAX_Y {
+    let Some(os) = chunk.section_index(abs_y) else {
         return Some((si, x, y, z)); // outside the world vertically: keep own cell
-    }
-    let rel = abs_y - MIN_Y;
-    Some((rel as usize / 16, nx as usize, rel as usize % 16, nz as usize))
+    };
+    Some((os, nx as usize, (abs_y - chunk.min_y()) as usize & 15, nz as usize))
 }
 
 /// The `light_tint` vertex attribute (RGB brightness + alpha 1).
@@ -182,7 +180,7 @@ pub fn face_light_full(
     sample_face: u32, shade_face: u32, emission: u8,
 ) -> [f32; 4] {
     let n = face_normal(sample_face);
-    let mut l = match outside_cell(si, x, y, z, n) {
+    let mut l = match outside_cell(chunk, si, x, y, z, n) {
         // Border face: the neighbour chunk is unloaded, so the mesher emitted
         // this face as exposed to air → full daylight.
         None => 1.0,
@@ -369,7 +367,10 @@ mod tests {
         ChunkData {
             x: 0,
             z: 0,
-            sections: Vec::new(),
+            min_y: -64,
+            sections: (0..SECTION_COUNT)
+                .map(|_| crate::world::SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] })
+                .collect(),
             heightmaps: Vec::new(),
             sky_light: sky,
             block_light: block,
@@ -481,6 +482,19 @@ mod tests {
         let side = face_light(&c, 4, 5, 15, 5, 1);
         assert!(top[0] > 0.9, "top face should see daylight, got {}", top[0]);
         assert!(side[0] < 0.1, "buried side face should stay dark, got {}", side[0]);
+    }
+
+    #[test]
+    fn native_flat_lighting_crosses_sections_and_clamps_at_dimension_bounds() {
+        let mut layers = vec![vec![0i8; 2048]; SECTION_COUNT];
+        layers[1] = vec![-1i8; 2048];
+        let c = chunk_with_light((1u64 << 25) - 2, 0, layers, Vec::new());
+        let top = face_light(&c, 0, 5, 15, 5, 4);
+        let side = face_light(&c, 0, 5, 15, 5, 1);
+        assert!(top[0] > 0.9, "Y=-49 top face must sample native flat Y=-48: {top:?}");
+        assert!(side[0] < 0.1, "side face remains in dark section zero: {side:?}");
+        assert!(face_light(&c, 0, 5, 0, 5, 3)[0] < 0.1, "below Y=-64 keeps own light");
+        assert!(face_light(&c, 23, 5, 15, 5, 4)[0] < 0.1, "above Y=319 keeps own light");
     }
 
     /// A face on the chunk border is emitted by the mesher as "exposed to

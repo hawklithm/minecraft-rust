@@ -37,6 +37,7 @@ use crate::renderer::hud::{
     adjust_fov, build_hud_ex, HudPipeline, HudState, HudVertex,
 };
 use crate::renderer::options::{options_path, ClientOptions};
+use crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID;
 use crate::renderer::pipeline::{BlockPipeline, OutlinePipeline};
 use crate::renderer::rhi::{create_render_pass, new as vulkan_context_new, Swapchain, VulkanContext};
 use pyronyx::khr::surface::SurfacePhysicalDevice;
@@ -1282,6 +1283,13 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             };
             (false, false)
         }
+        (7, CREATE_WORLD_WORLD_TYPE_WIDGET_ID) => {
+            hud.create_world_settings.world_preset = match hud.create_world_settings.world_preset {
+                crate::local_worlds::LocalWorldPreset::Normal => crate::local_worlds::LocalWorldPreset::Flat,
+                crate::local_worlds::LocalWorldPreset::Flat => crate::local_worlds::LocalWorldPreset::Normal,
+            };
+            (false, false)
+        }
         (7, 4) => {
             let mut settings = hud.create_world_settings.clone();
             settings.name = hud.screen_manager.text_value(0).unwrap_or(&settings.name).to_owned();
@@ -1297,6 +1305,13 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             (false, false)
         }
         _ => (false, false),
+    }
+}
+
+fn server_world_preset(preset: crate::local_worlds::LocalWorldPreset) -> rust_server::WorldPreset {
+    match preset {
+        crate::local_worlds::LocalWorldPreset::Normal => rust_server::WorldPreset::Normal,
+        crate::local_worlds::LocalWorldPreset::Flat => rust_server::WorldPreset::Flat,
     }
 }
 
@@ -2271,8 +2286,11 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
         };
         eprintln!("[connection:{generation}] connect_ready finish_configuration={} chunks={} chunk_batch_finished={} entity_added={} game_mode={:?} abilities={:?}", client_result.finish_configuration, client_result.chunk_payloads.len(), client_result.chunk_batch_finished, client_result.entity_added, client_result.game_mode, client_result.player_abilities);
         let mut world = crate::world::World::new();
+        let initial_min_y = client_result.initial_spawn_info.as_ref()
+            .and_then(|spawn| spawn.dimension.valid_bounds())
+            .map_or(-64, |(min_y, _)| min_y);
         for payload in &client_result.chunk_payloads {
-            world.insert_chunk(crate::world::decode_level_chunk_with_light(payload));
+            world.insert_chunk(crate::world::decode_level_chunk_with_light_at(payload, initial_min_y));
         }
         eprintln!("[connection:{generation}] initial_world chunks={} empty={}", client_result.chunk_payloads.len(), world.is_empty());
         if world.is_empty() {
@@ -2382,7 +2400,7 @@ mod shift_input_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
-    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, AttackEdge};
+    use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::game::InputState;
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -2431,15 +2449,23 @@ mod menu_input_tests {
         hud.screen_manager.set_widgets(crate::renderer::screens::create_world_widgets(1024, 768));
         hud.screen_manager.set_text_value(0, "CPU Route World");
         hud.screen_manager.set_text_value(1, "1234");
+        hud.menu_index = crate::renderer::screens::CREATE_WORLD_WORLD_TYPE_WIDGET_ID;
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.create_world_settings.world_preset, crate::local_worlds::LocalWorldPreset::Flat);
+        activate_menu_item(&mut hud);
+        assert_eq!(hud.create_world_settings.world_preset, crate::local_worlds::LocalWorldPreset::Normal);
+        activate_menu_item(&mut hud);
         hud.menu_index = 4;
         activate_menu_item(&mut hud);
         let request = hud.create_world_request.take().expect("create action reaches world controller");
         assert_eq!(request.name, "CPU Route World");
         assert_eq!(request.seed, "1234");
+        assert_eq!(request.world_preset, crate::local_worlds::LocalWorldPreset::Flat);
 
         hud.local_worlds.push(crate::renderer::hud::LocalWorldRow {
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "CPU Route World".into(),
+            world_preset: request.world_preset,
         });
         hud.menu_page = 6;
         hud.menu_index = 1000;
@@ -2448,6 +2474,12 @@ mod menu_input_tests {
         hud.menu_index = 1;
         activate_menu_item(&mut hud);
         assert_eq!(hud.start_local_world_request.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn local_world_preset_maps_client_choices_to_server_choices() {
+        assert!(matches!(server_world_preset(crate::local_worlds::LocalWorldPreset::Normal), rust_server::WorldPreset::Normal));
+        assert!(matches!(server_world_preset(crate::local_worlds::LocalWorldPreset::Flat), rust_server::WorldPreset::Flat));
     }
 
     #[test]
@@ -2643,6 +2675,7 @@ impl PlayApp {
                     self.hud.local_worlds = worlds.into_iter().map(|world| crate::renderer::hud::LocalWorldRow {
                         id: world.id,
                         name: world.settings.name,
+                        world_preset: world.settings.world_preset,
                     }).collect();
                     self.hud.local_world_scroll = self.hud.local_world_scroll.min(self.hud.local_worlds.len().saturating_sub(6));
                     self.hud.selected_local_world = None;
@@ -2657,7 +2690,11 @@ impl PlayApp {
             self.hud.create_world_settings = settings.clone();
             match self.local_worlds.create(settings) {
                 Ok(world) => {
-                    self.hud.local_worlds.push(crate::renderer::hud::LocalWorldRow { id: world.id, name: world.settings.name });
+                    self.hud.local_worlds.push(crate::renderer::hud::LocalWorldRow {
+                        id: world.id,
+                        name: world.settings.name,
+                        world_preset: world.settings.world_preset,
+                    });
                     self.hud.selected_local_world = Some(self.hud.local_worlds.len() - 1);
                     self.hud.local_world_scroll = self.hud.local_worlds.len().saturating_sub(6);
                     self.hud.menu_page = 6;
@@ -2675,6 +2712,7 @@ impl PlayApp {
                         world_dir: world.directory.clone(),
                         level_name: world.settings.name.clone(),
                         seed: world.settings.seed.clone(),
+                        world_preset: server_world_preset(world.settings.world_preset),
                         game_mode: match world.settings.game_mode {
                             crate::local_worlds::LocalGameMode::Survival => rust_server::GameMode::Survival,
                             crate::local_worlds::LocalGameMode::Creative if !world.settings.hardcore => rust_server::GameMode::Creative,
@@ -5626,12 +5664,10 @@ impl ApplicationHandler for PlayApp {
             if let Some(chunk) = world.chunk(cx, cz) {
                 let x = (cam.eye[0].floor() as i32).rem_euclid(16) as usize;
                 let z = (cam.eye[2].floor() as i32).rem_euclid(16) as usize;
-                for wy in (38..=70).rev() {
-                    let si = ((wy - crate::renderer::mesher::SECTION_Y_MIN) / 16) as usize;
-                    if si >= chunk.sections.len() {
-                        continue;
-                    }
-                    let ly = (wy - crate::renderer::mesher::SECTION_Y_MIN).rem_euclid(16) as usize;
+                let camera_y = cam.eye[1].floor() as i32;
+                for wy in (camera_y - 32..=camera_y + 32).rev() {
+                    let Some(si) = chunk.section_index(wy) else { continue };
+                    let ly = (wy - chunk.min_y()).rem_euclid(16) as usize;
                     let block = chunk.sections[si].block(x, ly, z);
                     let (sky, blk) = crate::renderer::lighter::light_at(chunk, si, x, ly, z);
                     eprintln!("[light] y={wy} block={block} sky={sky} block_light={blk}");
