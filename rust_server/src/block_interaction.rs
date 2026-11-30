@@ -119,8 +119,9 @@
 //!    particles (2019/2020) and the random horizontal pop
 //!    impulse are not
 //!    reproduced (deterministic zero impulse).
-//!  - dig
-//!    range (isWithinBlockInteractionRange) is not enforced.
+//!  - dig reach uses the pinned `Player.isWithinBlockInteractionRange` boxes
+//!    (|dx|<=3, |dy|<=2, |dz|<=3); arbitrary attribute-modified reach remains
+//!    future work.
 //!  - the loot evaluator is the verified subset
 //!    above (self-drops + the two
 //!    stone-family alternatives); the full 1202-table data-driven evaluation
@@ -10043,6 +10044,18 @@ impl PlayerInteraction {
         self.ack_up_to = self.ack_up_to.max(sequence as i32);
     }
 
+    /// `Player.isWithinBlockInteractionRange`, pinned for the default reach used by
+    /// the existing bed admission check: |dx|<=3, |dy|<=2, |dz|<=3.
+    fn within_dig_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
+        let Some(player) = self.player_key.and_then(|key| world.players.get(&key)) else {
+            return false;
+        };
+        let (x, y, z) = pos;
+        (player.0 - x as f64).abs() <= 3.0
+            && (player.1 - y as f64).abs() <= 2.0
+            && (player.2 - z as f64).abs() <= 3.0
+    }
+
     /// `BlockBehaviour#getDestroyProgress`
 /// for the block at pos with this
     /// player's
@@ -10121,6 +10134,11 @@ impl PlayerInteraction {
         self.refresh_held_enchantments(world);
         let held = self.held_item(world);
         let pos = packet.pos;
+        if !self.within_dig_reach(world, pos) {
+            self.destroying = None;
+            self.last_sent_state = -1;
+            return effects;
+        }
         // vanilla:
 // pos.getY() > maxY -> echo the current state (L168-171).
         if pos.1 >= world.max_y() {
@@ -16813,6 +16831,8 @@ mod tests {
         let pos = (5, 70, 5);
         let mut w = world_with_surface_block(pos, DIRT);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (5.5, 71.0, 5.5));
         // START at game_ticks 0.
         let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
         assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { pos: p, .. } if *p == pos)));
@@ -16852,10 +16872,43 @@ mod tests {
     }
 
     #[test]
+    fn dig_reach_rejects_out_of_range_start_stop_and_creative_insta_break() {
+        let pos = (6, 70, 6);
+        let far = (20, 70, 6);
+        let mut w = world_with_surface_block(pos, DIRT);
+        w.set_block(far, DIRT);
+        w.players.insert(1, (6.5, 71.0, 6.5));
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, far, DIR_UP, 1));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Destruction { .. } | Effect::BlockUpdate { .. } | Effect::SpawnItem { .. })));
+        assert_eq!(w.block(far), Some(DIRT));
+        assert!(it.tick(&mut w).iter().any(|e| matches!(e, Effect::Ack { sequence: 1 })));
+
+        it.creative = true;
+        let fx = it.handle_player_action(&mut w, action(Action::StartDestroyBlock, far, DIR_UP, 2));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { .. } | Effect::SpawnItem { .. })));
+        assert_eq!(w.block(far), Some(DIRT));
+        assert!(it.tick(&mut w).iter().any(|e| matches!(e, Effect::Ack { sequence: 2 })));
+
+        it.creative = false;
+        it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 3));
+        for _ in 0..14 {
+            it.tick(&mut w);
+        }
+        let fx = it.handle_player_action(&mut w, action(Action::StopDestroyBlock, pos, DIR_UP, 4));
+        assert!(fx.iter().any(|e| matches!(e, Effect::BlockUpdate { block_id: AIR, .. })));
+        assert_eq!(w.block(pos), Some(AIR));
+    }
+
+    #[test]
     fn dig_stone_bare_hand_needs_150_ticks_and_drops_nothing() {
         let pos = (3, 20, 3);
         let mut w = world_with_surface_block(pos, STONE);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (3.5, 21.0, 3.5));
         it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
         for _ in 0..149 {
             it.tick(&mut w);
@@ -16872,6 +16925,8 @@ mod tests {
         let pos = (5, 70, 5);
         let mut w = world_with_surface_block(pos, DIRT);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (5.5, 71.0, 5.5));
         it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
         it.tick(&mut w); // game_ticks 1
         // STOP after 1 elapsed tick: total = 0.0667*2 = 0.13 < 0.7 ->
@@ -16897,6 +16952,8 @@ mod tests {
         let pos = (5, 70, 5);
         let mut w = world_with_surface_block(pos, DIRT);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (5.5, 71.0, 5.5));
         it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
         let fx = it.handle_player_action(&mut w, action(Action::AbortDestroyBlock, pos, DIR_UP, 2));
         assert!(fx.iter().any(|e| matches!(e, Effect::Destruction { progress: 255, .. })));
@@ -16925,6 +16982,8 @@ mod tests {
 // data: crate::nbt::Compound::new(),
 // });
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (5.5, 71.0, 5.5));
         it.handle_player_action(&mut w, action(Action::StartDestroyBlock, pos, DIR_UP, 1));
         for _ in 0..14 {
             it.tick(&mut w);
@@ -17050,6 +17109,8 @@ mod tests {
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+        w.players.insert(1, (8.5, -59.0, 8.5));
         // Bedrock START: destroy_time -1 -> progress 0 -> normal dig session,
         // never
 // completes (progress 0 broadcast).

@@ -1,0 +1,48 @@
+{
+  "family": "srv_entities",
+  "slice": "mining-reach-admission",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "387c5e013",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Built rust_server/target/release/rust_server.exe (16967168 bytes, 2026-11-30T22:27:30+08:00)."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib block_interaction::tests -- --nocapture",
+      "action": "Run dig/mining production-path regression tests including the new near/far reach test.",
+      "observable_output": "dig suite 4/4 passed; unbreakable_and_unloaded_positions 1/1 passed. New test dig_reach_rejects_out_of_range_start_stop_and_creative_insta_break proves out-of-reach START/STOP and creative START produce no destruction and leave the block intact, while an in-reach normal dig completes.",
+      "log_ref": "terminal: 4 passed; 0 failed, then 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_mining_reach.py 25867 (isolated local rust_server, RCON 25877, online-mode=false, white-list=false, gamemode=creative, seed 42)",
+      "action": "Login with the current UUID-bearing hello, acknowledge spawn teleport and send player-loaded, apply an authoritative move to (9.5,71,11), then START/STOP dig at near (9,70,9) and far (20,70,9). Verify CB block_update and RCON getblock after each.",
+      "observable_output": "7/7 checks passed: near stone placed; far stone placed; creative mode enabled; near START yields CB block_update; near RCON getblock is minecraft:air; far START/STOP yields no CB block_update; far RCON getblock remains minecraft:stone.",
+      "log_ref": "terminal: === MC30 mining reach: 7/7 checks passed ===; work/test_mining_reach.py"
+    },
+    {
+      "entry_point": "rust_server MC_E153_TRACE=1 MC_DEBUG_INTERACT=1 server log",
+      "action": "Inspect authoritative movement admission and interaction effects during the same probe.",
+      "observable_output": "position_applied player=... x=9.500 y=71.000 z=11.000; near START before=minecraft:stone#1 after=minecraft:air#0 outcome=block-state-changed effects=2; far START and STOP before=minecraft:stone#1 after=minecraft:stone#1 outcome=no-block-state-change effects=0.",
+      "log_ref": "E:/Temp/mc30_mining_reach_trace_20261130/server_stderr.log and server_stdout.log (local scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.mining",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/block_interaction.rs:118-124 (scope note), :10049-10058 (within_dig_reach gate), :10116-10135 (gate before every dig branch), :16875-16909 (production-path reach test)",
+      "rationale": "The ledger's single remaining server.mining gap was reach validation. The production dig path now applies the pinned default interaction box |dx|<=3, |dy|<=2, |dz|<=3 before start, stop, abort, creative insta-break and delayed completion; the packet sequence is still acknowledged. A real socket/RCON probe proves a near block breaks and a far block neither changes nor broadcasts.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

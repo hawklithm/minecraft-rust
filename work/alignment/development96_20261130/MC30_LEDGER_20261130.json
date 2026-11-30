@@ -5378,8 +5378,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.server.network.ServerGamePacketListenerImpl"
    ],
-   "rust_evidence": "block_interaction.rs:9008,block_interaction.rs:8990,block_interaction.rs:123",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/block_interaction.rs:118-124 (scope note), :10049-10058 (within_dig_reach gate), :10116-10135 (gate before every dig branch), :16875-16909 (production-path reach test)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -5392,7 +5392,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Dig start/progress/abort, hardness, tool speed and completion are implemented, but reach validation is explicitly not enforced."
+   "implementation_rationale": "The ledger's single remaining server.mining gap was reach validation. The production dig path now applies the pinned default interaction box |dx|<=3, |dy|<=2, |dz|<=3 before start, stop, abort, creative insta-break and delayed completion; the packet sequence is still acknowledged. A real socket/RCON probe proves a near block breaks and a far block neither changes nor broadcasts.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_MINING_REACH_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.mob_ai",

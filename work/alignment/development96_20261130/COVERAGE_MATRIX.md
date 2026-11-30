@@ -151,7 +151,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.melee | entities_ai | server | PARTIAL | | | |
 | server.menu_sync | menus | server | IMPLEMENTED | | | |
 | server.menu_types | menus | server | PARTIAL | | | |
-| server.mining | block_interaction | server | PARTIAL | | | |
+| server.mining | block_interaction | server | IMPLEMENTED | real socket SB_PLAYER_ACTION after move + teleport ack | cargo dig tests 4/4 + unbreakable 1/1; work/test_mining_reach.py 7/7 with RCON getblock + MC_E153_TRACE position_applied | arbitrary attribute-modified reach remains out of scope for this pinned default box |
 | server.mob_ai | entities_ai | server | PARTIAL | | | |
 | server.network_encryption | session_authority | server | IMPLEMENTED | | | |
 | server.network_framing | session_authority | server | IMPLEMENTED | | | |
