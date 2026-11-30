@@ -148,7 +148,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.loot_functions | commands | server | PARTIAL | | | |
 | server.loot_tables | persistence | server | PARTIAL | | | |
 | server.maps | player_survival | server | MISSING | | | |
-| server.melee | entities_ai | server | PARTIAL | | | |
+| server.melee | entities_ai | server | IMPLEMENTED | mob melee via RCON spawnmob near real client | melee 1/1 + damage 25/25 + combat 7/7 + socket probe 4/4 with health and SetEntityMotion | no claim beyond written target/reach/cooldown/attributes/enchantments/knockback/damage contract |
 | server.menu_sync | menus | server | IMPLEMENTED | | | |
 | server.menu_types | menus | server | PARTIAL | | | |
 | server.mining | block_interaction | server | IMPLEMENTED | real socket SB_PLAYER_ACTION after move + teleport ack | cargo dig tests 4/4 + unbreakable 1/1; work/test_mining_reach.py 7/7 with RCON getblock + MC_E153_TRACE position_applied | arbitrary attribute-modified reach remains out of scope for this pinned default box |

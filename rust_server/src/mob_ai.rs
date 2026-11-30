@@ -741,6 +741,9 @@ impl MobAi {
                     {
                         let damage = melee_damage_for(world.difficulty);
                         let source = crate::damage::DamageSource {
+                            // `LivingEntity#hurtServer` receives the attacking entity as
+                            // the damage source, so knockback points away from the mob.
+                            position: Some(next),
                             cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
                             ..crate::damage::DamageSource::of_type(DAMAGE_MOB_ATTACK)
                         };
@@ -1146,6 +1149,11 @@ mod tests {
         // The player actually lost health through the E74 pipeline.
         let v = w.vitals.get(&1).unwrap();
         assert!(v.health < 20.0, "melee damage must reach vitals");
+        let knockback = w.pending_damage.last()
+            .and_then(|event| event.outcome.knockback)
+            .expect("melee hit must emit knockback");
+        assert!(knockback.0 > 0.0, "knockback must push away from the mob at x=8: {knockback:?}");
+        assert!(knockback.1 > 0.0, "grounded knockback must include upward motion: {knockback:?}");
     }
 
     #[test]

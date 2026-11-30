@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 70,
-  "partial": 117,
+  "implemented": 71,
+  "partial": 116,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 27.67
+  "percent": 28.06
  },
  "applied": [
   {
-   "feature_id": "server.sleep",
+   "feature_id": "server.melee",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_SLEEP_20261130.json"
+   "receipt": "SERVER_MELEE_KNOCKBACK_20261130.json"
   }
  ],
  "skipped": []

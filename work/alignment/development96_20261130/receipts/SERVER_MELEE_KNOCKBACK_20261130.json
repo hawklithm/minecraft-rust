@@ -1,0 +1,54 @@
+{
+  "family": "srv_entities",
+  "slice": "melee-mob-knockback",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "6ef48f5b7",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server built and used for the socket/RCON melee probe."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib mob_ai::tests::e120_zombie_melee_hits_player_and_cooldowns -- --nocapture",
+      "action": "Run the production melee test with a new knockback assertion.",
+      "observable_output": "1/1 passed: melee hit lands, cooldown gates the next swing, health drops, and the queued DamageOutcome carries upward/away knockback from the mob.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib damage::tests -- --nocapture",
+      "action": "Run the damage suite after changing the melee DamageSource position.",
+      "observable_output": "25/25 passed, including knockback direction/resistance/no-knockback sources.",
+      "log_ref": "terminal: 25 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib combat -- --nocapture",
+      "action": "Run combat regression suite.",
+      "observable_output": "7/7 passed.",
+      "log_ref": "terminal: 7 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_melee_knockback.py 25945 (isolated local rust_server, RCON 25946, seed 42, normal difficulty)",
+      "action": "Login with current protocol, place a floor, spawn a zombie 0.8 blocks from the player, and observe health plus entity-motion packets.",
+      "observable_output": "4/4 checks passed: floor placed, zombie spawned via RCON, CB_SET_HEALTH received after the melee hit, and CB_SET_ENTITY_MOTION received from the damage pipeline.",
+      "log_ref": "terminal: === MC30 melee knockback: 4/4 checks passed ===; work/test_melee_knockback.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.melee",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/mob_ai.rs:743-748 (mob melee source position), :1135-1157 (production melee/knockback test); rust_server/src/damage.rs:274-277, :340-370 (knockback computation); rust_server/src/connection.rs:1935-1939 (CB_SET_ENTITY_MOTION dispatch)",
+      "rationale": "The sole stated gap was mob knockback. Mob melee now supplies the attacking entity's position in the DamageSource so the standard damage pipeline computes knockback away from the mob and connection code emits SetEntityMotion. Production tests and a real socket/RCON melee probe prove health loss plus a knockback motion packet.",
+      "verification_ref": "verification[3]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

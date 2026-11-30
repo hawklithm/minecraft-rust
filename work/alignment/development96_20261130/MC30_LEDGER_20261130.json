@@ -5318,8 +5318,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.entity.LivingEntity"
    ],
-   "rust_evidence": "connection.rs:2941 SB_ATTACK handler,:3038 total_attack_damage,:3030 strength,:3039 reset_attack_ticks; damage.rs:455 attack_strength_scale",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/mob_ai.rs:743-748 (mob melee source position), :1135-1157 (production melee/knockback test); rust_server/src/damage.rs:274-277, :340-370 (knockback computation); rust_server/src/connection.rs:1935-1939 (CB_SET_ENTITY_MOTION dispatch)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -5332,7 +5332,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Reach/target, cooldown, attributes, enchantments, and crit damage are wired; mob knockback is not applied."
+   "implementation_rationale": "The sole stated gap was mob knockback. Mob melee now supplies the attacking entity's position in the DamageSource so the standard damage pipeline computes knockback away from the mob and connection code emits SetEntityMotion. Production tests and a real socket/RCON melee probe prove health loss plus a knockback motion packet.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_MELEE_KNOCKBACK_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.menu_sync",
