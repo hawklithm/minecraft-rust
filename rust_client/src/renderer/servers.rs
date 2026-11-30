@@ -145,6 +145,38 @@ pub enum ServerRowPing {
     Failed(String),
 }
 
+/// HUD-facing status text for a server-list row. Version metadata is shown when
+/// available, and a non-26.3 protocol is surfaced instead of silently connecting.
+pub fn server_row_status_text(ping: Option<&ServerRowPing>) -> String {
+    match ping {
+        Some(ServerRowPing::Pending) => "PINGING".to_owned(),
+        Some(ServerRowPing::Ready(status)) => {
+            let mut parts = vec![format!(
+                "{} ms  {}/{}",
+                status.latency_ms,
+                status.players_online.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                status.players_max.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            )];
+            if let Some(name) = &status.version_name {
+                parts.push(format!("v{}", name));
+            }
+            if let Some(protocol) = status.version_protocol {
+                if protocol != 777 {
+                    parts.push(format!("INCOMPATIBLE PROTOCOL {protocol}"));
+                }
+            } else {
+                parts.push("PROTOCOL UNKNOWN".to_owned());
+            }
+            if !status.description.is_empty() {
+                parts.push(status.description.clone());
+            }
+            parts.join("  ")
+        }
+        Some(ServerRowPing::Failed(error)) => format!("FAILED: {error}"),
+        None => "NOT PINGED".to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerRowRuntime {
     entry: ServerEntry,
@@ -434,6 +466,35 @@ mod tests {
         assert_eq!(list.remove(0).unwrap().address, "127.0.0.1:25566");
         assert!(list.edit(9, "missing", "localhost").is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn status_rows_show_latency_version_players_description_and_incompatibility() {
+        let ready = ServerPingStatus {
+            description: "Hello world".into(),
+            version_name: Some("26.3".into()),
+            version_protocol: Some(777),
+            players_online: Some(2),
+            players_max: Some(20),
+            latency_ms: 17,
+        };
+        let text = server_row_status_text(Some(&ServerRowPing::Ready(ready.clone())));
+        assert!(text.contains("17 ms"), "{text}");
+        assert!(text.contains("2/20"), "{text}");
+        assert!(text.contains("v26.3"), "{text}");
+        assert!(text.contains("Hello world"), "{text}");
+        assert!(!text.contains("INCOMPATIBLE"), "{text}");
+
+        let old = ServerPingStatus { version_name: Some("old".into()), version_protocol: Some(765), ..ready.clone() };
+        let text = server_row_status_text(Some(&ServerRowPing::Ready(old)));
+        assert!(text.contains("vold"), "{text}");
+        assert!(text.contains("INCOMPATIBLE PROTOCOL 765"), "{text}");
+
+        let unknown = ServerPingStatus { version_name: None, version_protocol: None, ..ready };
+        assert!(server_row_status_text(Some(&ServerRowPing::Ready(unknown))).contains("PROTOCOL UNKNOWN"));
+        assert_eq!(server_row_status_text(Some(&ServerRowPing::Pending)), "PINGING");
+        assert_eq!(server_row_status_text(Some(&ServerRowPing::Failed("closed".into()))), "FAILED: closed");
+        assert_eq!(server_row_status_text(None), "NOT PINGED");
     }
 
     #[test]

@@ -2711,8 +2711,8 @@
     "net/minecraft/client/gui/screens/ConnectScreen.class",
     "com/mojang/realmsclient/RealmsMainScreen.class"
    ],
-   "rust_evidence": "rust_client/src/renderer/servers.rs:302-342; rust_client/src/renderer/hud.rs:1176-1188",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/renderer/servers.rs:148-180 (server_row_status_text), :337-370 (parsed version metadata from real status ping), :467-494 (formatter test), rust_client/src/renderer/hud.rs:1209 (server rows use the shared formatter)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -2724,7 +2724,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Status requests parse latency/version/players/description and time out safely, but only latency/players/description are shown and incompatible-version status is not handled."
+   "implementation_rationale": "Status ping already performed a real 26.3 handshake, parsed latency/version/players/description, verified pong and handled timeout/failure without blocking. The remaining gap was that version and incompatible-version status were invisible; the HUD now displays version name, flags non-777 protocol as INCOMPATIBLE, labels unknown protocol, and preserves pending/failed/unpinged states through one shared testable formatter.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_SERVER_STATUS_PING_DISPLAY_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.server_transfer",

@@ -72,7 +72,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.registry_backed_client_content | native_data_coverage | client | PARTIAL | | | |
 | client.resource_pack_selection | resources_language | client | MISSING | | | |
 | client.resource_reload_lifecycle | resources_language | client | MISSING | | | |
-| client.server_status_and_ping | multiplayer_realms | client | PARTIAL | | | |
+| client.server_status_and_ping | multiplayer_realms | client | IMPLEMENTED | multiplayer server list status refresh | renderer::servers tests 8/8 incl. real localhost 26.3 status ping; HUD 17/17; release client menu smoke exit 0 | none for this slice; Realms-specific services remain separate entries |
 | client.server_transfer | multiplayer_realms | client | MISSING | | | |
 | client.session_and_account_service_states | progression_services | client | PARTIAL | | | |
 | client.sky_and_celestial_rendering | world_rendering | client | MISSING | | | |

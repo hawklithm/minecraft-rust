@@ -1206,14 +1206,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                     row_id => {
                         let index = row_id.saturating_sub(1000);
                         state.servers.servers.get(index).map(|entry| {
-                            let status = match state.server_runtime.ping(index) {
-                                Some(super::servers::ServerRowPing::Pending) => "PINGING".to_owned(),
-                                Some(super::servers::ServerRowPing::Ready(status)) => format!("{} ms  {}/{}  {}", status.latency_ms,
-                                    status.players_online.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                                    status.players_max.map(|v| v.to_string()).unwrap_or_else(|| "?".into()), status.description),
-                                Some(super::servers::ServerRowPing::Failed(error)) => format!("FAILED: {error}"),
-                                None => "NOT PINGED".into(),
-                            };
+                            let status = super::servers::server_row_status_text(state.server_runtime.ping(index));
                             format!("{}  |  {}  |  {}", entry.name, entry.address, status)
                         }).unwrap_or_default()
                     },

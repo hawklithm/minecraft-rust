@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 60,
-  "partial": 127,
+  "implemented": 61,
+  "partial": 126,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 23.72
+  "percent": 24.11
  },
  "applied": [
   {
-   "feature_id": "server.mining",
+   "feature_id": "client.server_status_and_ping",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_MINING_REACH_20261130.json"
+   "receipt": "CLIENT_SERVER_STATUS_PING_DISPLAY_20261130.json"
   }
  ],
  "skipped": []
