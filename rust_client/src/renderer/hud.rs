@@ -1100,6 +1100,12 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                   [0.0, 0.0, 0.0, 0.75], w, h);
         let shown = format!("> {}_", state.chat_input);
         push_text(&mut out, 8.0, h as f32 - 22.0, &shown, 2.0, white, w, h);
+        let submit = (w as f32 - 84.0, h as f32 - 24.0, w as f32 - 8.0, h as f32 - 8.0);
+        let cancel = (w as f32 - 164.0, h as f32 - 24.0, w as f32 - 92.0, h as f32 - 8.0);
+        push_quad(&mut out, submit.0, submit.1, submit.2, submit.3, [0.18, 0.28, 0.18, 0.95], w, h);
+        push_quad(&mut out, cancel.0, cancel.1, cancel.2, cancel.3, [0.28, 0.18, 0.18, 0.95], w, h);
+        push_text(&mut out, submit.0 + 6.0, submit.1 + 3.0, "SUBMIT", 1.5, white, w, h);
+        push_text(&mut out, cancel.0 + 6.0, cancel.1 + 3.0, "CANCEL", 1.5, white, w, h);
     }
 
     // Pause menu + options / server list pages.

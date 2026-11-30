@@ -2424,6 +2424,25 @@ mod shift_input_tests {
 }
 
 #[cfg(test)]
+mod chat_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn chat_overlay_pointer_regions_are_distinct_and_actionable() {
+        let mut hud = HudState::default();
+        hud.chat_open = true;
+        hud.chat_suggestions = vec!["/gamerule".into(), "/time".into()];
+        let extent = (1024, 768);
+        assert_eq!(chat_pointer_action(&hud, extent, (978.0, 752.0)), ChatPointerAction::Submit);
+        assert_eq!(chat_pointer_action(&hud, extent, (896.0, 752.0)), ChatPointerAction::Cancel);
+        assert_eq!(chat_pointer_action(&hud, extent, (10.0, 722.0)), ChatPointerAction::Suggestion(0));
+        assert_eq!(chat_pointer_action(&hud, extent, (10.0, 708.0)), ChatPointerAction::Suggestion(1));
+        assert_eq!(chat_pointer_action(&hud, extent, (400.0, 760.0)), ChatPointerAction::Input);
+        assert_eq!(chat_pointer_action(&hud, extent, (10.0, 10.0)), ChatPointerAction::None);
+    }
+}
+
+#[cfg(test)]
 mod menu_input_tests {
     use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, AttackEdge};
     use crate::renderer::hud::HudState;
@@ -3921,6 +3940,45 @@ impl PlayApp {
         if self.mouse_grabbed != should_grab { self.toggle_grab(); }
     }
 
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatPointerAction {
+    None,
+    Input,
+    Submit,
+    Cancel,
+    Suggestion(usize),
+}
+
+/// Pointer action for the visible chat overlay. Buttons are checked before
+/// the input field, and suggestion rows before the input field as well.
+fn chat_pointer_action(
+    hud: &HudState,
+    extent: (u32, u32),
+    cursor: (f32, f32),
+) -> ChatPointerAction {
+    let (w, h) = (extent.0 as f32, extent.1 as f32);
+    let (x, y) = cursor;
+    let submit = (w - 84.0, h - 24.0, w - 8.0, h - 8.0);
+    let cancel = (w - 164.0, h - 24.0, w - 92.0, h - 8.0);
+    let input = (4.0, h - 26.0, w - 4.0, h - 4.0);
+    let inside = |b: (f32, f32, f32, f32)| x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3;
+    if inside(submit) { return ChatPointerAction::Submit; }
+    if inside(cancel) { return ChatPointerAction::Cancel; }
+    for i in 0..hud.chat_suggestions.len().min(5) {
+        let row_y = h - 32.0 - (i as f32 + 1.0) * 14.0;
+        if x >= 4.0 && x <= 4.0 + crate::renderer::hud::text_width(
+            &hud.chat_suggestions[i], 1.5) + 8.0
+            && y >= row_y - 2.0 && y <= row_y + 12.0
+        {
+            return ChatPointerAction::Suggestion(i);
+        }
+    }
+    if inside(input) { ChatPointerAction::Input } else { ChatPointerAction::None }
+}
+
+impl PlayApp {
     /// Enter submits chat or a slash command. Return true only when a packet was
     /// queued; if the client is disconnected, show a local error instead.
     fn submit_chat_input(&mut self) -> bool {
@@ -4658,6 +4716,35 @@ impl ApplicationHandler for PlayApp {
                 trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("device_id={device_id:?} button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
+                if self.hud.chat_open && state == ElementState::Pressed {
+                    match chat_pointer_action(
+                        &self.hud,
+                        (ws.swapchain.extent.width, ws.swapchain.extent.height),
+                        self.cursor,
+                    ) {
+                        ChatPointerAction::Submit if button == winit::event::MouseButton::Left => {
+                            if let Some(ws) = self.state.as_ref() { ws.window.set_ime_allowed(false); }
+                            self.submit_chat_input();
+                            return;
+                        }
+                        ChatPointerAction::Cancel if button == winit::event::MouseButton::Left
+                            || button == winit::event::MouseButton::Right =>
+                        {
+                            if let Some(ws) = self.state.as_ref() { ws.window.set_ime_allowed(false); }
+                            self.hud.chat_input.clear();
+                            self.hud.chat_open = false;
+                            self.invalidate_chat_suggestions();
+                            return;
+                        }
+                        ChatPointerAction::Suggestion(i) if button == winit::event::MouseButton::Left => {
+                            self.hud.chat_input = format!("{} ", self.hud.chat_suggestions[i]);
+                            self.invalidate_chat_suggestions();
+                            return;
+                        }
+                        ChatPointerAction::Input => return,
+                        _ => {}
+                    }
+                }
                 if self.hud.paused && self.hud.menu_page == 3 {
                     if let Some(binding_index) = self.hud.key_capture {
                         if state == ElementState::Pressed && binding_index >= 7 {
