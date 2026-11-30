@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 69,
-  "partial": 118,
+  "implemented": 70,
+  "partial": 117,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 27.27
+  "percent": 27.67
  },
  "applied": [
   {
-   "feature_id": "client.chunk_visibility_and_terrain_rendering",
+   "feature_id": "server.sleep",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_CHUNK_VISIBILITY_RENDER_DISTANCE_20261130.json"
+   "receipt": "SERVER_SLEEP_20261130.json"
   }
  ],
  "skipped": []

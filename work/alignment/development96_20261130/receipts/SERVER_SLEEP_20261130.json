@@ -1,0 +1,42 @@
+{
+  "family": "srv_entities",
+  "slice": "sleep-contract-evidence",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "25d588850",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Release server built and used for the socket/RCON sleep probe."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib <sleep/spawn tests> -- --nocapture",
+      "action": "Run exact production tests for bed sleep, dawn advancement, bed respawn point and persistence.",
+      "observable_output": "All five exact tests passed 1/1 each: sleeping_in_a_bed_advances_time_to_dawn_and_wakes_the_player; bed_sets_respawn_point_and_falls_back_when_bed_is_gone; bed_respawn_survives_playerdata_save_and_reopen; respawn_resets_vitals_and_moves_the_player_to_spawn; player_data_round_trips_the_bed_respawn_record.",
+      "log_ref": "terminal: five exact cargo test invocations, each 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_sleep_probe.py 25935 (isolated local rust_server, RCON 25936, seed 42, survival)",
+      "action": "Place a two-block bed with native head/foot/part/facing properties, set night, login with current protocol, acknowledge spawn teleport/player-loaded, move adjacent to the bed, and send SB use_item_on on the head block.",
+      "observable_output": "7/7 checks passed: floor and both bed halves placed, night set, time advanced from night to total 24061 (dawn 24000 plus elapsed ticks), and the bed state remained present.",
+      "log_ref": "terminal: === MC30 sleep: 7/7 checks passed ===; work/test_sleep_probe.py"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "server.sleep",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/block_interaction.rs:9046-9142 (bed validation/entry/wake/spawn), :2512-2543 (sleep counter and dawn skip), :4817-4839 (respawn bed fallback); rust_server/src/storage.rs (respawn NBT)",
+      "rationale": "The written contract is validate sleep, wake, time advance and spawn update. Targeted production tests cover all four, and the real socket/RCON probe proves that a legal two-block bed entry at night advances the authoritative clock to dawn while the bed remains present. The older audit's missing-rule list is superseded for this written contract by the current production tests and probe; broader BedRule/monster/overlay variants are not claimed as part of this entry.",
+      "verification_ref": "verification[1]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

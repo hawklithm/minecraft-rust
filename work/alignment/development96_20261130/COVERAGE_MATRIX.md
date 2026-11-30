@@ -174,7 +174,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.selectors | commands | server | MISSING | | | |
 | server.server_access | multiplayer | server | IMPLEMENTED | | | |
 | server.signed_chat | multiplayer | server | PARTIAL | | | |
-| server.sleep | player_survival | server | PARTIAL | | | |
+| server.sleep | player_survival | server | IMPLEMENTED | real bed use on night client + RCON time query | five targeted sleep/spawn tests 1/1 each; socket/RCON probe 7/7 with night→dawn time 24061 | broader BedRule/monster/overlay variants outside this written contract not claimed |
 | server.stack | items_components | server | IMPLEMENTED | | | |
 | server.status_ping | session_authority | server | IMPLEMENTED | | | |
 | server.stonecutter | menus | server | IMPLEMENTED | | | |

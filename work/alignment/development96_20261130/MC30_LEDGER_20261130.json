@@ -6138,8 +6138,8 @@
    "native_evidence": [
     "server-26.3.jar:net.minecraft.world.level.block.BedBlock"
    ],
-   "rust_evidence": "rust_server/src/block_interaction.rs: try_start_sleeping/stop_sleeping/bed_respawn + world tick dawn skip; rust_server/src/connection.rs: SB 66 bed entry + SB 42 action 0 wake",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/block_interaction.rs:9046-9142 (bed validation/entry/wake/spawn), :2512-2543 (sleep counter and dawn skip), :4817-4839 (respawn bed fallback); rust_server/src/storage.rs (respawn NBT)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -6152,7 +6152,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Updated after audit-closing slices; see task list and acceptance JSON files."
+   "implementation_rationale": "The written contract is validate sleep, wake, time advance and spawn update. Targeted production tests cover all four, and the real socket/RCON probe proves that a legal two-block bed entry at night advances the authoritative clock to dawn while the bed remains present. The older audit's missing-rule list is superseded for this written contract by the current production tests and probe; broader BedRule/monster/overlay variants are not claimed as part of this entry.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_SLEEP_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.stack",
