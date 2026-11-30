@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 61,
-  "partial": 126,
+  "implemented": 62,
+  "partial": 125,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 24.11
+  "percent": 24.51
  },
  "applied": [
   {
-   "feature_id": "client.server_status_and_ping",
+   "feature_id": "world.weather.cycle",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_SERVER_STATUS_PING_DISPLAY_20261130.json"
+   "receipt": "WORLD_WEATHER_CYCLE_20261130.json"
   }
  ],
  "skipped": []

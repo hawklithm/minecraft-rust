@@ -231,7 +231,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.ticks.random | scheduledticks | world | PARTIAL | | | |
 | world.time.game | timeweather | world | IMPLEMENTED | | | |
 | world.time.native_clocks | timeweather | world | IMPLEMENTED | | | |
-| world.weather.cycle | timeweather | world | PARTIAL | | | |
+| world.weather.cycle | timeweather | world | IMPLEMENTED | production world tick + /weather + cold reopen | nine current-tree weather tests 1/1 each; archived ROOT_NATIVE_CLOCK_RUNTIME_ACCEPTANCE weather 14/14 and clock 51/51 | time markers/timelines/end clock and exact java.util.Random samples are outside this written contract |
 | world.world.chunk_biomes | biome | world | IMPLEMENTED | | | |
 | world.world.chunk_status | worldgen | world | PARTIAL | | | |
 | world.world.heightmap_packing | heightmap | world | PARTIAL | | | |

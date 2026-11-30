@@ -1,0 +1,48 @@
+{
+  "family": "world",
+  "slice": "weather-cycle-evidence-refresh",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "faec30970",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib <weather filters> -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; this receipt promotes world.weather.cycle after re-running the current production evidence and checking the contract against the current code and native acceptance receipt."
+  },
+  "verification": [
+    {
+      "entry_point": "rust_server/src/block_interaction.rs:2506-2573 and :3752-3756",
+      "action": "Read the live production tick loop and gamerule accessor to confirm timers/strengths and ADVANCE_WEATHER are consumed on every tick.",
+      "observable_output": "The tick loop reads advance_weather once, passes it into Weather::tick, uses it for dawn weather clearing, and GameRules exposes minecraft:advance_weather from the persisted rule map.",
+      "log_ref": "source inspection"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib <nine weather-cycle tests> -- --nocapture",
+      "action": "Re-run current-tree production tests for the ADVANCE_WEATHER gate, level ramp/thresholds, clear countdown, /weather timers, cold reopen, native sidecars, join packets and seeded duration sampling.",
+      "observable_output": "All nine targeted filters passed 1/1 each in the current tree (advance_weather_gamerule_freezes_the_weather_state_machine, weather_levels_ramp_without_a_redundant_toggle, stop_raining_fires_once_after_the_level_drops_below_the_threshold, clear_weather_time_counts_down_and_suppresses_rain, set_weather_writes_the_native_timer_pair_without_events, full_native_clock_and_weather_runtime_state_survives_a_cold_reopen, native_clock_and_weather_sidecars_survive_a_cold_reopen, join_weather_packets_match_native_send_level_info, seeded_weather_sampling_is_bounded_and_varies).",
+      "log_ref": "terminal: nine sequential cargo test runs, each 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "work/alignment/development96_20261130/fullscope_archive/receipts/ROOT_NATIVE_CLOCK_RUNTIME_ACCEPTANCE_20261129.json",
+      "action": "Use the archived native-runtime acceptance for the pinned 26.3 clock/weather behavior.",
+      "observable_output": "Receipt records weather 14/14 and clock 51/51, native timer ranges/thresholds/ramps and cold reopen. Its former ADVANCE_WEATHER limitation has since been closed by the current source and tests above; other clock/Realms limitations are outside this feature contract.",
+      "log_ref": "archived receipt checks and limitations arrays"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.weather.cycle",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/block_interaction.rs:2506-2573, :3752-3756; rust_server/src/worldclock.rs:253-271, :471; rust_server/src/clock_saved_data.rs (weather sidecar tests)",
+      "rationale": "The written contract is exactly rain/thunder timers, strengths and the weather-cycle gamerule. Current production code advances Weather with ADVANCE_WEATHER, ramps rain/thunder strengths, resamples timers from pinned native ranges, clears weather on sleep/day transition, persists native sidecars and syncs join packets. Nine current-tree tests plus the archived native runtime acceptance cover these obligations. Remaining archived limitations (time markers/timelines, other dimensions, exact java.util.Random samples) are outside this entry's contract.",
+      "verification_ref": "verification[1]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

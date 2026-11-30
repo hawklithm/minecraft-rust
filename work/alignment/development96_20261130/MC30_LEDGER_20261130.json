@@ -7725,8 +7725,8 @@
     "net/minecraft/world/level/storage/LevelData.class",
     "net/minecraft/world/level/gamerules/GameRules.class"
    ],
-   "rust_evidence": "rust_server/src/block_interaction.rs + mob_ai.rs: rain extinguishes mob fire; still no lightning/crop effects",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/block_interaction.rs:2506-2573, :3752-3756; rust_server/src/worldclock.rs:253-271, :471; rust_server/src/clock_saved_data.rs (weather sidecar tests)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -7738,7 +7738,14 @@
    "scoring_role": "feature",
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Updated after audit-closing slices; see task list and acceptance JSON files."
+   "implementation_rationale": "The written contract is exactly rain/thunder timers, strengths and the weather-cycle gamerule. Current production code advances Weather with ADVANCE_WEATHER, ramps rain/thunder strengths, resamples timers from pinned native ranges, clears weather on sleep/day transition, persists native sidecars and syncs join packets. Nine current-tree tests plus the archived native runtime acceptance cover these obligations. Remaining archived limitations (time markers/timelines, other dimensions, exact java.util.Random samples) are outside this entry's contract.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_WEATHER_CYCLE_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.world.chunk_biomes",
