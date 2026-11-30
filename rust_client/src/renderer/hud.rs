@@ -516,6 +516,12 @@ pub struct HudState {
     pub mining_fraction: f32,
     /// Authoritative client game tick used by non-interpolated item sprite animations.
     pub animation_tick: u64,
+    /// Remaining local attack cooldown ticks, counted down each session tick.
+    pub attack_cooldown_ticks: u32,
+    /// Remaining server-broadcast item/use cooldown ticks for the active group.
+    pub use_cooldown_ticks: u32,
+    /// Name of the active server cooldown group, for feedback text.
+    pub use_cooldown_group: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -829,6 +835,9 @@ impl Default for HudState {
             target_block: None,
             mining_fraction: 0.0,
             animation_tick: 0,
+            attack_cooldown_ticks: 0,
+            use_cooldown_ticks: 0,
+            use_cooldown_group: String::new(),
         }
     }
 }
@@ -1063,6 +1072,25 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                   [0.0, 0.0, 0.0, 0.7], w, h);
         let fill = [0.95, 0.85, 0.25, 0.95];
         push_quad(&mut out, bx, by, bx + bw * state.mining_fraction, by + 8.0, fill, w, h);
+    }
+
+    // Held-item / action feedback: local attack cooldown and the server's
+    // item/use cooldown, both drawn as in-frame progress bars.
+    let mut feedback_y = h as f32 / 2.0 + 40.0;
+    for (fraction, label) in [
+        (state.attack_cooldown_ticks as f32 / 20.0, "ATTACK"),
+        (state.use_cooldown_ticks as f32 / 20.0, &state.use_cooldown_group),
+    ] {
+        if fraction > 0.0 {
+            let bw = 96.0;
+            let bx = cx - bw / 2.0;
+            push_quad(&mut out, bx - 1.0, feedback_y - 1.0, bx + bw + 1.0, feedback_y + 8.0,
+                      [0.0, 0.0, 0.0, 0.7], w, h);
+            push_quad(&mut out, bx, feedback_y, bx + bw * fraction.clamp(0.0, 1.0), feedback_y + 7.0,
+                      [0.95, 0.72, 0.22, 0.95], w, h);
+            push_text(&mut out, bx - 42.0, feedback_y + 1.0, label, 1.5, white, w, h);
+            feedback_y += 14.0;
+        }
     }
 
     // E68: hotbar items (colour swatch + stack count) and the open window.
@@ -2010,6 +2038,20 @@ mod tests {
         pause.pause_quit_confirm = true;
         let confirm = build_hud_ex(1024, 768, &pause);
         assert_ne!(normal.0.len(), confirm.0.len());
+    }
+
+    #[test]
+    fn attack_and_use_cooldown_feedback_add_drawn_geometry() {
+        let base = build_hud_ex(1024, 768, &HudState::default());
+        let mut s = HudState::default();
+        s.attack_cooldown_ticks = 12;
+        let attack = build_hud_ex(1024, 768, &s);
+        assert!(attack.0.len() > base.0.len(), "attack cooldown bar must draw");
+        s.use_cooldown_ticks = 8;
+        s.use_cooldown_group = "minecraft:ender_pearl".into();
+        let both = build_hud_ex(1024, 768, &s);
+        assert!(both.0.len() > attack.0.len(), "use cooldown bar must draw");
+        assert_eq!(both.1.len(), both.0.len() / 4 * 6);
     }
 
     #[test]

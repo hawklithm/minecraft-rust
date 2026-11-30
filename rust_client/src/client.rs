@@ -323,6 +323,43 @@ pub fn decode_player_abilities(bytes: &[u8]) -> Option<PlayerAbilities> {
     })
 }
 
+/// Decode CB 22 `cooldown`: `[Identifier group][varint duration]`.
+///
+/// Bounds-checked so a malformed/truncated payload returns `None` instead of
+/// panicking through the shared `read_varint` reader.
+pub fn decode_cooldown(bytes: &[u8]) -> Option<(String, u32)> {
+    let mut off = 0usize;
+    let len = read_varint_checked(bytes, &mut off)?;
+    let end = off.checked_add(len as usize)?;
+    let group = std::str::from_utf8(bytes.get(off..end)?).ok()?.to_string();
+    off = end;
+
+    let ticks = read_varint_checked(bytes, &mut off)?;
+    if off == bytes.len() {
+        Some((group, ticks))
+    } else {
+        None
+    }
+}
+
+fn read_varint_checked(bytes: &[u8], off: &mut usize) -> Option<u32> {
+    let mut shift = 0u32;
+    let mut value = 0u32;
+    loop {
+        if shift >= 32 {
+            return None;
+        }
+        let byte = bytes.get(*off)?;
+        *off += 1;
+        value |= ((*byte & 0x7F) as u32) << shift;
+        if *byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    Some(value)
+}
+
 /// Absolute local-player transform resolved from a clientbound player-position
 /// packet. The teleport id and full pose are echoed by SB 0 in protocol 777.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -946,6 +983,8 @@ pub enum GameEvent {
     LevelChunksLoadStart,
     /// Embedded CommonPlayerSpawnInfo begins a fresh Native load epoch.
     LevelLoadEpoch(CommonSpawnInfo),
+    /// CB 22 `cooldown`: item/use cooldown group and duration.
+    Cooldown { group: String, ticks: u32 },
     /// Any other clientbound game packet. C4-3 keeps the payload so the
     /// session can consume CB 9 / 2 / 73 / 50 / 115 incrementally.
     Packet { id: u32, payload: Vec<u8> },
@@ -1093,6 +1132,13 @@ impl LiveClient {
                     }
                     out.push(GameEvent::Packet { id: CB_RESPAWN, payload });
                 }
+                Ok(Some((CB_COOLDOWN, payload))) => {
+                    if let Some((group, ticks)) = decode_cooldown(&payload) {
+                        out.push(GameEvent::Cooldown { group, ticks });
+                    } else {
+                        out.push(GameEvent::Packet { id: CB_COOLDOWN, payload });
+                    }
+                }
                 Ok(Some((CB_PLAYER_ABILITIES, payload))) => {
                     if let Some(abilities) = decode_player_abilities(&payload) {
                         out.push(GameEvent::PlayerAbilities(abilities));
@@ -1139,6 +1185,16 @@ mod game_mode_tests {
         let mut unknown_mode = payload;
         unknown_mode[mode_offset] = 4;
         assert_eq!(decode_login_game_mode(&unknown_mode), None);
+    }
+
+    #[test]
+    fn cooldown_packet_round_trips_group_and_duration() {
+        let mut payload = Vec::new();
+        p::write_string(&mut payload, "minecraft:ender_pearl");
+        p::write_varint(&mut payload, 40);
+        assert_eq!(decode_cooldown(&payload), Some(("minecraft:ender_pearl".to_string(), 40)));
+        assert_eq!(decode_cooldown(&payload[..payload.len() - 1]), None, "truncated varint");
+        assert_eq!(decode_cooldown(&[]), None, "missing group");
     }
 
     #[test]

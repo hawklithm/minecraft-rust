@@ -1,0 +1,54 @@
+{
+  "family": "client",
+  "slice": "held-item-action-feedback",
+  "date": "2026-12-01",
+  "worktree_branch": "main",
+  "head": "e8b93ff3a",
+  "build": {
+    "cmd": "cargo build --release --manifest-path rust_client/Cargo.toml --bin mc_client; cargo build --release --manifest-path rust_server/Cargo.toml --bin rust_server",
+    "result": "ok",
+    "notes": "Both release binaries built; the client entry smoke ran on the newly built client."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_client/Cargo.toml --lib <cooldown decoder/state/HUD tests> -- --nocapture",
+      "action": "Run the three new client tests for CB 22 decoding, NetState cooldown lifecycle, and HUD cooldown-bar geometry.",
+      "observable_output": "3/3 passed: cooldown_packet_round_trips_group_and_duration; cooldowns_count_down_and_expire_with_generation_guard; attack_and_use_cooldown_feedback_add_drawn_geometry.",
+      "log_ref": "terminal: three cargo test invocations, each 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib item_use_cooldown_queues_cb22_feedback -- --nocapture",
+      "action": "Verify the server queues exactly one CB 22 packet when a use cooldown is applied.",
+      "observable_output": "1/1 passed: pending_client_packets equals [(CB_COOLDOWN, encode_cooldown(\"minecraft:apple\", 10))].",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "python work/test_cooldown_feedback.py 25975 (isolated local rust_server, RCON 25976, seed 42)",
+      "action": "Login with the current protocol, then drive the RCON cooldown command and observe the clientbound CB 22 packet over a real socket.",
+      "observable_output": "6/6 checks passed: the command replies, CB 22 is received, and its payload decodes to group minecraft:apple and duration 12 ticks.",
+      "log_ref": "terminal: === MC30 cooldown feedback: 6/6 checks passed ===; work/test_cooldown_feedback.py"
+    },
+    {
+      "entry_point": "mc_client.exe --title --frames 2 with MC_C4_HUD=menu MC_C4_DEBUG=1",
+      "action": "Run the real windowed client entry point after the HUD feedback changes.",
+      "observable_output": "Exit code 0; frames 1-3 presented at 1024x768 with hud 516 idx.",
+      "log_ref": "work/mc30_cooldown_smoke.err (gitignored scratch evidence)"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "client.held_item_and_action_feedback",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_client/src/client.rs:330-356 (bounds-checked CB 22 decoder), :1137 (GameEvent::Cooldown); rust_client/src/game.rs:356,491-521 (NetState cooldown lifecycle), :1773 (event consumption); rust_client/src/renderer/window.rs:3357 (attack cooldown on attack edge), :5550-5565 (per-tick decrement and HUD sync); rust_client/src/renderer/hud.rs:519-524,838-840,1078-1098 (feedback bars); rust_server/src/block_interaction.rs:4636-4646 (CB 22 broadcast on use-cooldown apply)",
+      "rationale": "The written contract asks for held item, use progress, attack cooldown or applicable action feedback, updated with player action and item state. Held hotbar, break progress and experience were already drawn; this slice adds a bounds-checked CB 22 decoder, generation-scoped NetState cooldown state, a local attack-cooldown timer set on attack edges, per-tick decrement, and HUD progress bars for both cooldowns. The server now broadcasts CB 22 when applying a use cooldown, so item-state changes update client feedback. The exact per-item attack speed remains a simplified 20-tick baseline and is documented as such.",
+      "verification_ref": "verification[2]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

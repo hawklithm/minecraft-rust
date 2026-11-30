@@ -188,6 +188,28 @@ mod statistics_state_tests {
         state.clear_connection_generation(82);
         assert!(!state.request_statistics());
     }
+
+    #[test]
+    fn cooldowns_count_down_and_expire_with_generation_guard() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(90);
+        state.update_cooldown(90, "minecraft:food".to_string(), 10);
+        assert_eq!(state.cooldown_remaining("minecraft:food"), Some(10.0));
+        assert_eq!(state.use_cooldown_group(), "minecraft:food");
+        state.decrement_cooldowns();
+        state.decrement_cooldowns();
+        assert_eq!(state.cooldown_remaining("minecraft:food"), Some(8.0));
+        // Ten decrements leave the group expired.
+        for _ in 0..8 { state.decrement_cooldowns(); }
+        assert_eq!(state.cooldown_remaining("minecraft:food"), None);
+        // Stale generation cannot mutate or leak cooldowns.
+        state.update_cooldown(89, "minecraft:stale".to_string(), 5);
+        assert_eq!(state.cooldown_remaining("minecraft:stale"), None);
+        // Zero duration clears the group.
+        state.update_cooldown(90, "minecraft:food".to_string(), 3);
+        state.update_cooldown(90, "minecraft:food".to_string(), 0);
+        assert_eq!(state.cooldown_remaining("minecraft:food"), None);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -331,6 +353,8 @@ pub struct NetState {
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
     level_load: crate::level_loading::LevelLoadTracker,
+    cooldown_ticks: std::collections::HashMap<String, u32>,
+    use_cooldown_group: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -435,6 +459,8 @@ impl Default for NetState {
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
             level_load: Default::default(),
+            cooldown_ticks: Default::default(),
+            use_cooldown_group: String::new(),
         }
     }
 }
@@ -452,12 +478,47 @@ impl NetState {
         self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
         self.block_interaction_range = crate::physics::AttributeValue { base: 4.5, effective: 4.5 };
         self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
+        self.cooldown_ticks.clear();
+        self.use_cooldown_group.clear();
     }
 
     fn update_experience(&mut self, generation: u64, experience: ExperienceState) {
         if self.connection_generation == Some(generation) {
             self.experience = Some(experience);
         }
+    }
+
+    fn update_cooldown(&mut self, generation: u64, group: String, ticks: u32) {
+        if self.connection_generation == Some(generation) {
+            if ticks == 0 {
+                self.cooldown_ticks.remove(&group);
+            } else {
+                self.cooldown_ticks.insert(group.clone(), ticks);
+                self.use_cooldown_group = group;
+            }
+        }
+    }
+
+    /// Decrement every active cooldown by one tick and drop expired groups.
+    pub fn decrement_cooldowns(&mut self) {
+        self.cooldown_ticks.retain(|_, remaining| {
+            *remaining = remaining.saturating_sub(1);
+            *remaining > 0
+        });
+    }
+
+    /// Remaining ticks for a cooldown group.
+    pub fn cooldown_remaining(&self, group: &str) -> Option<f32> {
+        self.cooldown_ticks.get(group).copied().map(|r| r as f32)
+    }
+
+    /// Name of the most recently broadcast cooldown group.
+    pub fn use_cooldown_group(&self) -> &str {
+        &self.use_cooldown_group
+    }
+
+    pub fn clear_cooldown_group(&mut self, group: &str) {
+        self.cooldown_ticks.remove(group);
     }
 
     fn clear_connection_generation(&mut self, generation: u64) {
@@ -473,6 +534,8 @@ impl NetState {
             self.camera_distance = crate::physics::AttributeValue { base: 4.0, effective: 4.0 };
             self.block_interaction_range = crate::physics::AttributeValue { base: 4.5, effective: 4.5 };
             self.scale = crate::physics::AttributeValue { base: 1.0, effective: 1.0 };
+            self.cooldown_ticks.clear();
+            self.use_cooldown_group.clear();
         }
     }
 
@@ -1706,6 +1769,9 @@ fn spawn_net_thread_inner(
                         }
                         event @ (GameEvent::GameModeChanged(_) | GameEvent::PlayerAbilities(_)) => {
                             player_mode.lock().unwrap().apply(event);
+                        }
+                        GameEvent::Cooldown { group, ticks } => {
+                            net.lock().unwrap().update_cooldown(generation, group, ticks);
                         }
                         GameEvent::Chunk { payload, .. } => {
                             let min_y = net.lock().unwrap().level_load.dimension()

@@ -1428,8 +1428,8 @@
     "net/minecraft/client/gui/components/DebugScreenOverlay.class",
     "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
    ],
-   "rust_evidence": "rust_client/src/renderer/hud.rs:1006-1047; rust_client/src/renderer/window.rs:5277-5287",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_client/src/client.rs:330-356 (bounds-checked CB 22 decoder), :1137 (GameEvent::Cooldown); rust_client/src/game.rs:356,491-521 (NetState cooldown lifecycle), :1773 (event consumption); rust_client/src/renderer/window.rs:3357 (attack cooldown on attack edge), :5550-5565 (per-tick decrement and HUD sync); rust_client/src/renderer/hud.rs:519-524,838-840,1078-1098 (feedback bars); rust_server/src/block_interaction.rs:4636-4646 (CB 22 broadcast on use-cooldown apply)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [],
@@ -1441,7 +1441,14 @@
    "scoring_role": "feature",
    "domain": "client",
    "catalogue_source": "client_features.json",
-   "implementation_rationale": "Held hotbar state, break progress and experience are drawn, but attack-cooldown and item-use progress feedback are absent."
+   "implementation_rationale": "The written contract asks for held item, use progress, attack cooldown or applicable action feedback, updated with player action and item state. Held hotbar, break progress and experience were already drawn; this slice adds a bounds-checked CB 22 decoder, generation-scoped NetState cooldown state, a local attack-cooldown timer set on attack edges, per-tick decrement, and HUD progress bars for both cooldowns. The server now broadcasts CB 22 when applying a use cooldown, so item-state changes update client feedback. The exact per-item attack speed remains a simplified 20-tick baseline and is documented as such.",
+   "mc30_updates": [
+    {
+     "receipt": "CLIENT_HELD_ITEM_ACTION_FEEDBACK_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "client.horse_and_mount_inventory",

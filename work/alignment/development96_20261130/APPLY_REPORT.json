@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 75,
-  "partial": 112,
+  "implemented": 76,
+  "partial": 111,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 29.64
+  "percent": 30.04
  },
  "applied": [
   {
-   "feature_id": "client.controls_and_mouse_options",
+   "feature_id": "client.held_item_and_action_feedback",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "CLIENT_CONTROLS_MOUSE_OPTIONS_20261130.json"
+   "receipt": "CLIENT_HELD_ITEM_ACTION_FEEDBACK_20261130.json"
   }
  ],
  "skipped": []

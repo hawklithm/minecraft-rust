@@ -4637,7 +4637,12 @@ impl BlockWorld {
         self.item_cooldowns
             .entry(key)
             .or_default()
-            .insert(group, (now + ticks, ticks));
+            .insert(group.clone(), (now + ticks, ticks));
+        // CB 22: mirror the authoritative cooldown to the client for feedback.
+        self.pending_client_packets.push((
+            crate::game_packets_data::CB_COOLDOWN,
+            crate::game_packets_extra::encode_cooldown(&group, ticks.min(u32::MAX as u64) as u32),
+        ));
     }
 
     fn create_remainder_stack(template: &component_core::ItemStackTemplate) -> Option<crate::inventory::Stack> {
@@ -16275,6 +16280,37 @@ mod tests {
         }
         assert!(!world.item_on_cooldown(key, &food), "expired");
         assert!(world.start_using_item(key, 0), "usable again after expiry");
+    }
+
+    /// CB 22 `cooldown` is queued whenever the server applies a use cooldown.
+    #[test]
+    fn item_use_cooldown_queues_cb22_feedback() {
+        use component_core::component_ids::USE_COOLDOWN;
+        use component_core::{Patch, Value};
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.set(USE_COOLDOWN, Value::UseCooldown(None, 0.5f32.to_bits()));
+        let food = crate::inventory::Stack::with_patch(apple, 3, patch);
+
+        let mut world = BlockWorld::new(9973);
+        let key = 197u64;
+        let mut vitals = world.join_vitals(key);
+        vitals.food = 4;
+        vitals.saturation = 0.0;
+        world.join_inventory(key).set_slot(0, food.clone());
+
+        world.consume_held_food(key, 0);
+        assert!(world.item_on_cooldown(key, &food), "use must start a cooldown");
+        let packets = std::mem::take(&mut world.pending_client_packets);
+        assert_eq!(
+            packets,
+            vec![(
+                crate::game_packets_data::CB_COOLDOWN,
+                crate::game_packets_extra::encode_cooldown("minecraft:apple", 10),
+            )],
+            "a cooldown apply must queue exactly one CB 22 feedback packet"
+        );
     }
 
     /// E375: `ItemEntity#setUnlimitedLifetime` freezes `age`, so the item never

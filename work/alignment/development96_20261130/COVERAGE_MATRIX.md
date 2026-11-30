@@ -40,7 +40,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | client.fluid_rendering | world_rendering | client | PARTIAL | | | |
 | client.font_providers_and_glyph_fallback | resources_language | client | PARTIAL | | | |
 | client.furnace_and_processing_containers | containers_inventory | client | IMPLEMENTED | | | |
-| client.held_item_and_action_feedback | hud_debug | client | PARTIAL | | | |
+| client.held_item_and_action_feedback | hud_debug | client | IMPLEMENTED | local attack-cooldown timer + CB 22 use-cooldown bars in HUD | decoder/state/HUD 3/3, server CB22 1/1, socket/RCON probe 6/6, release client smoke exit 0 | per-item attack speed is a simplified 20-tick baseline, not item-derived |
 | client.horse_and_mount_inventory | containers_inventory | client | PARTIAL | | | |
 | client.in_game_dialog_screens | progression_services | client | MISSING | | | |
 | client.in_game_pause_menu | session_chat | client | IMPLEMENTED | in-game Esc menu → QUIT GAME → QUIT GAME/CANCEL confirmation | cargo tests: pause_quit_requires_explicit_confirmation + hud/window/menu regressions; release mc_client window smoke | none; title QUIT is intentionally unchanged |

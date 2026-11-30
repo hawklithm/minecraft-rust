@@ -3351,6 +3351,11 @@ impl PlayApp {
                 edge,
                 target,
             );
+            // Simplified baseline attack cooldown; the exact per-item attack
+            // speed is server-derived and not mirrored on this client.
+            if edge == AttackEdge::Pressed {
+                self.hud.attack_cooldown_ticks = 20;
+            }
         }
     }
 
@@ -5541,6 +5546,23 @@ impl ApplicationHandler for PlayApp {
             };
             self.hud.target_block = target;
             self.hud.mining_fraction = fraction;
+        }
+        // Held-item / action feedback: decrement server/local cooldowns once
+        // per session tick and mirror them into the HUD snapshot.
+        {
+            let net_state = self.session.net_state();
+            let use_remaining = match net_state.lock() {
+                Ok(mut net) => {
+                    net.decrement_cooldowns();
+                    let group = net.use_cooldown_group().to_owned();
+                    net.cooldown_remaining(&group).unwrap_or(0.0)
+                }
+                Err(_) => 0.0,
+            };
+            self.hud.use_cooldown_ticks = use_remaining as u32;
+        }
+        if self.hud.attack_cooldown_ticks > 0 {
+            self.hud.attack_cooldown_ticks = self.hud.attack_cooldown_ticks.saturating_sub(1);
         }
         // E68 debug hook: one `use_item_on` once the world has streamed in.
         if let Some((pos, face)) = self.debug_click {
