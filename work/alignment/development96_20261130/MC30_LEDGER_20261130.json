@@ -6270,8 +6270,8 @@
     "net.minecraft.server.ServerTickRateManager",
     "net.minecraft.world.TickRateManager"
    ],
-   "rust_evidence": "connection.rs:7210 time pause/resume,:7229 rate; block_interaction.rs clock set_clock_paused/rate; commands_data.rs:79 tick root only",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/connection.rs:7444-7533 (/tick query/rate/freeze/unfreeze/step/sprint + CB_TICKING_STATE), rust_server/src/block_interaction.rs:2492-2584 (tick-rate manager consumption), :7001 (production command test)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "basic_unit_evidence": [],
    "legacy_task_ids": [],
@@ -6284,7 +6284,14 @@
    "scoring_role": "feature",
    "domain": "server",
    "catalogue_source": "server_features.json",
-   "implementation_rationale": "Clock rate/pause and time control work, but the full /tick sprint/freeze/step command family is not implemented."
+   "implementation_rationale": "The written contract asks for tick rate, sprint/freeze/step semantics and consistent simulation/command/persistence behavior. The full command family is implemented, verified by production test and real RCON commands, and emits client ticking-state updates. Cold reopen returns native runtime defaults because vanilla ServerTickRateManager is runtime-only; persisted clock/weather state is unaffected. The previous rationale describing the command family as unimplemented is stale.",
+   "mc30_updates": [
+    {
+     "receipt": "SERVER_TICK_CONTROL_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "server.trading",

@@ -1,19 +1,19 @@
 {
  "summary": {
   "entries": 253,
-  "implemented": 72,
-  "partial": 115,
+  "implemented": 73,
+  "partial": 114,
   "missing": 66,
   "applied": 1,
   "skipped": 0,
-  "percent": 28.46
+  "percent": 28.85
  },
  "applied": [
   {
-   "feature_id": "server.enchantments",
+   "feature_id": "server.tick_control",
    "from": "PARTIAL",
    "to": "IMPLEMENTED",
-   "receipt": "SERVER_ENCHANTMENTS_20261130.json"
+   "receipt": "SERVER_TICK_CONTROL_20261130.json"
   }
  ],
  "skipped": []

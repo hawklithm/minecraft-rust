@@ -178,7 +178,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | server.stack | items_components | server | IMPLEMENTED | | | |
 | server.status_ping | session_authority | server | IMPLEMENTED | | | |
 | server.stonecutter | menus | server | IMPLEMENTED | | | |
-| server.tick_control | persistence | server | PARTIAL | | | |
+| server.tick_control | persistence | server | IMPLEMENTED | RCON /tick rate/freeze/step/sprint/query | production command test 1/1; real RCON transcript; cold reopen returns native runtime defaults | tick-rate manager is runtime-only in native; clock/weather sidecars persist separately |
 | server.trading | menus | server | IMPLEMENTED | | | |
 | server.travel | dimensions | server | MISSING | | | |
 | server.use_interaction | block_interaction | server | IMPLEMENTED | | | |
