@@ -1,0 +1,988 @@
+{
+ "brief": "srv_entities",
+ "count": 34,
+ "states": {
+  "PARTIAL": 19,
+  "IMPLEMENTED": 11,
+  "MISSING": 4
+ },
+ "entries": [
+  {
+   "feature_id": "server.advancement_stats",
+   "group": "player_survival",
+   "name": "Advancement/statistics",
+   "contract": [
+    "Track events; evaluate criteria/prerequisites; grant and sync progress."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:data/minecraft/advancement/"
+   ],
+   "rust_evidence": "block_interaction.rs:1380,block_interaction.rs:4377,connection.rs:8711",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_ITEM_USED_STATS_ACCEPTANCE.json",
+    "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 1866,
+    "covered_count": null,
+    "source": "native_census/jars.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "latest_development_slice": {
+    "commit": "fc33e80ac36e5ca75634c2fe1ebcad7c6d2165fd",
+    "scope": [
+     "Actual SB_PLAYER_ACTION Q/CtrlQ loaded-gated selected-stack drop, no block sequence ack",
+     "Full stack components, Native player RNG/trig/drop impulse and LPVec3 tracking packet consumers",
+     "Survival and infinite-material pickup counts, original-count statistics, spectator exclusion",
+     "UUID stats dirty awards for dropped/picked-up/custom DROP via actual producer paths"
+    ],
+    "remaining_bounds": [
+     "Server player pose eye height beyond standing is not modeled",
+     "Thrown-item advancement trigger and complete owner/target UUID lifecycle unimplemented",
+     "Pickup currently selects one nearest candidate and uses standing contact bounds; complete Native entity contact iteration remains incomplete",
+     "Item entity renderer, physics, hazard and persistence families are not fully audited",
+     "No GUI or behavioral parity acceptance"
+    ],
+    "acceptance": "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Recipe-unlock criteria and item-used stats are tracked/persisted, but no general event→criteria/prerequisite evaluation (advancement command is an undisplayed debug stub)."
+  },
+  {
+   "feature_id": "server.block_entity",
+   "group": "block_interaction",
+   "name": "Block entity interaction",
+   "contract": [
+    "Route interactions, enforce access rules, synchronize and persist block entity."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.block.entity.BlockEntity"
+   ],
+   "rust_evidence": "block_interaction.rs:5404,block_entities.rs:211,chunk_nbt.rs:391",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Interactions are routed to BEs and slots synchronize/persist via chunk NBT, but distance/lock access rules are not enforced."
+  },
+  {
+   "feature_id": "server.bosses",
+   "group": "entities_ai",
+   "name": "Boss entities and encounter state",
+   "contract": [
+    "Implement boss-specific phases/attacks/parts, health bars, encounter progression and entity cleanup."
+   ],
+   "native_evidence": [
+    "net.minecraft.world.entity.boss.enderdragon.EnderDragon",
+    "net.minecraft.world.entity.boss.wither.WitherBoss"
+   ],
+   "rust_evidence": "game_packets_extra.rs:1269 encode_boss_event_add; connection.rs:9226 bossadd/bossremove debug; block_interaction.rs:4180 wither star drop",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Boss-event packet encoding and wither death-drop exist, but no boss phases/attacks/parts/health-bar/encounter state."
+  },
+  {
+   "feature_id": "server.breeding_taming",
+   "group": "entities_ai",
+   "name": "Breeding/taming",
+   "contract": [
+    "Validate food/age/cooldown; offspring and ownership outcomes."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.animal.Animal"
+   ],
+   "rust_evidence": "block_interaction.rs:4084,mob_ai.rs:790,connection.rs:3433,connection.rs:5028",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Food/age/cooldown validated, offspring spawned via add_entity, taming and ownership handled through tame_states with real call paths."
+  },
+  {
+   "feature_id": "server.chat",
+   "group": "multiplayer",
+   "name": "Chat routing",
+   "contract": [
+    "Route player/system/command chat with identity and recipient visibility."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.network.chat.PlayerChatMessage"
+   ],
+   "rust_evidence": "connection.rs:4133 SB_CHAT decode/forward; :4189 chat_command dispatch; :6393 queue_chat_packet visibility filter",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Player chat with identity, recipient visibility, system chat, and command chat are wired in production."
+  },
+  {
+   "feature_id": "server.control_inputs",
+   "group": "player_survival",
+   "name": "Player input control types",
+   "contract": [
+    "Decode/synchronize registered input-control types and enforce server-side movement/action semantics without trusting client state."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:input_control_type",
+    "net.minecraft.network.protocol.common.ServerboundClientInformationPacket"
+   ],
+   "rust_evidence": "connection.rs:3628,connection.rs:2534,connection.rs:3656",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Movement admission and sprint/dismount semantics are enforced server-side, but registered input-control type decode/sync is not implemented."
+  },
+  {
+   "feature_id": "server.creative_catalog",
+   "group": "player_survival",
+   "name": "Creative tabs and catalog population",
+   "contract": [
+    "Build tab contents/search/operator-visible catalog with item display rules and registered item variants."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:creative_mode_tab",
+    "net.minecraft.world.item.CreativeModeTab"
+   ],
+   "rust_evidence": "connection.rs:421,connection.rs:467",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 14,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Registry count is an inventory anchor, not proof of implementation or exhaustive variant behavior."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only creative-slot set handling exists; no tab contents, search, item-group catalog or display-rule building."
+  },
+  {
+   "feature_id": "server.damage_death",
+   "group": "player_survival",
+   "name": "Health/damage/death",
+   "contract": [
+    "Resolve source, armor/effects, drops/keep-inventory and recovery."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.LivingEntity"
+   ],
+   "rust_evidence": "damage.rs:234 apply (armor/resist/knockback); block_interaction.rs:3769 record_death; :4507 respawn_player",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Damage sources, armor/effects, drops and recovery exist; no keep-inventory death rule and armor is partial."
+  },
+  {
+   "feature_id": "server.decorative_display_entities",
+   "group": "entities_ai",
+   "name": "Armor stands, interaction and display entities",
+   "contract": [
+    "Persist/synchronize pose/equipment/flags and interaction behavior for armor stands; implement block/item/text displays and interaction hitbox entities."
+   ],
+   "native_evidence": [
+    "net.minecraft.world.entity.decoration.ArmorStand",
+    "net.minecraft.world.entity.Display$BlockDisplay",
+    "net.minecraft.world.entity.Display$ItemDisplay",
+    "net.minecraft.world.entity.Display$TextDisplay",
+    "net.minecraft.world.entity.Interaction"
+   ],
+   "rust_evidence": "entity_types_data.rs:13,entity_types_data.rs:143",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Armor stand and display entities exist only as registry dimension rows; no pose/flag persistence, display behavior or interaction entities."
+  },
+  {
+   "feature_id": "server.drops",
+   "group": "block_interaction",
+   "name": "Mining harvest and drops",
+   "contract": [
+    "Apply loot, harvest/tool, silk-touch/fortune and experience rules."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:data/minecraft/loot_table/blocks/"
+   ],
+   "rust_evidence": "block_interaction.rs:9273 block_drops on dig; :8806 block_drops (silk, harvest); enchantments_data.rs:30 fortune only",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Harvest/tool/silk-touch drops work for a small block subset; no full loot tables, fortune, or mining XP."
+  },
+  {
+   "feature_id": "server.effects",
+   "group": "player_survival",
+   "name": "Effects/attributes",
+   "contract": [
+    "Tick effects/modifiers/duration and synchronize state/attributes."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.effect.MobEffect"
+   ],
+   "rust_evidence": "mob_effects.rs:193 ActiveEffects::tick; block_interaction.rs:2593 effects.tick; :1761 active_effect_packets; :1785 effect_attribute_packets",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_ACTIVE_EFFECTS_ACCEPTANCE.json",
+    "ROOT_PLAYER_EFFECT_CONSUMER_ACCEPTANCE.json",
+    "ROOT_POTION_CONSUMPTION_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 40,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Registry count is an inventory anchor, not proof of implementation or exhaustive variant behavior."
+   },
+   "latest_development_slice": {
+    "commit": "3547a19bc47bb608eab677d2837d19a4c73146fb",
+    "scope": "Active effects and existing seven player gameplay consumers now also receive base/custom PotionContents instances and immediate potion instants. Full40effect gameplay, mobs, full attributes and client presentation remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; overall feature remains partial; no live/visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Effect ticking, duration, periodic effects, and state/attribute synchronization are production-wired."
+  },
+  {
+   "feature_id": "server.entity_lifecycle",
+   "group": "entities_ai",
+   "name": "Entity lifecycle/tracking",
+   "contract": [
+    "Create/tick/track/sync/remove entities exactly once."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.Entity"
+   ],
+   "rust_evidence": "block_interaction.rs:8519,connection.rs:4607,connection.rs:5021",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 161,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Entity ids, tracking, sync packets, tick outcomes and death removal are wired through production connection/tick paths."
+  },
+  {
+   "feature_id": "server.entity_types",
+   "group": "entities_ai",
+   "name": "Entity type families",
+   "contract": [
+    "Cover type attributes, dimensions, metadata, spawn and persistence."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.EntityType"
+   ],
+   "rust_evidence": "entity_types.rs:142 EntityRegistry (attrs/dims); connection.rs:7937 spawnmob; mob_ai.rs:458 tick",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 161,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Registry attributes/dimensions/metadata and command spawning exist, but persistence and full type-family behavior are limited."
+  },
+  {
+   "feature_id": "server.environment_attributes",
+   "group": "player_survival",
+   "name": "Environment attributes",
+   "contract": [
+    "Resolve dimension/biome/time/weather environmental attributes and apply entity/player effects and synchronized values."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:environment_attribute",
+    "net.minecraft.world.attribute.EnvironmentAttribute"
+   ],
+   "rust_evidence": "block_interaction.rs:8236,block_interaction.rs:9891,connection.rs:2344",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Sky-light timeline, day time and weather values are computed/synced, but no full environment-attribute resolution applying entity/player effects."
+  },
+  {
+   "feature_id": "server.event_triggers",
+   "group": "player_survival",
+   "name": "Game events and advancement triggers",
+   "contract": [
+    "Emit/propagate game events with source/position; evaluate sensors, sculk-independent listeners, and advancement triggers."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:game_event and trigger_type",
+    "net.minecraft.advancements.Advancement"
+   ],
+   "rust_evidence": "block_interaction.rs:2469,connection.rs:1898,worldclock.rs:360",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Game events with position/param are broadcast (weather, chunk load), but no sensor, vibration listener or advancement-trigger evaluation."
+  },
+  {
+   "feature_id": "server.experience",
+   "group": "player_survival",
+   "name": "Experience/levels",
+   "contract": [
+    "Grant XP, calculate level/progress and synchronize."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.ExperienceOrb"
+   ],
+   "rust_evidence": "vitals.rs:318 give_experience_points; :345 xp_needed_for_next_level; :410 CB_SET_EXPERIENCE; connection.rs:5232 changed_packets",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Grant XP, level/progress math, and set_experience synchronization are wired."
+  },
+  {
+   "feature_id": "server.food",
+   "group": "player_survival",
+   "name": "Food/saturation",
+   "contract": [
+    "Update food/exhaustion and regeneration/starvation."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.food.FoodData"
+   ],
+   "rust_evidence": "block_interaction.rs:2492,block_interaction.rs:2712,connection.rs:2660",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_RANDOM_TELEPORT_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "latest_development_slice": {
+    "commit": "9e2178d5acbc7e8754a05a42adcd7b11665e4468",
+    "scope": "Existing timed/instant consuming now includes real random-teleport intent/side-effect dispatch. Full food/effect/game-event contract remains partial.",
+    "acceptance": "ROOT_RANDOM_TELEPORT_ACCEPTANCE.json",
+    "phase_B": "deferred; CPU checks do not establish behavior/visual parity"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Exhaustion from movement/actions, regeneration and starvation damage run in the 20 TPS food tick."
+  },
+  {
+   "feature_id": "server.item_entity_lifecycle",
+   "group": "entities_ai",
+   "name": "Item entity lifecycle and player pickup",
+   "contract": [
+    "Track stack components, thrower/target ownership and pickup eligibility.",
+    "Simulate motion/collision, fluids/hazards, merge, despawn, pickup contact and persistence.",
+    "Synchronize entity spawn, velocity, stack changes, pickup and removal to tracked clients."
+   ],
+   "native_evidence": [
+    "net.minecraft.world.entity.item.ItemEntity",
+    "net.minecraft.world.entity.LivingEntity.createItemStackToDrop",
+    "net.minecraft.world.entity.player.Player.aiStep"
+   ],
+   "rust_evidence": "inventory.rs:696 DroppedItem (motion/lifetime/merge); block_interaction.rs:4997 step_items,:4846 tick_pickup; connection.rs:1805 take_item_entity,:4727 add motion sync",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.inventory"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "catalogue_note": "Newly explicit item-entity obligations; mining loot and XP-orb families are separate. Remaining behavior not counted as complete.",
+   "latest_development_slice": {
+    "commit": "fc33e80ac36e5ca75634c2fe1ebcad7c6d2165fd",
+    "scope": [
+     "Actual SB_PLAYER_ACTION Q/CtrlQ loaded-gated selected-stack drop, no block sequence ack",
+     "Full stack components, Native player RNG/trig/drop impulse and LPVec3 tracking packet consumers",
+     "Survival and infinite-material pickup counts, original-count statistics, spectator exclusion",
+     "UUID stats dirty awards for dropped/picked-up/custom DROP via actual producer paths"
+    ],
+    "remaining_bounds": [
+     "Server player pose eye height beyond standing is not modeled",
+     "Thrown-item advancement trigger and complete owner/target UUID lifecycle unimplemented",
+     "Pickup currently selects one nearest candidate and uses standing contact bounds; complete Native entity contact iteration remains incomplete",
+     "Item entity renderer, physics, hazard and persistence families are not fully audited",
+     "No GUI or behavioral parity acceptance"
+    ],
+    "acceptance": "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Stack components, ownership/delay, motion/collision, merge, despawn, pickup contact and client sync are wired."
+  },
+  {
+   "feature_id": "server.maps",
+   "group": "player_survival",
+   "name": "Maps, map data and decorations",
+   "contract": [
+    "Create/update map data, exploration/scale/locking, decorations and map item/component persistence."
+   ],
+   "native_evidence": [
+    "net.minecraft.world.level.saveddata.maps.MapItemSavedData",
+    "native_census/registries.json:map_decoration_type"
+   ],
+   "rust_evidence": "items_data.rs:1244,connection.rs:8864",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "filled_map is a registry row and mapdata is a debug packet emitter; no map creation, exploration, decorations or persistence."
+  },
+  {
+   "feature_id": "server.melee",
+   "group": "entities_ai",
+   "name": "Melee combat",
+   "contract": [
+    "Validate target/reach; cooldown, attributes, enchantments, knockback/damage."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.LivingEntity"
+   ],
+   "rust_evidence": "connection.rs:2941 SB_ATTACK handler,:3038 total_attack_damage,:3030 strength,:3039 reset_attack_ticks; damage.rs:455 attack_strength_scale",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Reach/target, cooldown, attributes, enchantments, and crit damage are wired; mob knockback is not applied."
+  },
+  {
+   "feature_id": "server.mining",
+   "group": "block_interaction",
+   "name": "Mining progress/completion",
+   "contract": [
+    "Track start/progress/abort; enforce reach, hardness, tool and speed; complete exactly once."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.network.ServerGamePacketListenerImpl"
+   ],
+   "rust_evidence": "block_interaction.rs:9008,block_interaction.rs:8990,block_interaction.rs:123",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Dig start/progress/abort, hardness, tool speed and completion are implemented, but reach validation is explicitly not enforced."
+  },
+  {
+   "feature_id": "server.mob_ai",
+   "group": "entities_ai",
+   "name": "Mob AI/goals",
+   "contract": [
+    "Schedule prioritized goals, targeting, memories, navigation and behavior."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.ai.goal"
+   ],
+   "rust_evidence": "mob_ai.rs:283 Behaviour,:458 tick (:520 targeting,:569 chase,:719 melee,:755 wander); :48 documented straight-line pathfinder",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Prioritized goals/targeting/navigation/melee exist but are simplified (no A*, memories, line-of-sight, villager/raid)."
+  },
+  {
+   "feature_id": "server.placement",
+   "group": "block_interaction",
+   "name": "Block placement validation",
+   "contract": [
+    "Validate target, face, replaceability, reach and item consumption; derive contextual state."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.BlockItem"
+   ],
+   "rust_evidence": "block_interaction.rs:9140,block_interaction.rs:9164,block_interaction.rs:122",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Target/face/replaceability, contextual state and item consumption are handled, but placement reach is not enforced."
+  },
+  {
+   "feature_id": "server.player_list",
+   "group": "multiplayer",
+   "name": "Player list/visibility",
+   "contract": [
+    "Sync listed players, latency, game mode and display names."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.players.PlayerList"
+   ],
+   "rust_evidence": "connection.rs:339 encode_self_player_info,:351 encode_player_latency_update; :1865 latency broadcast; :2225 self info; game mode via vitals",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Player list add/remove, latency, game mode, and display-name sync are wired."
+  },
+  {
+   "feature_id": "server.projectiles",
+   "group": "entities_ai",
+   "name": "Projectile lifecycle",
+   "contract": [
+    "Spawn owner/velocity; flight, hit, effects, pickup and despawn."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.projectile.Projectile"
+   ],
+   "rust_evidence": "projectile.rs:168 shoot_arrow; :210 tick_projectiles; :334 step_arrow; connection.rs:1673 queue_projectile_outcome",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Arrow spawn/owner/velocity/flight/hit/damage/despawn are wired; pickup and other projectile types are absent."
+  },
+  {
+   "feature_id": "server.raids",
+   "group": "entities_ai",
+   "name": "Raid lifecycle and waves",
+   "contract": [
+    "Start/track raids, wave composition, bad omen/raid omen transitions, village detection, victory/loss and rewards."
+   ],
+   "native_evidence": [
+    "net.minecraft.world.entity.raid.Raid",
+    "net.minecraft.world.entity.raid.Raids",
+    "net.minecraft.server.commands.RaidCommand"
+   ],
+   "rust_evidence": "mob_effects_data.rs:36,commands_data.rs:50,mob_ai.rs:53",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only omen effect data, a command name and a gamerule exist; mob_ai explicitly excludes raids, with no wave/village/victory logic."
+  },
+  {
+   "feature_id": "server.scoreboards",
+   "group": "multiplayer",
+   "name": "Scoreboards/teams",
+   "contract": [
+    "Update objectives/scores/teams and sync visibility/collision rules."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.scores.Scoreboard"
+   ],
+   "rust_evidence": "scores.rs:152 add_objective,:165 add_score,:193 add_team,:203 can_attack; connection.rs:8589/:8632/:9367 sync",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Objective/score/team updates and visibility/collision packets exist, but team sync/display is partial."
+  },
+  {
+   "feature_id": "server.server_access",
+   "group": "multiplayer",
+   "name": "Whitelist/bans/operators",
+   "contract": [
+    "Load and enforce admission control and server configuration."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.dedicated.DedicatedServerProperties"
+   ],
+   "rust_evidence": "server_access.rs:43 ServerAccess::load,:118 check_login; connection.rs:262 pre_login_admission; :6983 whitelist command",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_SERVER_ACCESS_ACCEPTANCE.json",
+    "ROOT_WHITELIST_RUNTIME_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "latest_development_slice": {
+    "commit": "d7cd788e0585e301bf842310ea600cdce4400603",
+    "scope": "Real whitelist on/off/list/reload, admin gate, persisted config and token-owned enforcement",
+    "acceptance": "ROOT_WHITELIST_RUNTIME_ACCEPTANCE.json",
+    "remaining_bounds": [
+     "Whitelist add/remove and full Brigadier parser/tree filtering not implemented.",
+     "Other player command permissions remain separate work.",
+     "Lenient Gson and partial-read IO behavior differ; timestamps use existing UTC serializer."
+    ]
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Whitelist/bans/operators load and admission enforcement are wired at login and final activation."
+  },
+  {
+   "feature_id": "server.signed_chat",
+   "group": "multiplayer",
+   "name": "Signed chat",
+   "contract": [
+    "Validate message chain, session, timestamp and acknowledgements."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.network.chat.SignedMessageValidator"
+   ],
+   "rust_evidence": "chat_input.rs:81,chat_input.rs:58,chat_session.rs:154",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Timestamp/ack structure checks and chain codecs exist, but signed messages are explicitly rejected with no cryptographic chain validation."
+  },
+  {
+   "feature_id": "server.sleep",
+   "group": "player_survival",
+   "name": "Bed/sleep lifecycle",
+   "contract": [
+    "Validate sleep, wake, time advance and spawn update."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.block.BedBlock"
+   ],
+   "rust_evidence": "rust_server/src/block_interaction.rs: try_start_sleeping/stop_sleeping/bed_respawn + world tick dawn skip; rust_server/src/connection.rs: SB 66 bed entry + SB 42 action 0 wake",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Updated after audit-closing slices; see task list and acceptance JSON files."
+  },
+  {
+   "feature_id": "server.use_interaction",
+   "group": "block_interaction",
+   "name": "Block/item interactions",
+   "contract": [
+    "Dispatch interaction hooks and preserve success/failure and update semantics."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.context.UseOnContext"
+   ],
+   "rust_evidence": "block_interaction.rs:9140,block_interaction.rs:9008,connection.rs:2857",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Block/item/entity interaction hooks dispatch through production handlers with Effect success/failure and authoritative state updates."
+  },
+  {
+   "feature_id": "server.vehicles",
+   "group": "entities_ai",
+   "name": "Mounts/vehicles",
+   "contract": [
+    "Validate passenger graph and synchronize vehicle/rider state."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.vehicle"
+   ],
+   "rust_evidence": "connection.rs:3374 minecart mount/dismount,:3394 CB_SET_PASSENGERS; block_interaction.rs minecart rider; minecart.rs:1204",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Minecart passenger graph and rider sync exist for one vehicle type; broader vehicle/mount families are absent."
+  },
+  {
+   "feature_id": "server.villagers",
+   "group": "entities_ai",
+   "name": "Villager jobs/gossip",
+   "contract": [
+    "Assign POI/profession, gossip, schedules and trade restock."
+   ],
+   "native_evidence": [
+    "net/minecraft/world/entity/npc/villager/Villager.class"
+   ],
+   "rust_evidence": "block_interaction.rs:3823,e127.rs:1,debug_sub.rs:182",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Profession assignment and merchant state exist, but POI, gossip (explicitly empty), schedules and trade restock are unimplemented."
+  },
+  {
+   "feature_id": "server.xp_orbs",
+   "group": "entities_ai",
+   "name": "XP orb pickup/merge",
+   "contract": [
+    "Merge and grant XP on pickup exactly once."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.ExperienceOrb"
+   ],
+   "rust_evidence": "xp_orb.rs:368,xp_orb.rs:598,xp_orb.rs:750",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Orb merging, pickup with pickup delay, XP grant and once-only removal are implemented in the world tick."
+  }
+ ]
+}

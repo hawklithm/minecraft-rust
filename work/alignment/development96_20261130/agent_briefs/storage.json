@@ -1,0 +1,252 @@
+{
+ "brief": "storage",
+ "count": 8,
+ "states": {
+  "PARTIAL": 6,
+  "IMPLEMENTED": 2
+ },
+ "entries": [
+  {
+   "feature_id": "server.chunk_lifecycle",
+   "group": "persistence",
+   "name": "Chunk ticket/load/unload",
+   "contract": [
+    "Load by ticket/status, retain needed chunks and safely unload."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.level.ChunkMap"
+   ],
+   "rust_evidence": "block_interaction.rs:6448 try_chunk_generation_seed_if_missing; connection.rs:4276 sync_chunk_view; chunk_streaming.rs:61 diff",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Chunk load/generate/stream/unload-on-leave work, but no ticket-based status prioritization or retention manager."
+  },
+  {
+   "feature_id": "server.chunk_nbt",
+   "group": "persistence",
+   "name": "Chunk NBT persistence",
+   "contract": [
+    "Read/write sections, block entities, entities, ticks/status and upgrade data."
+   ],
+   "native_evidence": [
+    "net/minecraft/world/level/chunk/storage/SerializableChunkData.class"
+   ],
+   "rust_evidence": "chunk_nbt.rs:376,chunk_nbt.rs:391,chunk_nbt.rs:351",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/world/level/chunk/storage/SerializableChunkData.class": "javap: parse/read/copyOf/write NBT chunk serialization API"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "audit_note_2026_11_29": "Reachable section/block entity serialization exists, but ticks, entities and structures are emitted empty and many fields are not decoded.",
+   "implementation_rationale": "Sections, block entities, status and DataVersion are read/written, but Entities and ticks are written as empty lists and UpgradeData is unmodeled."
+  },
+  {
+   "feature_id": "server.data_upgrade_recovery",
+   "group": "persistence",
+   "name": "World data upgrade, conversion and recovery",
+   "contract": [
+    "Detect data version; upgrade world/player/chunk data; report recoverable/corrupt records and preserve backups/recovery boundaries."
+   ],
+   "native_evidence": [
+    "net.minecraft.util.worldupdate.WorldUpgrader",
+    "net.minecraft.util.datafix.DataFixers",
+    "net.minecraft.world.level.storage.LevelStorageSource"
+   ],
+   "rust_evidence": "storage.rs:1300,storage.rs:1275,player_stats.rs:108",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "DataVersion detection, corrupt-record preservation and backups exist, but actual DataFixer upgrades are rejected/unimplemented."
+  },
+  {
+   "feature_id": "server.loot_tables",
+   "group": "persistence",
+   "name": "Loot tables",
+   "contract": [
+    "Load/evaluate predicates/functions using context/luck/seed."
+   ],
+   "native_evidence": [
+    "data/minecraft/loot_table/"
+   ],
+   "rust_evidence": "loot_tables.rs:838-887; loot_tables_data.rs:BLOCK_LOOT_JSON; block_interaction.rs:9607-9653; random_sequences.rs",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "loot_tables::tests and production component/state paths passed on final source",
+    "random_sequences::tests (4 passed)",
+    "shared component codec: 26 lib + 1 integration passed; client Native NBT oracle: 18 passed",
+    "full server lib serial: 1455 passed, 0 failed, 4 ignored"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 1447,
+    "covered_count": null,
+    "source": "native_census/jars.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Production mining evaluates all 1201 pinned native block loot tables using the live named random sequence and actual tool/enchantment context; wall-form aliases share standing-block tables and unsupported structures fail closed. Block-entity components and requested block states now survive the drop, client metadata and cold-reopen path. Remaining partial: only block tables are consumed; entity/custom tables, datapack reload and all general provider variants are not complete."
+  },
+  {
+   "feature_id": "server.player_save",
+   "group": "persistence",
+   "name": "Player save/restore",
+   "contract": [
+    "Persist and restore UUID, inventory, position, dimension, vitals and progress."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.storage.PlayerDataStorage"
+   ],
+   "rust_evidence": "block_interaction.rs:4587,block_interaction.rs:1622,storage.rs:1519",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "latest_development_slice": {
+    "commit": "a0632ec61a0f142b9983e8f7255e10479f17cee9",
+    "implemented": [
+     "Real session prepare/join/save/leave/save_world load and write canonical authenticated/offline-derived UUID playerdata paths.",
+     "Same identity can reconnect under a changed profile name/runtime key; different UUIDs never discover same-name legacy inventory.",
+     "Legacy name APIs are explicitly separate safe tools; no automatic migration, fallback, deletion or rotation of legacy files.",
+     "Native printable-name acceptance no longer depends on a name-derived filesystem path."
+    ],
+    "remaining": [
+     "UUID.dat_old save rollback file is retained; fallback reading from it is not implemented.",
+     "Complete player NBT, dimension transition and data-upgrade coverage remain partial."
+    ],
+    "receipt": "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "UUID, inventory, position, dimension, vitals, stats and recipe progress persist and restore through WorldStorage."
+  },
+  {
+   "feature_id": "server.scheduled_ticks",
+   "group": "persistence",
+   "name": "Scheduled tick persistence",
+   "contract": [
+    "Persist order/delay/priority and restore pending ticks exactly once."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.ticks.LevelTicks"
+   ],
+   "rust_evidence": "block_ticks.rs:71,block_ticks.rs:91,chunk_nbt.rs:351",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "A runtime queue with delay/priority/drain order exists, but pending ticks are written as empty NBT lists and not restored."
+  },
+  {
+   "feature_id": "server.tick_control",
+   "group": "persistence",
+   "name": "Tick-rate control and pause semantics",
+   "contract": [
+    "Implement tick rate changes, sprint/freeze/step semantics where exposed; keep simulation scheduling, command behavior and persistence consistent."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.ServerTickRateManager",
+    "net.minecraft.world.TickRateManager"
+   ],
+   "rust_evidence": "connection.rs:7210 time pause/resume,:7229 rate; block_interaction.rs clock set_clock_paused/rate; commands_data.rs:79 tick root only",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Clock rate/pause and time control work, but the full /tick sprint/freeze/step command family is not implemented."
+  },
+  {
+   "feature_id": "server.world_save",
+   "group": "persistence",
+   "name": "World save lifecycle",
+   "contract": [
+    "Load/save metadata and flush consistent world/player state."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.storage.LevelStorageSource"
+   ],
+   "rust_evidence": "block_interaction.rs:6526 save_world (dirty chunks,:6555 save_chunk,:6627 flush,:6701 player saves); :6448 load path",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "F:/Temp/mcx_java26_3_fullscope_20261129/ROOT_REGION_COMMAND_ACCEPTANCE_20261129.json",
+    "F:/Temp/mcx_java26_3_fullscope_20261129/ROOT_INTEGRATED_SINGLEPLAYER_ACCEPTANCE_20261129.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "audit_note_2026_11_29": "Region, level, player and sidecar save/reopen paths exist; .mcc writes, broader format preservation and consistent complete Native state remain incomplete.",
+   "implementation_rationale": "Metadata, dirty-chunk flush, player state, and consistent load/save are production-wired (stop command invokes it)."
+  }
+ ]
+}

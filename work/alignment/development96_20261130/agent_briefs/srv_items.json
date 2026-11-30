@@ -1,0 +1,1571 @@
+{
+ "brief": "srv_items",
+ "count": 47,
+ "states": {
+  "PARTIAL": 12,
+  "MISSING": 12,
+  "IMPLEMENTED": 23
+ },
+ "entries": [
+  {
+   "feature_id": "server.anvil_smithing",
+   "group": "menus",
+   "name": "Anvil/grindstone/smithing",
+   "contract": [
+    "Apply input/component/cost rules and consume atomically on take."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.SmithingMenu"
+   ],
+   "rust_evidence": "block_interaction.rs:5206 anvil_result_preview; :5718 anvil take consume; connection.rs:3696 rename",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Anvil repair/rename/cost/consume is production-wired; no grindstone or smithing menu implementation exists (only data tables)."
+  },
+  {
+   "feature_id": "server.authority",
+   "group": "session_authority",
+   "name": "Server authority validation",
+   "contract": [
+    "Validate reach, ownership, permissions and current state before client-requested mutations."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.network.ServerGamePacketListenerImpl"
+   ],
+   "rust_evidence": "connection.rs:6409,block_interaction.rs:2949,block_interaction.rs:122",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "current_source_audit": {
+    "evidence": "server_session_source_audit.json",
+    "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+    "reachable_callers": [
+     "connection.rs play-packet match -> PlayerInteraction/BlockWorld mutation methods for block actions, use-item-on, containers and entity actions",
+     "connection.rs move_player_* handler -> checked decoder -> movement session gates -> SimPlayer/BlockWorld position update",
+     "connection.rs creative slot/menu handlers -> server-side inventory and game-mode checks"
+    ],
+    "implemented": [
+     "There are server-side, operation-specific checks for supported block interaction, inventory/menu and game-mode mutations.",
+     "Movement rejects the Native invalid-value cases, applies native position/rotation clamps, gates on client-loaded state and duplicate position reports, and protects a pending teleport target from direct movement overwrite."
+    ],
+    "remaining": [
+     "Authority is per-handler rather than a complete shared admission contract; this family spans many client-requested mutation classes, so the implemented examples do not establish complete coverage.",
+     "The full Native player movement solver is absent: collision, speed/last-good validation and routing a matching teleport ack pose through handlePlayerPositionChange are still PARTIAL.",
+     "Stateful server flight permission/flying state is not yet implemented; SB_PLAYER_ABILITIES is not handled in the server connection match at this audit point.",
+     "Unimplemented packet families can fall through to an unknown-packet counter rather than a Native authority decision."
+    ],
+    "new_tests_run_for_audit": false,
+    "gui_or_normal_account_evidence": "NOT_RUN; recorded separately from implementation status."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Permissions, state and creative authority are enforced, but reach/isWithinBlockInteractionRange and mayInteract/ownership are explicitly not enforced."
+  },
+  {
+   "feature_id": "server.beacon",
+   "group": "menus",
+   "name": "Beacon menu",
+   "contract": [
+    "Validate payment and selected primary/secondary effects; consume payment and update beacon."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.BeaconMenu"
+   ],
+   "rust_evidence": "game_packets_data.rs:449 SB_SET_BEACON const only; containers.rs:7 comment only",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.effects"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only a packet-id constant and menu-type comment exist; no beacon menu handler, payment validation, or effect logic."
+  },
+  {
+   "feature_id": "server.brewing",
+   "group": "menus",
+   "name": "Brewing stand menu",
+   "contract": [
+    "Apply potion ingredient/fuel recipes and timers; produce correct potion stacks and synchronize fuel/progress."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.BrewingStandMenu"
+   ],
+   "rust_evidence": "brewing.rs: runtime/279 recipes/NBT; block_interaction.rs: BrewingStandMenuView, world tick, break drops; connection.rs: sync_brewing_data; storage.rs: checked sidecar; rust_client/src/inventory.rs and renderer/hud.rs: type 11 menu/data/layout/progress",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "brewing::tests: 27 passed",
+    "r045_brewing: 5 passed",
+    "containers::tests: 47 passed",
+    "client brewing: 2 passed"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": 279,
+    "covered_count": 279,
+    "source": "Pinned server-26.3.jar brewing recipes; runtime match set independently compared with native JSON"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Production recipe/timer/menu/sync/persistence/client paths now exist and pass directed CPU checks. Datapack recipe reload, hopper automation, BREWED_POTION advancement trigger, dimension isolation, persisted-runtime block identity validation, and GUI/four-grid acceptance remain missing; therefore PARTIAL."
+  },
+  {
+   "feature_id": "server.cartography",
+   "group": "menus",
+   "name": "Cartography menu",
+   "contract": [
+    "Copy/scale/lock/extend maps with correct input consumption, output components and map data updates."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.CartographyTableMenu"
+   ],
+   "rust_evidence": "game_packets_extra.rs:807,connection.rs:8864",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only a raw map_item_data wire encoder and a debug mapdata command exist; no copy/scale/lock/extend or map item data operations."
+  },
+  {
+   "feature_id": "server.chests",
+   "group": "menus",
+   "name": "Chest-like storage",
+   "contract": [
+    "Open/close, pair, distance/lock, loot initialization and persistent slots."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.block.entity.ChestBlockEntity"
+   ],
+   "rust_evidence": "block_interaction.rs:5404,block_entities.rs:211,block_interaction.rs:5933",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Open/close and persistent slots work, but chest pairing, distance/lock checks and loot-table initialization are absent."
+  },
+  {
+   "feature_id": "server.command_families",
+   "group": "commands",
+   "name": "Command families",
+   "contract": [
+    "Implement player/admin/world/item/entity/data/scoreboard/team/advancement/loot semantics."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.commands",
+    "native_census/commands.json"
+   ],
+   "rust_evidence": "connection.rs:6964 run_command_unchecked (:6983 whitelist,:7164 time,:7255 weather,:8589 scoreboard); commands.rs registry",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 94,
+    "covered_count": null,
+    "source": "native_census/commands.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Many command families execute (world/item/entity/scoreboard), but data/team/advancement/loot/loot-table semantics are stubs or absent."
+  },
+  {
+   "feature_id": "server.command_permissions",
+   "group": "commands",
+   "name": "Command permissions",
+   "contract": [
+    "Enforce source context, permission levels and feedback visibility."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.commands.CommandSourceStack",
+    "native_census/commands.json"
+   ],
+   "rust_evidence": "connection.rs:6409,connection.rs:4196,connection.rs:6482",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Source context, operator-level gating and feedback visibility are enforced for player commands before side effects."
+  },
+  {
+   "feature_id": "server.command_tree",
+   "group": "commands",
+   "name": "Brigadier tree",
+   "contract": [
+    "Register all roots/nodes, parsers, requirements, redirects and execution."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.commands.Commands",
+    "native_census/commands.json"
+   ],
+   "rust_evidence": "commands.rs:66 CommandRegistry (root names+levels only); commands_data.rs:6 ROOT_COMMANDS",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 2474,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Registry count is an inventory anchor, not proof of implementation or exhaustive variant behavior."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only a flat root-command registry with permission levels; no Brigadier nodes, parsers, requirements, redirects."
+  },
+  {
+   "feature_id": "server.components",
+   "group": "items_components",
+   "name": "Data components",
+   "contract": [
+    "Codec/default/mutation behavior for all component types."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.core.component.DataComponents"
+   ],
+   "rust_evidence": "data_components.rs:29,inventory.rs:211,block_interaction.rs:2782",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_POTION_CONSUMPTION_ACCEPTANCE.json",
+    "ROOT_USE_REMAINDER_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [
+    "R04.4.1"
+   ],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 122,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "implementation_slice": {
+    "commit": "09942dda83c1d466b4c273fad74ef77de5c9da8b",
+    "scope": "Full 26.3 Consumable wire/persistent/hash model, regenerated native prototypes and full SoundEvent fallback; main-hand food runtime remains limited.",
+    "basic_tests": "Relevant core and E313/E361 basic tests passed; context followup sound 3 and registry authority 1 passed. No gameplay/GUI acceptance.",
+    "evidence": "F:/Temp/mcx_consumable_implementation_20261129/ROOT_ACCEPTANCE.json",
+    "remaining": "Complete component catalogue and runtime item-use effects, hand semantics, sounds and remainder application remain open."
+   },
+   "latest_development_slice": {
+    "commit": "5be63a74855e43c012c16c16c9772ac85253056b",
+    "implemented": [
+     "Full modeled ItemStackTemplate raw-item/signed-count/nested-patch wire and direct persistent CODEC, including bare item-string alternative.",
+     "Native HashedPatchMap TypedDataComponent CRC32C fixtures for default and nonempty nested templates; bounded recursive reader/writer/persistence/hash.",
+     "Created remainder normalizes a separate copy against prototype while preserving the exact template identity; result replaces hand, adds full component stack or drops full overflow stack.",
+     "Cooldown uses pre-use stack and raw wire FLOAT is kept separate from positive persistent constraints.",
+     "1658Native modeled defaults and252normalization cases regenerate from pinned Java26.3 exporter."
+    ],
+    "remaining": [
+     "Unmodeled component types and contained-stack validation remain explicitly unsupported.",
+     "Random teleport/remove-effects tag/statistics and complete consumption/gameplay effects remain incomplete.",
+     "Listener-mutation test covers stale snapshot protection, not Native fatal-consumption object-alias parity.",
+     "Drop Prediction.PREDICTED/thrower behavior has no complete current helper model."
+    ],
+    "receipt": "ROOT_USE_REMAINDER_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "122-type registry with defaults plus generic component codec/mutation and persistent-stack validation run in production item paths."
+  },
+  {
+   "feature_id": "server.configuration_phase",
+   "group": "session_authority",
+   "name": "Configuration phase and registry/tag synchronization",
+   "contract": [
+    "Handle login acknowledgement, configuration packets, registry/tags/features/known packs and transition to play after client acknowledgement."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.network.ServerConfigurationPacketListenerImpl",
+    "net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket",
+    "net.minecraft.network.protocol.login.ServerboundLoginAcknowledgedPacket"
+   ],
+   "rust_evidence": "connection.rs:1444 configuration_stage (:1473 features,:1475 packs,:1485 registry,:1487 tags,:1501 finish); :2140 client ack",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Login ack, config packets, registry/tag/feature/known-pack sync and play transition after client ack are wired."
+  },
+  {
+   "feature_id": "server.cookies_transfer",
+   "group": "session_authority",
+   "name": "Cookies and server transfer",
+   "contract": [
+    "Request/receive cookie payloads in protocol phase; send transfer destination and maintain safe session transition semantics."
+   ],
+   "native_evidence": [
+    "net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket",
+    "net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket",
+    "net.minecraft.network.protocol.common.ClientboundTransferPacket"
+   ],
+   "rust_evidence": "connection.rs:1178 transfer-intention gate; :9113 transfer cmd; game_packets_extra.rs:1125 encode_transfer,:1116 encode_store_cookie",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Transfer handshake admission and outgoing cookie/transfer packets exist, but no serverbound cookie_response handling."
+  },
+  {
+   "feature_id": "server.crafter",
+   "group": "menus",
+   "name": "Crafter menu",
+   "contract": [
+    "Respect disabled slots and recipe matching; consume ingredients and emit crafted result under redstone trigger."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.CrafterMenu"
+   ],
+   "rust_evidence": "blocks_data.rs:1281,state_props_data.rs:894",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Crafter appears only in block/state data tables; no disabled slots, recipe matching, redstone trigger or ingredient consumption."
+  },
+  {
+   "feature_id": "server.crafting",
+   "group": "menus",
+   "name": "Crafting",
+   "contract": [
+    "Match recipe; calculate result/remainders; consume on take."
+   ],
+   "native_evidence": [
+    "net/minecraft/world/inventory/CraftingMenu.class"
+   ],
+   "rust_evidence": "crafting.rs:36 match_shaped; :71 match_shapeless; :272 take_result consumes grid; block_interaction.rs:5817 menu click path",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Shaped/shapeless matching, result calculation, and ingredient consumption on take are production-wired."
+  },
+  {
+   "feature_id": "server.datapack_reload",
+   "group": "commands",
+   "name": "Datapack discovery/reload and registry lifecycle",
+   "contract": [
+    "Discover enabled packs, validate dependencies/priority, reload resources/registries/tags atomically and report errors without corrupting active state."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.ReloadableServerResources",
+    "net.minecraft.server.packs.repository.PackRepository",
+    "net.minecraft.server.packs.resources.MultiPackResourceManager",
+    "net.minecraft.core.RegistryAccess"
+   ],
+   "rust_evidence": "packs.rs:42 PackMetadata (parser); configuration_packets.rs:5 comment; no production reload call",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Pack parsing helpers exist but are not called by a discovery/priority/reload/registry lifecycle path."
+  },
+  {
+   "feature_id": "server.dedicated_startup",
+   "group": "session_authority",
+   "name": "Dedicated server bootstrap and operator configuration",
+   "contract": [
+    "Parse CLI arguments, EULA, server.properties, logging, bind/listen options, startup errors and orderly shutdown."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.Main",
+    "net.minecraft.server.Eula",
+    "net.minecraft.server.dedicated.DedicatedServer",
+    "net.minecraft.server.dedicated.DedicatedServerSettings"
+   ],
+   "rust_evidence": "dedicated.rs:39 parse_cli; :134 properties; :162 eula gate; :212 bind; :377 console loop; :7030 stop save",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "CLI, EULA, server.properties, bind/listen, startup errors, and stop/shutdown are wired."
+  },
+  {
+   "feature_id": "server.dialog_commands",
+   "group": "commands",
+   "name": "Dialog action/body/type execution",
+   "contract": [
+    "Load dialog types and bodies; resolve permitted dialog actions and execute associated command/action with source permissions."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:dialog_action_type",
+    "native_census/registries.json:dialog_body_type",
+    "native_census/registries.json:dialog_type",
+    "net.minecraft.server.dialog"
+   ],
+   "rust_evidence": "connection.rs:8182,dialog.rs:34",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only a debug dialog title emitter producing inline NoticeDialog; no dialog registry loading, bodies, actions or permission-gated execution."
+  },
+  {
+   "feature_id": "server.durability",
+   "group": "items_components",
+   "name": "Durability",
+   "contract": [
+    "Apply damage/unbreaking, break threshold and event/sync."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.ItemStack"
+   ],
+   "rust_evidence": "block_interaction.rs:4696,block_interaction.rs:4726,armor_data.rs:77",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Damage with Unbreaking reduction, break threshold, armor wear and inventory sync all have production call paths."
+  },
+  {
+   "feature_id": "server.enchanting",
+   "group": "menus",
+   "name": "Enchanting menu",
+   "contract": [
+    "Compute offers from seed/lapis/shelves; validate take; apply enchantment and update seed/XP."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.EnchantmentMenu"
+   ],
+   "rust_evidence": "enchantments.rs:219,blocks_data.rs:442",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Enchantment effects exist, but no enchanting-table menu, seed/lapis/shelf offer computation, take validation or seed/XP update."
+  },
+  {
+   "feature_id": "server.enchantments",
+   "group": "items_components",
+   "name": "Enchantments",
+   "contract": [
+    "Levels, compatibility, costs and effect hooks."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.enchantment"
+   ],
+   "rust_evidence": "enchantments.rs:99 damage_bonus,:197 efficiency_level,:219 has_silk_touch; block_interaction.rs:4732 unbreaking; :2390 protection",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Enchantment levels, compatibility and effect hooks exist in combat/mining; no enchanting-table cost/interaction."
+  },
+  {
+   "feature_id": "server.equipment",
+   "group": "items_components",
+   "name": "Equipment/attributes",
+   "contract": [
+    "Equip/unequip and update slot modifiers/effects."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.entity.EquipmentSlot"
+   ],
+   "rust_evidence": "inventory.rs:26 comment (armor slots not modeled); armor_data.rs:63 total_armor (damage calc only)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 40,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Armor slots are explicitly unmodeled (sent empty); no equip/unequip slot-modifier/effect path."
+  },
+  {
+   "feature_id": "server.function_macros",
+   "group": "commands",
+   "name": "Datapack functions and macros",
+   "contract": [
+    "Load namespaced function files; parse/execute command sequences, macro substitution, recursion limits and scheduled functions."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.ServerFunctionManager",
+    "net.minecraft.server.ServerFunctionLibrary",
+    "net/minecraft/server/ServerFunctionLibrary.class"
+   ],
+   "rust_evidence": "packs.rs:255 parse_function_lines (test-only); commands_data.rs:31 function root name only",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/server/ServerFunctionLibrary.class": "javap: resource reload listener and function/tag loading APIs"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only a line parser and a command root name exist; no mcfunction load/execute/macro/substitution/recursion-limit path."
+  },
+  {
+   "feature_id": "server.furnace",
+   "group": "menus",
+   "name": "Furnace processing",
+   "contract": [
+    "Validate fuel/recipe; tick; consume fuel; output/remainder/XP/persist."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity"
+   ],
+   "rust_evidence": "block_interaction.rs:2457,block_interaction.rs:2843,block_interaction.rs:3335",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Fuel/recipe validation, ticking, consumption, output/remainder, XP pop and NBT persistence are implemented."
+  },
+  {
+   "feature_id": "server.integrated_lan",
+   "group": "session_authority",
+   "name": "Integrated server lifecycle and LAN hosting",
+   "contract": [
+    "Create/stop integrated server with singleplayer world lifecycle; publish LAN endpoint, accept local peers and preserve host authority."
+   ],
+   "native_evidence": [
+    "client-26.3.jar:net.minecraft.client.server.IntegratedServer",
+    "server-26.3.jar:net.minecraft.server.MinecraftServer"
+   ],
+   "rust_evidence": "local_server.rs:85 LocalServerHandle::start; :181 loopback bind; :190 shutdown",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "input_dependencies": [
+    "native_census/sources.json#work/client-26.3.jar"
+   ],
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Local singleplayer server lifecycle with world ownership exists, but no LAN publish/peer-accept/host-authority path."
+  },
+  {
+   "feature_id": "server.inventory",
+   "group": "menus",
+   "name": "Inventory operations",
+   "contract": [
+    "Click/drag/swap/drop/hotbar/offhand; preserve cursor and prevent loss/duplication."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.AbstractContainerMenu"
+   ],
+   "rust_evidence": "block_interaction.rs:2931,block_interaction.rs:5680,connection.rs:3771",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [
+    "R02.1"
+   ],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "latest_development_slice": {
+    "commit": "fc33e80ac36e5ca75634c2fe1ebcad7c6d2165fd",
+    "scope": [
+     "Actual SB_PLAYER_ACTION Q/CtrlQ loaded-gated selected-stack drop, no block sequence ack",
+     "Full stack components, Native player RNG/trig/drop impulse and LPVec3 tracking packet consumers",
+     "Survival and infinite-material pickup counts, original-count statistics, spectator exclusion",
+     "UUID stats dirty awards for dropped/picked-up/custom DROP via actual producer paths"
+    ],
+    "remaining_bounds": [
+     "Server player pose eye height beyond standing is not modeled",
+     "Thrown-item advancement trigger and complete owner/target UUID lifecycle unimplemented",
+     "Pickup currently selects one nearest candidate and uses standing contact bounds; complete Native entity contact iteration remains incomplete",
+     "Item entity renderer, physics, hazard and persistence families are not fully audited",
+     "No GUI or behavioral parity acceptance"
+    ],
+    "acceptance": "ROOT_PLAYER_DROP_PICKUP_ACCEPTANCE.json"
+   },
+   "development_acceptances": [
+    {
+     "commit": "081cd31d9",
+     "receipt": "ROOT_SERVER_OFFHAND_ACCEPTANCE.json",
+     "scope": "Gameplay main/offhand exchange only; full inventory/input family remains partial"
+    }
+   ],
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Authoritative click/swap/drop/hotbar/offhand handling with cursor preservation and loss/duplication guards runs for all menus."
+  },
+  {
+   "feature_id": "server.item_use",
+   "group": "items_components",
+   "name": "Item use",
+   "contract": [
+    "Start/tick/release/finish lifecycle, consumption, cooldown and result."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.Item"
+   ],
+   "rust_evidence": "block_interaction.rs:4216,block_interaction.rs:4252,block_interaction.rs:4299",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_ACTIVE_EFFECTS_ACCEPTANCE.json",
+    "ROOT_POTION_CONSUMPTION_ACCEPTANCE.json",
+    "ROOT_CONSUMABLE_SOUND_ACCEPTANCE.json",
+    "ROOT_USE_REMAINDER_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_slice": {
+    "commit": "09942dda83c1d466b4c273fad74ef77de5c9da8b",
+    "scope": "Full 26.3 Consumable wire/persistent/hash model, regenerated native prototypes and full SoundEvent fallback; main-hand food runtime remains limited.",
+    "basic_tests": "Relevant core and E313/E361 basic tests passed; context followup sound 3 and registry authority 1 passed. No gameplay/GUI acceptance.",
+    "evidence": "F:/Temp/mcx_consumable_implementation_20261129/ROOT_ACCEPTANCE.json",
+    "remaining": "Complete component catalogue and runtime item-use effects, hand semantics, sounds and remainder application remain open."
+   },
+   "hand_use_slice": {
+    "commit": "a70283c8c",
+    "implemented": "Both hands, live same-item stack tracking, instant/positive tick durations, start-only FOOD admission and post-consumption cooldown.",
+    "basic_tests": "7 tests passed; HAND_USE_ROOT_ACCEPTANCE.json",
+    "remaining": "Consume effects, remainder, statistics and complete use-state sync remain open."
+   },
+   "latest_development_slice": {
+    "commit": "5be63a74855e43c012c16c16c9772ac85253056b",
+    "implemented": [
+     "Full modeled ItemStackTemplate raw-item/signed-count/nested-patch wire and direct persistent CODEC, including bare item-string alternative.",
+     "Native HashedPatchMap TypedDataComponent CRC32C fixtures for default and nonempty nested templates; bounded recursive reader/writer/persistence/hash.",
+     "Created remainder normalizes a separate copy against prototype while preserving the exact template identity; result replaces hand, adds full component stack or drops full overflow stack.",
+     "Cooldown uses pre-use stack and raw wire FLOAT is kept separate from positive persistent constraints.",
+     "1658Native modeled defaults and252normalization cases regenerate from pinned Java26.3 exporter."
+    ],
+    "remaining": [
+     "Unmodeled component types and contained-stack validation remain explicitly unsupported.",
+     "Random teleport/remove-effects tag/statistics and complete consumption/gameplay effects remain incomplete.",
+     "Listener-mutation test covers stale snapshot protection, not Native fatal-consumption object-alias parity.",
+     "Drop Prediction.PREDICTED/thrower behavior has no complete current helper model."
+    ],
+    "receipt": "ROOT_USE_REMAINDER_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Start/tick/release/finish lifecycle, consumable effects, cooldowns and results have real production call paths."
+  },
+  {
+   "feature_id": "server.keepalive",
+   "group": "session_authority",
+   "name": "Keepalive and timeout",
+   "contract": [
+    "Detect timeout/disconnect and release session resources without duplicate state."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.network.ServerCommonPacketListenerImpl"
+   ],
+   "rust_evidence": "session.rs:61 KeepAliveState::tick,:73 receive; connection.rs:2122/:2516 handlers; :2132 timeout disconnect",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_KEEPALIVE_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "current_source_audit": {
+    "evidence": "server_session_source_audit.json",
+    "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+    "reachable_callers": [
+     "configuration_stage sends configuration keepalive before game entry",
+     "configuration_stage tick loop sends play CB_KEEP_ALIVE every five seconds",
+     "read_one -> configuration_stage packet match -> generic unknown-packet branch"
+    ],
+    "implemented": [
+     "The server emits configuration keepalive and periodic play keepalive packets.",
+     "EOF/read errors exit the loop; the common close/save/leave path handles ordinary game-loop disconnects, followed by outer entity/listener cleanup."
+    ],
+    "remaining": [
+     "SB_KEEP_ALIVE (play id 28) has no explicit handler: the incoming response is counted as unknown instead of being checked against an outstanding challenge.",
+     "There is no pending challenge id/time or missed-response timeout close path; the 20 ms read timeout only advances the loop and does not detect an unresponsive peer.",
+     "The configuration keepalive is emitted, but no corresponding challenge/response lifecycle is tracked there either.",
+     "Root confirmed configuration keepalive writes to_le_bytes; Native network long must be big-endian."
+    ],
+    "new_tests_run_for_audit": false,
+    "gui_or_normal_account_evidence": "NOT_RUN; recorded separately from implementation status."
+   },
+   "latest_development_slice": {
+    "commit": "6e375fa4f",
+    "scope": "Dedicated configuration/play challenge/response, exact BE long, 15s timeout, monotonic RTT smoothing, phase reset and 601-global-tick latency-only broadcast are wired. Integrated singleplayer-owner identity and closed-listener grace remain open; no GUI idle/disconnect parity claim.",
+    "acceptance": "Changed-behavior basic CPU tests only; no full functional or visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Keepalive send/response/latency, timeout disconnect, and session cleanup are production-wired."
+  },
+  {
+   "feature_id": "server.login",
+   "group": "session_authority",
+   "name": "Login and session establishment",
+   "contract": [
+    "Negotiate protocol 777; establish identity and transition login to play exactly once."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.network.ServerLoginPacketListenerImpl"
+   ],
+   "rust_evidence": "server.rs:22,connection.rs:1273,connection.rs:1186",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_CHECKED_LOGIN_ACCEPTANCE.json",
+    "ROOT_PLAYER_ADMISSION_ACCEPTANCE.json",
+    "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "current_source_audit": {
+    "evidence": "server_session_source_audit.json",
+    "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+    "reachable_callers": [
+     "rust_server/src/main.rs::run_game_listener -> rust_server/src/connection.rs::handle_connection",
+     "rust_server/src/connection.rs::handshake_flow -> login_stage -> configuration_stage"
+    ],
+    "implemented": [
+     "Handshake intention routing includes STATUS, LOGIN and TRANSFER; protocol mismatch uses outdated/incompatible reasons.",
+     "Online mode performs RSA key exchange, CFB8 encryption, Mojang session verification, compression negotiation and login acknowledgement; offline mode derives an offline UUID.",
+     "Login ack leads into configuration; the play phase begins only after the client finish-configuration packet."
+    ],
+    "remaining": [
+     "Handshake and login body parsing do not consistently require full payload consumption; handshake intentionally retains a legacy probe fallback, and the login hello parser does not reject trailing bytes.",
+     "No login call uses ServerState::is_full, and ServerState::register_player appends without duplicate-profile/session rejection; Native has explicit duplicate-login and admission paths.",
+     "The encrypted online acknowledgement is read but its packet id is discarded instead of validating the expected login-ack packet before transition.",
+     "Offline mode is an intentional non-authenticated mode; identity/persistence behavior is not equivalent to authenticated UUID-only Native storage."
+    ],
+    "new_tests_run_for_audit": false,
+    "gui_or_normal_account_evidence": "NOT_RUN; recorded separately from implementation status."
+   },
+   "latest_development_slice": {
+    "commit": "a0632ec61a0f142b9983e8f7255e10479f17cee9",
+    "implemented": [
+     "Real session prepare/join/save/leave/save_world load and write canonical authenticated/offline-derived UUID playerdata paths.",
+     "Same identity can reconnect under a changed profile name/runtime key; different UUIDs never discover same-name legacy inventory.",
+     "Legacy name APIs are explicitly separate safe tools; no automatic migration, fallback, deletion or rotation of legacy files.",
+     "Native printable-name acceptance no longer depends on a name-derived filesystem path."
+    ],
+    "remaining": [
+     "UUID.dat_old save rollback file is retained; fallback reading from it is not implemented.",
+     "Complete player NBT, dimension transition and data-upgrade coverage remain partial."
+    ],
+    "receipt": "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Protocol 777 negotiation, hello/ack decoding and single login→play transition with duplicate-session admission are implemented."
+  },
+  {
+   "feature_id": "server.loom",
+   "group": "menus",
+   "name": "Loom menu",
+   "contract": [
+    "Apply banner pattern/dye inputs and pattern selection; consume correct inputs and produce banner output."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.LoomMenu"
+   ],
+   "rust_evidence": "containers.rs:9/85 comment only; MenuKind has no Loom; no pattern/dye logic",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only menu-type comments exist; no loom menu, banner pattern/dye inputs, or output logic."
+  },
+  {
+   "feature_id": "server.loot_functions",
+   "group": "commands",
+   "name": "Loot tables/functions/providers",
+   "contract": [
+    "Evaluate pools, entries, conditions, functions, NBT/score/context providers and deterministic seed behavior."
+   ],
+   "native_evidence": [
+    "data/minecraft/loot_table/",
+    "native_census/registries.json:loot_condition_type,loot_function_type,loot_pool_entry_type,loot_nbt_provider_type,loot_score_provider_type"
+   ],
+   "rust_evidence": "loot_tables.rs:161-887; loot_tables_data.rs; block_interaction.rs:6400-6435,9607-9653; random_sequences.rs",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "loot_tables::tests and production component/state paths passed on final source",
+    "random_sequences::tests (4 passed)",
+    "shared component codec: 26 lib + 1 integration passed; client Native NBT oracle: 18 passed",
+    "full server lib serial: 1455 passed, 0 failed, 4 ignored"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "All 1201 pinned block tables are embedded and evaluated in production with native pool/entry ordering, weighted selection, typed number providers, tool/fortune/silk-touch context, explosion decay, named random sequences, and save/reopen continuation. copy_components(source=block_entity) and copy_state now produce real component_core patches shared by authoritative drops, spawn metadata and dropped-item persistence. Remaining partial: entity/custom datapack tables, datapack reload, general NBT/score providers and complete semantic validation for every raw component codec."
+  },
+  {
+   "feature_id": "server.menu_sync",
+   "group": "menus",
+   "name": "Menu sync/stale actions",
+   "contract": [
+    "Sync menu/state id/slots/carried item; reject stale action and resync."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.network.protocol.game.ServerboundContainerClickPacket"
+   ],
+   "rust_evidence": "connection.rs:5506,connection.rs:3860,block_interaction.rs:5445",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [
+    "R02.1"
+   ],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Menu/state id/slots/carried sync and stale-action rejection with full resync are implemented across all menus."
+  },
+  {
+   "feature_id": "server.menu_types",
+   "group": "menus",
+   "name": "Menu families",
+   "contract": [
+    "Lifecycle, slots, validity, constraints and click semantics for each menu."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.MenuType"
+   ],
+   "rust_evidence": "containers.rs:108 MenuKind (Chest/Hopper/Merchant/Crafting/Furnace/Anvil/Stonecutter); block_interaction.rs:5404 open_container; :5817 click engine",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 25,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Several menu families have lifecycle/slots/click semantics, but beacon/brewing/loom/enchantment and others are absent."
+  },
+  {
+   "feature_id": "server.network_encryption",
+   "group": "session_authority",
+   "name": "Login encryption and cipher transition",
+   "contract": [
+    "Perform login encryption challenge/response; atomically install inbound/outbound ciphers and reject invalid encryption response."
+   ],
+   "native_evidence": [
+    "net.minecraft.network.CipherEncoder",
+    "net.minecraft.network.CipherDecoder",
+    "net.minecraft.server.network.ServerLoginPacketListenerImpl"
+   ],
+   "rust_evidence": "connection.rs:1288,connection.rs:1308,crypt.rs:24",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "latest_development_slice": {
+    "commit": "c3d6107d216c3ba9381f462280e7bc15d426f503",
+    "scope": "Native encryption vectors and real session verification route implemented; normal-account/live acceptance unavailable, complete auth lifecycle remains open.",
+    "acceptance": "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json",
+    "phase_B": "deferred; CPU checks do not establish behavior/visual parity"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Challenge/response, shared-secret derivation and atomic CFB8 inbound/outbound cipher install with rejection of invalid responses are implemented."
+  },
+  {
+   "feature_id": "server.network_framing",
+   "group": "session_authority",
+   "name": "Transport framing/compression",
+   "contract": [
+    "Frame and decode packets; enforce length/varint bounds; negotiate compression threshold and preserve packet boundaries."
+   ],
+   "native_evidence": [
+    "net.minecraft.network.Varint21LengthFieldPrepender",
+    "net.minecraft.network.CompressionEncoder",
+    "net.minecraft.network.CompressionDecoder",
+    "net/minecraft/network/Varint21FrameDecoder.class"
+   ],
+   "rust_evidence": "connection.rs:737 frame_length (21-bit); :801 unpack_frame (compression); :901 pack; :1358 compression negotiation",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/network/Varint21FrameDecoder.class": "javap: ByteToMessageDecoder.decode frame decoder"
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Varint21 framing, bounds, compression threshold negotiation, and packet boundaries are wired."
+  },
+  {
+   "feature_id": "server.play_protocol",
+   "group": "session_authority",
+   "name": "Play protocol exchange",
+   "contract": [
+    "Decode, validate and order play packets and state transitions."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.network.protocol.game"
+   ],
+   "rust_evidence": "connection.rs:1530 game loop; :2534-4209 phased SB packet handlers keyed on game_entered; :6292 read dispatch",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "current_source_audit": {
+    "evidence": "server_session_source_audit.json",
+    "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+    "reachable_callers": [
+     "GameConnection::read_packet_plain/read_packet_encrypted -> read_one -> configuration_stage play/config match arms",
+     "login_stage -> configuration_stage -> game_entered transition on serverbound finish-configuration"
+    ],
+    "implemented": [
+     "The transport implements varint frames, optional compression, online-mode CFB8, protocol-specific packet ids and a configuration-to-play transition.",
+     "Several critical decoders enforce exact layouts/trailing-byte rejection; movement and session gates enforce selected Native ordering constraints."
+    ],
+    "remaining": [
+     "Play protocol coverage is a large manual packet-id match, not a complete Native listener/codec surface; many packet types are unimplemented and silently counted as unknown.",
+     "Body validation is inconsistent across handlers; some paths use exact checked decoders while others use permissive reads or only minimum lengths.",
+     "Native packet-listener phase/state acceptance is not represented as a complete protocol state machine; selected transitions such as movement are guarded, but not every packet family's ordering contract is established."
+    ],
+    "new_tests_run_for_audit": false,
+    "gui_or_normal_account_evidence": "NOT_RUN; recorded separately from implementation status."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Play packets are decoded, phase-validated, ordered, and drive state transitions in the production loop."
+  },
+  {
+   "feature_id": "server.player_lifecycle",
+   "group": "session_authority",
+   "name": "Player admission and respawn",
+   "contract": [
+    "Admit one player/session; initialize spawn; disconnect and restore respawn state cleanly."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.server.players.PlayerList"
+   ],
+   "rust_evidence": "connection.rs:2168,connection.rs:5744,block_interaction.rs:4507",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [
+    "ROOT_PLAYER_ADMISSION_ACCEPTANCE.json",
+    "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json"
+   ],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "current_source_audit": {
+    "evidence": "server_session_source_audit.json",
+    "source_head": "11fe114c5670ac509f73832933d5788fdc4d7243",
+    "reachable_callers": [
+     "rust_server/src/connection.rs::login_stage -> BlockWorld::prepare_player_storage -> register_player -> join_player_entity",
+     "configuration_stage initial login/spawn and SB_CLIENT_COMMAND respawn handlers",
+     "configuration_stage loop exit -> close_container -> save_player_state -> remove_player_pos -> leave_inventory",
+     "login_stage outer cleanup -> leave_player_entity -> clear_waypoints_for -> clear_minecart_rider -> drop_broadcast_listener -> remove_player"
+    ],
+    "implemented": [
+     "Player NBT/vitals/effects/position are restored before admission; initial placement selects a spawn and sends login, position and chunk state.",
+     "Respawn has a server-side reset path and a connection-owned teleport id/target/ack gate.",
+     "Normal game-loop disconnect saves current state before removing the pose, and outer connection cleanup removes tracking/listener/online-list state."
+    ],
+    "remaining": [
+     "The registry is keyed by a name-derived player key; storage documents username files as an offline-mode deviation from Native UUID-keyed playerdata.",
+     "No max-player or duplicate-session admission check is reachable from login, despite ServerState exposing max_players/is_full.",
+     "Initial/respawn and save ordering are implemented, but failure exits during configuration setup can return before the game-loop save tail; only ordinary loop exits reach that save block.",
+     "Respawn and teleport positioning are bounded project behavior, not the full Native dimension/respawn/teleport lifecycle."
+    ],
+    "new_tests_run_for_audit": false,
+    "gui_or_normal_account_evidence": "NOT_RUN; recorded separately from implementation status."
+   },
+   "latest_development_slice": {
+    "commit": "a0632ec61a0f142b9983e8f7255e10479f17cee9",
+    "implemented": [
+     "Real session prepare/join/save/leave/save_world load and write canonical authenticated/offline-derived UUID playerdata paths.",
+     "Same identity can reconnect under a changed profile name/runtime key; different UUIDs never discover same-name legacy inventory.",
+     "Legacy name APIs are explicitly separate safe tools; no automatic migration, fallback, deletion or rotation of legacy files.",
+     "Native printable-name acceptance no longer depends on a name-derived filesystem path."
+    ],
+    "remaining": [
+     "UUID.dat_old save rollback file is retained; fallback reading from it is not implemented.",
+     "Complete player NBT, dimension transition and data-upgrade coverage remain partial."
+    ],
+    "receipt": "ROOT_UUID_PLAYERDATA_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Single-session admission, safe spawn placement, disconnect cleanup and respawn/pose restoration are implemented."
+  },
+  {
+   "feature_id": "server.predicates_conditions",
+   "group": "commands",
+   "name": "Predicates and loot conditions",
+   "contract": [
+    "Parse/evaluate entity, location, item, damage and data predicates; compose conditions for loot, advancement and commands."
+   ],
+   "native_evidence": [
+    "data/minecraft/predicate/",
+    "net/minecraft/advancements/predicates/",
+    "native_census/registries.json:block_predicate_type and data_component_predicate_type"
+   ],
+   "rust_evidence": "enchantments.rs:219,tools.rs:214,heightmap_predicates.rs:13",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Several concrete predicates (silk touch, tool, damage tags, heightmap) exist, but no general predicate parser/composition for loot/advancement/commands."
+  },
+  {
+   "feature_id": "server.rcon_query",
+   "group": "session_authority",
+   "name": "RCON and legacy query management",
+   "contract": [
+    "Bind only configured management endpoints; authenticate RCON, execute commands, answer GS4 query and close safely."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.rcon.thread.RconClient",
+    "net.minecraft.server.rcon.thread.RconThread",
+    "net.minecraft.server.rcon.thread.QueryThreadGs4"
+   ],
+   "rust_evidence": "rcon.rs:101 serve_rcon,:90 startup_gate,:206 auth,:222 exec; query.rs:30 serve_query,:60 handle_datagram; dedicated.rs:242/265 gating",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "RCON authentication/command execution and GS4 query with challenge/close are wired and property-gated."
+  },
+  {
+   "feature_id": "server.recipe_book",
+   "group": "menus",
+   "name": "Recipe book",
+   "contract": [
+    "Discover/unlock and synchronize recipe book/available recipes."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.crafting.RecipeManager"
+   ],
+   "rust_evidence": "block_interaction.rs:1391,connection.rs:3306,connection.rs:2239",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Discovery/unlock, settings and seen-recipe packet handlers, initial sync, awards and persistence are implemented."
+  },
+  {
+   "feature_id": "server.recipe_serializers",
+   "group": "menus",
+   "name": "Recipe type/serializer coverage",
+   "contract": [
+    "Load and execute each registered serializer/type and result component rules."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.crafting.RecipeSerializer"
+   ],
+   "rust_evidence": "recipes.rs:34 RecipeRegistry (type/serializer tables); crafting.rs:37 matches SHAPED/SHAPELESS; connection.rs:9675 recipe_book_add",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 22,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Serializer/type registry and shaped/shapeless/cooking execution exist, but not every registered serializer has a load/execute path."
+  },
+  {
+   "feature_id": "server.resource_pack_negotiation",
+   "group": "session_authority",
+   "name": "Server resource-pack negotiation",
+   "contract": [
+    "Push configured pack, validate client response/status and enforce required-pack policy during correct protocol phase."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.MinecraftServer$ServerResourcePackInfo",
+    "net.minecraft.server.network.config.ServerResourcePackConfigurationTask",
+    "net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket",
+    "net.minecraft.network.protocol.common.ServerboundResourcePackPacket"
+   ],
+   "rust_evidence": "game_packets_extra.rs:1359,connection.rs:9284",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Only wire encoders and a debug push/pop command exist; no configured push, SB status handler or required-pack enforcement."
+  },
+  {
+   "feature_id": "server.rpc_debug_subscriptions",
+   "group": "session_authority",
+   "name": "Management RPC and debug subscriptions",
+   "contract": [
+    "Dispatch registered incoming RPC methods; emit outgoing RPC; authorize subscriptions and stream/update debug events."
+   ],
+   "native_evidence": [
+    "native_census/registries.json:incoming_rpc_methods (69)",
+    "native_census/registries.json:outgoing_rpc_methods (21)",
+    "native_census/registries.json:debug_subscription (16)",
+    "net.minecraft.util.debug.DebugSubscriptions"
+   ],
+   "rust_evidence": "management.rs:23 serve_management,:208 handle_rpc; connection.rs:4212 decode_subscription_request/:4214 set_debug_subscriptions; debug_sub.rs:256 queue_debug",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Management JSON-RPC dispatch, bearer auth, and gated debug subscription streaming are wired."
+  },
+  {
+   "feature_id": "server.selectors",
+   "group": "commands",
+   "name": "Entity selectors",
+   "contract": [
+    "Parse options and resolve by type/name/distance/scores/tags/limit/sort."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.commands.arguments.selector.EntitySelectorParser",
+    "native_census/commands.json"
+   ],
+   "rust_evidence": "chat.rs:300,commands.rs:17",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Selectors appear only as chat-component text and a registry note; no option parsing or type/name/distance/score/tag/sort resolution."
+  },
+  {
+   "feature_id": "server.stack",
+   "group": "items_components",
+   "name": "Item stacks",
+   "contract": [
+    "Preserve type/count/damage/components; merge only compatible stacks."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.item.ItemStack"
+   ],
+   "rust_evidence": "block_entities.rs:114,block_interaction.rs:4770,block_interaction.rs:2782",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 1658,
+    "covered_count": null,
+    "source": "native_census/registries.json",
+    "coverage_note": "Family contract only; individual variants not audited."
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Type/count/damage/components are preserved and only fully matching stacks merge, via validated production stack paths."
+  },
+  {
+   "feature_id": "server.status_ping",
+   "group": "session_authority",
+   "name": "Server status/MOTD/icon/ping",
+   "contract": [
+    "Answer status and ping with version/protocol, MOTD, favicon, player sample/count and latency response."
+   ],
+   "native_evidence": [
+    "net.minecraft.server.network.ServerStatusPacketListenerImpl",
+    "net.minecraft.network.protocol.status.ServerStatus",
+    "net.minecraft.network.protocol.ping.ServerPingPacketListener"
+   ],
+   "rust_evidence": "connection.rs:1207 status_stage (:1216 status_json,:1229 ping pong); :1250 load_favicon; server.rs:502 status_json",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Status JSON with version/protocol/MOTD/favicon/player sample/count and latency ping-pong are wired."
+  },
+  {
+   "feature_id": "server.stonecutter",
+   "group": "menus",
+   "name": "Stonecutter menu",
+   "contract": [
+    "Filter recipe choices, select result, consume input and synchronize selected recipe."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.StonecutterMenu"
+   ],
+   "rust_evidence": "block_interaction.rs:3209,crafting.rs:432,connection.rs:3720",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [
+    "server.menu_sync",
+    "server.recipe_serializers"
+   ],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Recipe filtering, selection, input consumption and selected-recipe/data sync are implemented via stonecutter menu handlers."
+  },
+  {
+   "feature_id": "server.trading",
+   "group": "menus",
+   "name": "Merchant trading",
+   "contract": [
+    "Validate offers/uses/price/XP; consume inputs and grant outputs atomically."
+   ],
+   "native_evidence": [
+    "server-26.3.jar:net.minecraft.world.inventory.MerchantMenu"
+   ],
+   "rust_evidence": "block_interaction.rs:3924,block_interaction.rs:4001,connection.rs:3595",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "basic_unit_evidence": [],
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "server",
+   "catalogue_source": "server_features.json",
+   "implementation_rationale": "Offer validation, uses/demand/sold-out, price payment slots, XP and atomic result settlement are implemented."
+  }
+ ]
+}

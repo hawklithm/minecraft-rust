@@ -1,0 +1,3447 @@
+{
+ "brief": "client",
+ "count": 91,
+ "states": {
+  "MISSING": 36,
+  "PARTIAL": 39,
+  "IMPLEMENTED": 16
+ },
+ "entries": [
+  {
+   "feature_id": "client.accessibility_onboarding_and_controls",
+   "group": "input_accessibility",
+   "name": "Accessibility onboarding and controls",
+   "contract": [
+    "Expose accessibility setup and settings with understandable labels and current values.",
+    "Apply selected accessibility options to active UI and input behavior."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/screens.rs:10-19; rust_client/src/renderer/hud.rs:1130-1140",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No accessibility onboarding/settings screen or applied accessibility options exist; the option rows are ordinary video/input/audio fields."
+  },
+  {
+   "feature_id": "client.accessibility_options",
+   "group": "options_persistence",
+   "name": "Accessibility options",
+   "contract": [
+    "Edit text, contrast, motion, narration and input assistance settings provided by the client.",
+    "Apply settings to affected UI or rendering and persist them."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "renderer/options.rs:35-52, renderer/hud.rs:1130-1140",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "ClientOptions has only fov/render-distance/vsync/gui-scale/sensitivity/volume/bindings; no contrast, motion, narration or input-assistance settings exist in the options page or persistence."
+  },
+  {
+   "feature_id": "client.advancement_screen",
+   "group": "progression_services",
+   "name": "Advancement screen",
+   "contract": [
+    "Display advancement tabs, nodes, progress and completion state.",
+    "Navigate the tree and show requirement or reward details."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "rust_client/src/packet_ids.rs:358; rust_client/src/renderer/screens.rs:10-19",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only language strings and a packet-id constant mention advancements; no advancement screen or state is reachable."
+  },
+  {
+   "feature_id": "client.advancement_toast_and_cues",
+   "group": "progression_services",
+   "name": "Advancement toast and cues",
+   "contract": [
+    "Notify the player when advancement progress or completion warrants a native cue.",
+    "Avoid duplicate or stale notifications as updates arrive."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "lang_data.rs:299-301",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only advancement.toast.* translation-key data exists; no production path decodes advancement progress packets or emits/suppresses native cue notifications."
+  },
+  {
+   "feature_id": "client.audio_options",
+   "group": "options_persistence",
+   "name": "Audio options",
+   "contract": [
+    "Adjust master and category volumes and audio-related preferences.",
+    "Persist values and apply changes to active sound playback."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1137; rust_client/src/renderer/options.rs:160-161; rust_client/src/audio.rs:688-696",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Master volume is adjustable, persisted and applied to active sinks, but category volumes and audio preferences are absent."
+  },
+  {
+   "feature_id": "client.audio_resource_loading",
+   "group": "audio",
+   "name": "Audio resource loading",
+   "contract": [
+    "Load and release sound buffers and streaming audio resources safely.",
+    "Report missing or undecodable audio without disrupting unrelated client operation."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/sounds/SoundEngine.class",
+    "net/minecraft/client/sounds/MusicManager.class",
+    "net/minecraft/client/sounds/SoundBufferLibrary.class",
+    "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+   ],
+   "rust_evidence": "audio.rs:374-391, audio.rs:797-843, audio.rs:846-851",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "4f634da15",
+    "scope": "Real packet-to-audio backend with local asset resolver, positional/entity following, Native sampled selection and gain, stop/FIFO/generation lifecycle, and persisted master volume.14basic CPU tests include pinned OGG decode. Category settings, exact HRTF/channel/pitch orientation, music/ambient/subtitles, pack reload and device listening remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; overall feature remains partial; no live/visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Real OGG decode/play/stop with SHA1-verified asset resolver and non-fatal note_error reporting, but no streaming/music/ambient resource path so the streaming-resource bullet is unserved."
+  },
+  {
+   "feature_id": "client.block_and_model_rendering",
+   "group": "world_rendering",
+   "name": "Block and model rendering",
+   "contract": [
+    "Render block states with their selected models, transforms and materials.",
+    "Reflect state changes and resource reloads in the rendered scene."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/mesher.rs:581-608; rust_client/src/game.rs:1781-1785; rust_client/src/renderer/atlas.rs:1-17",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Block states render and state changes remesh, but the atlas is a bounded procedural substitute and there is no resource-reload path."
+  },
+  {
+   "feature_id": "client.block_entity_rendering",
+   "group": "world_rendering",
+   "name": "Block entity rendering",
+   "contract": [
+    "Render visible block entities with their current synchronized data.",
+    "Refresh or remove rendered instances when block entity state changes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "packet_ids.rs:231, world.rs:838-840",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "CB_BLOCK_ENTITY_DATA is only a packet-id constant and chunk decoding merely skips block-entity NBT; no dispatcher renders block entities with synchronized data or refreshes instances."
+  },
+  {
+   "feature_id": "client.bootstrap_and_runtime_readiness",
+   "group": "startup_title",
+   "name": "Bootstrap and runtime readiness",
+   "contract": [
+    "Initialize client services and enter the title screen only after required startup work completes.",
+    "Surface startup failures with actionable error details."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:5689-5691; rust_client/src/renderer/window.rs:4260-4304; rust_client/src/renderer/hud.rs:1093-1100",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "GPU/pick-cache setup and fatal-error reporting exist, but title entry is not gated on required startup work and no failure screen exists."
+  },
+  {
+   "feature_id": "client.boss_and_mount_hud",
+   "group": "hud_debug",
+   "name": "Boss and mount HUD",
+   "contract": [
+    "Show boss health or mount status when the relevant entity or vehicle is active.",
+    "Remove or update indicators when the associated state ends."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "renderer/hud.rs:991-1031",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "The full HUD overlay draws only player health/hunger/air/armor/experience bars; no boss-health bar or mount-status indicator exists."
+  },
+  {
+   "feature_id": "client.camera_modes_and_transitions",
+   "group": "entity_player_rendering",
+   "name": "Camera modes and transitions",
+   "contract": [
+    "Support first-person, rear third-person and front third-person camera modes.",
+    "Handle collision, interpolation and camera transitions without invalid world view."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "rust_client/src/game.rs:1111-1153; rust_client/src/renderer/window.rs:1041-1055",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Support first-person, rear third-person and front third-person camera modes.",
+      "status": "PARTIAL"
+     },
+     {
+      "statement": "Handle collision, interpolation and camera transitions without invalid world view.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No rear/front third-person perspective state or toggle consumer was found.",
+     "No camera obstruction collision or mode transition interpolation path was found."
+    ],
+    "recommended_slice": "Add a persisted/runtime perspective mode and camera controller that computes first/rear/front views and resolves obstruction before passing the view to the renderer.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "basic_unit_evidence": [
+    "ROOT_CAMERA_MODES_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "b0dfc08e2a2d6656a5886fea485b45757624ac90",
+    "scope": "Camera modes and collision now consumed; avatar/vehicle/context-shape/effects remain incomplete.",
+    "acceptance": "ROOT_CAMERA_MODES_ACCEPTANCE.json",
+    "phase_B": "deferred; CPU checks do not establish behavior/visual parity"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "All three modes cycle through production camera code with pose interpolation and world-clipped third-person distance."
+  },
+  {
+   "feature_id": "client.chat_display_and_history",
+   "group": "session_chat",
+   "name": "Chat display and history",
+   "contract": [
+    "Render incoming chat with ordering, timestamps or grouping according to options.",
+    "Scroll and retain history within the supported bounds."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "chat.rs:337-354, renderer/hud.rs:1062-1070, renderer/window.rs:4423-4425",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Incoming chat is deduplicated, bounded to 100 entries, rendered in order and scrollable, but there are no timestamps, grouping or chat-display options applied."
+  },
+  {
+   "feature_id": "client.chat_input_and_suggestions",
+   "group": "session_chat",
+   "name": "Chat input and suggestions",
+   "contract": [
+    "Accept editable chat input and show command or message suggestions.",
+    "Submit, cancel and restore input using keyboard and pointer interactions."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:4803-4868; rust_client/src/renderer/window.rs:3077-3108; rust_client/src/renderer/hud.rs:1070-1081",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Editable chat, history, submit/cancel and suggestions are reachable by keyboard, but there is no pointer text editing or click-to-submit/cancel path."
+  },
+  {
+   "feature_id": "client.chunk_visibility_and_terrain_rendering",
+   "group": "world_rendering",
+   "name": "Chunk visibility and terrain rendering",
+   "contract": [
+    "Render loaded visible chunks from current camera and view settings.",
+    "Update geometry when chunk data or visibility changes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "renderer/frame.rs:50, renderer/frame.rs:288-333, renderer/window.rs:5398-5402",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Real camera-based frustum/view-distance culling, meshing and remesh-on-world-change exist, but culling uses a hard-coded VIEW_DISTANCE_CHUNKS constant instead of the render-distance view setting."
+  },
+  {
+   "feature_id": "client.command_execution_feedback",
+   "group": "session_chat",
+   "name": "Command execution feedback",
+   "contract": [
+    "Send entered commands through the active connection and display server feedback.",
+    "Handle parse errors, permissions and unavailable connection states clearly."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:4806-4822; rust_client/src/game.rs:1775-1777; rust_client/src/chat.rs:104-107",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Commands are sent and server chat replies render, but parse errors, permission errors and no-connection handling are not explicit."
+  },
+  {
+   "feature_id": "client.connection_and_disconnect_errors",
+   "group": "multiplayer_realms",
+   "name": "Connection and disconnect errors",
+   "contract": [
+    "Display connection failure reason and offer context-appropriate retry or return actions.",
+    "Close connection resources when the user exits or cancels."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "renderer/window.rs:2964-2970, renderer/window.rs:2933-2947, renderer/window.rs:2996-3005",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Display connection failure reason and offer context-appropriate retry or return actions.",
+      "status": "PARTIAL",
+      "evidence_summary": "Malformed addresses and connection termination produce UI feedback and return to the server list. The terminal reason is logged but the user sees generic “CONNECTION CLOSED”; retry is possible only by selecting/connect again, with no explicit retry action.",
+      "limitations": [
+       "`poll_net_terminal` reads the worker reason but calls disconnect with generic feedback; connect is an independent server-list action."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Close connection resources when the user exits or cancels.",
+      "status": "IMPLEMENTED",
+      "evidence_summary": "Cancel/disconnect marks pending work for cancellation, stops the active network worker, clears session/HUD state, releases mouse capture and returns to the server list.",
+      "limitations": [
+       "The disconnect path cancels pending connection, stops current network and clears session; terminal path routes through it."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Preserve and show actionable failure reason instead of generic connection-closed text.",
+     "Add explicit retry action that uses the prior destination and guards stale generations."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": 154,
+     "covered_count": null,
+     "source": "client_completeness_inventory.json#groups#screen_families",
+     "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "basic_unit_evidence": [
+    "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "c3d6107d216c3ba9381f462280e7bc15d426f503",
+    "scope": "Static missing-auth/join errors reach actual connection UI; overall native error lifecycle remains partial.",
+    "acceptance": "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json",
+    "phase_B": "deferred; CPU checks do not establish behavior/visual parity"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Cancel/disconnect fully stops workers and clears session, but connection termination logs the real reason while the user sees generic CONNECTION CLOSED with no explicit retry action."
+  },
+  {
+   "feature_id": "client.container_interaction_semantics",
+   "group": "containers_inventory",
+   "name": "Container interaction semantics",
+   "contract": [
+    "Support cursor stack, drag distribution, quick craft, swap and quick move semantics.",
+    "Reconcile optimistic UI changes with authoritative container updates."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:3422-3494; rust_client/src/renderer/window.rs:3534-3575; rust_client/src/inventory.rs:331-378",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Support cursor stack, drag distribution, quick craft, swap and quick move semantics.",
+      "status": "IMPLEMENTED",
+      "evidence_summary": "The window click path supports pickup/split, quick-move, quick-craft drag, double-click pickup-all, hotbar swap and outside drop; the open window tracks cursor and state ID.",
+      "limitations": [
+       "The renderer encodes supported actions to serverbound packets; no client-side guessed final slot result is used for ordinary clicks."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Reconcile optimistic UI changes with authoritative container updates.",
+      "status": "PARTIAL",
+      "evidence_summary": "Inbound content/slot/cursor/player-inventory packets update authoritative Rust state, but ordinary clicks do not optimistically update local slot/cursor state. Native 26.3 AbstractContainerMenu.doClick mutates Slot and carried stack before server reconciliation, so this contract is incomplete.",
+      "limitations": [
+       "Native client bytecode confirms local slot/carried mutation in AbstractContainerMenu.doClick (javap -p -c, client-26.3.jar); Rust handle_window_click_at queues a packet and returns without local prediction.",
+       "Packet application can reflect server authority, but it is not prediction/reconciliation behavior."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "The existing action loop is not a complete rendering implementation for every native menu family; specialized menu presentation is a separate feature.",
+     "Implement local slot/cursor prediction for native click actions and reconcile accepted/rejected server updates by state ID; keep server state authoritative."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Click, drag, quick-craft, swap, quick-move and authoritative packet reconciliation all run through production container paths."
+  },
+  {
+   "feature_id": "client.controls_and_mouse_options",
+   "group": "options_persistence",
+   "name": "Controls and mouse options",
+   "contract": [
+    "Adjust sensitivity, inversion, mouse behavior and control preferences.",
+    "Apply changes to subsequent input events and save them."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "renderer/options.rs:35-52, renderer/options.rs:229-232, renderer/window.rs:5388-5392",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Sensitivity and configurable key/mouse bindings are applied, saved and auto-persisted, but there is no inversion or other mouse-behavior preference."
+  },
+  {
+   "feature_id": "client.crafting_table_container",
+   "group": "containers_inventory",
+   "name": "Crafting table container",
+   "contract": [
+    "Render crafting slots and result for the open crafting container.",
+    "Synchronize item moves and crafting result with server state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/inventory.rs:228-231,861-868; rust_client/src/game.rs:1846-1873; rust_client/src/renderer/hud.rs:1545-1669",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Crafting menu layout draws result/grid slots and ordinary container clicks plus authoritative content packets keep it synchronized."
+  },
+  {
+   "feature_id": "client.crash_and_client_error_reporting_ui",
+   "group": "progression_services",
+   "name": "Crash and client error reporting UI",
+   "contract": [
+    "Present fatal and recoverable client errors with relevant report details.",
+    "Allow supported report copy, save or exit actions without losing error context."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "renderer/window.rs:5854-5864",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Fatal errors are only collected into a final Err returned from finish_window_run; there is no in-game error-report UI with report details or copy/save/exit actions."
+  },
+  {
+   "feature_id": "client.creative_inventory_and_tabs",
+   "group": "containers_inventory",
+   "name": "Creative inventory and tabs",
+   "contract": [
+    "Expose creative tabs and their item contents with paging or scrolling as applicable.",
+    "Allow item selection and inventory manipulation under creative rules."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1960-2082; rust_client/src/renderer/window.rs:3247-3405; rust_client/src/renderer/window.rs:3793-3806",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Reachable creative UI shows tabs/search/scrolling and routes catalog picks into real inventory slots under creative rules."
+  },
+  {
+   "feature_id": "client.creative_item_search",
+   "group": "containers_inventory",
+   "name": "Creative item search",
+   "contract": [
+    "Filter available creative items from entered search terms.",
+    "Update results as query and selected tab change."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "creative_catalog.rs:147-161, renderer/hud.rs:2026-2030, renderer/hud.rs:587-600",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Production search filters native catalog entries by all lowercase terms, and results update as the query is edited and as the selected tab switches between search and tab entries."
+  },
+  {
+   "feature_id": "client.credits_and_attribution",
+   "group": "session_chat",
+   "name": "Credits and attribution",
+   "contract": [
+    "Present end credits and attribution content with readable scrolling and exit behavior.",
+    "Allow completion or skip to return to the appropriate destination."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/screens.rs:10-19; rust_client/src/renderer/hud.rs:1093-1100",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No credits screen, scrolling attribution content or skip/completion return path exists in the client state machine."
+  },
+  {
+   "feature_id": "client.crosshair_and_target_indicators",
+   "group": "hud_debug",
+   "name": "Crosshair and target indicators",
+   "contract": [
+    "Render crosshair and contextual target feedback according to first-person state.",
+    "Hide or alter indicators when the camera or screen state requires it."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "renderer/hud.rs:354-380, renderer/selection_outline.rs:51-63, renderer/window.rs:1057-1087",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "basic_unit_evidence": [
+    "ROOT_SELECTION_OUTLINE_ACCEPTANCE.json",
+    "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "9aa28bd9303656828c28ad9c1c310402d5cf6b1a",
+    "scope": [
+     "Native load-start event plus camera-section readiness, per-connection/respawn epochs and one queued acknowledgement",
+     "Current scaled player pose eyes and fixed Native view vector; authoritative block-interaction range consumed by actual picking/outline/mining/use paths",
+     "World lookup rejects out-of-height rays without panic",
+     "Server respawn restarts client load by sending event13"
+    ],
+    "remaining_bounds": [
+     "Full loading/progress UI, render-section fade and arbitrary dimension storage heights remain incomplete",
+     "Server full sendLevelInfo companion state replay after respawn remains incomplete",
+     "Entity targeting reach, other poses and complete scale mechanics remain incomplete",
+     "No GUI or behavioral parity acceptance; phase B deferred until98percent functional implementation",
+     "Adventure/spectator outline predicates remain fail-closed; high-contrast outline and fog missing.",
+     "HUD-hide option and all contextual target indicator variants remain incomplete."
+    ],
+    "acceptance": "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Crosshair and gated selection outline hide correctly on screen-open/hud-hidden states, but contextual target-indicator variants and high-contrast/fog behavior remain incomplete."
+  },
+  {
+   "feature_id": "client.death_and_respawn",
+   "group": "session_chat",
+   "name": "Death and respawn",
+   "contract": [
+    "Present death context and permitted respawn or title actions.",
+    "Apply the selected action and handle unavailable respawn states."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "rust_client/src/game.rs:1766-1773; rust_client/src/client.rs:265-291; rust_client/src/game.rs:337-377",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_FLIGHT_ACCEPTANCE.json",
+    "ROOT_CLIENT_RESPAWN_MODE_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "dbdf50f7f",
+    "scope": "Login and Respawn share Native CommonPlayerSpawnInfo parsing; Respawn embedded GameMode rebuilds fresh abilities before later CB65, with exact body checks and corrected synthetic/mock fixtures. Full dimension/world/player replacement, death flow and GUI parity remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; no full functional or visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Respawn packets update mode/attributes and load epoch, but there is no death screen or respawn/title action UI."
+  },
+  {
+   "feature_id": "client.debug_information_overlay",
+   "group": "hud_debug",
+   "name": "Debug information overlay",
+   "contract": [
+    "Toggle native diagnostic information and present live player, world and rendering values.",
+    "Respect debug visibility controls and avoid stale measurements."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "renderer/window.rs:3852-3855, renderer/window.rs:5424-5446, renderer/hud.rs:1052-1060",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "F3 toggling and a live five-line FPS/XYZ/chunk/entity/packet readout refreshed every 20 frames are real, but the diagnostic set is a small subset of the native overlay."
+  },
+  {
+   "feature_id": "client.direct_server_connection",
+   "group": "multiplayer_realms",
+   "name": "Direct server connection",
+   "contract": [
+    "Accept an address and initiate a connection with appropriate progress feedback.",
+    "Validate malformed addresses and retain a recoverable error state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/servers.rs:86-125; rust_client/src/renderer/window.rs:2976-2994; rust_client/src/renderer/window.rs:3038-3073",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "basic_unit_evidence": [
+    "ROOT_LOGIN_CRYPTO_ACCEPTANCE.json",
+    "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "9aa28bd9303656828c28ad9c1c310402d5cf6b1a",
+    "scope": [
+     "Native load-start event plus camera-section readiness, per-connection/respawn epochs and one queued acknowledgement",
+     "Current scaled player pose eyes and fixed Native view vector; authoritative block-interaction range consumed by actual picking/outline/mining/use paths",
+     "World lookup rejects out-of-height rays without panic",
+     "Server respawn restarts client load by sending event13"
+    ],
+    "remaining_bounds": [
+     "Full loading/progress UI, render-section fade and arbitrary dimension storage heights remain incomplete",
+     "Server full sendLevelInfo companion state replay after respawn remains incomplete",
+     "Entity targeting reach, other poses and complete scale mechanics remain incomplete",
+     "No GUI or behavioral parity acceptance; phase B deferred until98percent functional implementation"
+    ],
+    "acceptance": "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Typed addresses are validated, connection starts with progress feedback, and failures/cancellation return to a recoverable server list."
+  },
+  {
+   "feature_id": "client.entity_animation_and_pose",
+   "group": "entity_player_rendering",
+   "name": "Entity animation and pose",
+   "contract": [
+    "Advance and render entity animation from current movement and action state.",
+    "Reset or transition animations when state changes or the entity becomes inactive."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "renderer/frame.rs:374, renderer/frame.rs:376-390",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Every client entity is drawn as a static generic box with kind-based tint; the source explicitly documents no model, skin or animation and there is no pose/transition state machine."
+  },
+  {
+   "feature_id": "client.entity_renderer_catalogue",
+   "group": "entity_player_rendering",
+   "name": "Entity renderer catalogue",
+   "contract": [
+    "Select and invoke the matching renderer for each supported entity family.",
+    "Render entities with correct pose, lighting, visibility and distance behavior."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/frame.rs:372-404; rust_client/src/game.rs:1802-1827",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Select and invoke the matching renderer for each supported entity family.",
+      "status": "PARTIAL"
+     },
+     {
+      "statement": "Render entities with correct pose, lighting, visibility and distance behavior.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "Native completeness anchor is 132 renderer families; the current renderer maps none of those to their actual family models.",
+     "Entity pose, lighting layers, visibility rules and per-family distance behavior are not represented by the generic proxy."
+    ],
+    "recommended_slice": "Replace proxy selection with a family registry and first implement a small high-visibility renderer set with pose/light/visibility inputs; track coverage against the 132-family anchor.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Entities are drawn as one tinted box proxy; there is no per-family renderer catalogue, pose, lighting or visibility/distance behavior."
+  },
+  {
+   "feature_id": "client.entity_rendering_variants",
+   "group": "entity_player_rendering",
+   "name": "Entity rendering variants",
+   "contract": [
+    "Cover all native entity renderer families represented by the target client jar.",
+    "Keep renderer registration complete as native entity types are added or removed."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "renderer/frame.rs:376-390",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "All entities share one generic proxy geometry tinted modulo three; no renderer-family registry covers the 132 native families and no registration maintenance path exists."
+  },
+  {
+   "feature_id": "client.entity_shadows_and_nameplates",
+   "group": "entity_player_rendering",
+   "name": "Entity shadows and nameplates",
+   "contract": [
+    "Render eligible entity shadows, labels and overlays at appropriate positions.",
+    "Respect visibility, distance and team or spectator rules."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/frame.rs:372-404; rust_client/src/renderer/hud.rs:993-1050",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No shadow or nameplate geometry/text is emitted; only the generic entity box proxy is appended to the world mesh."
+  },
+  {
+   "feature_id": "client.equipment_and_held_item_layers",
+   "group": "entity_player_rendering",
+   "name": "Equipment and held item layers",
+   "contract": [
+    "Render armor, wearable equipment and held items in the correct entity layer.",
+    "Update equipment visuals when synchronized item state changes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "renderer/frame.rs:376-390, renderer/hud.rs:1011-1014",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No entity equipment or held-item render layers exist; armor appears only as a numeric HUD bar and offhand swap is a gameplay action, not a rendered equipment layer."
+  },
+  {
+   "feature_id": "client.first_person_hand_and_item_rendering",
+   "group": "entity_player_rendering",
+   "name": "First-person hand and item rendering",
+   "contract": [
+    "Render first-person hands and held item transforms for supported actions.",
+    "Apply use, attack, map and item-specific animation state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1529-1544; rust_client/src/renderer/hud.rs:1376-1385",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "The HUD draws hotbar/item icons, but no first-person hand/item model transform or animation layer exists."
+  },
+  {
+   "feature_id": "client.fluid_rendering",
+   "group": "world_rendering",
+   "name": "Fluid rendering",
+   "contract": [
+    "Render fluid surfaces, flow, overlays and translucency for visible fluids.",
+    "Update appearance with fluid state, camera and lighting."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "renderer/mesher.rs:624-692, renderer/frame.rs:1013-1048, renderer/window.rs:632-643",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Fluids are split into a state-aware mesh drawn through a translucent blended pass with daylight and frustum culling, but animated flow and overlay variants are absent."
+  },
+  {
+   "feature_id": "client.font_providers_and_glyph_fallback",
+   "group": "resources_language",
+   "name": "Font providers and glyph fallback",
+   "contract": [
+    "Load configured bitmap, TrueType and Unicode glyph providers.",
+    "Render supported glyphs with fallback when a provider or glyph is unavailable."
+   ],
+   "native_evidence": [
+    "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+    "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+    "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/font.rs:83-94; rust_client/src/renderer/font_atlas.rs:82-90; rust_client/src/renderer/hud.rs:910-955",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#font_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "A generated glyph cache/atlas and missing-glyph fallback render text, but provider configuration and TrueType loading are absent."
+  },
+  {
+   "feature_id": "client.furnace_and_processing_containers",
+   "group": "containers_inventory",
+   "name": "Furnace and processing containers",
+   "contract": [
+    "Show input, fuel, output, progress and recipe state for processing containers.",
+    "Reflect server updates and support valid item transfer actions."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "inventory.rs:428-443, renderer/hud.rs:1594-1622, renderer/hud.rs:1554-1593, renderer/window.rs:3468",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Furnace/blast/smoker menus render input/fuel/output slots plus lit and cook progress from authoritative CB container data, and window clicks send valid item-transfer actions."
+  },
+  {
+   "feature_id": "client.held_item_and_action_feedback",
+   "group": "hud_debug",
+   "name": "Held item and action feedback",
+   "contract": [
+    "Show held item, use progress, attack cooldown or applicable action feedback.",
+    "Update feedback with player action and item state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1006-1047; rust_client/src/renderer/window.rs:5277-5287",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Held hotbar state, break progress and experience are drawn, but attack-cooldown and item-use progress feedback are absent."
+  },
+  {
+   "feature_id": "client.horse_and_mount_inventory",
+   "group": "containers_inventory",
+   "name": "Horse and mount inventory",
+   "contract": [
+    "Show mount equipment and storage slots supported by the entity.",
+    "Apply valid equipment changes and synchronize inventory state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "inventory.rs:259-260, inventory.rs:392-395",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Body/saddle slots 41/42 are synchronized into extra_equipment state, but no mount equipment or storage-slot UI exists and no equipment-change actions are routed for horse menus."
+  },
+  {
+   "feature_id": "client.in_game_dialog_screens",
+   "group": "progression_services",
+   "name": "In-game dialog screens",
+   "contract": [
+    "Render server-provided dialogs with supported controls, content and actions.",
+    "Validate submitted responses and show rejection or expiry state."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "rust_client/src/packet_ids.rs:367-368; rust_client/src/game.rs:1727-1885",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only show/clear dialog packet ids exist; no dialog state, screen, response validation or expiry handling is implemented."
+  },
+  {
+   "feature_id": "client.in_game_pause_menu",
+   "group": "session_chat",
+   "name": "In-game pause menu",
+   "contract": [
+    "Pause gameplay where applicable and expose session, settings and return actions.",
+    "Resume the same world state or disconnect through an explicit confirmation path."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "renderer/hud.rs:418, renderer/window.rs:1128-1153, renderer/window.rs:5111-5133, renderer/window.rs:2933-2947",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "native_jar_class"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Esc pauses and the menu exposes back/options/servers/statistics/quit with world-preserving resume, but quitting closes the window directly without an explicit disconnect confirmation path."
+  },
+  {
+   "feature_id": "client.input_method_composition",
+   "group": "input_accessibility",
+   "name": "Input method composition",
+   "contract": [
+    "Display and commit IME preedit text in editable controls.",
+    "Handle composition cancellation and committed Unicode text."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:4427-4492; rust_client/src/renderer/window.rs:4473-4492",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Display and commit IME preedit text in editable controls.",
+      "status": "PARTIAL",
+      "evidence_summary": "IME commits are inserted into chat, menu text fields and creative search. Preedit events are only traced; no composition text or caret is rendered in the focused control.",
+      "limitations": [
+       "The preedit branch formats/logs event text; only Commit branches mutate editable controls."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Handle composition cancellation and committed Unicode text.",
+      "status": "PARTIAL",
+      "evidence_summary": "Committed Unicode text is appended. There is no explicit composition buffer or cancellation/reset behavior when IME composition is disabled/cancelled.",
+      "limitations": [
+       "Ime::Disabled is not connected to stored composition state because no such state exists; committed text is handled as UTF-8."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Store and render preedit text/caret in the focused widget.",
+     "Apply commit as replacement of the active composition, not merely append.",
+     "Clear composition on Disabled, focus loss and cancellation."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": 8,
+     "covered_count": null,
+     "source": "client_completeness_inventory.json#groups#input_runtime",
+     "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "IME commits reach chat/menu fields and preedit is traced, but preedit display and composition cancellation are not implemented."
+  },
+  {
+   "feature_id": "client.integrated_singleplayer_lifecycle",
+   "group": "startup_title",
+   "name": "Integrated singleplayer lifecycle",
+   "contract": [
+    "Start and stop the local integrated server with correct screen transitions.",
+    "Return cleanly to title or world selection after disconnect."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "integrated_server.rs:26-64, renderer/window.rs:2694-2705, renderer/window.rs:2724-2806, renderer/window.rs:2808-2857",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Start and stop the local integrated server with correct screen transitions.",
+      "status": "MISSING"
+     },
+     {
+      "statement": "Return cleanly to title or world selection after disconnect.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No integrated server lifecycle owner or local save selection flow was found in the traced client path.",
+     "No singleplayer disconnect transition back to title/world selection exists in the inspected menu/session entry points."
+    ],
+    "recommended_slice": "Implement local-server ownership and cancellation first, then connect its completion/failure/disconnect events to title, loading, in-game and world-selection transitions.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Current source owns a real local server controller that starts on world selection, connects on Ready, shuts down on disconnect/close and transitions cleanly back to title or world selection."
+  },
+  {
+   "feature_id": "client.key_bindings",
+   "group": "input_accessibility",
+   "name": "Key bindings",
+   "contract": [
+    "Display, rebind and reset native actions while detecting conflicting assignments.",
+    "Persist bindings and apply them to gameplay input."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/options.rs:164-222; rust_client/src/renderer/window.rs:4734-4753; rust_client/src/renderer/window.rs:5082-5201",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "implementation_audit": {
+    "report": "ROOT_ACTION_BINDINGS_ACCEPTANCE.json",
+    "contract_assessments": [
+     {
+      "contract": "Display, rebind and reset native actions while detecting conflicting assignments.",
+      "status": "PARTIAL"
+     },
+     {
+      "contract": "Persist bindings and apply them to gameplay input.",
+      "status": "PARTIAL"
+     }
+    ],
+    "explicit_gaps": [
+     "Remaining Native actions and their actual consumers, including world item drop, offhand swap, perspective and fullscreen.",
+     "Movement rows remain keyboard-only; Native full mapping/context coverage remains partial."
+    ],
+    "source_snapshot": {
+     "head": "5be63a74855e43c012c16c16c9772ac85253056b",
+     "working_tree_dirty": false
+    },
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "reason": "24mapped controls are a development slice; full Native action/context census is not yet a verified denominator."
+    }
+   },
+   "basic_unit_evidence": [
+    "ROOT_MOVEMENT_KEYBINDING_ACCEPTANCE.json",
+    "ROOT_ACTION_BINDINGS_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "19f68d17ee6c93e729bc8443861cadc08b332d91",
+    "implemented": [
+     "17 existing gameplay actions support persisted keyboard and all winit mouse button assignments, plus7 movement key actions.",
+     "Real input consumers include attack edges, use, inventory, chat, container drop, screenshot,9hotbar slots,creative inventory pick and debug overlay.",
+     "Reachable paginated controls support capture/unbind/reset/conflicts; one-shot keys ignore repeat and held attack resets on focus/binding changes."
+    ],
+    "remaining": [
+     "Remaining Native actions and their actual consumers, including world item drop, offhand swap, perspective and fullscreen.",
+     "Movement rows remain keyboard-only; Native full mapping/context coverage remains partial."
+    ],
+    "receipt": "ROOT_ACTION_BINDINGS_ACCEPTANCE.json",
+    "validation": "Basic meaningful CPU checks passed. Full family implementation remains partial due to listed missing functions; GUI acceptance is a separate later phase."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Controls screen displays, rebinds, resets and flags conflicts; saved movement/action bindings drive gameplay input."
+  },
+  {
+   "feature_id": "client.keyboard_and_character_input",
+   "group": "input_accessibility",
+   "name": "Keyboard and character input",
+   "contract": [
+    "Route key presses, releases and text characters to the focused screen or gameplay action.",
+    "Respect focus, modifiers and repeat behavior."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "renderer/window.rs:4701-4775, renderer/window.rs:4344-4348, renderer/screens.rs:339-378",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Route key presses, releases and text characters to the focused screen or gameplay action.",
+      "status": "PARTIAL",
+      "evidence_summary": "Winit key events route to chat/menu/creative/gameplay; menu/search accept text and chat accepts IME commits. Gameplay and menu actions are a fixed set of physical key matches rather than a complete action table.",
+      "limitations": [
+       "`WindowEvent::KeyboardInput` dispatches to mode-specific handlers; movement, hotbar and inventory actions are hard-coded in the same handler."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Respect focus, modifiers and repeat behavior.",
+      "status": "IMPLEMENTED",
+      "evidence_summary": "Window focus loss clears held movement and modifier state, and code explicitly handles repeats for one-shot actions and text routing.",
+      "limitations": [
+       "Focus-loss handling clears keys and control/shift state; event.repeat gates screenshot actions and UI key handling."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Replace scattered fixed physical-key matches with a shared action dispatcher.",
+     "Keyboard event handling does not provide a full native key mapping/configuration model."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": 8,
+     "covered_count": null,
+     "source": "client_completeness_inventory.json#groups#input_runtime",
+     "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "development_acceptances": [
+    {
+     "commit": "29f6fdc2d",
+     "receipt": "ROOT_CLIENT_OFFHAND_ACCEPTANCE.json",
+     "scope": "Gameplay main/offhand exchange only; full inventory/input family remains partial"
+    }
+   ],
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Key press/release and IME commit text route through configurable bindings to focused widgets or gameplay, with focus-loss clearing and explicit repeat/modifier gating."
+  },
+  {
+   "feature_id": "client.language_and_region_options",
+   "group": "options_persistence",
+   "name": "Language and region options",
+   "contract": [
+    "Select an installed language and update translated UI text.",
+    "Persist selection and handle missing or invalid language resources."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "rust_client/src/lang.rs:26-49; rust_client/src/renderer/hud.rs:1360-1363; rust_client/src/renderer/options.rs:37-52",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Select an installed language and update translated UI text.",
+      "status": "MISSING"
+     },
+     {
+      "statement": "Persist selection and handle missing or invalid language resources.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No installed-language list, persisted selection, translation lookup, or live language reload path was found."
+    ],
+    "recommended_slice": "Add a persisted language choice connected to a real translation resource loader and invalidate/rebuild visible UI after selection; preserve readable fallback for missing keys.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "A bundled translation table is used for some text, but there is no language/region selection UI, persistence or invalid-resource handling."
+  },
+  {
+   "feature_id": "client.language_selection_and_reload",
+   "group": "resources_language",
+   "name": "Language selection and reload",
+   "contract": [
+    "Load selected translation resources and replace visible labels after reload.",
+    "Handle missing translation keys with stable readable fallback text."
+   ],
+   "native_evidence": [
+    "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+    "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+    "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+   ],
+   "rust_evidence": "lang.rs:26-39, lang_data.rs:1-10",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#font_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Translation lookup against a compile-time table with key fallback is real, but there is no selected-language resource loading, language switching or visible-label reload path."
+  },
+  {
+   "feature_id": "client.lighting_and_light_updates",
+   "group": "world_rendering",
+   "name": "Lighting and light updates",
+   "contract": [
+    "Apply block and sky light to world geometry and entities.",
+    "Update affected regions as light sources or world data change."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/lighter.rs:83-100,166-180; rust_client/src/game.rs:1791-1799; rust_client/src/renderer/frame.rs:376-402",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Sky/block light drives world geometry and light deltas remesh, but entity geometry uses flat category tints rather than world lighting."
+  },
+  {
+   "feature_id": "client.merchant_trading_screen",
+   "group": "containers_inventory",
+   "name": "Merchant trading screen",
+   "contract": [
+    "Display offers, costs, availability and villager trading state.",
+    "Select a valid offer and synchronize completed or unavailable trades."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/inventory.rs:233, rust_client/src/inventory.rs:879-883, rust_client/src/renderer/window.rs:3422-3484, rust_server/src/connection.rs:4024",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Client renders a generic 3-slot merchant window and container clicks can settle a trade server-side, but CB 53 offers/costs/availability are ignored and SB 52 offer selection is never sent."
+  },
+  {
+   "feature_id": "client.mouse_pointer_and_buttons",
+   "group": "input_accessibility",
+   "name": "Mouse pointer and buttons",
+   "contract": [
+    "Route pointer movement, clicks, releases and wheel input to the active screen.",
+    "Maintain capture and release behavior correctly when entering or leaving gameplay."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:4334-4384; rust_client/src/renderer/window.rs:4385-4426; rust_client/src/renderer/window.rs:4493-4700",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Pointer movement, clicks, releases, wheel and focus/grab transitions are routed to screens or gameplay in the live event loop."
+  },
+  {
+   "feature_id": "client.multiplayer_server_list",
+   "group": "multiplayer_realms",
+   "name": "Multiplayer server list",
+   "contract": [
+    "Load and display saved servers with name, address, status and player summary.",
+    "Support add, edit, delete confirmation, reorder and refresh while preserving entries."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/servers.rs:37-81, rust_client/src/renderer/servers.rs:132-218, rust_client/src/renderer/window.rs:1543-1649, rust_client/src/renderer/hud.rs:1161-1190",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": "server_list_implementation_contract.json",
+    "note": "154 native screen families is a global inventory anchor, not this feature denominator."
+   },
+   "implementation_audit": {
+    "commit": "2adb153eb",
+    "scope": "Saved list add/edit/delete confirmation, persisted reorder, all-row scroll/focus, bounded asynchronous row status and failure/latency/player display, stale result rejection and centralized cancellation on leaving list.",
+    "basic_tests": "4 targeted tests passed; console-only receipt test_receipt.json.",
+    "phase_B": "Native GUI layout/behavior comparison deferred; no visual parity claim.",
+    "contract_source": "server_list_implementation_contract.json"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Saved server entries load/save with add, edit, two-step delete, reorder, refresh pings, and name/address/status/player display."
+  },
+  {
+   "feature_id": "client.music_playback",
+   "group": "audio",
+   "name": "Music playback",
+   "contract": [
+    "Select and play contextual music with appropriate fade and transition behavior.",
+    "Stop or replace tracks when game context or settings change."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/sounds/SoundEngine.class",
+    "net/minecraft/client/sounds/MusicManager.class",
+    "net/minecraft/client/sounds/SoundBufferLibrary.class",
+    "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/audio.rs:16-30; rust_client/src/audio.rs:725-845",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "A music category exists only as a sound-source tag; no contextual track selection, fade or transition scheduler is implemented."
+  },
+  {
+   "feature_id": "client.narration_and_screen_reader_feedback",
+   "group": "input_accessibility",
+   "name": "Narration and screen reader feedback",
+   "contract": [
+    "Provide spoken feedback for focused controls and relevant screen changes when enabled.",
+    "Honor narration settings and avoid repeated or stale announcements."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "none (no narration/screen-reader code in rust_client/src; only lang_data.rs strings)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No narrator, speech output, focused-control announcement, or narration setting exists in production source."
+  },
+  {
+   "feature_id": "client.native_screen_family_completeness",
+   "group": "gui_completeness",
+   "name": "Native screen family completeness",
+   "contract": [
+    "Cover all native client and Realms screen families represented by the target client jar.",
+    "Keep screen routing, rendering and interaction behavior complete as native screen families change."
+   ],
+   "native_evidence": [
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/screens.rs:10-19; rust_client/src/renderer/hud.rs:1109-1192",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups.screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only a small custom screen set exists; advancement, Realms, resource-pack, death and other native families are absent."
+  },
+  {
+   "feature_id": "client.options_persistence_and_migration",
+   "group": "options_persistence",
+   "name": "Options persistence and migration",
+   "contract": [
+    "Load settings on startup and save edits across normal shutdown or explicit apply.",
+    "Handle missing, malformed or older option data with safe defaults."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/options.rs:73-96, rust_client/src/renderer/options.rs:145-162, rust_client/src/renderer/options.rs:214-222, rust_client/src/renderer/window.rs:5385-5392, rust_client/src/renderer/window.rs:5692-5693",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "ClientOptions loads at startup, persists on change, and sanitizes/defaults malformed, missing, and older option data."
+  },
+  {
+   "feature_id": "client.options_screen_navigation",
+   "group": "options_persistence",
+   "name": "Options screen navigation",
+   "contract": [
+    "Expose native option categories and show current values.",
+    "Navigate between categories and return without losing unapplied context."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1130-1140; rust_client/src/renderer/window.rs:1168-1202; rust_client/src/renderer/window.rs:1330-1344",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "A reachable options page shows current values and returns to its parent, but it is a custom subset rather than native option categories."
+  },
+  {
+   "feature_id": "client.pack_discovery_and_metadata",
+   "group": "resources_language",
+   "name": "Pack discovery and metadata",
+   "contract": [
+    "Discover available resource packs and display names, descriptions and warnings.",
+    "Refresh pack state when files or selected configuration change."
+   ],
+   "native_evidence": [
+    "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+    "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+    "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+   ],
+   "rust_evidence": "none (rust_client/src/client.rs:796 only acknowledges known packs with zero packs; no discovery UI)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#font_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No resource-pack discovery, metadata display, warning, or refresh path exists."
+  },
+  {
+   "feature_id": "client.particle_families",
+   "group": "world_rendering",
+   "name": "Particle families",
+   "contract": [
+    "Spawn, tick, render and expire supported particle effects.",
+    "Respect particle settings, distance and world lifecycle."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "rust_client/src/packet_ids.rs:273; rust_client/src/game.rs:1727-1885",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Spawn, tick, render and expire supported particle effects.",
+      "status": "MISSING"
+     },
+     {
+      "statement": "Respect particle settings, distance and world lifecycle.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No client decoder or particle instance store/tick loop/render pass was found.",
+     "No particle setting/distance/world-lifecycle policy is consumed by the client renderer.",
+     "Native family anchor lists 72 particle families; zero client renderer coverage was established in this audit."
+    ],
+    "recommended_slice": "Decode CB 48 into typed particle events, add a generation-scoped particle store with tick/expiry, and render a first supported family set through the frame path while tracking the 72-family anchor.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only the level-particles packet id is declared; no particle spawn/tick/render/expiry or settings/distance handling exists."
+  },
+  {
+   "feature_id": "client.player_and_skin_rendering",
+   "group": "entity_player_rendering",
+   "name": "Player and skin rendering",
+   "contract": [
+    "Render player body, skin layers and model variant in world and UI contexts.",
+    "Handle skin loading, missing skins and player visibility options."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/entity/EntityRenderers.class",
+    "net/minecraft/client/renderer/entity/player/AvatarRenderer.class",
+    "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/frame.rs:372-404",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 132,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#entity_renderers"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Players are drawn only as id-tinted box proxies with no body model, skin layers, skin loading, or visibility options."
+  },
+  {
+   "feature_id": "client.player_inventory",
+   "group": "containers_inventory",
+   "name": "Player inventory",
+   "contract": [
+    "Render player inventory, equipment slots, crafting grid and item stacks.",
+    "Support click, drag, split, quick-move and close actions with server-authoritative results."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:3793-3812; rust_client/src/inventory.rs:1081-1099; rust_client/src/game.rs:1846-1878",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Render player inventory, equipment slots, crafting grid and item stacks.",
+      "status": "PARTIAL",
+      "evidence_summary": "E opens a player-menu window backed by 46 authoritative menu slots and a player layout; slots and stacks render. The client uses its generic slot-panel presentation rather than a complete inventory-specific screen treatment.",
+      "limitations": [
+       "`open_player_inventory`, `WindowLayout::player_inventory` and `draw_window` provide slot geometry/items; no full native player-screen art/preview path was found."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Support click, drag, split, quick-move and close actions with server-authoritative results.",
+      "status": "IMPLEMENTED",
+      "evidence_summary": "Mouse pickup/split/drag/quick-move/hotbar-swap/close actions are sent as container actions, and player/window/cursor state is updated from authoritative server packets.",
+      "limitations": [
+       "The input path encodes container actions; `InventoryState::apply_packet` applies content, slot, cursor and player inventory packets."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Add inventory-specific native presentation beyond generic panel/slot rendering.",
+     "Complete player preview/equipment detail and verify all player-menu slot families are visually represented."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "development_acceptances": [
+    {
+     "commit": "29f6fdc2d",
+     "receipt": "ROOT_CLIENT_OFFHAND_ACCEPTANCE.json",
+     "scope": "Gameplay main/offhand exchange only; full inventory/input family remains partial"
+    }
+   ],
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "E opens the full 46-slot authoritative player inventory with click/drag/quick-move/close handling and rendered stacks."
+  },
+  {
+   "feature_id": "client.privacy_and_consent_screens",
+   "group": "progression_services",
+   "name": "Privacy and consent screens",
+   "contract": [
+    "Present native privacy, link and consent prompts with clear accept, decline or cancel actions.",
+    "Apply selected action and return safely to the originating flow."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "none (rust_client/src/client.rs:802 auto-accepts code_of_conduct with no screen)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No privacy, link, or consent prompt UI or accept/decline/cancel routing exists."
+  },
+  {
+   "feature_id": "client.realms_entry_and_status",
+   "group": "multiplayer_realms",
+   "name": "Realms entry and status",
+   "contract": [
+    "Load account and realm status and show loading, empty, available and error states.",
+    "Allow navigation into the selected realm and return to the correct Realms context."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/screens.rs:10-19; rust_client/src/renderer/hud.rs:1109-1192",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No Realms screen, account/realm status load, loading/empty/available/error states or realm navigation exists."
+  },
+  {
+   "feature_id": "client.realms_membership_and_invitations",
+   "group": "multiplayer_realms",
+   "name": "Realms membership and invitations",
+   "contract": [
+    "Show pending invitations and membership actions with confirmation or result feedback.",
+    "Reflect accepted, rejected or expired invitation state after refresh."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "none (no Realm references outside rust_client/src/lang_data.rs)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No pending invitation list, membership action, confirmation, or refresh state exists in production code."
+  },
+  {
+   "feature_id": "client.realms_upload_and_download_tasks",
+   "group": "multiplayer_realms",
+   "name": "Realms upload and download tasks",
+   "contract": [
+    "Show progress and cancellation or completion state for long-running world transfer tasks.",
+    "Report task errors and return to a usable parent screen."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/screens.rs:10-19; rust_client/src/renderer/hud.rs:1109-1192",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "There is no Realms transfer task model, progress/cancellation UI, completion state or error return path."
+  },
+  {
+   "feature_id": "client.realms_world_configuration",
+   "group": "multiplayer_realms",
+   "name": "Realms world configuration",
+   "contract": [
+    "Expose realm slots, backups, templates, invite codes and world settings represented by native screens.",
+    "Apply selected management action and surface completion or failure."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "none (no Realm references outside rust_client/src/lang_data.rs)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No Realm slots, backups, templates, invite codes, or world-settings screens exist in production code."
+  },
+  {
+   "feature_id": "client.recipe_book",
+   "group": "containers_inventory",
+   "name": "Recipe book",
+   "contract": [
+    "Display known recipes, categories and craftable-state filters.",
+    "Select a recipe and populate crafting slots or craft when resources permit."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/packet_ids.rs:300-302,417-418; rust_client/src/inventory.rs:214-215",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Display known recipes, categories and craftable-state filters.",
+      "status": "MISSING",
+      "evidence_summary": "No client recipe-book screen, categories, known-recipe list or craftable-state filter was found.",
+      "limitations": [
+       "Client packet IDs name recipe-book packets but no client recipe-book state/UI handler was found; creative catalog search is item search, not recipe search."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Select a recipe and populate crafting slots or craft when resources permit.",
+      "status": "MISSING",
+      "evidence_summary": "No client action selects a recipe or populates crafting slots from a recipe-book selection.",
+      "limitations": [
+       "Server crafting runtime can compute results, but no client recipe placement/book workflow exists."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Known recipes/categories/settings state and packet application.",
+     "Recipe-book UI filters and recipe selection/place action.",
+     "Client/server reconciliation for recipe placement and craft results."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only recipe-book packet ids and a stonecutter selected-recipe field exist; no book screen, categories, filters or craft population."
+  },
+  {
+   "feature_id": "client.registry_backed_client_content",
+   "group": "native_data_coverage",
+   "name": "Registry-backed client content",
+   "contract": [
+    "Load client-visible registry-backed blocks, items, entities, effects, sounds and related definitions from native data.",
+    "Keep client presentation and lookup aligned with the complete native registry set for protocol 777."
+   ],
+   "native_evidence": [
+    "native_census/registries.json"
+   ],
+   "rust_evidence": "rust_client/src/client.rs:776, rust_client/src/creative_catalog.rs:164-236, rust_client/src/audio.rs:191, component_core/src/registry_context.rs:120",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 95,
+    "covered_count": null,
+    "source": "native_census/registries.json"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Registry data, a verified 1658-item catalog, sounds, and component lookups are loaded, but blocks/entities/effects use generated approximations rather than the complete native registry set."
+  },
+  {
+   "feature_id": "client.resource_pack_selection",
+   "group": "resources_language",
+   "name": "Resource pack selection",
+   "contract": [
+    "List built-in and user resource packs with enabled order and metadata.",
+    "Enable, disable and reorder packs with confirmation for incompatibilities."
+   ],
+   "native_evidence": [
+    "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+    "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+    "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/packet_ids.rs:306-307,420; rust_client/src/renderer/options.rs:37-52",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#font_families"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "List built-in and user resource packs with enabled order and metadata.",
+      "status": "MISSING"
+     },
+     {
+      "statement": "Enable, disable and reorder packs with confirmation for incompatibilities.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No reachable pack-selection screen, enabled-order persistence, metadata list, or incompatibility confirmation was found.",
+     "Existing generated caches are not evidence of selected resource-pack support."
+    ],
+    "recommended_slice": "Introduce a selected-pack model with deterministic precedence and metadata discovery, wire it to a reachable screen, then reload asset/font/sound consumers from that model.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Only resource-pack packet ids and generated asset inputs exist; no pack list, enable/reorder UI or incompatibility confirmation."
+  },
+  {
+   "feature_id": "client.resource_reload_lifecycle",
+   "group": "resources_language",
+   "name": "Resource reload lifecycle",
+   "contract": [
+    "Reload assets and dependent render, font, sound and UI resources.",
+    "Show reload status and recover to a usable state after errors."
+   ],
+   "native_evidence": [
+    "net/minecraft/server/packs/resources/ReloadableResourceManager.class",
+    "net/minecraft/client/gui/font/providers/BitmapProvider.class",
+    "net/minecraft/client/gui/screens/packs/PackSelectionScreen.class"
+   ],
+   "rust_evidence": "none (no reload implementation in rust_client/src; only lang strings)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#font_families"
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Reload assets and dependent render, font, sound and UI resources.",
+      "status": "MISSING",
+      "evidence_summary": "Assets, fonts, sound and UI resources have no client reload transaction or resource-pack overlay pipeline.",
+      "limitations": [
+       "Current client asset/font helpers load bundled/current assets; no reload manager, pack stack or resource-pack screen path was found."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Show reload status and recover to a usable state after errors.",
+      "status": "MISSING",
+      "evidence_summary": "No reload progress/error UI or rollback to the last usable resource set exists.",
+      "limitations": [
+       "No runtime reload state or error-recovery screen path was found."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Discover/select/order packs and resolve overlays.",
+     "Select languages and reload translation/glyph resources.",
+     "Reload dependent assets transactionally with progress/error state and rollback."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": 8,
+     "covered_count": null,
+     "source": "client_completeness_inventory.json#groups#font_families",
+     "reason": "The native census count is a global completeness anchor for this class family, not a per-feature variant denominator. In particular, screen_families=154 does not mean each small client feature must cover 154 screens. No per-feature Rust-to-native crosswalk is present, so variant status stays UNKNOWN."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No asset/font/sound/UI reload action, status display, or error recovery exists."
+  },
+  {
+   "feature_id": "client.server_status_and_ping",
+   "group": "multiplayer_realms",
+   "name": "Server status and ping",
+   "contract": [
+    "Request server status and display latency, version, player counts and description when available.",
+    "Handle timeout, incompatible version and unavailable status without freezing the screen."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/servers.rs:302-342; rust_client/src/renderer/hud.rs:1176-1188",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Status requests parse latency/version/players/description and time out safely, but only latency/players/description are shown and incompatible-version status is not handled."
+  },
+  {
+   "feature_id": "client.server_transfer",
+   "group": "multiplayer_realms",
+   "name": "Server transfer",
+   "contract": [
+    "Handle server-requested transfer by connecting to the destination and reporting failure.",
+    "Preserve session transition state without presenting a false successful connection."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class",
+    "net/minecraft/client/gui/screens/ConnectScreen.class",
+    "com/mojang/realmsclient/RealmsMainScreen.class"
+   ],
+   "rust_evidence": "none (rust_client/src/packet_ids.rs:357 defines CB_TRANSFER but no handler)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Server-requested transfer packets are not handled and no destination connection or false-success guard exists."
+  },
+  {
+   "feature_id": "client.session_and_account_service_states",
+   "group": "progression_services",
+   "name": "Session and account service states",
+   "contract": [
+    "Represent authentication, entitlement and service availability states needed by client flows.",
+    "Provide retry, reconnect or exit outcomes for failed service operations."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "rust_client/src/session_auth.rs:11-46; rust_client/src/client.rs:620-710; rust_client/src/renderer/window.rs:3038-3073",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Online join and auth errors are represented during connection, but there are no explicit service states or retry/exit UI outcomes."
+  },
+  {
+   "feature_id": "client.sky_and_celestial_rendering",
+   "group": "world_rendering",
+   "name": "Sky and celestial rendering",
+   "contract": [
+    "Render sky, sun, moon, stars and dimension-specific sky effects.",
+    "Reflect time, dimension, weather and visual options."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "none (rust_client/src/renderer/frame.rs:46 only has a constant clear color)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No sky, sun, moon, stars, dimension-specific sky, or time/weather-driven sky effects are rendered."
+  },
+  {
+   "feature_id": "client.sound_event_playback",
+   "group": "audio",
+   "name": "Sound event playback",
+   "contract": [
+    "Resolve sound events and play the selected weighted sound resource.",
+    "Honor category volume, pitch, attenuation and stop conditions."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/sounds/SoundEngine.class",
+    "net/minecraft/client/sounds/MusicManager.class",
+    "net/minecraft/client/sounds/SoundBufferLibrary.class",
+    "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/game.rs:1728-1741; rust_client/src/audio.rs:191-217; rust_client/src/audio.rs:688-696,725-845",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Resolve sound events and play the selected weighted sound resource.",
+      "status": "MISSING",
+      "evidence_summary": "The client has no sound event resolver/player or weighted resource playback path.",
+      "limitations": [
+       "Protocol identifiers include sound packets, but no client sound engine/decoder/playback path was found in the source inventory."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Honor category volume, pitch, attenuation and stop conditions.",
+      "status": "MISSING",
+      "evidence_summary": "No category volume, pitch, attenuation, stop conditions or active playback state is applied.",
+      "limitations": [
+       "A persisted master_volume value exists, but no consumer applies it to audio output."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Audio device/backend and streaming/static resource decode.",
+     "Sound event registry resolution, weighted selection and category controls.",
+     "Spatial attenuation, listener update, stop-sound and playback lifecycle."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "4f634da15",
+    "scope": "Real packet-to-audio backend with local asset resolver, positional/entity following, Native sampled selection and gain, stop/FIFO/generation lifecycle, and persisted master volume.14basic CPU tests include pinned OGG decode. Category settings, exact HRTF/channel/pitch orientation, music/ambient/subtitles, pack reload and device listening remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; overall feature remains partial; no live/visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Sound packets decode to registry-backed events and playback applies pitch, attenuation and stop conditions, but category volume is not honored."
+  },
+  {
+   "feature_id": "client.sound_subtitles",
+   "group": "audio",
+   "name": "Sound subtitles",
+   "contract": [
+    "Display enabled sound subtitles with readable direction or source cues when available.",
+    "Expire subtitle entries according to playback and UI timing."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/sounds/SoundEngine.class",
+    "net/minecraft/client/sounds/MusicManager.class",
+    "net/minecraft/client/sounds/SoundBufferLibrary.class",
+    "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+   ],
+   "rust_evidence": "none (no subtitle/caption rendering in rust_client/src/audio.rs or renderer)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Sound events play without caption text, directional cues, or subtitle expiry."
+  },
+  {
+   "feature_id": "client.spatial_and_ambient_audio",
+   "group": "audio",
+   "name": "Spatial and ambient audio",
+   "contract": [
+    "Position world sounds relative to listener and apply distance attenuation.",
+    "Update listener orientation and ambient sound as camera and world state change."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/sounds/SoundEngine.class",
+    "net/minecraft/client/sounds/MusicManager.class",
+    "net/minecraft/client/sounds/SoundBufferLibrary.class",
+    "net/minecraft/client/gui/screens/options/SoundOptionsScreen.class"
+   ],
+   "rust_evidence": "rust_client/src/audio.rs:602-716; rust_client/src/audio.rs:725-845; rust_client/src/game.rs:1011-1032",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_AUDIO_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "4f634da15",
+    "scope": "Real packet-to-audio backend with local asset resolver, positional/entity following, Native sampled selection and gain, stop/FIFO/generation lifecycle, and persisted master volume.14basic CPU tests include pinned OGG decode. Category settings, exact HRTF/channel/pitch orientation, music/ambient/subtitles, pack reload and device listening remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; overall feature remains partial; no live/visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Spatial sinks, listener updates and distance attenuation work, but contextual ambient-sound selection/transitions are not implemented."
+  },
+  {
+   "feature_id": "client.specialized_workstation_containers",
+   "group": "containers_inventory",
+   "name": "Specialized workstation containers",
+   "contract": [
+    "Render native workstation controls such as anvil, smithing, enchanting, loom or stonecutter.",
+    "Validate inputs and reflect server-provided costs, recipes and results."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/inventory.rs:807-825, rust_client/src/inventory.rs:912-922, rust_client/src/renderer/hud.rs:1629-1645, rust_client/src/renderer/hud.rs:1594-1622",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Stonecutter recipe buttons and furnace progress are rendered and clickable, but anvil, smithing, enchanting, and loom controls are absent."
+  },
+  {
+   "feature_id": "client.statistics_screen",
+   "group": "progression_services",
+   "name": "Statistics screen",
+   "contract": [
+    "Display available statistics grouped by native categories and formatted values.",
+    "Update visible values from received player statistics."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/achievement/StatsScreen.class",
+    "net/minecraft/client/gui/screens/advancements/AdvancementsScreen.class",
+    "net/minecraft/client/gui/screens/dialog/"
+   ],
+   "rust_evidence": "rust_client/src/statistics.rs:41-63,116-212; rust_client/src/renderer/window.rs:1146-1166; rust_client/src/renderer/hud.rs:1253-1341",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 154,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#screen_families"
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_STATISTICS_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "1f631ad71e225f60d55ecf22fe01bab728bce3bd",
+    "scope": "Generation-owned Native statistic deltas and actual request/loading, three lists, scrolling and item sorting",
+    "acceptance": "ROOT_CLIENT_STATISTICS_ACCEPTANCE.json",
+    "remaining_bounds": [
+     "Full Native visual layout, narration, row widgets/scrollbar dragging and resource/language reload remain incomplete.",
+     "Server statistic producers beyond actual ITEM_USED remain ongoing; older stats datafix not implemented.",
+     "No GUI/live parity claim; only meaningful basic source/CPU checks."
+    ]
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Statistics packets feed a reachable tabbed screen with formatted values, sorting, scrolling and Done."
+  },
+  {
+   "feature_id": "client.storage_containers",
+   "group": "containers_inventory",
+   "name": "Storage containers",
+   "contract": [
+    "Show container slots and player inventory for chest-like storage screens.",
+    "Support slot movement, quick-move and close synchronization."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/inventory/InventoryScreen.class",
+    "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen.class",
+    "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent.class",
+    "client_completeness_inventory.json#groups.screen_families"
+   ],
+   "rust_evidence": "rust_client/src/inventory.rs:221-246, rust_client/src/inventory.rs:844-936, rust_client/src/renderer/hud.rs:1545-1712, rust_client/src/renderer/window.rs:3422-3505, rust_client/src/renderer/window.rs:3782-3790",
+   "implementation_state": "IMPLEMENTED",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Chest-like menus show native generic slots and player inventory with pickup, quick-move, swap, drag, and synchronized close."
+  },
+  {
+   "feature_id": "client.survival_status_hud",
+   "group": "hud_debug",
+   "name": "Survival status HUD",
+   "contract": [
+    "Render health, armor, hunger, air, experience and active hotbar state when applicable.",
+    "Reflect current player state and selected HUD visibility options."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "rust_client/src/game.rs:1743-1755; rust_client/src/renderer/window.rs:3654-3702; rust_client/src/renderer/hud.rs:1006-1030",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Render health, armor, hunger, air, experience and active hotbar state when applicable.",
+      "status": "PARTIAL",
+      "evidence_summary": "The HUD draws hotbar, health/hunger/air bars and authoritative experience. It does not render armor status.",
+      "limitations": [
+       "`build_hud_ex` draws health/hunger/air and XP, but no armor bar; base HUD draws hotbar."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Reflect current player state and selected HUD visibility options.",
+      "status": "PARTIAL",
+      "evidence_summary": "HUD visibility follows game mode, but health/hunger/air values are initialized as defaults and no incoming health/vitals packet updates those fields.",
+      "limitations": [
+       "`show_survival_stats` is set from game mode; source references show only demo assignments for health/hunger/air, not a network update path."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Decode and store current health, food and air values from the connection.",
+     "Add armor display and authoritative equipment/armor input.",
+     "Expose supported HUD visibility settings rather than a mode-only gate."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit."
+   },
+   "basic_unit_evidence": [
+    "ROOT_SURVIVAL_HUD_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "b7b856dad",
+    "scope": "Authoritative health, hunger, saturation, air, armor and respawn-mask lifecycle reach HUD. Native multi-row hearts, absorption, hurt blink and visual parity remain open.",
+    "acceptance": "Changed-behavior basic CPU tests only; no full functional or visual parity claim."
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Health, armor, hunger, air, XP and hotbar are synced and drawn under survival-HUD gating, but no user-selectable HUD visibility options exist."
+  },
+  {
+   "feature_id": "client.title_screen_navigation",
+   "group": "startup_title",
+   "name": "Title screen navigation",
+   "contract": [
+    "Expose native title actions and route each selection to the matching screen.",
+    "Return from child screens to the correct parent context."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:419, rust_client/src/renderer/screens.rs:71-76, rust_client/src/renderer/screens.rs:300-313, rust_client/src/renderer/window.rs:1105-1127, rust_client/src/renderer/window.rs:1198",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Four custom title actions route to child screens and pop to the parent, but the full native title action set such as Realms is absent."
+  },
+  {
+   "feature_id": "client.toast_and_system_notifications",
+   "group": "session_chat",
+   "name": "Toast and system notifications",
+   "contract": [
+    "Show transient notifications with title, body, icon and duration where provided.",
+    "Stack or expire notifications without obscuring persistent HUD controls."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/screens/PauseScreen.class",
+    "net/minecraft/client/gui/screens/DeathScreen.class",
+    "net/minecraft/client/gui/screens/CreditsAndAttributionScreen.class",
+    "net/minecraft/client/gui/screens/ChatScreen.class",
+    "net/minecraft/client/gui/components/toasts/ToastManager.class"
+   ],
+   "rust_evidence": "rust_client/src/chat.rs:100-107; rust_client/src/renderer/hud.rs:1062-1081",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "native_evidence_kinds": {
+    "net/minecraft/client/gui/components/toasts/ToastManager.class": "javap: ToastManager.addToast/update/extractRenderState/clear"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "System chat is appended to the chat log, but no transient toast objects, title/body/icon/duration, stacking or expiry exist."
+  },
+  {
+   "feature_id": "client.tooltips_and_item_details",
+   "group": "hud_debug",
+   "name": "Tooltips and item details",
+   "contract": [
+    "Show item, block and control tooltips with relevant names and details.",
+    "Respect tooltip delay, advanced information and accessibility options."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:2043-2057, rust_client/src/renderer/hud.rs:2212-2226, rust_client/src/renderer/hud.rs:1275-1332",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Creative item/stat tooltips show names and details, but no tooltip delay, advanced-information toggle, block/control tooltips, or accessibility options exist."
+  },
+  {
+   "feature_id": "client.touch_and_gesture_controls",
+   "group": "input_accessibility",
+   "name": "Touch and gesture controls",
+   "contract": [
+    "Support native touch interaction for menus and gameplay controls where enabled.",
+    "Keep gesture and pointer state consistent through cancellation and focus changes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/input/KeyEvent.class",
+    "net/minecraft/client/input/MouseButtonEvent.class",
+    "net/minecraft/client/input/CharacterEvent.class",
+    "net/minecraft/client/input/PreeditEvent.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:4313-5217; rust_client/src/renderer/screens.rs:315-337",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 8,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#input_runtime"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No touch events or gesture state exist; navigation and gameplay input are winit keyboard/mouse/IME paths only."
+  },
+  {
+   "feature_id": "client.tutorial_hints_and_prompts",
+   "group": "hud_debug",
+   "name": "Tutorial hints and prompts",
+   "contract": [
+    "Display contextual gameplay hints when their trigger conditions are met.",
+    "Dismiss, advance or suppress hints according to player actions and saved progress."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/gui/Gui.class",
+    "net/minecraft/client/gui/components/DebugScreenOverlay.class",
+    "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipComponent.class"
+   ],
+   "rust_evidence": "none (no tutorial implementation outside rust_client/src/lang_data.rs strings)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No contextual hint display, trigger conditions, dismissal, advancement, or saved suppression exists."
+  },
+  {
+   "feature_id": "client.video_and_graphics_options",
+   "group": "options_persistence",
+   "name": "Video and graphics options",
+   "contract": [
+    "Change supported graphics, view distance, effects and display settings.",
+    "Apply settings at the correct time and recover from invalid display changes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Options.class",
+    "net/minecraft/client/gui/screens/options/OptionsScreen.class",
+    "net/minecraft/client/OptionInstance.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:1130-1136; rust_client/src/renderer/window.rs:1330-1344; rust_client/src/renderer/options.rs:154-161",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch1.json",
+    "source_snapshot": {
+     "repository": "D:/workspace/re_minecraft",
+     "head": "64d1ee01385ad797148285575b96f625b6ecd8bb",
+     "working_tree_dirty": true,
+     "basis": "Current on-disk working tree at audit time; inspected source symbols only. No build, test, GUI or runtime execution."
+    },
+    "contract_assessments": [
+     {
+      "contract_index": 0,
+      "contract": "Change supported graphics, view distance, effects and display settings.",
+      "status": "PARTIAL",
+      "evidence_summary": "The menu edits FOV, render distance, simulation distance, VSync, GUI scale, sensitivity and master volume. FOV, sensitivity and GUI scale have live effects; the remaining values are stored/displayed without a matching renderer, VSync or audio application path.",
+      "limitations": [
+       "`adjust_option` updates values; actual use search finds FOV/sensitivity/gui_scale but not runtime use of render/simulation distance, VSync or master volume."
+      ]
+     },
+     {
+      "contract_index": 1,
+      "contract": "Apply settings at the correct time and recover from invalid display changes.",
+      "status": "PARTIAL",
+      "evidence_summary": "Changed options are sanitized and saved; FOV/UI scale/sensitivity take effect. There is no display-mode/refresh-rate change flow or rollback/recovery screen for invalid display settings.",
+      "limitations": [
+       "The available options contain no display mode, and the runtime saves values rather than handling failed display-mode transitions."
+      ]
+     }
+    ],
+    "explicit_gaps": [
+     "Connect render-distance/simulation-distance to chunk and simulation policy.",
+     "Apply VSync to swapchain/present configuration and recreate safely.",
+     "No invalid display-mode rollback path."
+    ],
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "expected_count": null,
+     "covered_count": null,
+     "source": null,
+     "reason": "No Rust implementation-to-native-variant crosswalk is present in the checked call paths; census counts are anchors, not completion scores."
+    },
+    "validation": "Source audit only; no new runtime validation and no test credit.",
+    "current_source_overrides": [
+     {
+      "slice": "4f634da15e4e45f21738369ea407e14af5cf7191",
+      "contract": "Master volume option reaches real active audio output.",
+      "evidence": "PlayApp.about_to_wait -> GameSession.set_audio_master_volume -> AudioEngine.set_master_volume updates active PlaybackSink volume and new sound output gain.",
+      "source": "rust_client/src/audio.rs:688",
+      "validation": "Root CodeGraph current-source call-path check; ROOT_CLIENT_AUDIO_ACCEPTANCE.json holds prior focused CPU test evidence. No device/GUI acceptance implied."
+     }
+    ]
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "FOV, render/simulation distance, VSync and GUI scale are exposed and persisted, but effects/display recovery and native graphics categories are missing."
+  },
+  {
+   "feature_id": "client.weather_fog_and_atmosphere",
+   "group": "world_rendering",
+   "name": "Weather, fog and atmosphere",
+   "contract": [
+    "Render rain, snow, fog and environmental color transitions.",
+    "Apply dimension and camera state to visibility and atmosphere."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "none (no rain/snow/fog/atmosphere rendering in rust_client/src)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "No environmental precipitation, fog transitions, or dimension/camera-driven atmosphere rendering exists."
+  },
+  {
+   "feature_id": "client.world_creation_flow",
+   "group": "startup_title",
+   "name": "World creation flow",
+   "contract": [
+    "Collect world name, game mode, difficulty and world-generation choices.",
+    "Validate choices, create the world, and report creation or loading failures."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "rust_client/src/renderer/window.rs:1100-1103,1265-1291; rust_client/src/local_worlds.rs:56-65,135-172",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "implementation_audit": {
+    "report": "client_implementation_audit_batch2.json",
+    "source_snapshot": {
+     "head": "00c7eef3a4ca21c9ebc448a9a239179445d60e0d",
+     "working_tree_dirty": true
+    },
+    "contract_assessments": [
+     {
+      "statement": "Collect world name, game mode, difficulty and world-generation choices.",
+      "status": "MISSING"
+     },
+     {
+      "statement": "Validate choices, create the world, and report creation or loading failures.",
+      "status": "MISSING"
+     }
+    ],
+    "explicit_gaps": [
+     "No world-name/game-mode/difficulty/generation form or validation path was found.",
+     "No client-triggered local world creation/loading workflow or corresponding failure screen was found."
+    ],
+    "recommended_slice": "Add a reachable Singleplayer/world-selection flow, then a create-world form whose validated settings drive one local integrated-world start path; keep load failures visible and return to selection.",
+    "validation": "Source audit only; no test or GUI acceptance credit.",
+    "root_review": "Reviewed seven newly audited findings; independently CodeGraph checked live generic entity geometry and menu/camera paths.",
+    "variant_assessment": {
+     "status": "UNKNOWN",
+     "covered_count": null,
+     "reason": "Global native family census is not a per-feature variant denominator."
+    }
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Name, seed, game mode and difficulty are collected, validated and create owned worlds, but additional world-generation choices are absent."
+  },
+  {
+   "feature_id": "client.world_generation_presets",
+   "group": "startup_title",
+   "name": "World generation presets",
+   "contract": [
+    "Expose supported flat, buffet and other native world-generation settings.",
+    "Persist selected preset parameters into the created world."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "none (rust_client/src/local_worlds.rs:35-46 WorldSettings has no preset/world-type fields)",
+   "implementation_state": "MISSING",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Create-world UI exposes only name, seed, mode, and difficulty; no flat/buffet/native preset selection or persistence exists."
+  },
+  {
+   "feature_id": "client.world_loading_and_progress",
+   "group": "startup_title",
+   "name": "World loading and progress",
+   "contract": [
+    "Show loading progress while the selected world is prepared.",
+    "Transition to gameplay on success and to a failure screen on error."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "rust_client/src/level_loading.rs:113-219; rust_client/src/renderer/window.rs:2700-2705,2738,2751-2766",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "basic_unit_evidence": [
+    "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   ],
+   "latest_development_slice": {
+    "commit": "9aa28bd9303656828c28ad9c1c310402d5cf6b1a",
+    "scope": [
+     "Native load-start event plus camera-section readiness, per-connection/respawn epochs and one queued acknowledgement",
+     "Current scaled player pose eyes and fixed Native view vector; authoritative block-interaction range consumed by actual picking/outline/mining/use paths",
+     "World lookup rejects out-of-height rays without panic",
+     "Server respawn restarts client load by sending event13"
+    ],
+    "remaining_bounds": [
+     "Full loading/progress UI, render-section fade and arbitrary dimension storage heights remain incomplete",
+     "Server full sendLevelInfo companion state replay after respawn remains incomplete",
+     "Entity targeting reach, other poses and complete scale mechanics remain incomplete",
+     "No GUI or behavioral parity acceptance; phase B deferred until98percent functional implementation"
+    ],
+    "acceptance": "ROOT_CLIENT_LOAD_RANGE_ACCEPTANCE.json"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "A level-load tracker gates play readiness and local startup status text exists, but there is no explicit progress screen or failure-screen transition."
+  },
+  {
+   "feature_id": "client.world_overlays_and_post_effects",
+   "group": "world_rendering",
+   "name": "World overlays and post effects",
+   "contract": [
+    "Render native screen-space and world-space effects in the correct composition order.",
+    "Respect graphics options and remove effects when their source state ends."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/renderer/LevelRenderer.class",
+    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher.class",
+    "client_completeness_inventory.json#groups.particle_families"
+   ],
+   "rust_evidence": "rust_client/src/renderer/hud.rs:993-1050, rust_client/src/renderer/window.rs:5353, rust_client/src/renderer/window.rs:645-655, rust_client/src/renderer/selection_outline.rs",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": 72,
+    "covered_count": null,
+    "source": "client_completeness_inventory.json#groups#particle_families"
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "HUD overlays, mining progress, and the depth-tested block outline compose in order and clear with state, but native post effects and graphics-option gating are absent."
+  },
+  {
+   "feature_id": "client.world_selection_and_management",
+   "group": "startup_title",
+   "name": "World selection and management",
+   "contract": [
+    "List available saves with identifying metadata and selection state.",
+    "Support create, load, delete confirmation, backup and recovery outcomes."
+   ],
+   "native_evidence": [
+    "net/minecraft/client/Minecraft.class",
+    "net/minecraft/client/gui/screens/TitleScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/SelectWorldScreen.class",
+    "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows.class"
+   ],
+   "rust_evidence": "rust_client/src/local_worlds.rs:94-132; rust_client/src/renderer/window.rs:2638-2671",
+   "implementation_state": "PARTIAL",
+   "basic_unit_state": "CONFIRMED",
+   "legacy_task_ids": [],
+   "dependencies": [],
+   "variants": {
+    "expected_count": null,
+    "covered_count": null,
+    "source": null
+   },
+   "scoring_role": "feature",
+   "domain": "client",
+   "catalogue_source": "client_features.json",
+   "implementation_rationale": "Owned saves are listed, selected, started and creation feedback is shown, but delete confirmation, backup and recovery outcomes are absent."
+  }
+ ]
+}
