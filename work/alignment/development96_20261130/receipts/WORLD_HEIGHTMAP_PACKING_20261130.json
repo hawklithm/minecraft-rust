@@ -1,0 +1,66 @@
+{
+  "family": "world",
+  "slice": "heightmap-packing-evidence-refresh",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "13b0920c2",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib <heightmap packing tests> -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests and compare against the archived native heightmap acceptance."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib worldgen::tests::heightmaps_use_vanilla_9bit_cell_layout -- --nocapture",
+      "action": "Verify 256 height values are packed with native 9-bit cells.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib chunk_status::tests::heightmap_serialization_keys -- --nocapture",
+      "action": "Verify the six heightmaps use native serialization keys.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib chunk_packet::tests::heightmaps_wire_round_trip -- --nocapture",
+      "action": "Verify packed heightmaps survive chunk wire encode/decode.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib worldgen::tests::level_chunk_payload_is_self_consistent -- --nocapture",
+      "action": "Verify the generated level-chunk payload carries consistent heightmap data.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib worldgen::tests::native_default_flat_chunk_uses_overworld_bounds_layers_light_and_heightmaps -- --nocapture",
+      "action": "Verify six heightmaps survive full chunk NBT round trip and runtime column updates.",
+      "observable_output": "1/1 passed; restored.heightmaps equals the original chunk and block edits update height_surface correctly.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "F:/Temp/mcx_java26_3_fullscope_20261129/heightmap_export/ROOT_ACCEPTANCE.json",
+      "action": "Use the archived native built-in heightmap acceptance.",
+      "observable_output": "ROOT_ACCEPTED_NATIVE_BUILTIN_HEIGHTMAP_IMPLEMENTATION; 12 unique basic tests passed including 9-bit layout, wire round trip and NBT-related checks.",
+      "log_ref": "archived receipt result and test_names fields"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.world.heightmap_packing",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/worldgen.rs:677-870, :900-920, :1026, :1311, :1472; rust_server/src/chunk_packet.rs:205-230; rust_server/src/chunk_status.rs:295; rust_server/src/chunk_nbt.rs:341-421",
+      "rationale": "The written contract covers packing 256 values with native bit storage and serializing six named maps to chunk wire/NBT. Current-tree tests prove the 9-bit cell layout, six native serialization keys, wire round trip, level-chunk payload consistency and full chunk NBT reload with runtime updates. Full custom datapack/tag reload remains outside the written contract.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

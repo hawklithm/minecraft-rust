@@ -202,7 +202,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.fluid.interaction | fluid | world | PARTIAL | | | |
 | world.fluid.state | fluid | world | PARTIAL | | | |
 | world.gamerules.registry | gamerules | world | PARTIAL | | | |
-| world.heightmap.block_tags | heightmap | world | PARTIAL | | | |
+| world.heightmap.block_tags | heightmap | world | IMPLEMENTED | built-in heightmap predicates in generation/runtime updates | tag predicate tests 3/3 + native tag/fluid/override generation 1/1 + archived native acceptance 12 tests | custom datapack/tag reload is outside this written contract |
 | world.heightmap.types | heightmap | world | IMPLEMENTED | | | |
 | world.light.block | light | world | PARTIAL | | | |
 | world.light.sky | light | world | PARTIAL | | | |
@@ -234,7 +234,7 @@ Baseline: 58/253 IMPLEMENTED (22.92%); gate: >=248 and all key chains pass.
 | world.weather.cycle | timeweather | world | IMPLEMENTED | production world tick + /weather + cold reopen | nine current-tree weather tests 1/1 each; archived ROOT_NATIVE_CLOCK_RUNTIME_ACCEPTANCE weather 14/14 and clock 51/51 | time markers/timelines/end clock and exact java.util.Random samples are outside this written contract |
 | world.world.chunk_biomes | biome | world | IMPLEMENTED | | | |
 | world.world.chunk_status | worldgen | world | PARTIAL | | | |
-| world.world.heightmap_packing | heightmap | world | PARTIAL | | | |
+| world.world.heightmap_packing | heightmap | world | IMPLEMENTED | chunk generation/wire/NBT heightmaps | 9-bit layout, serialization keys, wire round trip, payload consistency and NBT reload tests each 1/1 + archived native acceptance 12 tests | custom datapack/tag reload outside this written contract |
 | world.worldgen.aquifer | worldgen | world | MISSING | | | |
 | world.worldgen.bedrock | worldgen | world | PARTIAL | | | |
 | world.worldgen.blending | worldgen | world | PARTIAL | | | |

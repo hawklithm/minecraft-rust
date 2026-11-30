@@ -1,0 +1,48 @@
+{
+  "family": "world",
+  "slice": "heightmap-builtin-tags-evidence-refresh",
+  "date": "2026-11-30",
+  "worktree_branch": "main",
+  "head": "13b0920c2",
+  "build": {
+    "cmd": "cargo test --manifest-path rust_server/Cargo.toml --lib <heightmap tests> -- --nocapture",
+    "result": "ok",
+    "notes": "No source change; re-run current-tree production tests and compare against the archived native heightmap acceptance."
+  },
+  "verification": [
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib heightmap_predicates::tests -- --nocapture",
+      "action": "Run built-in tag/fluid predicate tests.",
+      "observable_output": "generated_table_is_bound_to_native_state_space, native_empty_plant_and_leaf_semantics_are_distinct and water_fluid_counts_for_motion_predicates each passed 1/1.",
+      "log_ref": "terminal: three exact test runs, each 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "cargo test --manifest-path rust_server/Cargo.toml --lib worldgen::tests::native_heightmaps_use_tags_fluids_and_state_overrides -- --nocapture",
+      "action": "Exercise generation with native heightmap tag predicates, fluid occupancy and state overrides.",
+      "observable_output": "1/1 passed.",
+      "log_ref": "terminal: 1 passed; 0 failed"
+    },
+    {
+      "entry_point": "F:/Temp/mcx_java26_3_fullscope_20261129/heightmap_export/ROOT_ACCEPTANCE.json",
+      "action": "Use the archived native built-in heightmap acceptance.",
+      "observable_output": "ROOT_ACCEPTED_NATIVE_BUILTIN_HEIGHTMAP_IMPLEMENTATION; 12 unique basic tests passed; scope explicitly native built-in predicates and state-aware column updates only.",
+      "log_ref": "archived receipt result, unique_basic_tests_passed and scope fields"
+    }
+  ],
+  "proposed_updates": [
+    {
+      "feature_id": "world.heightmap.block_tags",
+      "previous_state": "PARTIAL",
+      "proposed_state": "IMPLEMENTED",
+      "rust_evidence": "rust_server/src/heightmap_predicates.rs:1-70 and tests; rust_server/src/worldgen.rs:711-870, :1311 (native_heightmaps_use_tags_fluids_and_state_overrides)",
+      "rationale": "The written contract covers nested built-in block tags and native fluid occupancy. Current-tree tests prove the generated table is bound to native state space, empty plants and leaves remain distinct, water counts for motion predicates, and generation applies tag/fluid/state overrides. Custom datapack tag reload is outside the written contract and remains separately noted.",
+      "verification_ref": "verification[0]",
+      "blockers": []
+    }
+  ],
+  "summary": {
+    "implemented_added": 1,
+    "still_partial": 0,
+    "still_missing": 0
+  }
+}

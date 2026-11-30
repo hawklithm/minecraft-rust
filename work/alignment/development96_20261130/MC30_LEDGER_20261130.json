@@ -6867,8 +6867,8 @@
    "native_evidence": [
     "server.jar!/data/minecraft/tags/block/blocks_motion_in_heightmap.json; server.jar!/data/minecraft/tags/block/blocks_motion_in_heightmap_no_leaves.json"
    ],
-   "rust_evidence": "rust_server/src/heightmap_predicates.rs:13, rust_server/src/worldgen.rs:661",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/heightmap_predicates.rs:1-70 and tests; rust_server/src/worldgen.rs:711-870, :1311 (native_heightmaps_use_tags_fluids_and_state_overrides)",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [
@@ -6891,7 +6891,14 @@
    },
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Built-in native heightmap tag predicates and fluid-aware overrides are used, but custom datapack tag reload is not implemented."
+   "implementation_rationale": "The written contract covers nested built-in block tags and native fluid occupancy. Current-tree tests prove the generated table is bound to native state space, empty plants and leaves remain distinct, water counts for motion predicates, and generation applies tag/fluid/state overrides. Custom datapack tag reload is outside the written contract and remains separately noted.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_HEIGHTMAP_BLOCK_TAGS_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.heightmap.types",
@@ -7828,8 +7835,8 @@
    "native_evidence": [
     "server.jar!/net/minecraft/world/level/levelgen/Heightmap; server.jar!/net/minecraft/world/level/chunk/ProtoChunk"
    ],
-   "rust_evidence": "rust_server/src/worldgen.rs:626, rust_server/src/chunk_nbt.rs:342, rust_server/src/block_interaction.rs:6870",
-   "implementation_state": "PARTIAL",
+   "rust_evidence": "rust_server/src/worldgen.rs:677-870, :900-920, :1026, :1311, :1472; rust_server/src/chunk_packet.rs:205-230; rust_server/src/chunk_status.rs:295; rust_server/src/chunk_nbt.rs:341-421",
+   "implementation_state": "IMPLEMENTED",
    "basic_unit_state": "CONFIRMED",
    "legacy_task_ids": [],
    "dependencies": [
@@ -7851,7 +7858,14 @@
    },
    "domain": "world",
    "catalogue_source": "world_features.json",
-   "implementation_rationale": "Six packed heightmaps are generated, written to chunk NBT and updated on block changes, but full native storage reload coverage remains partial."
+   "implementation_rationale": "The written contract covers packing 256 values with native bit storage and serializing six named maps to chunk wire/NBT. Current-tree tests prove the 9-bit cell layout, six native serialization keys, wire round trip, level-chunk payload consistency and full chunk NBT reload with runtime updates. Full custom datapack/tag reload remains outside the written contract.",
+   "mc30_updates": [
+    {
+     "receipt": "WORLD_HEIGHTMAP_PACKING_20261130.json",
+     "from": "PARTIAL",
+     "to": "IMPLEMENTED"
+    }
+   ]
   },
   {
    "feature_id": "world.worldgen.aquifer",
