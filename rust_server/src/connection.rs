@@ -10726,7 +10726,7 @@ mod r07_chunk_generation_tests {
             console_commands: Mutex::new(VecDeque::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
-            status_heartbeat_interval: 0, world: Mutex::new(world),
+            status_heartbeat_interval: 0, world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
         })
     }
 
@@ -10930,7 +10930,7 @@ mod r07_chunk_generation_tests {
         let context = state.registry_snapshot.as_ref().unwrap().context.clone();
         let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
         world.players.insert(1, (8.5, 64.0, 8.5));
-        *state.world.lock().unwrap() = world;
+        state.world.lock().unwrap().replace_legacy_overworld(world).unwrap();
 
         let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
         sent.remove(&(0, 0));

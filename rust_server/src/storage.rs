@@ -282,6 +282,9 @@ impl NativeDimensionRegionStorage {
     pub fn dimension(&self) -> DimensionKey { self.dimension }
     pub fn region_root(&self) -> &Path { &self.region_root }
 
+    /// Whether a Native region image still needs to be written.
+    pub fn is_dirty(&self) -> bool { !self.dirty.is_empty() }
+
     fn region_path(&self, region: (i32, i32)) -> PathBuf {
         self.region_root.join(region_file_name(region.0, region.1))
     }

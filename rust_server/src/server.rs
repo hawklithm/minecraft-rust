@@ -51,10 +51,10 @@ pub struct ServerState {
     pub stop_requested: std::sync::atomic::AtomicBool,
     pub chat_message_index: std::sync::atomic::AtomicU32,
     pub status_heartbeat_interval: u64, // status-heartbeat-interval (seconds, 0=off)
-    /// S1 (E55): the live server world — lazily generated chunks + block
-    /// edits, shared by every game-phase connection. Fresh-world seed comes
-    /// from `level-seed`; existing worlds keep the seed in level.dat.
-    pub world: Mutex<crate::block_interaction::BlockWorld>,
+    /// The server's root-owned WorldSet. Existing consumers temporarily
+    /// dereference to its one legacy Overworld; Native Nether chunk storage is
+    /// accessed only through explicit dimension-keyed methods.
+    pub world: Mutex<crate::world_set::WorldSet>,
     pub registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>,String>,
 }
 
@@ -226,7 +226,7 @@ impl ServerState {
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: heartbeat,
-            world: Mutex::new(world),
+            world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
         }))
     }
 

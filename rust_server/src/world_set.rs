@@ -1,0 +1,436 @@
+//! Root-owned world persistence with an explicit legacy Overworld and a
+//! Native Nether chunk-only backend.
+//!
+//! This is a persistence seam, not dimension travel: only the legacy
+//! `BlockWorld` owns online players and root playerdata. Nether records are
+//! loaded and saved explicitly by key and are not exposed as a live player
+//! world yet.
+
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+
+use crate::block_interaction::BlockWorld;
+use crate::storage::{DimensionKey, NativeDimensionRegionStorage};
+use crate::worldgen::WorldChunk;
+
+pub struct WorldSet {
+    legacy_overworld: BlockWorld,
+    nether_chunks: Option<NativeDimensionRegionStorage>,
+    nether_last_save: Option<std::time::Instant>,
+    nether_last_autosave_attempt: Option<std::time::Instant>,
+}
+
+impl WorldSet {
+    /// Wrap the existing project world without reopening, copying, or moving
+    /// its root `WorldStorage`. Test-only in-memory worlds have no storage root
+    /// and consequently cannot access persistent dimension chunks.
+    pub fn from_legacy_overworld(legacy_overworld: BlockWorld) -> Self {
+        let nether_chunks = legacy_overworld.storage.as_ref().map(|storage| {
+            NativeDimensionRegionStorage::new(
+                storage.root(),
+                DimensionKey::TheNether,
+                legacy_overworld.seed,
+            )
+        });
+        Self {
+            legacy_overworld,
+            nether_chunks,
+            nether_last_save: None,
+            nether_last_autosave_attempt: None,
+        }
+    }
+
+    pub fn legacy_overworld(&self) -> &BlockWorld {
+        &self.legacy_overworld
+    }
+
+    pub fn legacy_overworld_mut(&mut self) -> &mut BlockWorld {
+        &mut self.legacy_overworld
+    }
+
+    /// Replace only the legacy world. The Nether region backend is rebuilt
+    /// against the replacement's root and seed; no data is migrated.
+    #[cfg(test)]
+    pub fn replace_legacy_overworld(&mut self, legacy_overworld: BlockWorld) -> Result<(), String> {
+        if self.nether_chunks.as_ref().is_some_and(NativeDimensionRegionStorage::is_dirty) {
+            return Err("cannot replace legacy Overworld while Native Nether region changes are pending".into());
+        }
+        self.nether_chunks = legacy_overworld.storage.as_ref().map(|storage| {
+            NativeDimensionRegionStorage::new(
+                storage.root(),
+                DimensionKey::TheNether,
+                legacy_overworld.seed,
+            )
+        });
+        self.legacy_overworld = legacy_overworld;
+        self.nether_last_save = None;
+        self.nether_last_autosave_attempt = None;
+        Ok(())
+    }
+
+    pub fn native_region_root(&self, dimension: DimensionKey) -> Result<&Path, String> {
+        match dimension {
+            DimensionKey::TheNether => self.nether_chunks.as_ref()
+                .map(NativeDimensionRegionStorage::region_root)
+                .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".into()),
+            DimensionKey::Overworld => Err(
+                "Native Overworld storage is unavailable: this server still uses the legacy root region/ layout".into(),
+            ),
+        }
+    }
+
+    pub fn load_chunk_checked_with_source(
+        &mut self,
+        dimension: DimensionKey,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Option<(WorldChunk, bool)>, String> {
+        match dimension {
+            DimensionKey::TheNether => self.nether_chunks.as_mut()
+                .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
+                .load_chunk_checked_with_source(chunk_x, chunk_z),
+            DimensionKey::Overworld => Err(
+                "Native Overworld chunk access is unavailable: refusing fallback to legacy root region/".into(),
+            ),
+        }
+    }
+
+    pub fn load_chunk_checked(
+        &mut self,
+        dimension: DimensionKey,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Option<WorldChunk>, String> {
+        self.load_chunk_checked_with_source(dimension, chunk_x, chunk_z)
+            .map(|loaded| loaded.map(|(chunk, _external)| chunk))
+    }
+
+    pub fn save_chunk(&mut self, dimension: DimensionKey, chunk: &WorldChunk) -> Result<(), String> {
+        match dimension {
+            DimensionKey::TheNether => {
+                // Validate geometry/state against the Native Nether profile
+                // before staging any region bytes; current generation itself
+                // remains a separate feature slice.
+                WorldChunk::from_full_chunk_nbt_with_profile(
+                    &chunk.to_full_chunk_nbt(),
+                    chunk.seed,
+                    crate::terrain::DimensionProfile::THE_NETHER,
+                ).map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
+                self.nether_chunks.as_mut()
+                    .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
+                    .save_chunk(chunk)
+            }
+            DimensionKey::Overworld => Err(
+                "Native Overworld chunk writes are unavailable: refusing fallback to legacy root region/".into(),
+            ),
+        }
+    }
+
+    /// Save the existing root world exactly once, then attempt the independent
+    /// Nether region flush. Both errors remain visible; Native region dirty
+    /// state is retained by its storage backend when its flush fails.
+    pub fn save_world(&mut self) -> Result<(), String> {
+        let overworld = self.legacy_overworld.save_world();
+        let nether = self.nether_chunks.as_mut().map_or(Ok(()), |storage| storage.flush());
+        if nether.is_ok() {
+            self.nether_last_save = Some(std::time::Instant::now());
+            self.nether_last_autosave_attempt = None;
+        }
+        match (overworld, nether) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(format!("legacy Overworld save failed: {error}")),
+            (Ok(()), Err(error)) => Err(format!("Native Nether region save failed: {error}")),
+            (Err(overworld), Err(nether)) => Err(format!(
+                "legacy Overworld save failed: {overworld}; Native Nether region save failed: {nether}"
+            )),
+        }
+    }
+
+    /// Autosave both backends. Native Nether regions use the same five minute
+    /// interval and retry delay as the legacy BlockWorld path.
+    pub fn maybe_autosave(&mut self, now: std::time::Instant) -> Result<bool, String> {
+        let overworld = self.legacy_overworld.maybe_autosave(now);
+        let nether = match self.nether_chunks.as_mut() {
+            None => Ok(false),
+            Some(storage) if !storage.is_dirty() => {
+                self.nether_last_save = None;
+                self.nether_last_autosave_attempt = None;
+                Ok(false)
+            }
+            Some(storage) => {
+                let due = match self.nether_last_save {
+                    Some(last) => now.duration_since(last).as_secs() >= 300,
+                    None => {
+                        self.nether_last_save = Some(now);
+                        return match overworld {
+                            Ok(saved) => Ok(saved),
+                            Err(error) => Err(format!("legacy Overworld autosave failed: {error}")),
+                        };
+                    }
+                };
+                if !due || self.nether_last_autosave_attempt.is_some_and(|last| {
+                    now.duration_since(last).as_secs() < 300
+                }) {
+                    Ok(false)
+                } else {
+                    self.nether_last_autosave_attempt = Some(now);
+                    match storage.flush() {
+                        Ok(()) => {
+                            self.nether_last_save = Some(now);
+                            self.nether_last_autosave_attempt = None;
+                            Ok(true)
+                        }
+                        Err(error) => Err(format!("Native Nether autosave failed: {error}")),
+                    }
+                }
+            }
+        };
+        match (overworld, nether) {
+            (Ok(overworld), Ok(nether)) => Ok(overworld || nether),
+            (Err(error), Ok(_)) => Err(format!("legacy Overworld autosave failed: {error}")),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(overworld), Err(nether)) => Err(format!(
+                "legacy Overworld autosave failed: {overworld}; {nether}"
+            )),
+        }
+    }
+}
+
+// Temporary compatibility bridge for the pre-existing single-world callsites.
+// It is intentionally hard-wired to the legacy Overworld. New dimension-aware
+// code must use the keyed methods above; an absent Native dimension never maps
+// through this deref.
+impl Deref for WorldSet {
+    type Target = BlockWorld;
+
+    fn deref(&self) -> &Self::Target {
+        &self.legacy_overworld
+    }
+}
+
+impl DerefMut for WorldSet {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.legacy_overworld
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{DimensionKey, StoredPlayer};
+    use crate::worldgen::{generate_chunk, WorldSection};
+
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_world_set_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ))
+    }
+
+    fn remove_test_dir_safely(path: &Path) {
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(path).unwrap();
+        assert_ne!(resolved, temp);
+        assert!(resolved.starts_with(&temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    fn nether_chunk(x: i32, z: i32, marker: u32) -> WorldChunk {
+        let mut sections: Vec<WorldSection> = (0..16)
+            .map(|section_y| WorldSection::empty(section_y as i8))
+            .collect();
+        sections[6].set(1, 4, 2, marker);
+        let heightmaps = crate::worldgen::compute_heightmaps_for_min_y(
+            &sections, 0, &std::collections::HashMap::new(),
+        );
+        WorldChunk {
+            x, z, seed: 42, sections, heightmaps,
+            block_entities: Vec::new(),
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
+        }
+    }
+
+    fn external_nether_chunk() -> WorldChunk {
+        let mut chunk = nether_chunk(0, 0, crate::worldgen::SAND);
+        let mut state = 0x4E45_5448u32;
+        let padding = (0..1_100_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8 as i8
+            })
+            .collect();
+        let mut data = crate::nbt::Compound::new();
+        data.put_byte_array("world_set_external_padding", padding);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 1, y: 64, z: 1, id: "minecraft:chest".into(), data,
+        });
+        chunk
+    }
+
+    fn assert_reopened_world(root: &Path) {
+        let legacy = BlockWorld::with_storage(42, root);
+        let mut worlds = WorldSet::from_legacy_overworld(legacy);
+        assert!(worlds.native_region_root(DimensionKey::Overworld).is_err());
+        assert!(worlds.legacy_overworld_mut()
+            .try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        let overworld = worlds.legacy_overworld().chunk(0, 0)
+            .expect("legacy Overworld chunk was restored");
+        assert_eq!(overworld.sections[10].get(1, 4, 2), crate::worldgen::DEEPSLATE);
+
+        let (nether, external) = worlds.load_chunk_checked_with_source(DimensionKey::TheNether, 0, 0)
+            .unwrap().expect("Nether marker exists after reopen");
+        assert!(external, "large Nether chunk must reopen through its .mcc stub");
+        assert_eq!(nether.sections[6].get(1, 4, 2), crate::worldgen::SAND);
+        assert_eq!(nether.block_entities[0].data.get_byte_array("world_set_external_padding").unwrap().len(), 1_100_000);
+        assert!(worlds.load_chunk_checked(DimensionKey::Overworld, 0, 0).is_err(),
+            "Native key access must not fall back to the legacy region");
+    }
+
+    #[test]
+    fn production_world_set_keeps_legacy_overworld_and_nether_chunks_separate_across_cold_reopen() {
+        const CHILD_ENV: &str = "RE_MINECRAFT_WORLD_SET_CHILD_ROOT_20261202";
+        if let Some(path) = std::env::var_os(CHILD_ENV) {
+            let root = std::fs::canonicalize(path).expect("child world root exists");
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert!(root.starts_with(&temp));
+            assert!(root.file_name().and_then(|s| s.to_str()).unwrap().starts_with("re_minecraft_world_set_cold_"));
+            assert_reopened_world(&root);
+            assert!(root.join("playerdata/WorldSetPlayer.dat").is_file());
+            assert!(!root.join("dimensions/minecraft/the_nether/playerdata/WorldSetPlayer.dat").exists());
+            return;
+        }
+
+        let root = test_dir("cold");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut legacy = BlockWorld::with_storage(42, &root);
+        legacy.try_get_or_generate(0, 0).unwrap();
+        assert!(legacy.set_block((1, 100, 2), crate::worldgen::DEEPSLATE));
+        legacy.storage.as_mut().unwrap().save_player("WorldSetPlayer", &StoredPlayer::default()).unwrap();
+        let player_path = root.join("playerdata/WorldSetPlayer.dat");
+        let player_bytes = std::fs::read(&player_path).unwrap();
+
+        let mut worlds = WorldSet::from_legacy_overworld(legacy);
+        worlds.save_chunk(DimensionKey::TheNether, &external_nether_chunk()).unwrap();
+        worlds.save_world().unwrap();
+        let legacy_region = root.join("region/r.0.0.mca");
+        let nether_region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let nether_sidecar = root.join("dimensions/minecraft/the_nether/region/c.0.0.mcc");
+        assert!(legacy_region.is_file());
+        assert!(nether_region.is_file());
+        assert!(nether_sidecar.metadata().unwrap().len() > 0);
+        assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes);
+        assert!(!root.join("dimensions/minecraft/the_nether/level.dat").exists());
+        assert!(!root.join("dimensions/minecraft/the_nether/playerdata").exists());
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("production_world_set_keeps_legacy_overworld_and_nether_chunks_separate_across_cold_reopen")
+            .arg("--nocapture")
+            .env(CHILD_ENV, &root)
+            .output()
+            .expect("launch independent WorldSet cold-reopen process");
+        assert!(output.status.success(),
+            "WorldSet cold reopen failed; preserved {}\nstdout:\n{}\nstderr:\n{}",
+            root.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn missing_nether_mcc_fails_closed_without_changing_legacy_overworld() {
+        let root = test_dir("missing_mcc");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut legacy = BlockWorld::with_storage(42, &root);
+        legacy.try_get_or_generate(0, 0).unwrap();
+        assert!(legacy.set_block((1, 100, 2), crate::worldgen::DEEPSLATE));
+        let mut worlds = WorldSet::from_legacy_overworld(legacy);
+        worlds.save_chunk(DimensionKey::TheNether, &external_nether_chunk()).unwrap();
+        worlds.save_world().unwrap();
+
+        let legacy_region = root.join("region/r.0.0.mca");
+        let nether_region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let sidecar = root.join("dimensions/minecraft/the_nether/region/c.0.0.mcc");
+        let legacy_before = std::fs::read(&legacy_region).unwrap();
+        let nether_before = std::fs::read(&nether_region).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+
+        let legacy_reopen = BlockWorld::with_storage(42, &root);
+        let mut reopened = WorldSet::from_legacy_overworld(legacy_reopen);
+        assert!(reopened.load_chunk_checked(DimensionKey::TheNether, 0, 0).is_err(),
+            "missing Nether .mcc is an error, not an empty chunk");
+        assert_eq!(std::fs::read(&legacy_region).unwrap(), legacy_before);
+        assert_eq!(std::fs::read(&nether_region).unwrap(), nether_before);
+        assert!(reopened.legacy_overworld().chunk(0, 0).is_none(),
+            "failed Nether load must not publish data into the legacy world");
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_only_autosave_persists_and_cold_reopens_after_interval() {
+        let root = test_dir("autosave_cold");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = BlockWorld::with_storage(42, &root);
+        let mut worlds = WorldSet::from_legacy_overworld(legacy);
+        worlds.save_chunk(DimensionKey::TheNether, &nether_chunk(3, -2, crate::worldgen::SAND)).unwrap();
+
+        let baseline = std::time::Instant::now();
+        assert!(!worlds.maybe_autosave(baseline).unwrap(), "first dirty call seeds the interval");
+        assert!(!worlds.maybe_autosave(baseline + std::time::Duration::from_secs(299)).unwrap());
+        assert!(worlds.maybe_autosave(baseline + std::time::Duration::from_secs(300)).unwrap(),
+            "WorldSet autosave must flush Nether even when Overworld is clean");
+        assert!(!worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        drop(worlds);
+
+        let mut reopened = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let chunk = reopened.load_chunk_checked(DimensionKey::TheNether, 3, -2).unwrap()
+            .expect("autosaved Nether chunk survives reopen");
+        assert_eq!(chunk.sections[6].get(1, 4, 2), crate::worldgen::SAND);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_autosave_failure_is_reported_retained_rate_limited_and_retried() {
+        let root = test_dir("autosave_retry");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        worlds.save_chunk(DimensionKey::TheNether, &nether_chunk(0, 0, crate::worldgen::SAND)).unwrap();
+        let blocked_region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        std::fs::create_dir_all(&blocked_region).unwrap();
+
+        let baseline = std::time::Instant::now();
+        assert!(!worlds.maybe_autosave(baseline).unwrap());
+        let attempt = baseline + std::time::Duration::from_secs(300);
+        let error = worlds.maybe_autosave(attempt).expect_err("directory at region path must fail installation");
+        assert!(error.contains("Native Nether autosave failed"), "unexpected error: {error}");
+        assert!(worlds.nether_chunks.as_ref().unwrap().is_dirty(), "failed flush retains dirty region");
+        assert!(!worlds.maybe_autosave(attempt + std::time::Duration::from_secs(299)).unwrap(),
+            "failed save is rate limited");
+
+        std::fs::remove_dir(&blocked_region).unwrap();
+        assert!(worlds.maybe_autosave(attempt + std::time::Duration::from_secs(300)).unwrap(),
+            "pending Nether data retries after the bounded delay");
+        assert!(!worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        assert!(blocked_region.is_file());
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn replacing_legacy_world_refuses_to_drop_dirty_nether_regions() {
+        let root = test_dir("replace_dirty");
+        let replacement_root = test_dir("replace_target");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&replacement_root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        worlds.save_chunk(DimensionKey::TheNether, &nether_chunk(0, 0, crate::worldgen::SAND)).unwrap();
+        let error = worlds.replace_legacy_overworld(BlockWorld::with_storage(42, &replacement_root))
+            .expect_err("replacement must not discard dirty Nether state");
+        assert!(error.contains("pending"));
+        assert!(worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        worlds.save_world().expect("retained Nether work can still be saved");
+        assert!(root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").is_file());
+        remove_test_dir_safely(&root);
+        remove_test_dir_safely(&replacement_root);
+    }
+}
