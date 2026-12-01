@@ -22,6 +22,18 @@ use crate::entity_types::ENTITY_TYPES;
 pub fn arrow_entity_type_id() -> u32 {
     crate::entity_types::ENTITY_TYPES.id_of("arrow").unwrap_or(6) as u32
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrowKind {
+    #[default]
+    Normal,
+    Spectral,
+}
+
+pub fn projectile_entity_type_id(kind: ArrowKind) -> u32 {
+    let name = match kind { ArrowKind::Normal => "arrow", ArrowKind::Spectral => "spectral_arrow" };
+    crate::entity_types::ENTITY_TYPES.id_of(name).unwrap_or_else(|| match kind { ArrowKind::Normal => 6, ArrowKind::Spectral => 7 }) as u32
+}
 pub const ARROW_GRAVITY: f64 = 0.05;
 pub const ARROW_AIR_DRAG: f64 = 0.99;
 pub const ARROW_WATER_DRAG: f64 = 0.6;
@@ -64,6 +76,9 @@ pub struct Arrow {
     pub critical: bool,
     /// Native pickup policy; creative arrows must not enter survival inventories.
     pub pickup: ArrowPickup,
+    pub kind: ArrowKind,
+    /// One-count selected arrow stack restored by successful ground pickup.
+    pub pickup_stack: Option<crate::inventory::Stack>,
     pub in_ground: bool,
     pub in_ground_time: u32,
     /// 上一 tick 已广播给客户端的坐标（`ServerEntity` 的 lastSentPos）。
@@ -106,6 +121,7 @@ pub struct ArrowHit {
     pub pos: (f64, f64, f64),
     pub drops: Vec<(u32, u32)>,
     pub hurt_yaw: f32,
+    pub spectral: bool,
 }
 
 #[derive(Debug, Default)]
@@ -345,7 +361,8 @@ impl BlockWorld {
         origin: (f64, f64, f64),
         velocity: (f64, f64, f64),
     ) -> u32 {
-        self.spawn_arrow(owner, origin, velocity, false, ArrowPickup::Allowed)
+        self.spawn_arrow(owner, origin, velocity, false, ArrowPickup::Allowed, ArrowKind::Normal,
+            crate::items::item_registry().id_of("arrow").map(|id| crate::inventory::Stack::of(id as u32, 1)))
     }
 
     /// Bow-specific spawn API. Creative shots use Native's CREATIVE_ONLY pickup
@@ -359,11 +376,31 @@ impl BlockWorld {
         creative: bool,
     ) -> u32 {
         self.spawn_arrow(
+            owner, origin, velocity, critical,
+            if creative { ArrowPickup::CreativeOnly } else { ArrowPickup::Allowed },
+            ArrowKind::Normal,
+            crate::items::item_registry().id_of("arrow").map(|id| crate::inventory::Stack::of(id as u32, 1)),
+        )
+    }
+
+    pub fn shoot_bow_projectile(
+        &mut self,
+        owner: Option<u64>,
+        origin: (f64, f64, f64),
+        velocity: (f64, f64, f64),
+        critical: bool,
+        creative: bool,
+        kind: ArrowKind,
+        pickup_stack: crate::inventory::Stack,
+    ) -> u32 {
+        self.spawn_arrow(
             owner,
             origin,
             velocity,
             critical,
             if creative { ArrowPickup::CreativeOnly } else { ArrowPickup::Allowed },
+            kind,
+            Some(pickup_stack.with_count(1)),
         )
     }
 
@@ -374,6 +411,8 @@ impl BlockWorld {
         velocity: (f64, f64, f64),
         critical: bool,
         pickup: ArrowPickup,
+        kind: ArrowKind,
+        pickup_stack: Option<crate::inventory::Stack>,
     ) -> u32 {
         let id = self.take_entity_id();
         self.projectiles.insert(
@@ -390,6 +429,8 @@ impl BlockWorld {
                 left_owner: false,
                 critical,
                 pickup,
+                kind,
+                pickup_stack,
                 in_ground: false,
                 in_ground_time: 0,
                 last_sent: origin,
@@ -446,18 +487,15 @@ impl BlockWorld {
                     })
             });
         }
-        let Some(arrow_item) = crate::items::item_registry().id_of("arrow") else {
-            return false;
-        };
         if !self.players.iter().any(|(key, pos)| touching(key, pos)) {
             return false;
         }
+        let Some(pickup_stack) = arrow.pickup_stack.clone() else { return false };
         let id = self.take_entity_id();
-        let mut dropped = crate::inventory::DroppedItem::new(
+        let mut dropped = crate::inventory::DroppedItem::from_stack(
             id,
             arrow.pos(),
-            arrow_item as u32,
-            1,
+            pickup_stack,
         );
         // `AbstractArrow#playerTouch` adds directly to the inventory; the item
         // entity is only a transport for the existing inventory/packet path.
@@ -560,6 +598,7 @@ impl BlockWorld {
                                     pos: mob_hit.pos,
                                     drops: mob_hit.drops.clone(),
                                     hurt_yaw: mob_hit.outcome.hurt_yaw,
+                                    spectral: a.kind == ArrowKind::Spectral,
                                 });
                             }
                         }
@@ -590,6 +629,7 @@ impl BlockWorld {
                                     pos,
                                     source,
                                     outcome,
+                                    spectral: a.kind == ArrowKind::Spectral,
                                 });
                             }
                         }
@@ -717,6 +757,7 @@ pub struct PlayerArrowHit {
     pub pos: (f64, f64, f64),
     pub source: crate::damage::DamageSource,
     pub outcome: crate::damage::DamageOutcome,
+    pub spectral: bool,
 }
 
 /// `AbstractArrow#onHitBlock`：回缩 0.05、清零速度、插地。
@@ -852,6 +893,23 @@ mod tests {
     }
 
     #[test]
+    fn spectral_projectile_uses_registered_entity_type_and_item_kind() {
+        let mut world = air_world();
+        let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let id = world.shoot_bow_projectile(
+            Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0), false, false,
+            ArrowKind::Spectral, crate::inventory::Stack::of(spectral_item, 1),
+        );
+        let arrow = &world.projectiles[&id];
+        assert_eq!(arrow.kind, ArrowKind::Spectral);
+        assert_eq!(arrow.pickup_stack.as_ref().and_then(|stack| stack.item), Some(spectral_item));
+        assert_eq!(projectile_entity_type_id(arrow.kind),
+            crate::entity_types::ENTITY_TYPES.id_of("spectral_arrow").unwrap() as u32);
+        assert_ne!(projectile_entity_type_id(arrow.kind), arrow_entity_type_id());
+        assert_eq!(arrow.entity_flags_byte(), 0, "spectral arrows add no extra metadata");
+    }
+
+    #[test]
     fn creative_bow_arrow_is_never_picked_up_by_survival() {
         let mut w = air_world();
         w.players.insert(1, (0.0, 100.0, 0.0));
@@ -874,6 +932,30 @@ mod tests {
         assert!(w.dropped_items.is_empty(), "creative-only pickup never creates a survival-pickable item entity");
         assert!(w.inventories[&1].slot(0).is_empty(), "nearby survival player receives no arrow");
         assert!(w.inventories[&2].slot(0).is_empty(), "native CREATIVE_ONLY pickup adds no item to creative inventory");
+    }
+
+    #[test]
+    fn creative_spectral_arrow_is_never_picked_up_by_survival() {
+        let mut w = air_world();
+        w.players.insert(1, (0.0, 100.0, 0.0));
+        w.players.insert(2, (0.0, 100.0, 0.0));
+        w.vitals.insert(1, crate::vitals::Vitals::default());
+        w.vitals.insert(2, crate::vitals::Vitals::default());
+        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+        w.inventories.insert(2, crate::inventory::PlayerInventory::default());
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let id = w.shoot_bow_projectile(Some(3), (0.0, 100.0, 0.0), (0.0, 0.0, 0.0),
+            false, true, ArrowKind::Spectral, crate::inventory::Stack::of(spectral, 1));
+        w.tick_projectiles();
+        w.projectiles.get_mut(&id).unwrap().in_ground = true;
+        w.tick_projectiles();
+        assert!(w.projectiles.contains_key(&id));
+        assert!(w.dropped_items.is_empty());
+        w.set_player_game_mode(2, crate::vitals::GameMode::Creative);
+        assert!(w.tick_projectiles().removed.contains(&id));
+        assert!(w.dropped_items.is_empty());
+        assert!(w.inventories[&1].slot(0).is_empty());
+        assert!(w.inventories[&2].slot(0).is_empty());
     }
 
     #[test]
@@ -916,6 +998,26 @@ mod tests {
             stack.item == Some(arrow_item) && stack.count() == 1
         });
         assert!(collected, "arrow item reached the owner inventory");
+    }
+
+    #[test]
+    fn grounded_spectral_arrow_returns_a_spectral_item() {
+        let mut w = air_world();
+        w.players.insert(1, (0.0, 100.0, 0.0));
+        w.vitals.insert(1, crate::vitals::Vitals::default());
+        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let id = w.shoot_bow_projectile(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0),
+            false, false, ArrowKind::Spectral, crate::inventory::Stack::of(spectral, 1));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+        assert!(w.tick_projectiles().removed.contains(&id));
+        let drop = w.dropped_items.values().next().expect("spectral pickup item");
+        assert_eq!(drop.stack.item, Some(spectral));
     }
 
     #[test]
@@ -972,6 +1074,24 @@ mod tests {
         assert!(w.projectiles.contains_key(&arrow), "excluded player is not a collision stop");
         assert_eq!(w.vitals[&22].health, 20.0);
         assert!(w.take_damage_events(22).is_empty());
+    }
+
+    #[test]
+    fn pvp_filtered_spectral_target_receives_no_effect_candidate_and_arrow_continues() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        spawn_test_player(&mut w, 22, (0.0, 100.0, 4.0));
+        w.apply_game_rule("pvp", Some("false")).unwrap();
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = w.shoot_bow_projectile(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0),
+            false, false, ArrowKind::Spectral, crate::inventory::Stack::of(spectral, 1));
+        w.tick_projectiles();
+        let outcome = w.tick_projectiles();
+        assert!(outcome.player_hits.is_empty());
+        assert!(!outcome.removed.contains(&arrow));
+        assert!(w.projectiles.contains_key(&arrow));
+        assert!(w.player_active_effects.get(&22).is_none_or(|effects|
+            effects.get(crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32).is_none()));
     }
 
     #[test]

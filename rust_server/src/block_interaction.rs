@@ -2058,12 +2058,14 @@ impl BlockWorld {
         };
         let player = self.player_entity_ids.iter().find_map(|(key, id)| (*id == entity_id).then_some(*key));
         if let Some(key) = player { self.send_to(key, packet.0, packet.1.clone()); }
-        if let Some(origin) = player.and_then(|key| self.players.get(&key).copied())
-            .or_else(|| self.mobs.get(&entity_id).map(|mob| mob.pos()))
-        {
-            let range = self.mobs.get(&entity_id).and_then(|mob| crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize))
+        if let Some(origin) = player.and_then(|key| self.players.get(&key).copied()) {
+            self.broadcast_entity_except(packet.0, packet.1, origin, 512.0, player);
+        } else if let Some((origin, range)) = self.mobs.get(&entity_id).map(|mob| (
+            mob.pos(),
+            crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize)
                 .map(|entity_type| entity_type.client_tracking_range as f64 * 16.0)
-                .unwrap_or(512.0);
+                .unwrap_or(512.0),
+        )) {
             self.broadcast_entity(packet.0, packet.1, origin, range);
         }
         let empty = crate::mob_effects::ActiveEffects::default();
@@ -2071,11 +2073,47 @@ impl BlockWorld {
             .or_else(|| self.mob_active_effects.get(&entity_id)).unwrap_or(&empty);
         for (packet_id, payload) in self.effect_attribute_packets(entity_id, active, Some(&[effect_id])) {
             if let Some(key) = player { self.send_to(key, packet_id, payload.clone()); }
-            if let Some(origin) = player.and_then(|key| self.players.get(&key).copied())
-                .or_else(|| self.mobs.get(&entity_id).map(|mob| mob.pos()))
-            {
+            if let Some(origin) = player.and_then(|key| self.players.get(&key).copied()) {
+                self.broadcast_entity_except(packet_id, payload, origin, 512.0, player);
+            } else if let Some(origin) = self.mobs.get(&entity_id).map(|mob| mob.pos()) {
                 self.broadcast_entity(packet_id, payload, origin, 512.0);
             }
+        }
+    }
+
+    pub(crate) fn apply_spectral_arrow_glowing_to_player(&mut self, key: u64) {
+        let Some(&entity_id) = self.player_entity_ids.get(&key) else { return };
+        let Some(effect_id) = crate::mob_effects::MOB_EFFECTS.id_of("glowing") else { return };
+        let effect_id = effect_id as u32;
+        let changed = self.player_active_effects.entry(key).or_default().apply(
+            crate::mob_effects::ActiveEffect {
+                id: effect_id,
+                details: component_core::EffectDetails {
+                    amplifier: 0, duration: 200, ambient: false, particles: true, icon: true, hidden: None,
+                },
+            },
+        );
+        if changed {
+            let current = self.player_active_effects.get(&key).and_then(|effects| effects.get(effect_id)).cloned();
+            self.publish_effect_change(entity_id, effect_id, current.as_ref());
+        }
+    }
+
+    pub(crate) fn apply_spectral_arrow_glowing_to_mob(&mut self, entity_id: u32) {
+        if !self.mobs.contains_key(&entity_id) { return; }
+        let Some(effect_id) = crate::mob_effects::MOB_EFFECTS.id_of("glowing") else { return };
+        let effect_id = effect_id as u32;
+        let changed = self.mob_active_effects.entry(entity_id).or_default().apply(
+            crate::mob_effects::ActiveEffect {
+                id: effect_id,
+                details: component_core::EffectDetails {
+                    amplifier: 0, duration: 200, ambient: false, particles: true, icon: true, hidden: None,
+                },
+            },
+        );
+        if changed {
+            let current = self.mob_active_effects.get(&entity_id).and_then(|effects| effects.get(effect_id)).cloned();
+            self.publish_effect_change(entity_id, effect_id, current.as_ref());
         }
     }
 
@@ -4689,7 +4727,7 @@ impl BlockWorld {
         let is_bow = held.item == item_id_of("bow").map(|id| id as u32);
         if is_bow {
             let creative = self.player_has_infinite_materials(key);
-            if !creative && self.find_plain_arrow_slot(key).is_none() { return false; }
+            if !creative && self.find_arrow_ammo_slot(key).is_none() { return false; }
             self.use_item_remaining.insert(key, 72_000);
             self.use_item_snapshot.insert(key, ItemUseSnapshot { hand, inventory_slot: slot, stack: held });
             return true;
@@ -4764,8 +4802,7 @@ impl BlockWorld {
         self.use_item_remaining.remove(&key).is_some()
     }
 
-    /// Native BowItem.releaseUsing production path for ordinary arrows. Special
-    /// arrow types, enchantments, and custom projectile data remain unsupported.
+    /// Native BowItem.releaseUsing production path for normal and spectral arrows.
     pub fn release_using_item(&mut self, key: u64) -> bool {
         let Some(started) = self.use_item_snapshot.get(&key).cloned() else {
             self.use_item_remaining.remove(&key);
@@ -4786,7 +4823,7 @@ impl BlockWorld {
             crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=held_item_changed"));
             return false;
         }
-        let arrow_slot = self.find_plain_arrow_slot(key);
+        let arrow_slot = self.find_arrow_ammo_slot(key);
         let creative = self.player_has_infinite_materials(key);
         if arrow_slot.is_none() && !creative {
             crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=no_ammo creative=false"));
@@ -4799,6 +4836,27 @@ impl BlockWorld {
             crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=underpowered used_ticks={used_ticks} power={power:.4}"));
             return false;
         }
+
+        let (kind, pickup_stack) = if let Some((_, stack)) = &arrow_slot {
+            let Some(item_id) = stack.item else { return false };
+            let name = crate::items::item_registry().name_of(item_id as usize).unwrap_or("");
+            match name {
+                "arrow" => (crate::projectile::ArrowKind::Normal, stack.with_count(1)),
+                "spectral_arrow" => (crate::projectile::ArrowKind::Spectral, stack.with_count(1)),
+                // Native supports tipped arrows too, but this slice does not
+                // model their potion payload. Reject without consuming ammo.
+                "tipped_arrow" => {
+                    crate::block_interaction::bow_trace("release_rejected", || format!(
+                        "player_key={key} reason=unsupported_tipped_arrow"
+                    ));
+                    return false;
+                }
+                _ => return false,
+            }
+        } else {
+            let Some(arrow_item) = item_id_of("arrow") else { return false };
+            (crate::projectile::ArrowKind::Normal, crate::inventory::Stack::of(arrow_item as u32, 1))
+        };
 
         let Some(&(x, y, z)) = self.players.get(&key) else {
             crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=no_player_position used_ticks={used_ticks}"));
@@ -4824,11 +4882,13 @@ impl BlockWorld {
         self.item_rng = rng;
         let velocity = (direction.0 * speed, direction.1 * speed, direction.2 * speed);
         let origin = (x, y + PLAYER_EYE_HEIGHT - 0.1, z);
-        let arrow_id = self.shoot_bow_arrow(Some(key), origin, velocity, power == 1.0, creative);
+        let arrow_id = self.shoot_bow_projectile(
+            Some(key), origin, velocity, power == 1.0, creative, kind, pickup_stack,
+        );
         self.award_consumable_item_used(key, &current.1);
 
         if !creative {
-            if let Some(slot) = arrow_slot { self.join_inventory(key).remove_one(slot); }
+            if let Some((slot, _)) = arrow_slot { self.join_inventory(key).remove_one(slot); }
         }
         if !creative {
             let inv = self.join_inventory(key);
@@ -4842,7 +4902,7 @@ impl BlockWorld {
         crate::block_interaction::bow_trace(
             "arrow_created",
             || format!("player_key={key} arrow_id={arrow_id} used_ticks={used_ticks} power={power:.4} creative={creative} ammo_slot={} ammo_consumed={} bow_durability_applied={} origin=({x:.3},{:.3},{z:.3}) velocity=({:.5},{:.5},{:.5}) critical={} pickup={}",
-                arrow_slot.map_or_else(|| "none".to_string(), |slot| slot.to_string()),
+                arrow_slot.map_or_else(|| "none".to_string(), |(slot, _)| slot.to_string()),
                 !creative, !creative && current.1.is_damageable(),
                 origin.1, velocity.0, velocity.1, velocity.2, power == 1.0,
                 if creative { "creative_only" } else { "allowed" }),
@@ -4850,13 +4910,18 @@ impl BlockWorld {
         true
     }
 
-    fn find_plain_arrow_slot(&self, key: u64) -> Option<usize> {
-        let arrow = item_id_of("arrow")? as u32;
+    fn find_arrow_ammo_slot(&self, key: u64) -> Option<(usize, crate::inventory::Stack)> {
         let inv = self.inventories.get(&key)?;
         let selected = inv.selected();
         [crate::inventory::SLOT_OFFHAND, selected]
             .into_iter().chain(0..crate::inventory::MAIN_SLOT_COUNT)
-            .find(|&slot| inv.slot(slot).item == Some(arrow))
+            .find_map(|slot| {
+                let stack = inv.slot(slot);
+                let item = stack.item?;
+                let name = crate::items::item_registry().name_of(item as usize)?;
+                matches!(name, "arrow" | "tipped_arrow" | "spectral_arrow")
+                    .then_some((slot, stack))
+            })
     }
 
     pub fn use_item_remaining_ticks(&self, key: u64) -> Option<i32> {
@@ -20412,6 +20477,27 @@ mod bow_use_slice_tests {
     }
 
     #[test]
+    fn spectral_glowing_expires_and_sends_one_remove_to_target() {
+        let mut world = BlockWorld::new(42);
+        let key = 0x51EC;
+        world.set_player_pos(key, (0.0, 64.0, 0.0));
+        world.join_vitals(key);
+        world.join_player_entity(key);
+        let _ = world.take_broadcast(key);
+        let effect_id = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+
+        world.apply_spectral_arrow_glowing_to_player(key);
+        assert_eq!(world.player_active_effects[&key].get(effect_id).unwrap().details.duration, 200);
+        assert_eq!(world.take_broadcast(key).iter()
+            .filter(|(packet, _)| *packet == crate::game_packets_data::CB_UPDATE_MOB_EFFECT).count(), 1);
+
+        for _ in 0..200 { world.tick_all_active_effects(); }
+        assert!(world.player_active_effects.get(&key).and_then(|effects| effects.get(effect_id)).is_none());
+        assert_eq!(world.take_broadcast(key).iter()
+            .filter(|(packet, _)| *packet == crate::game_packets_data::CB_REMOVE_MOB_EFFECT).count(), 1);
+    }
+
+    #[test]
     fn full_draw_release_produces_critical_arrow_and_consumes_real_inventory() {
         let (mut world, key, bow, arrow) = make_player();
         world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 2));
@@ -20434,6 +20520,64 @@ mod bow_use_slice_tests {
         assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
         assert_eq!(world.inventories[&key].slot(0).damage(), 1);
         assert!(!world.use_item_snapshot.contains_key(&key));
+    }
+
+    #[test]
+    fn spectral_arrow_is_selected_fired_consumed_and_keeps_its_pickup_kind() {
+        let (mut world, key, bow, _) = make_player();
+        let spectral = item_id_of("spectral_arrow").unwrap() as u32;
+        let normal = item_id_of("arrow").unwrap() as u32;
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(normal, 2));
+        world.join_inventory(key).set_slot(crate::inventory::SLOT_OFFHAND,
+            crate::inventory::Stack::of(spectral, 2));
+        assert!(world.start_using_item(key, 0));
+        for _ in 0..20 { world.tick_using_item(key); }
+        assert!(world.release_using_item(key));
+
+        let arrow = world.projectiles.values().next().expect("spectral projectile");
+        assert_eq!(arrow.kind, crate::projectile::ArrowKind::Spectral);
+        assert_eq!(arrow.pickup_stack, Some(crate::inventory::Stack::of(spectral, 1)));
+        assert_eq!(arrow.pickup, crate::projectile::ArrowPickup::Allowed);
+        assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
+        assert_eq!(world.inventories[&key].slot(3).count, 2, "offhand has Native precedence");
+        assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
+        assert_eq!(world.inventories[&key].slot(0).damage(), 1);
+    }
+
+    #[test]
+    fn tipped_arrow_precedence_rejects_lossy_shot_without_consuming_items() {
+        let (mut world, key, bow, _) = make_player();
+        let tipped = item_id_of("tipped_arrow").unwrap() as u32;
+        let normal = item_id_of("arrow").unwrap() as u32;
+        world.join_inventory(key).set_slot(crate::inventory::SLOT_OFFHAND,
+            crate::inventory::Stack::of(tipped, 1));
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(normal, 1));
+        assert!(world.start_using_item(key, 0));
+        for _ in 0..20 { world.tick_using_item(key); }
+        assert!(!world.release_using_item(key));
+        assert!(world.projectiles.is_empty());
+        assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
+        assert_eq!(world.inventories[&key].slot(3).count, 1);
+        assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
+        assert_eq!(world.inventories[&key].slot(0).damage(), 0);
+    }
+
+    #[test]
+    fn creative_spectral_shot_preserves_source_and_uses_creative_only_policy() {
+        let (mut world, key, bow, _) = make_player();
+        let spectral = item_id_of("spectral_arrow").unwrap() as u32;
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Creative);
+        world.join_inventory(key).set_slot(4, crate::inventory::Stack::of(spectral, 2));
+        assert!(world.start_using_item(key, 0));
+        for _ in 0..20 { world.tick_using_item(key); }
+        assert!(world.release_using_item(key));
+        let arrow = world.projectiles.values().next().unwrap();
+        assert_eq!(arrow.kind, crate::projectile::ArrowKind::Spectral);
+        assert_eq!(arrow.pickup_stack, Some(crate::inventory::Stack::of(spectral, 1)));
+        assert_eq!(arrow.pickup, crate::projectile::ArrowPickup::CreativeOnly);
+        assert_eq!(world.inventories[&key].slot(4).count, 2);
+        assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
+        assert_eq!(world.inventories[&key].slot(0).damage(), 0);
     }
 
     #[test]

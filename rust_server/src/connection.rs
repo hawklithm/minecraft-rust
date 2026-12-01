@@ -5002,7 +5002,7 @@ fn queue_entity_tracking(
         AddEntityPacket {
             id: a.id,
             uuid: arrow_uuid(a.id),
-            entity_type_id: crate::projectile::arrow_entity_type_id(),
+            entity_type_id: crate::projectile::projectile_entity_type_id(a.kind),
             x: a.x,
             y: a.y,
             z: a.z,
@@ -5026,7 +5026,7 @@ fn queue_entity_tracking(
         tracked.push(TrackedAdd {
             id: a.id,
             origin: a.pos(),
-            range: entity_range(crate::projectile::arrow_entity_type_id()),
+            range: entity_range(crate::projectile::projectile_entity_type_id(a.kind)),
             add: buf,
             pairing_packets,
         });
@@ -5439,7 +5439,7 @@ fn queue_projectile_outcome(
         crate::entity_packets::AddEntityPacket {
             id: a.id,
             uuid: arrow_uuid(a.id),
-            entity_type_id: crate::projectile::arrow_entity_type_id(),
+            entity_type_id: crate::projectile::projectile_entity_type_id(a.kind),
             x: a.x,
             y: a.y,
             z: a.z,
@@ -5454,7 +5454,7 @@ fn queue_projectile_outcome(
             CB_ADD_ENTITY,
             buf,
             (a.x, a.y, a.z),
-            entity_range(crate::projectile::arrow_entity_type_id()),
+            entity_range(crate::projectile::projectile_entity_type_id(a.kind)),
         );
         crate::block_interaction::bow_trace(
             "arrow_add_queued",
@@ -5469,7 +5469,7 @@ fn queue_projectile_outcome(
                 CB_SET_ENTITY_DATA,
                 metadata,
                 (a.x, a.y, a.z),
-                entity_range(crate::projectile::arrow_entity_type_id()),
+                entity_range(crate::projectile::projectile_entity_type_id(a.kind)),
             );
         }
     }
@@ -5485,7 +5485,7 @@ fn queue_projectile_outcome(
                 CB_MOVE_ENTITY_POS,
                 payload,
                 arrow.pos(),
-                entity_range(crate::projectile::arrow_entity_type_id()),
+                entity_range(crate::projectile::projectile_entity_type_id(arrow.kind)),
             ),
             None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
         }
@@ -5520,6 +5520,9 @@ fn queue_projectile_outcome(
             p::write_varint(&mut buf, 1);
             p::write_varint(&mut buf, hit.victim);
             world.broadcast(CB_REMOVE_ENTITIES, buf);
+        }
+        if hit.spectral && !hit.died {
+            world.apply_spectral_arrow_glowing_to_mob(hit.victim);
         }
     }
     for hit in &outcome.player_hits {
@@ -5557,6 +5560,9 @@ fn queue_projectile_outcome(
             );
             world.broadcast_entity(CB_ENTITY_EVENT, payload, hit.pos, 160.0);
         }
+        if hit.spectral {
+            world.apply_spectral_arrow_glowing_to_player(hit.victim_key);
+        }
     }
     if !outcome.removed.is_empty() {
         for id in &outcome.removed {
@@ -5580,6 +5586,21 @@ fn queue_projectile_outcome(
 #[cfg(test)]
 mod player_projectile_packet_tests {
     use super::*;
+
+    fn spectral_world() -> (crate::block_interaction::BlockWorld, u32) {
+        let mut world = crate::block_interaction::BlockWorld::new(91);
+        world.get_or_generate(0, 0);
+        let shooter = 11;
+        let target = 22;
+        world.players.insert(shooter, (0.0, 100.0, 0.0));
+        world.players.insert(target, (0.0, 100.0, 4.0));
+        world.join_vitals(shooter);
+        world.join_vitals(target);
+        world.join_player_entity(shooter);
+        let target_id = world.join_player_entity(target);
+        world.set_player_tracked_chunks(22, &[(0, 0)].into_iter().collect());
+        (world, target_id)
+    }
 
     #[test]
     fn player_arrow_hit_queues_one_world_combat_packet_set_and_arrow_removal() {
@@ -5608,6 +5629,94 @@ mod player_projectile_packet_tests {
         let pending = world.take_damage_events(22);
         assert_eq!(pending.len(), 1);
         assert!(pending[0].combat_packets_broadcast);
+    }
+
+    #[test]
+    fn spectral_player_hit_uses_spectral_entity_and_publishes_glowing_once() {
+        let (mut world, _target_entity) = spectral_world();
+        world.players.insert(33, (12.0, 100.0, 0.0));
+        world.join_vitals(33);
+        world.join_player_entity(33);
+        world.set_player_tracked_chunks(33, &[(0, 0)].into_iter().collect());
+        let _ = world.take_broadcast(22);
+        let _ = world.take_broadcast(33);
+        let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = world.shoot_bow_projectile(
+            Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0), false, false,
+            crate::projectile::ArrowKind::Spectral, crate::inventory::Stack::of(spectral_item, 1),
+        );
+        let spawn = world.tick_projectiles();
+        queue_projectile_outcome(&mut world, &spawn);
+        let spawn_packet = world.broadcast_log.iter().find(|entry| entry.packet_id == CB_ADD_ENTITY)
+            .expect("spectral add-entity packet");
+        let mut offset = 0;
+        assert_eq!(p::read_varint(&spawn_packet.payload, &mut offset), arrow);
+        offset += 16; // UUID
+        assert_eq!(p::read_varint(&spawn_packet.payload, &mut offset),
+            crate::projectile::projectile_entity_type_id(crate::projectile::ArrowKind::Spectral));
+
+        let outcome = world.tick_projectiles();
+        assert_eq!(outcome.player_hits.len(), 1);
+        assert!(outcome.player_hits[0].spectral);
+        assert!(outcome.removed.contains(&arrow), "accepted entity hit removes the projectile in the physics outcome");
+        queue_projectile_outcome(&mut world, &outcome);
+        let glowing = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+        let effect = world.player_active_effects[&22].get(glowing).expect("glowing applied");
+        assert_eq!(effect.details.amplifier, 0);
+        assert_eq!(effect.details.duration, 200);
+        assert!(!effect.details.ambient && effect.details.particles && effect.details.icon);
+        assert_eq!(effect.details.ambient as u8 | ((effect.details.particles as u8) << 1)
+            | ((effect.details.icon as u8) << 2), 6);
+        let target_packets = world.take_broadcast(22);
+        let target_updates = target_packets.iter()
+            .filter(|(id, _)| *id == CB_UPDATE_MOB_EFFECT).count();
+        assert_eq!(target_updates, 1, "direct target delivery must not duplicate shared broadcast");
+        let observer_packets = world.take_broadcast(33);
+        let observer_updates = observer_packets.iter()
+            .filter(|(id, _)| *id == CB_UPDATE_MOB_EFFECT).count();
+        assert_eq!(observer_updates, 1, "tracking observer receives the same effect once");
+        let removes_arrow = |payload: &[u8]| {
+            let mut offset = 0;
+            let count = p::read_varint(payload, &mut offset);
+            count == 1 && p::read_varint(payload, &mut offset) == arrow
+        };
+        assert!(target_packets.iter().any(|(id, payload)|
+            *id == CB_REMOVE_ENTITIES && removes_arrow(payload)),
+            "target receives removal for the same projectile");
+        assert!(observer_packets.iter().any(|(id, payload)|
+            *id == CB_REMOVE_ENTITIES && removes_arrow(payload)),
+            "tracking observer receives removal for the same projectile");
+    }
+
+    #[test]
+    fn spectral_mob_hit_applies_glowing_and_queues_one_update() {
+        let mut world = crate::block_interaction::BlockWorld::new(92);
+        world.get_or_generate(0, 0);
+        let mob_id = world.take_entity_id();
+        let type_id = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(type_id).unwrap().category;
+        world.mobs.insert(mob_id, crate::mob_spawn::Mob {
+            id: mob_id, entity_type: type_id as u32, category,
+            x: 2.0, y: 100.0, z: 0.0, age: 0,
+        });
+        let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = world.shoot_bow_projectile(
+            None, (0.0, 101.0, 0.0), (3.0, 0.0, 0.0), false, false,
+            crate::projectile::ArrowKind::Spectral, crate::inventory::Stack::of(spectral_item, 1),
+        );
+        let spawn = world.tick_projectiles();
+        queue_projectile_outcome(&mut world, &spawn);
+        let outcome = world.tick_projectiles();
+        assert_eq!(outcome.hits.len(), 1);
+        assert!(outcome.hits[0].spectral && !outcome.hits[0].died);
+        queue_projectile_outcome(&mut world, &outcome);
+        let glowing = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+        assert_eq!(world.mob_active_effects[&mob_id].get(glowing).unwrap().details.duration, 200);
+        assert!(outcome.removed.contains(&arrow));
+        assert_eq!(world.broadcast_log.iter().filter(|entry|
+            entry.packet_id == CB_UPDATE_MOB_EFFECT
+                && entry.payload == crate::game_packets_extra::encode_update_mob_effect(mob_id, glowing, 0, 200, 6)
+        ).count(), 1);
     }
 }
 
