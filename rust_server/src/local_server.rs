@@ -186,11 +186,12 @@ impl LocalServerHandle {
             crate::registry_snapshot::RegistrySnapshot::embedded_26_3()
                 .map_err(LocalServerError::Initialization)?,
         );
-        let state = ServerState::try_new_with_world_and_registry(
+        let state = ServerState::try_new_with_world_and_registry_locked(
             properties,
             world_dir.join("server.properties"),
             world_dir.clone(),
             registry,
+            world_lock,
         ).map_err(LocalServerError::Initialization)?;
 
         {
@@ -211,7 +212,7 @@ impl LocalServerHandle {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let address = listener.local_addr()?;
         let (shutdown, receiver) = watch::channel(false);
-        let task = tokio::spawn(run_local_server(listener, state, receiver, world_lock));
+        let task = tokio::spawn(run_local_server(listener, state, receiver));
         Ok(Self { address, shutdown: Some(shutdown), task: Some(task) })
     }
 
@@ -234,7 +235,7 @@ impl Drop for LocalServerHandle {
     fn drop(&mut self) { self.request_shutdown(); }
 }
 
-fn canonical_world_path(path: &Path) -> Result<PathBuf, LocalServerError> {
+pub(crate) fn canonical_world_path(path: &Path) -> Result<PathBuf, LocalServerError> {
     if !path.is_absolute() {
         return Err(LocalServerError::InvalidConfig("world_dir must be absolute".into()));
     }
@@ -246,16 +247,20 @@ fn canonical_world_path(path: &Path) -> Result<PathBuf, LocalServerError> {
     if candidate.exists() { Ok(std::fs::canonicalize(candidate)?) } else { Ok(candidate) }
 }
 
-fn acquire_world_lock(world_dir: &Path) -> Result<File, LocalServerError> {
-    let parent = world_dir.parent().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a parent".into()))?;
-    let name = world_dir.file_name().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a final component".into()))?;
-    let lock_path = parent.join(format!(".{}.rust-local-server.lock", name.to_string_lossy()));
+pub(crate) fn acquire_world_lock(world_dir: &Path) -> Result<File, LocalServerError> {
+    let lock_path = world_lock_path(world_dir)?;
     let lock = OpenOptions::new().read(true).write(true).create(true).open(&lock_path)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(LocalServerError::WorldAlreadyRunning(world_dir.to_path_buf())),
         Err(std::fs::TryLockError::Error(error)) => Err(LocalServerError::Io(error)),
     }
+}
+
+fn world_lock_path(world_dir: &Path) -> Result<PathBuf, LocalServerError> {
+    let parent = world_dir.parent().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a parent".into()))?;
+    let name = world_dir.file_name().ok_or_else(|| LocalServerError::InvalidConfig("world_dir needs a final component".into()))?;
+    Ok(parent.join(format!(".{}.rust-local-server.lock", name.to_string_lossy())))
 }
 
 #[cfg(test)]
@@ -274,6 +279,15 @@ mod tests {
         ))
     }
 
+    fn remove_temp_world_safely(path: &Path) {
+        let resolved = std::fs::canonicalize(path).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp), "test cleanup escaped temp: {}", resolved.display());
+        assert!(resolved.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+            .starts_with("re_minecraft_local_server_"));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
     fn config(world_dir: PathBuf) -> LocalWorldConfig {
         LocalWorldConfig::new(
             world_dir, "Requested Name".into(), "8675309".into(),
@@ -290,9 +304,116 @@ mod tests {
         drop(first);
         let second = acquire_world_lock(&world).unwrap();
         drop(second);
-        let _ = std::fs::remove_file(world.parent().unwrap().join(format!(
-            ".{}.rust-local-server.lock", world.file_name().unwrap().to_string_lossy(),
-        )));
+        let _ = std::fs::remove_file(world_lock_path(&world).unwrap());
+    }
+
+    const WORLD_LOCK_CHILD_WORLD: &str = "RE_MINECRAFT_WORLD_LOCK_CHILD_WORLD_20261202";
+    const WORLD_LOCK_CHILD_ACTION: &str = "RE_MINECRAFT_WORLD_LOCK_CHILD_ACTION_20261202";
+    const WORLD_LOCK_CHILD_READY: &str = "RE_MINECRAFT_WORLD_LOCK_CHILD_READY_20261202";
+
+    #[test]
+    fn world_lock_subprocess_helper() {
+        let Some(raw_world) = std::env::var_os(WORLD_LOCK_CHILD_WORLD) else { return };
+        let raw_world = PathBuf::from(raw_world);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let world = canonical_world_path(&raw_world).expect("child world path must canonicalize");
+        assert!(world.starts_with(&temp), "subprocess fixture must stay in temp: {}", world.display());
+        assert!(world.file_name().and_then(|name| name.to_str()).unwrap_or_default().starts_with("world_lock_"));
+        let action = std::env::var(WORLD_LOCK_CHILD_ACTION).expect("child action");
+        match action.as_str() {
+            "hold" => {
+                let _lock = acquire_world_lock(&world).expect("child acquires world lock");
+                std::fs::write(std::env::var_os(WORLD_LOCK_CHILD_READY).unwrap(), b"locked").unwrap();
+                loop { std::thread::sleep(Duration::from_secs(30)); }
+            }
+            "contend" => assert!(
+                matches!(acquire_world_lock(&world), Err(LocalServerError::WorldAlreadyRunning(_))),
+                "child must observe the existing OS lock"
+            ),
+            _ => panic!("unknown world lock subprocess action"),
+        }
+    }
+
+    fn start_world_lock_child(world: &Path, action: &str, ready: Option<&Path>) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("world_lock_subprocess_helper")
+            .arg("--nocapture")
+            .env(WORLD_LOCK_CHILD_WORLD, world)
+            .env(WORLD_LOCK_CHILD_ACTION, action);
+        if let Some(ready) = ready {
+            command.env(WORLD_LOCK_CHILD_READY, ready);
+        }
+        command.spawn().expect("launch world lock subprocess")
+    }
+
+    struct LockHolderChild(Option<std::process::Child>);
+
+    impl LockHolderChild {
+        fn new(child: std::process::Child) -> Self { Self(Some(child)) }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.0.as_mut().expect("child is still owned").try_wait()
+        }
+
+        fn terminate(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for LockHolderChild {
+        fn drop(&mut self) { self.terminate(); }
+    }
+
+    #[test]
+    fn world_lock_is_shared_across_processes_and_canonical_path_aliases() {
+        let root = temp_world("world_lock_process");
+        let world = root.join("world_lock_save");
+        let alias_parent = root.join("alias_parent");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::create_dir_all(&alias_parent).unwrap();
+        let world = std::fs::canonicalize(world).unwrap();
+        let alias = alias_parent.join("..").join("world_lock_save");
+        let ready = root.join("holder.ready");
+
+        let mut holder = LockHolderChild::new(start_world_lock_child(&world, "hold", Some(&ready)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            if let Some(status) = holder.try_wait().unwrap() {
+                panic!("lock holder exited before acquiring lock: {status}");
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for child lock acquisition");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let contender = start_world_lock_child(&alias, "contend", None).wait_with_output().unwrap();
+        assert!(contender.status.success(), "canonical alias did not contend on the same lock\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&contender.stdout), String::from_utf8_lossy(&contender.stderr));
+        holder.terminate();
+
+        let reacquired = acquire_world_lock(&world).expect("OS releases lock after abnormal process exit");
+        drop(reacquired);
+        let _ = std::fs::remove_file(world_lock_path(&world).unwrap());
+        remove_temp_world_safely(&root);
+    }
+
+    #[tokio::test]
+    async fn startup_failure_releases_world_lock() {
+        let world = temp_world("world_lock_startup_failure");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"invalid level data").unwrap();
+        let result = LocalServerHandle::start(config(world.clone())).await;
+        assert!(result.is_err(), "corrupt world must fail startup while holding the lock");
+        let error = result.err().unwrap();
+        assert!(error.to_string().contains("world"));
+        let canonical = canonical_world_path(&world).unwrap();
+        let reacquired = acquire_world_lock(&canonical).expect("startup error must drop its local guard");
+        drop(reacquired);
+        let _ = std::fs::remove_file(world_lock_path(&canonical).unwrap());
+        remove_temp_world_safely(&world);
     }
 
     #[tokio::test]
@@ -486,7 +607,6 @@ async fn run_local_server(
     listener: TcpListener,
     state: Arc<ServerState>,
     mut shutdown: watch::Receiver<bool>,
-    _world_lock: File,
 ) -> Result<(), LocalServerError> {
     let mut connections = JoinSet::new();
     let mut task_errors = Vec::new();

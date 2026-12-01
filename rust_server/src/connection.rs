@@ -10928,6 +10928,7 @@ mod r07_chunk_generation_tests {
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0, world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            _world_lock: None,
         })
     }
 

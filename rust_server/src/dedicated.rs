@@ -177,15 +177,19 @@ pub async fn run_dedicated() {
         explicit_world_path,
         std::env::var_os("MC_WORLD_DIR").map(std::path::PathBuf::from),
     );
-    if let Err(error) = std::fs::create_dir_all(&world_dir) {
-        eprintln!("Failed to create world directory {}: {error}", world_dir.display());
-        return;
-    }
+    let (world_dir, world_lock) = match acquire_dedicated_world_lock(&world_dir) {
+        Ok(locked) => locked,
+        Err(error) => {
+            eprintln!("Failed to lock world {}: {error}", world_dir.display());
+            return;
+        }
+    };
     println!("Preparing level \"{}\"", level);
-    let state = match ServerState::try_new_with_properties_path_at_world(
+    let state = match ServerState::try_new_with_properties_path_at_world_locked(
         props,
         props_path.to_path_buf(),
         world_dir,
+        world_lock,
     ) {
         Ok(state) => state,
         Err(error) => {
@@ -272,6 +276,18 @@ pub async fn run_dedicated() {
     run_console_loop(state).await;
 }
 
+fn acquire_dedicated_world_lock(
+    requested: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    std::fs::create_dir_all(requested)
+        .map_err(|error| format!("create {}: {error}", requested.display()))?;
+    let canonical = std::fs::canonicalize(requested)
+        .map_err(|error| format!("canonicalize {}: {error}", requested.display()))?;
+    let lock = crate::local_server::acquire_world_lock(&canonical)
+        .map_err(|error| error.to_string())?;
+    Ok((canonical, lock))
+}
+
 fn generate_secret() -> String {
     use rand::RngCore;
     let mut b = [0u8; 32];
@@ -343,6 +359,9 @@ mod bind_address_tests {
     use super::resolve_server_bind_addr;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    const LOCK_CHILD_WORLD: &str = "RE_MINECRAFT_DEDICATED_LOCK_CHILD_WORLD_20261202";
+    const LOCK_CHILD_ACTION: &str = "RE_MINECRAFT_DEDICATED_LOCK_CHILD_ACTION_20261202";
+
     #[test]
     fn empty_server_ip_keeps_the_wildcard_default() {
         assert_eq!(
@@ -371,6 +390,113 @@ mod bind_address_tests {
             super::resolve_dedicated_world_dir(root, "save-a", false, probe),
             std::path::PathBuf::from("probe-world"),
         );
+    }
+
+    #[test]
+    fn dedicated_world_lock_subprocess_helper() {
+        let Some(world) = std::env::var_os(LOCK_CHILD_WORLD) else { return };
+        let world = std::path::PathBuf::from(world);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        match std::env::var(LOCK_CHILD_ACTION).as_deref() {
+            Ok("contend") => {
+                let canonical = std::fs::canonicalize(&world).unwrap();
+                assert!(canonical.starts_with(&temp));
+                assert!(canonical.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+                    .starts_with("world_lock_"));
+                assert!(super::acquire_dedicated_world_lock(&world)
+                    .unwrap_err().contains("already open"),
+                    "a second dedicated process must be refused before world construction");
+            }
+            Ok("public_constructor") => {
+                let canonical = std::fs::canonicalize(&world).unwrap();
+                assert!(canonical.starts_with(&temp));
+                let result = crate::server::ServerState::try_new_with_properties_path_at_world(
+                    std::collections::BTreeMap::new(),
+                    canonical.join("server.properties"),
+                    canonical,
+                );
+                let error = match result { Err(error) => error, Ok(_) => panic!("public constructor bypassed dedicated startup lock") };
+                assert!(error.contains("already open"), "unexpected refusal: {error}");
+            }
+            _ => panic!("unknown dedicated world lock child action"),
+        }
+    }
+
+    #[test]
+    fn dedicated_startup_lock_refuses_second_process_through_path_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_dedicated_lock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let world = root.join("world_lock_save");
+        let alias_parent = root.join("alias_parent");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::create_dir_all(&alias_parent).unwrap();
+        let alias = alias_parent.join("..").join("world_lock_save");
+        let (canonical, lock) = super::acquire_dedicated_world_lock(&world)
+            .expect("first dedicated startup owns the lock");
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("dedicated_world_lock_subprocess_helper")
+            .arg("--nocapture")
+            .env(LOCK_CHILD_WORLD, &alias)
+            .env(LOCK_CHILD_ACTION, "contend")
+            .output().expect("launch a second dedicated startup process");
+        assert!(child.status.success(), "second dedicated startup did not refuse the alias\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        let public_child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("dedicated_world_lock_subprocess_helper")
+            .arg("--nocapture")
+            .env(LOCK_CHILD_WORLD, &alias)
+            .env(LOCK_CHILD_ACTION, "public_constructor")
+            .output().expect("launch a process through the public ServerState constructor");
+        assert!(public_child.status.success(), "public constructor bypassed dedicated lock\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&public_child.stdout), String::from_utf8_lossy(&public_child.stderr));
+        drop(lock);
+
+        let (_, lock) = super::acquire_dedicated_world_lock(&canonical)
+            .expect("first lock release allows a later dedicated startup");
+        drop(lock);
+        let name = canonical.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(canonical.parent().unwrap()
+            .join(format!(".{name}.rust-local-server.lock")));
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        assert!(resolved.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+            .starts_with("re_minecraft_dedicated_lock_"));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn dedicated_world_load_failure_releases_transferred_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_dedicated_lock_failure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("level.dat"), b"invalid level data").unwrap();
+        let (canonical, lock) = super::acquire_dedicated_world_lock(&root).unwrap();
+        let result = crate::server::ServerState::try_new_with_properties_path_at_world_locked(
+            std::collections::BTreeMap::new(), canonical.join("server.properties"),
+            canonical.clone(), lock,
+        );
+        assert!(result.is_err(), "corrupt Native level must abort dedicated state construction");
+        let (_, lock) = super::acquire_dedicated_world_lock(&canonical)
+            .expect("failed state construction drops the transferred startup lock");
+        drop(lock);
+
+        let name = canonical.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(canonical.parent().unwrap()
+            .join(format!(".{name}.rust-local-server.lock")));
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        assert!(resolved.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+            .starts_with("re_minecraft_dedicated_lock_failure_"));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 }
 

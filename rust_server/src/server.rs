@@ -23,6 +23,23 @@ pub const PROTOCOL_VERSION: i32 = 777;
 pub const WORLD_VERSION: u32 = 5023;
 pub const OUTDATED_CLIENT_THRESHOLD: i32 = 754; // below this -> "outdated_client"
 
+fn acquire_persistent_world_lock(
+    requested: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("resolve world path: {error}"))?
+            .join(requested)
+    };
+    let canonical = crate::local_server::canonical_world_path(&absolute)
+        .map_err(|error| error.to_string())?;
+    let lock = crate::local_server::acquire_world_lock(&canonical)
+        .map_err(|error| error.to_string())?;
+    Ok((canonical, lock))
+}
+
 #[derive(Clone)]
 pub struct GameProfile {
     pub uuid: [u8; 16],
@@ -56,6 +73,9 @@ pub struct ServerState {
     /// accessed only through explicit dimension-keyed methods.
     pub world: Mutex<crate::world_set::WorldSet>,
     pub registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>,String>,
+    /// Keeps the canonical world directory's OS lock alive for every task that
+    /// retains this shared server state.
+    pub(crate) _world_lock: Option<Arc<std::fs::File>>,
 }
 
 impl ServerState {
@@ -67,13 +87,10 @@ impl ServerState {
         properties: BTreeMap<String, String>,
         properties_path: std::path::PathBuf,
     ) -> Arc<Self> {
-        Self::build_with_world_directory(
+        Self::try_new_with_properties_path_at_world(
             properties,
             properties_path,
             world_directory(),
-            crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new),
-            false,
-            true,
         ).expect("dedicated server state initialization")
     }
 
@@ -95,6 +112,7 @@ impl ServerState {
         properties_path: std::path::PathBuf,
         world_dir: std::path::PathBuf,
     ) -> Result<Arc<Self>, String> {
+        let (world_dir, world_lock) = acquire_persistent_world_lock(&world_dir)?;
         Self::build_with_world_directory(
             properties,
             properties_path,
@@ -102,6 +120,27 @@ impl ServerState {
             crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new),
             false,
             true,
+            Some(world_lock),
+        )
+    }
+
+    /// Dedicated entry point for callers that already hold the shared world
+    /// lock before reading world metadata. The supplied handle is transferred
+    /// into the returned state without opening or locking the path again.
+    pub(crate) fn try_new_with_properties_path_at_world_locked(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+        world_lock: std::fs::File,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_with_world_directory(
+            properties,
+            properties_path,
+            world_dir,
+            crate::registry_snapshot::RegistrySnapshot::from_env().map(Arc::new),
+            false,
+            true,
+            Some(world_lock),
         )
     }
 
@@ -113,6 +152,19 @@ impl ServerState {
         world_dir: std::path::PathBuf,
         registry_snapshot: Arc<crate::registry_snapshot::RegistrySnapshot>,
     ) -> Result<Arc<Self>, String> {
+        let (world_dir, world_lock) = acquire_persistent_world_lock(&world_dir)?;
+        Self::try_new_with_world_and_registry_locked(
+            properties, properties_path, world_dir, registry_snapshot, world_lock,
+        )
+    }
+
+    pub(crate) fn try_new_with_world_and_registry_locked(
+        properties: BTreeMap<String, String>,
+        properties_path: std::path::PathBuf,
+        world_dir: std::path::PathBuf,
+        registry_snapshot: Arc<crate::registry_snapshot::RegistrySnapshot>,
+        world_lock: std::fs::File,
+    ) -> Result<Arc<Self>, String> {
         Self::build_with_world_directory(
             properties,
             properties_path,
@@ -120,6 +172,7 @@ impl ServerState {
             Ok(registry_snapshot),
             true,
             false,
+            Some(world_lock),
         )
     }
 
@@ -130,6 +183,9 @@ impl ServerState {
         registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>, String>,
         strict_storage: bool,
         apply_property_settings: bool,
+        // Production callers pass a lock acquired before this routine reads
+        // world files; None is reserved for private isolated test fixtures.
+        world_lock: Option<std::fs::File>,
     ) -> Result<Arc<Self>, String> {
         let saved_level = crate::storage::WorldStorage::read_level_checked(&world_dir)?;
         if let Some(level) = saved_level {
@@ -227,6 +283,7 @@ impl ServerState {
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: heartbeat,
             world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            _world_lock: world_lock.map(Arc::new),
         }))
     }
 
@@ -634,7 +691,77 @@ mod tests {
             Err("test registry snapshot unavailable".into()),
             false,
             false,
+            None,
         ).expect("construct production ServerState against the test world root")
+    }
+
+    #[test]
+    fn public_persistent_constructor_acquires_and_retains_world_lock() {
+        let root = worldset_test_dir("public_lock_constructor");
+        std::fs::create_dir_all(&root).unwrap();
+        let held = crate::local_server::acquire_world_lock(&root).unwrap();
+        let refused = ServerState::try_new_with_properties_path_at_world(
+            BTreeMap::new(), root.join("server.properties"), root.clone(),
+        );
+        let refused_error = match refused { Err(error) => error, Ok(_) => panic!("locked world was accepted") };
+        assert!(refused_error.contains("already open"));
+        assert!(!root.join("level.dat").exists(), "refused constructor must not read/write the world");
+        drop(held);
+
+        let state = ServerState::try_new_with_properties_path_at_world(
+            BTreeMap::new(), root.join("server.properties"), root.clone(),
+        ).expect("public persistent constructor acquires its own world lock");
+        assert!(state._world_lock.is_some());
+        let duplicate = ServerState::try_new_with_world_and_registry(
+            BTreeMap::new(), root.join("server.properties"), root.clone(),
+            Arc::new(crate::registry_snapshot::RegistrySnapshot::legacy_fixture()),
+        );
+        let duplicate_error = match duplicate { Err(error) => error, Ok(_) => panic!("duplicate lock was accepted") };
+        assert!(duplicate_error.contains("already open"),
+            "every public persistent constructor must share the same lock identity");
+        drop(state);
+
+        let lock = crate::local_server::acquire_world_lock(&root)
+            .expect("dropping the public state releases its lock");
+        drop(lock);
+        let name = root.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(root.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        assert!(resolved.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+            .starts_with("re_minecraft_server_nether_public_lock_constructor_"));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn server_state_clone_retains_world_lock_until_last_owner_drops() {
+        let root = worldset_test_dir("world_lock_lifetime");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = crate::local_server::acquire_world_lock(&root).unwrap();
+        let mut state = persisted_test_state(&root);
+        Arc::get_mut(&mut state).expect("new state has one owner")._world_lock = Some(Arc::new(lock));
+        let task_state = state.clone();
+        drop(state);
+
+        assert!(matches!(
+            crate::local_server::acquire_world_lock(&root),
+            Err(crate::local_server::LocalServerError::WorldAlreadyRunning(_))
+        ), "a task's Arc<ServerState> keeps the OS lock held");
+        drop(task_state);
+
+        let lock = crate::local_server::acquire_world_lock(&root)
+            .expect("last ServerState owner drop releases the OS lock");
+        drop(lock);
+        let name = root.file_name().unwrap().to_string_lossy();
+        let lock_path = root.parent().unwrap().join(format!(".{name}.rust-local-server.lock"));
+        let _ = std::fs::remove_file(lock_path);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp), "test cleanup escaped temp: {}", resolved.display());
+        assert!(resolved.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+            .starts_with("re_minecraft_server_nether_world_lock_lifetime_"));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     fn worldset_test_dir(label: &str) -> std::path::PathBuf {
@@ -677,14 +804,18 @@ mod tests {
 
     #[test]
     fn status_json_shape() {
-        let props: std::collections::BTreeMap<String, String> =
-            crate::properties::default_properties("s");
-        let s = ServerState::new(props);
+        let root = worldset_test_dir("status_json");
+        let s = persisted_test_state(&root);
         let json = s.status_json(None);
         assert!(json.contains(r#""name":"26.3""#));
         assert!(json.contains(r#""protocol":777"#));
         assert!(json.contains(r#""max":20"#));
         assert!(json.contains(r#""enforcesSecureChat":true"#));
+        drop(s);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]
