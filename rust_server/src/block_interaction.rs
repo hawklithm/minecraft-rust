@@ -1180,6 +1180,7 @@ pub struct BlockWorld {
     sky_dirty: std::collections::BTreeSet<(i32, i32)>,
     pending_light_updates: Vec<(i32, i32, crate::chunk_packet::LightUpdateData)>,
     last_save: Option<std::time::Instant>,
+    last_autosave_attempt: Option<std::time::Instant>,
     last_pickup_tick: Option<std::time::Instant>,
     next_container_id: u32,
 }
@@ -1248,6 +1249,7 @@ impl BlockWorld {
             pending_light_updates: Vec::new(),
             client_information: std::collections::BTreeMap::new(),
             last_save: None,
+            last_autosave_attempt: None,
             inventories: std::collections::BTreeMap::new(),
             recipe_book_known: std::collections::BTreeMap::new(),
             recipe_book_highlight: std::collections::BTreeMap::new(),
@@ -7696,7 +7698,7 @@ impl BlockWorld {
     }
 
     /// (6000 ticks = 5 min of wall clock, since our ticks are wall-clocked).
-    pub fn maybe_autosave(&mut self, now: std::time::Instant) -> bool {
+    pub fn maybe_autosave(&mut self, now: std::time::Instant) -> Result<bool, String> {
         if self.storage.is_none()
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
@@ -7705,7 +7707,7 @@ impl BlockWorld {
                 && self.recipe_book_dirty.is_empty()
                 && self.player_stats_persistence_dirty.is_empty())
         {
-            return false;
+            return Ok(false);
         }
         // R07.0: `None` used to mean "save immediately on the first tick with
         // dirty chunks". Login generates the 5x5 spawn region, so the very
@@ -7719,13 +7721,21 @@ impl BlockWorld {
             Some(last) => now.duration_since(last).as_secs() >= 300,
             None => {
                 self.last_save = Some(now);
-                false
+                return Ok(false);
             }
         };
         if !due {
-            return false;
+            return Ok(false);
         }
-        self.save_world().is_ok()
+        if self.last_autosave_attempt.is_some_and(|last| {
+            now.duration_since(last).as_secs() < 300
+        }) {
+            return Ok(false);
+        }
+        self.last_autosave_attempt = Some(now);
+        self.save_world()?;
+        self.last_autosave_attempt = None;
+        Ok(true)
     }
 
     /// Current block id
@@ -14491,7 +14501,7 @@ mod tests {
             let save_at = std::time::Instant::now();
             world.last_save = Some(save_at - std::time::Duration::from_secs(300));
             assert!(
-                world.maybe_autosave(save_at),
+                world.maybe_autosave(save_at).expect("recipe book autosave succeeds"),
                 "a recipe-book-only mutation must trigger the due playerdata autosave"
             );
         }
@@ -14522,7 +14532,7 @@ mod tests {
         assert!(!restored.mark_recipe_book_display_seen(player_key, display_id));
         let seen_at = std::time::Instant::now();
         restored.last_save = Some(seen_at - std::time::Duration::from_secs(300));
-        assert!(restored.maybe_autosave(seen_at), "seen-recipe updates persist");
+        assert!(restored.maybe_autosave(seen_at).expect("seen-recipe autosave succeeds"), "seen-recipe updates persist");
         drop(restored);
 
         let reopened = BlockWorld::with_storage(7301, &dir);
@@ -15364,7 +15374,7 @@ mod tests {
         assert_eq!(world.furnaces[&key].burn_time, 79);
         assert_eq!(world.furnaces[&key].cook_progress, 40);
         assert!(
-            world.maybe_autosave(autosave_at),
+            world.maybe_autosave(autosave_at).expect("furnace autosave succeeds"),
             "RCON/debug furnace ticks must trigger the due autosave"
         );
         drop(world);
@@ -15414,7 +15424,7 @@ mod tests {
             assert_eq!(world.furnaces[&key].cook_progress, 40);
             assert!(world.dirty_chunks.is_empty(), "the furnace tick changed no chunk");
             assert!(
-                world.maybe_autosave(autosave_at),
+                world.maybe_autosave(autosave_at).expect("furnace timer autosave succeeds"),
                 "a furnace-only timer change must trigger the due autosave"
             );
         }
@@ -15436,7 +15446,7 @@ mod tests {
         assert!(restored.drop_furnace_contents(pos));
         let pending_xp = restored.xp_orbs.values().map(|orb| orb.value * orb.count).sum::<i32>();
         assert_eq!(pending_xp, 2, "breaking the furnace awards its saved RecipesUsed");
-        assert!(restored.maybe_autosave(break_at), "removing a furnace autosaves the sidecar deletion");
+        assert!(restored.maybe_autosave(break_at).expect("furnace break autosave succeeds"), "removing a furnace autosaves the sidecar deletion");
         let after_break = BlockWorld::with_storage(7322, &dir);
         assert!(!after_break.furnaces.contains_key(&key), "a removed furnace cannot resurrect");
         assert_eq!(
@@ -15482,10 +15492,10 @@ mod tests {
             world.xp_orbs.insert(original_id, orb);
             world.xp_orbs_dirty = true;
             let autosave_start = std::time::Instant::now();
-            assert!(!world.maybe_autosave(autosave_start), "the first dirty tick seeds the autosave clock");
-            assert!(!world.maybe_autosave(autosave_start + std::time::Duration::from_secs(299)));
+            assert!(!world.maybe_autosave(autosave_start).unwrap(), "the first dirty tick seeds the autosave clock");
+            assert!(!world.maybe_autosave(autosave_start + std::time::Duration::from_secs(299)).unwrap());
             assert!(
-                world.maybe_autosave(autosave_start + std::time::Duration::from_secs(300)),
+                world.maybe_autosave(autosave_start + std::time::Duration::from_secs(300)).expect("orb autosave succeeds"),
                 "an orb-only world becomes eligible for autosave at the vanilla interval"
             );
         }
@@ -15513,6 +15523,32 @@ mod tests {
         let restarted_again = BlockWorld::with_storage(7321, &dir);
         assert!(restarted_again.xp_orbs.is_empty(), "repeated autosaves keep the latest entity list");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_failure_is_reported_and_retried_at_interval_without_clearing_dirty() {
+        let dir=std::env::temp_dir().join(format!(
+            "mc_autosave_failure_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut world=BlockWorld::with_storage(7323,&dir);
+        world.dirty_chunks.insert((0,0));
+        world.component_storage_error=Some("injected save failure".into());
+        let last_success=std::time::Instant::now()-std::time::Duration::from_secs(600);
+        world.last_save=Some(last_success);
+        let attempt=std::time::Instant::now();
+
+        assert_eq!(world.maybe_autosave(attempt),Err("injected save failure".into()),
+            "the first due failure must be observable and must not masquerade as success");
+        assert_eq!(world.last_save,Some(last_success),"a failed attempt must not advance last successful save time");
+        assert!(world.dirty_chunks.contains(&(0,0)),"a failed attempt retains dirty work");
+        assert_eq!(world.maybe_autosave(attempt+std::time::Duration::from_secs(299)),Ok(false),
+            "the failed attempt is throttled inside the retry interval");
+        assert_eq!(world.maybe_autosave(attempt+std::time::Duration::from_secs(300)),
+            Err("injected save failure".into()),"the next retry occurs at the interval boundary");
+        assert_eq!(world.last_save,Some(last_success));
+        assert!(world.dirty_chunks.contains(&(0,0)));
+        let _=std::fs::remove_dir_all(dir);
     }
 
     #[test]

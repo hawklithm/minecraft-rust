@@ -1768,8 +1768,10 @@ async fn configuration_stage(
                 // wall clock (vanilla autosavePeriod = 6000 ticks).
                 {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    if world.maybe_autosave(std::time::Instant::now()) {
-                        println!("[world] autosaved");
+                    match world.maybe_autosave(std::time::Instant::now()) {
+                        Ok(true) => println!("[world] autosaved"),
+                        Ok(false) => {},
+                        Err(error) => eprintln!("[world] autosave failed: {error}"),
                     }
                 }
                 // E84: 掉落物物理（重力 + 落地）。位移走 CB 50，让客户端看到
