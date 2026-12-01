@@ -144,3 +144,22 @@ pub use worldgen::GRASS_BLOCK;
 pub use worldgen_plan::WorldgenPlan;
 pub use local_server::{LocalServerError, LocalServerHandle, LocalWorldConfig};
 pub use vitals::GameMode;
+
+/// Read-only dimensions for a network entity-type registry id.
+///
+/// EntityType IDs are assigned in registry registration order and are the IDs
+/// carried by AddEntityPacket's `entity_type_id` field.
+pub fn entity_dimensions_by_id(id: u32) -> Option<(f32, f32)> {
+    let entity_type = entity_types::ENTITY_TYPES.by_id(id as usize)?;
+    Some((entity_type.width, entity_type.height))
+}
+
+#[cfg(test)]
+mod entity_dimensions_api_tests {
+    #[test]
+    fn network_entity_type_ids_resolve_dimensions_read_only() {
+        // AddEntityPacket's entity_type_id is the synchronized EntityType ID.
+        assert_eq!(super::entity_dimensions_by_id(118), Some((0.6, 1.99)));
+        assert_eq!(super::entity_dimensions_by_id(u32::MAX), None);
+    }
+}
