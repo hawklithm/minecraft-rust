@@ -211,6 +211,10 @@ pub enum DimensionKey {
     TheNether,
 }
 
+impl Default for DimensionKey {
+    fn default() -> Self { Self::Overworld }
+}
+
 impl DimensionKey {
     pub fn from_resource_location(value: &str) -> Result<Self, String> {
         match value {
@@ -685,6 +689,8 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 /// added in E73 (health / food / experience / game mode / abilities).
 #[derive(Debug, Clone, Default)]
 pub struct StoredPlayer {
+    /// Root `ServerPlayer.Dimension`; login currently admits only Overworld.
+    pub dimension: DimensionKey,
     pub inventory: crate::inventory::PlayerInventory,
     pub vitals: Vitals,
     pub active_effects: crate::mob_effects::ActiveEffects,
@@ -723,6 +729,7 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
     let inventory = &player.inventory;
     let vitals = &player.vitals;
     let mut root = Compound::new();
+    root.put_string("Dimension", player.dimension.as_resource_location());
     let mut list = Vec::new();
     for (slot, stack) in inventory.entries() {
         crate::inventory::validate_persistent_stack(&stack)?;
@@ -920,6 +927,13 @@ fn active_effects_from_nbt(root: &Compound) -> Result<crate::mob_effects::Active
 #[cfg(test)]
 pub fn player_data_from_nbt(root:&Compound)->StoredPlayer{player_data_from_nbt_with_context(root,&component_core::registry_context::RegistryContext::default()).expect("test player components")}
 pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_core::persistent::RegistryIds)->Result<StoredPlayer,String>{
+    let dimension = match root.get("Dimension") {
+        None => DimensionKey::Overworld,
+        Some(Tag::String(value)) => DimensionKey::from_resource_location(value)?,
+        Some(_) => return Err("player Dimension must be a string resource location".into()),
+    };
+    validate_player_global_dimension(root, "LastDeathLocation")?;
+    validate_player_global_dimension(root, "respawn")?;
     let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
     if let Some(Tag::List(list)) = root.get("Inventory") {
         for tag in list {
@@ -1088,6 +1102,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         };
     let active_effects = active_effects_from_nbt(root)?;
     Ok(StoredPlayer {
+        dimension,
         inventory: crate::inventory::PlayerInventory::from_entries(selected, &entries),
         vitals,
         active_effects,
@@ -1099,6 +1114,20 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         last_death,
         respawn,
     })
+}
+
+fn validate_player_global_dimension(root: &Compound, key: &str) -> Result<(), String> {
+    let Some(value) = root.get(key) else { return Ok(()); };
+    let Tag::Compound(record) = value else { return Err(format!("player {key} must be a compound")); };
+    let dimension = match record.get("dimension") {
+        Some(Tag::String(value)) => DimensionKey::from_resource_location(value)?,
+        Some(_) => return Err(format!("player {key}.dimension must be a string resource location")),
+        None => return Err(format!("player {key}.dimension is missing")),
+    };
+    if dimension != DimensionKey::Overworld {
+        return Err(format!("player {key} dimension {} cannot be represented by the Overworld-only player session", dimension.as_resource_location()));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4673,6 +4702,111 @@ mod tests {
         assert_eq!(respawn.get_float("pitch"), Some(-17.5));
         let back = player_data_from_nbt(&root);
         assert_eq!(back.respawn, player.respawn);
+    }
+
+    #[test]
+    fn player_dimension_codec_defaults_legacy_and_round_trips_root_dimension() {
+        let mut legacy = Compound::new();
+        legacy.put_int("XpLevel", 4);
+        let decoded = player_data_from_nbt_with_context(&legacy, &component_core::registry_context::RegistryContext::default()).unwrap();
+        assert_eq!(decoded.dimension, DimensionKey::Overworld);
+        assert_eq!(decoded.vitals.xp_level, 4);
+
+        let mut player = StoredPlayer::default();
+        player.dimension = DimensionKey::TheNether;
+        let encoded = player_data_to_nbt(&player);
+        assert_eq!(encoded.get_string("Dimension"), Some("minecraft:the_nether"));
+        let decoded = player_data_from_nbt_with_context(&encoded, &component_core::registry_context::RegistryContext::default()).unwrap();
+        assert_eq!(decoded.dimension, DimensionKey::TheNether);
+    }
+
+    #[test]
+    fn player_dimension_uuid_round_trip_keeps_one_canonical_file() {
+        let dir = temp_dir("player_dimension_uuid_roundtrip");
+        let uuid = [0xD3; 16];
+        let mut player = StoredPlayer::default();
+        player.dimension = DimensionKey::TheNether;
+        player.respawn = Some((3, 70, 4, 22.0, 5.0, false));
+        player.last_death = Some((8, 60, 9));
+        let path;
+        {
+            let mut storage = WorldStorage::open(&dir);
+            storage.save_player_uuid(&uuid, &player).unwrap();
+            path = storage.player_uuid_path(&uuid);
+            let reopened = storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+            assert_eq!(reopened.dimension, DimensionKey::TheNether);
+            assert_eq!(reopened.respawn, player.respawn);
+            assert_eq!(reopened.last_death, player.last_death);
+            storage.save_player_uuid(&uuid, &reopened).unwrap();
+        }
+        assert!(path.exists());
+        let playerdata = dir.join("playerdata");
+        let names = std::fs::read_dir(playerdata).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names, std::collections::BTreeSet::from([
+            format!("{}.dat", uuid_to_string(&uuid)),
+            format!("{}.dat_old", uuid_to_string(&uuid)),
+        ]));
+    }
+
+    #[test]
+    fn player_dimension_codec_rejects_unsupported_and_nested_non_overworld_dimensions() {
+        let context = component_core::registry_context::RegistryContext::default();
+        let mut root = Compound::new();
+        root.put_string("Dimension", "minecraft:the_end");
+        assert!(player_data_from_nbt_with_context(&root, &context).is_err());
+        root.put_string("Dimension", "example:moon");
+        assert!(player_data_from_nbt_with_context(&root, &context).is_err());
+        root.put_int("Dimension", 0);
+        assert!(player_data_from_nbt_with_context(&root, &context).is_err());
+        root.put_string("Dimension", "");
+        assert!(player_data_from_nbt_with_context(&root, &context).is_err());
+
+        for key in ["respawn", "LastDeathLocation"] {
+            let mut root = Compound::new();
+            root.put_string("Dimension", "minecraft:overworld");
+            let mut nested = Compound::new();
+            nested.put_string("dimension", "minecraft:the_nether");
+            nested.put_int_array("pos", vec![1, 64, 2]);
+            root.put_compound(key, nested);
+            assert!(player_data_from_nbt_with_context(&root, &context).is_err(), "{key}");
+        }
+        let mut malformed = Compound::new();
+        malformed.put_string("Dimension", "minecraft:overworld");
+        malformed.put_int("respawn", 1);
+        assert!(player_data_from_nbt_with_context(&malformed, &context).is_err());
+        let mut missing_nested_dimension = Compound::new();
+        missing_nested_dimension.put_string("Dimension", "minecraft:overworld");
+        missing_nested_dimension.put_compound("LastDeathLocation", Compound::new());
+        assert!(player_data_from_nbt_with_context(&missing_nested_dimension, &context).is_err());
+    }
+
+    #[test]
+    fn failed_player_dimension_load_blocks_uuid_save_without_overwrite() {
+        let dir = temp_dir("player_dimension_failed_load");
+        let uuid = [0xD2; 16];
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_player_uuid(&uuid, &StoredPlayer::default()).unwrap();
+        storage.save_player_uuid(&uuid, &StoredPlayer::default()).unwrap();
+        let path = storage.player_uuid_path(&uuid);
+        let backup = dir.join("playerdata").join(format!("{}.dat_old", uuid_to_string(&uuid)));
+        let old_dat = std::fs::read(&path).unwrap();
+        let old_backup = std::fs::read(&backup).unwrap();
+
+        let mut invalid = Compound::new();
+        invalid.put_string("Dimension", "minecraft:the_end");
+        let nbt = crate::nbt::to_bytes_checked(&invalid, "").unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &nbt).unwrap();
+        std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+        let rejected_dat = std::fs::read(&path).unwrap();
+
+        assert!(storage.load_player_uuid_checked(&uuid).is_err());
+        assert!(storage.save_player_uuid(&uuid, &StoredPlayer::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), rejected_dat);
+        assert_eq!(std::fs::read(&backup).unwrap(), old_backup);
+        assert_ne!(rejected_dat, old_dat);
     }
 
     #[test]

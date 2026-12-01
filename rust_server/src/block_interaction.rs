@@ -848,6 +848,7 @@ pub struct ItemUseSnapshot {
 pub(crate) struct PreparedPlayerState {
     name: String,
     uuid: [u8; 16],
+    pub(crate) dimension: crate::storage::DimensionKey,
     stored: crate::storage::StoredPlayer,
     stats: crate::player_stats::PlayerStats,
     recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
@@ -1635,6 +1636,7 @@ impl BlockWorld {
         Ok(PreparedPlayerState {
             name: name.to_owned(),
             uuid,
+            dimension: stored.dimension,
             stored,
             stats,
             recipe_unlock_advancement_progress,
@@ -1654,6 +1656,11 @@ impl BlockWorld {
         if prepared.name != name || prepared.uuid != uuid {
             return Err("prepared player identity changed before commit".to_string());
         }
+        if prepared.dimension != crate::storage::DimensionKey::Overworld
+            || prepared.stored.dimension != prepared.dimension
+        {
+            return Err("player dimension is not supported by the active Overworld session".to_string());
+        }
         if self.player_session_tokens.contains_key(&key)
             || self.inventories.contains_key(&key)
             || self.vitals.contains_key(&key)
@@ -1661,6 +1668,7 @@ impl BlockWorld {
             return Err("runtime player key is already present in World".to_string());
         }
         let crate::storage::StoredPlayer {
+            dimension: _,
             inventory,
             vitals,
             active_effects,
@@ -5173,6 +5181,7 @@ impl BlockWorld {
             (pos.0, pos.1, pos.2, *yaw, *pitch, false)
         });
         let stored = crate::storage::StoredPlayer {
+            dimension: crate::storage::DimensionKey::Overworld,
             inventory,
             vitals,
             active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
@@ -7720,6 +7729,7 @@ impl BlockWorld {
                     return Err("active player session is missing its authenticated UUID".to_string());
                 }
                 let stored = crate::storage::StoredPlayer {
+                        dimension: crate::storage::DimensionKey::Overworld,
                         inventory: inv.clone(),
                         vitals,
                         active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
@@ -21295,6 +21305,30 @@ mod runtime_save_error_tests {
 #[cfg(test)]
 mod player_session_admission_tests {
     use super::*;
+
+    #[test]
+    fn nether_player_dimension_is_rejected_before_session_maps_are_published() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_player_dimension_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let uuid = crate::crypt::offline_player_uuid("NetherPlayer");
+        let mut world = BlockWorld::with_storage(42, &dir);
+        let mut saved = crate::storage::StoredPlayer::default();
+        saved.dimension = crate::storage::DimensionKey::TheNether;
+        world.storage.as_mut().unwrap().save_player_uuid(&uuid, &saved).unwrap();
+
+        let prepared = world.prepare_player_session_state(uuid, "NetherPlayer").unwrap();
+        assert_eq!(prepared.dimension, crate::storage::DimensionKey::TheNether);
+        let err = world.commit_player_session_state(301, 99, "NetherPlayer", uuid, prepared).unwrap_err();
+        assert!(err.contains("not supported"));
+        assert!(!world.inventories.contains_key(&301));
+        assert!(!world.vitals.contains_key(&301));
+        assert!(!world.player_uuids.contains_key(&301));
+        assert!(!world.player_session_tokens.contains_key(&301));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn playerdata_prepare_is_isolated_until_token_owned_commit_and_leave() {

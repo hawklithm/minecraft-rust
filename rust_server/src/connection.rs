@@ -42,6 +42,50 @@ fn e153_trace(event: &str, detail: impl std::fmt::Display) {
     }
 }
 
+#[cfg(test)]
+mod player_dimension_configuration_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn configuration_admits_only_supported_overworld_player_dimension() {
+        assert!(player_dimension_configuration_preflight(crate::storage::DimensionKey::Overworld).is_ok());
+        let error = player_dimension_configuration_preflight(crate::storage::DimensionKey::TheNether).unwrap_err();
+        assert!(error.contains("minecraft:the_nether"));
+    }
+
+    #[test]
+    fn nether_configuration_preflight_preserves_real_uuid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_nether_config_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let uuid = [0xD4; 16];
+        let mut stored = crate::storage::StoredPlayer::default();
+        stored.dimension = crate::storage::DimensionKey::TheNether;
+        {
+            let mut storage = crate::storage::WorldStorage::open(&dir);
+            storage.save_player_uuid(&uuid, &stored).unwrap();
+            storage.save_player_uuid(&uuid, &stored).unwrap();
+        }
+        let uuid_hex = uuid.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let id = format!("{}-{}-{}-{}-{}", &uuid_hex[0..8], &uuid_hex[8..12], &uuid_hex[12..16], &uuid_hex[16..20], &uuid_hex[20..32]);
+        let path = dir.join("playerdata").join(format!("{id}.dat"));
+        let backup = dir.join("playerdata").join(format!("{id}.dat_old"));
+        let dat_before = std::fs::read(&path).unwrap();
+        let backup_before = std::fs::read(&backup).unwrap();
+
+        let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
+        let prepared = world.prepare_player_session_state(uuid, "NetherPlayer").unwrap();
+        assert_eq!(prepared.dimension, crate::storage::DimensionKey::TheNether);
+        assert!(player_dimension_configuration_preflight(prepared.dimension).is_err());
+        assert!(!world.player_uuids.values().any(|saved_uuid| saved_uuid == &uuid));
+        assert_eq!(std::fs::read(&path).unwrap(), dat_before);
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn keepalive_now_ms() -> i64 {
     static SERVER_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     SERVER_START.get_or_init(std::time::Instant::now)
@@ -1488,11 +1532,24 @@ async fn configuration_stage(
     // Native PrepareSpawnTask starts after earlier configuration tasks and
     // reads playerdata before JoinWorldTask sends finish_configuration. Keep
     // the snapshot local until final admission; it must not touch World maps.
-    let mut prepared_player = Some({
+    let prepared_result = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         world.prepare_player_session_state(player_uuid, player_name)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
-    });
+    };
+    let prepared = match prepared_result {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let payload = crate::game_packets_extra::encode_disconnect(&format!("Player data cannot be safely loaded: {error}"));
+            conn.write_packet_plain(CONFIG_CB_DISCONNECT, &payload).await?;
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    };
+    if let Err(error) = player_dimension_configuration_preflight(prepared.dimension) {
+        let payload = crate::game_packets_extra::encode_disconnect(&error);
+        conn.write_packet_plain(CONFIG_CB_DISCONNECT, &payload).await?;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+    }
+    let mut prepared_player = Some(prepared);
     // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
     // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
     // *then* waiting for the client's `ServerboundFinishConfigurationPacket`.
@@ -4346,6 +4403,14 @@ async fn configuration_stage(
         }
     }
     Ok(())
+}
+
+fn player_dimension_configuration_preflight(dimension: crate::storage::DimensionKey) -> Result<(), String> {
+    if dimension == crate::storage::DimensionKey::Overworld {
+        Ok(())
+    } else {
+        Err(format!("Player dimension {} is not supported by this server session yet.", dimension.as_resource_location()))
+    }
 }
 
 /// L6 minimal playable chain: generate one chunk with a fixed seed/position,
