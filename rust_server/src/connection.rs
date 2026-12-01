@@ -4406,9 +4406,23 @@ async fn sync_chunk_view(
     // generation must not delay pruning the logical view's departed chunks.
     if generation.as_ref().is_some_and(|job| job.is_finished()) {
         let generated = generation.take().unwrap().await.map_err(std::io::Error::other)?;
+        let perf = crate::aquifer::perf_trace_enabled();
+        let chunk_count = generated.len();
+        let marker_count: usize = if perf { generated.iter().map(|(_, _, chunk)| chunk.generated_fluid_postprocess.len()).sum() } else { 0 };
+        let wait_started = perf.then(std::time::Instant::now);
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait_us = wait_started.map_or(0, |started| started.elapsed().as_micros());
+        let hold_started = perf.then(std::time::Instant::now);
         for (cx, cz, chunk) in generated {
             world.insert_generated_chunk_if_missing(cx, cz, chunk);
+        }
+        let lock_hold_us = hold_started.map_or(0, |started| started.elapsed().as_micros());
+        drop(world);
+        if perf {
+            crate::aquifer::perf_trace(
+                "generated_chunk_publish",
+                &format!("chunk_count={chunk_count} marker_count={marker_count} mutex_wait_us={lock_wait_us} mutex_hold_us={lock_hold_us}"),
+            );
         }
     }
     let pos = {
@@ -4440,8 +4454,12 @@ async fn sync_chunk_view(
     }
     // Retained chunks stay usable while CPU work is held; entering chunks
     // remain pending. A center match alone does not imply a complete batch.
+    let perf = crate::aquifer::perf_trace_enabled();
+    let cold_lookup_wait_started = perf.then(std::time::Instant::now);
     let cold: Vec<_> = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait_us = cold_lookup_wait_started.map_or(0, |started| started.elapsed().as_micros());
+        let lock_hold_started = perf.then(std::time::Instant::now);
         let mut cold = Vec::new();
         for &(cx, cz) in &add {
             if let Some(job) = world
@@ -4450,6 +4468,14 @@ async fn sync_chunk_view(
             {
                 cold.push(job);
             }
+        }
+        let lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
+        drop(world);
+        if perf {
+            crate::aquifer::perf_trace(
+                "cold_chunk_lookup",
+                &format!("requested_chunk_count={} cold_chunk_count={} mutex_wait_us={lock_wait_us} mutex_hold_us={lock_hold_us}", add.len(), cold.len()),
+            );
         }
         cold
     };
@@ -4466,14 +4492,26 @@ async fn sync_chunk_view(
             let mut tasks = tokio::task::JoinSet::new();
             for job in cold {
                 tasks.spawn(async move {
+                    let perf = crate::aquifer::perf_trace_enabled();
+                    let permit_wait_started = perf.then(std::time::Instant::now);
                     let permit = VIEW_GENERATION_WORKERS.acquire().await
                         .expect("view generation semaphore closed");
+                    let permit_wait_us = permit_wait_started.map_or(0, |started| started.elapsed().as_micros());
                     tokio::task::spawn_blocking(move || {
                         // Hold the permit until the CPU work really ends even
                         // if the surrounding async task is cancelled.
                         let _permit = permit;
                         let (x, z) = (job.x, job.z);
-                        (x, z, job.generate())
+                        let generation_started = perf.then(std::time::Instant::now);
+                        let chunk = job.generate();
+                        let marker_count = if perf { chunk.generated_fluid_postprocess.len() } else { 0 };
+                        if let Some(started) = generation_started {
+                            crate::aquifer::perf_trace(
+                                "chunk_worker_generation",
+                                &format!("permit_wait_us={permit_wait_us} generation_us={} marker_count={marker_count}", started.elapsed().as_micros()),
+                            );
+                        }
+                        (x, z, chunk)
                     }).await.expect("chunk generation task panicked")
                 });
             }
@@ -4492,29 +4530,73 @@ async fn sync_chunk_view(
     );
     if !add.is_empty() {
         // All required chunks are ready. Build and publish the batch only now.
+        let payload_lock_wait_started = perf.then(std::time::Instant::now);
+        let mut payload_lock_wait_us = 0u128;
+        let mut payload_lock_hold_us = 0u128;
+        let mut light_settle_us = 0u128;
+        let mut payload_build_us = 0u128;
         let payloads: Vec<Vec<u8>> = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            payload_lock_wait_us = payload_lock_wait_started.map_or(0, |started| started.elapsed().as_micros());
+            let lock_hold_started = perf.then(std::time::Instant::now);
             // A newly loaded/generated chunk can carry stale stored light.
             // Settle its loaded neighborhood before freezing any CB 46 bytes.
+            let light_started = perf.then(std::time::Instant::now);
             world.settle_light_before_chunk_send();
+            light_settle_us = light_started.map_or(0, |started| started.elapsed().as_micros());
+            let payload_started = perf.then(std::time::Instant::now);
             let mut payloads = Vec::with_capacity(add.len());
             for &(cx, cz) in &add {
                 payloads.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
             }
+            payload_build_us = payload_started.map_or(0, |started| started.elapsed().as_micros());
+            payload_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
             payloads
         };
+        let payload_bytes: usize = if perf { payloads.iter().map(Vec::len).sum() } else { 0 };
+        if perf {
+            crate::aquifer::perf_trace(
+                "chunk_payload_batch",
+                &format!("chunk_count={} bytes={payload_bytes} mutex_wait_us={payload_lock_wait_us} mutex_hold_us={payload_lock_hold_us} light_settle_us={light_settle_us} payload_build_us={payload_build_us}", payloads.len()),
+            );
+        }
+        let packet_write_started = perf.then(std::time::Instant::now);
         conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
         for payload in &payloads {
             conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await?;
         }
         conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED,
             &cs::encode_chunk_batch_finished(payloads.len())).await?;
+        let packet_write_us = packet_write_started.map_or(0, |started| started.elapsed().as_micros());
         // E139: biome data for the chunks that just entered the view.
+        let biome_lock_wait_started = perf.then(std::time::Instant::now);
+        let mut biome_lock_wait_us = 0u128;
+        let mut biome_lock_hold_us = 0u128;
+        let mut biome_build_us = 0u128;
         let biomes = {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-            chunks_biomes_payload(&mut world, &add).map_err(std::io::Error::other)?
+            biome_lock_wait_us = biome_lock_wait_started.map_or(0, |started| started.elapsed().as_micros());
+            let lock_hold_started = perf.then(std::time::Instant::now);
+            let build_started = perf.then(std::time::Instant::now);
+            let biomes = chunks_biomes_payload(&mut world, &add).map_err(std::io::Error::other)?;
+            biome_build_us = build_started.map_or(0, |started| started.elapsed().as_micros());
+            biome_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
+            biomes
         };
+        if perf {
+            crate::aquifer::perf_trace(
+                "biome_payload_batch",
+                &format!("chunk_count={} bytes={} mutex_wait_us={biome_lock_wait_us} mutex_hold_us={biome_lock_hold_us} payload_build_us={biome_build_us} chunk_packet_write_us={packet_write_us}", add.len(), biomes.len()),
+            );
+        }
+        let biome_write_started = perf.then(std::time::Instant::now);
         conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes).await?;
+        if let Some(started) = biome_write_started {
+            crate::aquifer::perf_trace(
+                "biome_packet_write",
+                &format!("bytes={} elapsed_us={}", biomes.len(), started.elapsed().as_micros()),
+            );
+        }
     }
     *sent = next;
     // Entering membership is published only after successful delivery. Departed
@@ -4545,25 +4627,52 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     // S1 (E55): the chunk comes from the shared live world so dig/place edits
     // made by later connections see the same blocks. Storage failures abort
     // this join instead of treating a damaged region as a cold chunk.
-    let (center_payload, region, biomes) = {
+    let perf = crate::aquifer::perf_trace_enabled();
+    let initial_lock_wait_started = perf.then(std::time::Instant::now);
+    let mut initial_lock_wait_us = 0u128;
+    let mut initial_lock_hold_us = 0u128;
+    let mut spawn_region_ensure_us = 0u128;
+    let mut initial_light_settle_us = 0u128;
+    let mut initial_payload_build_us = 0u128;
+    let mut initial_biome_build_us = 0u128;
+    let (center_payload, region, biomes, chunk_count) = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        initial_lock_wait_us = initial_lock_wait_started.map_or(0, |started| started.elapsed().as_micros());
+        let lock_hold_started = perf.then(std::time::Instant::now);
+        let ensure_started = perf.then(std::time::Instant::now);
         let keys = world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS)
             .map_err(std::io::Error::other)?;
+        spawn_region_ensure_us = ensure_started.map_or(0, |started| started.elapsed().as_micros());
         // Load the spawn neighborhood before solving; otherwise the center
         // payload can freeze a single-chunk fallback before neighbors exist.
+        let light_started = perf.then(std::time::Instant::now);
         world.settle_light_before_chunk_send();
+        initial_light_settle_us = light_started.map_or(0, |started| started.elapsed().as_micros());
+        let payload_started = perf.then(std::time::Instant::now);
         let center = chunk_payload(&mut world, 0, 0).map_err(std::io::Error::other)?;
         // S3 (E57): the surrounding spawn region, one batch.
         let mut region = Vec::with_capacity(keys.len().saturating_sub(1));
         for &(cx, cz) in keys.iter().filter(|key| **key != (0, 0)) {
             region.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
         }
+        initial_payload_build_us = payload_started.map_or(0, |started| started.elapsed().as_micros());
         // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla
         // sends biome data alongside the initial chunk load).
+        let biome_started = perf.then(std::time::Instant::now);
         let biomes = chunks_biomes_payload(&mut world, &keys).map_err(std::io::Error::other)?;
-        (center, region, biomes)
+        initial_biome_build_us = biome_started.map_or(0, |started| started.elapsed().as_micros());
+        initial_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
+        (center, region, biomes, keys.len())
     };
+    let payload_bytes = if perf { center_payload.len() + region.iter().map(Vec::len).sum::<usize>() + biomes.len() } else { 0 };
+    if perf {
+        crate::aquifer::perf_trace(
+            "initial_chunk_batch_prepare",
+            &format!("chunk_count={chunk_count} bytes={payload_bytes} mutex_wait_us={initial_lock_wait_us} mutex_hold_us={initial_lock_hold_us} spawn_region_ensure_us={spawn_region_ensure_us} light_settle_us={initial_light_settle_us} chunk_payload_us={initial_payload_build_us} biome_payload_us={initial_biome_build_us}"),
+        );
+    }
 
+    let initial_write_started = perf.then(std::time::Instant::now);
     conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
     conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &center_payload).await?;
     let mut finished = Vec::new();
@@ -4581,6 +4690,12 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
     }
     conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
         .await?;
+    if let Some(started) = initial_write_started {
+        crate::aquifer::perf_trace(
+            "initial_chunk_batch_write",
+            &format!("chunk_count={chunk_count} bytes={payload_bytes} elapsed_us={}", started.elapsed().as_micros()),
+        );
+    }
     Ok(())
 }
 
@@ -5274,6 +5389,10 @@ fn queue_projectile_outcome(
             (a.x, a.y, a.z),
             entity_range(crate::projectile::arrow_entity_type_id()),
         );
+        crate::block_interaction::bow_trace(
+            "arrow_add_queued",
+            || format!("arrow_id={} x={:.3} y={:.3} z={:.3} vx={:.5} vy={:.5} vz={:.5}", a.id, a.x, a.y, a.z, vx, vy, vz),
+        );
         if a.entity_flags_byte() != 0 {
             let metadata = crate::e127::encode_metadata(
                 a.id,
@@ -5303,8 +5422,16 @@ fn queue_projectile_outcome(
             ),
             None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
         }
+        crate::block_interaction::bow_trace(
+            "arrow_move_queued",
+            || format!("arrow_id={id} dx={dx:.5} dy={dy:.5} dz={dz:.5}"),
+        );
     }
     for hit in &outcome.hits {
+        crate::block_interaction::bow_trace(
+            "arrow_mob_hit",
+            || format!("arrow_id={} victim_entity={} amount={:.2} died={} x={:.3} y={:.3} z={:.3}", hit.arrow, hit.victim, hit.amount, hit.died, hit.pos.0, hit.pos.1, hit.pos.2),
+        );
         let source = crate::damage::DamageSource::of_type("arrow");
         let payload = crate::damage::encode_damage_event(
             hit.victim as i32, &source, Some(hit.pos),
@@ -5312,6 +5439,10 @@ fn queue_projectile_outcome(
         world.broadcast_entity(CB_DAMAGE_EVENT, payload, hit.pos, 160.0);
         let payload = crate::damage::encode_hurt_animation(hit.victim as i32, hit.hurt_yaw);
         world.broadcast_entity(CB_HURT_ANIMATION, payload, hit.pos, 160.0);
+        crate::block_interaction::bow_trace(
+            "arrow_mob_damage_queued",
+            || format!("arrow_id={} victim_entity={} damage_event_packet={} hurt_animation_packet={}", hit.arrow, hit.victim, CB_DAMAGE_EVENT, CB_HURT_ANIMATION),
+        );
         if hit.died {
             let payload = crate::death::encode_entity_event(
                 hit.victim as i32,
@@ -5325,6 +5456,10 @@ fn queue_projectile_outcome(
         }
     }
     for hit in &outcome.player_hits {
+        crate::block_interaction::bow_trace(
+            "arrow_player_hit",
+            || format!("arrow_id={} victim_key={} victim_entity={} amount={:.2} took_full_damage={} died={} x={:.3} y={:.3} z={:.3}", hit.arrow, hit.victim_key, hit.victim_entity_id, hit.amount, hit.outcome.took_full_damage, hit.outcome.died, hit.pos.0, hit.pos.1, hit.pos.2),
+        );
         if hit.outcome.took_full_damage {
             let payload = crate::damage::encode_damage_event(
                 hit.victim_entity_id, &hit.source, Some(hit.pos),
@@ -5334,6 +5469,10 @@ fn queue_projectile_outcome(
                 hit.victim_entity_id, hit.outcome.hurt_yaw,
             );
             world.broadcast_entity(CB_HURT_ANIMATION, payload, hit.pos, 160.0);
+            crate::block_interaction::bow_trace(
+                "arrow_player_damage_queued",
+                || format!("arrow_id={} victim_entity={} damage_event_packet={} hurt_animation_packet={}", hit.arrow, hit.victim_entity_id, CB_DAMAGE_EVENT, CB_HURT_ANIMATION),
+            );
             let payload = crate::game_packets_extra::encode_animate(
                 hit.victim_entity_id as u32, 1,
             );
@@ -5353,6 +5492,15 @@ fn queue_projectile_outcome(
         }
     }
     if !outcome.removed.is_empty() {
+        for id in &outcome.removed {
+            let reason = if outcome.hits.iter().any(|hit| hit.arrow == *id)
+                || outcome.player_hits.iter().any(|hit| hit.arrow == *id)
+            { "entity_hit" } else { "ground_pickup_or_lifetime" };
+            crate::block_interaction::bow_trace(
+                "arrow_remove_queued",
+                || format!("arrow_id={id} reason={reason} packet={CB_REMOVE_ENTITIES}"),
+            );
+        }
         let mut buf = Vec::new();
         p::write_varint(&mut buf, outcome.removed.len() as u32);
         for id in &outcome.removed {
@@ -5452,9 +5600,23 @@ fn dispatch_player_action_payload(
     payload: &[u8],
 ) -> Option<PlayerActionDispatch> {
     if !client_loaded {
+        if crate::block_interaction::decode_player_action(payload)
+            .is_some_and(|packet| packet.action == crate::block_interaction::Action::ReleaseUseItem)
+        {
+            crate::block_interaction::bow_trace(
+                "release_packet_rejected",
+                || format!("player_key={player_key} reason=client_not_loaded"),
+            );
+        }
         return None;
     }
     let packet = crate::block_interaction::decode_player_action(payload)?;
+    if packet.action == crate::block_interaction::Action::ReleaseUseItem {
+        crate::block_interaction::bow_trace(
+            "release_packet_received",
+            || format!("player_key={player_key} sequence={} client_loaded={client_loaded}", packet.sequence),
+        );
+    }
     let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
     interaction.creative = mode == crate::vitals::GameMode::Creative;
     let swap_hands = packet.action == crate::block_interaction::Action::SwapItemWithOffhand
@@ -5520,11 +5682,47 @@ fn dispatch_use_item_payload(
     player_key: u64,
     payload: &[u8],
 ) -> bool {
-    let Some((hand, sequence, yaw, pitch)) = decode_use_item_payload(payload) else { return false; };
+    let Some((hand, sequence, yaw, pitch)) = decode_use_item_payload(payload) else {
+        crate::block_interaction::bow_trace(
+            "use_packet_rejected",
+            || format!("player_key={player_key} reason=malformed_payload bytes={}", payload.len()),
+        );
+        return false;
+    };
     world.set_player_rot(player_key, yaw, pitch);
     interaction.acknowledge_sequence(sequence);
     interaction.creative = world.player_has_infinite_materials(player_key);
-    world.start_using_item(player_key, hand)
+    crate::block_interaction::bow_trace(
+        "use_packet_received",
+        || format!("player_key={player_key} hand={hand} sequence={sequence} yaw={yaw:.2} pitch={pitch:.2}"),
+    );
+    let accepted = world.start_using_item(player_key, hand);
+    if crate::block_interaction::bow_trace_enabled() {
+        let active = world.use_item_remaining_ticks(player_key).is_some();
+        let held = world.inventories.get(&player_key).map(|inventory| {
+            let slot = if hand == 0 { inventory.selected() } else { crate::inventory::SLOT_OFFHAND };
+            inventory.slot(slot)
+        }).unwrap_or_default();
+        let is_bow = held.item == crate::items::item_registry().id_of("bow").map(|id| id as u32);
+        let cooldown = world.item_on_cooldown(player_key, &held);
+        let arrow_id = crate::items::item_registry().id_of("arrow").map(|id| id as u32);
+        let ammo_available = world.inventories.get(&player_key).is_some_and(|inventory| {
+            arrow_id.is_some_and(|arrow| (0..crate::inventory::SLOT_COUNT)
+                .any(|slot| inventory.slot(slot).item == Some(arrow)))
+        });
+        let reason = if accepted { "accepted" }
+            else if active { "already_using_or_active_state_retained" }
+            else if !is_bow { "not_bow_or_unusable_item" }
+            else if cooldown { "cooldown" }
+            else if !ammo_available && !interaction.creative { "no_ammo" }
+            else { "other_rejection" };
+        crate::block_interaction::bow_trace(
+            "use_start_result",
+            || format!("player_key={player_key} hand={hand} sequence={sequence} accepted={accepted} reason={reason} active_remaining={:?} ammo_available={ammo_available} creative={}",
+                world.use_item_remaining_ticks(player_key), interaction.creative),
+        );
+    }
+    accepted
 }
 
 /// Native ServerEntity equipment changes go to currently tracking viewers.

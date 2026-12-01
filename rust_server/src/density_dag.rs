@@ -756,6 +756,30 @@ impl DagWorld {
         self.noise_ids.iter().position(|n| n == name).map(|i| &self.noise_stacks[i])
     }
 
+    /// Native RandomState.getOrCreateRandomFactory(id) for Xoroshiro Overworld.
+    pub fn positional_random_factory(&self, id: &str) -> (i64, i64) {
+        let mut level_random = Xoroshiro128PlusPlus::new(self.seed);
+        let base = level_random.fork_positional();
+        let mut named = Xoroshiro128PlusPlus::from_hash_of(id, base.0, base.1);
+        named.fork_positional()
+    }
+
+    /// Sample an embedded named density function outside the noise-router map.
+    pub fn sample_function(&self, name: &str, x: i32, y: i32, z: i32) -> Result<f32, String> {
+        let key = name.strip_prefix("minecraft:").unwrap_or(name);
+        let root = self.root(key).ok_or_else(|| format!("no density function {name}"))?;
+        self.sample(root, x, y, z)
+    }
+
+    /// Sample a named NormalNoise with the scales declared by noise settings.
+    pub fn sample_scaled_noise(
+        &self, name: &str, x: i32, y: i32, z: i32, xz_scale: f64, y_scale: f64,
+    ) -> Result<f32, String> {
+        let stack = self.noise_stack(name.strip_prefix("minecraft:").unwrap_or(name))
+            .ok_or_else(|| format!("no noise {name}"))?;
+        Ok(stack.get(x as f64 * xz_scale, y as f64 * y_scale, z as f64 * xz_scale))
+    }
+
     pub fn root(&self, name: &str) -> Option<usize> {
         self.entry.get(name).copied()
     }

@@ -331,6 +331,41 @@ pub fn full_chunk_to_nbt(
     sections: &[(i8, Compound)],
     heightmaps: &[(String, Vec<i64>)],
 ) -> Compound {
+    full_chunk_to_nbt_with_post_processing(x,z,status,last_update,inhabited_time,sections,heightmaps,&[])
+}
+
+/// Full chunk writer that preserves Native ProtoChunk post-processing markers.
+pub fn full_chunk_to_nbt_with_post_processing(
+    x: i32,
+    z: i32,
+    status: &str,
+    last_update: i64,
+    inhabited_time: i64,
+    sections: &[(i8, Compound)],
+    heightmaps: &[(String, Vec<i64>)],
+    post_processing: &[(i32, i32, i32)],
+) -> Compound {
+    full_chunk_to_nbt_with_native_tick_lists(
+        x, z, status, last_update, inhabited_time, sections, heightmaps,
+        Some(&[]), Some(&[]), post_processing,
+    )
+}
+
+/// Full chunk writer preserving opaque Native tick lists and post-processing.
+/// Tick records stay in chunk NBT and are not imported into the project runtime
+/// queues, whose independently owned work is stored in its sidecar.
+pub fn full_chunk_to_nbt_with_native_tick_lists(
+    x: i32,
+    z: i32,
+    status: &str,
+    last_update: i64,
+    inhabited_time: i64,
+    sections: &[(i8, Compound)],
+    heightmaps: &[(String, Vec<i64>)],
+    block_ticks: Option<&[Tag]>,
+    fluid_ticks: Option<&[Tag]>,
+    post_processing: &[(i32, i32, i32)],
+) -> Compound {
     let mut c = Compound::new();
     c.put_string("Status", &status);
     c.put_int("xPos", x);
@@ -348,9 +383,23 @@ pub fn full_chunk_to_nbt(
         secs.push(Tag::Compound(sc.clone()));
     }
     c.put("sections", Tag::List(secs));
-    c.put("block_ticks", Tag::List(Vec::new()));
-    c.put("fluid_ticks", Tag::List(Vec::new()));
-    c.put("PostProcessing", Tag::List(Vec::new()));
+    if let Some(ticks) = block_ticks { c.put("block_ticks", Tag::List(ticks.to_vec())); }
+    if let Some(ticks) = fluid_ticks { c.put("fluid_ticks", Tag::List(ticks.to_vec())); }
+    let section_count=crate::worldgen::SECTION_COUNT;
+    let mut pending:Vec<Vec<Tag>>=vec![Vec::new();section_count];
+    for &(bx,by,bz) in post_processing {
+        assert!(
+            (crate::worldgen::MIN_Y..crate::worldgen::MAX_Y).contains(&by),
+            "PostProcessing marker Y={by} is outside the chunk build height"
+        );
+        let section=((by-crate::worldgen::MIN_Y)>>4) as usize;
+        let packed=((bx&15) as u16)|((((by&15) as u16)<<4))|((((bz&15) as u16)<<8));
+        pending[section].push(Tag::Short(packed as i16));
+    }
+    let post_processing=if post_processing.is_empty(){Vec::new()}else{
+        pending.into_iter().map(Tag::List).collect()
+    };
+    c.put("PostProcessing", Tag::List(post_processing));
     c.put("Entities", Tag::List(Vec::new()));
     c.put("block_entities", Tag::List(Vec::new()));
     c.put("structures", Tag::Compound(Compound::new()));
@@ -371,6 +420,18 @@ pub struct ChunkNbt {
     pub data_version: Option<i32>,
     /// E82: `block_entities` list（每个 compound 含 id/x/y/z + `Items`）。
     pub block_entities: Vec<Compound>,
+    /// Opaque Native saved ticks, retained without scheduling them in FluidRuntime.
+    pub block_ticks: Option<Vec<Tag>>,
+    pub fluid_ticks: Option<Vec<Tag>>,
+    pub post_processing: Vec<(i32,i32,i32)>,
+}
+
+fn optional_tick_list(c: &Compound, name: &str) -> Result<Option<Vec<Tag>>, String> {
+    match c.get(name) {
+        None => Ok(None),
+        Some(Tag::List(entries)) => Ok(Some(entries.clone())),
+        Some(_) => Err(format!("{name} is not a list")),
+    }
 }
 
 pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
@@ -406,6 +467,25 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
             }
         }
     }
+    let block_ticks = optional_tick_list(c, "block_ticks")?;
+    let fluid_ticks = optional_tick_list(c, "fluid_ticks")?;
+    let mut post_processing=Vec::new();
+    if let Some(raw)=c.get("PostProcessing") {
+        let Tag::List(outer)=raw else { return Err("PostProcessing is not a list".into()); };
+        for (section, entries) in outer.iter().enumerate() {
+            if section>=crate::worldgen::SECTION_COUNT { return Err("PostProcessing exceeds chunk section count".into()); }
+            let Tag::List(entries)=entries else { return Err("PostProcessing section is not a list".into()); };
+            let section_y=(crate::worldgen::MIN_Y>>4) as i32+section as i32;
+            for entry in entries {
+                let Tag::Short(raw)=entry else { return Err("PostProcessing entry is not a short".into()); };
+                let packed=*raw as u16;
+                let bx=get_i32("xPos")*16+(packed&15) as i32;
+                let by=section_y*16+((packed>>4)&15) as i32;
+                let bz=get_i32("zPos")*16+((packed>>8)&15) as i32;
+                post_processing.push((bx,by,bz));
+            }
+        }
+    }
     Ok(ChunkNbt {
         x: get_i32("xPos"),
         z: get_i32("zPos"),
@@ -417,6 +497,9 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
         heightmaps,
         data_version: c.get(DATA_VERSION_TAG).and_then(|t| if let Tag::Int(i) = t { Some(*i) } else { None }),
         block_entities,
+        block_ticks,
+        fluid_ticks,
+        post_processing,
     })
 }
 
@@ -463,6 +546,66 @@ pub fn chunk_from_bytes(buf: &[u8]) -> Result<Compound, nbt::NbtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_processing_positions_round_trip_native_short_encoding_at_negative_chunk_coords() {
+        let positions=[(-1,64,35),(-15,-62,33),(-16,-63,32)];
+        let nbt=full_chunk_to_nbt_with_post_processing(-1,2,"full",0,0,&[],&[],&positions);
+        let parsed=full_chunk_from_nbt(&nbt).unwrap();
+        // Native encodes PostProcessing as one list per section. The readback
+        // order is therefore section order (low section before high), while
+        // entry order inside a section remains stable; no global insertion
+        // order exists in this NBT shape. The two lower-section positions
+        // intentionally retain their input order despite the higher marker
+        // appearing first in the source slice.
+        assert_eq!(parsed.post_processing, [positions[1],positions[2],positions[0]]);
+        assert_eq!(nbt.get_list("PostProcessing").unwrap().len(),crate::worldgen::SECTION_COUNT);
+    }
+
+    #[test]
+    fn native_tick_lists_preserve_presence_and_contents() {
+        let mut native_tick = Compound::new();
+        native_tick.put_string("i", "minecraft:water");
+        native_tick.put_int("x", -1);
+        native_tick.put_int("y", 12);
+        native_tick.put_int("z", 31);
+        native_tick.put_int("t", 5);
+        native_tick.put_string("p", "normal");
+        let block_ticks = vec![Tag::Compound(native_tick.clone())];
+        let fluid_ticks = vec![Tag::Compound(native_tick)];
+        let full = full_chunk_to_nbt_with_native_tick_lists(
+            -1, 1, "full", 1234, 0, &[], &[],
+            Some(&block_ticks), Some(&fluid_ticks), &[],
+        );
+        let parsed = full_chunk_from_nbt(&full).unwrap();
+        assert_eq!(parsed.last_update, 1234);
+        assert_eq!(parsed.block_ticks, Some(block_ticks.clone()));
+        assert_eq!(parsed.fluid_ticks, Some(fluid_ticks.clone()));
+
+        let absent = full_chunk_to_nbt_with_native_tick_lists(
+            0, 0, "full", 0, 0, &[], &[], None, None, &[],
+        );
+        let parsed_absent = full_chunk_from_nbt(&absent).unwrap();
+        assert_eq!(parsed_absent.block_ticks, None);
+        assert_eq!(parsed_absent.fluid_ticks, None);
+    }
+
+    #[test]
+    fn malformed_native_tick_list_types_are_rejected() {
+        let mut full = full_chunk_to_nbt_with_native_tick_lists(
+            0, 0, "full", 0, 0, &[], &[], Some(&[]), Some(&[]), &[],
+        );
+        full.put_int("block_ticks", 1);
+        let error = match full_chunk_from_nbt(&full) { Ok(_) => panic!("invalid block tick type accepted"), Err(error) => error };
+        assert!(error.contains("block_ticks is not a list"));
+
+        let mut full = full_chunk_to_nbt_with_native_tick_lists(
+            0, 0, "full", 0, 0, &[], &[], Some(&[]), Some(&[]), &[],
+        );
+        full.put_int("fluid_ticks", 1);
+        let error = match full_chunk_from_nbt(&full) { Ok(_) => panic!("invalid fluid tick type accepted"), Err(error) => error };
+        assert!(error.contains("fluid_ticks is not a list"));
+    }
 
     #[test]
     fn data_layer_nibble_round_trip() {

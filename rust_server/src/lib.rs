@@ -1,4 +1,5 @@
 mod blocks;
+mod aquifer;
 mod blocks_data;
 mod worldgen;
 mod heightmap_predicates;

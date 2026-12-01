@@ -140,6 +140,23 @@ use crate::entity_types::EntityRegistry;
 use crate::protocol::{read_varint, write_varint};
 use crate::worldgen::{is_fluid, WorldChunk, HEIGHT, MIN_Y};
 
+/// Opt-in ordinary-bow diagnostics. Disabled unless explicitly set to `1`.
+pub(crate) fn bow_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MC_BOW_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+pub(crate) fn bow_trace(event: &str, detail: impl FnOnce() -> String) {
+    if !bow_trace_enabled() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    eprintln!("[bow] at_ms={now} event={event} {}", detail());
+}
+
 // Canonical ids live in `game_packets_data.rs` (generated from
 //
 // GameProtocols.java and validated against a live 26.3 server).
@@ -823,6 +840,16 @@ pub struct BlockWorld {
     ///
 /// S2 (E56): the scheduled-tick fluid runtime (`LevelTicks`).
     pub fluid: crate::fluid_dynamics::FluidRuntime,
+    /// Immediate block changes caused by chunk-generation post-processing,
+    /// sent through the existing fluid update broadcast path on the next tick.
+    pending_fluid_updates: Vec<(Pos,u32)>,
+    /// Persisted generation markers waiting for their complete 3x3 horizontal
+    /// neighborhood. The queue is runtime-only; the marker list in each chunk
+    /// remains the durable source of truth.
+    pending_fluid_marker_chunks: std::collections::VecDeque<(i32, i32)>,
+    queued_fluid_marker_chunks: std::collections::HashSet<(i32, i32)>,
+    processing_fluid_marker_pump: bool,
+    last_fluid_marker_pump_at: Option<std::time::Instant>,
     ///
 /// S2 (E56): wall clock of the last global fluid tick, so N connections
     /// advance the shared world at 20 Hz total instead of 20·N
@@ -1178,6 +1205,11 @@ impl BlockWorld {
             next_entity_id: 1001,
             fluid_levels: HashMap::new(),
             fluid: crate::fluid_dynamics::FluidRuntime::new(),
+            pending_fluid_updates: Vec::new(),
+            pending_fluid_marker_chunks: std::collections::VecDeque::new(),
+            queued_fluid_marker_chunks: std::collections::HashSet::new(),
+            processing_fluid_marker_pump: false,
+            last_fluid_marker_pump_at: None,
             last_fluid_tick: None,
             mobs: std::collections::BTreeMap::new(),
             spawner: crate::mob_spawn::MobSpawner::new(seed),
@@ -2522,6 +2554,7 @@ impl BlockWorld {
     }
 
     pub fn tick_world_at(&mut self, now: std::time::Instant) -> u32 {
+        self.pump_generated_fluid_markers(now);
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
         const MAX_CATCH_UP: u32 = 4;
         let Some(mut last) = self.last_world_tick else {
@@ -4657,6 +4690,7 @@ impl BlockWorld {
     pub fn release_using_item(&mut self, key: u64) -> bool {
         let Some(started) = self.use_item_snapshot.get(&key).cloned() else {
             self.use_item_remaining.remove(&key);
+            crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=no_active_use"));
             return false;
         };
         self.use_item_snapshot.remove(&key);
@@ -4669,16 +4703,28 @@ impl BlockWorld {
         // Native refreshes the active hand stack every tick and compares item
         // identity, so changing hotbar slots to another bow keeps using it.
         if current.1.item != started.stack.item
-            || current.1.item != item_id_of("bow").map(|id| id as u32) { return false; }
+            || current.1.item != item_id_of("bow").map(|id| id as u32) {
+            crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=held_item_changed"));
+            return false;
+        }
         let arrow_slot = self.find_plain_arrow_slot(key);
         let creative = self.player_has_infinite_materials(key);
-        if arrow_slot.is_none() && !creative { return false; }
+        if arrow_slot.is_none() && !creative {
+            crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=no_ammo creative=false"));
+            return false;
+        }
         let used_ticks = (72_000i32.saturating_sub(remaining)).max(0);
         let draw = used_ticks as f32 / 20.0;
         let power = ((draw * draw + 2.0 * draw) / 3.0).min(1.0) as f64;
-        if power < 0.1 { return false; }
+        if power < 0.1 {
+            crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=underpowered used_ticks={used_ticks} power={power:.4}"));
+            return false;
+        }
 
-        let Some(&(x, y, z)) = self.players.get(&key) else { return false; };
+        let Some(&(x, y, z)) = self.players.get(&key) else {
+            crate::block_interaction::bow_trace("release_rejected", || format!("player_key={key} reason=no_player_position used_ticks={used_ticks}"));
+            return false;
+        };
         let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
         let yaw = (yaw as f64).to_radians();
         let pitch = (pitch as f64).to_radians();
@@ -4699,7 +4745,7 @@ impl BlockWorld {
         self.item_rng = rng;
         let velocity = (direction.0 * speed, direction.1 * speed, direction.2 * speed);
         let origin = (x, y + PLAYER_EYE_HEIGHT - 0.1, z);
-        self.shoot_bow_arrow(Some(key), origin, velocity, power == 1.0, creative);
+        let arrow_id = self.shoot_bow_arrow(Some(key), origin, velocity, power == 1.0, creative);
         self.award_consumable_item_used(key, &current.1);
 
         if !creative {
@@ -4714,6 +4760,14 @@ impl BlockWorld {
                 else { bow.set_damage_value(damage); inv.set_slot(current.0, bow); }
             }
         }
+        crate::block_interaction::bow_trace(
+            "arrow_created",
+            || format!("player_key={key} arrow_id={arrow_id} used_ticks={used_ticks} power={power:.4} creative={creative} ammo_slot={} ammo_consumed={} bow_durability_applied={} origin=({x:.3},{:.3},{z:.3}) velocity=({:.5},{:.5},{:.5}) critical={} pickup={}",
+                arrow_slot.map_or_else(|| "none".to_string(), |slot| slot.to_string()),
+                !creative, !creative && current.1.is_damageable(),
+                origin.1, velocity.0, velocity.1, velocity.2, power == 1.0,
+                if creative { "creative_only" } else { "allowed" }),
+        );
         true
     }
 
@@ -7088,6 +7142,110 @@ impl BlockWorld {
         if dirty_on_insert {
             self.dirty_chunks.insert((cx, cz));
         }
+        self.postprocess_chunk_fluid_markers(cx,cz);
+    }
+
+    /// Queue markers locally when a chunk becomes visible. The chunk's marker
+    /// list remains the durable source of truth until the retry pump consumes it.
+    fn postprocess_chunk_fluid_markers(&mut self, cx: i32, cz: i32) {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let (Some(candidate_x), Some(candidate_z)) = (cx.checked_add(dx), cz.checked_add(dz)) else {
+                    continue;
+                };
+                self.enqueue_fluid_marker_chunk(candidate_x, candidate_z);
+            }
+        }
+    }
+
+    fn enqueue_fluid_marker_chunk(&mut self, cx: i32, cz: i32) {
+        let has_markers = self.chunks.get(&(cx, cz))
+            .is_some_and(|chunk| !chunk.generated_fluid_postprocess.is_empty());
+        if has_markers && self.queued_fluid_marker_chunks.insert((cx, cz)) {
+            self.pending_fluid_marker_chunks.push_back((cx, cz));
+        }
+    }
+
+    /// A marker tick can inspect horizontal slopes beyond its immediate target.
+    /// A complete 3x3 loaded neighborhood covers that search at chunk corners.
+    fn fluid_marker_neighborhood_loaded(&self, cx: i32, cz: i32) -> bool {
+        (-1..=1).all(|dx| (-1..=1).all(|dz| {
+            cx.checked_add(dx).zip(cz.checked_add(dz))
+                .is_some_and(|key| self.chunks.contains_key(&key))
+        }))
+    }
+
+    /// Examine a bounded number of durable marker candidates per pump (at most 20 Hz).
+    /// Chunk publication only enqueues candidates, so a fluid write cannot recursively
+    /// publish and postprocess another chunk while the pump is active.
+    fn pump_generated_fluid_markers(&mut self, now: std::time::Instant) {
+        const MAX_CANDIDATES_PER_PUMP: usize = 64;
+        if self.processing_fluid_marker_pump {
+            return;
+        }
+        if self.last_fluid_marker_pump_at.is_some_and(|last| {
+            now.saturating_duration_since(last) < std::time::Duration::from_millis(50)
+        }) {
+            return;
+        }
+        self.last_fluid_marker_pump_at = Some(now);
+        self.processing_fluid_marker_pump = true;
+        let perf = crate::aquifer::perf_trace_enabled();
+        let started = perf.then(std::time::Instant::now);
+        let mut examined_count = 0usize;
+        let mut processed_count = 0usize;
+        let mut updates_generated = 0usize;
+        let mut max_marker_us = 0u128;
+
+        while examined_count < MAX_CANDIDATES_PER_PUMP {
+            let Some((cx, cz)) = self.pending_fluid_marker_chunks.pop_front() else { break };
+            examined_count += 1;
+            self.queued_fluid_marker_chunks.remove(&(cx, cz));
+            if !self.fluid_marker_neighborhood_loaded(cx, cz) {
+                // A later neighboring chunk publication enqueues this candidate
+                // again; do not poll or spin while its ring is unavailable.
+                continue;
+            }
+            let Some(pos) = self.chunks.get(&(cx, cz))
+                .and_then(|chunk| chunk.generated_fluid_postprocess.first().copied())
+            else {
+                continue;
+            };
+
+            let marker_started = perf.then(std::time::Instant::now);
+            let mut runtime = std::mem::take(&mut self.fluid);
+            self.fluid = runtime.stub_placeholder();
+            let updates = runtime.postprocess_generated_position(self, pos);
+            let during = std::mem::take(&mut self.fluid);
+            runtime.absorb(during);
+            self.fluid = runtime;
+            if perf {
+                updates_generated += updates.len();
+            }
+            self.pending_fluid_updates.extend(updates);
+
+            // Remove only this completed marker. Any remaining marker survives
+            // save/reopen and is queued for another tick.
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
+                if let Some(index) = chunk.generated_fluid_postprocess.iter().position(|p| *p == pos) {
+                    chunk.generated_fluid_postprocess.remove(index);
+                    self.dirty_chunks.insert((cx, cz));
+                }
+            }
+            if let Some(marker_started) = marker_started {
+                max_marker_us = max_marker_us.max(marker_started.elapsed().as_micros());
+            }
+            processed_count += 1;
+            self.enqueue_fluid_marker_chunk(cx, cz);
+        }
+
+        self.processing_fluid_marker_pump = false;
+        if let Some(started) = started {
+            crate::aquifer::perf_trace(
+                "marker_postprocess",
+                &format!("examined_count={examined_count} processed_count={processed_count} updates_generated={updates_generated} total_us={} max_marker_us={max_marker_us}", started.elapsed().as_micros()),
+            );
+        }
     }
 
     pub fn try_chunk_generation_job_if_missing(&mut self, cx: i32, cz: i32) -> Result<Option<ChunkGenerationJob>, String> {
@@ -8872,7 +9030,7 @@ impl BlockWorld {
     pub fn tick_fluids_at(&mut self, now: std::time::Instant) -> Vec<(Pos, u32)> {
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
         const MAX_CATCH_UP: u32 = 4;
-        let mut updates = Vec::new();
+        let mut updates = std::mem::take(&mut self.pending_fluid_updates);
         let Some(mut last) = self.last_fluid_tick else {
             self.last_fluid_tick = Some(now);
             return updates;
@@ -10262,7 +10420,11 @@ impl PlayerInteraction {
             // E361: `LivingEntity#releaseUsingItem` cancels a timed use.
             Action::ReleaseUseItem => {
                 if let Some(key) = self.player_key {
-                    world.release_using_item(key);
+                    let released = world.release_using_item(key);
+                    crate::block_interaction::bow_trace(
+                        "release_dispatch",
+                        || format!("player_key={key} accepted={released} sequence={}", packet.sequence),
+                    );
                 }
                 self.ack(packet.sequence);
             }
@@ -10722,6 +10884,10 @@ mod tests {
                 .collect(),
             heightmaps: Vec::new(),
             block_entities: Vec::new(),
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
         }
     }
 
@@ -11728,6 +11894,128 @@ mod tests {
     }
 
     #[test]
+    fn aquifer_postprocessing_enters_fluid_sidecar_and_is_not_replayed_after_reopen() {
+        let dir=std::env::temp_dir().join(format!(
+            "re_minecraft_aquifer_postprocess_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).expect("create unique aquifer marker test world");
+        let pos=(8,64,8);
+        let mut generated=crate::worldgen::generate_flat_chunk(0,0,4311);
+        generated.set_block_in_section(8,64,8,crate::worldgen::WATER);
+        generated.generated_fluid_postprocess.push(pos);
+        let expected_ticks;
+        {
+            let mut world=BlockWorld::with_storage(4311,&dir);
+            world.insert_generated_chunk_if_missing(0,0,generated);
+            assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess,vec![pos],"publication defers until the horizontal marker neighborhood exists");
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    if dx==0&&dz==0{continue;}
+                    world.insert_generated_chunk_if_missing(dx,dz,crate::worldgen::generate_flat_chunk(dx,dz,4311));
+                }
+            }
+            world.pump_generated_fluid_markers(std::time::Instant::now());
+            assert!(world.chunk(0,0).unwrap().generated_fluid_postprocess.is_empty());
+            assert_eq!(world.block((8,63,8)),Some(crate::worldgen::WATER),"the ready marker pump must actually spread the source downward");
+            expected_ticks=world.fluid.saved_ticks();
+            assert!(!expected_ticks.is_empty(),"generated postprocessing must retain future runtime fluid ticks");
+            world.save_world().unwrap();
+        }
+        let mut reopened=BlockWorld::with_storage(4311,&dir);
+        assert_eq!(reopened.fluid.saved_ticks(),expected_ticks);
+        assert!(reopened.try_chunk_generation_job_if_missing(0,0).unwrap().is_none());
+        assert!(reopened.chunk(0,0).unwrap().generated_fluid_postprocess.is_empty());
+        reopened.pump_generated_fluid_markers(std::time::Instant::now()+std::time::Duration::from_millis(50));
+        assert_eq!(reopened.fluid.saved_ticks(),expected_ticks,"loading a processed chunk must not enqueue its generation marker again");
+        assert_eq!(reopened.block((8,63,8)),Some(crate::worldgen::WATER),"the result persists after marker consumption");
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn aquifer_lava_marker_waits_for_3x3_then_converts_water_at_chunk_edge() {
+        let lava_pos=(15,101,8);
+        let flowing_lava_pos=(15,100,8);
+        let water_pos=(16,100,8);
+        let mut generated=crate::worldgen::generate_flat_chunk(0,0,4312);
+        generated.set_block_in_section(lava_pos.0 as usize,lava_pos.1,lava_pos.2 as usize,crate::worldgen::LAVA);
+        generated.generated_fluid_postprocess.push(lava_pos);
+        let mut east=crate::worldgen::generate_flat_chunk(1,0,4312);
+        east.set_block_in_section(0,water_pos.1,water_pos.2 as usize,crate::worldgen::WATER);
+
+        let mut world=BlockWorld::new(4312);
+        world.insert_generated_chunk_if_missing(0,0,generated);
+        world.insert_generated_chunk_if_missing(1,0,east);
+        let start=std::time::Instant::now();
+        world.pump_generated_fluid_markers(start);
+        assert_eq!(world.block(water_pos),Some(crate::worldgen::WATER),"an incomplete ring must not partially process the lava marker");
+        assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess,vec![lava_pos]);
+        assert_eq!(world.chunks.len(),2,"the marker pump must not generate missing chunks");
+
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx==0&&dz==0{continue;}
+                if dx==1&&dz==0{continue;}
+                world.insert_generated_chunk_if_missing(dx,dz,crate::worldgen::generate_flat_chunk(dx,dz,4312));
+            }
+        }
+        world.pump_generated_fluid_markers(start+std::time::Duration::from_millis(50));
+        assert!(world.chunk(0,0).unwrap().generated_fluid_postprocess.is_empty());
+        assert_eq!(world.block(water_pos),Some(crate::worldgen::WATER),"the east-neighbor water remains water");
+        assert_eq!(world.block(flowing_lava_pos),Some(crate::fluid_dynamics::cobblestone_block()),"flowing lava touching east-neighbor water converts to cobblestone");
+        assert_eq!(world.chunks.len(),9,"lava postprocessing must stay inside the loaded 3x3 ring");
+    }
+
+    #[test]
+    fn native_chunk_tick_lists_survive_modify_save_and_cold_reopen_opaque() {
+        let dir=std::env::temp_dir().join(format!(
+            "re_minecraft_native_chunk_ticks_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut chunk=crate::worldgen::generate_flat_chunk(0,0,4312);
+        chunk.native_last_update=1234;
+        let make_tick=|id:&str,x:i32,y:i32,z:i32,delay:i32| {
+            let mut tick=crate::nbt::Compound::new();
+            tick.put_string("i",id);tick.put_int("x",x);tick.put_int("y",y);tick.put_int("z",z);
+            tick.put_int("t",delay);tick.put_string("p","normal");
+            crate::nbt::Tag::Compound(tick)
+        };
+        let expected_block=vec![make_tick("minecraft:stone",3,70,4,8)];
+        let expected_fluid=vec![make_tick("minecraft:water",5,66,6,11)];
+        chunk.native_block_ticks=Some(expected_block.clone());
+        chunk.native_fluid_ticks=Some(expected_fluid.clone());
+        {
+            let mut storage=crate::storage::WorldStorage::open(&dir);
+            storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();
+        }
+
+        let expected_sidecar_block;
+        let expected_sidecar_fluid;
+        {
+            let mut world=BlockWorld::with_storage(4312,&dir);
+            world.get_or_generate(0,0);
+            assert_eq!(world.fluid.saved_ticks(),Vec::new(),"opaque Native fluid_ticks are not imported into FluidRuntime");
+            assert_eq!(world.block_ticks.saved_ticks(),Vec::new(),"opaque Native block_ticks are not imported into BlockTicks");
+            assert!(world.set_block((2,64,2),crate::worldgen::STONE),"test mutation must modify the loaded chunk");
+            expected_sidecar_block=world.block_ticks.saved_ticks();
+            expected_sidecar_fluid=world.fluid.saved_ticks();
+            world.save_world().unwrap();
+        }
+
+        let mut reopened=BlockWorld::with_storage(4312,&dir);
+        let reopened_chunk=reopened.get_or_generate(0,0);
+        assert_eq!(reopened_chunk.native_last_update,1234);
+        assert_eq!(reopened_chunk.native_block_ticks,Some(expected_block));
+        assert_eq!(reopened_chunk.native_fluid_ticks,Some(expected_fluid));
+        assert_eq!(reopened.block_ticks.saved_ticks(),expected_sidecar_block,"only project-owned scheduled work is restored into its sidecar queue");
+        assert_eq!(reopened.fluid.saved_ticks(),expected_sidecar_fluid);
+        assert_eq!(reopened.block((2,64,2)),Some(crate::worldgen::STONE));
+        drop(reopened);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn support_loss_has_no_tool_context_or_self_drop_fallback() {
         let mut world = BlockWorld::new(777);
         world.get_or_generate(0, 0);
@@ -12007,8 +12295,8 @@ mod tests {
     }
     #[test]
     fn e249_unknown_chunk_component_blocks_save_without_overwrite(){
-        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=crate::worldgen::generate_chunk(0,0,42);let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
-        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+        let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=crate::worldgen::generate_chunk(0,0,42);chunk.generated_fluid_postprocess.push((8,64,8));let pending_markers=chunk.generated_fluid_postprocess.clone();let mut expected_markers=pending_markers.clone();expected_markers.sort_by_key(|(_,y,_)|y.div_euclid(16));let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
+        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess,expected_markers,"failed block-entity restoration must retain every unprocessed marker (allowing only Native section-bucket ordering)");assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess.len(),pending_markers.len(),"NBT section bucketing must not hide lost markers");assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
     }
 
     #[test]
@@ -12135,6 +12423,10 @@ mod tests {
             block_entities: vec![crate::feature_placement::BlockEntity {
                 x: pos.0, y: pos.1, z: pos.2, id: "minecraft:chest".into(), data,
             }],
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
         };
         let restored = BlockWorld::container_items_from_chunk(&chunk);
         assert_eq!(restored.len(), 1);
@@ -12186,7 +12478,7 @@ mod tests {
             stack.set_repair_cost(cost);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request(name).unwrap());slots[index]=stack;
         }
         world.block_entities.set_slots(pos,&slots);
-        let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}]};
+        let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}],generated_fluid_postprocess:Vec::new(),native_last_update:0,native_block_ticks:Some(Vec::new()),native_fluid_ticks:Some(Vec::new())};
         world.embed_container_items(&mut chunk).unwrap();
         let bytes=crate::nbt::to_bytes(&chunk.block_entities[0].data,"");
         let(_,restored)=crate::nbt::from_bytes(&bytes).unwrap();chunk.block_entities[0].data=restored;
@@ -17407,6 +17699,173 @@ mod tests {
         // pending.
         // assert!(it.tick(&mut w).iter().all(|e| !matches!(e, Effect::Ack { .. })));
         }
+
+    #[test]
+    fn generated_fluid_marker_defers_across_cold_chunk_roundtrip_until_3x3_is_loaded() {
+        let pos = (15, 100, 8);
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_fluid_marker_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).expect("create unique fluid-marker test world");
+        let make_source = || {
+            let mut chunk = crate::worldgen::generate_flat_chunk(0, 0, 42);
+            chunk.set_block_in_section(15, 100, 8, crate::worldgen::WATER);
+            chunk.generated_fluid_postprocess.push(pos);
+            chunk
+        };
+
+        let mut first = BlockWorld::with_storage(42, &dir);
+        first.insert_generated_chunk_if_missing(0, 0, make_source());
+        let pump_started = std::time::Instant::now();
+        first.pump_generated_fluid_markers(pump_started);
+        assert_eq!(first.chunks.len(), 1, "deferred marker must not generate missing neighbors");
+        assert_eq!(first.chunks[&(0, 0)].generated_fluid_postprocess, vec![pos]);
+        first.save_world().expect("deferred marker is saved with its chunk");
+        drop(first);
+
+        // Reopen the actual Anvil-backed world while its complete marker ring is absent.
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        reopened.pump_generated_fluid_markers(pump_started + std::time::Duration::from_millis(50));
+        assert_eq!(reopened.chunks[&(0, 0)].generated_fluid_postprocess, vec![pos]);
+
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 { continue; }
+                let chunk = crate::worldgen::generate_flat_chunk(dx, dz, 42);
+                reopened.insert_generated_chunk_if_missing(dx, dz, chunk);
+            }
+        }
+        let stone = crate::worldgen::STONE;
+        for x in 14..=16 {
+            for z in 7..=9 {
+                assert!(reopened.set_block_raw((x, 99, z), stone));
+            }
+        }
+
+        reopened.pump_generated_fluid_markers(pump_started + std::time::Duration::from_millis(100));
+        assert!(reopened.chunks[&(0, 0)].generated_fluid_postprocess.is_empty());
+        assert_eq!(reopened.chunks.len(), 9, "marker processing only touches loaded chunks");
+        assert!(reopened.fluid_state((16, 100, 8)).is_some(), "water should spread into the loaded east neighbor");
+        assert!(reopened.pending_fluid_marker_chunks.is_empty());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_mcc_fluid_marker_processes_saves_and_reopens_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_external_fluid_marker_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).expect("create unique external marker test world");
+        let marker = (15, 100, 8);
+        let mut chunk = crate::worldgen::generate_flat_chunk(0, 0, 4313);
+        chunk.set_block_in_section(marker.0 as usize, marker.1, marker.2 as usize, crate::worldgen::WATER);
+        chunk.generated_fluid_postprocess.push(marker);
+
+        // Force the real 1 MiB external .mcc path with deterministic high-entropy NBT.
+        let mut state = 0x91E1_0DA5u32;
+        let padding = (0..1_100_000).map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8 as i8
+        }).collect();
+        let mut block_entity_data = crate::nbt::Compound::new();
+        block_entity_data.put_list("Items", Vec::new());
+        block_entity_data.put_byte_array("external_test_padding", padding);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 2, y: 80, z: 2, id: "minecraft:chest".into(), data: block_entity_data,
+        });
+        {
+            let mut storage = crate::storage::WorldStorage::open(&dir);
+            storage.save_chunk(&chunk).expect("stage marker chunk");
+            storage.flush().expect("write external .mcc");
+            let (_, external) = storage.load_chunk_checked_with_source(0, 0)
+                .expect("read external marker chunk").expect("stored marker chunk");
+            assert!(external, "fixture must actually use external .mcc storage");
+        }
+
+        let pump_start = std::time::Instant::now();
+        let mut world = BlockWorld::with_storage(4313, &dir);
+        assert!(world.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert!(world.external_chunks.contains(&(0, 0)), "load must keep the real external-source flag");
+        assert_eq!(world.chunks[&(0, 0)].generated_fluid_postprocess, vec![marker]);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 { continue; }
+                world.insert_generated_chunk_if_missing(dx, dz, crate::worldgen::generate_flat_chunk(dx, dz, 4313));
+            }
+        }
+        for x in 14..=16 {
+            for z in 7..=9 {
+                assert!(world.set_block_raw((x, 99, z), crate::worldgen::STONE));
+            }
+        }
+        world.pump_generated_fluid_markers(pump_start);
+        assert!(world.chunks[&(0, 0)].generated_fluid_postprocess.is_empty(),
+            "external marker must be consumed after its 3x3 neighborhood is ready");
+        assert!(world.fluid_state((16, 100, 8)).is_some(), "fluid must spread across the chunk edge");
+        let scheduled = world.fluid.saved_ticks();
+        assert!(!scheduled.is_empty(), "the processed marker must leave ordinary fluid ticks");
+        world.save_world().expect("write updated external chunk and fluid sidecar");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(4313, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert!(reopened.external_chunks.contains(&(0, 0)), "writeback remains a real external chunk");
+        assert!(reopened.chunks[&(0, 0)].generated_fluid_postprocess.is_empty());
+        assert!(reopened.try_chunk_generation_job_if_missing(1, 0).unwrap().is_none(),
+            "cold reopen must load the persisted east neighbor instead of querying an unloaded chunk");
+        assert!(reopened.fluid_state((16, 100, 8)).is_some(), "cross-edge result survives cold reopen");
+        assert_eq!(reopened.fluid.saved_ticks(), scheduled);
+        reopened.pump_generated_fluid_markers(pump_start + std::time::Duration::from_millis(50));
+        assert_eq!(reopened.fluid.saved_ticks(), scheduled, "reopen must not replay the consumed marker");
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fluid_marker_pump_bounds_examined_candidates_and_keeps_fifo_fairness() {
+        let mut world = BlockWorld::new(4314);
+        for index in 0..65 {
+            let cx = index * 4;
+            let marker = (cx * 16 + 8, 100, 8);
+            let mut chunk = empty_light_chunk(cx, 0);
+            chunk.generated_fluid_postprocess.push(marker);
+            world.insert_generated_chunk_if_missing(cx, 0, chunk);
+        }
+
+        let ready_cx = 400;
+        let marker = (ready_cx * 16 + 8, 100, 8);
+        let mut ready = crate::worldgen::generate_flat_chunk(ready_cx, 0, 4314);
+        ready.set_block_in_section(8, 100, 8, crate::worldgen::WATER);
+        ready.generated_fluid_postprocess.push(marker);
+        world.insert_generated_chunk_if_missing(ready_cx, 0, ready);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 { continue; }
+                world.insert_generated_chunk_if_missing(ready_cx + dx, dz,
+                    crate::worldgen::generate_flat_chunk(ready_cx + dx, dz, 4314));
+            }
+        }
+        assert_eq!(world.pending_fluid_marker_chunks.len(), 66);
+        let start = std::time::Instant::now();
+        world.pump_generated_fluid_markers(start);
+        assert_eq!(world.pending_fluid_marker_chunks.len(), 2,
+            "one pump may examine only its 64-candidate budget; tail candidates remain queued");
+        assert_eq!(world.chunks[&(ready_cx, 0)].generated_fluid_postprocess, vec![marker],
+            "the ready tail marker must wait, not be dropped");
+
+        world.pump_generated_fluid_markers(start + std::time::Duration::from_millis(50));
+        assert!(world.chunks[&(ready_cx, 0)].generated_fluid_postprocess.is_empty(),
+            "the next pump reaches and processes the ready marker after earlier unavailable entries");
+        assert!(world.pending_fluid_marker_chunks.is_empty());
+        assert!(world.fluid_state((marker.0, marker.1 - 1, marker.2)).is_some(),
+            "the requeued marker performed its real fluid tick");
+    }
 
     #[test]
     fn world_get_or_generate_is_seeded_and_set_block_updates_heightmaps() {

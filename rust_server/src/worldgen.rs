@@ -377,6 +377,13 @@ pub struct WorldChunk {
     /// Anvil NBT; the wire `ClientboundLevelChunkPacketData` still sends a
     /// zero-length block-entity array (documented boundary, acceptance A3).
     pub block_entities: Vec<crate::feature_placement::BlockEntity>,
+    /// Native `PostProcessing` positions awaiting first-generation fluid update.
+    pub generated_fluid_postprocess: Vec<(i32, i32, i32)>,
+    /// Native chunk tick base and opaque lists. These records are preserved in
+    /// chunk NBT but never copied into the project's sidecar tick queues.
+    pub native_last_update: i64,
+    pub native_block_ticks: Option<Vec<crate::nbt::Tag>>,
+    pub native_fluid_ticks: Option<Vec<crate::nbt::Tag>>,
 }
 
 /// Build a full chunk at `(chunk_x, chunk_z)` with the given seed.
@@ -417,7 +424,10 @@ pub fn generate_chunk_with_profile(
         .expect("temperature volume must evaluate")
         .into_iter().map(f64::from).collect();
     let climate_grid = resolve_biomes(&vanilla, chunk_x, chunk_z, profile);
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, profile, &densities, &temperatures, &climate_grid)
+    let mut aquifer=crate::aquifer::NoiseBasedAquifer::for_volume(
+        &vanilla.world,chunk_x,chunk_z,profile.sea_level,profile.min_y,profile.height,&volume,
+    ).expect("aquifer inputs must evaluate");
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, profile, &densities, &temperatures, &climate_grid,Some(&mut aquifer))
 }
 
 pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
@@ -455,6 +465,10 @@ pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk 
         sections,
         heightmaps,
         block_entities: Vec::new(),
+        generated_fluid_postprocess: Vec::new(),
+        native_last_update: 0,
+        native_block_ticks: Some(Vec::new()),
+        native_fluid_ticks: Some(Vec::new()),
     }
 }
 
@@ -515,7 +529,7 @@ pub fn generate_chunk_bounded(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChu
     // passes an all-plains climate grid — the wire biome palette is not part of
     // the bounded-vs-DAG block regression (see ledger E42/E46).
     let climate_grid = vec!["plains".to_string(); SECTION_COUNT * 64];
-    generate_chunk_from_densities(chunk_x, chunk_z, seed, DimensionProfile::OVERWORLD, &densities, &temperatures, &climate_grid)
+    generate_chunk_from_densities(chunk_x, chunk_z, seed, DimensionProfile::OVERWORLD, &densities, &temperatures, &climate_grid,None)
 }
 
 /// Shared two-pass placement: density → substance (doFill) → material rules
@@ -528,6 +542,7 @@ fn generate_chunk_from_densities(
     densities: &[f32],
     temperatures: &[f64],
     climate_grid: &[String],
+    mut aquifer: Option<&mut crate::aquifer::NoiseBasedAquifer<'_>>,
 ) -> WorldChunk {
     let min_y = profile.min_y;
     let height = profile.height;
@@ -543,6 +558,7 @@ fn generate_chunk_from_densities(
         .collect();
     let mut biome_map = [[BIOME_PLAINS; 16]; 16];
     let mut top_solid = [[min_y - 1; 16]; 16];
+    let mut generated_fluid_postprocess=Vec::new();
     let bedrock_floor_factory = material_rule_random_factory(seed as i64, "minecraft:bedrock_floor");
     let deepslate_factory = material_rule_random_factory(seed as i64, "minecraft:deepslate");
 
@@ -556,18 +572,26 @@ fn generate_chunk_from_densities(
             for yi in 0..height as usize {
                 let by = min_y + yi as i32;
                 let density = densities[volume.index_unchecked(lx as i32, yi as i32, lz as i32)];
-                column[yi] = if is_solid_density(density) {
-                    STONE // null substance → settings.defaultBlock()
-                } else {
-                    // Aquifer.createDisabled → FluidPicker.computeFluid().at(y)
-                    if by < LAVA_LEVEL {
-                        LAVA
-                    } else if by < sea_level {
-                        WATER
-                    } else {
-                        AIR
+                if let Some(aquifer)=aquifer.as_deref_mut() {
+                    let substance=aquifer.compute_substance(wx,by,wz,density as f64)
+                        .expect("aquifer density inputs must evaluate");
+                    let id=match substance.block {
+                        None=>STONE,
+                        Some(crate::aquifer::AquiferBlock::Air)=>AIR,
+                        Some(crate::aquifer::AquiferBlock::Water)=>WATER,
+                        Some(crate::aquifer::AquiferBlock::Lava)=>LAVA,
+                    };
+                    if substance.schedule_fluid_update && matches!(id,WATER|LAVA) {
+                        generated_fluid_postprocess.push((wx,by,wz));
                     }
-                };
+                    column[yi]=id;
+                } else {
+                    column[yi] = if is_solid_density(density) {
+                        STONE
+                    } else if by < LAVA_LEVEL { LAVA }
+                    else if by < sea_level { WATER }
+                    else { AIR };
+                }
             }
 
             // ---- Pass 2a: underground / bedrock_floor material rules ----
@@ -661,7 +685,11 @@ fn generate_chunk_from_densities(
     // Lava below y=-54 is a 15-level source, so caves / fluid pockets are lit.
     crate::light_engine::recompute(&mut sections);
     let heightmaps = compute_heightmaps(&sections);
-    WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities }
+    WorldChunk {
+        x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities,
+        generated_fluid_postprocess, native_last_update: 0,
+        native_block_ticks: Some(Vec::new()), native_fluid_ticks: Some(Vec::new()),
+    }
 }
 
 pub fn send_to_client(h: HeightmapType) -> bool {
@@ -906,14 +934,17 @@ impl WorldChunk {
 
     /// SerializableChunkData (26.3 flat compound, E22).
     pub fn to_full_chunk_nbt(&self) -> Compound {
-        let mut c = chunk_nbt::full_chunk_to_nbt(
+        let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists(
             self.x,
             self.z,
             "full",
-            0,
+            self.native_last_update,
             0,
             &self.to_nbt_sections(),
             &self.heightmap_nbt(),
+            self.native_block_ticks.as_deref(),
+            self.native_fluid_ticks.as_deref(),
+            &self.generated_fluid_postprocess,
         );
         c.put("block_entities",
               crate::feature_placement::block_entities_nbt(&self.block_entities));
@@ -1019,6 +1050,10 @@ impl WorldChunk {
                     })
                 })
                 .collect(),
+            generated_fluid_postprocess: nbt.post_processing,
+            native_last_update: nbt.last_update,
+            native_block_ticks: nbt.block_ticks,
+            native_fluid_ticks: nbt.fluid_ticks,
         })
     }
 
@@ -1364,6 +1399,10 @@ mod tests {
             x: 0, z: 0, seed: 42, sections,
             heightmaps,
             block_entities: Vec::new(),
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
         };
         let before: Vec<i32> = HeightmapType::ALL.iter()
             .map(|kind| packed_height(&chunk, *kind, 0, 0)).collect();

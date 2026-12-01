@@ -455,6 +455,16 @@ impl FluidRuntime {
     }
 
     /// `FlowingFluid#tick` + `Fluid#tick` for one scheduled position.
+    /// Native ProtoChunk.postProcessGeneration invokes FluidState.tick
+    /// immediately for an Aquifer-marked fluid position. Reuse that same core
+    /// state transition here without draining or advancing the world tick queue.
+    pub fn postprocess_generated_position(&mut self, world: &mut BlockWorld, pos: Pos) -> Vec<(Pos,u32)> {
+        let Some(state)=world.fluid_state(pos) else { return Vec::new(); };
+        let mut updates=Vec::new();
+        self.tick_cell(world,pos,state.kind,&mut updates);
+        updates
+    }
+
     fn tick_cell(&mut self, world: &mut BlockWorld, pos: Pos, _kind: FluidKind, updates: &mut Vec<(Pos, u32)>) {
         let Some(state) = world.fluid_state(pos) else { return };
         if !state.source {

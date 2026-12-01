@@ -582,6 +582,10 @@ mod tests {
             sections: empty_column(),
             heightmaps: Vec::new(),
             block_entities: Vec::new(),
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
         }
     }
 
