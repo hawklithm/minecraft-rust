@@ -242,6 +242,21 @@ fn material_rule_random_factory(seed: i64, name: &str) -> (i64, i64) {
     named_factory.fork_positional()
 }
 
+/// `RandomState.getOrCreateRandomFactory` for a `legacy_random_source` noise
+/// settings entry. Native constructs the root legacy positional factory, uses
+/// `fromHashOf(identifier.toString())`, then forks positional again.
+fn legacy_material_rule_random_factory(seed: i64, name: &str) -> i64 {
+    let mut root = crate::core::LegacyRandom::new(seed);
+    let root_positional_seed = root.next_long();
+    let java_hash = name.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(unit as i32)
+    });
+    let mut named = crate::core::LegacyRandom::new(
+        root_positional_seed ^ i64::from(java_hash),
+    );
+    named.next_long()
+}
+
 /// `Mth.getSeed(x,y,z)` used by XoroshiroPositionalRandomFactory.at.
 fn positional_seed(x: i32, y: i32, z: i32) -> i64 {
     let seed = (x.wrapping_mul(3_129_871) as i64)
@@ -280,6 +295,26 @@ fn vanilla_vertical_gradient(
 /// Vanilla `verticalGradient("bedrock_floor", bottom, aboveBottom(5))`.
 fn vanilla_bedrock_floor(seed_factory: (i64, i64), x: i32, y: i32, z: i32, bottom: i32) -> bool {
     vanilla_vertical_gradient(seed_factory, x, y, z, bottom, bottom + 5)
+}
+
+/// Native `VerticalGradientCondition.compute` for the legacy positional
+/// factory selected by Nether noise_settings' `legacy_random_source=true`.
+fn legacy_vertical_gradient(
+    positional_factory_seed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+    true_at_and_below: i32,
+    false_at_and_above: i32,
+) -> bool {
+    if y <= true_at_and_below { return true; }
+    if y >= false_at_and_above { return false; }
+    let progress = (y - true_at_and_below) as f64
+        / (false_at_and_above - true_at_and_below) as f64;
+    let probability = 1.0 - progress;
+    let positional = positional_seed(x, y, z) ^ positional_factory_seed;
+    let mut random = crate::core::LegacyRandom::new(positional);
+    (random.next_float() as f64) < probability
 }
 
 /// Vanilla `verticalGradient("deepslate", absolute(0), absolute(8))`.
@@ -454,6 +489,11 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         .expect("Nether default block must be registered");
     let default_fluid = block_id(sampler.default_fluid().expect("Nether default fluid is pinned"))
         .expect("Nether default fluid must be registered");
+    let bedrock_floor_factory = legacy_material_rule_random_factory(seed as i64, "minecraft:bedrock_floor");
+    let bedrock_roof_factory = legacy_material_rule_random_factory(seed as i64, "minecraft:bedrock_roof");
+    // NoiseBasedChunkGenerator depth is min(level height 256, noise height 128),
+    // so Native below_top(0) resolves to y=127 and below_top(5) to y=122.
+    let noise_top_y = profile.min_y + sampler.height() - 1;
 
     let section_count = profile.sections() as usize;
     let mut sections: Vec<WorldSection> = (0..section_count)
@@ -463,15 +503,31 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         for x in 0..16 {
             for yi in 0..sampler.height() {
                 let density = densities[noise_volume.index_unchecked(x, yi, z)];
-                let block = if crate::terrain::is_solid_density(density) {
+                let base_block = if crate::terrain::is_solid_density(density) {
                     default_block
                 } else if sampler.min_y() + yi < sampler.sea_level() {
                     default_fluid
                 } else {
                     AIR
                 };
-                let section = (sampler.min_y() + yi - profile.min_y) as usize / 16;
-                sections[section].set(x as usize, (yi as usize) % 16, z as usize, block);
+                let y = sampler.min_y() + yi;
+                // Native material_rule/nether sequence starts with bedrock_floor,
+                // then bedrock_roof. Defer the subsequent cap and biome rules.
+                let block = if legacy_vertical_gradient(
+                    bedrock_floor_factory, min_x + x, y, min_z + z,
+                    profile.min_y, profile.min_y + 5,
+                ) {
+                    BEDROCK
+                } else if !legacy_vertical_gradient(
+                    bedrock_roof_factory, min_x + x, y, min_z + z,
+                    noise_top_y - 5, noise_top_y,
+                ) {
+                    BEDROCK
+                } else {
+                    base_block
+                };
+                let section = (y - profile.min_y) as usize / 16;
+                sections[section].set(x as usize, (y as usize) % 16, z as usize, block);
             }
         }
     }
@@ -1547,6 +1603,48 @@ mod tests {
         assert_eq!(restored.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>(),
                    solid_chunk.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>());
         assert_eq!(restored.heightmaps, solid_chunk.heightmaps);
+    }
+
+    #[test]
+    fn nether_bedrock_gradients_match_pinned_native_two_seed_chunk_samples() {
+        // Masks are exact results from isolated official 26.3 server worlds.
+        // Floor bit i represents y=i; roof bit i represents y=122+i.
+        let fixtures: &[(i64, i32, i32, &[(i32, i32, u8, u8)])] = &[
+            (42, -9, 17, &[
+                (-144, 272, 15, 56), (-139, 283, 15, 50), (-134, 276, 1, 44), (-129, 287, 9, 56),
+            ]),
+            (42, -3, -14, &[
+                (-48, -224, 23, 40), (-43, -213, 23, 48), (-38, -220, 13, 48), (-33, -209, 15, 48),
+            ]),
+            (42, 5, -11, &[
+                (80, -176, 7, 60), (85, -165, 15, 58), (90, -172, 11, 48), (95, -161, 3, 48),
+            ]),
+            (-987_654_321, 2, 3, &[
+                (32, 48, 7, 56), (37, 59, 11, 36), (42, 52, 3, 48), (47, 63, 7, 58),
+            ]),
+            (-987_654_321, -6, 8, &[
+                (-96, 128, 13, 40), (-91, 139, 11, 56), (-86, 132, 23, 60), (-81, 143, 17, 48),
+            ]),
+            (-987_654_321, 7, -4, &[
+                (112, -64, 21, 52), (117, -53, 11, 44), (122, -60, 7, 36), (127, -49, 15, 44),
+            ]),
+        ];
+        for &(seed, chunk_x, chunk_z, columns) in fixtures {
+            let chunk = generate_nether_chunk(chunk_x, chunk_z, seed as u64);
+            for &(x, z, floor_mask, roof_mask) in columns {
+                let lx = (x - chunk_x * 16) as usize;
+                let lz = (z - chunk_z * 16) as usize;
+                for dy in 0..6 {
+                    assert_eq!(chunk.block_at(lx, dy, lz) == BEDROCK,
+                        floor_mask & (1 << dy) != 0,
+                        "floor seed={seed} chunk=({chunk_x},{chunk_z}) pos=({x},{dy},{z})");
+                    let y = 122 + dy;
+                    assert_eq!(chunk.block_at(lx, y, lz) == BEDROCK,
+                        roof_mask & (1 << dy) != 0,
+                        "roof seed={seed} chunk=({chunk_x},{chunk_z}) pos=({x},{y},{z})");
+                }
+            }
+        }
     }
 
     #[test]
