@@ -1958,6 +1958,11 @@ impl NetherDensitySampler {
     pub fn sample_volume(&self, root: &str, volume: &DensityVolume) -> Result<Vec<f32>, String> {
         self.dag.sample_volume_router(root, volume)
     }
+
+    /// Sample a named Native Nether material-rule noise in block coordinates.
+    pub fn sample_material_noise(&self, name: &str, x: i32, y: i32, z: i32) -> Result<f32, String> {
+        self.dag.sample_scaled_noise(name, x, y, z, 1.0, 1.0)
+    }
 }
 
 #[cfg(test)]
@@ -2058,6 +2063,16 @@ mod tests {
             let actual = world.sample_function("nether/base_3d_noise", x, y, z).unwrap().to_bits();
             assert_eq!(actual, native_bits, "base_3d_noise({x},{y},{z})");
         }
+    }
+
+    #[test]
+    fn nether_material_noise_sampler_exposes_the_three_pinned_named_noises() {
+        let sampler = NetherDensitySampler::new(42).unwrap();
+        for name in ["surface", "soul_sand_layer", "gravel_layer"] {
+            let value = sampler.sample_material_noise(name, -16, 31, 32).unwrap();
+            assert!(value.is_finite(), "Native material noise {name} must be finite");
+        }
+        assert!(sampler.sample_material_noise("not_a_native_noise", 0, 0, 0).is_err());
     }
 
     /// Stage values captured from the pinned Native 26.3

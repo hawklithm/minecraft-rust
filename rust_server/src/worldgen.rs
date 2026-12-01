@@ -317,6 +317,152 @@ fn legacy_vertical_gradient(
     (random.next_float() as f64) < probability
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NetherMaterialContext {
+    y: i32,
+    surface_depth: i32,
+    stone_depth_above: i32,
+    stone_depth_below: i32,
+    water_height: i32,
+}
+
+fn nether_column_material_contexts<F>(
+    min_y: i32,
+    top_y: i32,
+    surface_depth: i32,
+    mut block_at: F,
+) -> Vec<NetherMaterialContext>
+where
+    F: FnMut(i32) -> u32,
+{
+    let mut contexts = Vec::new();
+    let mut stone_depth_above = 0;
+    let mut stone_floor_edge = i32::MAX;
+    let mut water_height = i32::MIN;
+    for y in (min_y..=top_y.saturating_add(1)).rev() {
+        let block = block_at(y);
+        if block == AIR {
+            stone_depth_above = 0;
+            water_height = i32::MIN;
+            continue;
+        }
+        if is_fluid(block) {
+            if water_height == i32::MIN {
+                water_height = y + 1;
+            }
+            continue;
+        }
+        if stone_floor_edge >= y {
+            let mut probe_y = y - 1;
+            while probe_y >= min_y && is_solid(block_at(probe_y)) {
+                probe_y -= 1;
+            }
+            stone_floor_edge = probe_y + 1;
+        }
+        stone_depth_above += 1;
+        contexts.push(NetherMaterialContext {
+            y,
+            surface_depth,
+            stone_depth_above,
+            stone_depth_below: y - stone_floor_edge + 1,
+            water_height,
+        });
+    }
+    contexts
+}
+
+fn nether_wastes_material(
+    context: NetherMaterialContext,
+    soul_sand_noise: f32,
+    gravel_noise: f32,
+    soul_sand: u32,
+    gravel: u32,
+    netherrack: u32,
+) -> Option<u32> {
+    let y_with_stone_depth = context.y + context.stone_depth_above;
+    let hole = context.surface_depth <= 0;
+    if context.stone_depth_above <= 1 + context.surface_depth && soul_sand_noise >= -0.012 {
+        // Native YCondition("above", absolute(n)) is inclusive: its bytecode
+        // compares blockY + optional stoneDepthAbove >= resolvedAnchorY.
+        return Some(if !hole && y_with_stone_depth >= 30 && y_with_stone_depth < 35 {
+            soul_sand
+        } else {
+            netherrack
+        });
+    }
+    if context.stone_depth_above <= 1
+        && context.y >= 31
+        && y_with_stone_depth < 35
+        && gravel_noise >= -0.012
+        && (context.y >= 32 || !hole)
+    {
+        return Some(gravel);
+    }
+    None
+}
+
+fn apply_nether_wastes_material_rules(
+    sections: &mut [WorldSection],
+    sampler: &crate::density_dag::NetherDensitySampler,
+    chunk_x: i32,
+    chunk_z: i32,
+    noise_height: i32,
+) -> Result<(), String> {
+    let (Some(soul_sand), Some(gravel), Some(netherrack)) = (
+        block_id("soul_sand"), block_id("gravel"), block_id("netherrack"),
+    ) else {
+        return Err("Native Nether Wastes material IDs are not registered".into());
+    };
+    let wastes_biome = crate::biome_registry::id("nether_wastes");
+    let surface_factory = legacy_material_rule_random_factory(sampler.seed(), "minecraft:surface");
+    let min_y = sampler.min_y();
+    let max_y = min_y + noise_height;
+    for z in 0..16usize {
+        for x in 0..16usize {
+            let world_x = chunk_x * 16 + x as i32;
+            let world_z = chunk_z * 16 + z as i32;
+            let has_wastes_biome = sections.iter().take((noise_height as usize + 15) / 16).any(|section| {
+                (0..4).any(|yq| section.biomes[WorldSection::biome_index(x, yq * 4, z)] == wastes_biome)
+            });
+            if !has_wastes_biome { continue; }
+            let surface_noise = sampler.sample_material_noise("surface", world_x, 0, world_z)? as f64;
+            let positional = positional_seed(world_x, 0, world_z) ^ surface_factory;
+            let mut random = crate::core::LegacyRandom::new(positional);
+            let surface_depth = (surface_noise * 2.75 + 3.0 + random.next_double() * 0.25) as i32;
+            let block_at = |y: i32| {
+                if y < min_y || y >= max_y { return AIR; }
+                let relative_y = (y - min_y) as usize;
+                sections[relative_y / 16].get(x, relative_y % 16, z)
+            };
+            let mut top_y = min_y - 1;
+            for y in min_y..max_y {
+                if block_at(y) != AIR { top_y = y; }
+            }
+            let contexts = nether_column_material_contexts(min_y, top_y, surface_depth, block_at);
+            let soul_sand_noise = sampler.sample_material_noise("soul_sand_layer", world_x, 0, world_z)?;
+            let gravel_noise = sampler.sample_material_noise("gravel_layer", world_x, 0, world_z)?;
+            for context in contexts {
+                let relative_y = (context.y - min_y) as usize;
+                let section = &mut sections[relative_y / 16];
+                let biome_index = WorldSection::biome_index(x, relative_y % 16, z);
+                if section.biomes[biome_index] != wastes_biome { continue; }
+                let block = section.get(x, relative_y % 16, z);
+                // The earlier Native bedrock rules own these blocks.
+                if block == BEDROCK { continue; }
+                if let Some(result) = nether_wastes_material(
+                    context, soul_sand_noise, gravel_noise, soul_sand, gravel, netherrack,
+                ) {
+                    section.set(x, relative_y % 16, z, result);
+                } else {
+                    // Native's final Nether rule is netherrack.
+                    section.set(x, relative_y % 16, z, netherrack);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Vanilla `verticalGradient("deepslate", absolute(0), absolute(8))`.
 fn vanilla_deepslate_gradient(seed_factory: (i64, i64), x: i32, y: i32, z: i32) -> bool {
     vanilla_vertical_gradient(seed_factory, x, y, z, 0, 8)
@@ -527,6 +673,9 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
                     noise_top_y - 5, noise_top_y,
                 ) {
                     BEDROCK
+                } else if y > noise_top_y - 5 && is_solid(base_block) {
+                    // Native's shared below_top(5) guard follows bedrock_roof.
+                    default_block
                 } else {
                     base_block
                 };
@@ -558,6 +707,10 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
             }
         }
     }
+
+    apply_nether_wastes_material_rules(
+        &mut sections, &sampler, chunk_x, chunk_z, sampler.height(),
+    ).expect("pinned Nether Wastes material noises must evaluate");
 
     let heightmaps = compute_heightmaps_for_min_y(
         &sections, profile.min_y, &std::collections::HashMap::new(),
@@ -1652,6 +1805,122 @@ mod tests {
         assert_eq!(restored.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>(),
                    solid_chunk.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>());
         assert_eq!(restored.heightmaps, solid_chunk.heightmaps);
+    }
+
+    #[test]
+    fn nether_wastes_gravel_matches_native_surface_oracle_and_negative_samples() {
+        let gravel = block_id("gravel").unwrap();
+        let local = |world: i32, chunk: i32| {
+            usize::try_from(world - chunk * 16).expect("oracle coordinate belongs to fixture chunk")
+        };
+        let native = generate_nether_chunk(-1, 2, 42);
+        let seed42_oracle: [(i32, i32, i32); 18] = [
+            (-16, 31, 32), (-16, 31, 33),
+            (-15, 31, 32), (-15, 31, 33), (-15, 31, 34),
+            (-14, 31, 32), (-14, 31, 33), (-14, 31, 34),
+            (-13, 32, 32), (-13, 31, 33), (-13, 31, 34), (-13, 31, 35),
+            (-12, 32, 32), (-12, 31, 33), (-12, 31, 34), (-12, 31, 35),
+            (-11, 31, 32), (-11, 31, 33),
+        ];
+        for (x, y, z) in seed42_oracle {
+            assert_eq!(native.block_at(local(x, -1), y, local(z, 2)), gravel,
+                "Native seed 42 gravel at ({x},{y},{z})");
+        }
+        for x in -16..=-11 {
+            assert_ne!(native.block_at(local(x, -1), 30, local(32, 2)), gravel,
+                "Native seed 42 negative gravel sample at ({x},30,32)");
+        }
+        assert_eq!(native.block_at(local(-4, -1), 28, local(32, 2)), LAVA);
+        assert_eq!(native.block_at(local(-4, -1), 31, local(32, 2)), LAVA);
+        for y in 32..=37 {
+            assert_eq!(native.block_at(local(-4, -1), y, local(32, 2)), AIR, "Native air at (-4,{y},32)");
+        }
+
+        assert_eq!(native.sections[8].blocks.iter().filter(|&&id| id != AIR).count(), 0,
+            "material rules remain limited to the 0..128 noise range");
+    }
+
+    // These Native outputs are retained as an explicit unimplemented boundary.
+    // The pinned jar places minecraft:ore_gravel_nether at Nether Wastes feature
+    // step 7; its ore feature replaces netherrack at y=5..41, after the surface
+    // material pass. The sampled columns have no air above y=33..35, so these
+    // gravel blocks cannot be explained by the Wastes floor material rule.
+    #[test]
+    #[ignore = "requires the Native ore_gravel_nether feature stage, outside the surface-material slice"]
+    fn native_gravel_feature_oracle_requires_ore_gravel_nether() {
+        let gravel = block_id("gravel").unwrap();
+        let local = |world: i32, chunk: i32| {
+            usize::try_from(world - chunk * 16).expect("oracle coordinate belongs to fixture chunk")
+        };
+        let second = generate_nether_chunk(10, -10, (-987_654_321i64) as u64);
+        for (x, y) in [(160, 33), (160, 34), (164, 32), (164, 33), (164, 34), (164, 35)] {
+            assert_eq!(second.block_at(local(x, 10), y, local(-152, -10)), gravel,
+                "Native seed -987654321 gravel at ({x},{y},-152)");
+        }
+        assert_ne!(second.block_at(local(160, 10), 32, local(-152, -10)), gravel,
+            "Native negative gravel sample at (160,32,-152)");
+        assert_ne!(second.block_at(local(164, 10), 31, local(-152, -10)), gravel,
+            "Native negative gravel sample at (164,31,-152)");
+    }
+
+    #[test]
+    fn nether_material_context_tracks_lava_air_and_floor_depths() {
+        let netherrack = block_id("netherrack").unwrap();
+        let blocks = [(8, LAVA), (7, netherrack), (6, netherrack), (5, AIR), (4, netherrack)];
+        let contexts = nether_column_material_contexts(0, 8, 3, |y| {
+            blocks.iter().find_map(|(at, id)| (*at == y).then_some(*id)).unwrap_or(AIR)
+        });
+        let at = |y| contexts.iter().find(|context| context.y == y).copied().unwrap();
+        assert_eq!(at(7).water_height, 9, "lava records its upper edge for the solid below");
+        assert_eq!(at(7).stone_depth_above, 1);
+        assert_eq!(at(7).stone_depth_below, 2, "two-block floor top");
+        assert_eq!(at(6).stone_depth_above, 2);
+        assert_eq!(at(6).stone_depth_below, 1, "two-block floor bottom");
+        assert_eq!(at(4).stone_depth_above, 1, "air resets stone depth above");
+        assert_eq!(at(4).water_height, i32::MIN, "air resets tracked fluid height");
+        assert_eq!(at(4).stone_depth_below, 1, "one-block floor has depth one");
+
+        let gravel = block_id("gravel").unwrap();
+        let soul_sand = block_id("soul_sand").unwrap();
+        let one_block = NetherMaterialContext { y: 33, surface_depth: 0, stone_depth_above: 1, stone_depth_below: 1, water_height: i32::MIN };
+        assert_eq!(nether_wastes_material(one_block, -1.0, -0.012, soul_sand, gravel, netherrack), Some(gravel),
+            "inclusive Native gravel threshold and on_floor gate");
+        let y31_floor = NetherMaterialContext { y: 31, surface_depth: 1, stone_depth_above: 1, stone_depth_below: 1, water_height: i32::MIN };
+        assert_eq!(nether_wastes_material(y31_floor, -1.0, 0.0, soul_sand, gravel, netherrack), Some(gravel),
+            "Native y_above(absolute(31)) includes y=31");
+        let y31_hole = NetherMaterialContext { surface_depth: 0, ..y31_floor };
+        assert_eq!(nether_wastes_material(y31_hole, -1.0, 0.0, soul_sand, gravel, netherrack), None,
+            "y=31 gravel still needs not_hole when y_above(absolute(32)) is false");
+        let y32_hole = NetherMaterialContext { y: 32, surface_depth: 0, ..y31_floor };
+        assert_eq!(nether_wastes_material(y32_hole, -1.0, 0.0, soul_sand, gravel, netherrack), Some(gravel),
+            "Native y_above(absolute(32)) includes y=32 and bypasses not_hole");
+        let under_floor = NetherMaterialContext { y: 31, surface_depth: 2, stone_depth_above: 1, stone_depth_below: 1, water_height: i32::MIN };
+        assert_eq!(nether_wastes_material(under_floor, -0.012, -1.0, soul_sand, gravel, netherrack), Some(soul_sand),
+            "inclusive Native soul-sand threshold");
+        let soul_at_30 = NetherMaterialContext { y: 30, ..under_floor };
+        assert_eq!(nether_wastes_material(soul_at_30, -0.012, -1.0, soul_sand, gravel, netherrack), Some(soul_sand),
+            "Native y_above(absolute(30)) includes stone-adjusted y=30");
+        let hole = NetherMaterialContext { surface_depth: 0, ..under_floor };
+        assert_eq!(nether_wastes_material(hole, -0.012, -0.012, soul_sand, gravel, netherrack), Some(netherrack),
+            "under_floor sequence fallback is netherrack and masks on_floor");
+    }
+
+    #[test]
+    fn nether_wastes_material_pass_ignores_other_biomes_and_y_above_noise_range() {
+        let sampler = crate::density_dag::NetherDensitySampler::new(42).unwrap();
+        let mut sections: Vec<_> = (0..16).map(|y| WorldSection::empty(y)).collect();
+        let netherrack = block_id("netherrack").unwrap();
+        sections[1].set(2, 15, 3, netherrack);
+        sections[8].set(2, 0, 3, netherrack);
+        let wastes = crate::biome_registry::id("nether_wastes");
+        let index = WorldSection::biome_index(2, 0, 3);
+        sections[8].biomes[index] = wastes;
+
+        apply_nether_wastes_material_rules(&mut sections, &sampler, 0, 0, 128).unwrap();
+        assert_eq!(sections[1].get(2, 15, 3), netherrack,
+            "same column's non-Wastes quart must not enter the Wastes branch");
+        assert_eq!(sections[8].get(2, 0, 3), netherrack,
+            "noise-range upper section at y=128 must remain outside material pass");
     }
 
     #[test]
