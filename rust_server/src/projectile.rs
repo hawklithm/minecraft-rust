@@ -57,6 +57,9 @@ pub struct Arrow {
     pub vz: f64,
     /// 发射者（连接 key）；`None` = 无主（例如发射者已离线）。
     pub owner: Option<u64>,
+    /// Native Projectile.leftOwner: once the swept arrow box no longer overlaps
+    /// the owner's root vehicle/passenger collision group, owner immunity ends.
+    pub left_owner: bool,
     /// Native `AbstractArrow.isCritArrow()` state, synchronized in the flags byte.
     pub critical: bool,
     /// Native pickup policy; creative arrows must not enter survival inventories.
@@ -269,6 +272,70 @@ fn first_block_hit_t(
     None
 }
 
+/// Native `Projectile#isOutsideOwnerCollisionRange`: expand the arrow AABB
+/// toward its current movement, inflate by one block, then test the owner's
+/// root vehicle and pickable passengers. The world currently models player
+/// owners and a single minecart rider; boats and general passenger graphs are
+/// outside this projectile model.
+fn arrow_left_owner(world: &BlockWorld, arrow: &Arrow) -> bool {
+    let Some(owner) = arrow.owner else { return true; };
+    if !world.player_entity_ids.contains_key(&owner) {
+        // A stale position entry is not a resolved Native entity reference.
+        return true;
+    }
+    let Some(&(px, py, pz)) = world.players.get(&owner) else {
+        // EntityReference#getEntity resolves to null after the owner leaves.
+        return true;
+    };
+    let h = ARROW_WIDTH * 0.5;
+    let mut min = (arrow.x - h, arrow.y, arrow.z - h);
+    let mut max = (arrow.x + h, arrow.y + ARROW_HEIGHT, arrow.z + h);
+    min.0 += arrow.vx.min(0.0);
+    min.1 += arrow.vy.min(0.0);
+    min.2 += arrow.vz.min(0.0);
+    max.0 += arrow.vx.max(0.0);
+    max.1 += arrow.vy.max(0.0);
+    max.2 += arrow.vz.max(0.0);
+    min.0 -= 1.0; min.1 -= 1.0; min.2 -= 1.0;
+    max.0 += 1.0; max.1 += 1.0; max.2 += 1.0;
+
+    let intersects = |other_min: (f64, f64, f64), other_max: (f64, f64, f64)| {
+        min.0 < other_max.0 && max.0 > other_min.0
+            && min.1 < other_max.1 && max.1 > other_min.1
+            && min.2 < other_max.2 && max.2 > other_min.2
+    };
+    let player_half = 0.3;
+    if intersects((px - player_half, py, pz - player_half),
+                  (px + player_half, py + 1.8, pz + player_half)) {
+        return false;
+    }
+    // Minecart is the only modeled vehicle/passenger link. Approximate its
+    // native 0.98 x 0.7 body from the current cart position; collision shapes,
+    // additional passengers, and boats are not represented in this world model.
+    if let Some(cart) = world.minecarts.values().find(|cart| cart.rider == Some(owner)) {
+        let half = crate::minecart::MINECART_WIDTH * 0.5;
+        if intersects((cart.x - half, cart.y, cart.z - half),
+                      (cart.x + half, cart.y + crate::minecart::MINECART_HEIGHT, cart.z + half)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn arrow_can_hit_player_from_state(world: &BlockWorld, arrow: &Arrow, target: u64) -> bool {
+    if arrow.owner == Some(target) {
+        // Native ServerPlayer#hurtServer still gates arrow-owner damage through
+        // canHarmPlayer, hence PvP must be enabled even for a returning arrow.
+        let pvp_enabled = match world.game_rules.get("minecraft:pvp") {
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(enabled))) => enabled,
+            Ok(None) => true,
+            _ => false,
+        };
+        return arrow.left_owner && pvp_enabled;
+    }
+    world.arrow_can_hit_player(arrow.owner, target)
+}
+
 impl BlockWorld {
     /// `Projectile#shoot` + `AbstractArrow(level, owner, x, eyeY - 0.1, z)`：
     /// 从 `origin` 以 `velocity`（格/tick）发射一支箭，返回实体 id。
@@ -320,6 +387,7 @@ impl BlockWorld {
                 vy: velocity.1,
                 vz: velocity.2,
                 owner,
+                left_owner: false,
                 critical,
                 pickup,
                 in_ground: false,
@@ -436,6 +504,11 @@ impl BlockWorld {
                 a.spawn_tick_pending = false;
                 self.projectiles.insert(id, a);
                 continue;
+            }
+            // Native Projectile#tick calls checkLeftOwner before AbstractArrow
+            // movement. The flag is monotonic for this projectile's lifetime.
+            if !a.left_owner && arrow_left_owner(self, &a) {
+                a.left_owner = true;
             }
             let mut removed = false;
             if a.in_ground {
@@ -588,7 +661,7 @@ impl BlockWorld {
             }
         }
         for &key in self.player_entity_ids.keys() {
-            if !self.arrow_can_hit_player(a.owner, key) { continue; }
+            if !arrow_can_hit_player_from_state(self, a, key) { continue; }
             if let Some(t) = player_hit_t(self, key, (ox, oy, oz), end) {
                 if nearest.is_none_or(|(best, _)| t < best) {
                     nearest = Some((t, ArrowTarget::Player(key)));
@@ -916,6 +989,7 @@ mod tests {
         assert!(out.player_hits.is_empty());
         assert!(!out.removed.contains(&arrow));
         assert!(w.projectiles.contains_key(&arrow));
+        assert!(w.projectiles[&arrow].left_owner, "an unresolved owner is outside the collision group");
         assert_eq!(w.vitals[&22].health, 20.0);
         assert!(w.take_damage_events(22).is_empty());
     }
@@ -933,6 +1007,68 @@ mod tests {
         assert!(out.player_hits.is_empty());
         assert_eq!(w.vitals[&22].health, 20.0);
         assert!(w.projectiles[&arrow].in_ground, "wall receives the arrow first");
+    }
+
+    #[test]
+    fn owner_stays_immune_while_swept_arrow_box_overlaps_owner() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.0), (0.0, 0.0, 2.0));
+        w.tick_projectiles(); // spawn only
+        w.tick_projectiles(); // arrow moves to z=2; swept+inflated box still touches owner
+        assert!(!w.projectiles[&arrow].left_owner);
+        assert!(w.tick_projectiles().player_hits.is_empty());
+        assert!(w.projectiles[&arrow].left_owner, "leaving the swept owner range is monotonic");
+    }
+
+    #[test]
+    fn minecart_rider_remains_in_owner_collision_group_until_arrow_clears_cart() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let cart = w.spawn_minecart((0, 100, 0), 0.0, 0.0);
+        assert_eq!(w.seat_minecart(cart, 11), Some(true));
+        // At x=1.7 the inflated arrow box misses the player's 0.6-wide AABB,
+        // but still overlaps the 0.98-wide root minecart.
+        let arrow = w.shoot_arrow(Some(11), (1.7, 101.0, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles(); // spawn only
+        w.tick_projectiles();
+        assert!(!w.projectiles[&arrow].left_owner, "root minecart keeps owner immunity active");
+    }
+
+    #[test]
+    fn arrow_may_hit_owner_after_leaving_then_returning_when_pvp_is_enabled() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.0), (0.0, 0.0, 2.0));
+        w.tick_projectiles(); // spawn only
+        w.tick_projectiles(); // z=2, still overlaps expanded owner range
+        w.tick_projectiles(); // z=4, leftOwner is now true
+        assert!(w.projectiles[&arrow].left_owner);
+        w.projectiles.get_mut(&arrow).unwrap().vz = -4.0; // deflection back to shooter
+        let out = w.tick_projectiles();
+
+        assert_eq!(out.player_hits.len(), 1);
+        assert_eq!(out.player_hits[0].victim_key, 11);
+        assert!(out.removed.contains(&arrow));
+        assert!(w.vitals[&11].health < 20.0);
+    }
+
+    #[test]
+    fn returning_arrow_still_respects_pvp_rule() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.0), (0.0, 0.0, 2.0));
+        w.tick_projectiles();
+        w.tick_projectiles();
+        w.tick_projectiles();
+        assert!(w.projectiles[&arrow].left_owner);
+        w.apply_game_rule("pvp", Some("false")).unwrap();
+        w.projectiles.get_mut(&arrow).unwrap().vz = -4.0;
+        let out = w.tick_projectiles();
+
+        assert!(out.player_hits.is_empty());
+        assert!(!out.removed.contains(&arrow));
+        assert_eq!(w.vitals[&11].health, 20.0);
     }
 
     #[test]
