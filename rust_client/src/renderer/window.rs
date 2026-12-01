@@ -1793,6 +1793,53 @@ fn use_item_packet(sequence: u32, yaw: f32, pitch: f32) -> (u32, Vec<u8>) {
     (crate::packet_ids::SB_USE_ITEM, payload)
 }
 
+fn entity_attack_packet(entity_id: u32) -> (u32, Vec<u8>) {
+    let mut payload = Vec::new();
+    crate::protocol::write_varint(&mut payload, entity_id);
+    (crate::packet_ids::SB_ATTACK, payload)
+}
+
+fn write_lp_vec3(out: &mut Vec<u8>, value: [f64; 3]) {
+    const MAX: f64 = 32766.0;
+    let value = value.map(|v| if v.is_finite() { v.clamp(-1.7179869183e10, 1.7179869183e10) } else { 0.0 });
+    let chessboard = value.into_iter().map(f64::abs).fold(0.0, f64::max);
+    if chessboard < 3.051944088384301e-5 {
+        out.push(0);
+        return;
+    }
+    let scale = chessboard.ceil() as u64;
+    let partial = (scale & 3) != scale;
+    let markers = if partial { (scale & 3) | 4 } else { scale };
+    let pack = |v: f64| (((v * 0.5 + 0.5) * MAX).round() as u64);
+    let buffer = markers
+        | (pack(value[0] / scale as f64) << 3)
+        | (pack(value[1] / scale as f64) << 18)
+        | (pack(value[2] / scale as f64) << 33);
+    out.push(buffer as u8);
+    out.push((buffer >> 8) as u8);
+    out.extend_from_slice(&((buffer >> 16) as u32).to_be_bytes());
+    if partial { crate::protocol::write_varint(out, (scale >> 2) as u32); }
+}
+
+fn entity_interact_packet(hit: crate::renderer::picking::EntityHit, secondary: bool) -> (u32, Vec<u8>) {
+    let mut payload = Vec::new();
+    crate::protocol::write_varint(&mut payload, hit.entity_id);
+    crate::protocol::write_varint(&mut payload, 0); // MAIN_HAND
+    write_lp_vec3(&mut payload, std::array::from_fn(|i| hit.position[i] - hit.entity_position[i]));
+    payload.push(u8::from(secondary));
+    (crate::packet_ids::SB_INTERACT, payload)
+}
+
+fn queue_entity_attack(session: &GameSession, entity_id: u32) {
+    let (id, payload) = entity_attack_packet(entity_id);
+    session.queue_packet(id, payload);
+}
+
+fn queue_entity_interact(session: &GameSession, hit: crate::renderer::picking::EntityHit, secondary: bool) {
+    let (id, payload) = entity_interact_packet(hit, secondary);
+    session.queue_packet(id, payload);
+}
+
 fn begin_use_item(
     session: &mut GameSession,
     next_sequence: &mut u32,
@@ -1929,30 +1976,14 @@ fn queue_use_item_on(
     session.queue_packet(packet.0, packet.1);
 }
 
-fn entity_table_allows_bow_fallback(
-    entities: &crate::world::EntityTable,
-    local_player_entity_id: Option<u32>,
-) -> bool {
-    let Some(local_id) = local_player_entity_id else { return false };
-    entities.entities.keys().all(|entity_id| *entity_id == local_id)
-}
-
-fn no_other_tracked_entities(session: &GameSession) -> bool {
-    let Some(local_id) = session.local_player_entity_id() else { return false };
-    let Ok(entities) = session.entities.lock() else { return false };
-    entity_table_allows_bow_fallback(&entities, Some(local_id))
-}
-
 fn safe_bow_block_fallback(
     block_name: Option<&str>,
     held_item_name: Option<&str>,
-    no_other_entities: bool,
+    entity_pick_complete: bool,
 ) -> bool {
-    // Temporary conservative guard until Native entity picking is implemented:
-    // any tracked remote entity suppresses fallback, regardless of its position.
     block_name == Some("stone")
         && held_item_name == Some("minecraft:bow")
-        && no_other_entities
+        && entity_pick_complete
 }
 
 fn queue_exact_block_use_with_bow_fallback(
@@ -1963,10 +1994,10 @@ fn queue_exact_block_use_with_bow_fallback(
     source: crate::renderer::options::ActionBinding,
     block_name: Option<&str>,
     held_item_name: Option<&str>,
-    no_other_entities: bool,
+    entity_pick_complete: bool,
 ) {
     queue_use_item_on(session, hit, next_sequence);
-    if safe_bow_block_fallback(block_name, held_item_name, no_other_entities) {
+    if safe_bow_block_fallback(block_name, held_item_name, entity_pick_complete) {
         begin_use_item(session, next_sequence, active_use_item, source);
     }
 }
@@ -3634,7 +3665,16 @@ impl PlayApp {
             return;
         }
         while let Some(edge) = self.pending_attack_edges.pop_front() {
-            let target = if edge == AttackEdge::Pressed { self.raycast_block() } else { None };
+            let target_result = if edge == AttackEdge::Pressed { self.session.pick_target(1.0) }
+                else { crate::renderer::picking::TargetResult::Miss };
+            let target = match target_result {
+                crate::renderer::picking::TargetResult::Entity(hit) if edge == AttackEdge::Pressed => {
+                    queue_entity_attack(&self.session, hit.entity_id);
+                    None
+                }
+                crate::renderer::picking::TargetResult::Block(_) if edge == AttackEdge::Pressed => self.raycast_block(),
+                _ => None,
+            };
             dispatch_attack_edge(
                 &mut self.session,
                 &mut self.mining_target,
@@ -4373,11 +4413,14 @@ impl PlayApp {
     }
 
     fn use_current_target(&mut self, source: crate::renderer::options::ActionBinding) -> bool {
-        match self.pick_block() {
-            crate::renderer::picking::PickResult::Exact(hit) => {
+        match self.session.pick_target(1.0) {
+            crate::renderer::picking::TargetResult::Entity(hit) => {
+                queue_entity_interact(&self.session, hit, self.session.input.sneak);
+                false
+            }
+            crate::renderer::picking::TargetResult::Block(crate::renderer::picking::PickResult::Exact(hit)) => {
                 let block_name = exact_hit_block_name(&self.session, hit);
                 let held_item_name = held_mainhand_name(&self.session);
-                let no_other_entities = no_other_tracked_entities(&self.session);
                 queue_exact_block_use_with_bow_fallback(
                     &mut self.session,
                     hit,
@@ -4386,11 +4429,27 @@ impl PlayApp {
                     source,
                     block_name,
                     held_item_name.as_deref(),
-                    no_other_entities,
+                    true,
                 );
                 false
             }
-            crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
+            crate::renderer::picking::TargetResult::UncertainBlock(crate::renderer::picking::PickResult::Exact(hit)) => {
+                let block_name = exact_hit_block_name(&self.session, hit);
+                let held_item_name = held_mainhand_name(&self.session);
+                queue_exact_block_use_with_bow_fallback(
+                    &mut self.session,
+                    hit,
+                    &mut self.next_prediction_seq,
+                    &mut self.active_use_item,
+                    source,
+                    block_name,
+                    held_item_name.as_deref(),
+                    false,
+                );
+                false
+            }
+            crate::renderer::picking::TargetResult::Block(crate::renderer::picking::PickResult::LegacyApproximate { state, quality })
+            | crate::renderer::picking::TargetResult::UncertainBlock(crate::renderer::picking::PickResult::LegacyApproximate { state, quality }) => {
                 crate::renderer::picking::report_legacy_once(state, quality);
                 if let Some((pos, face)) = self.legacy_raycast_block() {
                     self.send_legacy_use_item_on(pos, face);
@@ -4399,7 +4458,9 @@ impl PlayApp {
                     true
                 }
             }
-            crate::renderer::picking::PickResult::Miss => true,
+            crate::renderer::picking::TargetResult::Block(crate::renderer::picking::PickResult::Miss)
+            | crate::renderer::picking::TargetResult::UncertainBlock(crate::renderer::picking::PickResult::Miss)
+            | crate::renderer::picking::TargetResult::Miss => true,
         }
     }
 
@@ -6779,7 +6840,7 @@ mod serverbound_input_packet_tests {
     use super::{
         begin_use_item, dispatch_attack_edge, queue_container_close, queue_player_action,
         queue_set_carried_item, queue_use_item_on, release_use_item, synthetic_use_item_on_packet,
-        use_item_packet, use_item_on_packet, entity_table_allows_bow_fallback,
+        use_item_packet, use_item_on_packet, queue_entity_attack, queue_entity_interact,
         queue_exact_block_use_with_bow_fallback, safe_bow_block_fallback, AttackEdge,
     };
     use crate::game::GameSession;
@@ -6826,15 +6887,8 @@ mod serverbound_input_packet_tests {
         assert_eq!(crate::native_block_states::block_name_for_state(stone_state), Some("stone"));
         assert_eq!(crate::native_block_states::block_name_for_state(chest_state), Some("chest"));
         assert_eq!(crate::native_block_states::block_name_for_state(u32::MAX), None);
-        let mut entities = crate::world::EntityTable::default();
-        assert!(!entity_table_allows_bow_fallback(&entities, None), "unknown local id fails closed");
-        assert!(entity_table_allows_bow_fallback(&entities, Some(7)), "no remote entities is clear");
-        entities.insert(crate::world::ClientEntity { id: 7, kind: 0, x: 2.5, y: 64.0, z: 3.5 });
-        assert!(entity_table_allows_bow_fallback(&entities, Some(7)), "tracked local player is ignored");
-        entities.insert(crate::world::ClientEntity { id: 9, kind: 0, x: 2.5, y: 64.0, z: 3.0 });
-        assert!(!entity_table_allows_bow_fallback(&entities, Some(7)), "tracked remote entity blocks fallback conservatively");
         assert!(safe_bow_block_fallback(Some("stone"), Some("minecraft:bow"), true));
-        assert!(!safe_bow_block_fallback(Some("stone"), Some("minecraft:bow"), false));
+        assert!(!safe_bow_block_fallback(Some("stone"), Some("minecraft:bow"), false), "uncertain entity occlusion fails closed");
         assert!(!safe_bow_block_fallback(Some("chest"), Some("minecraft:bow"), true));
         assert!(!safe_bow_block_fallback(None, Some("minecraft:bow"), true));
         assert!(!safe_bow_block_fallback(Some("stone"), Some("minecraft:crossbow"), true));
@@ -6853,7 +6907,8 @@ mod serverbound_input_packet_tests {
         let mut active = None;
         queue_exact_block_use_with_bow_fallback(
             &mut session, hit, &mut sequence, &mut active, source,
-            crate::native_block_states::block_name_for_state(stone_state), Some("minecraft:bow"), true,
+            crate::native_block_states::block_name_for_state(stone_state), Some("minecraft:bow"),
+            true,
         );
         assert_eq!(sequence, 43, "block-use and item-use consume consecutive prediction IDs");
         assert_eq!(active, Some(source));
@@ -6871,7 +6926,8 @@ mod serverbound_input_packet_tests {
             let mut active = None;
             queue_exact_block_use_with_bow_fallback(
                 &mut session, hit, &mut sequence, &mut active, source,
-                unresolved_block, Some("minecraft:bow"), true,
+                unresolved_block, Some("minecraft:bow"),
+                true,
             );
             assert_eq!(sequence, 10);
             assert_eq!(active, None);
@@ -6880,17 +6936,55 @@ mod serverbound_input_packet_tests {
         }
 
         let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.entities.lock().unwrap().insert(crate::world::ClientEntity { id: 99, kind: 0, x: 100.0, y: 64.0, z: 100.0 });
         let mut sequence = 12;
         let mut active = None;
         queue_exact_block_use_with_bow_fallback(
             &mut session, hit, &mut sequence, &mut active, source,
             Some("stone"), Some("minecraft:bow"),
-            entity_table_allows_bow_fallback(&entities, Some(7)),
+            true,
         );
-        assert_eq!(sequence, 13);
-        assert_eq!(active, None, "a tracked remote entity suppresses bow fallback");
+        assert_eq!(sequence, 14, "off-ray tracked entities no longer suppress a block-target fallback");
+        assert_eq!(active, Some(source));
         let packets = session.net_state().lock().unwrap().drain_outbox();
-        assert_eq!(packets, vec![use_item_on_packet(hit, 12)]);
+        assert_eq!(packets, vec![use_item_on_packet(hit, 12), use_item_packet(13, 0.0, 35.0)]);
+
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut sequence = 18;
+        let mut active = None;
+        queue_exact_block_use_with_bow_fallback(
+            &mut session, hit, &mut sequence, &mut active, source,
+            Some("stone"), Some("minecraft:bow"), false,
+        );
+        assert_eq!(sequence, 19);
+        assert_eq!(active, None);
+        assert_eq!(session.net_state().lock().unwrap().drain_outbox(), vec![use_item_on_packet(hit, 18)]);
+    }
+
+    #[test]
+    fn entity_target_packet_ids_and_interaction_relative_point_are_encoded() {
+        let hit = crate::renderer::picking::EntityHit {
+            entity_id: 300,
+            position: [1.25, 65.5, -2.0],
+            entity_position: [1.0, 64.0, -2.5],
+            distance: 2.0,
+        };
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        queue_entity_attack(&session, hit.entity_id);
+        queue_entity_interact(&session, hit, true);
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets[0].0, crate::packet_ids::SB_ATTACK);
+        let mut attack_id = 0;
+        assert_eq!(crate::protocol::read_varint(&packets[0].1, &mut attack_id), 300);
+        assert_eq!(attack_id, packets[0].1.len());
+
+        let (id, payload) = &packets[1];
+        assert_eq!(*id, crate::packet_ids::SB_INTERACT);
+        let mut off = 0;
+        assert_eq!(crate::protocol::read_varint(payload, &mut off), 300);
+        assert_eq!(crate::protocol::read_varint(payload, &mut off), 0);
+        assert_ne!(payload[off], 0, "relative hit point must not encode as zero vector");
+        assert_eq!(payload.last(), Some(&1), "secondary action follows the LpVec3 location");
     }
 
     #[test]

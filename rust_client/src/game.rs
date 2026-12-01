@@ -46,6 +46,77 @@ fn trace_input_event(event: &str, details: std::fmt::Arguments<'_>) {
     eprintln!("[MC_INPUT_TRACE] seq={seq} epoch_ms={epoch_ms} event={event} {details}");
 }
 
+#[cfg(test)]
+mod entity_target_session_tests {
+    use super::*;
+    use crate::renderer::picking::{PickResult, TargetResult};
+    use crate::world::ClientEntity;
+
+    fn active_session(world: World) -> GameSession {
+        let mut session = GameSession::new(world, Vec3::new(0.5, 64.0, 0.5));
+        session.yaw = 0.0;
+        session.pitch = 0.0;
+        session.reset_net_baseline();
+        {
+            let mut net = session.net.lock().unwrap();
+            net.begin_connection_generation(42);
+            net.local_player_entity_id = Some(7);
+        }
+        session
+    }
+
+    fn stone_world() -> World {
+        use crate::world::{ChunkData, SectionData};
+        let mut world = World::new();
+        world.insert_chunk(ChunkData {
+            x: 0, z: 0, min_y: -64,
+            sections: (0..24).map(|_| SectionData { blocks: vec![0; 4096], biomes: vec![0; 64] }).collect(),
+            heightmaps: Vec::new(), sky_light: Vec::new(), block_light: Vec::new(),
+            sky_y_mask: 0, block_y_mask: 0, empty_sky_y_mask: 0, empty_block_y_mask: 0,
+        });
+        let stone = crate::native_block_states::default_state_for_block("stone").unwrap();
+        assert!(world.set_block(0, 65, 1, stone));
+        world
+    }
+
+    #[test]
+    fn production_target_pick_uses_entity_table_positions_and_ignores_local_entity() {
+        let session = active_session(World::new());
+        {
+            let mut entities = session.entities.lock().unwrap();
+            entities.insert(ClientEntity { id: 7, kind: 0, x: 0.5, y: 64.0, z: 0.5 });
+            entities.insert(ClientEntity { id: 9, kind: 0, x: 0.5, y: 64.0, z: 2.5 });
+        }
+        assert!(matches!(session.pick_target(1.0), TargetResult::Entity(hit) if hit.entity_id == 9));
+        session.entities.lock().unwrap().remove(&[9]);
+        assert!(matches!(session.pick_target(1.0), TargetResult::Miss));
+        session.entities.lock().unwrap().insert(ClientEntity { id: 10, kind: 0, x: 4.5, y: 64.0, z: 2.5 });
+        assert!(matches!(session.pick_target(1.0), TargetResult::Miss), "off-axis remote entity is not a target");
+    }
+
+    #[test]
+    fn production_target_pick_keeps_a_block_in_front_of_an_entity() {
+        let session = active_session(stone_world());
+        session.entities.lock().unwrap().insert(ClientEntity { id: 9, kind: 0, x: 0.5, y: 64.0, z: 3.0 });
+        assert!(matches!(session.pick_target(1.0), TargetResult::Block(PickResult::Exact(hit)) if hit.block == [0, 65, 1]));
+    }
+
+    #[test]
+    fn target_pick_marks_unknown_local_identity_and_poisoned_entity_table_uncertain() {
+        let unknown_id = active_session(stone_world());
+        unknown_id.net.lock().unwrap().local_player_entity_id = None;
+        assert!(matches!(unknown_id.pick_target(1.0), TargetResult::UncertainBlock(PickResult::Exact(_))));
+
+        let poisoned = active_session(stone_world());
+        let entities = poisoned.entities.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = entities.lock().unwrap();
+            panic!("poison entity table for CPU check");
+        }).join();
+        assert!(matches!(poisoned.pick_target(1.0), TargetResult::UncertainBlock(PickResult::Exact(_))));
+    }
+}
+
 /// Degrees of turn per pixel of mouse motion. Bounded simplification of
 /// vanilla's `(0.6 * sens + 0.2)^3 * 8` curve at the default sensitivity
 /// (~0.15 deg/px at the sweet spot); not evidence-pinned, documented.
@@ -1032,6 +1103,47 @@ impl GameSession {
         let Ok(world) = self.world.lock() else { return crate::renderer::picking::PickResult::Miss };
         let Ok(cache) = crate::renderer::picking::PickCache::embedded() else { return crate::renderer::picking::PickResult::Miss };
         crate::renderer::picking::pick(cache, from, to, |x, y, z| world.block(x, y, z))
+    }
+
+    /// Pick the nearest entity or block using the ordinary default entity
+    /// reach. Entity bounds are generic client proxies; held-item ATTACK_RANGE
+    /// components and per-type native shapes are not yet mirrored here.
+    pub fn pick_target(&self, partial_tick: f32) -> crate::renderer::picking::TargetResult {
+        use crate::renderer::picking::{PickResult, TargetResult};
+        let block = self.pick_block(partial_tick);
+        // An approximate block row has no trustworthy hit distance, so keep it
+        // as an occluder rather than allowing an entity behind it to win.
+        if matches!(block, PickResult::LegacyApproximate { .. }) {
+            return TargetResult::Block(block);
+        }
+        let local_id = match self.local_player_entity_id() {
+            Some(id) => id,
+            None => return match block {
+                PickResult::Miss => TargetResult::Miss,
+                _ => TargetResult::UncertainBlock(block),
+            },
+        };
+        let block_range = self.block_interaction_range();
+        let entity_range = 3.0; // Native default ENTITY_INTERACTION_RANGE.
+        if !block_range.is_finite() || block_range <= 0.0 {
+            return match block {
+                PickResult::Miss => TargetResult::Miss,
+                _ => TargetResult::UncertainBlock(block),
+            };
+        }
+        let (from, block_to) = self.block_pick_segment(partial_tick);
+        let direction: [f64; 3] = std::array::from_fn(|i| (block_to[i] - from[i]) / block_range);
+        let max_range = block_range.max(entity_range);
+        let to = std::array::from_fn(|i| from[i] + direction[i] * max_range);
+        let entities = match self.entities.lock() {
+            Ok(entities) => entities.entities.values().copied().collect::<Vec<_>>(),
+            Err(_) => return match block {
+                PickResult::Miss => TargetResult::Miss,
+                _ => TargetResult::UncertainBlock(block),
+            },
+        };
+        let entity_hit = crate::renderer::picking::pick_entity(from, to, entities, local_id, entity_range);
+        crate::renderer::picking::choose_target(block, entity_hit, from)
     }
 
     /// One fixed 20 TPS physics tick: map keys to vanilla

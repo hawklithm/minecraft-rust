@@ -22,6 +22,46 @@ pub struct Aabb {
     pub max: [f64; 3],
 }
 
+#[cfg(test)]
+mod entity_target_tests {
+    use super::*;
+    use crate::world::ClientEntity;
+
+    #[test]
+    fn ray_aabb_rejects_misses_parallel_axes_and_invalid_bounds() {
+        assert_eq!(ray_aabb_fraction([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [-1.0, -1.0, 1.0], [1.0, 1.0, 3.0]), Some(0.25));
+        assert_eq!(ray_aabb_fraction([2.0, 0.0, 0.0], [2.0, 0.0, 4.0], [-1.0; 3], [1.0, 1.0, 3.0]), None);
+        assert_eq!(ray_aabb_fraction([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [0.0, -1.0, 2.0], [1.0, 1.0, 3.0]), Some(0.5));
+        assert_eq!(ray_aabb_fraction([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [0.0, 0.0, 2.0], [0.0, 1.0, 3.0]), None);
+        assert_eq!(ray_aabb_fraction([0.0, 0.0, 0.0], [f64::NAN, 0.0, 4.0], [-1.0; 3], [1.0; 3]), None);
+    }
+
+    #[test]
+    fn entity_pick_chooses_nearest_on_ray_skips_local_and_enforces_reach() {
+        let entities = [
+            ClientEntity { id: 7, kind: 0, x: 0.0, y: 0.0, z: 0.5 }, // local
+            ClientEntity { id: 9, kind: 0, x: 0.0, y: 0.0, z: 2.5 },
+            ClientEntity { id: 10, kind: 0, x: 0.0, y: 0.0, z: 4.5 },
+            ClientEntity { id: 11, kind: 0, x: 5.0, y: 0.0, z: 1.0 },
+        ];
+        let hit = pick_entity([0.0, 1.0, 0.0], [0.0, 1.0, 6.0], entities, 7, 3.0).unwrap();
+        assert_eq!(hit.entity_id, 9);
+        assert!((hit.distance - 2.2).abs() < 1e-12);
+        assert!((hit.position[0]).abs() < 1e-12 && (hit.position[1] - 1.0).abs() < 1e-12);
+        assert!((hit.position[2] - 2.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_block_occludes_farther_entity_but_entity_in_front_wins() {
+        let block = PickResult::Exact(BlockHit { world: [0.0, 1.0, 3.0], block: [0, 1, 3], face: Face::North, inside: false });
+        let entity = EntityHit { entity_id: 9, position: [0.0, 1.0, 2.0], entity_position: [0.0, 0.0, 2.0], distance: 2.0 };
+        assert!(matches!(choose_target(block, Some(entity), [0.0, 1.0, 0.0]), TargetResult::Entity(_)));
+        let behind = EntityHit { distance: 4.0, ..entity };
+        assert!(matches!(choose_target(block, Some(behind), [0.0, 1.0, 0.0]), TargetResult::Block(PickResult::Exact(_))));
+        assert!(matches!(choose_target(PickResult::Miss, Some(entity), [0.0; 3]), TargetResult::Entity(_)));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Face {
@@ -49,6 +89,89 @@ pub enum PickResult {
     Exact(BlockHit),
     LegacyApproximate { state: u32, quality: LegacyQuality },
     Miss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TargetResult {
+    Entity(EntityHit),
+    Block(PickResult),
+    /// A block is visible, but local-entity identity or the entity table was
+    /// unavailable, so entity occlusion could not be ruled out.
+    UncertainBlock(PickResult),
+    Miss,
+}
+
+pub fn choose_target(block: PickResult, entity: Option<EntityHit>, from: [f64; 3]) -> TargetResult {
+    match block {
+        PickResult::LegacyApproximate { .. } => TargetResult::Block(block),
+        PickResult::Exact(hit) => {
+            let block_distance = ((0..3).map(|i| (hit.world[i] - from[i]).powi(2)).sum::<f64>()).sqrt();
+            entity.filter(|candidate| candidate.distance < block_distance)
+                .map_or(TargetResult::Block(block), TargetResult::Entity)
+        }
+        PickResult::Miss => entity.map_or(TargetResult::Miss, TargetResult::Entity),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityHit {
+    pub entity_id: u32,
+    pub position: [f64; 3],
+    pub entity_position: [f64; 3],
+    pub distance: f64,
+}
+
+/// Intersects a finite segment with one entity AABB and returns its first hit
+/// as a segment fraction. Entity dimensions are the client's generic proxy.
+pub fn ray_aabb_fraction(
+    from: [f64; 3], to: [f64; 3], min: [f64; 3], max: [f64; 3],
+) -> Option<f64> {
+    if (0..3).any(|i| !from[i].is_finite() || !to[i].is_finite()
+        || !min[i].is_finite() || !max[i].is_finite() || min[i] >= max[i]) {
+        return None;
+    }
+    let mut enter: f64 = 0.0;
+    let mut exit: f64 = 1.0;
+    for axis in 0..3 {
+        let delta = to[axis] - from[axis];
+        if delta.abs() <= f64::EPSILON {
+            if from[axis] < min[axis] || from[axis] > max[axis] { return None; }
+            continue;
+        }
+        let mut a = (min[axis] - from[axis]) / delta;
+        let mut b = (max[axis] - from[axis]) / delta;
+        if a > b { std::mem::swap(&mut a, &mut b); }
+        enter = enter.max(a);
+        exit = exit.min(b);
+        if enter > exit { return None; }
+    }
+    (exit >= 0.0 && enter <= 1.0).then_some(enter.clamp(0.0, 1.0))
+}
+
+/// Native entity selection order over the current position table. The generic
+/// 0.6×1.8 box is a deliberate proxy until per-type Native pick shapes exist.
+pub fn pick_entity(
+    from: [f64; 3], to: [f64; 3], entities: impl IntoIterator<Item = crate::world::ClientEntity>,
+    ignored_id: u32, max_distance: f64,
+) -> Option<EntityHit> {
+    if !max_distance.is_finite() || max_distance < 0.0 { return None; }
+    let segment_length = ((0..3).map(|i| (to[i] - from[i]).powi(2)).sum::<f64>()).sqrt();
+    if !segment_length.is_finite() || segment_length <= f64::EPSILON { return None; }
+    entities.into_iter().filter(|e| e.id != ignored_id).filter_map(|entity| {
+        let pos = [entity.x, entity.y, entity.z];
+        if pos.iter().any(|v| !v.is_finite()) { return None; }
+        let min = [entity.x - 0.3, entity.y, entity.z - 0.3];
+        let max = [entity.x + 0.3, entity.y + 1.8, entity.z + 0.3];
+        let fraction = ray_aabb_fraction(from, to, min, max)?;
+        let distance = fraction * segment_length;
+        if distance > max_distance { return None; }
+        Some(EntityHit {
+            entity_id: entity.id,
+            position: std::array::from_fn(|i| from[i] + (to[i] - from[i]) * fraction),
+            entity_position: pos,
+            distance,
+        })
+    }).min_by(|a, b| a.distance.total_cmp(&b.distance).then(a.entity_id.cmp(&b.entity_id)))
 }
 
 #[derive(Debug, Clone, Copy)]
