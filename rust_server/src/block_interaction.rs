@@ -914,6 +914,7 @@ pub struct BlockWorld {
 /// updates. Its own `ticks` counter is the game-time base.
     pub block_ticks: crate::block_ticks::BlockTicks,
     scheduled_ticks_saved_data: crate::block_ticks_saved_data::ScheduledTicksSavedData,
+    pending_native_tick_imports: std::collections::BTreeSet<(i32, i32)>,
     ///
 /// E96 (M4-3): `RandomTick` crop state (age per position + the sections
     /// that need sampling).
@@ -1229,6 +1230,7 @@ impl BlockWorld {
             last_redstone_tick: None,
             block_ticks: crate::block_ticks::BlockTicks::new(),
             scheduled_ticks_saved_data: crate::block_ticks_saved_data::ScheduledTicksSavedData::default(),
+            pending_native_tick_imports: std::collections::BTreeSet::new(),
             crops: crate::crop_growth::CropRuntime::new(),
             states: HashMap::new(),
             prop_broadcast: Vec::new(),
@@ -6875,6 +6877,7 @@ impl BlockWorld {
         if let Some(saved_ticks) = scheduled_ticks_on_disk {
             world.block_ticks.restore_saved(saved_ticks.game_ticks, &saved_ticks.block_ticks);
             world.fluid.restore_saved(saved_ticks.game_ticks, &saved_ticks.fluid_ticks);
+            world.scheduled_ticks_saved_data = saved_ticks;
         }
         world.scheduled_ticks_saved_data.game_ticks = world.clock.game_time.max(0) as u64;
         // Runtime consumers must be re-applied from the loaded rule table:
@@ -7142,7 +7145,116 @@ impl BlockWorld {
         if dirty_on_insert {
             self.dirty_chunks.insert((cx, cz));
         }
+        self.import_native_chunk_ticks(cx, cz);
         self.postprocess_chunk_fluid_markers(cx,cz);
+    }
+
+    fn native_block_tick_behavior_is_supported(block_id: u32) -> bool {
+        let name = block_name_of(block_id);
+        // Pinned CactusBlock.tick and SugarCaneBlock.tick only test
+        // BlockState.canSurvive and destroy the block with drops when false;
+        // both paths are modeled here. FireBlock.tick still has documented
+        // spread approximations, and a support requirement alone does not
+        // prove a Native tick implementation (redstone torches toggle LIT
+        // using signal and toggle history).
+        matches!(name, "cactus" | "sugar_cane")
+    }
+
+    /// Stage a whole Native chunk tick payload. Unsupported or colliding data
+    /// stays opaque in the chunk; no queue is changed until both runtimes pass
+    /// preflight.
+    fn import_native_chunk_ticks(&mut self, cx: i32, cz: i32) {
+        let Some(chunk) = self.chunks.get(&(cx, cz)) else { return; };
+        let last_update = chunk.native_last_update;
+        let block_source = chunk.native_block_ticks.clone();
+        let fluid_source = chunk.native_fluid_ticks.clone();
+        if block_source.as_ref().is_none_or(Vec::is_empty)
+            && fluid_source.as_ref().is_none_or(Vec::is_empty) {
+            return;
+        }
+        if self.scheduled_ticks_saved_data.native_chunk_receipts.iter().any(|receipt| {
+            receipt.matches_source(cx, cz, last_update, block_source.as_deref(), fluid_source.as_deref())
+        }) {
+            // The matching receipt and records were atomically restored from
+            // the sidecar, so this raw source has already transferred owners.
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
+                chunk.native_block_ticks = None;
+                chunk.native_fluid_ticks = None;
+            }
+            self.dirty_chunks.insert((cx, cz));
+            return;
+        }
+
+        let batch = match crate::block_ticks_saved_data::decode_native_chunk_ticks(
+            cx, cz, last_update, block_source.as_deref(), fluid_source.as_deref(),
+        ) {
+            Ok(batch) => batch,
+            Err(error) => {
+                eprintln!("native ticks chunk ({cx},{cz}) retained opaque: {error}");
+                return;
+            }
+        };
+        if batch.block_ticks.iter().any(|tick| !Self::native_block_tick_behavior_is_supported(tick.block_id)) {
+            eprintln!("native ticks chunk ({cx},{cz}) retained opaque: block type lacks modeled scheduled behavior");
+            return;
+        }
+
+        let mut block_identities = std::collections::HashSet::new();
+        for tick in &batch.block_ticks {
+            if !block_identities.insert((tick.block_id, tick.pos))
+                || self.block_ticks.has_typed_tick(tick.block_id, tick.pos) {
+                eprintln!("native ticks chunk ({cx},{cz}) retained opaque: duplicate block tick identity");
+                return;
+            }
+        }
+        let mut fluid_identities = std::collections::HashSet::new();
+        for tick in &batch.fluid_ticks {
+            let Some(kind) = (match tick.fluid_id {
+                id if id == crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as u32 => Some(crate::fluids::FluidKind::Water),
+                id if id == crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Lava) as u32 => Some(crate::fluids::FluidKind::Lava),
+                _ => None,
+            }) else {
+                eprintln!("native ticks chunk ({cx},{cz}) retained opaque: fluid ID is not modeled");
+                return;
+            };
+            if !fluid_identities.insert((tick.fluid_id, tick.pos))
+                || self.fluid.has_scheduled_tick(tick.pos, kind) {
+                eprintln!("native ticks chunk ({cx},{cz}) retained opaque: duplicate fluid tick identity");
+                return;
+            }
+        }
+
+        // All possible rejection conditions are checked above; from here both
+        // queue insertions are infallible under the single mutable world lock.
+        for tick in &batch.block_ticks {
+            let inserted = self.block_ticks.schedule_block_ordered(
+                tick.block_id, tick.pos, tick.trigger_tick, tick.priority, tick.sub_tick_order,
+            );
+            debug_assert!(inserted);
+        }
+        for tick in &batch.fluid_ticks {
+            let kind = if tick.fluid_id == crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as u32 {
+                crate::fluids::FluidKind::Water
+            } else {
+                crate::fluids::FluidKind::Lava
+            };
+            let inserted = self.fluid.schedule_ordered_at(
+                tick.pos, kind, tick.trigger_tick, tick.priority, tick.sub_tick_order,
+            );
+            debug_assert!(inserted);
+        }
+
+        let receipt = crate::block_ticks_saved_data::NativeChunkTickReceipt {
+            chunk_x: cx,
+            chunk_z: cz,
+            last_update,
+            block_ticks: block_source,
+            fluid_ticks: fluid_source,
+        };
+        if !self.scheduled_ticks_saved_data.native_chunk_receipts.contains(&receipt) {
+            self.scheduled_ticks_saved_data.native_chunk_receipts.push(receipt);
+        }
+        self.pending_native_tick_imports.insert((cx, cz));
     }
 
     /// Queue markers locally when a chunk becomes visible. The chunk's marker
@@ -7332,6 +7444,7 @@ impl BlockWorld {
     /// E65: write every dirty chunk + `level.dat`, then flush region
 /// images.
     pub fn save_world(&mut self) -> Result<(), String> {
+        let mut cleared_native_import_chunks = Vec::new();
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
         let light_updates = self.take_light_updates();
         self.pending_light_updates.extend(light_updates);
@@ -7480,14 +7593,30 @@ impl BlockWorld {
             &crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&world_dir),
         )?;
         let game_ticks = self.clock.game_time.max(0) as u64;
-        self.scheduled_ticks_saved_data = crate::block_ticks_saved_data::ScheduledTicksSavedData {
+        let cleared_in_flushed_snapshots: std::collections::BTreeSet<(i32, i32)> = snapshots.iter()
+            .filter(|chunk| chunk.native_block_ticks.is_none() && chunk.native_fluid_ticks.is_none())
+            .map(|chunk| (chunk.x, chunk.z)).collect();
+        let native_chunk_receipts = self.scheduled_ticks_saved_data.native_chunk_receipts.iter()
+            .filter(|receipt| !cleared_in_flushed_snapshots.contains(&(receipt.chunk_x, receipt.chunk_z)))
+            .cloned().collect();
+        let scheduled_ticks_to_save = crate::block_ticks_saved_data::ScheduledTicksSavedData {
             game_ticks,
             block_ticks: self.block_ticks.saved_ticks(),
             fluid_ticks: self.fluid.saved_ticks(),
+            native_chunk_receipts,
         };
-        self.scheduled_ticks_saved_data.save(
+        scheduled_ticks_to_save.save(
             &crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(&world_dir),
         )?;
+        self.scheduled_ticks_saved_data = scheduled_ticks_to_save;
+        for (cx, cz) in std::mem::take(&mut self.pending_native_tick_imports) {
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
+                chunk.native_block_ticks = None;
+                chunk.native_fluid_ticks = None;
+                self.dirty_chunks.insert((cx, cz));
+                cleared_native_import_chunks.push((cx, cz));
+            }
+        }
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move.
         self.border_saved_data.set_settings(border_to_save)?;
@@ -7560,7 +7689,8 @@ impl BlockWorld {
                 self.recipe_book_dirty.remove(&key);
             }
         }
-        self.dirty_chunks.clear();
+        for key in &keys { self.dirty_chunks.remove(key); }
+        self.dirty_chunks.extend(cleared_native_import_chunks);
         self.last_save = Some(std::time::Instant::now());
         Ok(())
     }
@@ -8640,8 +8770,10 @@ impl BlockWorld {
             }
             let below_supports_cane = below.is_some_and(|b| {
                 let below_name = block_name_of(b);
-                crate::blocks::is_soil(below_name)
-                    || matches!(below_name, "sand" | "red_sand")
+                matches!(below_name,
+                    "dirt" | "coarse_dirt" | "rooted_dirt" | "mud" | "muddy_mangrove_roots"
+                        | "moss_block" | "pale_moss_block" | "grass_block" | "podzol" | "mycelium"
+                        | "sand" | "red_sand" | "suspicious_sand")
             });
             if !below_supports_cane {
                 return false;
@@ -8659,7 +8791,7 @@ impl BlockWorld {
             let (x, y, z) = pos;
             let below_is_support = below.is_some_and(|b| {
                 block_name_of(b) == "cactus"
-                    || matches!(block_name_of(b), "sand" | "red_sand")
+                    || matches!(block_name_of(b), "sand" | "red_sand" | "suspicious_sand")
             });
             let sides_clear = [(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)]
                 .iter()
@@ -12008,7 +12140,7 @@ mod tests {
         let make_tick=|id:&str,x:i32,y:i32,z:i32,delay:i32| {
             let mut tick=crate::nbt::Compound::new();
             tick.put_string("i",id);tick.put_int("x",x);tick.put_int("y",y);tick.put_int("z",z);
-            tick.put_int("t",delay);tick.put_string("p","normal");
+            tick.put_int("t",delay);tick.put_int("p",0);
             crate::nbt::Tag::Compound(tick)
         };
         let expected_block=vec![make_tick("minecraft:stone",3,70,4,8)];
@@ -12043,6 +12175,219 @@ mod tests {
         assert_eq!(reopened.block((2,64,2)),Some(crate::worldgen::STONE));
         drop(reopened);
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn supported_native_chunk_ticks_execute_once_across_receipt_cold_reopen() {
+        let dir=std::env::temp_dir().join(format!(
+            "re_minecraft_native_tick_import_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cactus_pos=(6,70,6);
+        let water_pos=(10,70,10);
+        let horizontal_water_neighbors=[
+            (water_pos.0-1,water_pos.1,water_pos.2),
+            (water_pos.0+1,water_pos.1,water_pos.2),
+            (water_pos.0,water_pos.1,water_pos.2-1),
+            (water_pos.0,water_pos.1,water_pos.2+1),
+        ];
+        let mut setup=BlockWorld::with_storage(4313,&dir);
+        setup.get_or_generate(0,0);
+        assert!(setup.set_block(cactus_pos,crate::worldgen::block_id("cactus").unwrap()));
+        assert!(setup.set_block((cactus_pos.0,cactus_pos.1-1,cactus_pos.2),crate::worldgen::AIR));
+        // Keep a solid floor under the complete spread neighborhood so this
+        // checks the imported horizontal water tick instead of a falling-flow
+        // path through the flat fixture's otherwise empty volume.
+        for x in water_pos.0-2..=water_pos.0+2 {
+            for z in water_pos.2-2..=water_pos.2+2 {
+                assert!(setup.set_block((x,water_pos.1-1,z),crate::worldgen::STONE));
+            }
+        }
+        for neighbor in horizontal_water_neighbors {
+            assert!(setup.set_block(neighbor,crate::worldgen::AIR));
+        }
+        assert!(setup.set_block(water_pos,crate::worldgen::WATER));
+        for neighbor in horizontal_water_neighbors {
+            assert_eq!(setup.block(neighbor),Some(crate::worldgen::AIR),"fixture spread target {neighbor:?} before save");
+            assert_eq!(setup.block((neighbor.0,neighbor.1-1,neighbor.2)),Some(crate::worldgen::STONE),
+                "fixture floor below spread target {neighbor:?} before save");
+        }
+        setup.block_ticks.clear();
+        setup.fluid.clear();
+        setup.clock.game_time=100;
+        let mut block_tick=crate::nbt::Compound::new();
+        block_tick.put_string("i","minecraft:cactus");
+        block_tick.put_int("x",cactus_pos.0);block_tick.put_int("y",cactus_pos.1);block_tick.put_int("z",cactus_pos.2);
+        block_tick.put_int("t",0);block_tick.put_int("p",0);
+        let mut fluid_tick=crate::nbt::Compound::new();
+        fluid_tick.put_string("i","minecraft:water");
+        fluid_tick.put_int("x",water_pos.0);fluid_tick.put_int("y",water_pos.1);fluid_tick.put_int("z",water_pos.2);
+        fluid_tick.put_int("t",0);fluid_tick.put_int("p",0);
+        let source_block=vec![crate::nbt::Tag::Compound(block_tick)];
+        let source_fluid=vec![crate::nbt::Tag::Compound(fluid_tick)];
+        {
+            let chunk=setup.chunks.get_mut(&(0,0)).unwrap();
+            chunk.native_last_update=100;
+            chunk.native_block_ticks=Some(source_block.clone());
+            chunk.native_fluid_ticks=Some(source_fluid.clone());
+        }
+        setup.save_world().unwrap();
+        drop(setup);
+
+        {
+            let mut loaded=BlockWorld::with_storage(4313,&dir);
+            loaded.get_or_generate(0,0);
+            assert_eq!(loaded.block_ticks.pending(),1);
+            assert_eq!(loaded.fluid.pending(),1);
+            assert_eq!(loaded.chunk(0,0).unwrap().native_block_ticks,Some(source_block.clone()),
+                "raw chunk lists remain until queue+receipt are committed together");
+            let sidecar=crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(&dir);
+            let sidecar_backup=dir.join("scheduled_ticks.before_failed_write.dat");
+            assert!(!sidecar_backup.exists(),"unique fixture backup path must not overwrite data");
+            std::fs::rename(&sidecar,&sidecar_backup).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            assert!(loaded.save_world().is_err(),"receipt/queue replacement failure must fail closed");
+            assert_eq!(loaded.chunk(0,0).unwrap().native_block_ticks,Some(source_block.clone()),
+                "failed sidecar commit must retain the original source lists");
+            assert_eq!(loaded.pending_native_tick_imports.len(),1);
+            std::fs::remove_dir(&sidecar).unwrap();
+            std::fs::rename(&sidecar_backup,&sidecar).unwrap();
+            loaded.save_world().unwrap();
+            assert_eq!(loaded.chunk(0,0).unwrap().native_block_ticks,None,
+                "source lists clear only after the sidecar commit succeeds");
+            assert_eq!(loaded.scheduled_ticks_saved_data.native_chunk_receipts.len(),1);
+        }
+
+        let mut reopened=BlockWorld::with_storage(4313,&dir);
+        reopened.get_or_generate(0,0);
+        assert_eq!(reopened.block_ticks.pending(),1,"matching receipt prevents a duplicate block import");
+        assert_eq!(reopened.fluid.pending(),1,"matching receipt prevents a duplicate fluid import");
+        assert_eq!(reopened.clock.game_time,100,"saved world tick is the due-time base");
+        assert_eq!(reopened.fluid.ticks,100,"fluid runtime restores the same due-time base");
+        assert_eq!(reopened.fluid_state(water_pos).map(|state| state.kind),Some(crate::fluids::FluidKind::Water),
+            "the persisted source block still has the type named by its imported tick");
+        assert!(reopened.fluid_state(water_pos).is_some_and(|state| state.source),
+            "the reloaded WATER block must be a source before its scheduled tick");
+        for neighbor in horizontal_water_neighbors {
+            assert_eq!(reopened.block(neighbor),Some(crate::worldgen::AIR),
+                "persisted spread target {neighbor:?} must be open before Water tick");
+            assert_eq!(reopened.block((neighbor.0,neighbor.1-1,neighbor.2)),Some(crate::worldgen::STONE),
+                "persisted target {neighbor:?} must have the expected solid floor");
+        }
+        let scheduled_water_before=reopened.fluid.saved_ticks();
+        assert_eq!(scheduled_water_before.len(),1,"the imported Native fluid record is the only queued fluid tick");
+        assert_eq!(scheduled_water_before[0].fluid_id,crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as u32,
+            "the restored queue identity is the Water registry ID");
+        assert_eq!(scheduled_water_before[0].pos,water_pos);
+        assert_eq!(scheduled_water_before[0].trigger_tick,100,"LastUpdate + delay is due at the restored clock");
+        assert_eq!(reopened.chunk(0,0).unwrap().native_block_ticks,None,
+            "a durable matching receipt authorizes clearing stale source lists in memory");
+        let removed=reopened.tick_block_ticks();
+        assert!(removed.iter().any(|(pos,id)| *pos==cactus_pos && *id==crate::worldgen::block_id("cactus").unwrap()),
+            "the imported supported cactus survival tick executes");
+        let fluid_updates=reopened.tick_fluids();
+        assert!(fluid_updates.contains(&((water_pos.0+1,water_pos.1,water_pos.2),crate::worldgen::WATER)),
+            "the due Native water tick must drain and produce horizontal spread; before={scheduled_water_before:?}, after={:?}, updates={fluid_updates:?}",
+            reopened.fluid.saved_ticks());
+        assert!(reopened.fluid_state((water_pos.0+1,water_pos.1,water_pos.2)).is_some(),
+            "the imported water tick executes through FluidRuntime");
+
+        let expected_blocks=reopened.block_ticks.saved_ticks();
+        let expected_fluids=reopened.fluid.saved_ticks();
+        reopened.save_world().unwrap();
+        assert!(reopened.scheduled_ticks_saved_data.native_chunk_receipts.is_empty(),
+            "receipt is pruned only after a source-free chunk snapshot was flushed");
+        drop(reopened);
+        let mut cold=BlockWorld::with_storage(4313,&dir);
+        cold.get_or_generate(0,0);
+        assert_eq!(cold.chunk(0,0).unwrap().native_block_ticks,None);
+        assert_eq!(cold.block_ticks.saved_ticks(),expected_blocks);
+        assert_eq!(cold.fluid.saved_ticks(),expected_fluids);
+        assert!(cold.tick_block_ticks().is_empty(),"the imported cactus removal is not replayed");
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unmodeled_native_block_tick_keeps_raw_lists_without_partial_fluid_import() {
+        let mut world=BlockWorld::new(4314);
+        world.get_or_generate(0,0);
+        let make_tick=|id:&str| {
+            let mut tick=crate::nbt::Compound::new();
+            tick.put_string("i",id);tick.put_int("x",2);tick.put_int("y",70);tick.put_int("z",2);
+            tick.put_int("t",0);tick.put_int("p",0);
+            crate::nbt::Tag::Compound(tick)
+        };
+        let block=vec![make_tick("minecraft:stone")];
+        let fluid=vec![make_tick("minecraft:water")];
+        {
+            let chunk=world.chunks.get_mut(&(0,0)).unwrap();
+            chunk.native_last_update=10;
+            chunk.native_block_ticks=Some(block.clone());
+            chunk.native_fluid_ticks=Some(fluid.clone());
+        }
+        world.import_native_chunk_ticks(0,0);
+        assert_eq!(world.block_ticks.pending(),0);
+        assert_eq!(world.fluid.pending(),0,"unsupported block causes an all-or-nothing reject");
+        assert!(world.scheduled_ticks_saved_data.native_chunk_receipts.is_empty());
+        assert_eq!(world.chunk(0,0).unwrap().native_block_ticks,Some(block));
+        assert_eq!(world.chunk(0,0).unwrap().native_fluid_ticks,Some(fluid));
+    }
+
+    #[test]
+    fn supported_redstone_torch_tick_keeps_native_batch_opaque() {
+        let mut world=BlockWorld::new(4315);
+        world.get_or_generate(0,0);
+        let torch_pos=(2,70,2);
+        assert!(world.set_block(torch_pos, crate::worldgen::block_id("redstone_torch").unwrap()));
+        assert!(world.set_block((torch_pos.0,torch_pos.1-1,torch_pos.2),crate::worldgen::STONE));
+        assert!(world.can_survive(crate::worldgen::block_id("redstone_torch").unwrap(),torch_pos),
+            "the regression must exercise a supported torch, not a support-loss removal");
+        world.block_ticks.clear();
+        world.fluid.clear();
+        let make_tick=|id:&str,pos:Pos| {
+            let mut tick=crate::nbt::Compound::new();
+            tick.put_string("i",id);tick.put_int("x",pos.0);tick.put_int("y",pos.1);tick.put_int("z",pos.2);
+            tick.put_int("t",0);tick.put_int("p",0);
+            crate::nbt::Tag::Compound(tick)
+        };
+        let block=vec![make_tick("minecraft:redstone_torch",torch_pos)];
+        let fluid=vec![make_tick("minecraft:water",(4,70,4))];
+        {
+            let chunk=world.chunks.get_mut(&(0,0)).unwrap();
+            chunk.native_last_update=10;
+            chunk.native_block_ticks=Some(block.clone());
+            chunk.native_fluid_ticks=Some(fluid.clone());
+        }
+        world.import_native_chunk_ticks(0,0);
+        assert_eq!(world.block_ticks.pending(),0);
+        assert_eq!(world.fluid.pending(),0,"unsupported block behavior rejects the entire batch");
+        assert!(world.scheduled_ticks_saved_data.native_chunk_receipts.is_empty());
+        assert_eq!(world.chunk(0,0).unwrap().native_block_ticks,Some(block),
+            "source lists are not cleared when the torch's scheduled behavior is unsupported");
+        assert_eq!(world.chunk(0,0).unwrap().native_fluid_ticks,Some(fluid),
+            "the otherwise supported water tick is not partially imported");
+    }
+
+    #[test]
+    fn ordered_water_tick_drains_through_runtime_and_spreads_on_flat_fixture() {
+        let mut world=BlockWorld::new(4314);
+        world.get_or_generate(0,0);
+        let pos=(8,70,8);
+        for x in pos.0-2..=pos.0+2 {
+            for z in pos.2-2..=pos.2+2 {
+                assert!(world.set_block_raw((x,pos.1-1,z),crate::worldgen::STONE));
+            }
+        }
+        assert!(world.set_block_raw(pos,crate::worldgen::WATER));
+        world.fluid.advance(100);
+        assert!(world.fluid.schedule_ordered_at(pos,crate::fluids::FluidKind::Water,100,0,-1));
+        let before=world.fluid.saved_ticks();
+        let updates=world.tick_fluids();
+        assert_eq!(world.fluid.ticks,101,"runtime tick advances exactly once after draining due ticks");
+        assert!(updates.contains(&((pos.0+1,pos.1,pos.2),crate::worldgen::WATER)),
+            "an ordered due Water tick spreads through the production runtime; before={before:?}, after={:?}, updates={updates:?}",
+            world.fluid.saved_ticks());
+        assert_eq!(world.fluid_state((pos.0+1,pos.1,pos.2)).map(|state| state.kind),Some(crate::fluids::FluidKind::Water));
     }
 
     #[test]
@@ -19862,6 +20207,79 @@ mod broadcast_tests {
         assert!(!w.can_survive(cane, pos));
         w.set_block((7, 99, 8), crate::worldgen::WATER);
         assert!(w.can_survive(cane, pos));
+    }
+
+    #[test]
+    fn cane_and_cactus_scheduled_ticks_honor_pinned_sand_support_tags() {
+        let cane=crate::worldgen::block_id("sugar_cane").unwrap();
+        let cane_pos=(8,100,8);
+        let below=(8,99,8);
+        let water=(7,99,8);
+        let mut w=BlockWorld::new(164);
+        w.get_or_generate(0,0);
+        assert!(w.set_block(water,crate::worldgen::WATER));
+        assert!(w.set_block(cane_pos,cane));
+
+        // Pinned supports_sugar_cane expands through sand and
+        // substrate_overworld; these are the corresponding block members.
+        for support in [
+            "dirt","coarse_dirt","rooted_dirt","mud","muddy_mangrove_roots",
+            "moss_block","pale_moss_block","grass_block","podzol","mycelium",
+            "sand","red_sand","suspicious_sand",
+        ] {
+            assert!(w.set_block(below,crate::worldgen::block_id(support).unwrap()));
+            assert!(w.can_survive(cane,cane_pos),"Native supports_sugar_cane member {support} must support cane adjacent to water");
+        }
+        let suspicious_sand=crate::worldgen::block_id("suspicious_sand").unwrap();
+        assert!(w.set_block(below,suspicious_sand));
+        w.block_ticks.clear();
+        w.block_ticks.schedule_block_at(cane,cane_pos,1,crate::block_ticks::TickPriority::Normal);
+        assert_eq!(w.block_ticks.pending(),1,"valid cane tick is queued once");
+        let removed=w.tick_block_ticks();
+        assert_eq!(w.block_ticks.ticks,1,"valid cane tick reached its due game tick");
+        assert_eq!(w.block_ticks.pending(),0,"valid due cane tick was consumed");
+        assert!(!removed.iter().any(|(pos,id)| *pos==cane_pos && *id==cane),
+            "scheduled cane tick must preserve valid suspicious-sand support with adjacent water");
+        assert_eq!(w.block(cane_pos),Some(cane));
+
+        assert!(w.set_block(below,crate::worldgen::STONE));
+        assert!(!w.can_survive(cane,cane_pos),"stone is not in Native supports_sugar_cane");
+        w.block_ticks.clear();
+        let next_tick=w.block_ticks.ticks+1;
+        w.block_ticks.schedule_block_at(cane,cane_pos,next_tick,crate::block_ticks::TickPriority::Normal);
+        assert_eq!(w.block_ticks.pending(),1,"invalid cane tick is queued once");
+        let removed=w.tick_block_ticks();
+        assert_eq!(w.block_ticks.ticks,next_tick,"invalid cane tick reached its due game tick");
+        assert!(removed.iter().any(|(pos,id)| *pos==cane_pos && *id==cane),
+            "scheduled cane tick removes unsupported cane even when adjacent water is present");
+        assert_eq!(w.block(cane_pos),Some(crate::worldgen::AIR));
+
+        let cactus=crate::worldgen::block_id("cactus").unwrap();
+        let cactus_pos=(12,100,12);
+        for side in [(11,100,12),(13,100,12),(12,100,11),(12,100,13),(12,101,12)] {
+            assert!(w.set_block(side,crate::worldgen::AIR));
+        }
+        assert!(w.set_block((12,99,12),suspicious_sand));
+        assert!(w.set_block(cactus_pos,cactus));
+        assert!(w.can_survive(cactus,cactus_pos),"supports_cactus inherits suspicious_sand through #sand");
+        w.block_ticks.clear();
+        let next_tick=w.block_ticks.ticks+1;
+        w.block_ticks.schedule_block_at(cactus,cactus_pos,next_tick,crate::block_ticks::TickPriority::Normal);
+        assert_eq!(w.block_ticks.pending(),1,"valid cactus tick is queued once");
+        let removed=w.tick_block_ticks();
+        assert_eq!(w.block_ticks.ticks,next_tick,"valid cactus tick reached its due game tick");
+        assert_eq!(w.block_ticks.pending(),0,"valid due cactus tick was consumed");
+        assert!(!removed.iter().any(|(pos,id)| *pos==cactus_pos && *id==cactus),
+            "scheduled cactus tick preserves suspicious-sand support");
+        assert!(w.set_block((12,99,12),crate::worldgen::STONE));
+        w.block_ticks.clear();
+        let next_tick=w.block_ticks.ticks+1;
+        w.block_ticks.schedule_block_at(cactus,cactus_pos,next_tick,crate::block_ticks::TickPriority::Normal);
+        assert_eq!(w.block_ticks.pending(),1,"invalid cactus tick is queued once");
+        let removed=w.tick_block_ticks();
+        assert_eq!(w.block_ticks.ticks,next_tick,"invalid cactus tick reached its due game tick");
+        assert!(removed.iter().any(|(pos,id)| *pos==cactus_pos && *id==cactus),
+            "scheduled cactus tick removes cactus on a non-tag support");
     }
 
     #[test]

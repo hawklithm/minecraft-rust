@@ -243,12 +243,12 @@ pub fn stone_block() -> u32 {
 // The scheduled-tick runtime
 // ---------------------------------------------------------------------------
 
-/// `LevelTicks` for fluids: a deterministic `(due_tick, priority, sub_tick_order, pos)`
-/// ordered queue with per-position dedupe (vanilla keeps the earliest trigger tick).
+/// Fluid scheduler with Native `(fluid type, position)` identity and ordered
+/// `(due_tick, priority, sub_tick_order)` draining.
 #[derive(Debug, Clone)]
 pub struct FluidRuntime {
-    queue: BTreeMap<(u64, i8, i64, Pos), FluidKind>,
-    scheduled: HashSet<Pos>,
+    queue: BTreeMap<(u64, i8, i64, Pos, u32), FluidKind>,
+    scheduled: HashSet<(u32, Pos)>,
     /// Monotonic scheduling counter for the native `subTickOrder` tiebreak.
     next_order: i64,
     /// Mirrors `ServerLevel`'s gameTicks for this runtime.
@@ -320,6 +320,10 @@ impl FluidRuntime {
         self.queue.len()
     }
 
+    pub fn has_scheduled_tick(&self, pos: Pos, kind: FluidKind) -> bool {
+        self.scheduled.contains(&(fluid_id(kind) as u32, pos))
+    }
+
     /// A config-and-clock-identical runtime with an empty queue. Used while the
     /// real runtime is lent out for a tick: schedules made *during* the tick
     /// land here (with the correct `ticks` base) and are merged back after.
@@ -341,7 +345,7 @@ impl FluidRuntime {
     /// during a tick.
     pub fn absorb(&mut self, other: FluidRuntime) {
         for (key, kind) in other.queue {
-            if self.scheduled.insert(key.3) {
+            if self.scheduled.insert((key.4, key.3)) {
                 self.queue.insert(key, kind);
             }
         }
@@ -361,7 +365,7 @@ impl FluidRuntime {
 
     /// Persistent view using native SavedTick fields and absolute triggers.
     pub fn saved_ticks(&self) -> Vec<crate::block_ticks_saved_data::SavedFluidTick> {
-        self.queue.iter().map(|(&(trigger, priority, order, pos), &kind)| {
+        self.queue.iter().map(|(&(trigger, priority, order, pos, _), &kind)| {
             crate::block_ticks_saved_data::SavedFluidTick {
                 fluid_id: fluid_id(kind) as u32,
                 pos,
@@ -387,17 +391,17 @@ impl FluidRuntime {
                 4 => FluidKind::Lava,
                 _ => continue,
             };
-            let key = (tick.trigger_tick, tick.priority, tick.sub_tick_order, tick.pos);
+            let id = fluid_id(kind) as u32;
+            if !self.scheduled.insert((id, tick.pos)) { continue; }
+            let key = (tick.trigger_tick, tick.priority, tick.sub_tick_order, tick.pos, id);
             self.queue.insert(key, kind);
-            self.scheduled.insert(tick.pos);
         }
-        self.next_order = ticks.iter().map(|tick| tick.sub_tick_order)
+        self.next_order = self.queue.keys().map(|key| key.2)
             .max().unwrap_or(-1).wrapping_add(1).max(0);
     }
 
     /// `Level#scheduleTick(pos, fluid, delay)` with the native NORMAL priority.
-    /// Returns false when the position was already scheduled (vanilla keeps
-    /// the earlier trigger tick).
+    /// Returns false when the same fluid type and position is already scheduled.
     pub fn schedule(&mut self, pos: Pos, kind: FluidKind, delay: u32) -> bool {
         self.schedule_with_priority(pos, kind, delay, crate::block_ticks::TickPriority::Normal)
     }
@@ -410,12 +414,20 @@ impl FluidRuntime {
         delay: u32,
         priority: crate::block_ticks::TickPriority,
     ) -> bool {
-        if !self.scheduled.insert(pos) {
+        let order = self.next_order;
+        self.schedule_ordered_at(pos, kind, self.ticks.saturating_add(delay as u64), priority.as_i8(), order)
+    }
+
+    /// Insert a persisted Native tick retaining its absolute trigger and order.
+    /// This accepts only one pending record per `(fluid type, position)`.
+    pub fn schedule_ordered_at(&mut self, pos: Pos, kind: FluidKind, trigger_tick: u64,
+        priority: i8, sub_tick_order: i64) -> bool {
+        let id = fluid_id(kind) as u32;
+        if !self.scheduled.insert((id, pos)) {
             return false;
         }
-        let order = self.next_order;
-        self.next_order = self.next_order.wrapping_add(1);
-        self.queue.insert((self.ticks + delay as u64, priority.as_i8(), order, pos), kind);
+        self.queue.insert((trigger_tick, priority, sub_tick_order, pos, id), kind);
+        self.next_order = self.next_order.max(sub_tick_order.saturating_add(1));
         true
     }
 
@@ -443,7 +455,7 @@ impl FluidRuntime {
                 break;
             }
             self.queue.remove(&key);
-            self.scheduled.remove(&key.3);
+            self.scheduled.remove(&(key.4, key.3));
             due.push((key.3, kind));
         }
         let mut updates = Vec::new();
@@ -465,8 +477,8 @@ impl FluidRuntime {
         updates
     }
 
-    fn tick_cell(&mut self, world: &mut BlockWorld, pos: Pos, _kind: FluidKind, updates: &mut Vec<(Pos, u32)>) {
-        let Some(state) = world.fluid_state(pos) else { return };
+    fn tick_cell(&mut self, world: &mut BlockWorld, pos: Pos, kind: FluidKind, updates: &mut Vec<(Pos, u32)>) {
+        let Some(state) = world.fluid_state(pos).filter(|state| state.kind == kind) else { return };
         if !state.source {
             let kind = state.kind;
             let new_state = get_new_liquid(world, pos, kind, self);
@@ -1165,6 +1177,7 @@ mod tests {
             game_ticks: 0,
             block_ticks: Vec::new(),
             fluid_ticks: world.fluid.saved_ticks(),
+            native_chunk_receipts: Vec::new(),
         };
         let path = crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(&dir);
         data.save(&path).unwrap();
@@ -1184,5 +1197,26 @@ mod tests {
         assert!(first_right_update < first_left_update,
             "same-tick fluid mutations must execute in persisted FIFO order: {updates:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn different_fluid_types_at_one_position_keep_separate_ticks_and_mismatch_is_consumed() {
+        let mut world = flat_world();
+        let pos = (4, FLOOD_Y, 4);
+        world.set_block_raw(pos, WATER);
+        world.fluid.clear();
+        world.fluid.ticks = 0;
+        assert!(world.fluid.schedule_ordered_at(pos, FluidKind::Lava, 0, 0, -2));
+        assert!(world.fluid.schedule_ordered_at(pos, FluidKind::Water, 0, 0, -1));
+        assert_eq!(world.fluid.pending(), 2);
+        assert_eq!(world.fluid.saved_ticks().iter().map(|tick| tick.fluid_id).collect::<Vec<_>>(), vec![4, 2]);
+
+        // The Native lava tick at a water state is consumed without running a
+        // lava transition; the water tick still belongs to its own identity.
+        world.fluid.clear();
+        assert!(world.fluid.schedule_ordered_at(pos, FluidKind::Lava, 0, 0, -1));
+        let updates = world.tick_fluids();
+        assert!(updates.is_empty());
+        assert_eq!(world.fluid.pending(), 0);
     }
 }

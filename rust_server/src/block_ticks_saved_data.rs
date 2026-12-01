@@ -39,6 +39,42 @@ pub struct SavedFluidTick {
     pub sub_tick_order: i64,
 }
 
+/// Exact Native chunk source snapshot committed with the imported sidecar
+/// records. Retaining the raw lists avoids hash-collision based ownership
+/// decisions and lets a cold load distinguish absent from empty lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeChunkTickReceipt {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub last_update: i64,
+    pub block_ticks: Option<Vec<Tag>>,
+    pub fluid_ticks: Option<Vec<Tag>>,
+}
+
+impl NativeChunkTickReceipt {
+    pub fn matches_source(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        last_update: i64,
+        block_ticks: Option<&[Tag]>,
+        fluid_ticks: Option<&[Tag]>,
+    ) -> bool {
+        self.chunk_x == chunk_x
+            && self.chunk_z == chunk_z
+            && receipt_source_bytes(self.last_update, self.block_ticks.as_deref(), self.fluid_ticks.as_deref())
+                == receipt_source_bytes(last_update, block_ticks, fluid_ticks)
+    }
+}
+
+fn receipt_source_bytes(last_update: i64, block_ticks: Option<&[Tag]>, fluid_ticks: Option<&[Tag]>) -> Vec<u8> {
+    let mut source = Compound::new();
+    source.put_long("LastUpdate", last_update);
+    if let Some(ticks) = block_ticks { source.put_list("block_ticks", ticks.to_vec()); }
+    if let Some(ticks) = fluid_ticks { source.put_list("fluid_ticks", ticks.to_vec()); }
+    nbt::to_bytes(&source, "NativeTickSource")
+}
+
 /// Typed, validated view of the two Native chunk tick lists. This is only a
 /// decoder result: constructing it never publishes records to a runtime queue
 /// or consumes the original chunk NBT payload.
@@ -171,16 +207,17 @@ fn decode_native_fluid_ticks(
     Ok(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScheduledTicksSavedData {
     pub game_ticks: u64,
     pub block_ticks: Vec<SavedBlockTick>,
     pub fluid_ticks: Vec<SavedFluidTick>,
+    pub native_chunk_receipts: Vec<NativeChunkTickReceipt>,
 }
 
 impl Default for ScheduledTicksSavedData {
     fn default() -> Self {
-        Self { game_ticks: 0, block_ticks: Vec::new(), fluid_ticks: Vec::new() }
+        Self { game_ticks: 0, block_ticks: Vec::new(), fluid_ticks: Vec::new(), native_chunk_receipts: Vec::new() }
     }
 }
 
@@ -211,10 +248,16 @@ impl ScheduledTicksSavedData {
         if data_version != NATIVE_DATA_VERSION {
             return Err(format!("unsupported scheduled-tick DataVersion {data_version}"));
         }
-        let game_ticks = root.get_long("GameTicks").unwrap_or(0).max(0) as u64;
+        let game_ticks = match root.get("GameTicks") {
+            Some(Tag::Long(value)) if *value >= 0 => *value as u64,
+            Some(Tag::Long(value)) => return Err(format!("scheduled-tick GameTicks is negative: {value}")),
+            Some(_) => return Err("scheduled-tick GameTicks is not a long".into()),
+            None => return Err("scheduled-tick sidecar has no GameTicks long".into()),
+        };
         let block_ticks = parse_block_ticks(root.get_list("block_ticks"), game_ticks)?;
         let fluid_ticks = parse_fluid_ticks(root.get_list("fluid_ticks"), game_ticks)?;
-        Ok(Some(Self { game_ticks, block_ticks, fluid_ticks }))
+        let native_chunk_receipts = parse_native_chunk_receipts(root.get("NativeChunkTickReceipts"))?;
+        Ok(Some(Self { game_ticks, block_ticks, fluid_ticks, native_chunk_receipts }))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -240,10 +283,27 @@ impl ScheduledTicksSavedData {
             entry.put_long("subTickOrder", tick.sub_tick_order);
             Tag::Compound(entry)
         }).collect());
+        if !self.native_chunk_receipts.is_empty() {
+            root.put_list("NativeChunkTickReceipts", self.native_chunk_receipts.iter().map(|receipt| {
+                let mut entry = Compound::new();
+                entry.put_int("x", receipt.chunk_x);
+                entry.put_int("z", receipt.chunk_z);
+                entry.put_long("LastUpdate", receipt.last_update);
+                if let Some(ticks) = &receipt.block_ticks { entry.put_list("block_ticks", ticks.clone()); }
+                if let Some(ticks) = &receipt.fluid_ticks { entry.put_list("fluid_ticks", ticks.clone()); }
+                Tag::Compound(entry)
+            }).collect());
+        }
         let raw = nbt::to_bytes(&root, "");
+        if raw.len() as u64 > MAX_UNCOMPRESSED {
+            return Err(format!("scheduled-tick sidecar exceeds uncompressed limit {MAX_UNCOMPRESSED}"));
+        }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&raw).map_err(|error| format!("compress scheduled ticks: {error}"))?;
         let bytes = encoder.finish().map_err(|error| format!("finish scheduled ticks: {error}"))?;
+        if bytes.len() as u64 > MAX_COMPRESSED {
+            return Err(format!("scheduled-tick sidecar exceeds compressed limit {MAX_COMPRESSED}"));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -287,6 +347,13 @@ fn parse_block_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
             Some(_) => return Err("block tick Typed marker is not a byte".into()),
             None => block_id != 0,
         };
+        if typed {
+            let id = block_id as u32;
+            let name = crate::worldgen::block_name(id);
+            if crate::worldgen::block_id(&name) != Some(id) {
+                return Err(format!("typed block tick has unregistered block ID {block_id}"));
+            }
+        }
         out.push(SavedBlockTick {
             block_id: block_id.max(0) as u32,
             typed,
@@ -305,12 +372,16 @@ fn parse_fluid_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
     for (index, tag) in list.into_iter().flatten().enumerate() {
         let Tag::Compound(entry) = tag else { return Err("fluid_ticks contains a non-compound".into()) };
         let fluid_id = entry.get_int("i").ok_or("fluid tick has no id")?;
+        if fluid_id != crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as i32
+            && fluid_id != crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Lava) as i32 {
+            return Err(format!("fluid tick has unsupported fluid ID {fluid_id}"));
+        }
         let delay = entry.get_int("t").ok_or("fluid tick has no delay")?;
         // Native `SavedTick` persists the priority (`p`); sidecars written before
         // this field existed default to NORMAL.
         let priority = entry.get_int("p").unwrap_or(0) as i8;
         out.push(SavedFluidTick {
-            fluid_id: fluid_id.max(0) as u32,
+            fluid_id: fluid_id as u32,
             pos: pos_from_compound(entry)?,
             trigger_tick: game_ticks.saturating_add(delay.max(0) as u64),
             priority,
@@ -321,6 +392,30 @@ fn parse_fluid_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
     }
     out.sort_by_key(|t| (t.trigger_tick, t.priority, t.sub_tick_order, t.pos));
     Ok(out)
+}
+
+fn parse_native_chunk_receipts(raw: Option<&Tag>) -> Result<Vec<NativeChunkTickReceipt>, String> {
+    let Some(raw) = raw else { return Ok(Vec::new()); };
+    let Tag::List(entries) = raw else { return Err("NativeChunkTickReceipts is not a list".into()); };
+    entries.iter().enumerate().map(|(index, tag)| {
+        let Tag::Compound(entry) = tag else {
+            return Err(format!("NativeChunkTickReceipts[{index}] is not a compound"));
+        };
+        let optional_list = |key: &str| -> Result<Option<Vec<Tag>>, String> {
+            match entry.get(key) {
+                None => Ok(None),
+                Some(Tag::List(list)) => Ok(Some(list.clone())),
+                Some(_) => Err(format!("NativeChunkTickReceipts[{index}].{key} is not a list")),
+            }
+        };
+        Ok(NativeChunkTickReceipt {
+            chunk_x: entry.get_int("x").ok_or_else(|| format!("NativeChunkTickReceipts[{index}] has no int x"))?,
+            chunk_z: entry.get_int("z").ok_or_else(|| format!("NativeChunkTickReceipts[{index}] has no int z"))?,
+            last_update: entry.get_long("LastUpdate").ok_or_else(|| format!("NativeChunkTickReceipts[{index}] has no long LastUpdate"))?,
+            block_ticks: optional_list("block_ticks")?,
+            fluid_ticks: optional_list("fluid_ticks")?,
+        })
+    }).collect()
 }
 
 /// Weather levels are runtime-only in Native; this helper documents why the
@@ -426,6 +521,22 @@ mod tests {
                 priority: 0,
                 sub_tick_order: 3,
             }],
+            native_chunk_receipts: vec![NativeChunkTickReceipt {
+                chunk_x: -1,
+                chunk_z: 2,
+                last_update: 901,
+                block_ticks: Some(vec![Tag::Compound({
+                    let mut entry = Compound::new();
+                    entry.put_string("i", "minecraft:cactus");
+                    entry.put_int("x", -1);
+                    entry.put_int("y", 64);
+                    entry.put_int("z", 32);
+                    entry.put_int("t", 4);
+                    entry.put_int("p", 0);
+                    entry
+                })]),
+                fluid_ticks: None,
+            }],
         };
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_scheduled_ticks_{}_{}",
@@ -494,5 +605,85 @@ mod tests {
         assert!(!records[0].typed, "legacy i=0 remains untyped");
         assert!(records[1].typed, "new marker preserves the valid typed ID 0");
         assert_eq!(records.iter().map(|tick| tick.sub_tick_order).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn unknown_saved_tick_ids_fail_world_load_without_rewriting_sidecar() {
+        let registered_stone=crate::worldgen::block_id("stone").unwrap();
+        let valid_block=parse_block_ticks(Some(&vec![{
+            let mut entry=Compound::new();
+            entry.put_int("i",registered_stone as i32);entry.put_byte("Typed",1);
+            entry.put_int("x",1);entry.put_int("y",64);entry.put_int("z",1);
+            entry.put_int("t",1);entry.put_int("p",0);Tag::Compound(entry)
+        }]),0).unwrap();
+        assert_eq!(valid_block[0].block_id,registered_stone,
+            "registered ordinary block tick IDs remain loadable");
+
+        let cases=[("negative-fluid",None,Some(-1)),("unknown-fluid",None,Some(3)),
+            ("unregistered-block",Some(i32::MAX),None)];
+        for (case,block_id,fluid_id) in cases {
+            let dir=std::env::temp_dir().join(format!(
+                "re_minecraft_invalid_saved_tick_{}_{}_{}",case,std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            let path=ScheduledTicksSavedData::sidecar_path(&dir);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut root=Compound::new();
+            root.put_int("DataVersion",NATIVE_DATA_VERSION);
+            root.put_long("GameTicks",0);
+            if let Some(id)=block_id {
+                let mut entry=Compound::new();
+                entry.put_int("i",id);entry.put_byte("Typed",1);
+                entry.put_int("x",1);entry.put_int("y",64);entry.put_int("z",1);
+                entry.put_int("t",1);entry.put_int("p",0);
+                root.put_list("block_ticks",vec![Tag::Compound(entry)]);
+            }
+            if let Some(id)=fluid_id {
+                let mut entry=Compound::new();
+                entry.put_int("i",id);entry.put_int("x",1);entry.put_int("y",64);entry.put_int("z",1);
+                entry.put_int("t",1);entry.put_int("p",0);
+                root.put_list("fluid_ticks",vec![Tag::Compound(entry)]);
+            }
+            let raw=nbt::to_bytes(&root,"");
+            let mut encoder=GzEncoder::new(Vec::new(),Compression::default());
+            encoder.write_all(&raw).unwrap();
+            std::fs::write(&path,encoder.finish().unwrap()).unwrap();
+            let original=std::fs::read(&path).unwrap();
+
+            assert!(ScheduledTicksSavedData::read(&path).is_err(),"{case} must not decode into lossy runtime ticks");
+            let load=crate::block_interaction::BlockWorld::try_with_storage_context(
+                1,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default()));
+            assert!(load.is_err(),"{case} must refuse world load before save can replace the sidecar");
+            assert_eq!(std::fs::read(&path).unwrap(),original,"{case} sidecar bytes remain unchanged after rejected load");
+            let _=std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn invalid_game_ticks_type_or_value_fails_world_load_without_rewrite() {
+        let cases=[("missing",None),("wrong-type",Some(Tag::Int(1))),
+            ("negative",Some(Tag::Long(-1)))];
+        for (case,game_ticks) in cases {
+            let dir=std::env::temp_dir().join(format!(
+                "re_minecraft_invalid_game_ticks_{}_{}_{}",case,std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            let path=ScheduledTicksSavedData::sidecar_path(&dir);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut root=Compound::new();
+            root.put_int("DataVersion",NATIVE_DATA_VERSION);
+            if let Some(value)=game_ticks { root.put("GameTicks",value); }
+            let raw=nbt::to_bytes(&root,"");
+            let mut encoder=GzEncoder::new(Vec::new(),Compression::default());
+            encoder.write_all(&raw).unwrap();
+            std::fs::write(&path,encoder.finish().unwrap()).unwrap();
+            let original=std::fs::read(&path).unwrap();
+            assert!(ScheduledTicksSavedData::read(&path).is_err(),"{case} GameTicks must fail closed");
+            assert!(crate::block_interaction::BlockWorld::try_with_storage_context(
+                1,&dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default())).is_err(),
+                "{case} GameTicks must prevent world load/save");
+            assert_eq!(std::fs::read(&path).unwrap(),original,"{case} sidecar bytes must remain unchanged");
+            let _=std::fs::remove_dir_all(dir);
+        }
     }
 }

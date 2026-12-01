@@ -76,6 +76,10 @@ impl BlockTicks {
         self.by_identity.keys().any(|(_, p)| *p == pos)
     }
 
+    pub fn has_typed_tick(&self, block_id: u32, pos: Pos) -> bool {
+        self.by_identity.contains_key(&(Some(block_id), pos))
+    }
+
     /// Trigger tick of the queued tick at `pos`, if any.
     pub fn scheduled_tick(&self, pos: Pos) -> Option<u64> {
         self.by_identity.iter().filter_map(|((_, p), key)| (*p == pos).then_some(key.0)).min()
