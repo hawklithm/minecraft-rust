@@ -1840,6 +1840,43 @@ fn queue_entity_interact(session: &GameSession, hit: crate::renderer::picking::E
     session.queue_packet(id, payload);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityInteractionPrediction {
+    Pass,
+    Consumes,
+    Unknown,
+}
+
+/// A deliberately narrow local mirror of Native's entity-interaction result.
+/// Only cow + bow is known to PASS and continue into ordinary item use; cow +
+/// wheat consumes the action. All other pairs stay conservative until modeled.
+fn predict_entity_interaction(kind: Option<u32>, held_item_name: Option<&str>) -> EntityInteractionPrediction {
+    const COW_ENTITY_TYPE_ID: u32 = 30;
+    match (kind, held_item_name) {
+        (Some(COW_ENTITY_TYPE_ID), Some("minecraft:bow")) => EntityInteractionPrediction::Pass,
+        (Some(COW_ENTITY_TYPE_ID), Some("minecraft:wheat")) => EntityInteractionPrediction::Consumes,
+        _ => EntityInteractionPrediction::Unknown,
+    }
+}
+
+fn entity_kind_for_hit(session: &GameSession, entity_id: u32) -> Option<u32> {
+    session.entities.lock().ok()
+        .and_then(|entities| entities.entities.get(&entity_id).map(|entity| entity.kind))
+}
+
+fn dispatch_entity_use_input(
+    session: &mut GameSession,
+    hit: crate::renderer::picking::EntityHit,
+    secondary: bool,
+    entity_kind: Option<u32>,
+    held_item_name: Option<&str>,
+) -> bool {
+    queue_entity_interact(session, hit, secondary);
+    // `use_current_target` returns this decision to `begin_use_item_from`, the
+    // existing input dispatcher that starts the ordinary item action.
+    predict_entity_interaction(entity_kind, held_item_name) == EntityInteractionPrediction::Pass
+}
+
 fn begin_use_item(
     session: &mut GameSession,
     next_sequence: &mut u32,
@@ -4415,8 +4452,16 @@ impl PlayApp {
     fn use_current_target(&mut self, source: crate::renderer::options::ActionBinding) -> bool {
         match self.session.pick_target(1.0) {
             crate::renderer::picking::TargetResult::Entity(hit) => {
-                queue_entity_interact(&self.session, hit, self.session.input.sneak);
-                false
+                let entity_kind = entity_kind_for_hit(&self.session, hit.entity_id);
+                let held_item_name = held_mainhand_name(&self.session);
+                let secondary = self.session.input.sneak;
+                dispatch_entity_use_input(
+                    &mut self.session,
+                    hit,
+                    secondary,
+                    entity_kind,
+                    held_item_name.as_deref(),
+                )
             }
             crate::renderer::picking::TargetResult::Block(crate::renderer::picking::PickResult::Exact(hit)) => {
                 let block_name = exact_hit_block_name(&self.session, hit);
@@ -6841,7 +6886,9 @@ mod serverbound_input_packet_tests {
         begin_use_item, dispatch_attack_edge, queue_container_close, queue_player_action,
         queue_set_carried_item, queue_use_item_on, release_use_item, synthetic_use_item_on_packet,
         use_item_packet, use_item_on_packet, queue_entity_attack, queue_entity_interact,
-        queue_exact_block_use_with_bow_fallback, safe_bow_block_fallback, AttackEdge,
+        queue_exact_block_use_with_bow_fallback, safe_bow_block_fallback,
+        dispatch_entity_use_input, entity_interact_packet, entity_kind_for_hit,
+        predict_entity_interaction, EntityInteractionPrediction, AttackEdge,
     };
     use crate::game::GameSession;
     use crate::physics::Vec3;
@@ -6985,6 +7032,96 @@ mod serverbound_input_packet_tests {
         assert_eq!(crate::protocol::read_varint(payload, &mut off), 0);
         assert_ne!(payload[off], 0, "relative hit point must not encode as zero vector");
         assert_eq!(payload.last(), Some(&1), "secondary action follows the LpVec3 location");
+    }
+
+    #[test]
+    fn cow_bow_pass_queues_interact_then_ordinary_use_and_release() {
+        const COW_TYPE_ID: u32 = 30;
+        assert_eq!(rust_server::entity_dimensions_by_id(COW_TYPE_ID), Some((0.9, 1.4)));
+        assert_eq!(predict_entity_interaction(Some(COW_TYPE_ID), Some("minecraft:bow")), EntityInteractionPrediction::Pass);
+
+        let source = crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Right);
+        let hit = crate::renderer::picking::EntityHit {
+            entity_id: 42,
+            position: [1.0, 65.0, 2.0],
+            entity_position: [0.5, 64.0, 2.5],
+            distance: 2.0,
+        };
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.yaw = 12.0;
+        session.pitch = -7.0;
+        let mut sequence = 9;
+        let mut active = None;
+        assert!(dispatch_entity_use_input(
+            &mut session, hit, false, Some(COW_TYPE_ID), Some("minecraft:bow"),
+        ));
+        assert!(begin_use_item(&mut session, &mut sequence, &mut active, source));
+        assert_eq!(sequence, 10);
+        assert_eq!(active, Some(source));
+        assert!(release_use_item(&mut session, &mut active));
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets[0], entity_interact_packet(hit, false));
+        assert_eq!(packets[1], use_item_packet(9, 12.0, -7.0));
+        assert_eq!(packets[1].0, crate::packet_ids::SB_USE_ITEM);
+        assert_eq!(packets[2].0, crate::packet_ids::SB_PLAYER_ACTION);
+        assert_eq!(packets.len(), 3);
+    }
+
+    #[test]
+    fn cow_wheat_success_and_unmodeled_entities_never_fallback() {
+        const COW_TYPE_ID: u32 = 30;
+        assert_eq!(predict_entity_interaction(Some(COW_TYPE_ID), Some("minecraft:wheat")), EntityInteractionPrediction::Consumes);
+        assert_eq!(predict_entity_interaction(Some(0), Some("minecraft:bow")), EntityInteractionPrediction::Unknown);
+        assert_eq!(predict_entity_interaction(None, Some("minecraft:bow")), EntityInteractionPrediction::Unknown);
+        assert_eq!(predict_entity_interaction(Some(COW_TYPE_ID), None), EntityInteractionPrediction::Unknown);
+        let source = crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Right);
+        let hit = crate::renderer::picking::EntityHit {
+            entity_id: 42,
+            position: [1.0, 65.0, 2.0],
+            entity_position: [0.5, 64.0, 2.5],
+            distance: 2.0,
+        };
+        for (kind, item) in [
+            (Some(COW_TYPE_ID), Some("minecraft:wheat")),
+            (Some(COW_TYPE_ID), Some("minecraft:unknown")),
+            (Some(0), Some("minecraft:bow")),
+            (None, Some("minecraft:bow")),
+            (Some(COW_TYPE_ID), None),
+        ] {
+            let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+            let mut sequence = 17;
+            let mut active = None;
+            let use_item = dispatch_entity_use_input(
+                &mut session, hit, false, kind, item,
+            );
+            if use_item { begin_use_item(&mut session, &mut sequence, &mut active, source); }
+            assert!(!use_item);
+            assert_eq!(sequence, 17);
+            assert_eq!(active, None);
+            assert_eq!(session.net_state().lock().unwrap().drain_outbox(), vec![entity_interact_packet(hit, false)]);
+        }
+
+        let missing_entity = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        assert_eq!(entity_kind_for_hit(&missing_entity, hit.entity_id), None);
+        let poisoned = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let entities = poisoned.entities.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = entities.lock().unwrap();
+            panic!("poison entity table for conservative fallback check");
+        }).join();
+        assert_eq!(entity_kind_for_hit(&poisoned, hit.entity_id), None);
+        let mut sequence = 21;
+        let mut active = None;
+        let mut poisoned = poisoned;
+        let kind = entity_kind_for_hit(&poisoned, hit.entity_id);
+        let use_item = dispatch_entity_use_input(
+            &mut poisoned, hit, false, kind, Some("minecraft:bow"),
+        );
+        if use_item { begin_use_item(&mut poisoned, &mut sequence, &mut active, source); }
+        assert!(!use_item);
+        assert_eq!(sequence, 21);
+        assert_eq!(active, None);
+        assert_eq!(poisoned.net_state().lock().unwrap().drain_outbox(), vec![entity_interact_packet(hit, false)]);
     }
 
     #[test]
