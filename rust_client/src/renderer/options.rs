@@ -49,6 +49,8 @@ pub struct ClientOptions {
     pub invert_y: bool,
     /// Show `HH:MM` timestamps on incoming chat lines.
     pub chat_timestamps: bool,
+    /// Hide in-game HUD elements while keeping debug text and open screens.
+    pub hud_hidden: bool,
     /// Physical key codes serde-encoded by winit's stable enum variant names.
     #[serde(default = "default_movement_bindings", deserialize_with = "deserialize_movement_bindings")]
     pub movement_key_bindings: [Option<winit::keyboard::KeyCode>; 7],
@@ -144,6 +146,7 @@ impl Default for ClientOptions {
             invert_x: false,
             invert_y: false,
             chat_timestamps: false,
+            hud_hidden: false,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: default_action_bindings(),
         }
@@ -316,6 +319,7 @@ mod tests {
             invert_x: true,
             invert_y: false,
             chat_timestamps: true,
+            hud_hidden: false,
             movement_key_bindings: default_movement_bindings(),
             action_bindings: super::default_action_bindings(),
         }.sanitize();
@@ -355,6 +359,19 @@ mod tests {
         let loaded = ClientOptions::load(&path);
         assert!(loaded.chat_timestamps);
         assert!(!loaded.invert_x, "missing toggles keep their defaults");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn hud_hidden_defaults_off_and_persists_with_legacy_options() {
+        let path = temp_options_path("hud-hidden");
+        assert!(!ClientOptions::default().hud_hidden);
+        fs::write(&path, br#"{"fov_degrees":85.0}"#).unwrap();
+        assert!(!ClientOptions::load(&path).hud_hidden, "legacy options keep HUD visible");
+
+        let options = ClientOptions { hud_hidden: true, ..ClientOptions::default() };
+        options.save(&path).unwrap();
+        assert!(ClientOptions::load(&path).hud_hidden);
         let _ = fs::remove_file(path);
     }
 

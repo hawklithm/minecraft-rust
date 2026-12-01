@@ -2076,6 +2076,15 @@ fn clear_movement_bindings(input: &mut crate::game::InputState) {
     input.clear_keys();
 }
 
+fn toggle_hud_hidden(options: &mut crate::renderer::options::ClientOptions, key: PhysicalKey, pressed: bool, repeat: bool) -> bool {
+    if pressed && !repeat && key == PhysicalKey::Code(KeyCode::F1) {
+        options.hud_hidden = !options.hud_hidden;
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttackEdge {
     Pressed,
@@ -2740,6 +2749,20 @@ mod menu_input_tests {
         let mut hud = HudState { paused: true, menu_page: 3, controls_page: 4, menu_index: 1, ..HudState::default() };
         assert_eq!(activate_menu_item(&mut hud), (false, false));
         assert_eq!(hud.key_capture, Some(25)); // 7 movement + 18 prior actions
+    }
+
+    #[test]
+    fn f1_toggles_hud_once_per_press_and_ignores_release_repeat_and_other_keys() {
+        let mut options = crate::renderer::options::ClientOptions::default();
+        assert!(!super::toggle_hud_hidden(&mut options, PhysicalKey::Code(KeyCode::F1), false, false));
+        assert!(!super::toggle_hud_hidden(&mut options, PhysicalKey::Code(KeyCode::F1), true, true));
+        assert!(!options.hud_hidden);
+        assert!(!super::toggle_hud_hidden(&mut options, PhysicalKey::Code(KeyCode::F2), true, false));
+        assert!(!options.hud_hidden);
+        assert!(super::toggle_hud_hidden(&mut options, PhysicalKey::Code(KeyCode::F1), true, false));
+        assert!(options.hud_hidden);
+        assert!(super::toggle_hud_hidden(&mut options, PhysicalKey::Code(KeyCode::F1), true, false));
+        assert!(!options.hud_hidden);
     }
 
     #[test]
@@ -5155,6 +5178,9 @@ impl ApplicationHandler for PlayApp {
                         held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                if toggle_hud_hidden(&mut self.hud.client_options, event.physical_key, pressed, event.repeat) {
+                    return;
+                }
                 if self.hud.paused && self.hud.menu_page == 4 && pressed {
                     let layout = super::screens::statistics_layout(ws.swapchain.extent.width,
                         ws.swapchain.extent.height, self.hud.statistics.tab);

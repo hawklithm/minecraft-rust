@@ -354,6 +354,11 @@ fn push_textured_quad(out: &mut (Vec<HudVertex>, Vec<u32>),
 /// crosshair (center, semi-transparent white) + 9-slot hotbar (bottom
 /// center) with the selected slot highlighted.
 fn build_base(width: u32, height: u32, selected_slot: usize) -> (Vec<HudVertex>, Vec<u32>) {
+    build_base_with_visibility(width, height, selected_slot, true)
+}
+
+fn build_base_with_visibility(width: u32, height: u32, selected_slot: usize, show_hud: bool) -> (Vec<HudVertex>, Vec<u32>) {
+    if !show_hud { return (Vec::new(), Vec::new()); }
     let mut out = (Vec::new(), Vec::new());
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
@@ -1052,7 +1057,8 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     if state.creative.open {
         return build_creative_inventory(width, height, state);
     }
-    let mut out = build_base(width, height, state.selected_slot);
+    let hud_visible = !state.client_options.hud_hidden;
+    let mut out = build_base_with_visibility(width, height, state.selected_slot, hud_visible);
     let (w, h) = (width, height);
     let white = [1.0, 1.0, 1.0, 0.95];
     let cx = w as f32 / 2.0;
@@ -1079,7 +1085,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
         }
     }
 
-    if state.show_survival_stats {
+    if state.show_survival_stats && !state.client_options.hud_hidden {
         // Health / hunger bars above the hotbar (vanilla order: left/right).
         let bars_y = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 20.0;
         let left_x = cx - bar_w / 2.0;
@@ -1109,7 +1115,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     // E69: break progress under the crosshair (vanilla draws crack stages on
     // the block; the opaque block pipeline cannot blend, so the progress is a
     // HUD bar — documented boundary).
-    if state.mining_fraction > 0.0 {
+    if hud_visible && state.mining_fraction > 0.0 {
         let bw = 96.0;
         let bx = cx - bw / 2.0;
         let by = h as f32 / 2.0 + 18.0;
@@ -1122,24 +1128,28 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     // Held-item / action feedback: local attack cooldown and the server's
     // item/use cooldown, both drawn as in-frame progress bars.
     let mut feedback_y = h as f32 / 2.0 + 40.0;
-    for (fraction, label) in [
-        (state.attack_cooldown_ticks as f32 / 20.0, "ATTACK"),
-        (state.use_cooldown_ticks as f32 / 20.0, &state.use_cooldown_group),
-    ] {
-        if fraction > 0.0 {
-            let bw = 96.0;
-            let bx = cx - bw / 2.0;
-            push_quad(&mut out, bx - 1.0, feedback_y - 1.0, bx + bw + 1.0, feedback_y + 8.0,
-                      [0.0, 0.0, 0.0, 0.7], w, h);
-            push_quad(&mut out, bx, feedback_y, bx + bw * fraction.clamp(0.0, 1.0), feedback_y + 7.0,
-                      [0.95, 0.72, 0.22, 0.95], w, h);
-            push_text(&mut out, bx - 42.0, feedback_y + 1.0, label, 1.5, white, w, h);
-            feedback_y += 14.0;
+    if hud_visible {
+        for (fraction, label) in [
+            (state.attack_cooldown_ticks as f32 / 20.0, "ATTACK"),
+            (state.use_cooldown_ticks as f32 / 20.0, &state.use_cooldown_group),
+        ] {
+            if fraction > 0.0 {
+                let bw = 96.0;
+                let bx = cx - bw / 2.0;
+                push_quad(&mut out, bx - 1.0, feedback_y - 1.0, bx + bw + 1.0, feedback_y + 8.0,
+                          [0.0, 0.0, 0.0, 0.7], w, h);
+                push_quad(&mut out, bx, feedback_y, bx + bw * fraction.clamp(0.0, 1.0), feedback_y + 7.0,
+                          [0.95, 0.72, 0.22, 0.95], w, h);
+                push_text(&mut out, bx - 42.0, feedback_y + 1.0, label, 1.5, white, w, h);
+                feedback_y += 14.0;
+            }
         }
     }
 
     // E68: hotbar items (colour swatch + stack count) and the open window.
-    draw_hotbar_items(&mut out, width, height, state);
+    if !state.client_options.hud_hidden {
+        draw_hotbar_items(&mut out, width, height, state);
+    }
     if let Some(panel) = state.window.as_ref() {
         draw_window(&mut out, width, height, panel, state.cursor, &state.registry_context, state.animation_tick);
     }
@@ -1156,7 +1166,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
 
     // Chat history (bottom-left) + the open input line.
     let chat_base = h as f32 - HOTBAR_BOTTOM_OFFSET_PX - 44.0;
-    for (i, line) in state.chat_lines.iter().rev().skip(state.chat_scroll).take(8).enumerate() {
+    for (i, line) in state.chat_lines.iter().rev().skip(state.chat_scroll).take(if hud_visible { 8 } else { 0 }).enumerate() {
         let y = chat_base - (i + 1) as f32 * 14.0;
         push_quad(&mut out, 4.0, y - 2.0, 4.0 + text_width(line, 1.5) + 8.0, y + 12.0,
                   [0.0, 0.0, 0.0, 0.5], w, h);
@@ -2053,6 +2063,24 @@ mod tests {
 
         let survival = build_hud_ex(1024, 768, &HudState::default());
         assert!(survival.0.len() > base.0.len(), "health/hunger bars and text are drawn");
+    }
+
+    #[test]
+    fn hidden_hud_suppresses_crosshair_hotbar_survival_bars_and_chat_history_but_keeps_debug() {
+        let mut hidden = HudState { show_f3: true, f3_lines: vec!["DEBUG".into()], ..HudState::default() };
+        hidden.client_options.hud_hidden = true;
+        let hidden_geometry = build_hud_ex(1024, 768, &hidden);
+        assert!(!hidden_geometry.0.is_empty(), "the debug overlay remains outside the hidden HUD layer");
+
+        hidden.show_f3 = false;
+        hidden.f3_lines.clear();
+        hidden.chat_lines = vec!["HISTORY".into()];
+        let hidden_geometry = build_hud_ex(1024, 768, &hidden);
+        assert!(hidden_geometry.0.is_empty(), "crosshair, hotbar, survival bars, and chat history are hidden");
+
+        hidden.chat_open = true;
+        hidden.chat_input = "still an open screen".into();
+        assert!(!build_hud_ex(1024, 768, &hidden).0.is_empty(), "an open chat screen remains visible");
     }
 
     #[test]
