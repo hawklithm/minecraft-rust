@@ -7225,7 +7225,7 @@ impl BlockWorld {
             .by_id(villager_type_id as usize)
             .map(|t| t.category)
             .unwrap_or(crate::entity_types::MobCategory::Creature);
-        for saved in crate::storage::WorldStorage::load_villagers(storage.root()) {
+        for saved in crate::storage::WorldStorage::load_villagers_checked(storage.root())? {
             let id = world.take_entity_id();
             world.mobs.insert(
                 id,
@@ -7784,7 +7784,11 @@ impl BlockWorld {
         let villagers: Vec<crate::storage::StoredVillager> = self
             .mobs
             .values()
-            .filter(|m| Some(m.entity_type) == villager_type_id)
+            .filter(|m| {
+                Some(m.entity_type) == villager_type_id
+                    && !self.mob_death_ticks.contains_key(&m.id)
+                    && self.mob_vitals.get(&m.id).map_or(true, |v| v.health > 0.0)
+            })
             .map(|m| {
                 let profession = self
                     .villager_professions
@@ -20327,6 +20331,7 @@ mod e71_tests {
             .expect("villager type")
             .category;
         let mob_id;
+        let expected_offers;
         {
             let mut w = BlockWorld::with_storage(42, &dir);
             mob_id = w.take_entity_id();
@@ -20350,7 +20355,11 @@ mod e71_tests {
             m.villager_xp = 42;
             m.offers[0].uses = 5;
             m.offers[0].demand = -3;
+            expected_offers = m.offers.clone();
             w.save_world().expect("save");
+            let stored = crate::storage::WorldStorage::load_villagers_checked(&dir).unwrap();
+            assert_eq!(stored[0].villager_type, "minecraft:plains");
+            assert_eq!(stored[0].profession, "minecraft:librarian");
         }
         let mut w2 = BlockWorld::with_storage(42, &dir);
         let restored: Vec<u32> = w2
@@ -20366,10 +20375,293 @@ mod e71_tests {
         assert_eq!(w2.villager_professions.get(&id), Some(&"librarian"));
         let m = w2.merchants.get(&id).expect("Offers restored");
         assert_eq!((m.villager_level, m.villager_xp), (3, 42));
+        assert!(expected_offers.len() > 1, "fixture starts with several profession recipes");
+        assert_eq!(m.offers, expected_offers, "cold reopen neither duplicates nor loses recipes");
         assert_eq!(m.offers[0].uses, 5, "uses survive");
         assert_eq!(m.offers[0].demand, -3, "demand survives");
         assert_eq!(w2.mob_health(id), Some(20.0), "health restored");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dying_villagers_are_not_persisted_and_live_villagers_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!("mc_villager_death_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let villager_type = crate::entity_types::ENTITY_TYPES.id_of("villager").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES.by_id(villager_type as usize).unwrap().category;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let live_id = world.take_entity_id();
+            let dying_id = world.take_entity_id();
+            for (id, x) in [(live_id, 8.5), (dying_id, 10.5)] {
+                world.mobs.insert(id, crate::mob_spawn::Mob {
+                    id, entity_type: villager_type, category, x, y: 64.0, z: 8.5, age: 0,
+                });
+                let mut vitals = crate::vitals::Vitals::default();
+                vitals.health = if id == dying_id { 1.0 } else { 20.0 };
+                world.mob_vitals.insert(id, vitals);
+            }
+            let hit = world.hurt_mob(
+                dying_id,
+                2.0,
+                &crate::damage::DamageSource::of_type("player_attack"),
+            ).expect("lethal hit");
+            assert!(hit.died);
+            assert_eq!(world.mob_death_ticks.get(&dying_id), Some(&0));
+            world.save_world().expect("save live villagers while death animation runs");
+            let stored = crate::storage::WorldStorage::load_villagers_checked(&dir).unwrap();
+            assert_eq!(stored.len(), 1, "only the live villager is serialized");
+            assert_eq!(stored[0].health, 20.0);
+        }
+        let mut reopened = BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ).expect("cold reopen valid villagers");
+        let loaded: Vec<u32> = reopened.mobs.values()
+            .filter(|m| m.entity_type == villager_type)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(reopened.mob_health(loaded[0]), Some(20.0));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_health_villager_save_fails_closed_without_touching_source_or_backup() {
+        let dir = std::env::temp_dir().join(format!("mc_zero_health_villager_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut storage = crate::storage::WorldStorage::open(&dir);
+        let mut saved = crate::storage::StoredVillager {
+            id: 0,
+            pos: (1.5, 64.0, 1.5),
+            health: 0.0,
+            age: 0,
+            villager_type: "minecraft:plains".into(),
+            profession: "minecraft:farmer".into(),
+            level: 1,
+            xp: 0,
+            offers: None,
+        };
+        assert!(storage.save_villagers(std::slice::from_ref(&saved)).is_err(),
+            "new zero-health records must never replace an existing sidecar");
+        saved.health = 20.0;
+        storage.save_villagers(std::slice::from_ref(&saved)).unwrap();
+        let live_path = dir.join("villagers.dat");
+        let backup_path = dir.join("villagers.dat_old");
+        let backup_bytes = b"preserve existing backup";
+        std::fs::write(&backup_path, backup_bytes).unwrap();
+        let valid_bytes = std::fs::read(&live_path).unwrap();
+        let zero_attempt = crate::storage::StoredVillager { health: 0.0, ..saved.clone() };
+        assert!(storage.save_villagers(std::slice::from_ref(&zero_attempt)).is_err());
+        assert_eq!(std::fs::read(&live_path).unwrap(), valid_bytes);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), backup_bytes.to_vec());
+        let mut dying_nbt = crate::storage::villager_to_nbt(&saved);
+        dying_nbt.put_float("Health", 0.0);
+        let mut root = crate::nbt::Compound::new();
+        root.put_list("Villagers", vec![crate::nbt::Tag::Compound(dying_nbt)]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        encoder.write_all(&crate::nbt::to_bytes(&root, "")).unwrap();
+        std::fs::write(&live_path, encoder.finish().unwrap()).unwrap();
+        let source_bytes = std::fs::read(&live_path).unwrap();
+        drop(storage);
+
+        let error = match BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ) {
+            Ok(_) => panic!("a persisted zero-health villager has no recoverable death timer"),
+            Err(error) => error,
+        };
+        assert!(error.contains("non-live Health"), "{error}");
+        assert_eq!(std::fs::read(&live_path).unwrap(), source_bytes);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), backup_bytes.to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_offer_in_mixed_villager_file_is_rejected_without_rewriting_either_file() {
+        let dir = std::env::temp_dir().join(format!("mc_bad_villager_offer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let healthy = crate::storage::StoredVillager {
+            id: 0,
+            pos: (1.5, 64.0, 1.5),
+            health: 20.0,
+            age: 0,
+            villager_type: "minecraft:plains".into(),
+            profession: "minecraft:farmer".into(),
+            level: 1,
+            xp: 0,
+            offers: None,
+        };
+        let mut malformed = crate::storage::villager_to_nbt(&healthy);
+        let mut bad_recipe = crate::nbt::Compound::new();
+        bad_recipe.put_compound("buy", crate::nbt::Compound::new());
+        bad_recipe.put_compound("sell", crate::nbt::Compound::new());
+        let mut recipes = crate::nbt::Compound::new();
+        recipes.put_list("Recipes", vec![crate::nbt::Tag::Compound(bad_recipe)]);
+        malformed.put_compound("Offers", recipes);
+        let mut root = crate::nbt::Compound::new();
+        root.put_list("Villagers", vec![
+            crate::nbt::Tag::Compound(crate::storage::villager_to_nbt(&healthy)),
+            crate::nbt::Tag::Compound(malformed),
+        ]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        encoder.write_all(&crate::nbt::to_bytes(&root, "")).unwrap();
+        let live_path = dir.join("villagers.dat");
+        let backup_path = dir.join("villagers.dat_old");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&live_path, encoder.finish().unwrap()).unwrap();
+        let source = std::fs::read(&live_path).unwrap();
+        let backup = b"keep last known backup".to_vec();
+        std::fs::write(&backup_path, &backup).unwrap();
+
+        let error = match BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ) {
+            Ok(_) => panic!("a malformed offer must reject the entire villager sidecar"),
+            Err(error) => error,
+        };
+        assert!(error.contains("invalid item id"), "{error}");
+        assert_eq!(std::fs::read(&live_path).unwrap(), source);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_villager_primary_with_backup_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("mc_missing_villager_primary_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let entity_type = crate::entity_types::ENTITY_TYPES.id_of("villager").unwrap() as u32;
+            let category = crate::entity_types::ENTITY_TYPES.by_id(entity_type as usize).unwrap().category;
+            let id = world.take_entity_id();
+            world.mobs.insert(id, crate::mob_spawn::Mob {
+                id, entity_type, category, x: 1.5, y: 64.0, z: 1.5, age: 0,
+            });
+            world.save_world().unwrap();
+        }
+        let primary = dir.join("villagers.dat");
+        let backup_path = dir.join("villagers.dat_old");
+        let backup = std::fs::read(&primary).unwrap();
+        std::fs::write(&backup_path, &backup).unwrap();
+        std::fs::remove_file(&primary).unwrap();
+        let error = match BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ) {
+            Ok(_) => panic!("backup-only state must not be treated as an empty world"),
+            Err(error) => error,
+        };
+        assert!(error.contains("villagers.dat is missing while backup"), "{error}");
+        assert!(!primary.exists());
+        assert_eq!(std::fs::read(&backup_path).unwrap(), backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_villager_profession_and_type_fail_closed_without_rewriting_source() {
+        for (field, value, needle) in [
+            ("profession", "minecraft:armorer", "profession"),
+            ("type", "minecraft:taiga", "type"),
+        ] {
+            let path_value = value.replace(':', "_");
+            let dir = std::env::temp_dir().join(format!(
+                "mc_villager_identity_{}_{}_{}", std::process::id(), field, path_value,
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let villager = crate::storage::StoredVillager {
+                id: 0,
+                pos: (1.5, 64.0, 1.5),
+                health: 20.0,
+                age: 0,
+                villager_type: "minecraft:plains".into(),
+                profession: "minecraft:farmer".into(),
+                level: 2,
+                xp: 3,
+                offers: None,
+            };
+            let mut unsupported = crate::storage::villager_to_nbt(&villager);
+            let mut data = unsupported.get_compound("VillagerData").unwrap().clone();
+            data.put_string(field, value);
+            unsupported.put_compound("VillagerData", data);
+            let mut root = crate::nbt::Compound::new();
+            root.put_list("Villagers", vec![
+                crate::nbt::Tag::Compound(crate::storage::villager_to_nbt(&villager)),
+                crate::nbt::Tag::Compound(unsupported),
+            ]);
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            use std::io::Write;
+            encoder.write_all(&crate::nbt::to_bytes(&root, "")).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let primary = dir.join("villagers.dat");
+            let backup_path = dir.join("villagers.dat_old");
+            std::fs::write(&primary, encoder.finish().unwrap()).unwrap();
+            let source = std::fs::read(&primary).unwrap();
+            let backup = b"preserve identity backup".to_vec();
+            std::fs::write(&backup_path, &backup).unwrap();
+
+            let error = match BlockWorld::try_with_storage_context(
+                42, &dir, std::sync::Arc::default(),
+            ) {
+                Ok(_) => panic!("unsupported villager {field} must fail closed"),
+                Err(error) => error,
+            };
+            assert!(error.contains(needle), "{error}");
+            assert_eq!(std::fs::read(&primary).unwrap(), source);
+            assert_eq!(std::fs::read(&backup_path).unwrap(), backup);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn malformed_villager_age_or_xp_fails_closed_without_rewriting_source() {
+        for field in ["Age", "Xp"] {
+            let dir = std::env::temp_dir().join(format!(
+                "mc_villager_bad_{}_{}", std::process::id(), field,
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let villager = crate::storage::StoredVillager {
+                id: 0,
+                pos: (1.5, 64.0, 1.5),
+                health: 20.0,
+                age: 0,
+                villager_type: "minecraft:plains".into(),
+                profession: "minecraft:farmer".into(),
+                level: 1,
+                xp: 0,
+                offers: None,
+            };
+            let mut malformed = crate::storage::villager_to_nbt(&villager);
+            malformed.put_string(field, "bad");
+            let mut root = crate::nbt::Compound::new();
+            root.put_list("Villagers", vec![
+                crate::nbt::Tag::Compound(crate::storage::villager_to_nbt(&villager)),
+                crate::nbt::Tag::Compound(malformed),
+            ]);
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            use std::io::Write;
+            encoder.write_all(&crate::nbt::to_bytes(&root, "")).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let primary = dir.join("villagers.dat");
+            let backup_path = dir.join("villagers.dat_old");
+            std::fs::write(&primary, encoder.finish().unwrap()).unwrap();
+            let source = std::fs::read(&primary).unwrap();
+            let backup = b"preserve bad counter backup".to_vec();
+            std::fs::write(&backup_path, &backup).unwrap();
+
+            let error = match BlockWorld::try_with_storage_context(
+                42, &dir, std::sync::Arc::default(),
+            ) {
+                Ok(_) => panic!("malformed {field} must reject the entire villager sidecar"),
+                Err(error) => error,
+            };
+            let expected_error = format!("{field} is not a TAG_Int");
+            assert!(error.contains(expected_error.as_str()), "{error}");
+            assert_eq!(std::fs::read(&primary).unwrap(), source);
+            assert_eq!(std::fs::read(&backup_path).unwrap(), backup);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // ---- E136: MerchantContainer 三槽 --------------------------------------

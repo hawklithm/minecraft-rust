@@ -1203,6 +1203,117 @@ fn item_cost_from_nbt(c: &Compound) -> Option<(u32, u32)> {
     Some((item_id(name), count))
 }
 
+fn strict_item_cost(c: &Compound, context: &str) -> Result<(u32, u32), String> {
+    if c.iter_utf16().any(|(key, _)| {
+        String::from_utf16(&key).map_or(true, |key| key != "id" && key != "count")
+    }) {
+        return Err(format!("{context} contains an unsupported field"));
+    }
+    let name = c.get_string("id")
+        .ok_or_else(|| format!("{context} has invalid item id"))?;
+    let registry = crate::items::item_registry();
+    let item = registry.id_of_persisted(name)
+        .filter(|&id| id != 0 && registry.by_id(id).is_some())
+        .ok_or_else(|| format!("{context} references unsupported item {name}"))?;
+    let count = match c.get("count") {
+        Some(Tag::Int(count)) if *count > 0 => *count as u32,
+        _ => return Err(format!("{context} has invalid item count")),
+    };
+    Ok((item as u32, count))
+}
+
+fn validate_villager_offers(root: &Compound, context: &str) -> Result<(), String> {
+    let Some(tag) = root.get("Offers") else { return Ok(()); };
+    let Tag::Compound(offers) = tag else {
+        return Err(format!("{context} Offers is not a compound"));
+    };
+    if offers.iter_utf16().any(|(key, _)| {
+        String::from_utf16(&key).map_or(true, |key| key != "Recipes")
+    }) {
+        return Err(format!("{context} Offers contains an unsupported field"));
+    }
+    let Some(Tag::List(recipes)) = offers.get("Recipes") else {
+        return Err(format!("{context} Offers.Recipes is not a list"));
+    };
+    for (index, tag) in recipes.iter().enumerate() {
+        let recipe_context = format!("{context} Offers.Recipes[{index}]");
+        let Tag::Compound(recipe) = tag else {
+            return Err(format!("{recipe_context} is not a compound"));
+        };
+        const FIELDS: &[&str] = &["buy", "buyB", "sell", "uses", "maxUses", "rewardExp", "specialPrice", "demand", "priceMultiplier", "xp"];
+        if recipe.iter_utf16().any(|(key, _)| {
+            String::from_utf16(&key).map_or(true, |key| !FIELDS.contains(&key.as_str()))
+        }) {
+            return Err(format!("{recipe_context} contains an unsupported field"));
+        }
+        let buy = recipe.get_compound("buy")
+            .ok_or_else(|| format!("{recipe_context} missing buy compound"))?;
+        strict_item_cost(buy, &format!("{recipe_context}.buy"))?;
+        let sell = recipe.get_compound("sell")
+            .ok_or_else(|| format!("{recipe_context} missing sell compound"))?;
+        strict_item_cost(sell, &format!("{recipe_context}.sell"))?;
+        if recipe.contains("buyB") {
+            let buy_b = recipe.get_compound("buyB")
+                .ok_or_else(|| format!("{recipe_context}.buyB is not a compound"))?;
+            strict_item_cost(buy_b, &format!("{recipe_context}.buyB"))?;
+        }
+        for key in ["uses", "maxUses", "specialPrice", "demand", "xp"] {
+            if recipe.contains(key) && recipe.get_int(key).is_none() {
+                return Err(format!("{recipe_context}.{key} has invalid type"));
+            }
+        }
+        if recipe.contains("rewardExp") && recipe.get_byte("rewardExp").is_none() {
+            return Err(format!("{recipe_context}.rewardExp has invalid type"));
+        }
+        if recipe.contains("priceMultiplier") {
+            let Some(multiplier) = recipe.get_float("priceMultiplier") else {
+                return Err(format!("{recipe_context}.priceMultiplier has invalid type"));
+            };
+            if !multiplier.is_finite() {
+                return Err(format!("{recipe_context}.priceMultiplier is not finite"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_villager_identity(root: &Compound, context: &str) -> Result<(), String> {
+    let data = root.get_compound("VillagerData")
+        .ok_or_else(|| format!("{context} VillagerData is not a compound"))?;
+    if data.iter_utf16().any(|(key, _)| {
+        String::from_utf16(&key).map_or(true, |key| !["type", "profession", "level"].contains(&key.as_str()))
+    }) {
+        return Err(format!("{context} VillagerData contains an unsupported field"));
+    }
+    let villager_type = data.get_string("type")
+        .ok_or_else(|| format!("{context} VillagerData.type is invalid"))?;
+    if villager_type != crate::e127::villager_type_name(0) {
+        return Err(format!("{context} VillagerData.type {villager_type} cannot be preserved"));
+    }
+    let profession = data.get_string("profession")
+        .ok_or_else(|| format!("{context} VillagerData.profession is invalid"))?;
+    let mapped = crate::e127::profession_by_name(profession)
+        .ok_or_else(|| format!("{context} VillagerData.profession {profession} is unsupported"))?;
+    let canonical_profession = format!("minecraft:{mapped}");
+    if profession != canonical_profession.as_str() {
+        return Err(format!("{context} VillagerData.profession {profession} is not canonical"));
+    }
+    match data.get_int("level") {
+        Some(level) if (1..=i32::MAX).contains(&level) => Ok(()),
+        _ => Err(format!("{context} VillagerData.level is invalid")),
+    }
+}
+
+fn validate_villager_age_and_xp(root: &Compound, context: &str) -> Result<(), String> {
+    for key in ["Age", "Xp"] {
+        // Native writes both with putInt; absent legacy values load as zero.
+        if root.contains(key) && root.get_int(key).is_none() {
+            return Err(format!("{context} {key} is not a TAG_Int"));
+        }
+    }
+    Ok(())
+}
+
 /// `Villager#addAdditionalSaveData` + `AbstractVillager#addAdditionalSaveData`
 /// for one entity.
 pub fn villager_to_nbt(v: &StoredVillager) -> Compound {
@@ -1963,6 +2074,9 @@ impl WorldStorage {
     /// E135: write `<world>/villagers.dat` (gzipped NBT, same safe-save
     /// pattern as `playerdata`).
     pub fn save_villagers(&mut self, villagers: &[StoredVillager]) -> Result<(), String> {
+        if villagers.iter().any(|villager| !villager.health.is_finite() || villager.health <= 0.0) {
+            return Err("refusing to persist a villager without live health; death timers are runtime-only".into());
+        }
         let root = villager_data_to_nbt(villagers);
         let raw = crate::nbt::to_bytes(&root, "");
         let mut encoder =
@@ -1970,6 +2084,7 @@ impl WorldStorage {
         std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
         let gz = encoder.finish().map_err(|e| e.to_string())?;
         let path = self.root().join("villagers.dat");
+        // shortcut: rename-then-write is not atomic; the checked loader refuses a backup-only state.
         if path.exists() {
             let _ = std::fs::rename(&path, self.root().join("villagers.dat_old"));
         }
@@ -1992,6 +2107,62 @@ impl WorldStorage {
             return Vec::new();
         };
         villager_data_from_nbt(&root)
+    }
+
+    /// Strict production loader for the villager sidecar. Unlike the legacy
+    /// tolerant decoder above, an existing malformed record or a zero-health
+    /// villager is an error: the runtime has no persisted death timer, so
+    /// accepting it would silently resurrect a dead entity on cold reopen.
+    pub fn load_villagers_checked(root: &Path) -> Result<Vec<StoredVillager>, String> {
+        let path = root.join("villagers.dat");
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let backup = root.join("villagers.dat_old");
+                match std::fs::symlink_metadata(&backup) {
+                    Ok(_) => return Err(format!(
+                        "{} is missing while backup {} exists; refusing to replace or ignore saved villagers",
+                        path.display(), backup.display()
+                    )),
+                    Err(backup_error) if backup_error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(backup_error) => return Err(format!("inspect {}: {backup_error}", backup.display())),
+                }
+            }
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut buf)
+            .map_err(|error| format!("decode {} gzip: {error}", path.display()))?;
+        let (_name, root) = crate::nbt::from_bytes_utf16(&buf)
+            .map_err(|error| format!("decode {} NBT: {error:?}", path.display()))?;
+        let Some(Tag::List(list)) = root.get("Villagers") else {
+            return Err(format!("{} is missing Villagers list", path.display()));
+        };
+        let mut villagers = Vec::with_capacity(list.len());
+        for (index, tag) in list.iter().enumerate() {
+            let Tag::Compound(compound) = tag else {
+                return Err(format!("{} Villagers[{index}] is not a compound", path.display()));
+            };
+            let context = format!("{} Villagers[{index}]", path.display());
+            validate_villager_identity(compound, &context)?;
+            validate_villager_age_and_xp(compound, &context)?;
+            validate_villager_offers(compound, &context)?;
+            let Some(villager) = villager_from_nbt(compound) else {
+                return Err(format!("{} Villagers[{index}] is malformed", path.display()));
+            };
+            let Some(Tag::Float(health)) = compound.get("Health") else {
+                return Err(format!("{} Villagers[{index}] has invalid Health", path.display()));
+            };
+            if !health.is_finite() || *health <= 0.0 {
+                return Err(format!(
+                    "{} Villagers[{index}] has non-live Health {health}; refusing unsafe cold reopen",
+                    path.display()
+                ));
+            }
+            villagers.push(villager);
+        }
+        Ok(villagers)
     }
 
     /// Load and validate a whole region before exposing any slot, including an
@@ -2839,6 +3010,69 @@ mod tests {
         // Whole-file container.
         let file = villager_data_to_nbt(std::slice::from_ref(&v));
         assert_eq!(villager_data_from_nbt(&file).len(), 1);
+    }
+
+    #[test]
+    fn strict_villager_offer_decoder_rejects_lossy_shapes_and_unknown_items() {
+        let make_cost = |name: &str| {
+            let mut cost = Compound::new();
+            cost.put_string("id", name);
+            cost.put_int("count", 1);
+            cost
+        };
+        let mut recipe = Compound::new();
+        recipe.put_compound("buy", make_cost("minecraft:emerald"));
+        recipe.put_compound("sell", make_cost("minecraft:bread"));
+        let mut recipes = Compound::new();
+        recipes.put_list("Recipes", vec![Tag::Compound(recipe.clone())]);
+
+        let mut cases: Vec<(&str, Compound)> = Vec::new();
+        let mut wrong_offers = Compound::new();
+        wrong_offers.put_string("Offers", "bad");
+        cases.push(("Offers type", wrong_offers));
+        let mut wrong_recipes = Compound::new();
+        let mut offers = Compound::new();
+        offers.put_string("Recipes", "bad");
+        wrong_recipes.put_compound("Offers", offers);
+        cases.push(("Recipes type", wrong_recipes));
+        let mut malformed_recipe = Compound::new();
+        malformed_recipe.put_list("Recipes", vec![Tag::String("bad".into())]);
+        let mut wrong_entry = Compound::new();
+        wrong_entry.put_compound("Offers", malformed_recipe);
+        cases.push(("recipe entry type", wrong_entry));
+        let mut unknown_cost = Compound::new();
+        unknown_cost.put_compound("buy", make_cost("minecraft:emerald"));
+        unknown_cost.put_compound("sell", make_cost("minecraft:not_a_real_item"));
+        let mut unknown_recipes = Compound::new();
+        unknown_recipes.put_list("Recipes", vec![Tag::Compound(unknown_cost)]);
+        let mut unknown_item = Compound::new();
+        unknown_item.put_compound("Offers", unknown_recipes);
+        cases.push(("unknown item", unknown_item));
+        let mut missing_cost = Compound::new();
+        missing_cost.put_compound("sell", make_cost("minecraft:bread"));
+        let mut missing_recipes = Compound::new();
+        missing_recipes.put_list("Recipes", vec![Tag::Compound(missing_cost)]);
+        let mut missing_required = Compound::new();
+        missing_required.put_compound("Offers", missing_recipes);
+        cases.push(("missing required cost", missing_required));
+        let mut wrong_optional = recipe;
+        wrong_optional.put_string("buyB", "bad");
+        let mut optional_recipes = Compound::new();
+        optional_recipes.put_list("Recipes", vec![Tag::Compound(wrong_optional)]);
+        let mut bad_optional = Compound::new();
+        bad_optional.put_compound("Offers", optional_recipes);
+        cases.push(("malformed optional buyB", bad_optional));
+
+        for (name, root) in cases {
+            let error = validate_villager_offers(&root, "Villagers[0]")
+                .expect_err("unsupported offer data must not be silently discarded");
+            assert!(!error.is_empty(), "{name}");
+        }
+        assert!(validate_villager_offers(&{
+            let mut valid = Compound::new();
+            valid.put_compound("Offers", recipes);
+            valid
+        }, "Villagers[0]").is_ok(), "a fully represented recipe is retained");
     }
 
     #[test]
