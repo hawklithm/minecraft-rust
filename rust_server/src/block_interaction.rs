@@ -676,6 +676,8 @@ pub struct PendingDamage {
     pub entity_id: i32,
     pub source: crate::damage::DamageSource,
     pub outcome: crate::damage::DamageOutcome,
+    /// Projectile combat packets were emitted to the world broadcast queue.
+    pub combat_packets_broadcast: bool,
 }
 
 
@@ -2478,8 +2480,44 @@ impl BlockWorld {
             entity_id: self.player_entity_ids.get(&key).copied().unwrap_or(PLAYER_ENTITY_ID) as i32,
             source: source.clone(),
             outcome: outcome.clone(),
+            combat_packets_broadcast: false,
         });
         if outcome.died { self.clear_player_active_effects(key); }
+        Some(outcome)
+    }
+
+    /// Native player-owned arrows cannot hit their owner, and player PvP is
+    /// filtered before collision so a disabled PvP target does not stop arrows.
+    /// shortcut: owner immunity lasts for the arrow lifetime; add left-owner
+    /// tracking when owner movement and vehicle collision are modeled.
+    /// Team friendly-fire rules are also absent from the current world model.
+    pub fn arrow_can_hit_player(&self, owner: Option<u64>, target: u64) -> bool {
+        if owner == Some(target) {
+            return false;
+        }
+        let Some(owner) = owner else { return true };
+        let pvp_enabled = match self.game_rules.get("minecraft:pvp") {
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(enabled))) => enabled,
+            Ok(None) => true,
+            _ => false,
+        };
+        pvp_enabled && owner != target
+    }
+
+    /// Apply arrow damage through the player pipeline and mark its combat
+    /// packets for world broadcast, avoiding a second send on the victim socket.
+    pub fn hurt_player_from_projectile(
+        &mut self,
+        key: u64,
+        amount: f32,
+        source: &crate::damage::DamageSource,
+    ) -> Option<crate::damage::DamageOutcome> {
+        let outcome = self.hurt_player(key, amount, source)?;
+        if let Some(event) = self.pending_damage.iter_mut().rev().find(|event| {
+            event.victim == key && &event.source == source && !event.combat_packets_broadcast
+        }) {
+            event.combat_packets_broadcast = true;
+        }
         Some(outcome)
     }
 

@@ -1913,39 +1913,42 @@ async fn configuration_stage(
                     // vanilla 把这三个包都放在 `if (tookFullDamage)` 里
                     // （`LivingEntity.java:1196-1210`）：冷却窗口内的增量伤害
                     // 只掉血，不播动画、不击退、也不发 damage_event。
-                    if !event.outcome.took_full_damage {
+                    if !event.combat_packets_broadcast && !event.outcome.took_full_damage {
                         continue;
                     }
-                    let payload = crate::damage::encode_damage_event(
-                        event.entity_id,
-                        &event.source,
-                        event.source.position,
-                    );
-                    let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
-                    let payload =
-                        crate::damage::encode_hurt_animation(event.entity_id, event.outcome.hurt_yaw);
-                    let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
-                    // E108: `animate` action 1 = hurt. Vanilla sends both
-                    // (`ClientboundAnimatePacket` + `ClientboundHurtAnimationPacket`).
-                    let payload =
-                        crate::game_packets_extra::encode_animate(event.entity_id as u32, 1);
-                    let _ = conn
-                        .write_packet_plain(crate::game_packets_data::CB_ANIMATE, &payload)
-                        .await;
-                    if let Some(velocity) = event.outcome.knockback {
+                    if !event.combat_packets_broadcast {
+                        let payload = crate::damage::encode_damage_event(
+                            event.entity_id,
+                            &event.source,
+                            event.source.position,
+                        );
+                        let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
+                        let payload = crate::damage::encode_hurt_animation(
+                            event.entity_id, event.outcome.hurt_yaw,
+                        );
+                        let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
                         let payload =
-                            crate::damage::encode_set_entity_motion(event.entity_id, velocity);
-                        let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
+                            crate::game_packets_extra::encode_animate(event.entity_id as u32, 1);
+                        let _ = conn
+                            .write_packet_plain(crate::game_packets_data::CB_ANIMATE, &payload)
+                            .await;
+                        if let Some(velocity) = event.outcome.knockback {
+                            let payload =
+                                crate::damage::encode_set_entity_motion(event.entity_id, velocity);
+                            let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
+                        }
                     }
                     // E75: `ServerPlayer#die` —— 死亡动画(CB 32) + 死亡消息(CB 111)
                     // + 整包掉落（CB 2 逐条）。重生等客户端发 SB 12。
                     if event.outcome.died {
                         movement_session.mark_client_unloaded_after_death();
-                        let payload = crate::death::encode_entity_event(
-                            event.entity_id,
-                            crate::death::ENTITY_EVENT_DEATH,
-                        );
-                        let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
+                        if !event.combat_packets_broadcast {
+                            let payload = crate::death::encode_entity_event(
+                                event.entity_id,
+                                crate::death::ENTITY_EVENT_DEATH,
+                            );
+                            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
+                        }
                         let text =
                             crate::death::death_message(&player_name, event.source.type_name);
                         let payload = crate::death::encode_system_chat(&text);
@@ -5321,6 +5324,34 @@ fn queue_projectile_outcome(
             world.broadcast(CB_REMOVE_ENTITIES, buf);
         }
     }
+    for hit in &outcome.player_hits {
+        if hit.outcome.took_full_damage {
+            let payload = crate::damage::encode_damage_event(
+                hit.victim_entity_id, &hit.source, Some(hit.pos),
+            );
+            world.broadcast_entity(CB_DAMAGE_EVENT, payload, hit.pos, 160.0);
+            let payload = crate::damage::encode_hurt_animation(
+                hit.victim_entity_id, hit.outcome.hurt_yaw,
+            );
+            world.broadcast_entity(CB_HURT_ANIMATION, payload, hit.pos, 160.0);
+            let payload = crate::game_packets_extra::encode_animate(
+                hit.victim_entity_id as u32, 1,
+            );
+            world.broadcast_entity(CB_ANIMATE, payload, hit.pos, 160.0);
+            if let Some(velocity) = hit.outcome.knockback {
+                let payload = crate::damage::encode_set_entity_motion(
+                    hit.victim_entity_id, velocity,
+                );
+                world.broadcast_entity(CB_SET_ENTITY_MOTION, payload, hit.pos, 160.0);
+            }
+        }
+        if hit.outcome.died {
+            let payload = crate::death::encode_entity_event(
+                hit.victim_entity_id, crate::death::ENTITY_EVENT_DEATH,
+            );
+            world.broadcast_entity(CB_ENTITY_EVENT, payload, hit.pos, 160.0);
+        }
+    }
     if !outcome.removed.is_empty() {
         let mut buf = Vec::new();
         p::write_varint(&mut buf, outcome.removed.len() as u32);
@@ -5328,6 +5359,40 @@ fn queue_projectile_outcome(
             p::write_varint(&mut buf, *id);
         }
         world.broadcast(CB_REMOVE_ENTITIES, buf);
+    }
+}
+
+#[cfg(test)]
+mod player_projectile_packet_tests {
+    use super::*;
+
+    #[test]
+    fn player_arrow_hit_queues_one_world_combat_packet_set_and_arrow_removal() {
+        let mut world = crate::block_interaction::BlockWorld::new(91);
+        world.get_or_generate(0, 0);
+        world.players.insert(11, (0.0, 100.0, 0.0));
+        world.players.insert(22, (0.0, 100.0, 4.0));
+        world.join_vitals(11);
+        world.join_vitals(22);
+        world.join_player_entity(11);
+        world.join_player_entity(22);
+        let arrow = world.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
+        let spawn = world.tick_projectiles();
+        queue_projectile_outcome(&mut world, &spawn);
+        let outcome = world.tick_projectiles();
+        assert_eq!(outcome.player_hits.len(), 1);
+
+        queue_projectile_outcome(&mut world, &outcome);
+        let packet_ids: Vec<u32> = world.broadcast_log.iter().map(|entry| entry.packet_id).collect();
+        for id in [CB_DAMAGE_EVENT, CB_HURT_ANIMATION, CB_ANIMATE, CB_SET_ENTITY_MOTION] {
+            assert_eq!(packet_ids.iter().filter(|packet| **packet == id).count(), 1, "packet {id}");
+        }
+        assert!(packet_ids.contains(&CB_ADD_ENTITY));
+        assert!(packet_ids.contains(&CB_REMOVE_ENTITIES));
+        assert_eq!(outcome.removed, vec![arrow]);
+        let pending = world.take_damage_events(22);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].combat_packets_broadcast);
     }
 }
 

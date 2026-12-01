@@ -10,9 +10,9 @@
 //!    `discard()`（L413-427 / L486-489）；
 //!  - `tickDespawn`：插地后 `life++`，到 1200 tick 移除（L367-372）。
 //!
-//! 边界（与 FINDINGS_LEDGER.md E140 一致）：服务端没有逐方块碰撞形状表，命中判定用
-//! 「非空气/非流体 = 实心立方体」的近似，并以 0.1 格步进采样扫掠；实体碰撞盒取
-//! `entity_types` 里的 width/height，按 `ProjectileUtil` 的 0.3 格膨胀。
+//! 边界（与 FINDINGS_LEDGER.md E140 一致）：服务端没有逐方块碰撞形状表，方块命中用
+//! 「非空气/非流体 = 实心立方体」的近似，以 0.1 格步进采样并二分首碰；实体使用线段
+//! 与碰撞盒首交，碰撞盒按 `ProjectileUtil` 的 0.3 格膨胀。
 
 use crate::block_interaction::BlockWorld;
 use crate::entity_types::ENTITY_TYPES;
@@ -113,6 +113,7 @@ pub struct ProjectileOutcome {
     pub moves: Vec<(u32, f64, f64, f64)>,
     pub removed: Vec<u32>,
     pub hits: Vec<ArrowHit>,
+    pub player_hits: Vec<PlayerArrowHit>,
 }
 
 impl ProjectileOutcome {
@@ -121,6 +122,7 @@ impl ProjectileOutcome {
         self.moves.extend(other.moves);
         self.removed.extend(other.removed);
         self.hits.extend(other.hits);
+        self.player_hits.extend(other.player_hits);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -128,6 +130,7 @@ impl ProjectileOutcome {
             && self.moves.is_empty()
             && self.removed.is_empty()
             && self.hits.is_empty()
+            && self.player_hits.is_empty()
     }
 }
 
@@ -190,18 +193,80 @@ fn arrow_hits_block(world: &BlockWorld, pos: (f64, f64, f64)) -> bool {
     false
 }
 
-/// 点是否落在某个生物的碰撞盒（按 0.3 膨胀）内。
-fn point_hits_mob(world: &BlockWorld, id: u32, point: (f64, f64, f64)) -> bool {
-    let Some(mob) = world.mobs.get(&id) else { return false };
-    let Some(t) = ENTITY_TYPES.by_id(mob.entity_type as usize) else { return false };
+/// First segment parameter entering an axis-aligned box.
+fn segment_aabb_t(
+    start: (f64, f64, f64),
+    end: (f64, f64, f64),
+    min: (f64, f64, f64),
+    max: (f64, f64, f64),
+) -> Option<f64> {
+    let mut near: f64 = 0.0;
+    let mut far: f64 = 1.0;
+    for axis in 0..3 {
+        let origin = [start.0, start.1, start.2][axis];
+        let delta = [end.0 - start.0, end.1 - start.1, end.2 - start.2][axis];
+        let low = [min.0, min.1, min.2][axis];
+        let high = [max.0, max.1, max.2][axis];
+        if delta.abs() < 1e-12 {
+            if origin < low || origin > high { return None; }
+            continue;
+        }
+        let a = (low - origin) / delta;
+        let b = (high - origin) / delta;
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+        if near > far { return None; }
+    }
+    (far >= 0.0 && near <= 1.0).then_some(near.clamp(0.0, 1.0))
+}
+
+fn mob_hit_t(world: &BlockWorld, id: u32, start: (f64, f64, f64), end: (f64, f64, f64)) -> Option<f64> {
+    let Some(mob) = world.mobs.get(&id) else { return None };
+    let Some(t) = ENTITY_TYPES.by_id(mob.entity_type as usize) else { return None };
     let hw = t.width as f64 * 0.5 + ARROW_HIT_INFLATE;
     let h = t.height as f64 + ARROW_HIT_INFLATE;
-    point.0 >= mob.x - hw
-        && point.0 <= mob.x + hw
-        && point.1 >= mob.y - ARROW_HIT_INFLATE
-        && point.1 <= mob.y + h
-        && point.2 >= mob.z - hw
-        && point.2 <= mob.z + hw
+    segment_aabb_t(
+        start, end,
+        (mob.x - hw, mob.y - ARROW_HIT_INFLATE, mob.z - hw),
+        (mob.x + hw, mob.y + h, mob.z + hw),
+    )
+}
+
+fn player_hit_t(world: &BlockWorld, key: u64, start: (f64, f64, f64), end: (f64, f64, f64)) -> Option<f64> {
+    let pos = world.players.get(&key)?;
+    let hw = 0.3 + ARROW_HIT_INFLATE;
+    segment_aabb_t(
+        start, end,
+        (pos.0 - hw, pos.1 - ARROW_HIT_INFLATE, pos.2 - hw),
+        (pos.0 + hw, pos.1 + 1.8 + ARROW_HIT_INFLATE, pos.2 + hw),
+    )
+}
+
+fn first_block_hit_t(
+    world: &BlockWorld,
+    start: (f64, f64, f64),
+    end: (f64, f64, f64),
+    steps: u32,
+) -> Option<f64> {
+    let at = |t: f64| (
+        start.0 + (end.0 - start.0) * t,
+        start.1 + (end.1 - start.1) * t,
+        start.2 + (end.2 - start.2) * t,
+    );
+    let mut previous = 0.0;
+    for i in 1..=steps {
+        let current = i as f64 / steps as f64;
+        if arrow_hits_block(world, at(current)) {
+            let (mut low, mut high) = (previous, current);
+            for _ in 0..16 {
+                let middle = (low + high) * 0.5;
+                if arrow_hits_block(world, at(middle)) { high = middle; } else { low = middle; }
+            }
+            return Some(high);
+        }
+        previous = current;
+    }
+    None
 }
 
 impl BlockWorld {
@@ -386,48 +451,79 @@ impl BlockWorld {
                     removed = true;
                 }
             } else if let Some(hit) = self.step_arrow(&mut a) {
-                if let Some(h) = hit.entity {
-                    let source = crate::damage::DamageSource {
-                        position: Some(h.1),
-                        cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
-                        ..crate::damage::DamageSource::of_type("arrow")
-                    };
-                    if let Some(mob_hit) = self.hurt_mob(h.0, h.2, &source) {
-                        // `Mob#dropAllDeathLoot`：掉落实体立刻建好，交给连接层
-                        // 既有的 CB 1 + CB 92 队列（`pending_item_spawns`）。
-                        if mob_hit.died {
-                            for (index, (item, count)) in mob_hit.drops.iter().enumerate() {
-                                let drop_id = self.take_entity_id();
-                                let offset = 0.25 * (index as f64 % 4.0) - 0.375;
-                                let pos = (
-                                    mob_hit.pos.0 + offset,
-                                    mob_hit.pos.1 + 0.25,
-                                    mob_hit.pos.2 - offset,
-                                );
-                                let mut dropped = crate::inventory::DroppedItem::new(
-                                    drop_id, pos, *item, *count,
-                                );
-                                if mob_hit.extended_drops.contains(item) {
-                                    dropped.extended_lifetime = true;
+                if let Some((target, pos, amount)) = hit.entity {
+                    match target {
+                        ArrowTarget::Mob(victim) => {
+                            let source = crate::damage::DamageSource {
+                                position: Some(pos),
+                                cause_kind: crate::damage::DamageEntityKind::PreScaledDifficulty,
+                                ..crate::damage::DamageSource::of_type("arrow")
+                            };
+                            if let Some(mob_hit) = self.hurt_mob(victim, amount, &source) {
+                                if mob_hit.died {
+                                    for (index, (item, count)) in mob_hit.drops.iter().enumerate() {
+                                        let drop_id = self.take_entity_id();
+                                        let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                                        let drop_pos = (
+                                            mob_hit.pos.0 + offset,
+                                            mob_hit.pos.1 + 0.25,
+                                            mob_hit.pos.2 - offset,
+                                        );
+                                        let mut dropped = crate::inventory::DroppedItem::new(
+                                            drop_id, drop_pos, *item, *count,
+                                        );
+                                        if mob_hit.extended_drops.contains(item) {
+                                            dropped.extended_lifetime = true;
+                                        }
+                                        self.dropped_items.insert(drop_id, dropped);
+                                        self.pending_item_spawns.push(drop_id);
+                                    }
                                 }
-                                self.dropped_items.insert(drop_id, dropped);
-                                self.pending_item_spawns.push(drop_id);
+                                out.hits.push(ArrowHit {
+                                    arrow: id,
+                                    victim,
+                                    amount,
+                                    died: mob_hit.died,
+                                    pos: mob_hit.pos,
+                                    drops: mob_hit.drops.clone(),
+                                    hurt_yaw: mob_hit.outcome.hurt_yaw,
+                                });
                             }
                         }
-                        out.hits.push(ArrowHit {
-                            arrow: id,
-                            victim: h.0,
-                            amount: h.2,
-                            died: mob_hit.died,
-                            pos: mob_hit.pos,
-                            drops: mob_hit.drops.clone(),
-                            hurt_yaw: mob_hit.outcome.hurt_yaw,
-                        });
-                        // 箭插在命中点（vanilla `setPos(hit.getLocation())`）。
-                        a.x = h.1 .0;
-                        a.y = h.1 .1;
-                        a.z = h.1 .2;
+                        ArrowTarget::Player(victim_key) => {
+                            let cause_entity = a.owner
+                                .and_then(|owner| self.player_entity_ids.get(&owner).copied())
+                                .map(|id| id as i32);
+                            let victim_entity_id = self.player_entity_ids[&victim_key] as i32;
+                            let source = crate::damage::DamageSource {
+                                cause_entity,
+                                direct_entity: Some(id as i32),
+                                cause_kind: if cause_entity.is_some() {
+                                    crate::damage::DamageEntityKind::Player
+                                } else {
+                                    crate::damage::DamageEntityKind::None
+                                },
+                                position: Some(pos),
+                                ..crate::damage::DamageSource::of_type("arrow")
+                            };
+                            if let Some(outcome) = self.hurt_player_from_projectile(
+                                victim_key, amount, &source,
+                            ) {
+                                out.player_hits.push(PlayerArrowHit {
+                                    arrow: id,
+                                    victim_key,
+                                    victim_entity_id,
+                                    amount,
+                                    pos,
+                                    source,
+                                    outcome,
+                                });
+                            }
+                        }
                     }
+                    a.x = pos.0;
+                    a.y = pos.1;
+                    a.z = pos.2;
                     self.projectiles.remove(&id);
                     out.removed.push(id);
                     removed = true;
@@ -481,49 +577,37 @@ impl BlockWorld {
         let dist = (vx * vx + vy * vy + vz * vz).sqrt();
         let steps = ((dist / SWEEP_STEP).ceil() as u32).max(1);
         let (ox, oy, oz) = (a.x, a.y, a.z);
-        let mut hit: Option<StepHit> = None;
-        for i in 0..=steps {
-            let t = i as f64 / steps as f64;
-            let p = (ox + vx * t, oy + vy * t, oz + vz * t);
-            // 实体优先（`ProjectileUtil` 取最近命中）。
-            let mut nearest: Option<(f64, u32)> = None;
-            for (&mid, _) in self.mobs.iter() {
-                if !point_hits_mob(self, mid, p) {
-                    continue;
+        let end = (ox + vx, oy + vy, oz + vz);
+        let block_t = first_block_hit_t(self, (ox, oy, oz), end, steps);
+        let mut nearest: Option<(f64, ArrowTarget)> = None;
+        for &mid in self.mobs.keys() {
+            if let Some(t) = mob_hit_t(self, mid, (ox, oy, oz), end) {
+                if nearest.is_none_or(|(best, _)| t < best) {
+                    nearest = Some((t, ArrowTarget::Mob(mid)));
                 }
-                let d = self
-                    .mobs
-                    .get(&mid)
-                    .map(|m| {
-                        let dx = m.x - p.0;
-                        let dy = m.y - p.1;
-                        let dz = m.z - p.2;
-                        dx * dx + dy * dy + dz * dz
-                    })
-                    .unwrap_or(f64::MAX);
-                if nearest.map_or(true, |(bd, _)| d < bd) {
-                    nearest = Some((d, mid));
-                }
-            }
-            if let Some((_, mid)) = nearest {
-                let speed = (vx * vx + vy * vy + vz * vz).sqrt();
-                hit = Some(StepHit {
-                    entity: Some((mid, p, arrow_damage_with_rng(speed, a.critical, &mut a.critical_rng))),
-                });
-                break;
-            }
-            if i > 0 && arrow_hits_block(self, p) {
-                // 命中方块：回退到命中点再按 vanilla 往反方向缩 0.05。
-                let back = (p.0 - ox, p.1 - oy, p.2 - oz);
-                a.x = ox + back.0 * ((i - 1) as f64 / steps as f64);
-                a.y = oy + back.1 * ((i - 1) as f64 / steps as f64);
-                a.z = oz + back.2 * ((i - 1) as f64 / steps as f64);
-                land(a);
-                return None;
             }
         }
-        if hit.is_some() {
-            return hit;
+        for &key in self.player_entity_ids.keys() {
+            if !self.arrow_can_hit_player(a.owner, key) { continue; }
+            if let Some(t) = player_hit_t(self, key, (ox, oy, oz), end) {
+                if nearest.is_none_or(|(best, _)| t < best) {
+                    nearest = Some((t, ArrowTarget::Player(key)));
+                }
+            }
+        }
+        if let Some((t, target)) = nearest.filter(|(t, _)| block_t.is_none_or(|block| *t < block)) {
+            let pos = (ox + vx * t, oy + vy * t, oz + vz * t);
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            return Some(StepHit {
+                entity: Some((target, pos, arrow_damage_with_rng(speed, a.critical, &mut a.critical_rng))),
+            });
+        }
+        if let Some(t) = block_t {
+            a.x = ox + vx * t;
+            a.y = oy + vy * t;
+            a.z = oz + vz * t;
+            land(a);
+            return None;
         }
         a.x = ox + vx;
         a.y = oy + vy;
@@ -542,8 +626,24 @@ impl BlockWorld {
 }
 
 struct StepHit {
-    /// `(victim, hit_point, damage)`
-    entity: Option<(u32, (f64, f64, f64), f32)>,
+    entity: Option<(ArrowTarget, (f64, f64, f64), f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrowTarget {
+    Mob(u32),
+    Player(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerArrowHit {
+    pub arrow: u32,
+    pub victim_key: u64,
+    pub victim_entity_id: i32,
+    pub amount: f32,
+    pub pos: (f64, f64, f64),
+    pub source: crate::damage::DamageSource,
+    pub outcome: crate::damage::DamageOutcome,
 }
 
 /// `AbstractArrow#onHitBlock`：回缩 0.05、清零速度、插地。
@@ -587,6 +687,12 @@ mod tests {
             },
         );
         id
+    }
+
+    fn spawn_test_player(w: &mut BlockWorld, key: u64, pos: (f64, f64, f64)) -> u32 {
+        w.players.insert(key, pos);
+        w.join_vitals(key);
+        w.join_player_entity(key)
     }
 
     #[test]
@@ -754,6 +860,92 @@ mod tests {
         assert_eq!(w.mob_health(victim), Some(14.0));
         assert!(out.removed.contains(&arrow), "非穿透箭命中即移除");
         assert_eq!(w.arrow_count(), 0);
+    }
+
+    #[test]
+    fn ordinary_arrow_hits_player_through_hurt_pipeline_and_keeps_native_source_ids() {
+        let mut w = air_world();
+        let owner_entity = spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let victim_entity = spawn_test_player(&mut w, 22, (0.0, 100.0, 4.0));
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
+        w.tick_projectiles(); // spawn only
+        let out = w.tick_projectiles();
+
+        assert_eq!(out.player_hits.len(), 1);
+        assert_eq!(out.player_hits[0].victim_key, 22);
+        assert_eq!(out.player_hits[0].victim_entity_id, victim_entity as i32);
+        assert!(w.vitals[&22].health < 20.0);
+        assert!(out.removed.contains(&arrow));
+        assert_eq!(out.player_hits[0].source.cause_entity, Some(owner_entity as i32));
+        assert_eq!(out.player_hits[0].source.direct_entity, Some(arrow as i32));
+        assert_eq!(out.player_hits[0].source.cause_kind, crate::damage::DamageEntityKind::Player);
+        let pending = w.take_damage_events(22);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].combat_packets_broadcast, "projectile packet queue owns combat visuals");
+    }
+
+    #[test]
+    fn pvp_disabled_player_does_not_stop_arrow_or_take_damage() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        spawn_test_player(&mut w, 22, (0.0, 100.0, 4.0));
+        w.apply_game_rule("pvp", Some("false")).unwrap();
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
+        w.tick_projectiles();
+        let out = w.tick_projectiles();
+
+        assert!(out.player_hits.is_empty());
+        assert!(!out.removed.contains(&arrow));
+        assert!(w.projectiles.contains_key(&arrow), "excluded player is not a collision stop");
+        assert_eq!(w.vitals[&22].health, 20.0);
+        assert!(w.take_damage_events(22).is_empty());
+    }
+
+    #[test]
+    fn pvp_disabled_still_blocks_player_arrow_after_owner_entity_leaves() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        spawn_test_player(&mut w, 22, (0.0, 100.0, 4.0));
+        w.apply_game_rule("pvp", Some("false")).unwrap();
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
+        w.leave_player_entity(11);
+        assert!(w.arrow_can_hit_player(None, 22), "ownerless arrows are not assigned a fake player owner");
+        w.tick_projectiles();
+        let out = w.tick_projectiles();
+
+        assert!(out.player_hits.is_empty());
+        assert!(!out.removed.contains(&arrow));
+        assert!(w.projectiles.contains_key(&arrow));
+        assert_eq!(w.vitals[&22].health, 20.0);
+        assert!(w.take_damage_events(22).is_empty());
+    }
+
+    #[test]
+    fn player_behind_solid_block_is_not_hit() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        spawn_test_player(&mut w, 22, (0.0, 100.0, 4.0));
+        w.set_block((0, 101, 2), 1);
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
+        w.tick_projectiles();
+        let out = w.tick_projectiles();
+
+        assert!(out.player_hits.is_empty());
+        assert_eq!(w.vitals[&22].health, 20.0);
+        assert!(w.projectiles[&arrow].in_ground, "wall receives the arrow first");
+    }
+
+    #[test]
+    fn arrow_does_not_hit_its_owner_inside_initial_collision_range() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 11, (0.0, 100.0, 0.0));
+        let arrow = w.shoot_arrow(Some(11), (0.0, 101.0, 0.0), (0.0, 0.0, 0.1));
+        w.tick_projectiles();
+        let out = w.tick_projectiles();
+
+        assert!(out.player_hits.is_empty());
+        assert_eq!(w.vitals[&11].health, 20.0);
+        assert!(w.projectiles.contains_key(&arrow));
     }
 
     #[test]
