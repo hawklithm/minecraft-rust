@@ -119,9 +119,9 @@
 //!    particles (2019/2020) and the random horizontal pop
 //!    impulse are not
 //!    reproduced (deterministic zero impulse).
-//!  - dig reach uses the pinned `Player.isWithinBlockInteractionRange` boxes
-//!    (|dx|<=3, |dy|<=2, |dz|<=3); arbitrary attribute-modified reach remains
-//!    future work.
+//!  - dig/place reach uses Native `Player.isWithinBlockInteractionRange` unit
+//!    block AABB distance from the standing eye and the default block range;
+//!    player pose and attribute modifier state are not modeled server-side yet.
 //!  - the loot evaluator is the verified subset
 //!    above (self-drops + the two
 //!    stone-family alternatives); the full 1202-table data-driven evaluation
@@ -647,6 +647,10 @@ pub fn item_entity_height() -> f64 {
 
 /// Standing player's `Entity.eyeHeight` f32 widened by native `getEyeY()`.
 pub const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
+
+/// Native `Attributes.BLOCK_INTERACTION_RANGE` default. The server player
+/// attribute runtime does not yet model this attribute or its modifiers.
+pub const PLAYER_BLOCK_INTERACTION_RANGE: f64 = 4.5;
 
 /// Resolve an item registry id by
 /// path (for tests and the connection layer).
@@ -10076,16 +10080,26 @@ impl PlayerInteraction {
         self.ack_up_to = self.ack_up_to.max(sequence as i32);
     }
 
-    /// `Player.isWithinBlockInteractionRange`, pinned for the default reach used by
-    /// the existing bed admission check: |dx|<=3, |dy|<=2, |dz|<=3.
+    /// `Player.isWithinBlockInteractionRange(BlockPos, 1.0)` for the currently
+    /// modeled standing pose and Native default block interaction range.
     fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
         let Some(player) = self.player_key.and_then(|key| world.players.get(&key)) else {
             return false;
         };
         let (x, y, z) = pos;
-        (player.0 - x as f64).abs() <= 3.0
-            && (player.1 - y as f64).abs() <= 2.0
-            && (player.2 - z as f64).abs() <= 3.0
+        let eye = (player.0, player.1 + PLAYER_EYE_HEIGHT, player.2);
+        if !eye.0.is_finite() || !eye.1.is_finite() || !eye.2.is_finite() {
+            return false;
+        }
+
+        // Native AABB(BlockPos) spans [pos, pos + 1] on all axes. Its
+        // distanceToSqr is the squared distance from the eye to the nearest
+        // point on that unit box, and the native predicate is strict `<`.
+        let dx = (x as f64 - eye.0).max(0.0).max(eye.0 - (x as f64 + 1.0));
+        let dy = (y as f64 - eye.1).max(0.0).max(eye.1 - (y as f64 + 1.0));
+        let dz = (z as f64 - eye.2).max(0.0).max(eye.2 - (z as f64 + 1.0));
+        let range = PLAYER_BLOCK_INTERACTION_RANGE + 1.0; // Native server callers pass margin=1.0.
+        dx * dx + dy * dy + dz * dz < range * range
     }
 
     /// `BlockBehaviour#getDestroyProgress`
@@ -17004,6 +17018,66 @@ mod tests {
         let fx = it.handle_use_item_on(&mut w, far_hit);
         assert!(!fx.iter().any(|e| matches!(e, Effect::BlockUpdate { pos, .. } if *pos == far_target)));
         assert_eq!(w.block(far_target), Some(STONE), "far placement must not mutate the world");
+    }
+
+    #[test]
+    fn interaction_reach_uses_native_unit_box_distance_and_strict_limit() {
+        let mut w = BlockWorld::new(42);
+        let mut it = PlayerInteraction::new();
+        it.player_key = Some(1);
+
+        // Eye at the block center and then on its neighboring face: distance is
+        // to the unit AABB, not to the integer BlockPos origin.
+        w.players.insert(1, (0.5, 0.5 - PLAYER_EYE_HEIGHT, 0.5));
+        assert!(it.within_interaction_reach(&w, (0, 0, 0)));
+        w.players.insert(1, (1.0, 0.5 - PLAYER_EYE_HEIGHT, 0.5));
+        assert!(it.within_interaction_reach(&w, (1, 0, 0)));
+
+        // Native uses distanceSqr < (4.5 + 1.0)^2. Equality is outside;
+        // moving the eye 0.001 closer is inside.
+        w.players.insert(1, (-5.5, 0.5 - PLAYER_EYE_HEIGHT, 0.5));
+        assert!(!it.within_interaction_reach(&w, (0, 0, 0)));
+        w.players.insert(1, (-5.499, 0.5 - PLAYER_EYE_HEIGHT, 0.5));
+        assert!(it.within_interaction_reach(&w, (0, 0, 0)));
+    }
+
+    #[test]
+    fn native_reach_accepts_valid_extended_mining_and_placement_paths() {
+        let target = (0, 65, 5); // 4.5 blocks from the standing eye to the box.
+        let mut placing = BlockWorld::new(42);
+        placing.get_or_generate(0, 0);
+        let clicked = (0, 65, 4);
+        placing.set_block(clicked, STONE);
+        placing.set_block(target, AIR);
+        placing.players.insert(1, (0.5, 64.0, 0.5));
+        let mut placer = PlayerInteraction::new();
+        placer.player_key = Some(1);
+        placer.held_override = Some("dirt");
+        let hit = BlockHit {
+            hand: 0,
+            pos: clicked,
+            direction: DIR_SOUTH,
+            click: (0.5, 0.5, 1.0),
+            inside: false,
+            world_border_hit: false,
+            sequence: 1,
+        };
+        placer.handle_use_item_on(&mut placing, hit);
+        assert_eq!(placing.block(clicked), Some(STONE), "the clicked solid block must remain intact");
+        assert_eq!(placing.block(target), Some(DIRT), "a valid far face placement must mutate the adjacent target");
+
+        let mut mining = BlockWorld::new(42);
+        mining.get_or_generate(0, 0);
+        mining.set_block(target, DIRT);
+        mining.players.insert(1, (0.5, 64.0, 0.5));
+        let mut miner = PlayerInteraction::new();
+        miner.player_key = Some(1);
+        miner.handle_player_action(&mut mining, action(Action::StartDestroyBlock, target, DIR_UP, 2));
+        for _ in 0..14 {
+            miner.tick(&mut mining);
+        }
+        miner.handle_player_action(&mut mining, action(Action::StopDestroyBlock, target, DIR_UP, 3));
+        assert_eq!(mining.block(target), Some(AIR), "a valid far dig must complete through the production path");
     }
 
     #[test]
