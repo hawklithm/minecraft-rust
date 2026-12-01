@@ -2749,6 +2749,59 @@ mod tests {
     }
 
     #[test]
+    fn external_mcc_independent_process_cold_reopen() {
+        const CHILD_ROOT_ENV: &str = "RE_MINECRAFT_EXTERNAL_MCC_CHILD_ROOT_20261201";
+        if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+            let root = PathBuf::from(root);
+            let canonical_root = std::fs::canonicalize(&root).expect("child world root must exist");
+            let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert_ne!(canonical_root, canonical_temp);
+            assert!(canonical_root.starts_with(&canonical_temp), "child may only read a test temp directory");
+            assert!(root.file_name().and_then(|name| name.to_str())
+                .map_or(false, |name| name.starts_with("re_minecraft_e65_external_mcc_process_")));
+
+            let mut reopened = WorldStorage::open(&canonical_root);
+            let (loaded, was_external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+            assert!(was_external, "cold child load must follow the region's external stub");
+            assert_eq!((loaded.x, loaded.z), (2, 3));
+            let expected = external_sized_world_chunk(2, 3, 0xC01D_2026);
+            assert_eq!(
+                loaded.block_entities[0].data.get_byte_array("external_test_padding"),
+                expected.block_entities[0].data.get_byte_array("external_test_padding")
+            );
+            let sidecar = region_dir(&canonical_root)
+                .join(crate::anvil::external_chunk_path(2, 3));
+            assert!(sidecar.metadata().unwrap().len() > 0, "child reads the persisted .mcc sidecar");
+            return;
+        }
+
+        let dir = temp_dir("external_mcc_process");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(canonical_dir, canonical_temp);
+        assert!(canonical_dir.starts_with(&canonical_temp));
+        let chunk = external_sized_world_chunk(2, 3, 0xC01D_2026);
+        let mut storage = WorldStorage::open(&canonical_dir);
+        storage.save_chunk(&chunk).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("external_mcc_independent_process_cold_reopen")
+            .arg("--nocapture")
+            .env(CHILD_ROOT_ENV, &canonical_dir)
+            .output()
+            .expect("launch isolated test process");
+        assert!(output.status.success(),
+            "independent cold reopen failed; preserved test world at {}\nstdout:\n{}\nstderr:\n{}",
+            canonical_dir.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        remove_test_dir_safely(&canonical_dir);
+    }
+
+    #[test]
     fn existing_external_chunk_replacement_flushes_and_cold_reopens() {
         let dir = temp_dir("external_chunk_replace");
         let mut storage = WorldStorage::open(&dir);
