@@ -588,23 +588,18 @@ fn full_chunk_from_nbt_with_bounds_mode(
             return Err(format!("unsupported Native chunk Status {status}; expected full"));
         }
 
-        // These root values are either retained or fully derivable from the
-        // selected dimension. Reject values the current WorldChunk writer
-        // would normalize away (non-zero InhabitedTime / true isLightOn).
+        // These root values are retained by WorldChunk. Missing numeric and
+        // boolean hints use the same zero/false defaults as Native.
         match c.get("LastUpdate") {
             None | Some(Tag::Long(_)) => {} // Native reader defaults a missing value to zero.
             Some(_) => return Err("Native LastUpdate is not a long".into()),
         }
         match c.get("InhabitedTime") {
-            None | Some(Tag::Long(0)) => {} // Native reader defaults a missing value to zero.
-            Some(Tag::Long(value)) => return Err(format!(
-                "Native InhabitedTime {value} cannot be preserved by WorldChunk"
-            )),
+            None | Some(Tag::Long(_)) => {} // Retained and written back exactly.
             Some(_) => return Err("Native InhabitedTime is not a long".into()),
         }
         match c.get("isLightOn") {
-            None | Some(Tag::Byte(0)) => {}
-            Some(Tag::Byte(_)) => return Err("Native isLightOn=true cannot be preserved by WorldChunk".into()),
+            None | Some(Tag::Byte(_)) => {} // Retained as Native's boolean meaning.
             Some(_) => return Err("Native isLightOn is not a byte".into()),
         }
         match c.get("yPos") {
@@ -786,7 +781,7 @@ fn full_chunk_from_nbt_with_bounds_mode(
         status,
         last_update: get_i64("LastUpdate"),
         inhabited_time: get_i64("InhabitedTime"),
-        light_on: c.get_byte("isLightOn") == Some(1),
+        light_on: c.get_byte("isLightOn").is_some_and(|value| value != 0),
         sections,
         heightmaps,
         data_version: c.get(DATA_VERSION_TAG).and_then(|t| if let Tag::Int(i) = t { Some(*i) } else { None }),
@@ -1251,14 +1246,24 @@ mod tests {
             ).is_err(), "Native yPos must match the selected dimension profile");
             let mut inhabited = root.clone();
             inhabited.put_long("InhabitedTime", 1);
-            assert!(full_chunk_from_nbt_native_with_bounds(
+            assert_eq!(full_chunk_from_nbt_native_with_bounds(
                 &inhabited, min_y, section_count,
-            ).is_err(), "non-zero InhabitedTime is not retained");
+            ).unwrap().inhabited_time, 1, "Native InhabitedTime is preserved");
             let mut lit = root.clone();
             lit.put_bool("isLightOn", true);
             assert!(full_chunk_from_nbt_native_with_bounds(
                 &lit, min_y, section_count,
-            ).is_err(), "true isLightOn is not retained");
+            ).unwrap().light_on, "Native isLightOn=true is preserved");
+            let mut wrong_time_type = root.clone();
+            wrong_time_type.put_int("InhabitedTime", 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &wrong_time_type, min_y, section_count,
+            ).is_err(), "wrong InhabitedTime type must fail closed");
+            let mut wrong_light_type = root.clone();
+            wrong_light_type.put_int("isLightOn", 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &wrong_light_type, min_y, section_count,
+            ).is_err(), "wrong isLightOn type must fail closed");
 
             let mut common_empty_structures = root.clone();
             common_empty_structures.put_string("Status", "minecraft:full");

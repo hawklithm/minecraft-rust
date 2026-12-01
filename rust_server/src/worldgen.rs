@@ -417,6 +417,10 @@ pub struct WorldChunk {
     /// Native chunk tick base and opaque lists. These records are preserved in
     /// chunk NBT but never copied into the project's sidecar tick queues.
     pub native_last_update: i64,
+    /// Native inhabited-time counter retained by the Native dimension path.
+    pub native_inhabited_time: i64,
+    /// Validity flag for persisted block/sky light arrays. Block edits invalidate it.
+    pub native_light_on: bool,
     pub native_block_ticks: Option<Vec<crate::nbt::Tag>>,
     pub native_fluid_ticks: Option<Vec<crate::nbt::Tag>>,
 }
@@ -567,6 +571,8 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         block_entities: Vec::new(),
         generated_fluid_postprocess: Vec::new(),
         native_last_update: 0,
+        native_inhabited_time: 0,
+        native_light_on: false,
         native_block_ticks: Some(Vec::new()),
         native_fluid_ticks: Some(Vec::new()),
     }
@@ -609,6 +615,8 @@ pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk 
         block_entities: Vec::new(),
         generated_fluid_postprocess: Vec::new(),
         native_last_update: 0,
+        native_inhabited_time: 0,
+        native_light_on: false,
         native_block_ticks: Some(Vec::new()),
         native_fluid_ticks: Some(Vec::new()),
     }
@@ -856,6 +864,7 @@ fn generate_chunk_from_densities(
     WorldChunk {
         x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities,
         generated_fluid_postprocess, native_last_update: 0,
+        native_inhabited_time: 0, native_light_on: false,
         native_block_ticks: Some(Vec::new()), native_fluid_ticks: Some(Vec::new()),
     }
 }
@@ -1113,7 +1122,7 @@ impl WorldChunk {
             self.z,
             "full",
             self.native_last_update,
-            0,
+            self.native_inhabited_time,
             &self.to_nbt_sections(),
             &self.heightmap_nbt(),
             self.native_block_ticks.as_deref(),
@@ -1122,6 +1131,7 @@ impl WorldChunk {
             min_y,
             section_count,
         ).expect("WorldChunk post-processing marker outside its section bounds");
+        c.put_bool("isLightOn", self.native_light_on);
         c.put("block_entities",
               crate::feature_placement::block_entities_nbt(&self.block_entities));
         c
@@ -1268,6 +1278,8 @@ impl WorldChunk {
                 .collect(),
             generated_fluid_postprocess: nbt.post_processing,
             native_last_update: nbt.last_update,
+            native_inhabited_time: if strict_native { nbt.inhabited_time } else { 0 },
+            native_light_on: strict_native && nbt.light_on,
             native_block_ticks: nbt.block_ticks,
             native_fluid_ticks: nbt.fluid_ticks,
         })
@@ -1743,6 +1755,8 @@ mod tests {
             block_entities: Vec::new(),
             generated_fluid_postprocess: Vec::new(),
             native_last_update: 0,
+            native_inhabited_time: 0,
+            native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
         };
@@ -1911,6 +1925,35 @@ mod tests {
         } else {
             panic!("missing WORLD_SURFACE heightmap");
         }
+    }
+
+    #[test]
+    fn native_inhabited_time_and_light_validity_round_trip_without_changing_legacy_defaults() {
+        let mut native = generate_flat_chunk(0, 0, 42);
+        native.native_inhabited_time = 12_345;
+        native.native_light_on = true;
+        let native_nbt = native.to_full_chunk_nbt();
+        assert_eq!(native_nbt.get_long("InhabitedTime"), Some(12_345));
+        assert_eq!(native_nbt.get_bool("isLightOn"), Some(true));
+
+        let reopened = WorldChunk::from_full_chunk_nbt_native_with_profile(
+            &native_nbt, 42, crate::terrain::DimensionProfile::OVERWORLD,
+        ).unwrap();
+        assert_eq!(reopened.native_inhabited_time, 12_345);
+        assert!(reopened.native_light_on);
+        let reserialized = reopened.to_full_chunk_nbt();
+        assert_eq!(reserialized.get_long("InhabitedTime"), Some(12_345));
+        assert_eq!(reserialized.get_bool("isLightOn"), Some(true));
+
+        // The legacy facade intentionally keeps its prior 0/false behavior.
+        let legacy = WorldChunk::from_full_chunk_nbt_with_profile(
+            &native_nbt, 42, crate::terrain::DimensionProfile::OVERWORLD,
+        ).unwrap();
+        assert_eq!(legacy.native_inhabited_time, 0);
+        assert!(!legacy.native_light_on);
+        let legacy_nbt = legacy.to_full_chunk_nbt();
+        assert_eq!(legacy_nbt.get_long("InhabitedTime"), Some(0));
+        assert_eq!(legacy_nbt.get_bool("isLightOn"), Some(false));
     }
 
     // E104: the state overlay path must be byte-identical when unused, and must

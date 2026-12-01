@@ -162,10 +162,29 @@ impl NetherRuntime {
             return Err("Native Nether chunk seed does not match its runtime".into());
         }
         validate_chunk_block_ids(&chunk)?;
+        let key = (chunk.x, chunk.z);
+        // A caller may submit an edited copy without first loading it into
+        // this runtime. Read the stored version before replacement so light
+        // validity cannot be retained blindly across block-content changes.
+        let previous = if let Some(cached) = self.chunks.get(&key) {
+            Some((*cached).clone())
+        } else {
+            self.storage
+                .load_chunk_checked_with_source(chunk.x, chunk.z)?
+                .map(|(stored, _external)| stored)
+        };
+        let mut chunk = chunk;
+        match previous.as_ref() {
+            Some(old) if same_light_inputs(old, &chunk) => {
+                // A caller cannot resurrect a previously stale flag by
+                // flipping the metadata alone; only preserve trusted true.
+                chunk.native_light_on &= old.native_light_on;
+            }
+            _ => chunk.native_light_on = false,
+        }
         WorldChunk::from_full_chunk_nbt_with_profile(
             &chunk.to_full_chunk_nbt(), chunk.seed, self.profile,
         ).map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
-        let key = (chunk.x, chunk.z);
         self.chunks.insert(key, chunk);
         self.external_chunks.remove(&key);
         self.dirty_chunks.insert(key);
@@ -191,6 +210,9 @@ impl NetherRuntime {
             return Err(format!("Nether block entity at {pos:?} has no implemented lifecycle; refusing block replacement"));
         }
         section.set(x, y, z, id);
+        // No Nether light engine updates these persisted arrays yet. Mark the
+        // old arrays stale before any later save or client-light use.
+        chunk.native_light_on = false;
         chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(
             &chunk.sections, self.profile.min_y, &HashMap::new(),
         );
@@ -226,6 +248,19 @@ impl NetherRuntime {
         self.dirty_chunks.clear();
         Ok(())
     }
+}
+
+fn same_light_inputs(left: &WorldChunk, right: &WorldChunk) -> bool {
+    // Any block change can alter opacity/emission. Changed saved light arrays
+    // are also treated conservatively as untrusted unless a later path
+    // explicitly recomputes and certifies them.
+    left.sections.len() == right.sections.len()
+        && left.sections.iter().zip(&right.sections).all(|(a, b)| {
+            a.y == b.y
+                && a.blocks == b.blocks
+                && a.block_light.data == b.block_light.data
+                && a.sky_light.data == b.sky_light.data
+        })
 }
 
 impl WorldSet {
@@ -544,6 +579,8 @@ mod tests {
             block_entities: Vec::new(),
             generated_fluid_postprocess: Vec::new(),
             native_last_update: 0,
+            native_inhabited_time: 0,
+            native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
         }
@@ -659,6 +696,71 @@ mod tests {
         assert_eq!(std::fs::read(&nether_region).unwrap(), nether_before);
         assert!(reopened.legacy_overworld().chunk(0, 0).is_none(),
             "failed Nether load must not publish data into the legacy world");
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_inhabited_time_and_light_flag_survive_cold_reopen_and_block_edits_invalidate_light() {
+        let root = test_dir("nether_native_metadata_roundtrip");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Seed an actual Native region record as if it came from 26.3.
+        let mut original = nether_chunk(0, 0, crate::worldgen::SAND);
+        original.native_inhabited_time = 12_345;
+        original.native_light_on = true;
+        let mut storage = crate::storage::NativeDimensionRegionStorage::new(
+            &root, DimensionKey::TheNether, 42,
+        );
+        storage.save_chunk(&original).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        // Loading and a no-op block request retain the original Native flag.
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let loaded = worlds.load_chunk_checked(DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        assert_eq!(loaded.native_inhabited_time, 12_345);
+        assert!(loaded.native_light_on);
+        assert!(!worlds.set_nether_block((1, 100, 2), crate::worldgen::SAND).unwrap());
+        worlds.save_chunk(DimensionKey::TheNether, &loaded).unwrap();
+        assert!(worlds.nether_runtime.as_ref().unwrap().chunks[&(0, 0)].native_light_on,
+            "same block content keeps valid light data");
+        worlds.save_nether_runtime().unwrap();
+        drop(worlds);
+
+        let mut reopened = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let loaded_again = reopened.load_chunk_checked(DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        assert_eq!(loaded_again.native_inhabited_time, 12_345);
+        assert!(loaded_again.native_light_on);
+        let mut changed_light_array = loaded_again.clone();
+        changed_light_array.sections[6].sky_light.data[0] = 1;
+        changed_light_array.native_light_on = true;
+        reopened.save_chunk(DimensionKey::TheNether, &changed_light_array).unwrap();
+        assert!(!reopened.nether_runtime.as_ref().unwrap().chunks[&(0, 0)].native_light_on,
+            "changed persisted light arrays are untrusted until a certified solver exists");
+        assert!(reopened.set_nether_block((1, 100, 2), crate::worldgen::DEEPSLATE).unwrap());
+        let edited = &reopened.nether_runtime.as_ref().unwrap().chunks[&(0, 0)];
+        assert_eq!(edited.native_inhabited_time, 12_345);
+        assert!(!edited.native_light_on, "block mutation invalidates persisted lighting");
+        let after_set = (*edited).clone();
+        let mut metadata_only = after_set.clone();
+        metadata_only.native_light_on = true;
+        reopened.save_chunk(DimensionKey::TheNether, &metadata_only).unwrap();
+        assert!(!reopened.nether_runtime.as_ref().unwrap().chunks[&(0, 0)].native_light_on,
+            "metadata-only replacement cannot resurrect invalidated light");
+        let mut direct_replacement = after_set;
+        direct_replacement.sections[6].set(1, 4, 2, crate::worldgen::SAND);
+        direct_replacement.native_light_on = true;
+        reopened.save_chunk(DimensionKey::TheNether, &direct_replacement).unwrap();
+        assert!(!reopened.nether_runtime.as_ref().unwrap().chunks[&(0, 0)].native_light_on,
+            "direct replacement detects changed block content and clears a stale true flag");
+        reopened.save_nether_runtime().unwrap();
+        drop(reopened);
+
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let after_edit = cold.load_chunk_checked(DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        assert_eq!(after_edit.native_inhabited_time, 12_345);
+        assert!(!after_edit.native_light_on);
+        assert_eq!(after_edit.sections[6].get(1, 4, 2), crate::worldgen::SAND);
         remove_test_dir_safely(&root);
     }
 

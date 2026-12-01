@@ -2303,6 +2303,8 @@ mod tests {
             block_entities: Vec::new(),
             generated_fluid_postprocess: Vec::new(),
             native_last_update: 0,
+            native_inhabited_time: 0,
+            native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
         }
@@ -3319,8 +3321,8 @@ mod tests {
                 "wrong_native_entities_type" => { root.put_int("entities", 1); }
                 "unknown_root_field" => { root.put_int("future_field", 1); }
                 "wrong_y_pos" => { root.put_int("yPos", 1); }
-                "nonzero_inhabited_time" => { root.put_long("InhabitedTime", 1); }
-                "light_on_true" => { root.put_bool("isLightOn", true); }
+                "wrong_inhabited_time_type" => { root.put_int("InhabitedTime", 1); }
+                "wrong_light_on_type" => { root.put_int("isLightOn", 1); }
                 "short_heightmap" => {
                     let mut maps = root.get_compound("Heightmaps").unwrap().clone();
                     maps.put_long_array("WORLD_SURFACE", vec![0; 36]);
@@ -3365,8 +3367,8 @@ mod tests {
             "wrong_native_entities_type",
             "unknown_root_field",
             "wrong_y_pos",
-            "nonzero_inhabited_time",
-            "light_on_true",
+            "wrong_inhabited_time_type",
+            "wrong_light_on_type",
             "short_heightmap",
             "wrong_heightmap_type",
             "heightmap_value_exceeds_profile",
