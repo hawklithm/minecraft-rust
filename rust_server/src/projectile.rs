@@ -33,8 +33,17 @@ pub const ARROW_WIDTH: f64 = 0.5;
 pub const ARROW_HEIGHT: f64 = 0.5;
 /// `ProjectileUtil.getEntityHitResult` 把实体碰撞盒向外膨胀 0.3。
 pub const ARROW_HIT_INFLATE: f64 = 0.3;
+/// `AbstractArrow.FLAG_CRIT` in the inherited arrow entity-data flags byte.
+pub const ARROW_CRITICAL_METADATA_FLAG: u8 = 0x01;
 /// 扫掠判定步长（格）。
 const SWEEP_STEP: f64 = 0.1;
+
+/// Native `AbstractArrow.Pickup` subset required by ordinary and creative bow shots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowPickup {
+    Allowed,
+    CreativeOnly,
+}
 
 /// 一支飞行中的箭（`AbstractArrow` 的服务端状态）。
 #[derive(Debug, Clone)]
@@ -48,6 +57,10 @@ pub struct Arrow {
     pub vz: f64,
     /// 发射者（连接 key）；`None` = 无主（例如发射者已离线）。
     pub owner: Option<u64>,
+    /// Native `AbstractArrow.isCritArrow()` state, synchronized in the flags byte.
+    pub critical: bool,
+    /// Native pickup policy; creative arrows must not enter survival inventories.
+    pub pickup: ArrowPickup,
     pub in_ground: bool,
     pub in_ground_time: u32,
     /// 上一 tick 已广播给客户端的坐标（`ServerEntity` 的 lastSentPos）。
@@ -56,6 +69,8 @@ pub struct Arrow {
     pub spawn_tick_pending: bool,
     /// E149: 存活 tick 计数，用于 `update_interval`（箭 = 20）门控。
     pub sync_ticks: u32,
+    /// `Entity.random` approximation, independent from the level loot RNG.
+    pub critical_rng: crate::core::Xoroshiro128PlusPlus,
 }
 
 impl Arrow {
@@ -65,6 +80,11 @@ impl Arrow {
 
     pub fn velocity(&self) -> (f64, f64, f64) {
         (self.vx, self.vy, self.vz)
+    }
+
+    /// Value for the `AbstractArrow.ID_FLAGS` metadata byte at spawn/pairing.
+    pub fn entity_flags_byte(&self) -> u8 {
+        if self.critical { ARROW_CRITICAL_METADATA_FLAG } else { 0 }
     }
 
     fn speed(&self) -> f64 {
@@ -114,6 +134,28 @@ impl ProjectileOutcome {
 /// `Mth.ceil(clamp(speed * ARROW_BASE_DAMAGE, 0, i32::MAX))`。
 pub fn arrow_damage(speed: f64) -> f32 {
     (speed * ARROW_BASE_DAMAGE as f64).clamp(0.0, i32::MAX as f64).ceil() as f32
+}
+
+fn arrow_damage_with_critical_roll(
+    base: i32,
+    critical: bool,
+    next_int: impl FnOnce(i32) -> i32,
+) -> i32 {
+    if !critical {
+        return base;
+    }
+    let bound = base / 2 + 2;
+    let bonus = next_int(bound);
+    (i64::from(base) + i64::from(bonus)).min(i64::from(i32::MAX)) as i32
+}
+
+fn arrow_damage_with_rng(
+    speed: f64,
+    critical: bool,
+    rng: &mut crate::core::Xoroshiro128PlusPlus,
+) -> f32 {
+    let base = arrow_damage(speed) as i32;
+    arrow_damage_with_critical_roll(base, critical, |bound| rng.next_int_bounded(bound)) as f32
 }
 
 fn is_solid_at(world: &BlockWorld, pos: (i32, i32, i32)) -> bool {
@@ -171,6 +213,36 @@ impl BlockWorld {
         origin: (f64, f64, f64),
         velocity: (f64, f64, f64),
     ) -> u32 {
+        self.spawn_arrow(owner, origin, velocity, false, ArrowPickup::Allowed)
+    }
+
+    /// Bow-specific spawn API. Creative shots use Native's CREATIVE_ONLY pickup
+    /// policy; survival shots remain ordinary pickup-allowed arrows.
+    pub fn shoot_bow_arrow(
+        &mut self,
+        owner: Option<u64>,
+        origin: (f64, f64, f64),
+        velocity: (f64, f64, f64),
+        critical: bool,
+        creative: bool,
+    ) -> u32 {
+        self.spawn_arrow(
+            owner,
+            origin,
+            velocity,
+            critical,
+            if creative { ArrowPickup::CreativeOnly } else { ArrowPickup::Allowed },
+        )
+    }
+
+    fn spawn_arrow(
+        &mut self,
+        owner: Option<u64>,
+        origin: (f64, f64, f64),
+        velocity: (f64, f64, f64),
+        critical: bool,
+        pickup: ArrowPickup,
+    ) -> u32 {
         let id = self.take_entity_id();
         self.projectiles.insert(
             id,
@@ -183,11 +255,18 @@ impl BlockWorld {
                 vy: velocity.1,
                 vz: velocity.2,
                 owner,
+                critical,
+                pickup,
                 in_ground: false,
                 in_ground_time: 0,
                 last_sent: origin,
                 spawn_tick_pending: true,
                 sync_ticks: 0,
+                // shortcut: Native Entity.random is independently seeded; use a
+                // per-arrow seed so critical hits do not consume level loot RNG.
+                critical_rng: crate::core::Xoroshiro128PlusPlus::new(
+                    (self.seed ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) as i64,
+                ),
             },
         );
         self.pending_arrow_spawns.push(id);
@@ -213,10 +292,7 @@ impl BlockWorld {
         if !arrow.in_ground {
             return false;
         }
-        let Some(arrow_item) = crate::items::item_registry().id_of("arrow") else {
-            return false;
-        };
-        let eligible = self.players.iter().any(|(key, pos)| {
+        let touching = |key: &u64, pos: &(f64, f64, f64)| {
             let vitals = self.vitals.get(key);
             let alive = vitals.map_or(true, |v| !v.is_dead());
             let not_spectator = vitals.map_or(true, |v| {
@@ -226,8 +302,21 @@ impl BlockWorld {
             let dz = (arrow.z - pos.2).abs();
             let y_ok = arrow.y >= pos.1 - 0.5 && arrow.y <= pos.1 + 2.0;
             alive && not_spectator && dx <= 1.0 && dz <= 1.0 && y_ok
-        });
-        if !eligible {
+        };
+        if arrow.pickup == ArrowPickup::CreativeOnly {
+            // Native `tryPickup(CREATIVE_ONLY)` only returns hasInfiniteMaterials;
+            // it removes the arrow without adding any item to any inventory.
+            return self.players.iter().any(|(key, pos)| {
+                touching(key, pos)
+                    && self.vitals.get(key).is_some_and(|v| {
+                        v.game_mode == crate::vitals::GameMode::Creative
+                    })
+            });
+        }
+        let Some(arrow_item) = crate::items::item_registry().id_of("arrow") else {
+            return false;
+        };
+        if !self.players.iter().any(|(key, pos)| touching(key, pos)) {
             return false;
         }
         let id = self.take_entity_id();
@@ -419,7 +508,7 @@ impl BlockWorld {
             if let Some((_, mid)) = nearest {
                 let speed = (vx * vx + vy * vy + vz * vz).sqrt();
                 hit = Some(StepHit {
-                    entity: Some((mid, p, arrow_damage(speed))),
+                    entity: Some((mid, p, arrow_damage_with_rng(speed, a.critical, &mut a.critical_rng))),
                 });
                 break;
             }
@@ -508,6 +597,44 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_arrow_damage_does_not_draw_a_critical_bonus() {
+        let damage = arrow_damage_with_critical_roll(6, false, |_| {
+            panic!("noncritical arrows do not call RandomSource.nextInt")
+        });
+        assert_eq!(damage, 6);
+    }
+
+    #[test]
+    fn critical_arrow_uses_native_base_over_two_plus_two_random_bound() {
+        let mut observed_bound = 0;
+        let damage = arrow_damage_with_critical_roll(6, true, |bound| {
+            observed_bound = bound;
+            4
+        });
+        assert_eq!(observed_bound, 5, "nextInt(base / 2 + 2)");
+        assert_eq!(damage, 10, "Native adds the sampled bonus; it is not a fixed multiplier");
+    }
+
+    #[test]
+    fn critical_arrow_rng_produces_only_native_damage_range() {
+        let mut rng = crate::core::Xoroshiro128PlusPlus::new(26_003);
+        for _ in 0..128 {
+            let damage = arrow_damage_with_rng(3.0, true, &mut rng);
+            assert!((6.0..=10.0).contains(&damage), "critical damage was {damage}");
+        }
+    }
+
+    #[test]
+    fn critical_arrow_damage_saturates_at_i32_max() {
+        let bound = i32::MAX / 2 + 2;
+        let damage = arrow_damage_with_critical_roll(i32::MAX, true, |actual_bound| {
+            assert_eq!(actual_bound, bound);
+            actual_bound - 1
+        });
+        assert_eq!(damage, i32::MAX);
+    }
+
+    #[test]
     fn arrow_applies_drag_then_gravity() {
         let mut w = air_world();
         let id = w.shoot_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0));
@@ -521,6 +648,62 @@ mod tests {
         assert!((a.vx - 0.99).abs() < 1e-9, "空气阻力 0.99: {}", a.vx);
         assert!((a.vy - -0.05).abs() < 1e-9, "重力 0.05: {}", a.vy);
         assert_eq!(a.in_ground, false);
+    }
+
+    #[test]
+    fn bow_arrow_carries_native_critical_flag_and_pickup_policy() {
+        let mut w = air_world();
+        let normal = w.shoot_bow_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0), false, false);
+        let critical = w.shoot_bow_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0), true, false);
+        let creative = w.shoot_bow_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0), true, true);
+
+        let normal = &w.projectiles[&normal];
+        assert!(!normal.critical);
+        assert_eq!(normal.entity_flags_byte(), 0);
+        assert_eq!(normal.pickup, ArrowPickup::Allowed);
+
+        let critical = &w.projectiles[&critical];
+        assert!(critical.critical);
+        assert_eq!(critical.entity_flags_byte(), ARROW_CRITICAL_METADATA_FLAG);
+        assert_eq!(critical.pickup, ArrowPickup::Allowed);
+
+        let creative = &w.projectiles[&creative];
+        assert!(creative.critical);
+        assert_eq!(creative.pickup, ArrowPickup::CreativeOnly);
+    }
+
+    #[test]
+    fn creative_bow_arrow_is_never_picked_up_by_survival() {
+        let mut w = air_world();
+        w.players.insert(1, (0.0, 100.0, 0.0));
+        w.players.insert(2, (0.0, 100.0, 0.0));
+        w.vitals.insert(1, crate::vitals::Vitals::default());
+        w.vitals.insert(2, crate::vitals::Vitals::default());
+        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+        w.inventories.insert(2, crate::inventory::PlayerInventory::default());
+
+        let id = w.shoot_bow_arrow(Some(3), (0.0, 100.0, 0.0), (0.0, 0.0, 0.0), false, true);
+        w.tick_projectiles();
+        w.projectiles.get_mut(&id).unwrap().in_ground = true;
+        w.tick_projectiles();
+        assert!(w.projectiles.contains_key(&id));
+        assert!(w.dropped_items.is_empty());
+
+        w.set_player_game_mode(2, crate::vitals::GameMode::Creative);
+        let out = w.tick_projectiles();
+        assert!(out.removed.contains(&id), "creative-only arrows remain collectible in creative");
+        assert!(w.dropped_items.is_empty(), "creative-only pickup never creates a survival-pickable item entity");
+        assert!(w.inventories[&1].slot(0).is_empty(), "nearby survival player receives no arrow");
+        assert!(w.inventories[&2].slot(0).is_empty(), "native CREATIVE_ONLY pickup adds no item to creative inventory");
+    }
+
+    #[test]
+    fn legacy_shoot_arrow_remains_pickup_allowed_and_noncritical() {
+        let mut w = air_world();
+        let id = w.shoot_arrow(Some(1), (0.0, 100.0, 0.0), (1.0, 0.0, 0.0));
+        let arrow = &w.projectiles[&id];
+        assert!(!arrow.critical);
+        assert_eq!(arrow.pickup, ArrowPickup::Allowed);
     }
 
     #[test]

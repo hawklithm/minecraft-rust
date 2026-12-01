@@ -1785,6 +1785,55 @@ fn queue_player_action(
     );
 }
 
+fn use_item_packet(sequence: u32, yaw: f32, pitch: f32) -> (u32, Vec<u8>) {
+    let mut payload = vec![0]; // MAIN_HAND
+    crate::protocol::write_varint(&mut payload, sequence);
+    payload.extend_from_slice(&yaw.to_be_bytes());
+    payload.extend_from_slice(&pitch.to_be_bytes());
+    (crate::packet_ids::SB_USE_ITEM, payload)
+}
+
+fn begin_use_item(
+    session: &mut GameSession,
+    next_sequence: &mut u32,
+    active: &mut Option<crate::renderer::options::ActionBinding>,
+    source: crate::renderer::options::ActionBinding,
+) -> bool {
+    if active.is_some() { return false; }
+    let packet = use_item_packet(*next_sequence, session.yaw, session.pitch);
+    *next_sequence = next_sequence.wrapping_add(1);
+    session.queue_packet(packet.0, packet.1);
+    *active = Some(source);
+    true
+}
+
+fn release_use_item(
+    session: &mut GameSession,
+    active: &mut Option<crate::renderer::options::ActionBinding>,
+) -> bool {
+    if active.take().is_none() { return false; }
+    // Native RELEASE_USE_ITEM uses BlockPos.ZERO / Direction.DOWN and sequence 0.
+    queue_player_action(session, crate::mining::ACTION_RELEASE_USE_ITEM, (0, 0, 0), 0, 0);
+    true
+}
+
+fn end_use_item_if_connected(
+    session: &mut GameSession,
+    active: &mut Option<crate::renderer::options::ActionBinding>,
+    connection_generation: u64,
+    stop_net: &AtomicBool,
+    app_state: crate::renderer::session_state::ApplicationState,
+) {
+    if connection_generation != 0
+        && !stop_net.load(Ordering::Acquire)
+        && app_state == crate::renderer::session_state::ApplicationState::Playing
+    {
+        release_use_item(session, active);
+    } else {
+        *active = None;
+    }
+}
+
 fn update_mining_target(
     session: &mut GameSession,
     mining_target: &mut Option<(i32, i32, i32)>,
@@ -2008,8 +2057,10 @@ struct PlayApp {
     chat_suggestion_index: Option<usize>,
     chat_suggestion_pending: bool,
     chat_suggestion_base: String,
-    /// Shared native prediction sequence for dig and use-item-on actions.
+    /// Shared native prediction sequence for dig and item-use actions.
     next_prediction_seq: u32,
+    /// Input source currently holding an ordinary item use (main hand only).
+    active_use_item: Option<crate::renderer::options::ActionBinding>,
     /// E69: left button held (digging).
     left_down: bool,
     /// Button transitions are consumed in order before the frame's held-button update.
@@ -3176,6 +3227,9 @@ impl PlayApp {
             eprintln!("rejected application state transition {:?} -> {:?}", self.app_state, next);
             return false;
         }
+        if next != crate::renderer::session_state::ApplicationState::Playing {
+            self.end_use_item_if_connected();
+        }
         if self.hud.menu_page == 2 && next != crate::renderer::session_state::ApplicationState::ServerList {
             self.hud.server_runtime.cancel_all();
             self.server_ping_worker.cancel_all();
@@ -3213,6 +3267,7 @@ impl PlayApp {
     }
 
     fn clear_session_state(&mut self) {
+        self.active_use_item = None;
         self.session = GameSession::new(crate::world::World::new(), crate::physics::Vec3::new(8.5, 88.0, 8.5));
         self.session.camera_type = self.camera_type;
         self.hud.hotbar = vec![None; 9];
@@ -3310,6 +3365,8 @@ impl PlayApp {
         if let Some(reason) = take_current_generation_terminal(self.active_connection_generation, Some((generation, reason))) {
             eprintln!("[connection:{generation}] ui_terminal_disconnect reason={reason} state={:?}", self.app_state);
             if self.app_state == crate::renderer::session_state::ApplicationState::Playing {
+                // The remote connection is already terminal; do not enqueue a release onto it.
+                self.active_use_item = None;
                 self.disconnect_to_server_list_with_feedback("CONNECTION CLOSED".into());
             }
         } else {
@@ -4083,6 +4140,7 @@ impl PlayApp {
     fn toggle_grab(&mut self) {
         if self.mouse_grabbed && self.app_state == crate::renderer::session_state::ApplicationState::Playing {
             self.stop_mining_target();
+            self.end_use_item_if_connected();
         }
         clear_attack_edges(&mut self.pending_attack_edges, &mut self.left_down);
         if let Some(ws) = &self.state {
@@ -4261,17 +4319,47 @@ impl PlayApp {
         eprintln!("[screenshot:{request_id}] request after_frame={}", self.frames_done);
     }
 
-    fn use_current_target(&mut self) {
+    fn use_current_target(&mut self) -> bool {
         match self.pick_block() {
-            crate::renderer::picking::PickResult::Exact(hit) => self.send_use_item_on_hit(hit),
+            crate::renderer::picking::PickResult::Exact(hit) => {
+                self.send_use_item_on_hit(hit);
+                false
+            }
             crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
                 crate::renderer::picking::report_legacy_once(state, quality);
                 if let Some((pos, face)) = self.legacy_raycast_block() {
                     self.send_legacy_use_item_on(pos, face);
+                    false
+                } else {
+                    true
                 }
             }
-            crate::renderer::picking::PickResult::Miss => {}
+            crate::renderer::picking::PickResult::Miss => true,
         }
+    }
+
+    fn begin_use_item_from(&mut self, source: crate::renderer::options::ActionBinding) {
+        if self.active_use_item.is_some() { return; }
+        if self.app_state != crate::renderer::session_state::ApplicationState::Playing
+            || !self.mouse_grabbed || self.hud.paused || self.hud.chat_open || self.hud.creative.open
+            || self.input_focused == Some(false)
+            || self.session.inventory.lock().map(|inventory| inventory.window.is_some()).unwrap_or(true)
+        {
+            return;
+        }
+        if self.use_current_target() {
+            begin_use_item(&mut self.session, &mut self.next_prediction_seq, &mut self.active_use_item, source);
+        }
+    }
+
+    fn end_use_item_if_connected(&mut self) {
+        end_use_item_if_connected(
+            &mut self.session,
+            &mut self.active_use_item,
+            self.active_connection_generation,
+            &self.stop_net,
+            self.app_state,
+        );
     }
 
     fn toggle_debug_overlay(&mut self) {
@@ -4946,6 +5034,18 @@ impl ApplicationHandler for PlayApp {
                 trace_input(self.input_trace, "mouse_button", self.mouse_grabbed, self.input_focused,
                     self.session.yaw, self.session.pitch, (self.session.input.mouse_dx, self.session.input.mouse_dy),
                     format_args!("device_id={device_id:?} button={button:?} state={state:?} cursor=({:.2},{:.2})", self.cursor.0, self.cursor.1));
+                if state == ElementState::Released {
+                    let source = mouse_binding(button).map(crate::renderer::options::ActionBinding::Mouse);
+                    if source.is_some() && self.active_use_item == source {
+                        end_use_item_if_connected(
+                            &mut self.session,
+                            &mut self.active_use_item,
+                            self.active_connection_generation,
+                            &self.stop_net,
+                            self.app_state,
+                        );
+                    }
+                }
                 if self.hud.chat_open && state == ElementState::Pressed {
                     match chat_pointer_action(
                         &self.hud,
@@ -5141,8 +5241,9 @@ impl ApplicationHandler for PlayApp {
                     && mouse_action_bound(&self.hud.client_options, 14, button)
                     && self.mouse_grabbed
                 {
-                    // E68: mapped use action resolves the current block target.
-                    self.use_current_target();
+                    if let Some(binding) = mouse_binding(button) {
+                        self.begin_use_item_from(crate::renderer::options::ActionBinding::Mouse(binding));
+                    }
                 }
                 if mouse_action_bound(&self.hud.client_options, 13, button) && should_record_block_attack_edge(
                     winit::event::MouseButton::Left,
@@ -5178,6 +5279,20 @@ impl ApplicationHandler for PlayApp {
                         held_before.3, held_before.4, held_before.5, held_before.6));
                 // ---- C4-2 (E61): chat input / pause menu / global toggles ----
                 let pressed = event.state == ElementState::Pressed;
+                if !pressed {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        let source = crate::renderer::options::ActionBinding::Keyboard(key);
+                        if self.active_use_item == Some(source) {
+                            end_use_item_if_connected(
+                                &mut self.session,
+                                &mut self.active_use_item,
+                                self.active_connection_generation,
+                                &self.stop_net,
+                                self.app_state,
+                            );
+                        }
+                    }
+                }
                 if toggle_hud_hidden(&mut self.hud.client_options, event.physical_key, pressed, event.repeat) {
                     return;
                 }
@@ -5603,7 +5718,9 @@ impl ApplicationHandler for PlayApp {
                     if pressed && !event.repeat && matches!(event.physical_key, PhysicalKey::Code(key) if key_action_bound(&self.hud.client_options, 14, key))
                         && self.mouse_grabbed
                     {
-                        self.use_current_target();
+                        if let PhysicalKey::Code(key) = event.physical_key {
+                            self.begin_use_item_from(crate::renderer::options::ActionBinding::Keyboard(key));
+                        }
                     }
                     if let PhysicalKey::Code(key) = event.physical_key {
                         record_key_attack_action(&self.hud.client_options, key, event.state,
@@ -5699,6 +5816,17 @@ impl ApplicationHandler for PlayApp {
         self.poll_integrated_server(elwt);
         self.sync_inventory_hud();
         self.sync_statistics_hud();
+        if self.active_use_item.is_some()
+            && (self.app_state != crate::renderer::session_state::ApplicationState::Playing
+                || !self.mouse_grabbed
+                || self.input_focused == Some(false)
+                || self.hud.paused
+                || self.hud.chat_open
+                || self.hud.creative.open
+                || self.session.inventory.lock().map(|inventory| inventory.window.is_some()).unwrap_or(true))
+        {
+            self.end_use_item_if_connected();
+        }
         if let Some(ws) = self.state.as_ref() {
             ws.window.set_ime_allowed(self.hud.chat_open || (self.hud.creative.open && self.hud.creative.search_focused));
         }
@@ -6228,6 +6356,7 @@ pub fn run_windowed(
         chat_suggestion_pending: false,
         chat_suggestion_base: String::new(),
         next_prediction_seq: 1,
+        active_use_item: None,
         left_down: false,
         pending_attack_edges: VecDeque::new(),
         mining_target: None,
@@ -6583,8 +6712,9 @@ mod container_cursor_grab_tests {
 #[cfg(test)]
 mod serverbound_input_packet_tests {
     use super::{
-        dispatch_attack_edge, queue_container_close, queue_player_action, queue_set_carried_item,
-        queue_use_item_on, synthetic_use_item_on_packet, AttackEdge,
+        begin_use_item, dispatch_attack_edge, queue_container_close, queue_player_action,
+        queue_set_carried_item, queue_use_item_on, release_use_item, synthetic_use_item_on_packet,
+        use_item_packet, AttackEdge,
     };
     use crate::game::GameSession;
     use crate::physics::Vec3;
@@ -6594,6 +6724,33 @@ mod serverbound_input_packet_tests {
         ((x as i64 as u64 & 0x3FF_FFFF) << 38)
             | ((y as i64 as u64 & 0xFFF) << 0)
             | ((z as i64 as u64 & 0x3FF_FFFF) << 12)
+    }
+
+    #[test]
+    fn ordinary_item_use_sends_once_and_releases_with_native_packets() {
+        let source = crate::renderer::options::ActionBinding::Keyboard(winit::keyboard::KeyCode::KeyR);
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.yaw = 90.0;
+        session.pitch = -12.5;
+        let mut sequence = 23;
+        let mut active = None;
+
+        assert!(begin_use_item(&mut session, &mut sequence, &mut active, source));
+        assert!(!begin_use_item(&mut session, &mut sequence, &mut active, source));
+        assert_eq!(sequence, 24, "a held input must not resend or consume another sequence");
+        assert!(release_use_item(&mut session, &mut active));
+        assert!(!release_use_item(&mut session, &mut active));
+
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0], use_item_packet(23, 90.0, -12.5));
+        assert_eq!(packets[0].0, crate::packet_ids::SB_USE_ITEM);
+        assert_eq!(packets[0].1, [
+            0, 23, 0x42, 0xB4, 0, 0, 0xC1, 0x48, 0, 0,
+        ]);
+        assert_eq!(packets[1].0, crate::packet_ids::SB_PLAYER_ACTION);
+        assert_eq!(packets[1].1, [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(active, None);
     }
 
     #[test]

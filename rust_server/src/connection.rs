@@ -3400,19 +3400,11 @@ async fn configuration_stage(
             // `[varint hand][varint sequence][f32 yRot][f32 xRot]`。
             // 主手拿着食物且饥饿未满 → `FoodData#eat` + 消耗 1 个。
             Ok(Ok(Some((SB_USE_ITEM, payload)))) if game_entered => {
-                let mut off = 0usize;
-                let hand = if payload.len() >= 1 {
-                    crate::protocol::read_varint(&payload, &mut off)
-                } else {
-                    0
-                };
                 {
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    // SB_USE_ITEM's InteractionHand ordinal is passed through to
-                    // `Consumable#startConsuming`; positive durations complete in
-                    // the world tick and non-positive durations complete now.
-                    w.start_using_item(player_key, hand);
+                    dispatch_use_item_payload(&mut w, &mut interaction, player_key, &payload);
                 }
+                sync_inventory(conn, &state, player_key).await;
                 flush_player_teleport_intents(
                     conn, &state, player_key, &mut movement_session, &mut sim_player,
                 ).await?;
@@ -4836,13 +4828,22 @@ fn queue_entity_tracking(
             data: 0,
         }
         .encode(&mut buf);
+        let mut pairing_packets = Vec::new();
+        if a.entity_flags_byte() != 0 {
+            pairing_packets.push((CB_SET_ENTITY_DATA, crate::e127::encode_metadata(
+                a.id,
+                &[(8, crate::e127::SER_BYTE, vec![a.entity_flags_byte()])],
+            )));
+        }
+        if let Some(equipment) = encode_pairing_equipment(world, a.id, None) {
+            pairing_packets.push((CB_SET_EQUIPMENT, equipment));
+        }
         tracked.push(TrackedAdd {
             id: a.id,
             origin: a.pos(),
             range: entity_range(crate::projectile::arrow_entity_type_id()),
             add: buf,
-            pairing_packets: encode_pairing_equipment(world, a.id, None)
-                .map(|v| vec![(CB_SET_EQUIPMENT, v)]).unwrap_or_default(),
+            pairing_packets,
         });
     }
     // 掉落物（CB 1 + CB 101 item stack）。
@@ -5270,6 +5271,18 @@ fn queue_projectile_outcome(
             (a.x, a.y, a.z),
             entity_range(crate::projectile::arrow_entity_type_id()),
         );
+        if a.entity_flags_byte() != 0 {
+            let metadata = crate::e127::encode_metadata(
+                a.id,
+                &[(8, crate::e127::SER_BYTE, vec![a.entity_flags_byte()])],
+            );
+            world.broadcast_entity(
+                CB_SET_ENTITY_DATA,
+                metadata,
+                (a.x, a.y, a.z),
+                entity_range(crate::projectile::arrow_entity_type_id()),
+            );
+        }
     }
     for (id, dx, dy, dz) in &outcome.moves {
         let d = crate::movement_packets::AxisDeltas {
@@ -5381,6 +5394,8 @@ fn dispatch_player_action_payload(
     interaction.creative = mode == crate::vitals::GameMode::Creative;
     let swap_hands = packet.action == crate::block_interaction::Action::SwapItemWithOffhand
         && mode != crate::vitals::GameMode::Spectator;
+    let equipment_may_change = swap_hands
+        || packet.action == crate::block_interaction::Action::ReleaseUseItem;
     let block_action = matches!(
         packet.action,
         crate::block_interaction::Action::StartDestroyBlock
@@ -5389,7 +5404,7 @@ fn dispatch_player_action_payload(
             | crate::block_interaction::Action::StopDestroyBlock
     );
     let before = block_action.then(|| world.block(packet.pos)).flatten();
-    let hands_before = swap_hands.then(|| {
+    let hands_before = equipment_may_change.then(|| {
         world.inventories.get(&player_key).map(|inventory| (
             inventory.slot(inventory.selected()),
             inventory.slot(crate::inventory::SLOT_OFFHAND),
@@ -5406,6 +5421,45 @@ fn dispatch_player_action_payload(
     }
     let after = block_action.then(|| world.block(packet.pos)).flatten();
     Some(PlayerActionDispatch { packet, mode, before, after, effects })
+}
+
+fn decode_use_item_payload(payload: &[u8]) -> Option<(u32, u32, f32, f32)> {
+    let mut off = 0usize;
+    let hand = read_checked_varint(payload, &mut off)?;
+    let sequence = read_checked_varint(payload, &mut off)?;
+    let end = off.checked_add(8)?;
+    if hand > 1 || sequence > i32::MAX as u32 || end != payload.len() { return None; }
+    let yaw = f32::from_be_bytes(payload[off..off + 4].try_into().ok()?);
+    let pitch = f32::from_be_bytes(payload[off + 4..end].try_into().ok()?);
+    if !yaw.is_finite() || !pitch.is_finite() { return None; }
+    Some((hand, sequence, yaw, pitch))
+}
+
+/// Checked protocol VarInt decoder for untrusted packets. Unlike the legacy
+/// protocol helper this never indexes past the payload or shifts past u32.
+fn read_checked_varint(payload: &[u8], offset: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *payload.get(*offset)?;
+        *offset += 1;
+        if shift == 28 && byte & 0xf0 != 0 { return None; }
+        value |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 { return Some(value); }
+    }
+    None
+}
+
+fn dispatch_use_item_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    interaction: &mut crate::block_interaction::PlayerInteraction,
+    player_key: u64,
+    payload: &[u8],
+) -> bool {
+    let Some((hand, sequence, yaw, pitch)) = decode_use_item_payload(payload) else { return false; };
+    world.set_player_rot(player_key, yaw, pitch);
+    interaction.acknowledge_sequence(sequence);
+    interaction.creative = world.player_has_infinite_materials(player_key);
+    world.start_using_item(player_key, hand)
 }
 
 /// Native ServerEntity equipment changes go to currently tracking viewers.
@@ -5826,6 +5880,97 @@ fn player_key(name: &str) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod bow_connection_entry_tests {
+    use super::*;
+
+    fn use_item(hand: u32, sequence: u32, yaw: f32, pitch: f32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        p::write_varint(&mut payload, hand);
+        p::write_varint(&mut payload, sequence);
+        payload.extend_from_slice(&yaw.to_be_bytes());
+        payload.extend_from_slice(&pitch.to_be_bytes());
+        payload
+    }
+
+    fn release_item(sequence: u32) -> Vec<u8> {
+        let mut payload = vec![6]; // PlayerAction.ReleaseUseItem
+        payload.extend_from_slice(&[0; 8]); // BlockPos ignored by Native release branch
+        payload.push(0); // direction
+        p::write_varint(&mut payload, sequence);
+        payload
+    }
+
+    #[test]
+    fn normal_sb60_start_and_sb36_release_reach_authoritative_bow_use() {
+        let key = 0xB160;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key);
+        world.set_player_pos(key, (0.0, 64.0, 0.0));
+        let bow = crate::block_interaction::item_id_of("bow").unwrap() as u32;
+        let arrow = crate::block_interaction::item_id_of("arrow").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(bow, 1));
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 1));
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        assert!(dispatch_use_item_payload(&mut world, &mut interaction, key, &use_item(0, 23, 90.0, 0.0)));
+        assert_eq!(world.player_rot[&key], (90.0, 0.0));
+        for _ in 0..20 { world.tick_using_item(key); }
+        assert!(dispatch_player_action_payload(
+            &mut world, &mut interaction, key, true, &release_item(24),
+        ).is_some());
+        assert_eq!(world.projectiles.len(), 1);
+        let velocity = world.projectiles.values().next().unwrap().velocity();
+        assert!(velocity.0 < -2.9, "SB60 yaw snapshot steers the server arrow");
+        assert!(world.inventories[&key].slot(3).is_empty());
+        assert_eq!(world.inventories[&key].slot(0).damage(), 1);
+        assert!(interaction.tick(&mut world).iter().any(|effect|
+            matches!(effect, crate::block_interaction::Effect::Ack { sequence: 24 })));
+    }
+
+    #[test]
+    fn sb60_decoder_rejects_trailing_nonfinite_and_invalid_hand_payloads() {
+        let good = use_item(0, 1, 0.0, 0.0);
+        assert_eq!(decode_use_item_payload(&good), Some((0, 1, 0.0, 0.0)));
+        let mut trailing = good.clone(); trailing.push(0);
+        assert!(decode_use_item_payload(&trailing).is_none());
+        assert!(decode_use_item_payload(&use_item(2, 1, 0.0, 0.0)).is_none());
+        assert!(decode_use_item_payload(&use_item(0, 1, f32::NAN, 0.0)).is_none());
+        assert!(decode_use_item_payload(&[]).is_none());
+        assert!(decode_use_item_payload(&[0x80]).is_none(), "unterminated hand VarInt");
+        assert!(decode_use_item_payload(&[0x80; 10]).is_none(), "overlong continuation sequence");
+        assert!(decode_use_item_payload(&[0, 0x80]).is_none(), "unterminated sequence VarInt");
+        assert!(decode_use_item_payload(&[0x80, 0x80, 0x80, 0x80, 0x10]).is_none(),
+            "fifth-byte overflow is rejected");
+        assert!(decode_use_item_payload(&use_item(0, i32::MAX as u32 + 1, 0.0, 0.0)).is_none(),
+            "negative signed sequence values are not valid client sequence numbers");
+    }
+
+    #[test]
+    fn malformed_sb60_dispatch_does_not_mutate_world_or_ack_state() {
+        let key = 0xBAD0;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_vitals(key);
+        world.set_player_rot(key, 12.0, 34.0);
+        let bow = crate::block_interaction::item_id_of("bow").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(bow, 1));
+        let before = world.inventories[&key].slot(0);
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+
+        for malformed in [&[][..], &[0x80][..], &[0x80; 10][..], &[0, 0x80][..]] {
+            assert!(!dispatch_use_item_payload(&mut world, &mut interaction, key, malformed));
+            assert_eq!(world.player_rot[&key], (12.0, 34.0));
+            assert_eq!(world.inventories[&key].slot(0), before);
+            assert_eq!(world.use_item_remaining_ticks(key), None);
+            assert!(!world.use_item_snapshot.contains_key(&key));
+            assert!(interaction.tick(&mut world).iter().all(|effect|
+                !matches!(effect, crate::block_interaction::Effect::Ack { .. })));
+        }
+    }
 }
 
 /// E104: `level_chunk_payload` with the world's per-position state overlay

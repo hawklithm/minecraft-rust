@@ -4531,14 +4531,21 @@ impl BlockWorld {
         if held.is_empty() {
             return false;
         }
-        if !matches!(held.effective_value(component_core::component_ids::CONSUMABLE),
-            Some(component_core::Value::Consumable(_))) {
-            return false;
-        }
-        // `ServerPlayerGameMode#useItem` returns PASS while the stack is cooling.
+        // ServerPlayerGameMode.useItem rejects cooldowned stacks before
+        // dispatching to the item-specific use implementation.
         if self.item_on_cooldown(key, &held) {
             return false;
         }
+        let is_bow = held.item == item_id_of("bow").map(|id| id as u32);
+        if is_bow {
+            let creative = self.player_has_infinite_materials(key);
+            if !creative && self.find_plain_arrow_slot(key).is_none() { return false; }
+            self.use_item_remaining.insert(key, 72_000);
+            self.use_item_snapshot.insert(key, ItemUseSnapshot { hand, inventory_slot: slot, stack: held });
+            return true;
+        }
+        if !matches!(held.effective_value(component_core::component_ids::CONSUMABLE),
+            Some(component_core::Value::Consumable(_))) { return false; }
         let vitals = self.join_vitals(key);
         if !crate::food::can_consume(vitals, &held) {
             return false;
@@ -4605,6 +4612,80 @@ impl BlockWorld {
     pub fn stop_using_item(&mut self, key: u64) -> bool {
         self.use_item_snapshot.remove(&key);
         self.use_item_remaining.remove(&key).is_some()
+    }
+
+    /// Native BowItem.releaseUsing production path for ordinary arrows. Special
+    /// arrow types, enchantments, and custom projectile data remain unsupported.
+    pub fn release_using_item(&mut self, key: u64) -> bool {
+        let Some(started) = self.use_item_snapshot.get(&key).cloned() else {
+            self.use_item_remaining.remove(&key);
+            return false;
+        };
+        self.use_item_snapshot.remove(&key);
+        let remaining = self.use_item_remaining.remove(&key).unwrap_or(72_000);
+        let current = {
+            let inv = self.join_inventory(key);
+            let slot = if started.hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+            (slot, inv.slot(slot))
+        };
+        // Native refreshes the active hand stack every tick and compares item
+        // identity, so changing hotbar slots to another bow keeps using it.
+        if current.1.item != started.stack.item
+            || current.1.item != item_id_of("bow").map(|id| id as u32) { return false; }
+        let arrow_slot = self.find_plain_arrow_slot(key);
+        let creative = self.player_has_infinite_materials(key);
+        if arrow_slot.is_none() && !creative { return false; }
+        let used_ticks = (72_000i32.saturating_sub(remaining)).max(0);
+        let draw = used_ticks as f32 / 20.0;
+        let power = ((draw * draw + 2.0 * draw) / 3.0).min(1.0) as f64;
+        if power < 0.1 { return false; }
+
+        let Some(&(x, y, z)) = self.players.get(&key) else { return false; };
+        let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        let yaw = (yaw as f64).to_radians();
+        let pitch = (pitch as f64).to_radians();
+        let speed = power * 3.0;
+        let mut direction = (-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos());
+        // Projectile.shoot uses triangular per-axis noise with 0.0172275 scale.
+        // The world item RNG is the available server-owned RNG; exact Entity.random
+        // stream compatibility is not modeled in this slice.
+        let noise = |state: &mut u64| {
+            *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17;
+            (*state >> 11) as f64 / ((1u64 << 53) as f64)
+        };
+        let mut rng = self.item_rng.max(1);
+        let spread = 0.0172275;
+        direction.0 += (noise(&mut rng) - noise(&mut rng)) * spread;
+        direction.1 += (noise(&mut rng) - noise(&mut rng)) * spread;
+        direction.2 += (noise(&mut rng) - noise(&mut rng)) * spread;
+        self.item_rng = rng;
+        let velocity = (direction.0 * speed, direction.1 * speed, direction.2 * speed);
+        let origin = (x, y + PLAYER_EYE_HEIGHT - 0.1, z);
+        self.shoot_bow_arrow(Some(key), origin, velocity, power == 1.0, creative);
+        self.award_consumable_item_used(key, &current.1);
+
+        if !creative {
+            if let Some(slot) = arrow_slot { self.join_inventory(key).remove_one(slot); }
+        }
+        if !creative {
+            let inv = self.join_inventory(key);
+            let mut bow = inv.slot(current.0);
+            if bow.is_damageable() {
+                let damage = bow.damage().saturating_add(1);
+                if damage >= bow.max_damage() { inv.remove_one(current.0); }
+                else { bow.set_damage_value(damage); inv.set_slot(current.0, bow); }
+            }
+        }
+        true
+    }
+
+    fn find_plain_arrow_slot(&self, key: u64) -> Option<usize> {
+        let arrow = item_id_of("arrow")? as u32;
+        let inv = self.inventories.get(&key)?;
+        let selected = inv.selected();
+        [crate::inventory::SLOT_OFFHAND, selected]
+            .into_iter().chain(0..crate::inventory::MAIN_SLOT_COUNT)
+            .find(|&slot| inv.slot(slot).item == Some(arrow))
     }
 
     pub fn use_item_remaining_ticks(&self, key: u64) -> Option<i32> {
@@ -10080,6 +10161,8 @@ impl PlayerInteraction {
         self.ack_up_to = self.ack_up_to.max(sequence as i32);
     }
 
+    pub fn acknowledge_sequence(&mut self, sequence: u32) { self.ack(sequence); }
+
     /// `Player.isWithinBlockInteractionRange(BlockPos, 1.0)` for the currently
     /// modeled standing pose and Native default block interaction range.
     fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
@@ -10141,7 +10224,7 @@ impl PlayerInteraction {
             // E361: `LivingEntity#releaseUsingItem` cancels a timed use.
             Action::ReleaseUseItem => {
                 if let Some(key) = self.player_key {
-                    world.stop_using_item(key);
+                    world.release_using_item(key);
                 }
                 self.ack(packet.sequence);
             }
@@ -18900,6 +18983,109 @@ fn take_from_inventory(inv: &mut crate::inventory::PlayerInventory, item: u32, c
         // `Stack::of(item, remain)` would strip DAMAGE/name/enchantments.
         inv.set_slot(slot, st.with_count(remain));
         left -= take;
+    }
+}
+
+#[cfg(test)]
+mod bow_use_slice_tests {
+    use super::*;
+
+    fn make_player() -> (BlockWorld, u64, u32, u32) {
+        let key = 0xB0A;
+        let mut world = BlockWorld::new(42);
+        world.set_player_pos(key, (4.0, 64.0, 4.0));
+        world.set_player_rot(key, 0.0, 0.0);
+        let bow = item_id_of("bow").unwrap() as u32;
+        let arrow = item_id_of("arrow").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(bow, 1));
+        (world, key, bow, arrow)
+    }
+
+    #[test]
+    fn full_draw_release_produces_critical_arrow_and_consumes_real_inventory() {
+        let (mut world, key, bow, arrow) = make_player();
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 2));
+        assert!(world.start_using_item(key, 0));
+        for _ in 0..20 { world.tick_using_item(key); }
+
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.handle_player_action(&mut world, PlayerAction {
+            action: Action::ReleaseUseItem, pos: (0, 0, 0), direction: 0, sequence: 1,
+        });
+
+        assert_eq!(world.projectiles.len(), 1);
+        let arrow_entity = world.projectiles.values().next().unwrap();
+        assert!(arrow_entity.critical);
+        let velocity = arrow_entity.velocity();
+        let speed = (velocity.0.powi(2) + velocity.1.powi(2) + velocity.2.powi(2)).sqrt();
+        assert!((2.95..=3.05).contains(&speed), "Native shoot applies small triangular inaccuracy after normalization");
+        assert_eq!(world.inventories[&key].slot(3).count, 1);
+        assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
+        assert_eq!(world.inventories[&key].slot(0).damage(), 1);
+        assert!(!world.use_item_snapshot.contains_key(&key));
+    }
+
+    #[test]
+    fn short_draw_and_non_bow_slot_change_do_not_consume_bow_or_arrow() {
+        let (mut world, key, bow, arrow) = make_player();
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 1));
+        assert!(world.start_using_item(key, 0));
+        world.tick_using_item(key);
+        world.release_using_item(key);
+        assert!(world.projectiles.is_empty(), "less than 0.1 draw power does not fire");
+        assert_eq!(world.inventories[&key].slot(3).count, 1);
+        assert_eq!(world.inventories[&key].slot(0).damage(), 0);
+
+        assert!(world.start_using_item(key, 0));
+        let stone = item_id_of("stone").unwrap() as u32;
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(stone, 1));
+        world.join_inventory(key).set_selected(1);
+        for _ in 0..20 { world.tick_using_item(key); }
+        world.release_using_item(key);
+        assert!(world.projectiles.is_empty(), "releasing with a non-bow in the active hand is rejected");
+        assert_eq!(world.inventories[&key].slot(3).count, 1);
+        assert_eq!(world.inventories[&key].slot(0).item, Some(bow));
+    }
+
+    #[test]
+    fn hotbar_switch_to_another_bow_keeps_native_same_item_use_semantics() {
+        let (mut world, key, bow, arrow) = make_player();
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(bow, 1));
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 1));
+        assert!(world.start_using_item(key, 0));
+        world.join_inventory(key).set_selected(1);
+        for _ in 0..20 { world.tick_using_item(key); }
+        world.release_using_item(key);
+        assert_eq!(world.projectiles.len(), 1);
+        assert_eq!(world.inventories[&key].slot(0).damage(), 0);
+        assert_eq!(world.inventories[&key].slot(1).damage(), 1);
+        assert!(world.inventories[&key].slot(3).is_empty());
+    }
+
+    #[test]
+    fn creative_bow_fires_without_arrows_and_marks_projectile_creative_only() {
+        let (mut world, key, _, _) = make_player();
+        world.join_vitals(key).set_game_mode(crate::vitals::GameMode::Creative);
+        assert!(world.start_using_item(key, 0));
+        for _ in 0..20 { world.tick_using_item(key); }
+        world.release_using_item(key);
+        let arrow = world.projectiles.values().next().unwrap();
+        assert_eq!(arrow.pickup, crate::projectile::ArrowPickup::CreativeOnly);
+        assert_eq!(world.inventories[&key].held().damage(), 0,
+            "Native processDurabilityChange returns zero for infinite materials");
+    }
+
+    #[test]
+    fn bow_use_is_rejected_by_item_cooldown_before_item_specific_start() {
+        let (mut world, key, _, arrow) = make_player();
+        world.join_inventory(key).set_slot(3, crate::inventory::Stack::of(arrow, 1));
+        world.item_cooldowns.entry(key).or_default()
+            .insert("minecraft:bow".to_string(), (10, 10));
+        assert!(!world.start_using_item(key, 0));
+        assert_eq!(world.use_item_remaining_ticks(key), None);
+        assert!(!world.use_item_snapshot.contains_key(&key));
+        assert!(world.projectiles.is_empty());
     }
 }
 
