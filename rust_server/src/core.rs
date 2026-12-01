@@ -440,7 +440,7 @@ impl Xoroshiro128PlusPlus {
         ((self.next_long() as u64 >> 40) as u32) as f32 * 5.960_464_5e-8f32
     }
     pub fn next_double(&mut self) -> f64 {
-        ((self.next_long() as u64 & 0xFFFFFFFFFFFF8000) >> 11) as f64 / 9007199254740992.0
+        (self.next_long() as u64 >> 11) as f64 / 9007199254740992.0
     }
     pub fn next_bool(&mut self) -> bool {
         self.next_long() & 1 != 0
@@ -591,6 +591,40 @@ mod tests {
         ];
         for expected in values {
             assert_eq!(rng.next_float().to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn xoroshiro_next_double_matches_native_raw_bits() {
+        let fixtures = [
+            (0, [
+                0x3FC51652447B37A8, 0x3FE997845AE5D2F8, 0x3FD013992E09BD2E, 0x3FBDFBE5A84FB8F0,
+            ]),
+            (1, [
+                0x3FEE34F5964CEC6B, 0x3FD6623C80CC75FA, 0x3FECD6EB0EA62611, 0x3FA8B47231560540,
+            ]),
+            (42, [
+                0x3FE7DA947A8D38BB, 0x3FD978C072D43A3C, 0x3FE2EA5A7A9B7345, 0x3FD0F634C4DEDB80,
+            ]),
+            (-987_654_321, [
+                0x3FE0B630D58463AF, 0x3FE1FF74D8F0F246, 0x3FDC11DE2B965626, 0x3FBF635A350E3DC0,
+            ]),
+            (i64::MIN, [
+                0x3FD349CB3E3D9ABA, 0x3FCCB5821BD3E90C, 0x3FE94ACB8940ED77, 0x3FE835ECFF4B0F24,
+            ]),
+            (i64::MAX, [
+                0x3FE87996B3ED4649, 0x3FE56B7139B79093, 0x3FD66D3CA7004078, 0x3FE2DB40C437B127,
+            ]),
+        ];
+        for (seed, expected) in fixtures {
+            let mut rng = Xoroshiro128PlusPlus::new(seed);
+            for (index, bits) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    rng.next_double().to_bits(),
+                    bits,
+                    "Native nextDouble mismatch for seed {seed}, sample {index}",
+                );
+            }
         }
     }
 
