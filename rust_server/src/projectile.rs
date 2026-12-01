@@ -80,6 +80,9 @@ pub struct Arrow {
     /// One-count selected arrow stack restored by successful ground pickup.
     pub pickup_stack: Option<crate::inventory::Stack>,
     pub in_ground: bool,
+    /// Native `AbstractArrow.shakeTime`: ground pickup stays blocked until
+    /// seven ticks after landing have elapsed.
+    pub shake_time: u8,
     pub in_ground_time: u32,
     /// 上一 tick 已广播给客户端的坐标（`ServerEntity` 的 lastSentPos）。
     pub last_sent: (f64, f64, f64),
@@ -432,6 +435,7 @@ impl BlockWorld {
                 kind,
                 pickup_stack,
                 in_ground: false,
+                shake_time: 0,
                 in_ground_time: 0,
                 last_sent: origin,
                 spawn_tick_pending: true,
@@ -463,7 +467,9 @@ impl BlockWorld {
     /// stack before the arrow is removed. Inventory dirty/state sync runs through
     /// the existing connection tick path.
     fn pickup_ground_arrow(&mut self, arrow: &Arrow) -> bool {
-        if !arrow.in_ground {
+        // `AbstractArrow.playerTouch` rejects grounded arrows throughout the
+        // post-hit shake interval, even though the world tick still advances it.
+        if !arrow.in_ground || arrow.shake_time > 0 {
             return false;
         }
         let touching = |key: &u64, pos: &(f64, f64, f64)| {
@@ -593,6 +599,10 @@ impl BlockWorld {
             }
             let mut removed = false;
             if a.in_ground {
+                // Native AbstractArrow.tick decrements shakeTime before the
+                // grounded branch; playerTouch is eligible on the tick it
+                // reaches zero.
+                a.shake_time = a.shake_time.saturating_sub(1);
                 // `tickDespawn`：插地后只累计计时，不再移动。
                 a.in_ground_time += 1;
                 if self.pickup_ground_arrow(&a) {
@@ -813,6 +823,7 @@ fn land(a: &mut Arrow) {
     a.vy = 0.0;
     a.vz = 0.0;
     a.in_ground = true;
+    a.shake_time = 7;
     a.in_ground_time = 0;
 }
 
@@ -1426,11 +1437,52 @@ mod tests {
         w.tick_projectiles(); // 飞行 → 撞墙
         let a = w.projectiles.get(&id).expect("arrow still there");
         assert!(a.in_ground, "撞墙后插地");
+        assert_eq!(a.shake_time, 7, "Native onHitBlock starts the pickup shake");
         assert_eq!((a.vx, a.vy, a.vz), (0.0, 0.0, 0.0));
         assert!(a.x < 3.0, "回到方块表面前: {}", a.x);
         // 插地后不再移动。
         let out = w.tick_projectiles();
         assert!(out.moves.is_empty());
+    }
+
+    #[test]
+    fn grounded_arrow_pickup_waits_six_ticks_and_succeeds_on_seventh() {
+        let mut w = air_world();
+        w.set_block((3, 100, 0), 1);
+        let id = w.shoot_arrow(None, (0.0, 100.5, 0.0), (3.0, 0.0, 0.0));
+        w.tick_projectiles(); // spawn only
+        w.tick_projectiles(); // actual block hit; shake remains 7 this tick
+        let landed_at = w.arrow_pos(id).expect("arrow landed");
+        spawn_test_player(&mut w, 44, landed_at);
+        // A freshly joined inventory starts dirty so the initial full sync can
+        // be sent. Clear that setup state and compare the complete modeled
+        // inventory state across every blocked shake tick.
+        w.inventories.get_mut(&44).unwrap().dirty = false;
+        let slots_before: Vec<_> = (0..crate::inventory::SLOT_COUNT)
+            .map(|slot| w.inventories[&44].slot(slot))
+            .collect();
+        let state_id_before = w.inventories[&44].state_id();
+        let pickups_before = w.inventories[&44].pickups;
+        let total_before = w.inventories[&44].total_items();
+        assert_eq!(w.projectiles[&id].shake_time, 7);
+
+        for expected in (1..=6).rev() {
+            let out = w.tick_projectiles();
+            assert!(!out.removed.contains(&id), "shake {expected} still blocks pickup");
+            assert_eq!(w.projectiles[&id].shake_time, expected);
+            let inventory = &w.inventories[&44];
+            assert_eq!((0..crate::inventory::SLOT_COUNT).map(|slot| inventory.slot(slot)).collect::<Vec<_>>(), slots_before);
+            assert_eq!(inventory.state_id(), state_id_before);
+            assert_eq!(inventory.pickups, pickups_before);
+            assert_eq!(inventory.total_items(), total_before);
+            assert!(!inventory.dirty, "no inventory sync is requested before shake clears");
+        }
+
+        let out = w.tick_projectiles();
+        assert_eq!(w.projectiles.get(&id).map(|arrow| arrow.shake_time), None,
+            "the seventh post-landing tick permits pickup and removes the arrow");
+        assert!(out.removed.contains(&id));
+        assert!(w.inventories[&44].dirty);
     }
 
     #[test]
