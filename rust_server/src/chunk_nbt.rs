@@ -366,6 +366,34 @@ pub fn full_chunk_to_nbt_with_native_tick_lists(
     fluid_ticks: Option<&[Tag]>,
     post_processing: &[(i32, i32, i32)],
 ) -> Compound {
+    full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+        x, z, status, last_update, inhabited_time, sections, heightmaps,
+        block_ticks, fluid_ticks, post_processing,
+        crate::worldgen::MIN_Y, crate::worldgen::SECTION_COUNT,
+    ).expect("PostProcessing marker outside Overworld chunk bounds")
+}
+
+/// Profile-aware writer. `min_y` and `section_count` describe the dimension's
+/// actual section range (for example Nether 0..256 is 16 sections).
+pub fn full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+    x: i32,
+    z: i32,
+    status: &str,
+    last_update: i64,
+    inhabited_time: i64,
+    sections: &[(i8, Compound)],
+    heightmaps: &[(String, Vec<i64>)],
+    block_ticks: Option<&[Tag]>,
+    fluid_ticks: Option<&[Tag]>,
+    post_processing: &[(i32, i32, i32)],
+    min_y: i32,
+    section_count: usize,
+) -> Result<Compound, String> {
+    if section_count == 0 || min_y.rem_euclid(16) != 0 {
+        return Err("invalid chunk vertical bounds".into());
+    }
+    let max_y = min_y.checked_add((section_count as i32).checked_mul(16).ok_or("chunk height overflow")?)
+        .ok_or("chunk height overflow")?;
     let mut c = Compound::new();
     c.put_string("Status", &status);
     c.put_int("xPos", x);
@@ -385,26 +413,24 @@ pub fn full_chunk_to_nbt_with_native_tick_lists(
     c.put("sections", Tag::List(secs));
     if let Some(ticks) = block_ticks { c.put("block_ticks", Tag::List(ticks.to_vec())); }
     if let Some(ticks) = fluid_ticks { c.put("fluid_ticks", Tag::List(ticks.to_vec())); }
-    let section_count=crate::worldgen::SECTION_COUNT;
     let mut pending:Vec<Vec<Tag>>=vec![Vec::new();section_count];
     for &(bx,by,bz) in post_processing {
-        assert!(
-            (crate::worldgen::MIN_Y..crate::worldgen::MAX_Y).contains(&by),
-            "PostProcessing marker Y={by} is outside the chunk build height"
-        );
-        let section=((by-crate::worldgen::MIN_Y)>>4) as usize;
+        if !(min_y..max_y).contains(&by) {
+            return Err(format!("PostProcessing marker Y={by} is outside chunk bounds {min_y}..{max_y}"));
+        }
+        let section=((by-min_y)>>4) as usize;
         let packed=((bx&15) as u16)|((((by&15) as u16)<<4))|((((bz&15) as u16)<<8));
         pending[section].push(Tag::Short(packed as i16));
     }
-    let post_processing=if post_processing.is_empty(){Vec::new()}else{
-        pending.into_iter().map(Tag::List).collect()
-    };
+    // Native SerializableChunkData writes one list per section even when all
+    // buckets are empty. The reader remains tolerant of shortened inputs.
+    let post_processing=pending.into_iter().map(Tag::List).collect();
     c.put("PostProcessing", Tag::List(post_processing));
     c.put("Entities", Tag::List(Vec::new()));
     c.put("block_entities", Tag::List(Vec::new()));
     c.put("structures", Tag::Compound(Compound::new()));
     c.put_int(DATA_VERSION_TAG, DATA_VERSION_26_3);
-    c
+    Ok(c)
 }
 
 /// Full chunk read (parse() inverse).
@@ -435,6 +461,17 @@ fn optional_tick_list(c: &Compound, name: &str) -> Result<Option<Vec<Tag>>, Stri
 }
 
 pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
+    full_chunk_from_nbt_with_bounds(c, crate::worldgen::MIN_Y, crate::worldgen::SECTION_COUNT)
+}
+
+/// Profile-aware chunk reader. The legacy reader above remains the Overworld
+/// default for callers that do not have dimension context.
+pub fn full_chunk_from_nbt_with_bounds(c: &Compound, min_y: i32, section_count: usize) -> Result<ChunkNbt, String> {
+    if section_count == 0 || min_y.rem_euclid(16) != 0 {
+        return Err("invalid chunk vertical bounds".into());
+    }
+    let max_y = min_y.checked_add((section_count as i32).checked_mul(16).ok_or("chunk height overflow")?)
+        .ok_or("chunk height overflow")?;
     let status = match c.get("Status") {
         Some(Tag::String(s)) if !s.is_empty() => s.clone(),
         _ => return Err("missing Status".to_string()),
@@ -459,12 +496,12 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
         }
     }
     let mut sections = Vec::new();
-    if let Some(Tag::List(secs)) = c.get("sections") {
+    if let Some(raw_sections) = c.get("sections") {
+        let Tag::List(secs) = raw_sections else { return Err("sections is not a list".into()); };
         for t in secs {
-            if let Tag::Compound(sc) = t {
-                // Vanilla 26.3 uses per-container strategies (blocks ≥4 bits).
-                sections.push(section_from_nbt_typed(sc)?);
-            }
+            let Tag::Compound(sc) = t else { return Err("section entry is not a compound".into()); };
+            // Vanilla 26.3 uses per-container strategies (blocks ≥4 bits).
+            sections.push(section_from_nbt_typed(sc)?);
         }
     }
     let block_ticks = optional_tick_list(c, "block_ticks")?;
@@ -472,15 +509,19 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
     let mut post_processing=Vec::new();
     if let Some(raw)=c.get("PostProcessing") {
         let Tag::List(outer)=raw else { return Err("PostProcessing is not a list".into()); };
+        if outer.len() > section_count {
+            return Err(format!("PostProcessing has {} section buckets; maximum is {section_count}", outer.len()));
+        }
         for (section, entries) in outer.iter().enumerate() {
-            if section>=crate::worldgen::SECTION_COUNT { return Err("PostProcessing exceeds chunk section count".into()); }
+            if section>=section_count { return Err("PostProcessing exceeds chunk section count".into()); }
             let Tag::List(entries)=entries else { return Err("PostProcessing section is not a list".into()); };
-            let section_y=(crate::worldgen::MIN_Y>>4) as i32+section as i32;
+            let section_y=(min_y>>4) as i32+section as i32;
             for entry in entries {
                 let Tag::Short(raw)=entry else { return Err("PostProcessing entry is not a short".into()); };
                 let packed=*raw as u16;
                 let bx=get_i32("xPos")*16+(packed&15) as i32;
                 let by=section_y*16+((packed>>4)&15) as i32;
+                if !(min_y..max_y).contains(&by) { return Err(format!("PostProcessing marker Y={by} outside chunk bounds")); }
                 let bz=get_i32("zPos")*16+((packed>>8)&15) as i32;
                 post_processing.push((bx,by,bz));
             }
@@ -560,6 +601,89 @@ mod tests {
         // appearing first in the source slice.
         assert_eq!(parsed.post_processing, [positions[1],positions[2],positions[0]]);
         assert_eq!(nbt.get_list("PostProcessing").unwrap().len(),crate::worldgen::SECTION_COUNT);
+    }
+
+    #[test]
+    fn nether_post_processing_uses_native_section_buckets_and_survives_cold_nbt_roundtrip() {
+        let positions = [(1, 0, 2), (4, 192, 5), (15, 255, 14)];
+        let encoded = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+            0, 0, "full", 0, 0, &[], &[], None, None, &positions, 0, 16,
+        ).unwrap();
+        let buckets = encoded.get_list("PostProcessing").unwrap();
+        assert_eq!(buckets.len(), 16);
+        for section in [0usize, 12, 15] {
+            let Tag::List(bucket) = &buckets[section] else { panic!("bucket must be a list") };
+            assert_eq!(bucket.len(), 1);
+        }
+        for section in (0..16).filter(|s| ![0, 12, 15].contains(s)) {
+            let Tag::List(bucket) = &buckets[section] else { panic!("bucket must be a list") };
+            assert!(bucket.is_empty());
+        }
+
+        let cold = chunk_from_bytes(&chunk_bytes(&encoded)).unwrap();
+        let reopened = full_chunk_from_nbt_with_bounds(&cold, 0, 16).unwrap();
+        assert_eq!(reopened.post_processing, positions);
+    }
+
+    #[test]
+    fn post_processing_accepts_short_native_lists_with_overworld_and_nether_section_bases() {
+        let overworld_marker = (2, crate::worldgen::MIN_Y, 3);
+        let mut overworld = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+            0, 0, "full", 0, 0, &[], &[], None, None, &[overworld_marker],
+            crate::worldgen::MIN_Y, crate::worldgen::SECTION_COUNT,
+        ).unwrap();
+        let Tag::List(overworld_buckets) = overworld.remove("PostProcessing").unwrap() else {
+            panic!("writer must produce a list")
+        };
+        overworld.put("PostProcessing", Tag::List(overworld_buckets.into_iter().take(1).collect()));
+        assert_eq!(full_chunk_from_nbt_with_bounds(
+            &overworld, crate::worldgen::MIN_Y, crate::worldgen::SECTION_COUNT,
+        ).unwrap().post_processing, [overworld_marker]);
+
+        let nether_marker = (7, 192, 9);
+        let mut nether = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+            0, 0, "full", 0, 0, &[], &[], None, None, &[nether_marker], 0, 16,
+        ).unwrap();
+        let Tag::List(nether_buckets) = nether.remove("PostProcessing").unwrap() else {
+            panic!("writer must produce a list")
+        };
+        nether.put("PostProcessing", Tag::List(nether_buckets.into_iter().take(13).collect()));
+        assert_eq!(full_chunk_from_nbt_with_bounds(&nether, 0, 16)
+            .unwrap().post_processing, [nether_marker]);
+    }
+
+    #[test]
+    fn empty_post_processing_writer_keeps_native_per_section_list_shape() {
+        for (min_y, section_count) in [
+            (crate::worldgen::MIN_Y, crate::worldgen::SECTION_COUNT),
+            (0, 16),
+        ] {
+            let nbt = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+                0, 0, "full", 0, 0, &[], &[], None, None, &[], min_y, section_count,
+            ).unwrap();
+            let buckets = nbt.get_list("PostProcessing").unwrap();
+            assert_eq!(buckets.len(), section_count);
+            assert!(buckets.iter().all(|tag| matches!(tag, Tag::List(entries) if entries.is_empty())));
+        }
+    }
+
+    #[test]
+    fn profile_post_processing_rejects_out_of_range_markers_and_overlong_bucket_count() {
+        let invalid = [(0, 256, 0)];
+        let write_error = match full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+            0, 0, "full", 0, 0, &[], &[], None, None, &invalid, 0, 16,
+        ) { Ok(_) => panic!("out-of-range marker accepted"), Err(error) => error };
+        assert!(write_error.contains("outside chunk bounds"));
+
+        let valid = [(0, 0, 0)];
+        let mut encoded = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+            0, 0, "full", 0, 0, &[], &[], None, None, &valid, 0, 16,
+        ).unwrap();
+        encoded.put("PostProcessing", Tag::List((0..17).map(|_| Tag::List(Vec::new())).collect()));
+        let read_error = match full_chunk_from_nbt_with_bounds(&encoded, 0, 16) {
+            Ok(_) => panic!("overlong bucket list accepted"), Err(error) => error,
+        };
+        assert!(read_error.contains("maximum is 16"));
     }
 
     #[test]

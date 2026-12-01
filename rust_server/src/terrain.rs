@@ -61,6 +61,11 @@ impl DimensionProfile {
         cardinal_lighting: "nether", fast_lava: true,
     };
 
+    /// Native `noise_settings/nether.json` fill range. This is deliberately
+    /// shorter than the Nether dimension's 256-block build height.
+    pub const NETHER_NOISE_MIN_Y: i32 = 0;
+    pub const NETHER_NOISE_HEIGHT: i32 = 128;
+
     pub const fn max_y(self) -> i32 {
         self.min_y + self.height
     }
@@ -109,6 +114,12 @@ mod tests {
         assert_eq!(DimensionProfile::OVERWORLD.max_y(), 320);
         assert_eq!(DimensionProfile::OVERWORLD.sections(), 24);
         assert_eq!(DimensionProfile::THE_NETHER.logical_height, 128);
+        assert_eq!(DimensionProfile::THE_NETHER.min_y, 0);
+        assert_eq!(DimensionProfile::THE_NETHER.height, 256);
+        assert_eq!(DimensionProfile::THE_NETHER.max_y(), 256);
+        assert_eq!(DimensionProfile::THE_NETHER.sections(), 16);
+        assert_eq!(DimensionProfile::NETHER_NOISE_MIN_Y, 0);
+        assert_eq!(DimensionProfile::NETHER_NOISE_HEIGHT, 128);
         assert!(!DimensionProfile::THE_NETHER.has_skylight);
         assert!(DimensionProfile::THE_END.has_fixed_time);
         assert!(DimensionProfile::THE_NETHER.fast_lava);

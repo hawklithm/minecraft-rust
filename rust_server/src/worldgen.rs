@@ -430,6 +430,92 @@ pub fn generate_chunk_with_profile(
     generate_chunk_from_densities(chunk_x, chunk_z, seed, profile, &densities, &temperatures, &climate_grid,Some(&mut aquifer))
 }
 
+/// Generate the Native 26.3 Nether noise-fill interval as an isolated chunk
+/// producer. The dimension is 0..256, while its noise settings fill 0..128;
+/// upper sections remain empty. Nether surface/material features and lighting
+/// are deliberately not routed through the Overworld passes here.
+pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    use crate::density_dag::{DensityVolume, NetherDensitySampler};
+
+    let profile = DimensionProfile::THE_NETHER;
+    let sampler = NetherDensitySampler::new(seed as i64).expect("Nether density settings must compile");
+    assert_eq!(sampler.min_y(), DimensionProfile::NETHER_NOISE_MIN_Y);
+    assert_eq!(sampler.height(), DimensionProfile::NETHER_NOISE_HEIGHT);
+    assert_eq!(sampler.sea_level(), profile.sea_level);
+
+    let min_x = chunk_x * 16;
+    let min_z = chunk_z * 16;
+    let noise_volume = DensityVolume::blocks(
+        16, sampler.height(), 16, min_x, sampler.min_y(), min_z,
+    ).expect("valid Nether noise volume");
+    let densities = sampler.sample_volume("final_density", &noise_volume)
+        .expect("Nether final_density volume must evaluate");
+    let default_block = block_id(sampler.default_block().expect("Nether default block is pinned"))
+        .expect("Nether default block must be registered");
+    let default_fluid = block_id(sampler.default_fluid().expect("Nether default fluid is pinned"))
+        .expect("Nether default fluid must be registered");
+
+    let section_count = profile.sections() as usize;
+    let mut sections: Vec<WorldSection> = (0..section_count)
+        .map(|section_y| WorldSection::empty(section_y as i8))
+        .collect();
+    for z in 0..16 {
+        for x in 0..16 {
+            for yi in 0..sampler.height() {
+                let density = densities[noise_volume.index_unchecked(x, yi, z)];
+                let block = if crate::terrain::is_solid_density(density) {
+                    default_block
+                } else if sampler.min_y() + yi < sampler.sea_level() {
+                    default_fluid
+                } else {
+                    AIR
+                };
+                let section = (sampler.min_y() + yi - profile.min_y) as usize / 16;
+                sections[section].set(x as usize, (yi as usize) % 16, z as usize, block);
+            }
+        }
+    }
+
+    // Native Nether preset contains five point climates. Its remaining four
+    // climate roots are constants at zero, so temperature and vegetation are
+    // sufficient to resolve the same seven-parameter distance calculation.
+    let cells_y = profile.height / 4;
+    let climate_volume = DensityVolume::new(4, cells_y, 4, min_x, profile.min_y, min_z, 4, 4, 4)
+        .expect("valid Nether biome volume");
+    let temperatures = sampler.sample_volume("temperature", &climate_volume)
+        .expect("Nether temperature volume must evaluate");
+    let humidities = sampler.sample_volume("vegetation", &climate_volume)
+        .expect("Nether vegetation volume must evaluate");
+    for zq in 0..4usize {
+        for xq in 0..4usize {
+            for yq in 0..cells_y as usize {
+                let climate_index = yq + (xq + zq * 4) * cells_y as usize;
+                let biome = resolve_nether_biome(temperatures[climate_index], humidities[climate_index]);
+                let section_y = yq / 4;
+                let local_yq = yq % 4;
+                let biome_index = WorldSection::biome_index(xq * 4, local_yq * 4, zq * 4);
+                sections[section_y].biomes[biome_index] = crate::biome_registry::id(biome);
+            }
+        }
+    }
+
+    let heightmaps = compute_heightmaps_for_min_y(
+        &sections, profile.min_y, &std::collections::HashMap::new(),
+    );
+    WorldChunk {
+        x: chunk_x,
+        z: chunk_z,
+        seed,
+        sections,
+        heightmaps,
+        block_entities: Vec::new(),
+        generated_fluid_postprocess: Vec::new(),
+        native_last_update: 0,
+        native_block_ticks: Some(Vec::new()),
+        native_fluid_ticks: Some(Vec::new()),
+    }
+}
+
 pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
     let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
         .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
@@ -505,6 +591,32 @@ fn resolve_biomes(vanilla: &VanillaDensity, chunk_x: i32, chunk_z: i32, profile:
         out.push(climate.biome(t, h, c, e, d, w).to_string());
     }
     out
+}
+
+fn resolve_nether_biome(temperature: f32, humidity: f32) -> &'static str {
+    // `MultiNoiseBiomeSourceParameterList$Preset$1` in the pinned 26.3 jar.
+    const POINTS: [(&str, f32, f32, f32); 5] = [
+        ("nether_wastes", 0.0, 0.0, 0.0),
+        ("soul_sand_valley", 0.0, -0.5, 0.0),
+        ("crimson_forest", 0.4, 0.0, 0.0),
+        ("warped_forest", 0.0, 0.5, 0.375),
+        ("basalt_deltas", -0.5, 0.0, 0.175),
+    ];
+    let target_t = crate::climate::quantize(temperature) as i128;
+    let target_h = crate::climate::quantize(humidity) as i128;
+    let mut best_score = i128::MAX;
+    let mut best = POINTS[0].0;
+    for (name, t, h, offset) in POINTS {
+        let dt = target_t - crate::climate::quantize(t) as i128;
+        let dh = target_h - crate::climate::quantize(h) as i128;
+        let offset = crate::climate::quantize(offset) as i128;
+        let score = dt * dt + dh * dh + offset * offset;
+        if score < best_score {
+            best_score = score;
+            best = name;
+        }
+    }
+    best
 }
 
 /// The former bounded L6 terrain source, kept as a regression reference and a
@@ -703,7 +815,8 @@ pub fn send_to_client(h: HeightmapType) -> bool {
 
 /// `Heightmap.primeHeightmaps` (L103-140) + `SimpleBitStorage(9, 256)`.
 pub fn compute_heightmaps(sections: &[WorldSection]) -> Vec<(HeightmapType, Vec<i64>)> {
-    compute_heightmaps_for_min_y(sections, MIN_Y, &std::collections::HashMap::new())
+    let min_y = sections.first().map_or(MIN_Y, |section| section.y as i32 * 16);
+    compute_heightmaps_for_min_y(sections, min_y, &std::collections::HashMap::new())
 }
 
 pub fn compute_heightmaps_for_min_y(
@@ -716,10 +829,11 @@ pub fn compute_heightmaps_for_min_y(
         .map(|_| vec![0i64; chunk_nbt::bit_storage_long_count(9, 256)])
         .collect();
     let values_per_long = 64usize / 9; // 7
+    let height = sections.len() * 16;
 
     for lz in 0..16usize {
         for lx in 0..16usize {
-            let heights = height_values_for_column(min_y, |yi| {
+            let heights = height_values_for_column(min_y, height, |yi| {
                 let id = sections[yi / 16].get(lx, yi % 16, lz);
                 let cell = yi * 256 + lz * 16 + lx;
                 state_overrides.get(&cell).copied().unwrap_or_else(|| crate::block_states::state_of(id))
@@ -740,17 +854,18 @@ pub fn compute_heightmaps_with_state_overrides(
     sections: &[WorldSection],
     state_overrides: &std::collections::HashMap<usize, u32>,
 ) -> Vec<(HeightmapType, Vec<i64>)> {
-    compute_heightmaps_for_min_y(sections, MIN_Y, state_overrides)
+    let min_y = sections.first().map_or(MIN_Y, |section| section.y as i32 * 16);
+    compute_heightmaps_for_min_y(sections, min_y, state_overrides)
 }
 
-fn height_values_for_column<F>(min_y: i32, state_at: F) -> [i32; 6]
+fn height_values_for_column<F>(min_y: i32, height: usize, state_at: F) -> [i32; 6]
 where F: Fn(usize) -> u32 {
     use crate::heightmap_predicates::Predicate as P;
     let predicates = [P::NotAir, P::NotAir, P::OceanFloor, P::OceanFloor,
         P::MotionBlocking, P::MotionBlockingNoLeaves];
     let mut heights = [min_y; 6];
     let mut found = [false; 6];
-    for yi in (0..HEIGHT as usize).rev() {
+    for yi in (0..height).rev() {
         let state = state_at(yi);
         let mut all_found = true;
         for i in 0..predicates.len() {
@@ -804,7 +919,7 @@ impl WorldChunk {
     }
 
     pub fn max_y(&self) -> i32 {
-        self.min_y() + HEIGHT
+        self.min_y() + self.sections.len() as i32 * 16
     }
 
     pub fn block_at(&self, lx: usize, block_y: i32, lz: usize) -> u32 {
@@ -875,8 +990,9 @@ impl WorldChunk {
     pub fn update_heightmap_column_with_state_overrides(
         &mut self, lx: usize, lz: usize, state_overrides: &[Option<u32>],
     ) {
-        assert!(state_overrides.is_empty() || state_overrides.len() == HEIGHT as usize);
-        let heights = height_values_for_column(self.min_y(), |yi| {
+        let height = self.sections.len() * 16;
+        assert!(state_overrides.is_empty() || state_overrides.len() == height);
+        let heights = height_values_for_column(self.min_y(), height, |yi| {
             let block = self.sections[yi / 16].get(lx, yi % 16, lz);
             state_overrides.get(yi).copied().flatten()
                 .unwrap_or_else(|| crate::block_states::state_of(block))
@@ -934,7 +1050,9 @@ impl WorldChunk {
 
     /// SerializableChunkData (26.3 flat compound, E22).
     pub fn to_full_chunk_nbt(&self) -> Compound {
-        let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists(
+        let min_y = self.min_y();
+        let section_count = self.sections.len();
+        let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists_and_bounds(
             self.x,
             self.z,
             "full",
@@ -945,7 +1063,9 @@ impl WorldChunk {
             self.native_block_ticks.as_deref(),
             self.native_fluid_ticks.as_deref(),
             &self.generated_fluid_postprocess,
-        );
+            min_y,
+            section_count,
+        ).expect("WorldChunk post-processing marker outside its section bounds");
         c.put("block_entities",
               crate::feature_placement::block_entities_nbt(&self.block_entities));
         c
@@ -968,16 +1088,19 @@ impl WorldChunk {
         profile: DimensionProfile,
     ) -> Result<WorldChunk, String> {
         use crate::chunk_status::HeightmapType;
-        let nbt = crate::chunk_nbt::full_chunk_from_nbt(c)?;
+        let nbt = crate::chunk_nbt::full_chunk_from_nbt_with_bounds(
+            c, profile.min_y, profile.sections() as usize,
+        )?;
         let min_section_y = profile.min_y / 16;
-        let mut sections: Vec<Option<WorldSection>> = vec![None; SECTION_COUNT];
+        let section_count = profile.sections() as usize;
+        let mut sections: Vec<Option<WorldSection>> = vec![None; section_count];
         for (y, blocks, biomes, block_light, sky_light) in nbt.sections {
             let si = (y as i32) - min_section_y;
-            if si < 0 || si as usize >= SECTION_COUNT {
-                // A section outside this world's height range (e.g. a chunk
-                // written by another data pack) is dropped rather than
-                // panicking, so a foreign region file still loads.
-                continue;
+            if si < 0 || si as usize >= section_count {
+                return Err(format!("chunk section Y={y} outside profile bounds"));
+            }
+            if sections[si as usize].is_some() {
+                return Err(format!("duplicate chunk section Y={y}"));
             }
             let block_ids: Vec<u32> = blocks
                 .entries
@@ -1122,16 +1245,23 @@ impl WorldChunk {
         buf
     }
 
-    /// `ClientboundLightUpdatePacketData`: all 24 sky layers, plus every
+    /// `ClientboundLightUpdatePacketData`: the chunk's sky layers, plus every
     /// non-empty block-light layer solved by `light_engine` (E91 / M4-2).
     /// Layers with no light at all are advertised through `empty_block_y_mask`
     /// instead of shipping 2048 zero bytes — that is exactly what vanilla's
     /// `ClientboundLightUpdatePacketData(pos, lightEngine, skyFilter, blockFilter)`
     /// does (see `LayerLightSectionStorage`).
     pub fn light_data(&self) -> LightUpdateData {
+        self.light_data_with_profile(DimensionProfile::OVERWORLD)
+    }
+
+    /// Build the light update using the dimension's actual sky-light setting.
+    /// Existing callers keep Overworld behavior through `light_data`.
+    pub fn light_data_with_profile(&self, profile: DimensionProfile) -> LightUpdateData {
         // The protocol bitset includes a lower padding layer at bit 0, so
-        // world sections 0..SECTION_COUNT map to wire bits 1..=SECTION_COUNT.
-        let section_mask: u64 = ((1u64 << SECTION_COUNT) - 1) << 1;
+        // Chunk sections map to wire bits 1..=section_count; bit zero is the
+        // lower padding layer required by the protocol.
+        let section_mask: u64 = ((1u64 << self.sections.len()) - 1) << 1;
         let mut block_y_mask = 0u64;
         let mut empty_block_y_mask = 0u64;
         let mut block_updates = Vec::new();
@@ -1144,11 +1274,13 @@ impl WorldChunk {
             }
         }
         LightUpdateData {
-            sky_y_mask: section_mask,
+            sky_y_mask: if profile.has_skylight { section_mask } else { 0 },
             block_y_mask,
             empty_sky_y_mask: 0,
             empty_block_y_mask,
-            sky_updates: self.sections.iter().map(|s| s.sky_light.data.clone()).collect(),
+            sky_updates: if profile.has_skylight {
+                self.sections.iter().map(|s| s.sky_light.data.clone()).collect()
+            } else { Vec::new() },
             block_updates,
         }
     }
@@ -1166,13 +1298,30 @@ impl WorldChunk {
         &self,
         block_entities: &[chunk_packet::ChunkBlockEntityInfo],
     ) -> Vec<u8> {
-        self.level_chunk_payload_internal(None, block_entities)
+        self.level_chunk_payload_internal(None, block_entities, DimensionProfile::OVERWORLD)
+    }
+
+    /// Full payload using the selected dimension profile's light semantics.
+    pub fn level_chunk_payload_with_profile(
+        &self,
+        profile: DimensionProfile,
+    ) -> Vec<u8> {
+        self.level_chunk_payload_internal(None, &[], profile)
+    }
+
+    pub fn level_chunk_payload_with_block_entities_and_profile(
+        &self,
+        block_entities: &[chunk_packet::ChunkBlockEntityInfo],
+        profile: DimensionProfile,
+    ) -> Vec<u8> {
+        self.level_chunk_payload_internal(None, block_entities, profile)
     }
 
     fn level_chunk_payload_internal(
         &self,
         overlay: Option<&dyn Fn(i32, i32, i32) -> Option<u32>>,
         block_entities: &[chunk_packet::ChunkBlockEntityInfo],
+        profile: DimensionProfile,
     ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.x.to_be_bytes());
@@ -1190,7 +1339,7 @@ impl WorldChunk {
             self.z,
             block_entities,
         );
-        chunk_packet::write_light_data(&mut out, &self.light_data());
+        chunk_packet::write_light_data(&mut out, &self.light_data_with_profile(profile));
         out
     }
 
@@ -1212,7 +1361,7 @@ impl WorldChunk {
     where
         F: Fn(i32, i32, i32) -> Option<u32>,
     {
-        self.level_chunk_payload_internal(Some(&overlay), block_entities)
+        self.level_chunk_payload_internal(Some(&overlay), block_entities, DimensionProfile::OVERWORLD)
     }
 }
 
@@ -1340,6 +1489,64 @@ mod tests {
         assert_eq!(changed.height_surface(0, 0), -61);
         changed.set_block_in_section(0, -61, 0, GRASS_BLOCK);
         assert_eq!(changed.height_surface(0, 0), -60);
+    }
+
+    #[test]
+    fn nether_chunk_uses_native_density_blocks_biomes_bounds_and_heightmaps() {
+        use crate::density_dag::NetherDensitySampler;
+
+        assert_eq!(resolve_nether_biome(0.0, 0.0), "nether_wastes");
+        assert_eq!(resolve_nether_biome(0.0, -0.5), "soul_sand_valley");
+        assert_eq!(resolve_nether_biome(0.4, 0.0), "crimson_forest");
+        assert_eq!(resolve_nether_biome(0.0, 0.5), "warped_forest");
+        assert_eq!(resolve_nether_biome(-0.5, 0.0), "basalt_deltas");
+
+        let sampler = NetherDensitySampler::new(42).unwrap();
+        assert_eq!(sampler.default_block(), Some("minecraft:netherrack"));
+        assert_eq!(sampler.default_fluid(), Some("minecraft:lava"));
+        assert_eq!(sampler.sea_level(), 32);
+        assert_eq!(sampler.min_y(), 0);
+        assert_eq!(sampler.height(), 128);
+
+        // Native final_density oracle points from negative-X/Z chunks.
+        let solid_density = sampler.sample_final_density(-137, 63, 281).unwrap();
+        assert_eq!(solid_density.to_bits(), 0x3d10_15ca);
+        let fluid_density = sampler.sample_final_density(-37, 31, -211).unwrap();
+        assert_eq!(fluid_density.to_bits(), 0xbd93_57d6);
+        assert!(solid_density > 0.0 && fluid_density <= 0.0);
+
+        let solid_chunk = generate_nether_chunk(-9, 17, 42);
+        assert_eq!((solid_chunk.min_y(), solid_chunk.max_y()), (0, 256));
+        assert_eq!(solid_chunk.sections.len(), 16);
+        assert_eq!(solid_chunk.sections.first().unwrap().y, 0);
+        assert_eq!(solid_chunk.sections.last().unwrap().y, 15);
+        assert_eq!(solid_chunk.block_at(7, 63, 9), block_id("minecraft:netherrack").unwrap());
+        assert!(solid_chunk.sections[8..].iter().all(|section| section.blocks.iter().all(|&id| id == AIR)));
+
+        let nether_biomes = ["nether_wastes", "soul_sand_valley", "crimson_forest", "warped_forest", "basalt_deltas"];
+        for section in &solid_chunk.sections {
+            for &biome in &section.biomes {
+                assert!(nether_biomes.contains(&crate::biome_registry::name(biome)), "unexpected biome {}", crate::biome_registry::name(biome));
+            }
+        }
+        for (lx, lz) in [(0, 0), (7, 9), (15, 15)] {
+            let scanned = (0..256).rev().find(|&y| solid_chunk.block_at(lx, y, lz) != AIR).map_or(0, |y| y + 1);
+            assert_eq!(solid_chunk.height_surface(lx, lz), scanned, "heightmap column ({lx},{lz})");
+        }
+
+        let fluid_chunk = generate_nether_chunk(-3, -14, 42);
+        assert_eq!(fluid_chunk.block_at(11, 31, 13), LAVA);
+
+        let restored = WorldChunk::from_full_chunk_nbt_with_profile(
+            &solid_chunk.to_full_chunk_nbt(), 42, DimensionProfile::THE_NETHER,
+        ).unwrap();
+        assert_eq!(restored.sections.len(), 16);
+        assert_eq!(restored.max_y(), 256);
+        assert_eq!(restored.sections.iter().map(|section| section.blocks.as_slice()).collect::<Vec<_>>(),
+                   solid_chunk.sections.iter().map(|section| section.blocks.as_slice()).collect::<Vec<_>>());
+        assert_eq!(restored.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>(),
+                   solid_chunk.sections.iter().map(|section| section.biomes.as_slice()).collect::<Vec<_>>());
+        assert_eq!(restored.heightmaps, solid_chunk.heightmaps);
     }
 
     #[test]
@@ -1716,6 +1923,44 @@ mod tests {
         let light = chunk_packet::read_light_data(&payload, &mut off);
         assert_eq!(light.sky_updates.len(), SECTION_COUNT);
         assert_eq!(off, payload.len());
+    }
+
+    #[test]
+    fn nether_profile_payload_omits_sky_light_and_overworld_default_is_unchanged() {
+        let nether = generate_nether_chunk(0, 0, 42);
+        let light = nether.light_data_with_profile(DimensionProfile::THE_NETHER);
+        assert_eq!(light.sky_y_mask, 0);
+        assert!(light.sky_updates.is_empty());
+        assert_eq!(light.empty_sky_y_mask, 0);
+        assert_eq!(light.block_y_mask | light.empty_block_y_mask,
+            ((1u64 << nether.sections.len()) - 1) << 1);
+
+        let payload = nether.level_chunk_payload_with_profile(DimensionProfile::THE_NETHER);
+        let mut off = 8usize;
+        let _ = chunk_packet::read_heightmaps(&payload, &mut off);
+        off += p::read_varint(&payload, &mut off) as usize;
+        let block_entity_count = p::read_varint(&payload, &mut off);
+        for _ in 0..block_entity_count {
+            off += 1 + 2;
+            let _ = p::read_varint(&payload, &mut off);
+            off += 1;
+        }
+        let wire_light = chunk_packet::read_light_data(&payload, &mut off);
+        assert_eq!(wire_light.sky_y_mask, 0);
+        assert!(wire_light.sky_updates.is_empty());
+        assert_eq!(off, payload.len());
+
+        let overworld = chunk();
+        let mut default_light_bytes = Vec::new();
+        chunk_packet::write_light_data(&mut default_light_bytes, &overworld.light_data());
+        let mut profiled_light_bytes = Vec::new();
+        chunk_packet::write_light_data(
+            &mut profiled_light_bytes,
+            &overworld.light_data_with_profile(DimensionProfile::OVERWORLD),
+        );
+        assert_eq!(default_light_bytes, profiled_light_bytes);
+        assert_eq!(overworld.level_chunk_payload(),
+            overworld.level_chunk_payload_with_profile(DimensionProfile::OVERWORLD));
     }
 
     #[test]

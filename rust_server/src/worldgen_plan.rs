@@ -87,6 +87,9 @@ impl WorldgenPlan {
         self.profile.sea_level
     }
 
+    /// Generate only the plan's executable Overworld preset. The Nether has
+    /// its own explicit `worldgen::generate_nether_chunk` entry and is never
+    /// selected implicitly from this Overworld plan.
     pub fn generate_chunk(
         &self,
         chunk_x: i32,
