@@ -150,6 +150,124 @@ fn size_to_sectors(len: usize) -> usize {
     len.div_ceil(SECTOR_BYTES).max(1)
 }
 
+const LZ4_BLOCK_MAGIC: &[u8; 8] = b"LZ4Block";
+const LZ4_BLOCK_SIZE: usize = 1 << 16;
+const LZ4_BLOCK_LEVEL: u8 = 6;
+const LZ4_BLOCK_HASH_SEED: u32 = 0x9747_B28C;
+const LZ4_BLOCK_CHECKSUM_MASK: u32 = 0x1FFF_FFFF;
+
+fn xxhash32_round(acc: u32, input: u32) -> u32 {
+    acc.wrapping_add(input.wrapping_mul(0x85EB_CA77)).rotate_left(13).wrapping_mul(0x9E37_79B1)
+}
+
+fn xxhash32(input: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+
+    let mut offset = 0;
+    let mut hash = if input.len() >= 16 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+        while offset + 16 <= input.len() {
+            v1 = xxhash32_round(v1, u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap()));
+            v2 = xxhash32_round(v2, u32::from_le_bytes(input[offset + 4..offset + 8].try_into().unwrap()));
+            v3 = xxhash32_round(v3, u32::from_le_bytes(input[offset + 8..offset + 12].try_into().unwrap()));
+            v4 = xxhash32_round(v4, u32::from_le_bytes(input[offset + 12..offset + 16].try_into().unwrap()));
+            offset += 16;
+        }
+        v1.rotate_left(1).wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12)).wrapping_add(v4.rotate_left(18))
+    } else {
+        seed.wrapping_add(P5)
+    };
+    hash = hash.wrapping_add(input.len() as u32);
+    while offset + 4 <= input.len() {
+        hash = hash.wrapping_add(u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap()).wrapping_mul(P3));
+        hash = hash.rotate_left(17).wrapping_mul(P4);
+        offset += 4;
+    }
+    while offset < input.len() {
+        hash = hash.wrapping_add((input[offset] as u32).wrapping_mul(P5));
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+        offset += 1;
+    }
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(P3);
+    hash ^ (hash >> 16)
+}
+
+fn lz4_block_stream_compress(raw: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(raw.len() + 32 + raw.len().div_ceil(LZ4_BLOCK_SIZE) * 21);
+    for block in raw.chunks(LZ4_BLOCK_SIZE) {
+        let compressed = lz4_flex::block::compress(block);
+        let (method, payload) = if compressed.len() < block.len() {
+            (0x20, compressed.as_slice())
+        } else {
+            (0x10, block)
+        };
+        output.extend_from_slice(LZ4_BLOCK_MAGIC);
+        output.push(method | LZ4_BLOCK_LEVEL);
+        output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        output.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        // LZ4 Java's Checksum adapter exposes the XXHash32 value with its top 3 bits masked.
+        output.extend_from_slice(&(xxhash32(block, LZ4_BLOCK_HASH_SEED) & LZ4_BLOCK_CHECKSUM_MASK).to_le_bytes());
+        output.extend_from_slice(payload);
+    }
+    output.extend_from_slice(LZ4_BLOCK_MAGIC);
+    output.push(0x10 | LZ4_BLOCK_LEVEL);
+    output.extend_from_slice(&[0; 12]);
+    output
+}
+
+fn lz4_block_stream_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut cursor = 0usize;
+    let mut output = Vec::new();
+    loop {
+        let header_end = cursor.checked_add(21).ok_or("lz4 block header overflow")?;
+        let header = data.get(cursor..header_end).ok_or("truncated lz4 block header")?;
+        if &header[..8] != LZ4_BLOCK_MAGIC {
+            return Err("invalid lz4 block magic".to_string());
+        }
+        let token = header[8];
+        let compressed_len = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
+        let decompressed_len = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+        let checksum = u32::from_le_bytes(header[17..21].try_into().unwrap());
+        cursor = header_end;
+        if compressed_len == 0 && decompressed_len == 0 {
+            if token & 0xF0 != 0x10 || checksum != 0 || cursor != data.len() {
+                return Err("invalid lz4 end mark or trailing bytes".to_string());
+            }
+            return Ok(output);
+        }
+
+        let block_size = 1usize.checked_shl(((token & 0x0F) + 10) as u32)
+            .ok_or("invalid lz4 block size")?;
+        if decompressed_len == 0 || decompressed_len > block_size || compressed_len == 0 {
+            return Err("invalid lz4 block lengths".to_string());
+        }
+        let payload_end = cursor.checked_add(compressed_len).ok_or("lz4 payload length overflow")?;
+        let payload = data.get(cursor..payload_end).ok_or("truncated lz4 block payload")?;
+        let decoded = match token & 0xF0 {
+            0x10 if compressed_len == decompressed_len => payload.to_vec(),
+            0x10 => return Err("raw lz4 block length mismatch".to_string()),
+            0x20 => lz4_flex::block::decompress(payload, decompressed_len).map_err(|e| e.to_string())?,
+            _ => return Err(format!("unknown lz4 block method {:#x}", token & 0xF0)),
+        };
+        if xxhash32(&decoded, LZ4_BLOCK_HASH_SEED) & LZ4_BLOCK_CHECKSUM_MASK != checksum {
+            return Err("lz4 block checksum mismatch".to_string());
+        }
+        output.extend_from_slice(&decoded);
+        cursor = payload_end;
+    }
+}
+
 pub fn external_chunk_path(x: i32, z: i32) -> String {
     format!("c.{x}.{z}{EXTERNAL_FILE_EXTENSION}")
 }
@@ -444,7 +562,7 @@ impl RegionFile {
                 Ok(enc.finish().map_err(|e| e.to_string())?)
             }
             VERSION_NONE => Ok(raw.to_vec()),
-            VERSION_LZ4 => Ok(lz4_flex::block::compress(raw)),
+            VERSION_LZ4 => Ok(lz4_block_stream_compress(raw)),
             _ => Err(format!("unsupported region file version {}", self.version)),
         }
     }
@@ -467,16 +585,7 @@ impl RegionFile {
                 Ok(out)
             }
             VERSION_NONE => Ok(data.to_vec()),
-            // LZ4 block frames carry the source size as a little-endian u32 header
-            VERSION_LZ4 => {
-                if data.len() < 4 {
-                    return Err("lz4 frame too short".to_string());
-                }
-                let src_len = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-                let mut out = lz4_flex::block::decompress(data, src_len).map_err(|e| e.to_string())?;
-                out.truncate(src_len); // frame header is the authoritative source size
-                Ok(out)
-            }
+            VERSION_LZ4 => lz4_block_stream_decompress(data),
             VERSION_CUSTOM => Err(format!("custom compression id {version} (rejected, as in Java)")),
             _ => Err(format!("invalid chunk stream version {version}")),
         }
@@ -777,6 +886,51 @@ mod tests {
             assert_eq!(v, version);
             assert_eq!(data, nbt);
         }
+    }
+
+    #[test]
+    fn native_lz4_block_stream_fixture_decodes_and_rust_raw_stream_matches() {
+        // Generated with 26.3's RegionFileVersion.VERSION_LZ4 and LZ4BlockOutputStream.
+        let payload = b"native-lz4-block-fixture-v1";
+        let native_fixture: &[u8] = &[
+            0x4C, 0x5A, 0x34, 0x42, 0x6C, 0x6F, 0x63, 0x6B, 0x16, 0x1B, 0x00, 0x00, 0x00,
+            0x1B, 0x00, 0x00, 0x00, 0xD5, 0x77, 0xC0, 0x00,
+            b'n', b'a', b't', b'i', b'v', b'e', b'-', b'l', b'z', b'4', b'-', b'b', b'l', b'o', b'c', b'k',
+            b'-', b'f', b'i', b'x', b't', b'u', b'r', b'e', b'-', b'v', b'1',
+            0x4C, 0x5A, 0x34, 0x42, 0x6C, 0x6F, 0x63, 0x6B, 0x16, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(lz4_block_stream_decompress(native_fixture).unwrap(), payload);
+        assert_eq!(lz4_block_stream_compress(payload), native_fixture);
+    }
+
+    #[test]
+    fn native_lz4_compressed_block_fixture_decodes_and_checksum_is_enforced() {
+        // Generated by the same 26.3 Native stream wrapper for 1024 repeated 'A' bytes.
+        let native_fixture: &[u8] = &[
+            0x4C, 0x5A, 0x34, 0x42, 0x6C, 0x6F, 0x63, 0x6B, 0x26, 0x0E, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x00, 0x00, 0xFB, 0x16, 0xF0, 0x09, 0x1F, 0x41, 0x01, 0x00, 0xFF,
+            0xFF, 0xFF, 0xEA, 0x50, 0x41, 0x41, 0x41, 0x41, 0x41,
+            0x4C, 0x5A, 0x34, 0x42, 0x6C, 0x6F, 0x63, 0x6B, 0x16, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let repeated = vec![b'A'; 1024];
+        let native_checksum = u32::from_le_bytes(native_fixture[17..21].try_into().unwrap());
+        assert_eq!(xxhash32(&repeated, LZ4_BLOCK_HASH_SEED), 0x69F0_16FB);
+        assert_eq!(native_checksum, 0x09F0_16FB);
+        assert_eq!(xxhash32(&repeated, LZ4_BLOCK_HASH_SEED) & LZ4_BLOCK_CHECKSUM_MASK, native_checksum);
+        assert_eq!(lz4_block_stream_decompress(native_fixture).unwrap(), repeated);
+
+        let rust_stream = lz4_block_stream_compress(&repeated);
+        assert_eq!(lz4_block_stream_decompress(&rust_stream).unwrap(), repeated);
+        if let Some(path) = std::env::var_os("RE_MINECRAFT_EXPORT_LZ4_NATIVE_INPUT_FIXTURE") {
+            let path = std::path::PathBuf::from(path);
+            std::fs::write(&path, &rust_stream)
+                .unwrap_or_else(|error| panic!("write LZ4 verification stream {}: {error}", path.display()));
+        }
+        let mut corrupted = native_fixture.to_vec();
+        corrupted[17] ^= 1;
+        assert!(lz4_block_stream_decompress(&corrupted).unwrap_err().contains("checksum"));
     }
 
     #[test]
