@@ -1546,6 +1546,80 @@ fn create_staging_temp(target: &Path, read: bool) -> Result<(PathBuf, std::fs::F
     create_staging_temp_with_sequence(target, read, &NEXT_STAGING_TEMP)
 }
 
+fn regular_file_exists(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!("{} exists but is not a regular file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
+    }
+}
+
+fn install_villager_snapshot_with_rename(
+    path: &Path,
+    bytes: &[u8],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let parent = path.parent().ok_or("villager path has no parent")?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+    let backup = path.with_file_name(format!(
+        "{}_old",
+        path.file_name().ok_or("villager path has no filename")?.to_string_lossy(),
+    ));
+    let primary_exists = regular_file_exists(path)?;
+    let backup_exists = regular_file_exists(&backup)?;
+    if !primary_exists && backup_exists {
+        return Err(format!(
+            "{} is missing while backup {} exists; refusing unsafe save",
+            path.display(), backup.display()
+        ));
+    }
+
+    let (new_temp, mut new_file) = create_staging_temp(path, false)?;
+    let mut backup_temp = None;
+    let result = (|| {
+        new_file.write_all(bytes).map_err(|error| format!("write {}: {error}", new_temp.display()))?;
+        new_file.sync_all().map_err(|error| format!("sync {}: {error}", new_temp.display()))?;
+        drop(new_file);
+
+        // Keep the first previous primary as a backup. Existing backups are
+        // retained instead of being overwritten with data that may be unique.
+        if primary_exists && !backup_exists {
+            let (temp, mut backup_file) = create_staging_temp(&backup, false)?;
+            backup_temp = Some(temp.clone());
+            let mut old_primary = std::fs::File::open(path)
+                .map_err(|error| format!("read {} for backup: {error}", path.display()))?;
+            std::io::copy(&mut old_primary, &mut backup_file)
+                .map_err(|error| format!("write {}: {error}", temp.display()))?;
+            backup_file.sync_all().map_err(|error| format!("sync {}: {error}", temp.display()))?;
+            drop(backup_file);
+            // Same-directory rename is the repository's atomic replacement
+            // primitive on Unix and Windows; the destination was verified absent.
+            rename(&temp, &backup).map_err(|error| format!("install {}: {error}", backup.display()))?;
+        }
+        rename(&new_temp, path).map_err(|error| format!("install {}: {error}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new_temp);
+        if let Some(temp) = backup_temp { let _ = std::fs::remove_file(temp); }
+    }
+    result
+}
+
+fn encode_villager_snapshot(villagers: &[StoredVillager]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    if villagers.iter().any(|villager| !villager.health.is_finite() || villager.health <= 0.0) {
+        return Err("refusing to persist a villager without live health; death timers are runtime-only".into());
+    }
+    let root = villager_data_to_nbt(villagers);
+    let raw = crate::nbt::to_bytes(&root, "");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).map_err(|error| format!("encode villagers gzip: {error}"))?;
+    encoder.finish().map_err(|error| format!("finish villagers gzip: {error}"))
+}
+
 /// Install a streamed Anvil region without materializing sparse sector gaps.
 /// The source remains untouched until the completely written temporary file is
 /// synced and renamed into place.
@@ -2074,22 +2148,9 @@ impl WorldStorage {
     /// E135: write `<world>/villagers.dat` (gzipped NBT, same safe-save
     /// pattern as `playerdata`).
     pub fn save_villagers(&mut self, villagers: &[StoredVillager]) -> Result<(), String> {
-        if villagers.iter().any(|villager| !villager.health.is_finite() || villager.health <= 0.0) {
-            return Err("refusing to persist a villager without live health; death timers are runtime-only".into());
-        }
-        let root = villager_data_to_nbt(villagers);
-        let raw = crate::nbt::to_bytes(&root, "");
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut encoder, &raw).map_err(|e| e.to_string())?;
-        let gz = encoder.finish().map_err(|e| e.to_string())?;
+        let gz = encode_villager_snapshot(villagers)?;
         let path = self.root().join("villagers.dat");
-        // shortcut: rename-then-write is not atomic; the checked loader refuses a backup-only state.
-        if path.exists() {
-            let _ = std::fs::rename(&path, self.root().join("villagers.dat_old"));
-        }
-        std::fs::write(&path, gz).map_err(|e| format!("write {}: {e}", path.display()))?;
-        Ok(())
+        install_villager_snapshot_with_rename(&path, &gz, |from, to| std::fs::rename(from, to))
     }
 
     /// E135: read the sidecar written by [`save_villagers`]; a missing or
@@ -3073,6 +3134,75 @@ mod tests {
             valid.put_compound("Offers", recipes);
             valid
         }, "Villagers[0]").is_ok(), "a fully represented recipe is retained");
+    }
+
+    #[test]
+    fn villager_snapshot_install_failure_keeps_primary_backup_and_cold_reopen_retries() {
+        let dir = temp_dir("villager_atomic_failure");
+        let mut storage = WorldStorage::open(&dir);
+        let original = StoredVillager {
+            id: 0,
+            pos: (2.5, 64.0, -1.5),
+            health: 20.0,
+            age: 0,
+            villager_type: "minecraft:plains".into(),
+            profession: "minecraft:librarian".into(),
+            level: 2,
+            xp: 7,
+            offers: None,
+        };
+        storage.save_villagers(std::slice::from_ref(&original)).unwrap();
+        let path = dir.join("villagers.dat");
+        let backup = dir.join("villagers.dat_old");
+        let old_primary = std::fs::read(&path).unwrap();
+        assert!(!backup.exists(), "first primary has no prior snapshot to back up");
+        let mut updated = original.clone();
+        updated.age = 120;
+        let new_bytes = encode_villager_snapshot(std::slice::from_ref(&updated)).unwrap();
+
+        let error = install_villager_snapshot_with_rename(&path, &new_bytes, |from, to| {
+            if to == path.as_path() {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected primary install failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        }).unwrap_err();
+        assert!(error.contains("injected primary install failure"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), old_primary, "failed commit leaves primary byte-identical");
+        assert_eq!(std::fs::read(&backup).unwrap(), old_primary, "prepared backup preserves the prior primary");
+        drop(storage);
+
+        let reopened = crate::block_interaction::BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ).unwrap();
+        let villager = reopened.mobs.values().find(|m|
+            Some(m.entity_type) == crate::entity_types::ENTITY_TYPES.id_of("villager").map(|id| id as u32)
+        ).expect("old primary remains loadable after failed install");
+        assert_eq!(villager.age, original.age);
+        drop(reopened);
+
+        let mut retry = WorldStorage::open(&dir);
+        retry.save_villagers(std::slice::from_ref(&updated)).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), old_primary, "existing backup is retained on retry");
+        drop(retry);
+        let reopened = crate::block_interaction::BlockWorld::try_with_storage_context(
+            42, &dir, std::sync::Arc::default(),
+        ).unwrap();
+        let villager = reopened.mobs.values().find(|m|
+            Some(m.entity_type) == crate::entity_types::ENTITY_TYPES.id_of("villager").map(|id| id as u32)
+        ).expect("committed primary loads after retry");
+        assert_eq!(villager.age, updated.age);
+        drop(reopened);
+
+        let preserved_backup = std::fs::read(&backup).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut backup_only = WorldStorage::open(&dir);
+        let error = backup_only.save_villagers(std::slice::from_ref(&updated)).unwrap_err();
+        assert!(error.contains("refusing unsafe save"), "{error}");
+        assert!(!path.exists(), "save must not silently reconstruct a missing primary from backup state");
+        assert_eq!(std::fs::read(&backup).unwrap(), preserved_backup);
+        drop(backup_only);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]
