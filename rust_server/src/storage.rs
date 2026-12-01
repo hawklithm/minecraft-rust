@@ -204,6 +204,246 @@ pub fn region_dir(root: &Path) -> PathBuf {
     root.join("region")
 }
 
+/// Dimension keys supported by the Native dimension-region storage seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimensionKey {
+    Overworld,
+    TheNether,
+}
+
+impl DimensionKey {
+    pub fn from_resource_location(value: &str) -> Result<Self, String> {
+        match value {
+            "minecraft:overworld" => Ok(Self::Overworld),
+            "minecraft:the_nether" => Ok(Self::TheNether),
+            _ => Err(format!("unsupported dimension key {value}")),
+        }
+    }
+
+    pub fn as_resource_location(self) -> &'static str {
+        match self {
+            Self::Overworld => "minecraft:overworld",
+            Self::TheNether => "minecraft:the_nether",
+        }
+    }
+
+    fn profile(self) -> crate::terrain::DimensionProfile {
+        match self {
+            Self::Overworld => crate::terrain::DimensionProfile::OVERWORLD,
+            Self::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+        }
+    }
+
+    fn region_root(self, world_root: &Path) -> PathBuf {
+        match self {
+            Self::Overworld => world_root.join("dimensions/minecraft/overworld/region"),
+            Self::TheNether => world_root.join("dimensions/minecraft/the_nether/region"),
+        }
+    }
+}
+
+/// Native dimension-keyed region storage only. This is deliberately distinct
+/// from the project's legacy `WorldStorage`, whose Overworld chunks remain at
+/// `<world_root>/region/`. It has no `LevelData`, playerdata, or root-sidecar
+/// methods, and never migrates between those layouts.
+pub struct NativeDimensionRegionStorage {
+    world_root: PathBuf,
+    dimension: DimensionKey,
+    region_root: PathBuf,
+    seed: u64,
+    profile: crate::terrain::DimensionProfile,
+    regions: BTreeMap<(i32, i32), RegionFile>,
+    dirty: BTreeMap<(i32, i32), ()>,
+    pub chunks_loaded: u64,
+    pub chunks_saved: u64,
+    pub flushes: u64,
+}
+
+impl NativeDimensionRegionStorage {
+    pub fn new(world_root: impl AsRef<Path>, dimension: DimensionKey, seed: u64) -> Self {
+        let world_root = world_root.as_ref().to_path_buf();
+        Self {
+            region_root: dimension.region_root(&world_root),
+            world_root,
+            dimension,
+            seed,
+            profile: dimension.profile(),
+            regions: BTreeMap::new(),
+            dirty: BTreeMap::new(),
+            chunks_loaded: 0,
+            chunks_saved: 0,
+            flushes: 0,
+        }
+    }
+
+    /// Root of shared world data. Chunk regions are under the Native
+    /// `dimensions/<namespace>/<path>/region` subtree, including Overworld.
+    pub fn world_root(&self) -> &Path { &self.world_root }
+    pub fn dimension(&self) -> DimensionKey { self.dimension }
+    pub fn region_root(&self) -> &Path { &self.region_root }
+
+    fn region_path(&self, region: (i32, i32)) -> PathBuf {
+        self.region_root.join(region_file_name(region.0, region.1))
+    }
+
+    fn load_region_checked(&self, region: (i32, i32)) -> Result<RegionFile, String> {
+        load_region_checked_at(&self.region_root, region, self.seed, self.profile)
+    }
+
+    fn region_mut(&mut self, region: (i32, i32)) -> Result<&mut RegionFile, String> {
+        if !self.regions.contains_key(&region) {
+            let file = self.load_region_checked(region)?;
+            self.regions.insert(region, file);
+        }
+        self.regions.get_mut(&region)
+            .ok_or_else(|| format!("dimension region {region:?} was not cached after validation"))
+    }
+
+    pub fn load_chunk_checked_with_source(
+        &mut self, chunk_x: i32, chunk_z: i32,
+    ) -> Result<Option<(WorldChunk, bool)>, String> {
+        let dimension = self.dimension.as_resource_location();
+        let region = region_of(chunk_x, chunk_z);
+        let slot = chunk_slot(chunk_x, chunk_z);
+        let path = self.region_path(region);
+        let file = self.region_mut(region)?;
+        let external = file.has_external_chunk(slot).map_err(|error| {
+            format!("inspect {dimension} chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })?;
+        let Some((_version, raw)) = file.read_chunk_checked(slot).map_err(|error| {
+            format!("read {dimension} chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })? else { return Ok(None) };
+        let compound = chunk_nbt::chunk_from_bytes(&raw)
+            .map_err(|error| format!("decode {dimension} chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
+        let chunk = WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.seed, self.profile)
+            .map_err(|error| format!("decode {dimension} chunk ({chunk_x},{chunk_z}): {error}"))?;
+        self.chunks_loaded += 1;
+        Ok(Some((chunk, external)))
+    }
+
+    pub fn load_chunk_checked(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<WorldChunk>, String> {
+        self.load_chunk_checked_with_source(chunk_x, chunk_z)
+            .map(|loaded| loaded.map(|(chunk, _external)| chunk))
+    }
+
+    pub fn save_chunk(&mut self, chunk: &WorldChunk) -> Result<(), String> {
+        let region = region_of(chunk.x, chunk.z);
+        let slot = chunk_slot(chunk.x, chunk.z);
+        let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
+        self.region_mut(region)?.write_chunk(slot, &raw)?;
+        self.dirty.insert(region, ());
+        self.chunks_saved += 1;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        flush_region_images(&self.region_root, &mut self.regions, &mut self.dirty)?;
+        self.flushes += 1;
+        Ok(())
+    }
+
+    pub fn region_file_exists(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        self.region_path(region_of(chunk_x, chunk_z)).exists()
+    }
+}
+
+fn load_region_checked_at(
+    region_root: &Path,
+    region: (i32, i32),
+    seed: u64,
+    profile: crate::terrain::DimensionProfile,
+) -> Result<RegionFile, String> {
+    let path = region_root.join(region_file_name(region.0, region.1));
+    let mut region_file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegionFile::new(DEFAULT_VERSION));
+        }
+        Err(error) => return Err(format!("open region {}: {error}", path.display())),
+    };
+    let mut rf = RegionFile::from_reader_checked(&mut region_file, DEFAULT_VERSION)
+        .map_err(|error| format!("decode region {}: {error}", path.display()))?;
+    for (index, offset) in rf.offsets.iter().copied().enumerate() {
+        if offset == 0 { continue; }
+        let local_x = (index % 32) as i32;
+        let local_z = (index / 32) as i32;
+        let chunk_x = region.0 * 32 + local_x;
+        let chunk_z = region.1 * 32 + local_z;
+        let pos = ChunkPos2D { x: local_x, z: local_z };
+        let is_external = rf.has_external_chunk(pos).map_err(|error| {
+            format!("inspect chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })?;
+        if is_external {
+            let external_path = region_root.join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+            let external_bytes = std::fs::read(&external_path).map_err(|error| {
+                format!("read external chunk {}: {error}", external_path.display())
+            })?;
+            rf.external.insert((local_x, local_z), external_bytes);
+        }
+        let (_version, raw) = rf.read_chunk_checked(pos).map_err(|error| {
+            let kind = if is_external { "external chunk" } else { "chunk" };
+            format!("read {kind} ({chunk_x},{chunk_z}) in {}: {error}", path.display())
+        })?.ok_or_else(|| {
+            format!("region {} has a non-empty header slot ({local_x},{local_z}) with no chunk record", path.display())
+        })?;
+        let compound = chunk_nbt::chunk_from_bytes(&raw)
+            .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}) in {}: {error:?}", path.display()))?;
+        let nbt_x = match compound.get("xPos") {
+            Some(Tag::Int(value)) => *value,
+            _ => return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer xPos", path.display())),
+        };
+        let nbt_z = match compound.get("zPos") {
+            Some(Tag::Int(value)) => *value,
+            _ => return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer zPos", path.display())),
+        };
+        if (nbt_x, nbt_z) != (chunk_x, chunk_z) {
+            return Err(format!("region {} header slot ({local_x},{local_z}) contains chunk NBT ({nbt_x},{nbt_z}); expected ({chunk_x},{chunk_z}); refusing legacy/misindexed region", path.display()));
+        }
+        WorldChunk::from_full_chunk_nbt_with_profile(&compound, seed, profile)
+            .map_err(|error| format!("validate chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display()))?;
+    }
+    Ok(rf)
+}
+
+fn flush_region_images(
+    region_root: &Path,
+    regions: &mut BTreeMap<(i32, i32), RegionFile>,
+    dirty: &mut BTreeMap<(i32, i32), ()>,
+) -> Result<(), String> {
+    let pending: Vec<(i32, i32)> = dirty.keys().copied().collect();
+    for region in pending {
+        let path = region_root.join(region_file_name(region.0, region.1));
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
+        let file = regions.get(&region).ok_or_else(|| format!("dirty region {region:?} is not loaded"))?;
+        let external_changes: Vec<(i32, i32)> = file.external_changes().collect();
+        for &(local_x, local_z) in &external_changes {
+            if let Some(payload) = file.external.get(&(local_x, local_z)) {
+                let chunk_x = region.0 * 32 + local_x;
+                let chunk_z = region.1 * 32 + local_z;
+                let sidecar = region_root.join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+                install_external_sidecar(&sidecar, payload)?;
+            }
+        }
+        install_region_file(&path, file)?;
+        for (local_x, local_z) in &external_changes {
+            if file.external.contains_key(&(*local_x, *local_z)) { continue; }
+            let chunk_x = region.0 * 32 + *local_x;
+            let chunk_z = region.1 * 32 + *local_z;
+            let sidecar = region_root.join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("remove obsolete external chunk {}: {error}", sidecar.display())),
+            }
+        }
+        regions.get_mut(&region)
+            .ok_or_else(|| format!("dirty region {region:?} disappeared after install"))?
+            .clear_external_changes();
+    }
+    dirty.clear();
+    Ok(())
+}
+
 pub fn region_file_name(region_x: i32, region_z: i32) -> String {
     format!("r.{region_x}.{region_z}.mca")
 }
@@ -1135,17 +1375,40 @@ fn install_component_file(path:&Path,bytes:&[u8],backup:Option<&Path>)->Result<(
     result
 }
 
+const MAX_STAGING_TEMP_ATTEMPTS: usize = 16;
+static NEXT_STAGING_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn create_staging_temp_with_sequence(
+    target: &Path,
+    read: bool,
+    sequence: &std::sync::atomic::AtomicU64,
+) -> Result<(PathBuf, std::fs::File), String> {
+    let file_name = target.file_name().ok_or("staging target has no filename")?.to_string_lossy();
+    for _ in 0..MAX_STAGING_TEMP_ATTEMPTS {
+        let n = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = target.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), n));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        if read { options.read(true); }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create {}: {error}", temp.display())),
+        }
+    }
+    Err(format!("could not reserve a unique staging file beside {} after {MAX_STAGING_TEMP_ATTEMPTS} attempts", target.display()))
+}
+
+fn create_staging_temp(target: &Path, read: bool) -> Result<(PathBuf, std::fs::File), String> {
+    create_staging_temp_with_sequence(target, read, &NEXT_STAGING_TEMP)
+}
+
 /// Install a streamed Anvil region without materializing sparse sector gaps.
 /// The source remains untouched until the completely written temporary file is
 /// synced and renamed into place.
 fn install_region_file(path: &Path, region: &RegionFile) -> Result<(), String> {
     use std::io::Write;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = path.file_name().ok_or("region file has no filename")?.to_string_lossy();
-    let temp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
-        .open(&temp).map_err(|e| format!("create {}: {e}", temp.display()))?;
+    let (temp, mut file) = create_staging_temp(path, true)?;
     let result = (|| {
         if region.required_file_len() > 4 * 1024 * 1024 {
             ensure_sparse_region_file(&file).map_err(|e| format!("enable sparse region staging {}: {e}", temp.display()))?;
@@ -1163,12 +1426,7 @@ fn install_region_file(path: &Path, region: &RegionFile) -> Result<(), String> {
 /// Install one `.mcc` sidecar via a synced same-directory staging file.
 fn install_external_sidecar(path: &Path, payload: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = path.file_name().ok_or("external chunk file has no filename")?.to_string_lossy();
-    let temp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
-        .open(&temp).map_err(|e| format!("create {}: {e}", temp.display()))?;
+    let (temp, mut file) = create_staging_temp(path, false)?;
     let result = (|| {
         file.write_all(payload).map_err(|e| format!("write {}: {e}", temp.display()))?;
         file.sync_all().map_err(|e| format!("sync {}: {e}", temp.display()))?;
@@ -1708,55 +1966,7 @@ impl WorldStorage {
     /// empty one. A legacy 16x16-folded header or a damaged record therefore
     /// cannot be mistaken for a cold chunk and regenerated over.
     fn load_region_checked(&self, region: (i32, i32)) -> Result<RegionFile, String> {
-        let path = self.region_path(region);
-        let mut region_file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(RegionFile::new(DEFAULT_VERSION));
-            }
-            Err(error) => return Err(format!("open region {}: {error}", path.display())),
-        };
-        let mut rf = RegionFile::from_reader_checked(&mut region_file, DEFAULT_VERSION)
-            .map_err(|error| format!("decode region {}: {error}", path.display()))?;
-        for (index, offset) in rf.offsets.iter().copied().enumerate() {
-            if offset == 0 { continue; }
-            let local_x = (index % 32) as i32;
-            let local_z = (index / 32) as i32;
-            let chunk_x = region.0 * 32 + local_x;
-            let chunk_z = region.1 * 32 + local_z;
-            let pos = ChunkPos2D { x: local_x, z: local_z };
-            let is_external = rf.has_external_chunk(pos).map_err(|error| {
-                format!("inspect chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
-            })?;
-            if is_external {
-                let external_path = region_dir(&self.root)
-                    .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
-                let external_bytes = std::fs::read(&external_path).map_err(|error| {
-                    format!("read external chunk {}: {error}", external_path.display())
-                })?;
-                // RegionFile keys its in-memory sidecars by in-region slot;
-                // the on-disk filename uses absolute chunk coordinates.
-                rf.external.insert((local_x, local_z), external_bytes);
-            }
-            let (_version, raw) = rf.read_chunk_checked(pos).map_err(|error| {
-                let kind = if is_external { "external chunk" } else { "chunk" };
-                format!("read {kind} ({chunk_x},{chunk_z}) in {}: {error}", path.display())
-            })?.ok_or_else(|| format!("region {} has a non-empty header slot ({local_x},{local_z}) with no chunk record", path.display()))?;
-            let compound = chunk_nbt::chunk_from_bytes(&raw)
-                .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}) in {}: {error:?}", path.display()))?;
-            let nbt_x = match compound.get("xPos") { Some(Tag::Int(value)) => *value, _ => {
-                return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer xPos", path.display()));
-            }};
-            let nbt_z = match compound.get("zPos") { Some(Tag::Int(value)) => *value, _ => {
-                return Err(format!("chunk ({chunk_x},{chunk_z}) in {} has no integer zPos", path.display()));
-            }};
-            if (nbt_x, nbt_z) != (chunk_x, chunk_z) {
-                return Err(format!("region {} header slot ({local_x},{local_z}) contains chunk NBT ({nbt_x},{nbt_z}); expected ({chunk_x},{chunk_z}); refusing legacy/misindexed region", path.display()));
-            }
-            WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.level.seed as u64, self.dimension_profile)
-                .map_err(|error| format!("validate chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display()))?;
-        }
-        Ok(rf)
+        load_region_checked_at(&region_dir(&self.root), region, self.level.seed as u64, self.dimension_profile)
     }
 
     fn region_mut(&mut self, region: (i32, i32)) -> Result<&mut RegionFile, String> {
@@ -1819,47 +2029,7 @@ impl WorldStorage {
 
     /// Write every dirty region image to disk.
     pub fn flush(&mut self) -> Result<(), String> {
-        let regions: Vec<(i32, i32)> = self.dirty.keys().copied().collect();
-        for region in regions {
-            let path = self.region_path(region);
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            let region_file = self.regions.get(&region)
-                .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?;
-
-            let external_changes: Vec<(i32, i32)> = region_file.external_changes().collect();
-            for &(local_x, local_z) in &external_changes {
-                if let Some(payload) = region_file.external.get(&(local_x, local_z)) {
-                    let chunk_x = region.0 * 32 + local_x;
-                    let chunk_z = region.1 * 32 + local_z;
-                    let sidecar = region_dir(&self.root)
-                        .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
-                    install_external_sidecar(&sidecar, payload)?;
-                }
-            }
-
-            install_region_file(&path, region_file)?;
-
-            // Deletions follow the region commit so interruption can leave only an orphan sidecar.
-            for (local_x, local_z) in &external_changes {
-                if region_file.external.contains_key(&(*local_x, *local_z)) { continue; }
-                let chunk_x = region.0 * 32 + *local_x;
-                let chunk_z = region.1 * 32 + *local_z;
-                let sidecar = region_dir(&self.root)
-                    .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
-                match std::fs::remove_file(&sidecar) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(format!("remove obsolete external chunk {}: {error}", sidecar.display())),
-                }
-            }
-
-            self.regions.get_mut(&region)
-                .ok_or_else(|| format!("dirty region {region:?} disappeared after install"))?
-                .clear_external_changes();
-        }
-        self.dirty.clear();
+        flush_region_images(&region_dir(&self.root), &mut self.regions, &mut self.dirty)?;
         self.flushes += 1;
         Ok(())
     }
@@ -2081,7 +2251,7 @@ impl WorldStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worldgen::{generate_chunk, AIR, HEIGHT, MIN_Y};
+    use crate::worldgen::{generate_chunk, WorldSection, AIR, HEIGHT, MIN_Y};
 
     fn bytes_from_hex(hex: &str) -> Vec<u8> {
         assert_eq!(hex.len() % 2, 0);
@@ -2117,6 +2287,114 @@ mod tests {
         external_payload(&chunk)
     }
 
+    fn nether_marker_chunk(x: i32, z: i32, seed: u64, marker: u32) -> WorldChunk {
+        let mut sections: Vec<WorldSection> = (0..16)
+            .map(|section_y| WorldSection::empty(section_y as i8))
+            .collect();
+        sections[6].set(1, 4, 2, marker); // world y=100
+        let heightmaps = crate::worldgen::compute_heightmaps_for_min_y(
+            &sections, 0, &std::collections::HashMap::new(),
+        );
+        WorldChunk {
+            x, z, seed, sections, heightmaps,
+            block_entities: Vec::new(),
+            generated_fluid_postprocess: Vec::new(),
+            native_last_update: 0,
+            native_block_ticks: Some(Vec::new()),
+            native_fluid_ticks: Some(Vec::new()),
+        }
+    }
+
+    fn assert_dimension_markers(root: &Path) {
+        assert_eq!(DimensionKey::from_resource_location("minecraft:overworld"), Ok(DimensionKey::Overworld));
+        assert_eq!(DimensionKey::from_resource_location("minecraft:the_nether"), Ok(DimensionKey::TheNether));
+        assert!(DimensionKey::from_resource_location("minecraft:the_end").is_err());
+
+        let mut overworld = NativeDimensionRegionStorage::new(root, DimensionKey::Overworld, 42);
+        let mut nether = NativeDimensionRegionStorage::new(root, DimensionKey::TheNether, 42);
+        let (overworld_chunk, _) = overworld.load_chunk_checked_with_source(0, 0)
+            .expect("load Overworld region").expect("Overworld chunk exists");
+        let (nether_chunk, _) = nether.load_chunk_checked_with_source(0, 0)
+            .expect("load Nether region").expect("Nether chunk exists");
+        assert_eq!(overworld_chunk.sections[10].get(1, 4, 2), crate::worldgen::DEEPSLATE);
+        assert_eq!(nether_chunk.sections[6].get(1, 4, 2), crate::worldgen::SAND);
+        let mut legacy = WorldStorage::open(root);
+        let legacy_chunk = legacy.load_chunk_checked(0, 0).unwrap().expect("legacy project chunk exists");
+        assert_eq!(legacy_chunk.sections[10].get(1, 4, 2), crate::worldgen::GRASS_BLOCK);
+        assert!(root.join("region/r.0.0.mca").is_file());
+        assert!(root.join("dimensions/minecraft/overworld/region/r.0.0.mca").is_file());
+        assert!(root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").is_file());
+        assert_eq!(overworld.region_root(), root.join("dimensions/minecraft/overworld/region"));
+        assert_eq!(nether.region_root(), root.join("dimensions/minecraft/the_nether/region"));
+        assert!(!root.join("region/nether/r.0.0.mca").exists());
+    }
+
+    #[test]
+    fn dimension_regions_are_isolated_and_cold_reopen_in_child_process() {
+        const CHILD_ROOT_ENV: &str = "RE_MINECRAFT_DIMENSION_REGION_CHILD_ROOT_20261202";
+        if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+            let root = PathBuf::from(root);
+            let canonical_root = std::fs::canonicalize(&root).expect("child world root must exist");
+            let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert_ne!(canonical_root, canonical_temp);
+            assert!(canonical_root.starts_with(&canonical_temp));
+            assert!(root.file_name().and_then(|name| name.to_str())
+                .map_or(false, |name| name.starts_with("re_minecraft_e65_dimension_regions_")));
+
+            assert_dimension_markers(&canonical_root);
+            let mut world = WorldStorage::open(&canonical_root);
+            assert_eq!(world.level_path(), canonical_root.join("level.dat"));
+            assert!(world.region_file_exists(0, 0), "legacy WorldStorage remains rooted at region/");
+            drop(world);
+            return;
+        }
+
+        let dir = temp_dir("dimension_regions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        let mut world = WorldStorage::open(&canonical_dir);
+        world.save_player("DimTester", &StoredPlayer::default()).unwrap();
+        let mut legacy_chunk = generate_chunk(0, 0, 42);
+        legacy_chunk.sections[10].set(1, 4, 2, crate::worldgen::GRASS_BLOCK);
+        world.save_chunk(&legacy_chunk).unwrap();
+        world.flush().unwrap();
+        let level_path = world.level_path();
+        let player_path = canonical_dir.join("playerdata/DimTester.dat");
+        let level_before = std::fs::read(&level_path).unwrap();
+        let player_before = std::fs::read(&player_path).unwrap();
+        let legacy_region_path = canonical_dir.join("region/r.0.0.mca");
+        let legacy_region_before = std::fs::read(&legacy_region_path).unwrap();
+
+        let mut overworld_chunk = generate_chunk(0, 0, 42);
+        overworld_chunk.sections[10].set(1, 4, 2, crate::worldgen::DEEPSLATE);
+        let mut overworld = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::Overworld, 42);
+        overworld.save_chunk(&overworld_chunk).unwrap();
+        overworld.flush().unwrap();
+        let mut nether = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::TheNether, 42);
+        nether.save_chunk(&nether_marker_chunk(0, 0, 42, crate::worldgen::SAND)).unwrap();
+        nether.flush().unwrap();
+        drop((overworld, nether, world));
+
+        assert_dimension_markers(&canonical_dir);
+        assert_eq!(std::fs::read(&level_path).unwrap(), level_before, "dimension writes must not rewrite root level.dat");
+        assert_eq!(std::fs::read(&player_path).unwrap(), player_before, "dimension writes must not rewrite root playerdata");
+        assert_eq!(std::fs::read(&legacy_region_path).unwrap(), legacy_region_before,
+            "Native dimension stores must not migrate or rewrite legacy root region data");
+        assert!(!canonical_dir.join("dimensions/minecraft/the_nether/level.dat").exists());
+        assert!(!canonical_dir.join("dimensions/minecraft/the_nether/playerdata/DimTester.dat").exists());
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("dimension_regions_are_isolated_and_cold_reopen_in_child_process")
+            .arg("--nocapture")
+            .env(CHILD_ROOT_ENV, &canonical_dir)
+            .output()
+            .expect("launch isolated dimension reopen process");
+        assert!(output.status.success(),
+            "independent dimension cold reopen failed; preserved test world at {}\nstdout:\n{}\nstderr:\n{}",
+            canonical_dir.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        remove_test_dir_safely(&canonical_dir);
+    }
+
     fn external_payload(chunk: &WorldChunk) -> Vec<u8> {
         let mut nbt = chunk.to_full_chunk_nbt();
         // Deterministic high-entropy padding forces the compressed record past
@@ -2134,6 +2412,27 @@ mod tests {
 
     fn external_sized_world_chunk(x: i32, z: i32, seed: u32) -> WorldChunk {
         let mut chunk = generate_chunk(x, z, 42);
+        let mut state = seed;
+        let padding = (0..1_100_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8 as i8
+            })
+            .collect();
+        let mut data = Compound::new();
+        data.put_byte_array("external_test_padding", padding);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: x * 16 + 1,
+            y: 64,
+            z: z * 16 + 1,
+            id: "minecraft:chest".into(),
+            data,
+        });
+        chunk
+    }
+
+    fn external_sized_nether_chunk(x: i32, z: i32, seed: u32) -> WorldChunk {
+        let mut chunk = nether_marker_chunk(x, z, 42, crate::worldgen::SAND);
         let mut state = seed;
         let padding = (0..1_100_000)
             .map(|_| {
@@ -2799,6 +3098,125 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr));
         remove_test_dir_safely(&canonical_dir);
+    }
+
+    #[test]
+    fn native_nether_external_chunk_cold_reopens_and_bad_sidecar_fails_closed() {
+        const CHILD_ROOT_ENV: &str = "RE_MINECRAFT_NATIVE_NETHER_MCC_CHILD_ROOT_20261202";
+        if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+            let root = PathBuf::from(root);
+            let canonical_root = std::fs::canonicalize(&root).expect("child world root must exist");
+            let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert_ne!(canonical_root, canonical_temp);
+            assert!(canonical_root.starts_with(&canonical_temp));
+            assert!(root.file_name().and_then(|name| name.to_str())
+                .map_or(false, |name| name.starts_with("re_minecraft_e65_native_nether_mcc_")));
+
+            let mut nether = NativeDimensionRegionStorage::new(&canonical_root, DimensionKey::TheNether, 42);
+            let (loaded, was_external) = nether.load_chunk_checked_with_source(0, 0)
+                .unwrap().expect("Nether chunk exists after cold process start");
+            assert!(was_external, "load must follow Nether's external chunk stub");
+            assert_eq!(loaded.sections[6].get(1, 4, 2), crate::worldgen::SAND);
+            assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+            let sidecar = nether.region_root().join(crate::anvil::external_chunk_path(0, 0));
+            assert!(std::fs::metadata(sidecar).unwrap().len() > 0);
+
+            let mut overworld = NativeDimensionRegionStorage::new(&canonical_root, DimensionKey::Overworld, 42);
+            let (other_chunk, other_external) = overworld.load_chunk_checked_with_source(0, 0)
+                .unwrap().expect("other dimension chunk exists");
+            assert!(!other_external);
+            assert_eq!(other_chunk.sections[10].get(1, 4, 2), crate::worldgen::DEEPSLATE);
+            return;
+        }
+
+        let dir = temp_dir("native_nether_mcc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(canonical_dir, canonical_temp);
+        assert!(canonical_dir.starts_with(&canonical_temp));
+
+        let mut overworld = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::Overworld, 42);
+        let mut ow_chunk = generate_chunk(0, 0, 42);
+        ow_chunk.sections[10].set(1, 4, 2, crate::worldgen::DEEPSLATE);
+        overworld.save_chunk(&ow_chunk).unwrap();
+        overworld.flush().unwrap();
+        let ow_region_path = canonical_dir.join("dimensions/minecraft/overworld/region/r.0.0.mca");
+        let ow_region_before = std::fs::read(&ow_region_path).unwrap();
+
+        let mut nether = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::TheNether, 42);
+        nether.save_chunk(&external_sized_nether_chunk(0, 0, 0x4E45_5448)).unwrap();
+        nether.flush().unwrap();
+        let nether_region_path = canonical_dir.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let nether_region_before = std::fs::read(&nether_region_path).unwrap();
+        let sidecar = canonical_dir.join("dimensions/minecraft/the_nether/region")
+            .join(crate::anvil::external_chunk_path(0, 0));
+        let sidecar_before = std::fs::read(&sidecar).unwrap();
+        assert!(!sidecar_before.is_empty());
+        drop((overworld, nether));
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("native_nether_external_chunk_cold_reopens_and_bad_sidecar_fails_closed")
+            .arg("--nocapture")
+            .env(CHILD_ROOT_ENV, &canonical_dir)
+            .output()
+            .expect("launch independent Nether external chunk reopen process");
+        assert!(output.status.success(),
+            "Nether .mcc cold reopen failed; preserved test world at {}\nstdout:\n{}\nstderr:\n{}",
+            canonical_dir.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+        // Missing and malformed external payloads must fail before either the
+        // region file or the other dimension's region file can be rewritten.
+        std::fs::remove_file(&sidecar).unwrap();
+        let mut missing = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::TheNether, 42);
+        assert!(missing.load_chunk_checked(0, 0).is_err(), "missing .mcc must fail closed");
+        assert_eq!(std::fs::read(&nether_region_path).unwrap(), nether_region_before);
+        assert_eq!(std::fs::read(&ow_region_path).unwrap(), ow_region_before);
+
+        std::fs::write(&sidecar, b"truncated external payload").unwrap();
+        let mut damaged = NativeDimensionRegionStorage::new(&canonical_dir, DimensionKey::TheNether, 42);
+        assert!(damaged.load_chunk_checked(0, 0).is_err(), "damaged .mcc must fail closed");
+        assert_eq!(std::fs::read(&nether_region_path).unwrap(), nether_region_before);
+        assert_eq!(std::fs::read(&ow_region_path).unwrap(), ow_region_before);
+        remove_test_dir_safely(&canonical_dir);
+    }
+
+    #[test]
+    fn staging_temp_collisions_retry_without_truncating_or_removing_existing_files() {
+        let dir = temp_dir("staging_temp_collision");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sequence = std::sync::atomic::AtomicU64::new(700);
+
+        let region_target = dir.join("r.0.0.mca");
+        let region_collision = dir.join(format!(".r.0.0.mca.{}.700.tmp", std::process::id()));
+        std::fs::write(&region_collision, b"stale region temp owned by prior attempt").unwrap();
+        let (region_temp, mut region_file) = create_staging_temp_with_sequence(&region_target, true, &sequence).unwrap();
+        assert_eq!(region_temp, dir.join(format!(".r.0.0.mca.{}.701.tmp", std::process::id())),
+            "region helper must skip the actual collided sequence candidate");
+        std::io::Write::write_all(&mut region_file, b"new region staging bytes").unwrap();
+        region_file.sync_all().unwrap();
+        drop(region_file);
+        assert_eq!(std::fs::read(&region_collision).unwrap(), b"stale region temp owned by prior attempt");
+        assert_eq!(std::fs::read(&region_temp).unwrap(), b"new region staging bytes");
+
+        let sidecar_target = dir.join("c.0.0.mcc");
+        let sidecar_collision_n = sequence.load(std::sync::atomic::Ordering::Relaxed);
+        let sidecar_collision = dir.join(format!(".c.0.0.mcc.{}.{}.tmp", std::process::id(), sidecar_collision_n));
+        std::fs::write(&sidecar_collision, b"stale sidecar temp owned by prior attempt").unwrap();
+        let (sidecar_temp, mut sidecar_file) = create_staging_temp_with_sequence(&sidecar_target, false, &sequence).unwrap();
+        assert_eq!(sidecar_temp, dir.join(format!(".c.0.0.mcc.{}.{}.tmp", std::process::id(), sidecar_collision_n + 1)),
+            "sidecar helper must skip the actual collided sequence candidate");
+        std::io::Write::write_all(&mut sidecar_file, b"new sidecar staging bytes").unwrap();
+        sidecar_file.sync_all().unwrap();
+        drop(sidecar_file);
+        assert_eq!(std::fs::read(&sidecar_collision).unwrap(), b"stale sidecar temp owned by prior attempt");
+        assert_eq!(std::fs::read(&sidecar_temp).unwrap(), b"new sidecar staging bytes");
+
+        std::fs::remove_file(region_temp).unwrap();
+        std::fs::remove_file(sidecar_temp).unwrap();
+        assert_eq!(std::fs::read(&region_collision).unwrap(), b"stale region temp owned by prior attempt");
+        assert_eq!(std::fs::read(&sidecar_collision).unwrap(), b"stale sidecar temp owned by prior attempt");
+        remove_test_dir_safely(&dir);
     }
 
     #[test]
