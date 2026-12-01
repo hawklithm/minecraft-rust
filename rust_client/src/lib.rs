@@ -20,6 +20,7 @@ pub mod game;
 pub mod statistics;
 pub mod packet_ids;
 pub mod inventory;
+pub(crate) mod native_block_states;
 pub mod creative_catalog;
 pub mod item_damage_data;
 pub mod lang;

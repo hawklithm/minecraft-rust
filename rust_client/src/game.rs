@@ -960,6 +960,16 @@ impl GameSession {
         self.net.clone()
     }
 
+    /// The local entity id for this live connection generation. A stale or
+    /// unavailable id is deliberately absent so conservative entity guards fail closed.
+    pub fn local_player_entity_id(&self) -> Option<u32> {
+        let net = self.net.lock().ok()?;
+        if net.connection_generation.is_none() {
+            return None;
+        }
+        u32::try_from(net.local_player_entity_id?).ok()
+    }
+
     /// Queue one serverbound game packet (E68: SB 47 / SB 17 / SB 18).
     pub fn queue_packet(&self, id: u32, payload: Vec<u8>) {
         if let Ok(mut net) = self.net.lock() {

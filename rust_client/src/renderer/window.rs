@@ -1929,6 +1929,59 @@ fn queue_use_item_on(
     session.queue_packet(packet.0, packet.1);
 }
 
+fn entity_table_allows_bow_fallback(
+    entities: &crate::world::EntityTable,
+    local_player_entity_id: Option<u32>,
+) -> bool {
+    let Some(local_id) = local_player_entity_id else { return false };
+    entities.entities.keys().all(|entity_id| *entity_id == local_id)
+}
+
+fn no_other_tracked_entities(session: &GameSession) -> bool {
+    let Some(local_id) = session.local_player_entity_id() else { return false };
+    let Ok(entities) = session.entities.lock() else { return false };
+    entity_table_allows_bow_fallback(&entities, Some(local_id))
+}
+
+fn safe_bow_block_fallback(
+    block_name: Option<&str>,
+    held_item_name: Option<&str>,
+    no_other_entities: bool,
+) -> bool {
+    // Temporary conservative guard until Native entity picking is implemented:
+    // any tracked remote entity suppresses fallback, regardless of its position.
+    block_name == Some("stone")
+        && held_item_name == Some("minecraft:bow")
+        && no_other_entities
+}
+
+fn queue_exact_block_use_with_bow_fallback(
+    session: &mut GameSession,
+    hit: crate::renderer::picking::BlockHit,
+    next_sequence: &mut u32,
+    active_use_item: &mut Option<crate::renderer::options::ActionBinding>,
+    source: crate::renderer::options::ActionBinding,
+    block_name: Option<&str>,
+    held_item_name: Option<&str>,
+    no_other_entities: bool,
+) {
+    queue_use_item_on(session, hit, next_sequence);
+    if safe_bow_block_fallback(block_name, held_item_name, no_other_entities) {
+        begin_use_item(session, next_sequence, active_use_item, source);
+    }
+}
+
+fn exact_hit_block_name(session: &GameSession, hit: crate::renderer::picking::BlockHit) -> Option<&'static str> {
+    let state = session.world.lock().ok()?.block(hit.block[0], hit.block[1], hit.block[2])?;
+    crate::native_block_states::block_name_for_state(state)
+}
+
+fn held_mainhand_name(session: &GameSession) -> Option<String> {
+    let inventory = session.inventory.lock().ok()?;
+    let stack = inventory.held()?;
+    inventory.registry_context.name_by_registry("minecraft:item", stack.item).map(str::to_owned)
+}
+
 fn queue_synthetic_use_item_on(
     session: &mut GameSession, pos: (i32, i32, i32), face: u8, next_prediction_sequence: &mut u32,
 ) {
@@ -4319,10 +4372,22 @@ impl PlayApp {
         eprintln!("[screenshot:{request_id}] request after_frame={}", self.frames_done);
     }
 
-    fn use_current_target(&mut self) -> bool {
+    fn use_current_target(&mut self, source: crate::renderer::options::ActionBinding) -> bool {
         match self.pick_block() {
             crate::renderer::picking::PickResult::Exact(hit) => {
-                self.send_use_item_on_hit(hit);
+                let block_name = exact_hit_block_name(&self.session, hit);
+                let held_item_name = held_mainhand_name(&self.session);
+                let no_other_entities = no_other_tracked_entities(&self.session);
+                queue_exact_block_use_with_bow_fallback(
+                    &mut self.session,
+                    hit,
+                    &mut self.next_prediction_seq,
+                    &mut self.active_use_item,
+                    source,
+                    block_name,
+                    held_item_name.as_deref(),
+                    no_other_entities,
+                );
                 false
             }
             crate::renderer::picking::PickResult::LegacyApproximate { state, quality } => {
@@ -4347,7 +4412,7 @@ impl PlayApp {
         {
             return;
         }
-        if self.use_current_target() {
+        if self.use_current_target(source) {
             begin_use_item(&mut self.session, &mut self.next_prediction_seq, &mut self.active_use_item, source);
         }
     }
@@ -6714,7 +6779,8 @@ mod serverbound_input_packet_tests {
     use super::{
         begin_use_item, dispatch_attack_edge, queue_container_close, queue_player_action,
         queue_set_carried_item, queue_use_item_on, release_use_item, synthetic_use_item_on_packet,
-        use_item_packet, AttackEdge,
+        use_item_packet, use_item_on_packet, entity_table_allows_bow_fallback,
+        queue_exact_block_use_with_bow_fallback, safe_bow_block_fallback, AttackEdge,
     };
     use crate::game::GameSession;
     use crate::physics::Vec3;
@@ -6751,6 +6817,80 @@ mod serverbound_input_packet_tests {
         assert_eq!(packets[1].0, crate::packet_ids::SB_PLAYER_ACTION);
         assert_eq!(packets[1].1, [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(active, None);
+    }
+
+    #[test]
+    fn bow_fallback_is_stone_only_and_keeps_prediction_order() {
+        let stone_state = crate::native_block_states::default_state_for_block("stone").unwrap();
+        let chest_state = crate::native_block_states::default_state_for_block("chest").unwrap();
+        assert_eq!(crate::native_block_states::block_name_for_state(stone_state), Some("stone"));
+        assert_eq!(crate::native_block_states::block_name_for_state(chest_state), Some("chest"));
+        assert_eq!(crate::native_block_states::block_name_for_state(u32::MAX), None);
+        let mut entities = crate::world::EntityTable::default();
+        assert!(!entity_table_allows_bow_fallback(&entities, None), "unknown local id fails closed");
+        assert!(entity_table_allows_bow_fallback(&entities, Some(7)), "no remote entities is clear");
+        entities.insert(crate::world::ClientEntity { id: 7, kind: 0, x: 2.5, y: 64.0, z: 3.5 });
+        assert!(entity_table_allows_bow_fallback(&entities, Some(7)), "tracked local player is ignored");
+        entities.insert(crate::world::ClientEntity { id: 9, kind: 0, x: 2.5, y: 64.0, z: 3.0 });
+        assert!(!entity_table_allows_bow_fallback(&entities, Some(7)), "tracked remote entity blocks fallback conservatively");
+        assert!(safe_bow_block_fallback(Some("stone"), Some("minecraft:bow"), true));
+        assert!(!safe_bow_block_fallback(Some("stone"), Some("minecraft:bow"), false));
+        assert!(!safe_bow_block_fallback(Some("chest"), Some("minecraft:bow"), true));
+        assert!(!safe_bow_block_fallback(None, Some("minecraft:bow"), true));
+        assert!(!safe_bow_block_fallback(Some("stone"), Some("minecraft:crossbow"), true));
+
+        let source = crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Right);
+        let hit = crate::renderer::picking::BlockHit {
+            block: [2, 64, 3],
+            world: [2.5, 65.0, 3.5],
+            face: crate::renderer::picking::Face::Up,
+            inside: false,
+        };
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        session.yaw = 0.0;
+        session.pitch = 0.0;
+        let mut sequence = 41;
+        let mut active = None;
+        queue_exact_block_use_with_bow_fallback(
+            &mut session, hit, &mut sequence, &mut active, source,
+            crate::native_block_states::block_name_for_state(stone_state), Some("minecraft:bow"), true,
+        );
+        assert_eq!(sequence, 43, "block-use and item-use consume consecutive prediction IDs");
+        assert_eq!(active, Some(source));
+        assert!(release_use_item(&mut session, &mut active));
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets, vec![
+            use_item_on_packet(hit, 41),
+            use_item_packet(42, 0.0, 0.0),
+            (crate::packet_ids::SB_PLAYER_ACTION, vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ]);
+
+        for unresolved_block in [Some("chest"), None] {
+            let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+            let mut sequence = 9;
+            let mut active = None;
+            queue_exact_block_use_with_bow_fallback(
+                &mut session, hit, &mut sequence, &mut active, source,
+                unresolved_block, Some("minecraft:bow"), true,
+            );
+            assert_eq!(sequence, 10);
+            assert_eq!(active, None);
+            let packets = session.net_state().lock().unwrap().drain_outbox();
+            assert_eq!(packets, vec![use_item_on_packet(hit, 9)]);
+        }
+
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut sequence = 12;
+        let mut active = None;
+        queue_exact_block_use_with_bow_fallback(
+            &mut session, hit, &mut sequence, &mut active, source,
+            Some("stone"), Some("minecraft:bow"),
+            entity_table_allows_bow_fallback(&entities, Some(7)),
+        );
+        assert_eq!(sequence, 13);
+        assert_eq!(active, None, "a tracked remote entity suppresses bow fallback");
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets, vec![use_item_on_packet(hit, 12)]);
     }
 
     #[test]
