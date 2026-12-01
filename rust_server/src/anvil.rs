@@ -31,7 +31,7 @@
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::{GzEncoder, ZlibDecoder, ZlibEncoder};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 pub const SECTOR_BYTES: usize = 4096;
@@ -284,6 +284,8 @@ pub struct RegionFile {
     file_len: u64,
     /// External .mcc payloads keyed by (x, z).
     pub external: HashMap<(i32, i32), Vec<u8>>,
+    /// Local chunk coordinates whose sidecar was added/replaced or removed since load.
+    external_changes: HashSet<(i32, i32)>,
     version: u8,
 }
 
@@ -296,6 +298,7 @@ impl RegionFile {
             sectors: BTreeMap::new(),
             file_len: (RESERVED_SECTORS * SECTOR_BYTES) as u64,
             external: HashMap::new(),
+            external_changes: HashSet::new(),
             version,
         }
     }
@@ -543,6 +546,14 @@ impl RegionFile {
         Ok(true)
     }
 
+    pub(crate) fn external_changes(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.external_changes.iter().copied()
+    }
+
+    pub(crate) fn clear_external_changes(&mut self) {
+        self.external_changes.clear();
+    }
+
     fn version_byte(&self, v: u32) -> u8 {
         // read from the record header in the sector store
         let sn = sector_number(v) as usize;
@@ -644,13 +655,16 @@ impl RegionFile {
         if sectors_needed >= EXTERNAL_CHUNK_THRESHOLD {
             // external stream: 1-sector stub, payload to .mcc
             self.external.insert((pos.x, pos.z), compressed);
+            self.external_changes.insert((pos.x, pos.z));
             let mut buf = vec![0; SECTOR_BYTES];
             buf[0..4].copy_from_slice(&1i32.to_be_bytes());
             buf[4] = self.version | EXTERNAL_STREAM_FLAG;
             self.sectors.insert(sn, buf);
             self.offsets[idx] = pack_sector_offset(sn as u32, 1);
         } else {
-            self.external.remove(&(pos.x, pos.z));
+            if self.external.remove(&(pos.x, pos.z)).is_some() {
+                self.external_changes.insert((pos.x, pos.z));
+            }
             let mut buf = vec![0; full];
             buf[0..4].copy_from_slice(&((compressed.len() + 1) as i32).to_be_bytes());
             buf[4] = self.version;
@@ -766,7 +780,9 @@ impl RegionFile {
         }
         self.offsets[idx] = 0;
         self.timestamps[idx] = Self::epoch_seconds();
-        self.external.remove(&(pos.x, pos.z));
+        if self.external.remove(&(pos.x, pos.z)).is_some() {
+            self.external_changes.insert((pos.x, pos.z));
+        }
         let sn = sector_number(old) as usize;
         let ns = num_sectors(old) as usize;
         self.bitmap.free(sn, ns);

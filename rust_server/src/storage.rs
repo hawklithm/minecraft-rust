@@ -1160,6 +1160,26 @@ fn install_region_file(path: &Path, region: &RegionFile) -> Result<(), String> {
     result
 }
 
+/// Install one `.mcc` sidecar via a synced same-directory staging file.
+fn install_external_sidecar(path: &Path, payload: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().ok_or("external chunk file has no filename")?.to_string_lossy();
+    let temp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(&temp).map_err(|e| format!("create {}: {e}", temp.display()))?;
+    let result = (|| {
+        file.write_all(payload).map_err(|e| format!("write {}: {e}", temp.display()))?;
+        file.sync_all().map_err(|e| format!("sync {}: {e}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .map_err(|e| format!("install external chunk {}: {e}", path.display()))
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
 #[cfg(windows)]
 fn ensure_sparse_region_file(file: &std::fs::File) -> std::io::Result<()> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle};
@@ -1791,10 +1811,7 @@ impl WorldStorage {
         let slot = chunk_slot(chunk.x, chunk.z);
         let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
         let file = self.region_mut(region)?;
-        if file.has_external_chunk(slot)? {
-            return Err(format!("saving existing external chunk ({},{}) is not yet supported", chunk.x, chunk.z));
-        }
-        file.write_inline_chunk(slot, &raw)?;
+        file.write_chunk(slot, &raw)?;
         self.dirty.insert(region, ());
         self.chunks_saved += 1;
         Ok(())
@@ -1810,7 +1827,37 @@ impl WorldStorage {
             }
             let region_file = self.regions.get(&region)
                 .ok_or_else(|| format!("dirty region {region:?} is not loaded"))?;
+
+            let external_changes: Vec<(i32, i32)> = region_file.external_changes().collect();
+            for &(local_x, local_z) in &external_changes {
+                if let Some(payload) = region_file.external.get(&(local_x, local_z)) {
+                    let chunk_x = region.0 * 32 + local_x;
+                    let chunk_z = region.1 * 32 + local_z;
+                    let sidecar = region_dir(&self.root)
+                        .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+                    install_external_sidecar(&sidecar, payload)?;
+                }
+            }
+
             install_region_file(&path, region_file)?;
+
+            // Deletions follow the region commit so interruption can leave only an orphan sidecar.
+            for (local_x, local_z) in &external_changes {
+                if region_file.external.contains_key(&(*local_x, *local_z)) { continue; }
+                let chunk_x = region.0 * 32 + *local_x;
+                let chunk_z = region.1 * 32 + *local_z;
+                let sidecar = region_dir(&self.root)
+                    .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
+                match std::fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(format!("remove obsolete external chunk {}: {error}", sidecar.display())),
+                }
+            }
+
+            self.regions.get_mut(&region)
+                .ok_or_else(|| format!("dirty region {region:?} disappeared after install"))?
+                .clear_external_changes();
         }
         self.dirty.clear();
         self.flushes += 1;
@@ -2083,6 +2130,27 @@ mod tests {
             .collect();
         nbt.put_byte_array("external_test_padding", padding);
         chunk_nbt::chunk_bytes(&nbt)
+    }
+
+    fn external_sized_world_chunk(x: i32, z: i32, seed: u32) -> WorldChunk {
+        let mut chunk = generate_chunk(x, z, 42);
+        let mut state = seed;
+        let padding = (0..1_100_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8 as i8
+            })
+            .collect();
+        let mut data = Compound::new();
+        data.put_byte_array("external_test_padding", padding);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: x * 16 + 1,
+            y: 64,
+            z: z * 16 + 1,
+            id: "minecraft:chest".into(),
+            data,
+        });
+        chunk
     }
 
     fn install_external_record(
@@ -2584,7 +2652,6 @@ mod tests {
 
         let loaded = storage.load_chunk_checked(2, 3).unwrap().unwrap();
         assert_eq!((loaded.x, loaded.z), (2, 3));
-        assert!(storage.save_chunk(&loaded).unwrap_err().contains("existing external chunk"));
         storage.save_chunk(&generate_chunk(0, 0, 42)).unwrap();
         storage.flush().unwrap();
         assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
@@ -2630,15 +2697,15 @@ mod tests {
     }
 
     #[test]
-    fn block_world_external_content_edit_is_rejected_without_disk_changes() {
+    fn block_world_external_content_edit_persists_and_cold_reopens() {
         let dir = temp_dir("block_world_external_edit");
         let mut storage = WorldStorage::open(&dir);
-        let payload = external_test_payload(2, 3);
+        let original_chunk = external_sized_world_chunk(2, 3, 0x1357_9BDF);
+        let payload = chunk_nbt::chunk_bytes(&original_chunk.to_full_chunk_nbt());
         let (region_path, sidecar_path, sidecar) = install_external_record(
             &storage, 2, 3, &payload, None,
         );
         std::fs::write(&sidecar_path, &sidecar).unwrap();
-        let region_before = std::fs::read(&region_path).unwrap();
         drop(storage);
 
         let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
@@ -2646,36 +2713,263 @@ mod tests {
         let changed = (2 * 16 + 1, 64, 3 * 16 + 1);
         assert!(world.set_block(changed, crate::worldgen::STONE));
         assert_eq!(world.block(changed), Some(crate::worldgen::STONE));
-        let error = world.save_world().expect_err("external content edits must not be discarded");
-        assert!(error.contains("external chunk"), "{error}");
-        assert_eq!(std::fs::read(&region_path).unwrap(), region_before);
-        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar);
-        let _ = std::fs::remove_dir_all(&dir);
+        world.save_world().expect("external content edit should write back through .mcc");
+        assert_ne!(std::fs::read(&sidecar_path).unwrap(), sidecar);
+        assert!(region_path.exists());
+        drop(world);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let (chunk, external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(external);
+        assert_eq!(chunk.block_at(1, 64, 1), crate::worldgen::STONE);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]
-    fn new_external_sized_world_chunk_write_is_rejected() {
-        let dir = temp_dir("external_sized_write_rejected");
+    fn new_external_sized_world_chunk_write_flushes_and_cold_reopens() {
+        let dir = temp_dir("external_sized_writeback");
         let mut storage = WorldStorage::open(&dir);
-        let mut chunk = generate_chunk(0, 0, 42);
-        let mut data = Compound::new();
-        let mut state = 0x5A17_2B31u32;
-        let padding = (0..1_100_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8 as i8
-            })
-            .collect();
-        data.put_byte_array("payload", padding);
-        chunk.block_entities.push(crate::feature_placement::BlockEntity {
-            x: 1, y: 64, z: 1, id: "minecraft:chest".into(), data,
-        });
-
-        let error = storage.save_chunk(&chunk).unwrap_err();
-        assert!(error.contains("external storage"), "{error}");
+        let chunk = external_sized_world_chunk(2, 3, 0x5A17_2B31);
+        storage.save_chunk(&chunk).expect("large chunk should be staged as external");
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        assert!(!sidecar.exists(), "save_chunk only stages the in-memory update");
         storage.flush().unwrap();
-        assert!(!storage.region_path(region_of(0, 0)).exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(sidecar.metadata().unwrap().len() > 0);
+        assert!(storage.region_file_exists(2, 3));
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let (loaded, external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(external);
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn existing_external_chunk_replacement_flushes_and_cold_reopens() {
+        let dir = temp_dir("external_chunk_replace");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        storage.flush().unwrap();
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let old_payload = std::fs::read(&sidecar).unwrap();
+        drop(storage);
+
+        let mut storage = WorldStorage::open(&dir);
+        let (_, was_external) = storage.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(was_external);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x8765_4321)).unwrap();
+        storage.flush().unwrap();
+        let new_payload = std::fs::read(&sidecar).unwrap();
+        assert_ne!(new_payload, old_payload, "replacement must install the new compressed payload");
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let (loaded, was_external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(was_external);
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn external_to_inline_replacement_installs_region_before_removing_sidecar() {
+        let dir = temp_dir("external_to_inline");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        storage.flush().unwrap();
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        assert!(sidecar.exists());
+
+        storage.save_chunk(&generate_chunk(2, 3, 42)).unwrap();
+        storage.flush().unwrap();
+        assert!(!sidecar.exists(), "old sidecar is removed after the inline region install");
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        let (loaded, external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(!external);
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn failed_external_install_keeps_region_unwritten_and_retries() {
+        let dir = temp_dir("external_sidecar_install_failure");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        let region_path = storage.region_path(region_of(2, 3));
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        std::fs::create_dir(&sidecar).unwrap();
+        let marker = sidecar.join("preserve-me");
+        std::fs::write(&marker, b"existing target tree").unwrap();
+
+        assert!(storage.flush().is_err(), "sidecar directory must block atomic file replacement");
+        assert!(!region_path.exists(), "region stub must not be installed before its sidecar");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"existing target tree");
+        assert!(storage.dirty.contains_key(&region_of(2, 3)));
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir(&sidecar).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+        let mut reopened = WorldStorage::open(&dir);
+        assert!(reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap().1);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn failed_region_install_leaves_external_sidecar_orphan_and_retries() {
+        let dir = temp_dir("external_region_install_failure");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        let region_path = storage.region_path(region_of(2, 3));
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        std::fs::create_dir(&region_path).unwrap();
+        let marker = region_path.join("preserve-me");
+        std::fs::write(&marker, b"existing target tree").unwrap();
+
+        assert!(storage.flush().is_err(), "region directory must block atomic region replacement");
+        assert!(sidecar.metadata().unwrap().len() > 0, "sidecar installation precedes region install");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"existing target tree");
+        assert!(storage.dirty.contains_key(&region_of(2, 3)));
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir(&region_path).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+        let mut reopened = WorldStorage::open(&dir);
+        assert!(reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap().1);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn failed_region_install_after_external_replacement_keeps_new_sidecar_visible_and_retries() {
+        let dir = temp_dir("external_replace_region_failure");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        storage.flush().unwrap();
+        let region_path = storage.region_path(region_of(2, 3));
+        let old_region_backup = region_path.with_extension("mca.backup");
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let old_sidecar = std::fs::read(&sidecar).unwrap();
+
+        let replacement = external_sized_world_chunk(2, 3, 0x8765_4321);
+        storage.save_chunk(&replacement).unwrap();
+        std::fs::rename(&region_path, &old_region_backup).unwrap();
+        std::fs::create_dir(&region_path).unwrap();
+        let marker = region_path.join("preserve-me");
+        std::fs::write(&marker, b"block region replacement").unwrap();
+
+        assert!(storage.flush().is_err());
+        assert_ne!(std::fs::read(&sidecar).unwrap(), old_sidecar,
+            "sidecar replacement happens before region installation");
+        assert!(storage.dirty.contains_key(&region_of(2, 3)));
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir(&region_path).unwrap();
+        std::fs::rename(&old_region_backup, &region_path).unwrap();
+        let mut reopened_before_retry = WorldStorage::open(&dir);
+        let (visible, was_external) = reopened_before_retry
+            .load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(was_external);
+        assert_eq!((visible.x, visible.z), (2, 3));
+        assert_eq!(
+            visible.block_entities[0].data.get_byte_array("external_test_padding"),
+            replacement.block_entities[0].data.get_byte_array("external_test_padding"),
+            "the still-old mca header exposes the newly replaced sidecar payload"
+        );
+        drop(reopened_before_retry);
+
+        storage.flush().unwrap();
+        assert!(!storage.dirty.contains_key(&region_of(2, 3)));
+        drop(storage);
+        let mut reopened = WorldStorage::open(&dir);
+        let (loaded, was_external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(was_external);
+        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn partial_multi_region_flush_retries_without_losing_external_changes() {
+        let dir = temp_dir("external_partial_batch_retry");
+        let mut storage = WorldStorage::open(&dir);
+        let first_chunk = external_sized_world_chunk(2, 3, 0x1234_5678);
+        let second_chunk = external_sized_world_chunk(34, 3, 0x8765_4321);
+        storage.save_chunk(&first_chunk).unwrap();
+        storage.save_chunk(&second_chunk).unwrap();
+        let first_region = storage.region_path(region_of(2, 3));
+        let second_region = storage.region_path(region_of(34, 3));
+        std::fs::create_dir(&second_region).unwrap();
+        let marker = second_region.join("preserve-me");
+        std::fs::write(&marker, b"block second region replacement").unwrap();
+
+        assert!(storage.flush().is_err());
+        assert!(first_region.is_file(), "earlier region is committed before the later region fails");
+        assert!(storage.dirty.contains_key(&region_of(2, 3)));
+        assert!(storage.dirty.contains_key(&region_of(34, 3)));
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir(&second_region).unwrap();
+        storage.flush().unwrap();
+        assert!(storage.dirty.is_empty());
+        drop(storage);
+
+        let mut reopened = WorldStorage::open(&dir);
+        for (x, expected) in [(2, &first_chunk), (34, &second_chunk)] {
+            let (loaded, was_external) = reopened.load_chunk_checked_with_source(x, 3).unwrap().unwrap();
+            assert!(was_external);
+            assert_eq!((loaded.x, loaded.z), (x, 3));
+            assert_eq!(
+                loaded.block_entities[0].data.get_byte_array("external_test_padding"),
+                expected.block_entities[0].data.get_byte_array("external_test_padding")
+            );
+        }
+        drop(reopened);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn failed_obsolete_sidecar_cleanup_keeps_inline_chunk_readable_and_retries() {
+        let dir = temp_dir("external_sidecar_cleanup_failure");
+        let mut storage = WorldStorage::open(&dir);
+        storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
+        storage.flush().unwrap();
+        let region_path = storage.region_path(region_of(2, 3));
+        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let marker = sidecar.join("preserve-me");
+        std::fs::write(&marker, b"orphan target tree").unwrap();
+
+        storage.save_chunk(&generate_chunk(2, 3, 42)).unwrap();
+        assert!(storage.flush().is_err(), "obsolete sidecar directory cannot be removed as a file");
+        assert!(region_path.exists(), "inline mca update is committed before sidecar cleanup");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"orphan target tree");
+        assert!(storage.dirty.contains_key(&region_of(2, 3)));
+        let mut reopened = WorldStorage::open(&dir);
+        let (loaded, external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
+        assert!(!external);
+        assert_eq!((loaded.x, loaded.z), (2, 3));
+        drop(reopened);
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir(&sidecar).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+        let mut cold = WorldStorage::open(&dir);
+        assert!(!cold.load_chunk_checked_with_source(2, 3).unwrap().unwrap().1);
+        drop(cold);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]
