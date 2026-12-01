@@ -459,9 +459,9 @@ impl BlockWorld {
         self.projectiles.get(&id).map(|a| a.in_ground)
     }
 
-    /// `AbstractArrow#playerTouch`: a grounded arrow touched by a living,
-    /// non-spectator player becomes a normal arrow item entity. The existing
-    /// dropped-item tick then performs the inventory insert and client sync.
+    /// `AbstractArrow#playerTouch`: `Inventory.add` must accept the whole pickup
+    /// stack before the arrow is removed. Inventory dirty/state sync runs through
+    /// the existing connection tick path.
     fn pickup_ground_arrow(&mut self, arrow: &Arrow) -> bool {
         if !arrow.in_ground {
             return false;
@@ -480,29 +480,72 @@ impl BlockWorld {
         if arrow.pickup == ArrowPickup::CreativeOnly {
             // Native `tryPickup(CREATIVE_ONLY)` only returns hasInfiniteMaterials;
             // it removes the arrow without adding any item to any inventory.
-            return self.players.iter().any(|(key, pos)| {
-                touching(key, pos)
+            let Some(key) = self.players.iter().find_map(|(key, pos)| {
+                (touching(key, pos)
                     && self.vitals.get(key).is_some_and(|v| {
                         v.game_mode == crate::vitals::GameMode::Creative
-                    })
-            });
-        }
-        if !self.players.iter().any(|(key, pos)| touching(key, pos)) {
-            return false;
+                    })).then_some(*key)
+            }) else { return false };
+            self.broadcast_arrow_pickup(arrow, key);
+            return true;
         }
         let Some(pickup_stack) = arrow.pickup_stack.clone() else { return false };
-        let id = self.take_entity_id();
-        let mut dropped = crate::inventory::DroppedItem::from_stack(
-            id,
+        if pickup_stack.is_empty() {
+            return false;
+        }
+        let mut candidates: Vec<(u64, f64)> = self.players.iter()
+            .filter_map(|(key, pos)| {
+                touching(key, pos).then_some((
+                    *key,
+                    (arrow.x - pos.0).powi(2) + (arrow.y - pos.1).powi(2)
+                        + (arrow.z - pos.2).powi(2),
+                ))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (key, _) in candidates {
+            let Some(inv) = self.inventories.get_mut(&key) else { continue };
+            if inv.space_for(&pickup_stack) < pickup_stack.count {
+                continue;
+            }
+            let before_inventory = inv.clone();
+            let before: Vec<_> = (0..crate::inventory::SLOT_COUNT)
+                .map(|slot| inv.slot(slot)).collect();
+            let leftover = inv.add_stack(pickup_stack.clone());
+            if leftover != 0 {
+                *inv = before_inventory;
+                continue;
+            }
+            let changed = (0..crate::inventory::SLOT_COUNT)
+                .any(|slot| inv.slot(slot) != before[slot]);
+            if !changed {
+                *inv = before_inventory;
+                continue;
+            }
+            inv.bump_state();
+            inv.pickups = inv.pickups.saturating_add(1);
+            self.broadcast_arrow_pickup(arrow, key);
+            return true;
+        }
+        false
+    }
+
+    fn broadcast_arrow_pickup(&mut self, arrow: &Arrow, player_key: u64) {
+        let Some(player_id) = self.player_entity_ids.get(&player_key).copied() else { return };
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, arrow.id);
+        crate::protocol::write_varint(&mut payload, player_id);
+        crate::protocol::write_varint(&mut payload, 1);
+        let range = crate::entity_types::ENTITY_TYPES
+            .by_id(projectile_entity_type_id(arrow.kind) as usize)
+            .map(|entity_type| entity_type.client_tracking_range as f64 * 16.0)
+            .unwrap_or(512.0);
+        self.broadcast_entity(
+            crate::game_packets_data::CB_TAKE_ITEM_ENTITY,
+            payload,
             arrow.pos(),
-            pickup_stack,
+            range,
         );
-        // `AbstractArrow#playerTouch` adds directly to the inventory; the item
-        // entity is only a transport for the existing inventory/packet path.
-        dropped.pickup_delay = 0;
-        self.dropped_items.insert(id, dropped);
-        self.pending_item_spawns.push(id);
-        true
     }
 
     /// 20 Hz 门控（与 fluid/spawn/AI/redstone 相同的模式）。
@@ -968,11 +1011,11 @@ mod tests {
     }
 
     #[test]
-    fn grounded_arrow_is_picked_up_through_the_dropped_item_path() {
+    fn grounded_arrow_is_inserted_directly_and_syncs_pickup() {
         let mut w = air_world();
-        w.players.insert(1, (0.0, 100.0, 0.0));
-        w.vitals.insert(1, crate::vitals::Vitals::default());
-        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        w.register_broadcast_listener(1);
+        w.inventories.get_mut(&1).unwrap().dirty = false;
 
         let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
         w.tick_projectiles(); // spawn tick
@@ -986,11 +1029,8 @@ mod tests {
         let out = w.tick_projectiles();
         assert!(out.removed.contains(&id), "picked-up arrow is removed");
         assert_eq!(w.arrow_count(), 0);
-        assert_eq!(w.dropped_items.len(), 1, "arrow becomes an item entity");
-        assert_eq!(w.pending_item_spawns.len(), 1, "item entity is synced");
-
-        let pickup = w.tick_pickup();
-        assert_eq!(pickup.taken.len(), 1, "dropped arrow is collected");
+        assert!(w.dropped_items.is_empty(), "arrow pickup creates no item entity");
+        assert!(w.pending_item_spawns.is_empty(), "arrow pickup queues no item spawn");
         let arrow_item = crate::items::item_registry().id_of("arrow").unwrap() as u32;
         let inv = w.inventories.get(&1).expect("player inventory");
         let collected = (0..crate::inventory::SLOT_COUNT).any(|slot| {
@@ -998,14 +1038,24 @@ mod tests {
             stack.item == Some(arrow_item) && stack.count() == 1
         });
         assert!(collected, "arrow item reached the owner inventory");
+        assert!(inv.dirty, "the existing connection inventory sync is triggered");
+        assert_eq!(inv.state_id(), 1);
+
+        let packets = w.take_broadcast(1);
+        let take = packets.iter().find(|(packet, _)| {
+            *packet == crate::game_packets_data::CB_TAKE_ITEM_ENTITY
+        }).expect("Player.take sends the pickup animation to arrow trackers");
+        let mut offset = 0;
+        assert_eq!(crate::protocol::read_varint(&take.1, &mut offset), id);
+        assert_eq!(crate::protocol::read_varint(&take.1, &mut offset), w.player_entity_ids[&1]);
+        assert_eq!(crate::protocol::read_varint(&take.1, &mut offset), 1);
+        assert_eq!(offset, take.1.len());
     }
 
     #[test]
     fn grounded_spectral_arrow_returns_a_spectral_item() {
         let mut w = air_world();
-        w.players.insert(1, (0.0, 100.0, 0.0));
-        w.vitals.insert(1, crate::vitals::Vitals::default());
-        w.inventories.insert(1, crate::inventory::PlayerInventory::default());
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
         let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
         let id = w.shoot_bow_projectile(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0),
             false, false, ArrowKind::Spectral, crate::inventory::Stack::of(spectral, 1));
@@ -1016,8 +1066,171 @@ mod tests {
         arrow.y = 100.0;
         arrow.z = 0.0;
         assert!(w.tick_projectiles().removed.contains(&id));
-        let drop = w.dropped_items.values().next().expect("spectral pickup item");
-        assert_eq!(drop.stack.item, Some(spectral));
+        assert!(w.dropped_items.is_empty());
+        assert!((0..crate::inventory::SLOT_COUNT).any(|slot| {
+            let stack = w.inventories[&1].slot(slot);
+            stack.item == Some(spectral) && stack.count() == 1
+        }));
+    }
+
+    #[test]
+    fn grounded_arrow_with_full_inventory_stays_in_ground() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let inv = w.inventories.get_mut(&1).unwrap();
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            inv.set_slot(slot, crate::inventory::Stack::of(stone, 64));
+        }
+        inv.dirty = false;
+        let before: Vec<_> = (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i)).collect();
+
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+
+        let out = w.tick_projectiles();
+        assert!(!out.removed.contains(&id));
+        assert!(w.projectiles[&id].in_ground);
+        assert_eq!((0..crate::inventory::SLOT_COUNT).map(|i| w.inventories[&1].slot(i)).collect::<Vec<_>>(), before);
+        assert!(w.dropped_items.is_empty());
+        assert!(!w.inventories[&1].dirty);
+    }
+
+    #[test]
+    fn insufficient_partial_space_does_not_insert_or_remove_arrow() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let inv = w.inventories.get_mut(&1).unwrap();
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            inv.set_slot(slot, crate::inventory::Stack::of(stone, 64));
+        }
+        inv.set_slot(0, crate::inventory::Stack::EMPTY);
+        inv.dirty = false;
+        let before: Vec<_> = (0..crate::inventory::SLOT_COUNT).map(|i| inv.slot(i)).collect();
+
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+        arrow.pickup_stack = Some(crate::inventory::Stack::of(
+            crate::items::item_registry().id_of("arrow").unwrap() as u32,
+            65,
+        ));
+
+        let out = w.tick_projectiles();
+        assert!(!out.removed.contains(&id));
+        assert_eq!(w.inventories[&1].slot(0), before[0]);
+        assert_eq!((1..crate::inventory::SLOT_COUNT).map(|i| w.inventories[&1].slot(i)).collect::<Vec<_>>(), before[1..].to_vec());
+        assert!(w.projectiles[&id].in_ground);
+        assert!(w.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn one_remaining_stack_space_accepts_one_arrow_and_preserves_components() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        let arrow_item = crate::items::item_registry().id_of("arrow").unwrap() as u32;
+        let inv = w.inventories.get_mut(&1).unwrap();
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            inv.set_slot(slot, crate::inventory::Stack::of(arrow_item, 64));
+        }
+        let mut existing = crate::inventory::Stack::of(arrow_item, 63);
+        let item_name = crate::inventory::ItemName::from_anvil_request("Named arrow").unwrap();
+        existing.set_custom_name(item_name);
+        inv.set_slot(0, existing);
+        inv.dirty = false;
+
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+        let mut pickup_stack = crate::inventory::Stack::of(arrow_item, 1);
+        pickup_stack.set_custom_name(item_name);
+        arrow.pickup_stack = Some(pickup_stack.clone());
+
+        let out = w.tick_projectiles();
+        assert!(out.removed.contains(&id));
+        assert_eq!(w.inventories[&1].slot(0), pickup_stack.with_count(64));
+        assert!(w.inventories[&1].dirty);
+        assert!(w.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn arrow_skips_partial_inventory_and_is_collected_by_next_player() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        spawn_test_player(&mut w, 2, (0.5, 100.0, 0.0));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let first = w.inventories.get_mut(&1).unwrap();
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            first.set_slot(slot, crate::inventory::Stack::of(stone, 64));
+        }
+        first.set_slot(0, crate::inventory::Stack::EMPTY);
+        let first_before: Vec<_> = (0..crate::inventory::SLOT_COUNT).map(|i| first.slot(i)).collect();
+        let second_before = w.inventories[&2].clone();
+
+        let id = w.shoot_arrow(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+        arrow.pickup_stack = Some(crate::inventory::Stack::of(
+            crate::items::item_registry().id_of("arrow").unwrap() as u32,
+            65,
+        ));
+
+        let out = w.tick_projectiles();
+        assert!(out.removed.contains(&id));
+        assert_eq!((0..crate::inventory::SLOT_COUNT).map(|i| w.inventories[&1].slot(i)).collect::<Vec<_>>(), first_before);
+        assert_ne!(w.inventories[&2].total_items(), second_before.total_items());
+        let collected: u32 = (0..crate::inventory::SLOT_COUNT)
+            .map(|slot| w.inventories[&2].slot(slot))
+            .filter(|stack| stack.item == Some(crate::items::item_registry().id_of("arrow").unwrap() as u32))
+            .map(|stack| stack.count())
+            .sum();
+        assert_eq!(collected, 65);
+        assert!(w.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn creative_only_arrow_is_removed_for_creative_without_inventory_insert() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 1, (0.0, 100.0, 0.0));
+        w.register_broadcast_listener(1);
+        w.vitals.get_mut(&1).unwrap().set_game_mode(crate::vitals::GameMode::Creative);
+        let inventory_before = w.inventories[&1].clone();
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let id = w.shoot_bow_projectile(Some(1), (0.0, 100.5, 0.0), (0.0, 0.0, 0.0),
+            false, true, ArrowKind::Spectral, crate::inventory::Stack::of(spectral, 1));
+        w.tick_projectiles();
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = 0.0;
+        arrow.y = 100.0;
+        arrow.z = 0.0;
+
+        let out = w.tick_projectiles();
+        assert!(out.removed.contains(&id));
+        assert_eq!(w.inventories[&1].total_items(), inventory_before.total_items());
+        assert_eq!(w.inventories[&1].state_id(), inventory_before.state_id());
+        assert!(w.dropped_items.is_empty());
+        assert!(w.take_broadcast(1).iter().any(|(packet, _)| {
+            *packet == crate::game_packets_data::CB_TAKE_ITEM_ENTITY
+        }), "Native Player.take sends the pickup animation even for CREATIVE_ONLY");
     }
 
     #[test]
