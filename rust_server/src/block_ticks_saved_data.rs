@@ -18,6 +18,9 @@ const MAX_UNCOMPRESSED: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedBlockTick {
     pub block_id: u32,
+    /// Missing in pre-type sidecars; distinguishes a typed block ID 0 from
+    /// their historical `i:0` placeholder.
+    pub typed: bool,
     pub pos: crate::block_interaction::Pos,
     pub trigger_tick: u64,
     pub priority: i8,
@@ -89,6 +92,7 @@ impl ScheduledTicksSavedData {
         root.put_list("block_ticks", self.block_ticks.iter().map(|tick| {
             let mut entry = Compound::new();
             entry.put_int("i", tick.block_id as i32);
+            if tick.typed { entry.put_byte("Typed", 1); }
             pos_to_compound(&mut entry, tick.pos);
             entry.put_int("t", tick.trigger_tick.saturating_sub(self.game_ticks).min(i32::MAX as u64) as i32);
             entry.put_int("p", tick.priority as i32);
@@ -137,17 +141,27 @@ fn pos_from_compound(entry: &Compound) -> Result<crate::block_interaction::Pos, 
 
 fn parse_block_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<SavedBlockTick>, String> {
     let mut out = Vec::new();
-    for tag in list.into_iter().flatten() {
+    for (index, tag) in list.into_iter().flatten().enumerate() {
         let Tag::Compound(entry) = tag else { return Err("block_ticks contains a non-compound".into()) };
         let block_id = entry.get_int("i").ok_or("block tick has no id")?;
+        if block_id < 0 { return Err("block tick has a negative id".into()); }
         let delay = entry.get_int("t").ok_or("block tick has no delay")?;
         let priority = entry.get_int("p").ok_or("block tick has no priority")? as i8;
+        // Historical project queue entries always wrote i=0 as an unknown
+        // type placeholder. New records carry an explicit marker, including
+        // the valid typed block ID 0.
+        let typed = match entry.get("Typed") {
+            Some(Tag::Byte(v)) => *v != 0,
+            Some(_) => return Err("block tick Typed marker is not a byte".into()),
+            None => block_id != 0,
+        };
         out.push(SavedBlockTick {
             block_id: block_id.max(0) as u32,
+            typed,
             pos: pos_from_compound(entry)?,
             trigger_tick: game_ticks.saturating_add(delay.max(0) as u64),
             priority,
-            sub_tick_order: entry.get_long("subTickOrder").unwrap_or(0),
+            sub_tick_order: entry.get_long("subTickOrder").unwrap_or(index as i64),
         });
     }
     out.sort_by_key(|t| (t.trigger_tick, t.priority, t.sub_tick_order, t.pos));
@@ -192,6 +206,7 @@ mod tests {
             game_ticks: 900,
             block_ticks: vec![SavedBlockTick {
                 block_id: 9,
+                typed: true,
                 pos: (3, 64, -2),
                 trigger_tick: 905,
                 priority: -1,
@@ -252,5 +267,25 @@ mod tests {
         assert_eq!(restored.fluid_ticks.iter().map(|tick| tick.pos.0).collect::<Vec<_>>(), vec![9, 2, 5]);
         assert_eq!(restored.fluid_ticks.iter().map(|tick| tick.sub_tick_order).collect::<Vec<_>>(), vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_untyped_block_record_and_typed_zero_are_distinguished() {
+        let make_tick = |x: i32, typed: bool| {
+            let mut entry = Compound::new();
+            entry.put_int("i", 0);
+            if typed { entry.put_byte("Typed", 1); }
+            entry.put_int("x", x);
+            entry.put_int("y", 64);
+            entry.put_int("z", 0);
+            entry.put_int("t", 1);
+            entry.put_int("p", 0);
+            Tag::Compound(entry)
+        };
+        let records = parse_block_ticks(Some(&vec![make_tick(1, false), make_tick(2, true)]), 10).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(!records[0].typed, "legacy i=0 remains untyped");
+        assert!(records[1].typed, "new marker preserves the valid typed ID 0");
+        assert_eq!(records.iter().map(|tick| tick.sub_tick_order).collect::<Vec<_>>(), vec![0, 1]);
     }
 }

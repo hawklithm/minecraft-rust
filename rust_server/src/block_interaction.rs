@@ -7635,10 +7635,12 @@ impl BlockWorld {
         // the cell above next tick (vanilla `neighborChanged` ->
         // `scheduleTick(pos, 1, NORMAL)`).
         self.block_ticks
-            .schedule(pos, 1, crate::block_ticks::TickPriority::Normal);
+            .schedule_block(id, pos, 1, crate::block_ticks::TickPriority::Normal);
         let (sx, sy, sz) = pos;
+        let above = (sx, sy + 1, sz);
+        let above_id = self.block(above).unwrap_or(0);
         self.block_ticks
-            .schedule((sx, sy + 1, sz), 1, crate::block_ticks::TickPriority::Normal);
+            .schedule_block(above_id, above, 1, crate::block_ticks::TickPriority::Normal);
         // E97: a plain `set_block` returns to the default state, clearing any
         // property override.
         // E133: fences / panes / walls take their four connection
@@ -8249,10 +8251,16 @@ impl BlockWorld {
     pub fn tick_block_ticks(&mut self) -> Vec<(Pos, u32)> {
         let now = self.block_ticks.ticks + 1;
         self.block_ticks.advance(now);
-        let due = self.block_ticks.collect_due(now);
+        let due = self.block_ticks.collect_due_ticks(now);
         let mut removed = Vec::new();
-        for pos in due {
+        for tick in due {
+            let pos = tick.pos;
             let Some(id) = self.block(pos) else { continue };
+            if tick.block_id.is_some_and(|scheduled_id| scheduled_id != id) {
+                // Vanilla ServerLevel.tickBlock consumes a scheduled tick whose
+                // BlockState no longer matches its saved block type.
+                continue;
+            }
             if id == 0 {
                 continue;
             }
@@ -9188,7 +9196,8 @@ impl BlockWorld {
             // `FireBlock#onPlace` 调度首次 tick：30..39 tick。set_block 已排了
             // 1-tick canSurvive；覆盖为原生首次延迟。
             let delay = 30 + (self.crops.next_u32() % 10);
-            self.block_ticks.reschedule_at(
+            self.block_ticks.reschedule_block_at(
+                fire,
                 pos,
                 self.block_ticks.ticks + delay as u64,
                 crate::block_ticks::TickPriority::Normal,
@@ -9206,7 +9215,8 @@ impl BlockWorld {
         };
         // 重新调度下一次 30..39 tick（覆盖任何残留的 1-tick 探针）。
         let delay = 30 + (self.crops.next_u32() % 10);
-        self.block_ticks.reschedule_at(
+        self.block_ticks.reschedule_block_at(
+            fire,
             pos,
             self.block_ticks.ticks + delay as u64,
             crate::block_ticks::TickPriority::Normal,
@@ -9275,7 +9285,8 @@ impl BlockWorld {
                     self.states.insert(n, new_state);
                     self.prop_broadcast.push((n, new_state));
                     let delay = 30 + (self.crops.next_u32() % 10);
-                    self.block_ticks.reschedule_at(
+                    self.block_ticks.reschedule_block_at(
+                        fire,
                         n,
                         self.block_ticks.ticks + delay as u64,
                         crate::block_ticks::TickPriority::Normal,
@@ -9331,7 +9342,8 @@ impl BlockWorld {
             let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
             if self.set_block_with_props(target, fire, &props) {
                 let delay = 30 + (self.crops.next_u32() % 10);
-                self.block_ticks.reschedule_at(
+                self.block_ticks.reschedule_block_at(
+                    fire,
                     target,
                     self.block_ticks.ticks + delay as u64,
                     crate::block_ticks::TickPriority::Normal,
@@ -11543,6 +11555,24 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_block_type_mismatch_is_consumed_without_running_current_block() {
+        let mut world = BlockWorld::new(4262);
+        world.get_or_generate(0, 0);
+        let fire = crate::worldgen::block_id("fire").unwrap();
+        let oak_log = crate::worldgen::block_id("oak_log").unwrap();
+        let pos = (6, 70, 6);
+        assert!(world.set_block(pos, fire));
+        world.block_ticks.clear();
+
+        // Native ServerLevel.tickBlock consumes a scheduled oak-log tick at a
+        // position now containing fire, without invoking FireBlock#tick.
+        world.block_ticks.schedule_block(oak_log, pos, 0, crate::block_ticks::TickPriority::Normal);
+        world.tick_block_ticks();
+        assert_eq!(world.block(pos), Some(fire));
+        assert_eq!(world.block_ticks.pending(), 0, "mismatched queued type is consumed, not retargeted");
+    }
+
+    #[test]
     fn production_loot_copies_container_name_contents_and_block_state() {
         use component_core::{Tag, Value};
         let pos = (5, 70, 5);
@@ -11865,8 +11895,8 @@ mod tests {
         let mut world = BlockWorld::with_storage(4310, &dir);
         world.get_or_generate(0, 0);
         world.clock.game_time = 100;
-        world.block_ticks.schedule_at((7, 70, 7), 104, crate::block_ticks::TickPriority::Normal);
-        world.block_ticks.schedule_at((6, 70, 6), 105, crate::block_ticks::TickPriority::High);
+        world.block_ticks.schedule_block_at(crate::worldgen::block_id("stone").unwrap(), (7, 70, 7), 104, crate::block_ticks::TickPriority::Normal);
+        world.block_ticks.schedule_block_at(crate::worldgen::block_id("oak_log").unwrap(), (6, 70, 6), 105, crate::block_ticks::TickPriority::High);
         // Mirror the runtime clock base for the fluid queue before snapshotting.
         world.fluid.advance(100);
         world.fluid.schedule((8, 70, 8), crate::fluids::FluidKind::Water, 6);
