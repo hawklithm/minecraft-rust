@@ -27,6 +27,12 @@ mod entity_target_tests {
     use super::*;
     use crate::world::ClientEntity;
 
+    // Pinned 26.3 EntityTypeIds: endermite=43, ender_dragon=44, interaction=70, player=159.
+    const PLAYER: u32 = 159;
+    const ENDERMITE: u32 = 43;
+    const ENDER_DRAGON: u32 = 44;
+    const INTERACTION: u32 = 70;
+
     #[test]
     fn ray_aabb_rejects_misses_parallel_axes_and_invalid_bounds() {
         assert_eq!(ray_aabb_fraction([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [-1.0, -1.0, 1.0], [1.0, 1.0, 3.0]), Some(0.25));
@@ -39,16 +45,18 @@ mod entity_target_tests {
     #[test]
     fn entity_pick_chooses_nearest_on_ray_skips_local_and_enforces_reach() {
         let entities = [
-            ClientEntity { id: 7, kind: 0, x: 0.0, y: 0.0, z: 0.5 }, // local
-            ClientEntity { id: 9, kind: 0, x: 0.0, y: 0.0, z: 2.5 },
-            ClientEntity { id: 10, kind: 0, x: 0.0, y: 0.0, z: 4.5 },
-            ClientEntity { id: 11, kind: 0, x: 5.0, y: 0.0, z: 1.0 },
+            ClientEntity { id: 7, kind: PLAYER, x: 0.0, y: 0.0, z: 0.5 }, // local
+            ClientEntity { id: 9, kind: PLAYER, x: 0.0, y: 0.0, z: 2.5 },
+            ClientEntity { id: 10, kind: PLAYER, x: 0.0, y: 0.0, z: 4.5 },
+            ClientEntity { id: 11, kind: PLAYER, x: 5.0, y: 0.0, z: 1.0 },
         ];
         let hit = pick_entity([0.0, 1.0, 0.0], [0.0, 1.0, 6.0], entities, 7, 3.0).unwrap();
         assert_eq!(hit.entity_id, 9);
-        assert!((hit.distance - 2.2).abs() < 1e-12);
+        // Registry dimensions are f32 (0.6f), so the half-width carries its
+        // native float rounding into this f64 intersection distance.
+        assert!((hit.distance - 2.2).abs() < 1e-7);
         assert!((hit.position[0]).abs() < 1e-12 && (hit.position[1] - 1.0).abs() < 1e-12);
-        assert!((hit.position[2] - 2.2).abs() < 1e-12);
+        assert!((hit.position[2] - 2.2).abs() < 1e-7);
     }
 
     #[test]
@@ -59,6 +67,34 @@ mod entity_target_tests {
         let behind = EntityHit { distance: 4.0, ..entity };
         assert!(matches!(choose_target(block, Some(behind), [0.0, 1.0, 0.0]), TargetResult::Block(PickResult::Exact(_))));
         assert!(matches!(choose_target(PickResult::Miss, Some(entity), [0.0; 3]), TargetResult::Entity(_)));
+    }
+
+    #[test]
+    fn registered_default_dimensions_drive_small_and_large_entity_hits() {
+        let small = ClientEntity { id: 21, kind: ENDERMITE, x: 0.0, y: 0.0, z: 2.0 };
+        // The old generic proxy reached x=0.3; endermite's registry width is 0.4.
+        assert!(pick_entity([0.25, 0.15, 0.0], [0.25, 0.15, 4.0], [small], 7, 3.0).is_none());
+        assert_eq!(pick_entity([0.19, 0.15, 0.0], [0.19, 0.15, 4.0], [small], 7, 3.0).unwrap().entity_id, 21);
+
+        let large = ClientEntity { id: 22, kind: ENDER_DRAGON, x: 0.0, y: 0.0, z: 0.0 };
+        // The 16-wide registered dragon box reaches a ray outside the old proxy.
+        assert_eq!(pick_entity([10.0, 1.0, 0.0], [0.0, 1.0, 0.0], [large], 7, 3.0).unwrap().entity_id, 22);
+    }
+
+    #[test]
+    fn unknown_and_zero_dimension_types_are_not_guessed_as_targets() {
+        let unknown = ClientEntity { id: 30, kind: u32::MAX, x: 0.0, y: 0.0, z: 2.0 };
+        let zero_size = ClientEntity { id: 31, kind: INTERACTION, x: 0.0, y: 0.0, z: 2.0 };
+        assert!(pick_entity([0.0, 1.0, 0.0], [0.0, 1.0, 4.0], [unknown, zero_size], 7, 3.0).is_none());
+    }
+
+    #[test]
+    fn default_dimensions_keep_reach_and_exact_block_occlusion() {
+        let player = ClientEntity { id: 40, kind: PLAYER, x: 0.0, y: 0.0, z: 3.0 };
+        let hit = pick_entity([0.0, 1.0, 0.0], [0.0, 1.0, 6.0], [player], 7, 3.0).unwrap();
+        let block = PickResult::Exact(BlockHit { world: [0.0, 1.0, 2.5], block: [0, 1, 2], face: Face::North, inside: false });
+        assert!(matches!(choose_target(block, Some(hit), [0.0, 1.0, 0.0]), TargetResult::Block(_)));
+        assert!(pick_entity([0.0, 1.0, 0.0], [0.0, 1.0, 6.0], [player], 7, 2.69).is_none());
     }
 }
 
@@ -122,7 +158,7 @@ pub struct EntityHit {
 }
 
 /// Intersects a finite segment with one entity AABB and returns its first hit
-/// as a segment fraction. Entity dimensions are the client's generic proxy.
+/// as a segment fraction. This helper models only an axis-aligned box.
 pub fn ray_aabb_fraction(
     from: [f64; 3], to: [f64; 3], min: [f64; 3], max: [f64; 3],
 ) -> Option<f64> {
@@ -148,8 +184,8 @@ pub fn ray_aabb_fraction(
     (exit >= 0.0 && enter <= 1.0).then_some(enter.clamp(0.0, 1.0))
 }
 
-/// Native entity selection order over the current position table. The generic
-/// 0.6×1.8 box is a deliberate proxy until per-type Native pick shapes exist.
+/// Pick against the registered default dimensions for each entity type. This
+/// does not account for instance-specific dimensions, pickability, or pick radius.
 pub fn pick_entity(
     from: [f64; 3], to: [f64; 3], entities: impl IntoIterator<Item = crate::world::ClientEntity>,
     ignored_id: u32, max_distance: f64,
@@ -160,8 +196,15 @@ pub fn pick_entity(
     entities.into_iter().filter(|e| e.id != ignored_id).filter_map(|entity| {
         let pos = [entity.x, entity.y, entity.z];
         if pos.iter().any(|v| !v.is_finite()) { return None; }
-        let min = [entity.x - 0.3, entity.y, entity.z - 0.3];
-        let max = [entity.x + 0.3, entity.y + 1.8, entity.z + 0.3];
+        let (width, height) = rust_server::entity_dimensions_by_id(entity.kind)?;
+        let width = width as f64;
+        let height = height as f64;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let half_width = width * 0.5;
+        let min = [entity.x - half_width, entity.y, entity.z - half_width];
+        let max = [entity.x + half_width, entity.y + height, entity.z + half_width];
         let fraction = ray_aabb_fraction(from, to, min, max)?;
         let distance = fraction * segment_length;
         if distance > max_distance { return None; }

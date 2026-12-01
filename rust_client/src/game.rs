@@ -65,6 +65,10 @@ mod entity_target_session_tests {
         session
     }
 
+    fn player_kind() -> u32 {
+        159 // pinned 26.3 EntityTypeIds: player
+    }
+
     fn stone_world() -> World {
         use crate::world::{ChunkData, SectionData};
         let mut world = World::new();
@@ -84,20 +88,20 @@ mod entity_target_session_tests {
         let session = active_session(World::new());
         {
             let mut entities = session.entities.lock().unwrap();
-            entities.insert(ClientEntity { id: 7, kind: 0, x: 0.5, y: 64.0, z: 0.5 });
-            entities.insert(ClientEntity { id: 9, kind: 0, x: 0.5, y: 64.0, z: 2.5 });
+            entities.insert(ClientEntity { id: 7, kind: player_kind(), x: 0.5, y: 64.0, z: 0.5 });
+            entities.insert(ClientEntity { id: 9, kind: player_kind(), x: 0.5, y: 64.0, z: 2.5 });
         }
         assert!(matches!(session.pick_target(1.0), TargetResult::Entity(hit) if hit.entity_id == 9));
         session.entities.lock().unwrap().remove(&[9]);
         assert!(matches!(session.pick_target(1.0), TargetResult::Miss));
-        session.entities.lock().unwrap().insert(ClientEntity { id: 10, kind: 0, x: 4.5, y: 64.0, z: 2.5 });
+        session.entities.lock().unwrap().insert(ClientEntity { id: 10, kind: player_kind(), x: 4.5, y: 64.0, z: 2.5 });
         assert!(matches!(session.pick_target(1.0), TargetResult::Miss), "off-axis remote entity is not a target");
     }
 
     #[test]
     fn production_target_pick_keeps_a_block_in_front_of_an_entity() {
         let session = active_session(stone_world());
-        session.entities.lock().unwrap().insert(ClientEntity { id: 9, kind: 0, x: 0.5, y: 64.0, z: 3.0 });
+        session.entities.lock().unwrap().insert(ClientEntity { id: 9, kind: player_kind(), x: 0.5, y: 64.0, z: 3.0 });
         assert!(matches!(session.pick_target(1.0), TargetResult::Block(PickResult::Exact(hit)) if hit.block == [0, 65, 1]));
     }
 
