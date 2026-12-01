@@ -234,7 +234,12 @@ impl BlockWorld {
     /// AABB（0.98 × 0.7）膨胀 0.2 内的生物沿远离车心的方向被推开。
     fn push_entities(&mut self, cart: &Cart) {
         const PUSH: f64 = 0.1;
+        let dying: std::collections::BTreeSet<u32> = self.mobs.keys().copied()
+            .filter(|id| self.is_mob_dying(*id)).collect();
         for mob in self.mobs.values_mut() {
+            if dying.contains(&mob.id) {
+                continue;
+            }
             let (dx, dz) = (mob.x - cart.x, mob.z - cart.z);
             if dx.abs() > MINECART_WIDTH * 0.5 + 0.2 || dz.abs() > MINECART_WIDTH * 0.5 + 0.2 {
                 continue;
@@ -1189,6 +1194,33 @@ mod tests {
         let mob = w.mobs.get(&9001).unwrap();
         assert!(mob.x > 9.0, "矿车应把生物推开: {}", mob.x);
         let _ = id;
+    }
+
+    #[test]
+    fn moving_cart_does_not_push_mob_during_death_window() {
+        let mut w = flat_rails(8..=13, 62, 8);
+        let zombie_type = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+        w.mobs.insert(9002, crate::mob_spawn::Mob {
+            id: 9002,
+            entity_type: zombie_type,
+            category: crate::entity_types::MobCategory::Monster,
+            x: 9.0,
+            y: 62.1,
+            z: 8.5,
+            age: 0,
+        });
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 0.1;
+        w.mob_vitals.insert(9002, vitals);
+        assert!(w.hurt_mob(9002, 10.0, &crate::damage::DamageSource::of_type("player_attack"))
+            .expect("lethal hit").died);
+        let before = (w.mobs[&9002].x, w.mobs[&9002].y, w.mobs[&9002].z);
+
+        w.spawn_minecart((8, 62, 8), 0.4, 0.0);
+        w.tick_minecarts();
+        let mob = &w.mobs[&9002];
+        assert_eq!((mob.x, mob.y, mob.z), before, "dying entity remains in place");
+        assert!(w.is_mob_dying(9002));
     }
 
     #[test]

@@ -734,6 +734,11 @@ impl MobSpawner {
     fn despawn(&mut self, world: &mut BlockWorld, players: &[(f64, f64, f64)], outcome: &mut SpawnOutcome) {
         let mut remove = Vec::new();
         for mob in world.mobs.values() {
+            // A lethal hit owns the entity until its 20-tick death animation
+            // finishes; distance cleanup must not truncate that lifecycle.
+            if world.is_mob_dying(mob.id) {
+                continue;
+            }
             let despawn = mob.category.despawn_distance() as f64;
             let mut far = true;
             for p in players {
@@ -1213,6 +1218,32 @@ mod tests {
         assert_eq!(MobCategory::WaterAmbient.despawn_distance(), 64);
         assert_eq!(MobCategory::Monster.despawn_distance(), 128);
         assert_eq!(MobCategory::Monster.no_despawn_distance(), 32);
+    }
+
+    #[test]
+    fn natural_spawner_does_not_remove_mob_during_death_window() {
+        let mut w = flat_ocean();
+        let mob = Mob {
+            id: 501,
+            entity_type: ENTITY_TYPES.id_of("zombie").unwrap() as u32,
+            category: MobCategory::Monster,
+            x: 5000.0,
+            y: 61.0,
+            z: 5000.0,
+            age: 0,
+        };
+        w.mobs.insert(mob.id, mob);
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 0.1;
+        w.mob_vitals.insert(mob.id, vitals);
+        let lethal = w.hurt_mob(mob.id, 10.0, &crate::damage::DamageSource::of_type("player_attack"))
+            .expect("lethal hit");
+        assert!(lethal.died);
+
+        let outcome = w.tick_spawns(true);
+        assert!(!outcome.removed.contains(&mob.id));
+        assert!(w.mobs.contains_key(&mob.id));
+        assert!(w.is_mob_dying(mob.id));
     }
 
     #[test]

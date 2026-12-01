@@ -243,6 +243,9 @@ fn segment_aabb_t(
 }
 
 fn mob_hit_t(world: &BlockWorld, id: u32, start: (f64, f64, f64), end: (f64, f64, f64)) -> Option<f64> {
+    if world.is_mob_dying(id) {
+        return None;
+    }
     let Some(mob) = world.mobs.get(&id) else { return None };
     let Some(t) = ENTITY_TYPES.by_id(mob.entity_type as usize) else { return None };
     let hw = t.width as f64 * 0.5 + ARROW_HIT_INFLATE;

@@ -437,6 +437,11 @@ impl MobAi {
         }
     }
 
+    /// Forget the runtime brain when an entity is finally removed.
+    pub fn remove_mob(&mut self, id: u32) {
+        self.brains.remove(&id);
+    }
+
     fn next_u64(&mut self) -> u64 {
         let mut x = self.rng;
         x ^= x << 13;
@@ -461,6 +466,9 @@ impl MobAi {
         let players = world.player_positions();
         let ids: Vec<u32> = world.mobs.keys().copied().collect();
         for id in ids {
+            if world.is_mob_dying(id) {
+                continue;
+            }
             let Some(mob) = world.mobs.get(&id).copied() else { continue };
             let path = ENTITY_TYPES
                 .by_id(mob.entity_type as usize)
@@ -800,7 +808,7 @@ impl MobAi {
         let mut taken: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for i in 0..ids.len() {
             let a = ids[i];
-            if taken.contains(&a) {
+            if taken.contains(&a) || world.is_mob_dying(a) {
                 continue;
             }
             let (Some(ma), Some(ba)) = (world.mobs.get(&a).copied(), self.brains.get(&a).cloned())
@@ -811,7 +819,8 @@ impl MobAi {
                 continue;
             }
             for &b in &ids[i + 1..] {
-                if taken.contains(&b) || world.mobs.get(&b).map(|m| m.entity_type) != Some(ma.entity_type) {
+                if taken.contains(&b) || world.is_mob_dying(b)
+                    || world.mobs.get(&b).map(|m| m.entity_type) != Some(ma.entity_type) {
                     continue;
                 }
                 let Some(bb) = self.brains.get(&b).cloned() else { continue };
@@ -1168,6 +1177,30 @@ mod tests {
     }
 
     #[test]
+    fn dying_mob_skips_ai_tick_and_preserves_its_brain_until_cleanup() {
+        let mut w = flat_world();
+        add_mob(&mut w, 3007, "zombie", 8.0, 62.0, 8.0);
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 0.1;
+        w.mob_vitals.insert(3007, vitals);
+        assert!(w.hurt_mob(3007, 10.0, &crate::damage::DamageSource::of_type("player_attack"))
+            .expect("lethal hit").died);
+
+        let mut ai = MobAi::new(47);
+        let mut brain = MobBrain::new((8.0, 62.0, 8.0));
+        brain.fuse = 17;
+        brain.fire_ticks = 9;
+        ai.brains.insert(3007, brain);
+        let before = (w.mobs[&3007].x, w.mobs[&3007].y, w.mobs[&3007].z);
+        let outcome = ai.tick(&mut w);
+        assert!(outcome.moves.is_empty() && outcome.melee_hits.is_empty());
+        assert_eq!((w.mobs[&3007].x, w.mobs[&3007].y, w.mobs[&3007].z), before);
+        assert_eq!(ai.brains[&3007].ticks, 0);
+        assert_eq!(ai.brains[&3007].fuse, 17);
+        assert_eq!(ai.brains[&3007].fire_ticks, 9);
+    }
+
+    #[test]
     fn e120_blocked_ground_mob_jumps() {
         let mut w = flat_world();
         // A one-block wall directly in front of the walking zombie.
@@ -1428,6 +1461,28 @@ mod breeding_tests {
         }
         // 冷却期内再喂：被拒。
         assert_eq!(w.feed_mob(201, "wheat"), crate::block_interaction::FeedOutcome::Cooling);
+    }
+
+    #[test]
+    fn dying_animal_cannot_be_used_as_a_breeding_partner() {
+        let mut w = flat_world();
+        add(&mut w, 203, "cow", 5.0, 5.0);
+        add(&mut w, 204, "cow", 8.0, 5.0);
+        assert_eq!(w.feed_mob(203, "wheat"), crate::block_interaction::FeedOutcome::Loved);
+        assert_eq!(w.feed_mob(204, "wheat"), crate::block_interaction::FeedOutcome::Loved);
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 0.1;
+        w.mob_vitals.insert(203, vitals);
+        assert!(w.hurt_mob(203, 10.0, &crate::damage::DamageSource::of_type("player_attack"))
+            .expect("lethal hit").died);
+
+        let outcome = w.tick_ai();
+        assert_eq!(outcome.breeding, 0);
+        assert!(outcome.babies.is_empty());
+        assert!(w.mobs.contains_key(&203), "dying parent remains until cleanup");
+        assert!(w.is_mob_dying(203));
+        assert!(w.mob_ai.brains[&204].love_ticks > 0,
+            "living mate's love timer continues without producing a child");
     }
 
     #[test]

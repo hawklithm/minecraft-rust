@@ -3192,16 +3192,8 @@ async fn configuration_stage(
                             }
                         }
                         if hit.died {
-                            // 死亡动画 + 移除 + 战利品
-                            let payload = crate::death::encode_entity_event(
-                                eid,
-                                crate::death::ENTITY_EVENT_DEATH,
-                            );
-                            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
-                            let mut buf = Vec::new();
-                            crate::protocol::write_varint(&mut buf, 1);
-                            crate::protocol::write_varint(&mut buf, target);
-                            let _ = conn.write_packet_plain(CB_REMOVE_ENTITIES, &buf).await;
+                            // hurt_mob queued the shared death event. Keep the mob tracked
+                            // for its Native 20-tick death window; materialize drops here.
                             // 先把掉落实体建好、把载荷算出来，再放锁发包
                             // （MutexGuard 不能跨 await）。
                             let drop_packets: Vec<(Vec<u8>, Vec<u8>)> = {
@@ -3513,6 +3505,11 @@ async fn configuration_stage(
                         continue;
                     }
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if w.is_mob_dying(eid) {
+                        // A dying mob no longer accepts feeding, taming, or a
+                        // trade-screen open request.
+                        continue;
+                    }
                     let inv = w.join_inventory(player_key);
                     let selected = inv.selected();
                     let held = inv.slot(selected);
@@ -3712,16 +3709,20 @@ async fn configuration_stage(
                         Some((crate::containers::MenuKind::Merchant, villager)) => {
                             // E136: validate against this villager's actual
                             // offer list (professions have 2–3 offers).
+                            if world.is_mob_dying(villager) {
+                                false
+                            } else {
                             let profession = world.villager_profession(villager);
                             let offers = world.open_merchant(villager, profession).offers.len() as u32;
                             if index < offers {
                                 world.selected_trades.insert(player_key, index);
                                 // `MerchantContainer#setSelectionHint` ->
                                 // `updateSellItem`.
-                                world.refresh_merchant_result(villager, index);
+                                world.refresh_merchant_result(player_key, villager, index);
                                 true
                             } else {
                                 false
+                            }
                             }
                         }
                         _ => false,
@@ -4957,6 +4958,13 @@ fn queue_entity_tracking(
         if let Some(equipment) = encode_pairing_equipment(world, mob.id, None) {
             pairing_packets.push((CB_SET_EQUIPMENT, equipment));
         }
+        // Late trackers receive the retained entity's current death state.
+        if world.is_mob_dying(mob.id) {
+            pairing_packets.push((
+                CB_ENTITY_EVENT,
+                crate::death::encode_entity_event(mob.id as i32, crate::death::ENTITY_EVENT_DEATH),
+            ));
+        }
         pairing_packets.extend(world.active_effect_packets(mob.id));
         tracked.push(TrackedAdd {
             id: mob.id,
@@ -5510,18 +5518,7 @@ fn queue_projectile_outcome(
             "arrow_mob_damage_queued",
             || format!("arrow_id={} victim_entity={} damage_event_packet={} hurt_animation_packet={}", hit.arrow, hit.victim, CB_DAMAGE_EVENT, CB_HURT_ANIMATION),
         );
-        if hit.died {
-            let payload = crate::death::encode_entity_event(
-                hit.victim as i32,
-                crate::death::ENTITY_EVENT_DEATH,
-            );
-            world.broadcast_entity(CB_ENTITY_EVENT, payload, hit.pos, 160.0);
-            let mut buf = Vec::new();
-            p::write_varint(&mut buf, 1);
-            p::write_varint(&mut buf, hit.victim);
-            world.broadcast(CB_REMOVE_ENTITIES, buf);
-        }
-        if hit.spectral && !hit.died {
+        if hit.spectral {
             world.apply_spectral_arrow_glowing_to_mob(hit.victim);
         }
     }
@@ -5717,6 +5714,55 @@ mod player_projectile_packet_tests {
             entry.packet_id == CB_UPDATE_MOB_EFFECT
                 && entry.payload == crate::game_packets_extra::encode_update_mob_effect(mob_id, glowing, 0, 200, 6)
         ).count(), 1);
+    }
+
+    #[test]
+    fn lethal_spectral_mob_hit_keeps_glowing_through_shared_death_window() {
+        let mut world = crate::block_interaction::BlockWorld::new(93);
+        world.get_or_generate(0, 0);
+        let mob_id = world.take_entity_id();
+        let type_id = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(type_id).unwrap().category;
+        world.mobs.insert(mob_id, crate::mob_spawn::Mob {
+            id: mob_id, entity_type: type_id as u32, category,
+            x: 2.0, y: 100.0, z: 0.0, age: 0,
+        });
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 0.25;
+        world.mob_vitals.insert(mob_id, vitals);
+        let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = world.shoot_bow_projectile(
+            None, (0.0, 101.0, 0.0), (3.0, 0.0, 0.0), false, false,
+            crate::projectile::ArrowKind::Spectral, crate::inventory::Stack::of(spectral_item, 1),
+        );
+        let spawn = world.tick_projectiles();
+        queue_projectile_outcome(&mut world, &spawn);
+        let outcome = world.tick_projectiles();
+        assert_eq!(outcome.hits.len(), 1);
+        assert!(outcome.hits[0].spectral && outcome.hits[0].died);
+        queue_projectile_outcome(&mut world, &outcome);
+
+        let glowing = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+        assert!(world.is_mob_dying(mob_id));
+        assert!(world.mobs.contains_key(&mob_id));
+        assert_eq!(world.mob_active_effects[&mob_id].get(glowing).unwrap().details.duration, 200);
+        assert_eq!(world.broadcast_log.iter().filter(|entry|
+            entry.packet_id == CB_ENTITY_EVENT
+                && entry.payload == crate::death::encode_entity_event(mob_id as i32, crate::death::ENTITY_EVENT_DEATH)
+        ).count(), 1, "central lethal-hit path emits one death event");
+        assert_eq!(world.broadcast_log.iter().filter(|entry|
+            entry.packet_id == CB_UPDATE_MOB_EFFECT
+                && entry.payload == crate::game_packets_extra::encode_update_mob_effect(mob_id, glowing, 0, 200, 6)
+        ).count(), 1, "accepted lethal hit still applies the spectral effect");
+        let removes_same_arrow = |payload: &[u8]| {
+            let mut offset = 0;
+            p::read_varint(payload, &mut offset) == 1
+                && p::read_varint(payload, &mut offset) == arrow
+        };
+        let removals: Vec<_> = world.broadcast_log.iter()
+            .filter(|entry| entry.packet_id == CB_REMOVE_ENTITIES).collect();
+        assert_eq!(removals.len(), 1, "impact emits exactly one removal packet");
+        assert!(removes_same_arrow(&removals[0].payload), "the removal names this arrow ID");
     }
 }
 
@@ -8362,9 +8408,6 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                             // Rebuild the cached offers so the new
                             // profession's price ladder takes effect.
                             w.merchants.remove(&villager);
-                            // E136: the payment slots of the old offer list no
-                            // longer apply.
-                            w.merchant_slots.remove(&villager);
                             let offers = w.open_merchant(villager, p).wire_offers();
                             lines.push(format!("trade profession {p} ({} offers)", offers.len()));
                         }
@@ -10849,24 +10892,8 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 let m = w.open_merchant(id, profession);
                 (m.villager_level, m.villager_xp, m.offers.len())
             };
-            // E136: the `MerchantContainer` slots (PAYMENT1 / PAYMENT2 / RESULT).
-            let slots = w.merchant_slots.get(&id).cloned().unwrap_or_default();
-            let slots: Vec<String> = slots
-                .iter()
-                .map(|s| {
-                    if s.count == 0 {
-                        "empty".to_string()
-                    } else {
-                        let name = crate::items::item_registry()
-                            .name_of(s.item.unwrap_or(0) as usize)
-                            .unwrap_or("?");
-                        format!("{name}x{}", s.count)
-                    }
-                })
-                .collect();
             format!(
-                "villager {id} profession {profession} level {level} xp {xp} offers {offers} slots [{}]",
-                slots.join(",")
+                "villager {id} profession {profession} level {level} xp {xp} offers {offers}"
             )
         }
 
