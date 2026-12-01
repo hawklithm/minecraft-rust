@@ -39,6 +39,138 @@ pub struct SavedFluidTick {
     pub sub_tick_order: i64,
 }
 
+/// Typed, validated view of the two Native chunk tick lists. This is only a
+/// decoder result: constructing it never publishes records to a runtime queue
+/// or consumes the original chunk NBT payload.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NativeChunkTickBatch {
+    pub block_ticks: Vec<SavedBlockTick>,
+    pub fluid_ticks: Vec<SavedFluidTick>,
+}
+
+/// Decode Native chunk lists while retaining their source order and raw
+/// duplicates. Native `LevelChunkTicks.unpack` assigns `-N..-1` sub-tick
+/// orders to the N saved records in each list.
+pub fn decode_native_chunk_ticks(
+    chunk_x: i32,
+    chunk_z: i32,
+    last_update: i64,
+    block_ticks: Option<&[Tag]>,
+    fluid_ticks: Option<&[Tag]>,
+) -> Result<NativeChunkTickBatch, String> {
+    Ok(NativeChunkTickBatch {
+        block_ticks: decode_native_block_ticks(chunk_x, chunk_z, last_update, block_ticks.unwrap_or(&[]))?,
+        fluid_ticks: decode_native_fluid_ticks(chunk_x, chunk_z, last_update, fluid_ticks.unwrap_or(&[]))?,
+    })
+}
+
+fn native_tick_int(entry: &Compound, key: &str, kind: &str, index: usize) -> Result<i32, String> {
+    entry.get_int(key).ok_or_else(|| format!("{kind}[{index}] field {key} is not an int"))
+}
+
+fn native_tick_identifier(entry: &Compound, kind: &str, index: usize) -> Result<crate::registry::Identifier, String> {
+    let raw = match entry.get("i") {
+        Some(Tag::String(value)) => value,
+        Some(_) => return Err(format!("{kind}[{index}] field i is not a string")),
+        None => return Err(format!("{kind}[{index}] is missing field i")),
+    };
+    let identifier = crate::registry::Identifier::parse(raw)
+        .map_err(|_| format!("{kind}[{index}] has invalid registry identifier {raw:?}"))?;
+    let canonical = format!("{}:{}", identifier.namespace(), identifier.path());
+    if canonical != *raw {
+        return Err(format!("{kind}[{index}] registry identifier is not canonical: {raw:?}"));
+    }
+    Ok(identifier)
+}
+
+fn native_tick_due(last_update: i64, delay: i32, kind: &str, index: usize) -> Result<u64, String> {
+    let due = last_update.checked_add(i64::from(delay))
+        .ok_or_else(|| format!("{kind}[{index}] LastUpdate + delay overflows i64"))?;
+    u64::try_from(due).map_err(|_| format!("{kind}[{index}] due tick {due} is negative or not representable"))
+}
+
+fn native_tick_priority(value: i32) -> i8 {
+    // Native TickPriority.CODEC uses TickPriority.byValue(int), which clamps
+    // values outside the registered -3..=3 range to the nearest extreme.
+    value.clamp(-3, 3) as i8
+}
+
+fn native_tick_order(index: usize, len: usize, kind: &str) -> Result<i64, String> {
+    let index = i64::try_from(index).map_err(|_| format!("{kind} list index exceeds i64"))?;
+    let len = i64::try_from(len).map_err(|_| format!("{kind} list length exceeds i64"))?;
+    index.checked_sub(len).ok_or_else(|| format!("{kind} subTickOrder overflow"))
+}
+
+fn validate_native_chunk_pos(
+    x: i32, z: i32, chunk_x: i32, chunk_z: i32, kind: &str, index: usize,
+) -> Result<(), String> {
+    if x.div_euclid(16) != chunk_x || z.div_euclid(16) != chunk_z {
+        return Err(format!("{kind}[{index}] position ({x}, _, {z}) is outside chunk ({chunk_x}, {chunk_z})"));
+    }
+    Ok(())
+}
+
+fn decode_native_block_ticks(
+    chunk_x: i32, chunk_z: i32, last_update: i64, tags: &[Tag],
+) -> Result<Vec<SavedBlockTick>, String> {
+    let mut out = Vec::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        let kind = "block_ticks";
+        let Tag::Compound(entry) = tag else { return Err(format!("{kind}[{index}] is not a compound")); };
+        let identifier = native_tick_identifier(entry, kind, index)?;
+        if identifier.namespace() != "minecraft" {
+            return Err(format!("{kind}[{index}] unsupported block namespace {}", identifier.namespace()));
+        }
+        let block_id = crate::worldgen::block_id(identifier.path())
+            .ok_or_else(|| format!("{kind}[{index}] unknown or unmodeled block {}", identifier))?;
+        let x = native_tick_int(entry, "x", kind, index)?;
+        let y = native_tick_int(entry, "y", kind, index)?;
+        let z = native_tick_int(entry, "z", kind, index)?;
+        validate_native_chunk_pos(x, z, chunk_x, chunk_z, kind, index)?;
+        let delay = native_tick_int(entry, "t", kind, index)?;
+        let priority = native_tick_priority(native_tick_int(entry, "p", kind, index)?);
+        out.push(SavedBlockTick {
+            block_id,
+            typed: true,
+            pos: (x, y, z),
+            trigger_tick: native_tick_due(last_update, delay, kind, index)?,
+            priority,
+            sub_tick_order: native_tick_order(index, tags.len(), kind)?,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_native_fluid_ticks(
+    chunk_x: i32, chunk_z: i32, last_update: i64, tags: &[Tag],
+) -> Result<Vec<SavedFluidTick>, String> {
+    let mut out = Vec::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        let kind = "fluid_ticks";
+        let Tag::Compound(entry) = tag else { return Err(format!("{kind}[{index}] is not a compound")); };
+        let identifier = native_tick_identifier(entry, kind, index)?;
+        let fluid_id = match (identifier.namespace(), identifier.path()) {
+            ("minecraft", "water") => crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as u32,
+            ("minecraft", "lava") => crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Lava) as u32,
+            _ => return Err(format!("{kind}[{index}] unknown or unmodeled fluid {identifier}")),
+        };
+        let x = native_tick_int(entry, "x", kind, index)?;
+        let y = native_tick_int(entry, "y", kind, index)?;
+        let z = native_tick_int(entry, "z", kind, index)?;
+        validate_native_chunk_pos(x, z, chunk_x, chunk_z, kind, index)?;
+        let delay = native_tick_int(entry, "t", kind, index)?;
+        let priority = native_tick_priority(native_tick_int(entry, "p", kind, index)?);
+        out.push(SavedFluidTick {
+            fluid_id,
+            pos: (x, y, z),
+            trigger_tick: native_tick_due(last_update, delay, kind, index)?,
+            priority,
+            sub_tick_order: native_tick_order(index, tags.len(), kind)?,
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledTicksSavedData {
     pub game_ticks: u64,
@@ -199,6 +331,81 @@ fn weather_levels_are_runtime_only(_weather: &Weather) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native_tick(id: Tag, x: Tag, y: Tag, z: Tag, delay: Tag, priority: Tag) -> Tag {
+        let mut entry = Compound::new();
+        entry.put("i", id);
+        entry.put("x", x);
+        entry.put("y", y);
+        entry.put("z", z);
+        entry.put("t", delay);
+        entry.put("p", priority);
+        Tag::Compound(entry)
+    }
+
+    fn named_tick(name: &str, x: i32, y: i32, z: i32, delay: i32, priority: i32) -> Tag {
+        native_tick(Tag::String(name.to_owned()), Tag::Int(x), Tag::Int(y), Tag::Int(z), Tag::Int(delay), Tag::Int(priority))
+    }
+
+    #[test]
+    fn native_decoder_preserves_same_position_types_duplicates_and_native_load_order() {
+        let tags = vec![
+            named_tick("minecraft:stone", -17, 64, -1, 5, -99),
+            named_tick("minecraft:oak_log", -17, 64, -1, 5, 0),
+            named_tick("minecraft:stone", -17, 64, -1, 8, 99),
+        ];
+        let batch = decode_native_chunk_ticks(-2, -1, 100, Some(&tags), None).unwrap();
+        let stone = crate::worldgen::block_id("stone").unwrap();
+        let oak = crate::worldgen::block_id("oak_log").unwrap();
+        assert_eq!(batch.block_ticks.iter().map(|tick| tick.block_id).collect::<Vec<_>>(), vec![stone, oak, stone]);
+        assert_eq!(batch.block_ticks.iter().map(|tick| tick.pos).collect::<Vec<_>>(), vec![(-17, 64, -1); 3]);
+        assert_eq!(batch.block_ticks.iter().map(|tick| tick.trigger_tick).collect::<Vec<_>>(), vec![105, 105, 108]);
+        assert_eq!(batch.block_ticks.iter().map(|tick| tick.priority).collect::<Vec<_>>(), vec![-3, 0, 3]);
+        assert_eq!(batch.block_ticks.iter().map(|tick| tick.sub_tick_order).collect::<Vec<_>>(), vec![-3, -2, -1]);
+        assert!(batch.block_ticks.iter().all(|tick| tick.typed));
+    }
+
+    #[test]
+    fn native_decoder_handles_negative_delay_and_negative_chunk_boundaries() {
+        let tags = vec![named_tick("minecraft:water", -16, -64, -1, -2, 3)];
+        let batch = decode_native_chunk_ticks(-1, -1, 10, None, Some(&tags)).unwrap();
+        assert_eq!(batch.fluid_ticks[0].fluid_id, crate::fluid_dynamics::fluid_id(crate::fluids::FluidKind::Water) as u32);
+        assert_eq!(batch.fluid_ticks[0].trigger_tick, 8);
+        assert_eq!(batch.fluid_ticks[0].priority, 3);
+        assert_eq!(batch.fluid_ticks[0].sub_tick_order, -1);
+        assert!(decode_native_chunk_ticks(-2, -1, 10, None, Some(&tags)).is_err(), "-16 belongs to chunk -1, not -2");
+        assert!(decode_native_chunk_ticks(-2, -1, 10,
+            Some(&[named_tick("minecraft:stone", -17, 0, -1, 0, 0)]), None).is_ok());
+    }
+
+    #[test]
+    fn native_decoder_rejects_malformed_unknown_and_misplaced_records() {
+        let malformed = [
+            Tag::Int(1),
+            native_tick(Tag::Int(1), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0)),
+            native_tick(Tag::String("minecraft:stone".into()), Tag::Long(0), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0)),
+            native_tick(Tag::String("minecraft:Stone".into()), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0)),
+            native_tick(Tag::String("minecraft:not_a_real_block".into()), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0)),
+            named_tick("mod:stone", 0, 0, 0, 0, 0),
+            named_tick("minecraft:stone", 16, 0, 0, 0, 0),
+            native_tick(Tag::String("minecraft:stone".into()), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::Int(0), Tag::String("normal".into())),
+        ];
+        for entry in malformed {
+            assert!(decode_native_chunk_ticks(0, 0, 10, Some(&[entry]), None).is_err());
+        }
+        assert!(decode_native_chunk_ticks(0, 0, 10, None,
+            Some(&[named_tick("minecraft:steam", 0, 0, 0, 0, 0)])).is_err());
+    }
+
+    #[test]
+    fn native_decoder_fails_closed_for_unrepresentable_due_times() {
+        let positive_overflow = named_tick("minecraft:stone", 0, 0, 0, 1, 0);
+        assert!(decode_native_chunk_ticks(0, 0, i64::MAX, Some(&[positive_overflow]), None).is_err());
+        let negative_due = named_tick("minecraft:stone", 0, 0, 0, -1, 0);
+        assert!(decode_native_chunk_ticks(0, 0, 0, Some(&[negative_due]), None).is_err());
+        let negative_last_update = named_tick("minecraft:stone", 0, 0, 0, 5, 0);
+        assert!(decode_native_chunk_ticks(0, 0, -6, Some(&[negative_last_update]), None).is_err());
+    }
 
     #[test]
     fn scheduled_tick_sidecar_round_trips_delays_priorities_and_order() {
