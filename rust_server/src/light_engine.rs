@@ -123,11 +123,17 @@ pub(super) fn same_state_optics(a: u32, b: u32) -> bool {
 /// value only ever increases, and `newLevel < fromLevel` always holds because
 /// opacity >= 1, so a lower level can never invalidate a higher one.
 pub fn solve(sections: &[WorldSection]) -> Vec<u8> {
+    solve_with_timing(sections, false).0
+}
+
+pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Vec<u8>, LightPerfTimes) {
     assert_eq!(sections.len(), SECTION_COUNT, "light solver needs a full chunk column");
     let mut light = vec![0u8; CELLS];
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
+    let mut times = LightPerfTimes::default();
 
     // 1. `propagateLightSources`: every emitting block starts at its emission.
+    let source_started = measure.then(std::time::Instant::now);
     for gy in 0..WORLD_CELLS_Y {
         let section = &sections[gy / SECTION_HEIGHT];
         let sy = gy % SECTION_HEIGHT;
@@ -139,12 +145,15 @@ pub fn solve(sections: &[WorldSection]) -> Vec<u8> {
                     let idx = cell_index(x, gy, z);
                     light[idx] = emission;
                     buckets[emission as usize].push(idx);
+                    if measure { times.emitter_count += 1; }
                 }
             }
         }
     }
+    times.source_scan_us = source_started.map_or(0, |started| started.elapsed().as_micros());
 
     // 2. `propagateIncrease` in level order.
+    let bfs_started = measure.then(std::time::Instant::now);
     for level in (1..=15usize).rev() {
         // Taking the bucket is safe: every enqueue below has `new < level`.
         let queue = std::mem::take(&mut buckets[level]);
@@ -176,7 +185,8 @@ pub fn solve(sections: &[WorldSection]) -> Vec<u8> {
             if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
         }
     }
-    light
+    times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
+    (light, times)
 }
 
 /// Write a solved field into the chunk's `DataLayer` storage (2048 bytes per
@@ -206,11 +216,47 @@ pub fn recompute(sections: &mut [WorldSection]) {
     apply_to_sections(sections, &light);
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LightPerfTimes {
+    pub region_input_us: u128,
+    pub source_scan_us: u128,
+    pub bfs_us: u128,
+    pub field_materialize_us: u128,
+    pub emitter_count: usize,
+    pub region_count: usize,
+    pub local_count: usize,
+}
+
+impl LightPerfTimes {
+    pub fn accumulate(&mut self, other: Self) {
+        self.region_input_us += other.region_input_us;
+        self.source_scan_us += other.source_scan_us;
+        self.bfs_us += other.bfs_us;
+        self.field_materialize_us += other.field_materialize_us;
+        self.emitter_count += other.emitter_count;
+        self.region_count += other.region_count;
+        self.local_count += other.local_count;
+    }
+}
+
+pub(crate) fn block_light_perf_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MC_LIGHT_PERF_TRACE").is_some())
+}
+
 // ---- E93: cross-chunk (3x3 region) propagation ----------------------------
 
 const REGION_CHUNKS: usize = 3;
 const REGION_WIDTH: usize = REGION_CHUNKS * WIDTH; // 48 blocks per axis
 const REGION_CELLS: usize = REGION_WIDTH * REGION_WIDTH * WORLD_CELLS_Y;
+
+fn chunk_block_origin(chunk: (i32, i32)) -> Option<(i32, i32)> {
+    let x = chunk.0.checked_mul(16)?;
+    let z = chunk.1.checked_mul(16)?;
+    x.checked_add(15)?;
+    z.checked_add(15)?;
+    Some((x, z))
+}
 
 #[inline]
 fn region_index(x: usize, y: usize, z: usize) -> usize {
@@ -234,17 +280,27 @@ pub fn solve_region(
     center: (i32, i32),
     chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
 ) -> Option<Vec<((i32, i32), Vec<u8>)>> {
+    solve_region_with_timing(center, chunks, false).0
+}
+
+pub(crate) fn solve_region_with_timing(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    measure: bool,
+) -> (Option<Vec<((i32, i32), Vec<u8>)>>, LightPerfTimes) {
+    let mut times = LightPerfTimes::default();
     let mut coords = Vec::with_capacity(REGION_CHUNKS * REGION_CHUNKS);
     for dz in -1..=1i32 {
         for dx in -1..=1i32 {
             let pos = (center.0 + dx, center.1 + dz);
             if !chunks.contains_key(&pos) {
-                return None;
+                return (None, times);
             }
             coords.push(pos);
         }
     }
 
+    let input_started = measure.then(std::time::Instant::now);
     let mut ids = vec![crate::worldgen::AIR; REGION_CELLS];
     let mut light = vec![0u8; REGION_CELLS];
     for &pos in &coords {
@@ -262,16 +318,21 @@ pub fn solve_region(
             }
         }
     }
+    times.region_input_us = input_started.map_or(0, |started| started.elapsed().as_micros());
 
     // Same level-descending bucket BFS as `solve`, but over the whole region.
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
+    let source_started = measure.then(std::time::Instant::now);
     for (i, &id) in ids.iter().enumerate() {
         let emission = emission_for_block(id);
         if emission > 0 {
             light[i] = emission;
             buckets[emission as usize].push(i);
+            if measure { times.emitter_count += 1; }
         }
     }
+    times.source_scan_us = source_started.map_or(0, |started| started.elapsed().as_micros());
+    let bfs_started = measure.then(std::time::Instant::now);
     for level in (1..=15usize).rev() {
         let queue = std::mem::take(&mut buckets[level]);
         for idx in queue {
@@ -302,7 +363,9 @@ pub fn solve_region(
             if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
         }
     }
+    times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
 
+    let materialize_started = measure.then(std::time::Instant::now);
     let mut out = Vec::with_capacity(coords.len());
     for pos in coords {
         let ox = ((pos.0 - (center.0 - 1)) as usize) * WIDTH;
@@ -318,7 +381,9 @@ pub fn solve_region(
         }
         out.push((pos, field));
     }
-    Some(out)
+    times.field_materialize_us = materialize_started.map_or(0, |started| started.elapsed().as_micros());
+    times.region_count = 1;
+    (Some(out), times)
 }
 
 
@@ -338,8 +403,21 @@ fn optical_or_opaque(state_id: u32) -> optical_state_data::NativeOptical {
 /// Solve state-aware sky light for one loaded chunk. `state_at` accepts world coordinates.
 pub fn solve_sky<F>(sections: &[WorldSection], chunk: (i32, i32), mut state_at: F) -> Vec<u8>
 where F: FnMut(i32, i32, i32) -> u32 {
+    solve_sky_with_timing(sections, chunk, state_at, false).0
+}
+
+pub(crate) fn solve_sky_with_timing<F>(
+    sections: &[WorldSection],
+    chunk: (i32, i32),
+    mut state_at: F,
+    measure: bool,
+) -> (Vec<u8>, SkyPerfTimes)
+where F: FnMut(i32, i32, i32) -> u32 {
     assert_eq!(sections.len(), SECTION_COUNT);
+    assert!(chunk_block_origin(chunk).is_some(), "sky-light chunk coordinate is outside representable block bounds");
     let mut ids = vec![0u32; CELLS];
+    let sample_started = measure.then(std::time::Instant::now);
+    let mut times = SkyPerfTimes::default();
     for gy in 0..WORLD_CELLS_Y {
         for z in 0..WIDTH { for x in 0..WIDTH {
             let index = cell_index(x, gy, z);
@@ -347,19 +425,77 @@ where F: FnMut(i32, i32, i32) -> u32 {
             let wz = chunk.1 * 16 + z as i32;
             let wy = sections.first().map_or(crate::worldgen::MIN_Y, |section| section.y as i32 * 16) + gy as i32;
             ids[index] = state_at(wx, wy, wz);
+            if measure { times.state_samples += 1; }
         }}
     }
-    solve_sky_field(&ids, WIDTH, WIDTH)
+    times.state_sample_us = sample_started.map_or(0, |started| started.elapsed().as_micros());
+    let (field, mut field_times) = solve_sky_field_with_timing(&ids, WIDTH, WIDTH, measure);
+    times.accumulate(field_times);
+    times.local_solves = 1;
+    (field, times)
 }
 
-fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
+/// Solve from the already-resolved chunk-major state snapshot used by one
+/// `take_light_updates` call. The slice order is `(y << 8) | (z << 4) | x`.
+pub(crate) fn solve_sky_resolved_chunk_with_timing(
+    sections: &[WorldSection],
+    states: &[u32],
+    measure: bool,
+) -> (Vec<u8>, SkyPerfTimes) {
+    assert_eq!(sections.len(), SECTION_COUNT);
+    assert_eq!(states.len(), CELLS);
+    let (field, mut times) = solve_sky_field_with_timing(states, WIDTH, WIDTH, measure);
+    times.state_samples = CELLS;
+    times.local_solves = 1;
+    (field, times)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SkyPerfTimes {
+    pub state_sample_us: u128,
+    pub direct_scan_us: u128,
+    pub edge_seed_us: u128,
+    pub bfs_us: u128,
+    pub field_materialize_us: u128,
+    pub state_samples: usize,
+    pub edge_seeds: usize,
+    pub queue_pops: usize,
+    pub neighbor_visits: usize,
+    pub region_solves: usize,
+    pub local_solves: usize,
+}
+
+impl SkyPerfTimes {
+    pub fn accumulate(&mut self, other: Self) {
+        self.state_sample_us += other.state_sample_us;
+        self.direct_scan_us += other.direct_scan_us;
+        self.edge_seed_us += other.edge_seed_us;
+        self.bfs_us += other.bfs_us;
+        self.field_materialize_us += other.field_materialize_us;
+        self.state_samples += other.state_samples;
+        self.edge_seeds += other.edge_seeds;
+        self.queue_pops += other.queue_pops;
+        self.neighbor_visits += other.neighbor_visits;
+        self.region_solves += other.region_solves;
+        self.local_solves += other.local_solves;
+    }
+}
+
+fn solve_sky_field_with_timing(
+    ids: &[u32],
+    width: usize,
+    depth: usize,
+    measure: bool,
+) -> (Vec<u8>, SkyPerfTimes) {
     let height = WORLD_CELLS_Y;
     let count = width * depth * height;
     assert_eq!(ids.len(), count);
     let idx = |x: usize, y: usize, z: usize| (y * depth + z) * width + x;
     let mut light = vec![0u8; count];
     let mut buckets: Vec<Vec<usize>> = (0..16).map(|_| Vec::new()).collect();
+    let mut times = SkyPerfTimes::default();
     // Native propagatesSkylightDown preserves direct 15; it is not attenuated per block.
+    let direct_started = measure.then(std::time::Instant::now);
     for z in 0..depth { for x in 0..width {
         for y in (0..height).rev() {
             let i = idx(x, y, z);
@@ -367,7 +503,9 @@ fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
             light[i] = 15;
         }
     }}
+    times.direct_scan_us = direct_started.map_or(0, |started| started.elapsed().as_micros());
     // Only direct-sky cells bordering a lower cell can increase the field.
+    let edge_started = measure.then(std::time::Instant::now);
     for z in 0..depth { for x in 0..width { for y in 0..height {
         let i=idx(x,y,z);
         if light[i]!=15 { continue; }
@@ -377,11 +515,14 @@ fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
             || (z+1<depth && light[idx(x,y,z+1)]<15)
             || (y>0 && light[idx(x,y-1,z)]<15)
             || (y+1<height && light[idx(x,y+1,z)]<15);
-        if needs_edge { buckets[15].push(i); }
+        if needs_edge { buckets[15].push(i); if measure { times.edge_seeds += 1; } }
     }}}
+    times.edge_seed_us = edge_started.map_or(0, |started| started.elapsed().as_micros());
+    let bfs_started = measure.then(std::time::Instant::now);
     for level in (1..=15usize).rev() {
         let queue = std::mem::take(&mut buckets[level]);
         for i in queue {
+            if measure { times.queue_pops += 1; }
             if light[i] != level as u8 { continue; }
             let x = i % width;
             let rest = i / width;
@@ -389,6 +530,7 @@ fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
             let y = rest / depth;
             let from = optical_or_opaque(ids[i]);
             let mut visit = |nx: usize, ny: usize, nz: usize, out: &mut Vec<u8>, qs: &mut Vec<Vec<usize>>, toward: u8, opposite: u8| {
+                if measure { times.neighbor_visits += 1; }
                 let ni = idx(nx, ny, nz);
                 let to = optical_or_opaque(ids[ni]);
                 // shortcut: only fully light-impermeable face pairs occlude; partial voxel faces are treated as open until native shape-union data is modeled.
@@ -408,24 +550,40 @@ fn solve_sky_field(ids: &[u32], width: usize, depth: usize) -> Vec<u8> {
             if y+1 < height { visit(x,y+1,z,&mut light,&mut buckets,FACE_UP,FACE_DOWN); }
         }
     }
-    light
+    times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
+    (light, times)
 }
 
 /// Solve state-aware sky over all nine loaded chunks; `None` means caller must use local fallback.
 pub fn solve_sky_region<F>(
     center: (i32, i32),
     chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
-    mut state_at: F,
+    state_at: F,
 ) -> Option<Vec<((i32, i32), Vec<u8>)>>
 where F: FnMut(i32, i32, i32) -> u32 {
-    const RW: usize = REGION_WIDTH;
+    solve_sky_region_with_timing(center, chunks, state_at, false).0
+}
+
+pub(crate) fn solve_sky_region_with_timing<F>(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    mut state_at: F,
+    measure: bool,
+) -> (Option<Vec<((i32, i32), Vec<u8>)>>, SkyPerfTimes)
+where F: FnMut(i32, i32, i32) -> u32 {
+    let mut times = SkyPerfTimes::default();
     let mut coords = Vec::with_capacity(9);
     for dz in -1..=1 { for dx in -1..=1 {
-        let p=(center.0+dx,center.1+dz);
-        if !chunks.contains_key(&p) { return None; }
+        let (Some(cx), Some(cz)) = (center.0.checked_add(dx), center.1.checked_add(dz)) else {
+            return (None, times);
+        };
+        let p=(cx,cz);
+        if chunk_block_origin(p).is_none() { return (None, times); }
+        if !chunks.contains_key(&p) { return (None, times); }
         coords.push(p);
     }}
     let mut ids=vec![0u32;REGION_CELLS];
+    let sample_started = measure.then(std::time::Instant::now);
     for &p in &coords {
         let chunk=&chunks[&p];
         let ox=((p.0-(center.0-1)) as usize)*WIDTH;
@@ -434,10 +592,76 @@ where F: FnMut(i32, i32, i32) -> u32 {
             for z in 0..WIDTH { for x in 0..WIDTH {
                 let wx=p.0*16+x as i32; let wz=p.1*16+z as i32; let wy=chunk.min_y()+gy as i32;
                 ids[region_index(ox+x,gy,oz+z)]=state_at(wx,wy,wz);
+                if measure { times.state_samples += 1; }
             }}
         }
     }
-    let field=solve_sky_field(&ids,RW,RW);
+    times.state_sample_us = sample_started.map_or(0, |started| started.elapsed().as_micros());
+    solve_sky_region_ids(center, coords, ids, times, measure)
+}
+
+/// Region counterpart to `solve_sky_region_with_timing`, reading each resolved
+/// chunk snapshot once and copying contiguous X rows into the unchanged solver
+/// input layout. No per-cell callback or map lookup occurs here.
+pub(crate) fn solve_sky_region_from_resolved_chunks(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    resolved: &std::collections::HashMap<(i32, i32), (i32, Vec<u32>)>,
+    measure: bool,
+) -> (Option<Vec<((i32, i32), Vec<u8>)>>, SkyPerfTimes) {
+    let mut times = SkyPerfTimes::default();
+    let mut coords = Vec::with_capacity(9);
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let (Some(cx), Some(cz)) = (center.0.checked_add(dx), center.1.checked_add(dz)) else {
+                return (None, times);
+            };
+            let p = (cx, cz);
+            if chunk_block_origin(p).is_none() {
+                return (None, times);
+            }
+            if !chunks.contains_key(&p) {
+                return (None, times);
+            }
+            let Some((min_y, states)) = resolved.get(&p) else {
+                return (None, times);
+            };
+            if *min_y != chunks[&p].min_y() || states.len() != CELLS {
+                return (None, times);
+            }
+            coords.push(p);
+        }
+    }
+    let mut ids = vec![0u32; REGION_CELLS];
+    let sample_started = measure.then(std::time::Instant::now);
+    for &p in &coords {
+        let (_, states) = &resolved[&p];
+        let ox = ((p.0 - (center.0 - 1)) as usize) * WIDTH;
+        let oz = ((p.1 - (center.1 - 1)) as usize) * WIDTH;
+        for y in 0..WORLD_CELLS_Y {
+            for z in 0..WIDTH {
+                let src = (y * WIDTH + z) * WIDTH;
+                let dst = region_index(ox, y, oz + z);
+                ids[dst..dst + WIDTH].copy_from_slice(&states[src..src + WIDTH]);
+            }
+        }
+    }
+    times.state_sample_us = sample_started.map_or(0, |started| started.elapsed().as_micros());
+    times.state_samples = 9 * CELLS;
+    solve_sky_region_ids(center, coords, ids, times, measure)
+}
+
+fn solve_sky_region_ids(
+    center: (i32, i32),
+    coords: Vec<(i32, i32)>,
+    ids: Vec<u32>,
+    mut times: SkyPerfTimes,
+    measure: bool,
+) -> (Option<Vec<((i32, i32), Vec<u8>)>>, SkyPerfTimes) {
+    const RW: usize = REGION_WIDTH;
+    let (field, mut field_times)=solve_sky_field_with_timing(&ids,RW,RW,measure);
+    times.accumulate(field_times);
+    let materialize_started = measure.then(std::time::Instant::now);
     let mut out=Vec::with_capacity(coords.len());
     for p in coords {
         let ox=((p.0-(center.0-1)) as usize)*WIDTH;
@@ -448,7 +672,9 @@ where F: FnMut(i32, i32, i32) -> u32 {
         }}}
         out.push((p,chunkfield));
     }
-    Some(out)
+    times.field_materialize_us = materialize_started.map_or(0, |started| started.elapsed().as_micros());
+    times.region_solves = 1;
+    (Some(out), times)
 }
 
 pub fn apply_sky_to_sections(sections: &mut [WorldSection], light: &[u8]) {
@@ -631,6 +857,27 @@ mod tests {
             crate::block_states::state_of(chunk.block_at((x&15) as usize,y,(z&15) as usize))
         }).unwrap();
         assert_eq!(at(region_field(&restored,(0,0)),15,194,0),14);
+    }
+
+    #[test]
+    fn timed_sky_region_is_byte_identical_and_reports_phase_work() {
+        let mut chunks = region();
+        put(&mut chunks.get_mut(&(0, 0)).unwrap().sections, 15, 195, 0, worldgen::STONE);
+        let state_at = |x: i32, y: i32, z: i32| {
+            let chunk = &chunks[&(x >> 4, z >> 4)];
+            crate::block_states::state_of(
+                chunk.block_at((x & 15) as usize, y, (z & 15) as usize),
+            )
+        };
+        let reference = solve_sky_region((0, 0), &chunks, state_at).unwrap();
+        let (measured, times) = solve_sky_region_with_timing((0, 0), &chunks, state_at, true);
+        assert_eq!(measured.unwrap(), reference);
+        assert_eq!(times.region_solves, 1);
+        assert_eq!(times.local_solves, 0);
+        assert_eq!(times.state_samples, REGION_CELLS);
+        assert!(times.edge_seeds > 0);
+        assert!(times.queue_pops > 0);
+        assert!(times.neighbor_visits > 0);
     }
 
     #[test]

@@ -188,6 +188,73 @@ fn sign_extend(v: i64, bits: u32) -> i64 {
 }
 
 pub type Pos = (i32, i32, i32);
+const RESOLVED_SKY_CACHE_MAX_CHUNKS: usize = 64;
+
+fn resolved_sky_cache_fits(chunk_count: usize) -> bool {
+    chunk_count <= RESOLVED_SKY_CACHE_MAX_CHUNKS
+}
+
+fn sky_chunk_origin(chunk_pos: (i32, i32)) -> Option<(i32, i32)> {
+    let x = chunk_pos.0.checked_mul(16)?;
+    let z = chunk_pos.1.checked_mul(16)?;
+    x.checked_add(15)?;
+    z.checked_add(15)?;
+    Some((x, z))
+}
+
+fn sky_region_chunk_positions(center: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+    let mut positions = Vec::with_capacity(9);
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let pos = (center.0.checked_add(dx)?, center.1.checked_add(dz)?);
+            sky_chunk_origin(pos)?;
+            positions.push(pos);
+        }
+    }
+    Some(positions)
+}
+
+#[derive(Default)]
+struct ResolvedSkyStateCache {
+    chunks: HashMap<(i32, i32), (i32, Vec<u32>)>,
+}
+
+impl ResolvedSkyStateCache {
+    fn resolve_chunk(&mut self, world: &BlockWorld, chunk_pos: (i32, i32)) -> usize {
+        if self.chunks.contains_key(&chunk_pos) {
+            return 0;
+        }
+        let Some(chunk) = world.chunks.get(&chunk_pos) else { return 0 };
+        let Some((origin_x, origin_z)) = sky_chunk_origin(chunk_pos) else { return 0 };
+        let min_y = chunk.min_y();
+        let height = chunk.sections.len() * 16;
+        let mut states = Vec::with_capacity(height * 256);
+        for gy in 0..height {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let world_x = origin_x + lx as i32;
+                    let world_z = origin_z + lz as i32;
+                    states.push(world.state_at((world_x, min_y + gy as i32, world_z)));
+                }
+            }
+        }
+        let resolved_count = states.len();
+        self.chunks.insert(chunk_pos, (min_y, states));
+        resolved_count
+    }
+
+    /// Snapshot `state_at` in chunk-major storage order. The count is nonzero
+    /// only for a chunk first resolved during this settle call.
+    fn state_at(&mut self, world: &BlockWorld, pos: Pos) -> (u32, usize) {
+        let chunk_pos = (pos.0 >> 4, pos.2 >> 4);
+        let resolved_count = self.resolve_chunk(world, chunk_pos);
+        let Some((min_y, states)) = self.chunks.get(&chunk_pos) else { return (0, 0) };
+        let yi = pos.1 - *min_y;
+        if yi < 0 || yi as usize >= states.len() / 256 { return (0, resolved_count); }
+        let index = (yi as usize * 16 + (pos.2 & 15) as usize) * 16 + (pos.0 & 15) as usize;
+        (states[index], resolved_count)
+    }
+}
 
 fn dir_normal(dir: u8) -> Pos {
     match dir {
@@ -8965,32 +9032,125 @@ impl BlockWorld {
     ) -> Vec<(i32, i32, crate::chunk_packet::LightUpdateData)> {
         use crate::chunk_packet::LightUpdateData;
         use crate::worldgen::SECTION_COUNT;
+        let trace_light = crate::light_engine::block_light_perf_trace_enabled();
+        let light_started = trace_light.then(std::time::Instant::now);
+        let mut light_perf = crate::light_engine::LightPerfTimes::default();
+        let mut sky_perf = crate::light_engine::SkyPerfTimes::default();
         let mut out = std::mem::take(&mut self.pending_light_updates);
         let dirty: std::collections::BTreeSet<(i32, i32)> = std::mem::take(&mut self.light_dirty);
         let sky_dirty: std::collections::BTreeSet<(i32, i32)> = std::mem::take(&mut self.sky_dirty);
         let mut block_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let mut sky_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
+        let block_solve_started = trace_light.then(std::time::Instant::now);
         for &(cx, cz) in &dirty {
-            if let Some(results) = crate::light_engine::solve_region((cx, cz), &self.chunks) {
+            let (region_results, region_times) = crate::light_engine::solve_region_with_timing((cx, cz), &self.chunks, trace_light);
+            light_perf.accumulate(region_times);
+            if let Some(results) = region_results {
                 for (pos, field) in results { block_solved.insert(pos, field); }
             } else if let Some(chunk) = self.chunks.get(&(cx, cz)) {
-                block_solved.insert((cx, cz), crate::light_engine::solve(&chunk.sections));
+                let (field, mut local_times) = crate::light_engine::solve_with_timing(&chunk.sections, trace_light);
+                local_times.local_count = 1;
+                light_perf.accumulate(local_times);
+                block_solved.insert((cx, cz), field);
+            }
+        }
+        let block_solve_us = block_solve_started.map_or(0, |started| started.elapsed().as_micros());
+        let sky_solve_started = trace_light.then(std::time::Instant::now);
+        // Resolve each chunk's state ids once per settle call. Region solves
+        // still visit/copy the same cells in the same order; only repeated
+        // calls through state_at are served from this immutable snapshot.
+        let mut resolved_sky_states = ResolvedSkyStateCache::default();
+        let mut sky_cache_build_us = 0u128;
+        let mut sky_cache_state_samples = 0usize;
+        // Resolve each needed chunk once before entering a solver. Its state
+        // priority remains BlockWorld::state_at; solver input then uses slices.
+        let mut chunks_to_resolve = std::collections::BTreeSet::new();
+        for &(cx, cz) in &sky_dirty {
+            if sky_chunk_origin((cx, cz)).is_none() { continue; }
+            if let Some(region_positions) = sky_region_chunk_positions((cx, cz)) {
+                let region_loaded = region_positions.iter().all(|pos| self.chunks.contains_key(pos));
+                if region_loaded {
+                    for pos in region_positions {
+                        if chunks_to_resolve.len() <= RESOLVED_SKY_CACHE_MAX_CHUNKS {
+                            chunks_to_resolve.insert(pos);
+                        }
+                    }
+                } else if self.chunks.contains_key(&(cx, cz))
+                    && chunks_to_resolve.len() <= RESOLVED_SKY_CACHE_MAX_CHUNKS
+                {
+                    chunks_to_resolve.insert((cx, cz));
+                }
+            } else if self.chunks.contains_key(&(cx, cz))
+                && chunks_to_resolve.len() <= RESOLVED_SKY_CACHE_MAX_CHUNKS
+            {
+                // The center is representable but its full 3x3 window is not;
+                // cache and solve the center with the existing local fallback.
+                chunks_to_resolve.insert((cx, cz));
+            }
+        }
+        let use_sky_state_cache = resolved_sky_cache_fits(chunks_to_resolve.len());
+        if use_sky_state_cache {
+            for chunk_pos in chunks_to_resolve {
+                let build_started = trace_light.then(std::time::Instant::now);
+                let resolved_count = resolved_sky_states.resolve_chunk(self, chunk_pos);
+                sky_cache_state_samples += resolved_count;
+                if let Some(started) = build_started {
+                    sky_cache_build_us += started.elapsed().as_micros();
+                }
             }
         }
         for &(cx, cz) in &sky_dirty {
-            if let Some(results) = crate::light_engine::solve_sky_region((cx, cz), &self.chunks, |x, y, z| self.state_at((x, y, z))) {
+            if sky_chunk_origin((cx, cz)).is_none() {
+                // Keep an unrepresentable dirty coordinate pending; never wrap
+                // it into a different block column during state sampling.
+                self.sky_dirty.insert((cx, cz));
+                continue;
+            }
+            let region_ready = sky_region_chunk_positions((cx, cz))
+                .is_some_and(|positions| positions.iter().all(|pos| self.chunks.contains_key(pos)));
+            let (region_results, region_times) = if use_sky_state_cache && region_ready {
+                crate::light_engine::solve_sky_region_from_resolved_chunks(
+                    (cx, cz), &self.chunks, &resolved_sky_states.chunks, trace_light,
+                )
+            } else if region_ready {
+                crate::light_engine::solve_sky_region_with_timing(
+                    (cx, cz), &self.chunks, |x, y, z| self.state_at((x, y, z)), trace_light,
+                )
+            } else {
+                (None, crate::light_engine::SkyPerfTimes::default())
+            };
+            sky_perf.accumulate(region_times);
+            if let Some(results) = region_results {
                 if let Some((_, field)) = results.into_iter().find(|(pos, _)| *pos == (cx, cz)) {
                     sky_solved.insert((cx, cz), field);
                 }
             } else if let Some(chunk) = self.chunks.get(&(cx, cz)) {
-                let field = crate::light_engine::solve_sky(&chunk.sections, (cx, cz), |x, y, z| self.state_at((x, y, z)));
+                let (field, local_times) = if use_sky_state_cache {
+                    if let Some((min_y, states)) = resolved_sky_states.chunks.get(&(cx, cz)) {
+                        debug_assert_eq!(*min_y, chunk.min_y());
+                        crate::light_engine::solve_sky_resolved_chunk_with_timing(
+                            &chunk.sections, states, trace_light,
+                        )
+                    } else {
+                        crate::light_engine::solve_sky_with_timing(
+                            &chunk.sections, (cx, cz), |x, y, z| self.state_at((x, y, z)), trace_light,
+                        )
+                    }
+                } else {
+                    crate::light_engine::solve_sky_with_timing(
+                        &chunk.sections, (cx, cz), |x, y, z| self.state_at((x, y, z)), trace_light,
+                    )
+                };
+                sky_perf.accumulate(local_times);
                 sky_solved.insert((cx, cz), field);
             }
         }
+        let sky_solve_us = sky_solve_started.map_or(0, |started| started.elapsed().as_micros());
         let mut order: Vec<(i32, i32)> = dirty.union(&sky_dirty).copied().collect();
         for pos in block_solved.keys().chain(sky_solved.keys()) {
             if !order.contains(pos) { order.push(*pos); }
         }
+        let apply_started = trace_light.then(std::time::Instant::now);
         for pos in order {
             let Some(chunk) = self.chunks.get_mut(&pos) else { continue };
             let before_block: Vec<Vec<i8>> = chunk.sections.iter().map(|s| s.block_light.data.clone()).collect();
@@ -9022,6 +9182,21 @@ impl BlockWorld {
                 self.dirty_chunks.insert(pos);
             }
             out.push((pos.0, pos.1, update));
+        }
+        let apply_delta_us = apply_started.map_or(0, |started| started.elapsed().as_micros());
+        if let Some(started) = light_started {
+            eprintln!(
+                "[light_perf] event=take_light_updates dirty_block_centers={} dirty_sky_centers={} region_solves={} local_solves={} emitters={} region_input_us={} source_scan_us={} bfs_us={} field_materialize_us={} block_solve_us={} sky_solve_us={} sky_region_solves={} sky_local_solves={} sky_cache_chunks={} sky_cache_state_samples={} sky_cache_build_us={} sky_solver_state_reads={} sky_state_sample_us={} sky_direct_scan_us={} sky_edge_seeds={} sky_edge_seed_us={} sky_bfs_us={} sky_queue_pops={} sky_neighbor_visits={} sky_field_materialize_us={} apply_delta_us={} total_us={} emitted_updates={}",
+                dirty.len(), sky_dirty.len(), light_perf.region_count, light_perf.local_count,
+                light_perf.emitter_count, light_perf.region_input_us, light_perf.source_scan_us,
+                light_perf.bfs_us, light_perf.field_materialize_us, block_solve_us, sky_solve_us,
+                sky_perf.region_solves, sky_perf.local_solves, resolved_sky_states.chunks.len(),
+                sky_cache_state_samples, sky_cache_build_us, sky_perf.state_samples,
+                sky_perf.state_sample_us, sky_perf.direct_scan_us, sky_perf.edge_seeds,
+                sky_perf.edge_seed_us, sky_perf.bfs_us, sky_perf.queue_pops,
+                sky_perf.neighbor_visits, sky_perf.field_materialize_us, apply_delta_us,
+                started.elapsed().as_micros(), out.len()
+            );
         }
         out
     }
@@ -11108,6 +11283,319 @@ mod tests {
         assert_eq!(world.sky_light_at((0, 65, 8)), center_zero[sample_index]);
         let neighbor_index = (((65 - crate::worldgen::MIN_Y) as usize) << 8) | (8 << 4);
         assert_eq!(world.sky_light_at((16, 65, 8)), expected_one[neighbor_index]);
+    }
+
+    fn uncached_sky_field(world: &BlockWorld, center: (i32, i32)) -> Vec<u8> {
+        if let Some(results) = crate::light_engine::solve_sky_region(
+            center, &world.chunks, |x, y, z| world.state_at((x, y, z)),
+        ) {
+            results.into_iter().find(|(pos, _)| *pos == center).unwrap().1
+        } else {
+            let chunk = &world.chunks[&center];
+            crate::light_engine::solve_sky(&chunk.sections, center, |x, y, z| world.state_at((x, y, z)))
+        }
+    }
+
+    fn uncached_sky_delta(
+        original: &crate::worldgen::WorldChunk,
+        field: &[u8],
+    ) -> crate::chunk_packet::LightUpdateData {
+        let mut chunk = original.clone();
+        let before: Vec<Vec<i8>> = chunk.sections.iter().map(|s| s.sky_light.data.clone()).collect();
+        crate::light_engine::apply_sky_to_sections(&mut chunk.sections, field);
+        let mut update = crate::chunk_packet::LightUpdateData::default();
+        for (si, section) in chunk.sections.iter().enumerate() {
+            if section.sky_light.data != before[si] {
+                if section.sky_light.data.iter().any(|&value| value != 0) {
+                    update.sky_y_mask |= 1u64 << (si + 1);
+                    update.sky_updates.push(section.sky_light.data.clone());
+                } else {
+                    update.empty_sky_y_mask |= 1u64 << (si + 1);
+                }
+            }
+        }
+        update
+    }
+
+    fn encode_cb49_light_updates(
+        updates: &[(i32, i32, crate::chunk_packet::LightUpdateData)],
+    ) -> std::collections::BTreeMap<(i32, i32), Vec<u8>> {
+        updates.iter().map(|(cx, cz, update)| {
+            let mut bytes = Vec::new();
+            crate::protocol::write_varint(&mut bytes, *cx as u32);
+            crate::protocol::write_varint(&mut bytes, *cz as u32);
+            crate::chunk_packet::write_light_data(&mut bytes, update);
+            ((*cx, *cz), bytes)
+        }).collect()
+    }
+
+    fn insert_empty_sky_region(world: &mut BlockWorld, center: (i32, i32)) {
+        for pos in sky_region_chunk_positions(center).unwrap() {
+            world.chunks.entry(pos).or_insert_with(|| empty_light_chunk(pos.0, pos.1));
+        }
+    }
+
+    fn assert_production_sky_matches_uncached(world: &mut BlockWorld, centers: &[(i32, i32)]) {
+        let expected: Vec<_> = centers.iter().map(|&pos| {
+            let field = uncached_sky_field(world, pos);
+            let delta = uncached_sky_delta(&world.chunks[&pos], &field);
+            let mut expected_chunk = world.chunks[&pos].clone();
+            crate::light_engine::apply_sky_to_sections(&mut expected_chunk.sections, &field);
+            let layers = expected_chunk.sections.iter().map(|section| section.sky_light.data.clone()).collect::<Vec<_>>();
+            (pos, field, delta, layers)
+        }).collect();
+        world.sky_dirty.clear();
+        world.light_dirty.clear();
+        world.pending_light_updates.clear();
+        world.sky_dirty.extend(centers.iter().copied());
+
+        let actual = world.take_light_updates();
+        let expected_packets: Vec<_> = expected.iter().map(|(pos, _, delta, _)| {
+            (pos.0, pos.1, delta.clone())
+        }).collect();
+        assert_eq!(encode_cb49_light_updates(&actual), encode_cb49_light_updates(&expected_packets));
+        for (pos, _field, _delta, expected_layers) in expected {
+            let actual_layers = world.chunks[&pos].sections.iter()
+                .map(|section| section.sky_light.data.clone()).collect::<Vec<_>>();
+            assert_eq!(actual_layers, expected_layers,
+                "production output must match every byte of the uncached sky field for {pos:?}");
+        }
+        assert!(world.sky_dirty.is_empty(), "valid centers must be consumed");
+    }
+
+    #[test]
+    fn resolved_sky_state_cache_preserves_state_override_and_crop_priority() {
+        let mut world = BlockWorld::new(42);
+        world.chunks.insert((0, 0), empty_light_chunk(0, 0));
+        world.chunks.insert((1, 0), empty_light_chunk(1, 0));
+        let slab = crate::worldgen::block_id("stone_slab").unwrap();
+        let wheat = crate::worldgen::block_id("wheat").unwrap();
+        let override_pos = (15, 80, 8);
+        let crop_pos = (16, 80, 8);
+        world.chunks.get_mut(&(0, 0)).unwrap().set_block_in_section(15, 80, 8, slab);
+        world.chunks.get_mut(&(1, 0)).unwrap().set_block_in_section(0, 80, 8, wheat);
+        let explicit_state = crate::state_props::state_id_or_default(
+            slab, &[("type", "top"), ("waterlogged", "true")],
+        );
+        world.states.insert(override_pos, explicit_state);
+        world.crops.set_age(crop_pos, 5);
+        assert_eq!(world.state_at(override_pos), explicit_state);
+        assert_eq!(world.state_at(crop_pos), crate::block_states::state_of(wheat) + 5);
+
+        let mut cache = ResolvedSkyStateCache::default();
+        let (cached_override, first_chunk_samples) = cache.state_at(&world, override_pos);
+        let (cached_crop, second_chunk_samples) = cache.state_at(&world, crop_pos);
+        let (cached_again, repeated_samples) = cache.state_at(&world, override_pos);
+        assert_eq!(cached_override, world.state_at(override_pos));
+        assert_eq!(cached_crop, world.state_at(crop_pos));
+        assert_eq!(cached_again, world.state_at(override_pos));
+        assert_eq!(first_chunk_samples, crate::worldgen::SECTION_COUNT * 4096);
+        assert_eq!(second_chunk_samples, crate::worldgen::SECTION_COUNT * 4096);
+        assert_eq!(repeated_samples, 0);
+        assert_eq!(cache.chunks.len(), 2);
+    }
+
+    #[test]
+    fn sky_state_cache_matches_uncached_region_and_cb49_bytes_at_chunk_border() {
+        let mut world = BlockWorld::new(42);
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                world.chunks.insert((cx, cz), empty_light_chunk(cx, cz));
+            }
+        }
+        // A roof crossing the center chunk border exercises lateral sky and
+        // both independently-windowed centers. State and crop overrides are
+        // sampled in the same chunk snapshots used by those overlapping solves.
+        for x in 14..=17 {
+            for z in 0..16 {
+                world.set_block_raw((x, 80, z), STONE);
+            }
+        }
+        let slab = crate::worldgen::block_id("stone_slab").unwrap();
+        let override_pos = (15, 80, 8);
+        world.set_block_raw(override_pos, slab);
+        world.states.insert(override_pos, crate::state_props::state_id_or_default(
+            slab, &[("type", "top"), ("waterlogged", "true")],
+        ));
+        let wheat = crate::worldgen::block_id("wheat").unwrap();
+        let crop_pos = (16, 80, 9);
+        world.set_block_raw(crop_pos, wheat);
+        world.crops.set_age(crop_pos, 5);
+
+        let centers = [(0, 0), (1, 0)];
+        let mut expected = Vec::new();
+        let mut cache = ResolvedSkyStateCache::default();
+        for cx in -1..=2 {
+            for cz in -1..=1 {
+                cache.resolve_chunk(&world, (cx, cz));
+            }
+        }
+        for center in centers {
+            let field = uncached_sky_field(&world, center);
+            let (resolved_fields, _) = crate::light_engine::solve_sky_region_from_resolved_chunks(
+                center, &world.chunks, &cache.chunks, false,
+            );
+            let resolved_center = resolved_fields.unwrap().into_iter()
+                .find(|(pos, _)| *pos == center).unwrap().1;
+            assert_eq!(resolved_center, field,
+                "chunk-sliced solver input must produce the same complete sky field");
+            expected.push((center.0, center.1,
+                uncached_sky_delta(&world.chunks[&center], &field)));
+        }
+        world.sky_dirty.clear();
+        world.light_dirty.clear();
+        world.pending_light_updates.clear();
+        world.sky_dirty.extend(centers);
+        let actual = world.take_light_updates();
+        assert_eq!(
+            encode_cb49_light_updates(&actual),
+            encode_cb49_light_updates(&expected),
+            "cached fields must produce the same CB 49 coordinate prefix, masks, and layer bytes",
+        );
+    }
+
+    #[test]
+    fn sky_state_cache_missing_neighbors_matches_uncached_local_fallback_bytes() {
+        let mut world = BlockWorld::new(42);
+        world.chunks.insert((0, 0), empty_light_chunk(0, 0));
+        world.chunks.get_mut(&(0, 0)).unwrap().set_block_in_section(8, 80, 8, STONE);
+        let center = (0, 0);
+        let field = uncached_sky_field(&world, center);
+        let mut cache = ResolvedSkyStateCache::default();
+        cache.resolve_chunk(&world, center);
+        let (resolved_field, _) = crate::light_engine::solve_sky_resolved_chunk_with_timing(
+            &world.chunks[&center].sections, &cache.chunks[&center].1, false,
+        );
+        assert_eq!(resolved_field, field,
+            "local chunk slice must produce the same complete sky field as state_at sampling");
+        let expected = vec![(0, 0, uncached_sky_delta(&world.chunks[&center], &field))];
+        world.sky_dirty.clear();
+        world.light_dirty.clear();
+        world.pending_light_updates.clear();
+        world.sky_dirty.insert(center);
+        let actual = world.take_light_updates();
+        assert_eq!(encode_cb49_light_updates(&actual), encode_cb49_light_updates(&expected));
+    }
+
+    #[test]
+    fn sky_state_cache_negative_region_matches_uncached_field_and_cb49_bytes() {
+        let mut world = BlockWorld::new(42);
+        for cx in -2..=0 {
+            for cz in -2..=0 {
+                world.chunks.insert((cx, cz), empty_light_chunk(cx, cz));
+            }
+        }
+        world.set_block_raw((-1, 80, -1), STONE);
+        let center = (-1, -1);
+        let expected_field = uncached_sky_field(&world, center);
+        let mut cache = ResolvedSkyStateCache::default();
+        for cx in -2..=0 {
+            for cz in -2..=0 {
+                cache.resolve_chunk(&world, (cx, cz));
+            }
+        }
+        let (resolved, _) = crate::light_engine::solve_sky_region_from_resolved_chunks(
+            center, &world.chunks, &cache.chunks, false,
+        );
+        let resolved_center = resolved.unwrap().into_iter()
+            .find(|(pos, _)| *pos == center).unwrap().1;
+        assert_eq!(resolved_center, expected_field);
+
+        world.sky_dirty.clear();
+        world.light_dirty.clear();
+        world.pending_light_updates.clear();
+        world.sky_dirty.insert(center);
+        let expected = vec![(center.0, center.1,
+            uncached_sky_delta(&world.chunks[&center], &expected_field))];
+        let actual = world.take_light_updates();
+        assert_eq!(encode_cb49_light_updates(&actual), encode_cb49_light_updates(&expected));
+    }
+
+    #[test]
+    fn sky_state_cache_over_limit_falls_back_without_losing_dirty_centers() {
+        assert!(resolved_sky_cache_fits(RESOLVED_SKY_CACHE_MAX_CHUNKS));
+        assert!(!resolved_sky_cache_fits(RESOLVED_SKY_CACHE_MAX_CHUNKS + 1));
+        let mut world = BlockWorld::new(42);
+        let mut centers = Vec::new();
+        for i in 0..=RESOLVED_SKY_CACHE_MAX_CHUNKS as i32 {
+            let center = (i * 3, 0);
+            world.chunks.insert(center, empty_light_chunk(center.0, center.1));
+            centers.push(center);
+        }
+        world.sky_dirty.extend(centers.iter().copied());
+        let expected: Vec<_> = centers.iter().map(|&(cx, cz)| {
+            let field = uncached_sky_field(&world, (cx, cz));
+            (cx, cz, uncached_sky_delta(&world.chunks[&(cx, cz)], &field))
+        }).collect();
+
+        let actual = world.take_light_updates();
+        assert_eq!(encode_cb49_light_updates(&actual), encode_cb49_light_updates(&expected));
+        assert!(world.sky_dirty.is_empty(), "fallback must consume the same valid dirty centers");
+    }
+
+    #[test]
+    fn sky_state_cache_exact_limit_covers_regions_and_local_fallback() {
+        let mut world = BlockWorld::new(42);
+        let region_centers = [(0, 0), (4, 0), (8, 0), (12, 0), (16, 0), (20, 0), (24, 0)];
+        for &center in &region_centers {
+            insert_empty_sky_region(&mut world, center);
+        }
+        let local_center = (100, 100);
+        world.chunks.insert(local_center, empty_light_chunk(local_center.0, local_center.1));
+        let centers = region_centers.iter().copied().chain([local_center]).collect::<Vec<_>>();
+        assert_eq!(world.chunks.len(), RESOLVED_SKY_CACHE_MAX_CHUNKS);
+        assert!(resolved_sky_cache_fits(world.chunks.len()));
+        assert!(region_centers.iter().all(|center| {
+            sky_region_chunk_positions(*center).unwrap().iter().all(|pos| world.chunks.contains_key(pos))
+        }));
+
+        assert_production_sky_matches_uncached(&mut world, &centers);
+    }
+
+    #[test]
+    fn sky_state_cache_over_limit_with_full_regions_falls_back_and_matches_uncached() {
+        let mut world = BlockWorld::new(42);
+        let centers = [
+            (0, 0), (4, 0), (8, 0), (12, 0),
+            (0, 4), (4, 4), (8, 4), (12, 4),
+        ];
+        for &center in &centers {
+            insert_empty_sky_region(&mut world, center);
+        }
+        assert_eq!(world.chunks.len(), 8 * 9);
+        assert!(!resolved_sky_cache_fits(world.chunks.len()));
+        assert!(centers.iter().all(|center| {
+            sky_region_chunk_positions(*center).unwrap().iter().all(|pos| world.chunks.contains_key(pos))
+        }));
+
+        assert_production_sky_matches_uncached(&mut world, &centers);
+    }
+
+    #[test]
+    fn sky_light_unrepresentable_chunk_coordinate_is_retained_not_wrapped() {
+        let mut world = BlockWorld::new(42);
+        let max_valid_chunk = (i32::MAX / 16, 0);
+        world.chunks.insert(max_valid_chunk,
+            empty_light_chunk(max_valid_chunk.0, max_valid_chunk.1));
+        let boundary_field = uncached_sky_field(&world, max_valid_chunk);
+        let expected_boundary = vec![(max_valid_chunk.0, max_valid_chunk.1,
+            uncached_sky_delta(&world.chunks[&max_valid_chunk], &boundary_field))];
+        world.sky_dirty.insert(max_valid_chunk);
+        let boundary_updates = world.take_light_updates();
+        assert_eq!(
+            encode_cb49_light_updates(&boundary_updates),
+            encode_cb49_light_updates(&expected_boundary),
+            "a valid edge chunk uses the local fallback when its 3x3 crosses block-coordinate bounds",
+        );
+
+        let center = (i32::MAX, 0);
+        world.chunks.insert(center, empty_light_chunk(center.0, center.1));
+        world.sky_dirty.insert(center);
+
+        let updates = world.take_light_updates();
+        assert!(updates.is_empty());
+        assert!(world.sky_dirty.contains(&center),
+            "unrepresentable chunk coordinates must remain pending for explicit handling");
     }
 
     fn export_light_fixture(
