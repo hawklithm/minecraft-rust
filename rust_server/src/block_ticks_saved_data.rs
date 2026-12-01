@@ -31,6 +31,9 @@ pub struct SavedFluidTick {
     pub trigger_tick: u64,
     /// Native `SavedTick.priority` (`p`); fluid ticks default to NORMAL.
     pub priority: i8,
+    /// Runtime FIFO order for equal trigger tick and priority. Older sidecars
+    /// omit this and are assigned a stable ordinal from their serialized list.
+    pub sub_tick_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +101,7 @@ impl ScheduledTicksSavedData {
             pos_to_compound(&mut entry, tick.pos);
             entry.put_int("t", tick.trigger_tick.saturating_sub(self.game_ticks).min(i32::MAX as u64) as i32);
             entry.put_int("p", tick.priority as i32);
+            entry.put_long("subTickOrder", tick.sub_tick_order);
             Tag::Compound(entry)
         }).collect());
         let raw = nbt::to_bytes(&root, "");
@@ -152,7 +156,7 @@ fn parse_block_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
 
 fn parse_fluid_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<SavedFluidTick>, String> {
     let mut out = Vec::new();
-    for tag in list.into_iter().flatten() {
+    for (index, tag) in list.into_iter().flatten().enumerate() {
         let Tag::Compound(entry) = tag else { return Err("fluid_ticks contains a non-compound".into()) };
         let fluid_id = entry.get_int("i").ok_or("fluid tick has no id")?;
         let delay = entry.get_int("t").ok_or("fluid tick has no delay")?;
@@ -164,9 +168,12 @@ fn parse_fluid_ticks(list: Option<&Vec<Tag>>, game_ticks: u64) -> Result<Vec<Sav
             pos: pos_from_compound(entry)?,
             trigger_tick: game_ticks.saturating_add(delay.max(0) as u64),
             priority,
+            // Old sidecars have no order field. Use each entry's serialized
+            // index (unique and stable), rather than collapsing them all to 0.
+            sub_tick_order: entry.get_long("subTickOrder").unwrap_or(index as i64),
         });
     }
-    out.sort_by_key(|t| (t.trigger_tick, t.priority, t.pos));
+    out.sort_by_key(|t| (t.trigger_tick, t.priority, t.sub_tick_order, t.pos));
     Ok(out)
 }
 
@@ -195,6 +202,7 @@ mod tests {
                 pos: (9, 62, 4),
                 trigger_tick: 905,
                 priority: 0,
+                sub_tick_order: 3,
             }],
         };
         let dir = std::env::temp_dir().join(format!(
@@ -206,6 +214,43 @@ mod tests {
         data.save(&path).unwrap();
         let restored = ScheduledTicksSavedData::read(&path).unwrap().unwrap();
         assert_eq!(restored, data);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_fluid_tick_sidecar_without_order_keeps_serialized_fifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_legacy_fluid_tick_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = ScheduledTicksSavedData::sidecar_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut root = Compound::new();
+        root.put_int("DataVersion", NATIVE_DATA_VERSION);
+        root.put_long("GameTicks", 20);
+        let make_tick = |x: i32| {
+            let mut entry = Compound::new();
+            entry.put_int("i", 2);
+            entry.put_int("x", x);
+            entry.put_int("y", 64);
+            entry.put_int("z", 0);
+            entry.put_int("t", 5);
+            entry.put_int("p", 0);
+            Tag::Compound(entry)
+        };
+        // Deliberately reverse position order. The old format had no order key,
+        // so the list order itself is the only surviving FIFO evidence.
+        root.put_list("fluid_ticks", vec![make_tick(9), make_tick(2), make_tick(5)]);
+        let raw = nbt::to_bytes(&root, "");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw).unwrap();
+        std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+
+        let restored = ScheduledTicksSavedData::read(&path).unwrap().unwrap();
+        assert_eq!(restored.fluid_ticks.iter().map(|tick| tick.pos.0).collect::<Vec<_>>(), vec![9, 2, 5]);
+        assert_eq!(restored.fluid_ticks.iter().map(|tick| tick.sub_tick_order).collect::<Vec<_>>(), vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

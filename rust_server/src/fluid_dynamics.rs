@@ -361,12 +361,13 @@ impl FluidRuntime {
 
     /// Persistent view using native SavedTick fields and absolute triggers.
     pub fn saved_ticks(&self) -> Vec<crate::block_ticks_saved_data::SavedFluidTick> {
-        self.queue.iter().map(|(&(trigger, priority, _order, pos), &kind)| {
+        self.queue.iter().map(|(&(trigger, priority, order, pos), &kind)| {
             crate::block_ticks_saved_data::SavedFluidTick {
                 fluid_id: fluid_id(kind) as u32,
                 pos,
                 trigger_tick: trigger,
                 priority,
+                sub_tick_order: order,
             }
         }).collect()
     }
@@ -380,19 +381,18 @@ impl FluidRuntime {
     ) {
         self.clear();
         self.ticks = game_ticks;
-        let mut next_order = 0i64;
         for tick in ticks {
             let kind = match tick.fluid_id {
                 2 => FluidKind::Water,
                 4 => FluidKind::Lava,
                 _ => continue,
             };
-            let key = (tick.trigger_tick, tick.priority, next_order, tick.pos);
+            let key = (tick.trigger_tick, tick.priority, tick.sub_tick_order, tick.pos);
             self.queue.insert(key, kind);
             self.scheduled.insert(tick.pos);
-            next_order = next_order.wrapping_add(1);
         }
-        self.next_order = next_order;
+        self.next_order = ticks.iter().map(|tick| tick.sub_tick_order)
+            .max().unwrap_or(-1).wrapping_add(1).max(0);
     }
 
     /// `Level#scheduleTick(pos, fluid, delay)` with the native NORMAL priority.
@@ -1131,5 +1131,48 @@ mod tests {
         let restored_saved = restored.saved_ticks();
         assert_eq!(restored_saved, saved, "priority survives save/reopen");
         assert_eq!(restored.pending(), 3);
+    }
+
+    #[test]
+    fn fluid_tick_same_priority_fifo_survives_sidecar_and_controls_drain_order() {
+        let mut world = flat_world();
+        let left = (2, FLOOD_Y, 2);
+        let right = (10, FLOOD_Y, 10);
+        world.set_block_raw(left, WATER);
+        world.set_block_raw(right, WATER);
+        world.fluid.clear();
+        world.fluid.ticks = 0;
+        // Reverse position ordering intentionally: right is enqueued first.
+        assert!(world.fluid.schedule(right, FluidKind::Water, 5));
+        assert!(world.fluid.schedule(left, FluidKind::Water, 5));
+
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_fluid_tick_fifo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let data = crate::block_ticks_saved_data::ScheduledTicksSavedData {
+            game_ticks: 0,
+            block_ticks: Vec::new(),
+            fluid_ticks: world.fluid.saved_ticks(),
+        };
+        let path = crate::block_ticks_saved_data::ScheduledTicksSavedData::sidecar_path(&dir);
+        data.save(&path).unwrap();
+        let cold = crate::block_ticks_saved_data::ScheduledTicksSavedData::read(&path).unwrap().unwrap();
+        assert_eq!(cold.fluid_ticks.iter().map(|tick| tick.pos).collect::<Vec<_>>(), vec![right, left]);
+        let mut restored = FluidRuntime::new();
+        restored.restore_saved(cold.game_ticks, &cold.fluid_ticks);
+        assert_eq!(restored.saved_ticks(), data.fluid_ticks, "cold sidecar preserves FIFO keys");
+        world.fluid = restored;
+        world.fluid.advance(5);
+
+        let updates = world.tick_fluids();
+        let first_right_update = updates.iter().position(|(pos, id)| *id == WATER && pos.0 >= 8)
+            .expect("right source tick should produce a flow update");
+        let first_left_update = updates.iter().position(|(pos, id)| *id == WATER && pos.0 < 8)
+            .expect("left source tick should produce a flow update");
+        assert!(first_right_update < first_left_update,
+            "same-tick fluid mutations must execute in persisted FIFO order: {updates:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
