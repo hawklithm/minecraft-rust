@@ -232,6 +232,46 @@ pub fn palette_from_nbt_typed(c: &Compound, entry_count: usize, is_biome: bool) 
     palette_from_nbt_with_bits(c, entry_count, bits_fn)
 }
 
+/// Strict Native palette decoding. Unlike the legacy compatibility reader,
+/// this rejects discarded non-string entries and cell indices outside the
+/// palette instead of mapping them to a fallback block or biome.
+pub fn palette_from_nbt_typed_native(
+    c: &Compound,
+    entry_count: usize,
+    is_biome: bool,
+) -> Result<PaletteData, String> {
+    let palette = match c.get("palette") {
+        Some(Tag::List(entries)) if !entries.is_empty() => entries,
+        Some(Tag::List(_)) => return Err("Native palette list is empty".into()),
+        _ => return Err("missing Native palette list".into()),
+    };
+    if palette.len() > entry_count {
+        return Err(format!("Native palette has {} entries; maximum is {entry_count}", palette.len()));
+    }
+    let entries = palette.iter().enumerate().map(|(index, tag)| match tag {
+        Tag::String(value) => Ok(value.clone()),
+        _ => Err(format!("Native palette entry {index} is not a string")),
+    }).collect::<Result<Vec<_>, _>>()?;
+    let bits = if is_biome { biome_palette_bits(entries.len()) } else { block_state_palette_bits(entries.len()) };
+    let values = if bits == 0 {
+        vec![0; entry_count]
+    } else {
+        let data = match c.get("data") {
+            Some(Tag::LongArray(data)) => data,
+            _ => return Err("missing Native values for non-zero palette storage".into()),
+        };
+        let expected = bit_storage_long_count(bits, entry_count);
+        if data.len() != expected {
+            return Err(format!("Native palette data has {} longs; expected {expected}", data.len()));
+        }
+        unpack_values_from_longs(data, bits, entry_count)
+    };
+    if let Some((cell, index)) = values.iter().enumerate().find(|(_, index)| **index as usize >= entries.len()) {
+        return Err(format!("Native palette cell {cell} has index {index} outside {} entries", entries.len()));
+    }
+    Ok(PaletteData { entries, values })
+}
+
 fn palette_from_nbt_with_bits(c: &Compound, entry_count: usize, bits_fn: fn(usize) -> u32) -> Result<PaletteData, String> {
     let entries: Vec<String> = match c.get("palette") {
         Some(Tag::List(l)) => l.iter().filter_map(|t| if let Tag::String(s) = t { Some(s.clone()) } else { None }).collect(),
@@ -282,6 +322,34 @@ pub fn section_from_nbt_typed(c: &Compound) -> Result<(i8, PaletteData, PaletteD
     let sky_light = match c.get("SkyLight") {
         Some(Tag::ByteArray(b)) => DataLayer::with_bytes(b.clone())?,
         _ => DataLayer::empty(),
+    };
+    Ok((y, blocks, biomes, block_light, sky_light))
+}
+
+pub fn section_from_nbt_typed_native(
+    c: &Compound,
+) -> Result<(i8, PaletteData, PaletteData, DataLayer, DataLayer), String> {
+    let y = match c.get("Y") {
+        Some(Tag::Byte(y)) => *y,
+        _ => return Err("Native chunk section has no byte Y".into()),
+    };
+    let blocks = match c.get("block_states") {
+        Some(Tag::Compound(compound)) => palette_from_nbt_typed_native(compound, BLOCK_STATE_ENTRY_COUNT, false)?,
+        _ => return Err("Native chunk section is missing block_states".into()),
+    };
+    let biomes = match c.get("biomes") {
+        Some(Tag::Compound(compound)) => palette_from_nbt_typed_native(compound, BIOME_ENTRY_COUNT, true)?,
+        _ => return Err("Native chunk section is missing biomes".into()),
+    };
+    let block_light = match c.get("BlockLight") {
+        Some(Tag::ByteArray(data)) => DataLayer::with_bytes(data.clone())?,
+        Some(_) => return Err("Native BlockLight is not a byte array".into()),
+        None => DataLayer::empty(),
+    };
+    let sky_light = match c.get("SkyLight") {
+        Some(Tag::ByteArray(data)) => DataLayer::with_bytes(data.clone())?,
+        Some(_) => return Err("Native SkyLight is not a byte array".into()),
+        None => DataLayer::empty(),
     };
     Ok((y, blocks, biomes, block_light, sky_light))
 }
@@ -467,6 +535,25 @@ pub fn full_chunk_from_nbt(c: &Compound) -> Result<ChunkNbt, String> {
 /// Profile-aware chunk reader. The legacy reader above remains the Overworld
 /// default for callers that do not have dimension context.
 pub fn full_chunk_from_nbt_with_bounds(c: &Compound, min_y: i32, section_count: usize) -> Result<ChunkNbt, String> {
+    full_chunk_from_nbt_with_bounds_mode(c, min_y, section_count, false)
+}
+
+/// Strict reader for Native dimension region files. Legacy `WorldStorage`
+/// keeps the historical tolerant reader above.
+pub fn full_chunk_from_nbt_native_with_bounds(
+    c: &Compound,
+    min_y: i32,
+    section_count: usize,
+) -> Result<ChunkNbt, String> {
+    full_chunk_from_nbt_with_bounds_mode(c, min_y, section_count, true)
+}
+
+fn full_chunk_from_nbt_with_bounds_mode(
+    c: &Compound,
+    min_y: i32,
+    section_count: usize,
+    strict_native: bool,
+) -> Result<ChunkNbt, String> {
     if section_count == 0 || min_y.rem_euclid(16) != 0 {
         return Err("invalid chunk vertical bounds".into());
     }
@@ -476,10 +563,156 @@ pub fn full_chunk_from_nbt_with_bounds(c: &Compound, min_y: i32, section_count: 
         Some(Tag::String(s)) if !s.is_empty() => s.clone(),
         _ => return Err("missing Status".to_string()),
     };
+    if strict_native {
+        // The Native path constructs a fresh compound from WorldChunk on
+        // save, so root tags outside this explicitly retained set would be
+        // dropped. Keep the list aligned with ChunkNbt/WorldChunk storage.
+        const MODELED_ROOT_KEYS: &[&str] = &[
+            "DataVersion", "Status", "xPos", "yPos", "zPos", "LastUpdate",
+            "InhabitedTime", "isLightOn", "Heightmaps", "sections",
+            "block_ticks", "fluid_ticks", "PostProcessing", "Entities", "entities",
+            "block_entities", "structures",
+        ];
+        if c.raw_utf16_entries().next().is_some() {
+            return Err("Native chunk has an unrecognized UTF-16 root field".into());
+        }
+        for key in c.keys() {
+            if !MODELED_ROOT_KEYS.contains(&key.as_str()) {
+                return Err(format!("unmodeled Native chunk root field {key}"));
+            }
+        }
+
+        // This runtime materializes every loaded chunk as a full WorldChunk;
+        // accepting proto statuses would silently promote incomplete chunks.
+        if status != "full" && status != "minecraft:full" {
+            return Err(format!("unsupported Native chunk Status {status}; expected full"));
+        }
+
+        // These root values are either retained or fully derivable from the
+        // selected dimension. Reject values the current WorldChunk writer
+        // would normalize away (non-zero InhabitedTime / true isLightOn).
+        match c.get("LastUpdate") {
+            None | Some(Tag::Long(_)) => {} // Native reader defaults a missing value to zero.
+            Some(_) => return Err("Native LastUpdate is not a long".into()),
+        }
+        match c.get("InhabitedTime") {
+            None | Some(Tag::Long(0)) => {} // Native reader defaults a missing value to zero.
+            Some(Tag::Long(value)) => return Err(format!(
+                "Native InhabitedTime {value} cannot be preserved by WorldChunk"
+            )),
+            Some(_) => return Err("Native InhabitedTime is not a long".into()),
+        }
+        match c.get("isLightOn") {
+            None | Some(Tag::Byte(0)) => {}
+            Some(Tag::Byte(_)) => return Err("Native isLightOn=true cannot be preserved by WorldChunk".into()),
+            Some(_) => return Err("Native isLightOn is not a byte".into()),
+        }
+        match c.get("yPos") {
+            None => {}
+            Some(Tag::Int(y_pos)) if *y_pos == (min_y >> 4) => {}
+            Some(Tag::Int(y_pos)) => return Err(format!(
+                "Native yPos {y_pos} does not match profile minimum section {}", min_y >> 4
+            )),
+            Some(_) => return Err("Native yPos is not an integer".into()),
+        }
+
+        // Native 26.3 uses lowercase `entities` for proto-chunk entities;
+        // this project writer historically emitted uppercase `Entities`.
+        // Accept either spelling only when absent/empty, and validate both if
+        // a file contains both tags.
+        for key in ["Entities", "entities"] {
+            match c.get(key) {
+                None => {}
+                Some(Tag::List(entities)) if entities.is_empty() => {}
+                Some(Tag::List(_)) => return Err(format!(
+                    "Native chunk {key} has entity data that cannot be preserved"
+                )),
+                Some(_) => return Err(format!("Native {key} is not a list")),
+            }
+        }
+
+        // Structure starts/references are not represented in WorldChunk.
+        // Native writes these as a compound with empty `starts` and
+        // `References` compounds for chunks with no structure data. Preserve
+        // that common empty shape, but reject any payload that would be lost.
+        let structures = match c.get("structures") {
+            Some(Tag::Compound(structures)) => structures,
+            Some(_) => return Err("Native structures is not a compound".into()),
+            None => return Err("Native chunk is missing structures".into()),
+        };
+        for (key, value) in structures.iter() {
+            match key.as_str() {
+                "starts" | "References" => match value {
+                    Tag::Compound(entries) if entries.is_empty() => {}
+                    Tag::Compound(_) => return Err(format!("Native structures.{key} is non-empty and cannot be preserved")),
+                    _ => return Err(format!("Native structures.{key} is not a compound")),
+                },
+                _ => return Err(format!("unknown Native structures field {key}")),
+            }
+        }
+    }
     let get_i32 = |n: &str| match c.get(n) { Some(Tag::Int(i)) => *i, _ => 0 };
     let get_i64 = |n: &str| match c.get(n) { Some(Tag::Long(i)) => *i, _ => 0 };
+    let (chunk_x, chunk_z) = if strict_native {
+        let x = match c.get("xPos") { Some(Tag::Int(x)) => *x, _ => return Err("Native chunk has no integer xPos".into()) };
+        let z = match c.get("zPos") { Some(Tag::Int(z)) => *z, _ => return Err("Native chunk has no integer zPos".into()) };
+        (x, z)
+    } else {
+        (get_i32("xPos"), get_i32("zPos"))
+    };
     let mut heightmaps = Vec::new();
-    if let Some(Tag::Compound(hm)) = c.get("Heightmaps") {
+    if strict_native {
+        match c.get(DATA_VERSION_TAG) {
+            Some(Tag::Int(version)) if *version == DATA_VERSION_26_3 => {}
+            Some(Tag::Int(version)) => return Err(format!(
+                "Native DataVersion {version} does not match pinned 26.3 version {DATA_VERSION_26_3}"
+            )),
+            _ => return Err(format!("Native chunk is missing integer {DATA_VERSION_TAG}")),
+        }
+        let raw_heightmaps = match c.get("Heightmaps") {
+            Some(Tag::Compound(heightmaps)) => Some(heightmaps),
+            Some(_) => return Err("Native Heightmaps is not a compound".into()),
+            None => None,
+        };
+        let height = section_count.checked_mul(16).ok_or("heightmap profile height overflow")?;
+        if height == 0 || height > u32::MAX as usize {
+            return Err("invalid Native heightmap profile height".into());
+        }
+        // Heightmap uses SimpleBitStorage(ceilLog2(height + 1), 256).
+        // Supported 26.3 Overworld/Nether profiles both resolve to 9 bits.
+        // `height` is constrained to u32 above. Use the width of that value,
+        // not the host usize width, so 256 and 384 both require 9 bits on a
+        // 64-bit server (the Native heightmap is ceilLog2(height + 1)).
+        let bits = u32::BITS - (height as u32).leading_zeros();
+        let values_per_long = (64 / bits) as usize;
+        let expected_longs = bit_storage_long_count(bits, 256);
+        if let Some(raw_heightmaps) = raw_heightmaps {
+            for (key, raw_values) in raw_heightmaps.iter() {
+                if crate::chunk_status::HeightmapType::from_key(key).is_none() {
+                    return Err(format!("unknown Native heightmap key {key}"));
+                }
+                let values = match raw_values {
+                    Tag::LongArray(values) => values,
+                    _ => return Err(format!("Native heightmap {key} is not a long array")),
+                };
+            if values.len() != expected_longs {
+                return Err(format!(
+                    "Native heightmap {key} has {} longs; profile requires {expected_longs} for height {height}",
+                    values.len()
+                ));
+            }
+            let unpacked = unpack_values_from_longs(values, bits, 256);
+            if let Some((column, value)) = unpacked.iter().copied().enumerate().find(|(_, value)| *value as usize > height) {
+                return Err(format!("Native heightmap {key} column {column} value {value} exceeds profile height {height}"));
+            }
+            let used_last_bits = (256 % values_per_long) * bits as usize;
+            if used_last_bits != 0 && ((values[expected_longs - 1] as u64) >> used_last_bits) != 0 {
+                return Err(format!("Native heightmap {key} has non-zero unused high bits"));
+            }
+                heightmaps.push((key.clone(), values.clone()));
+            }
+        }
+    } else if let Some(Tag::Compound(hm)) = c.get("Heightmaps") {
         for (k, v) in hm.iter() {
             if let Tag::LongArray(arr) = v {
                 heightmaps.push((k.clone(), arr.clone()));
@@ -487,22 +720,40 @@ pub fn full_chunk_from_nbt_with_bounds(c: &Compound, min_y: i32, section_count: 
         }
     }
     // E82: 方块实体（箱子/漏斗的 Items）必须跟着区块读回来。
-    let mut block_entities = Vec::new();
-    if let Some(Tag::List(list)) = c.get("block_entities") {
-        for tag in list {
-            if let Tag::Compound(be) = tag {
-                block_entities.push(be.clone());
+    let block_entities = match c.get("block_entities") {
+        Some(Tag::List(list)) => {
+            let mut entities = Vec::with_capacity(list.len());
+            for (index, tag) in list.iter().enumerate() {
+                let Tag::Compound(be) = tag else {
+                    if strict_native { return Err(format!("Native block_entities entry {index} is not a compound")); }
+                    continue;
+                };
+                if strict_native {
+                    let id = match be.get("id") { Some(Tag::String(id)) if !id.is_empty() => id, _ => return Err(format!("Native block_entities entry {index} has no non-empty string id")) };
+                    let x = match be.get("x") { Some(Tag::Int(x)) => *x, _ => return Err(format!("Native block entity {id} at index {index} has no integer x")) };
+                    let y = match be.get("y") { Some(Tag::Int(y)) => *y, _ => return Err(format!("Native block entity {id} at index {index} has no integer y")) };
+                    let z = match be.get("z") { Some(Tag::Int(z)) => *z, _ => return Err(format!("Native block entity {id} at index {index} has no integer z")) };
+                    if (x >> 4, z >> 4) != (chunk_x, chunk_z) || !(min_y..max_y).contains(&y) {
+                        return Err(format!("Native block entity {id} at ({x},{y},{z}) is outside chunk ({chunk_x},{chunk_z}) bounds"));
+                    }
+                }
+                entities.push(be.clone());
             }
+            entities
         }
-    }
+        Some(_) if strict_native => return Err("Native block_entities is not a list".into()),
+        Some(_) | None => Vec::new(),
+    };
     let mut sections = Vec::new();
     if let Some(raw_sections) = c.get("sections") {
         let Tag::List(secs) = raw_sections else { return Err("sections is not a list".into()); };
         for t in secs {
             let Tag::Compound(sc) = t else { return Err("section entry is not a compound".into()); };
             // Vanilla 26.3 uses per-container strategies (blocks ≥4 bits).
-            sections.push(section_from_nbt_typed(sc)?);
+            sections.push(if strict_native { section_from_nbt_typed_native(sc)? } else { section_from_nbt_typed(sc)? });
         }
+    } else if strict_native {
+        return Err("Native chunk is missing sections".into());
     }
     let block_ticks = optional_tick_list(c, "block_ticks")?;
     let fluid_ticks = optional_tick_list(c, "fluid_ticks")?;
@@ -519,17 +770,19 @@ pub fn full_chunk_from_nbt_with_bounds(c: &Compound, min_y: i32, section_count: 
             for entry in entries {
                 let Tag::Short(raw)=entry else { return Err("PostProcessing entry is not a short".into()); };
                 let packed=*raw as u16;
-                let bx=get_i32("xPos")*16+(packed&15) as i32;
+                let bx=chunk_x.checked_mul(16).and_then(|base| base.checked_add((packed&15) as i32))
+                    .ok_or("PostProcessing X overflows block coordinates")?;
                 let by=section_y*16+((packed>>4)&15) as i32;
                 if !(min_y..max_y).contains(&by) { return Err(format!("PostProcessing marker Y={by} outside chunk bounds")); }
-                let bz=get_i32("zPos")*16+((packed>>8)&15) as i32;
+                let bz=chunk_z.checked_mul(16).and_then(|base| base.checked_add(((packed>>8)&15) as i32))
+                    .ok_or("PostProcessing Z overflows block coordinates")?;
                 post_processing.push((bx,by,bz));
             }
         }
     }
     Ok(ChunkNbt {
-        x: get_i32("xPos"),
-        z: get_i32("zPos"),
+        x: chunk_x,
+        z: chunk_z,
         status,
         last_update: get_i64("LastUpdate"),
         inhabited_time: get_i64("InhabitedTime"),
@@ -915,6 +1168,134 @@ mod tests {
         assert_eq!((longs[0] >> 60) & 7, (20 % 8) as i64);
         assert_eq!(longs[1] & 7, (21 % 8) as i64);
         assert_eq!(unpack_values_from_longs(&longs, 3, 64), values);
+    }
+
+    #[test]
+    fn strict_native_heightmaps_accept_overworld_and_nether_profiles() {
+        let (blocks, _) = PaletteData::all_default("minecraft:air");
+        let (biomes, _) = PaletteData::all_default("minecraft:plains");
+        let light = DataLayer::empty();
+
+        // 26.3 Overworld: 24 sections (384 blocks); Nether: 16 (256 blocks).
+        // SimpleBitStorage uses 9 bits in both cases, packed as 37 longs.
+        for (min_y, section_count) in [(-64, 24usize), (0, 16usize)] {
+            let section_y = (min_y / 16) as i8;
+            let section = section_to_nbt(section_y, &blocks, &biomes, &light, &light);
+            let packed = pack_values_to_longs(&vec![0; 256], 9);
+            assert_eq!(packed.len(), 37);
+            let root = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+                0,
+                0,
+                "full",
+                0,
+                0,
+                &[(section_y, section)],
+                &[("WORLD_SURFACE".to_string(), packed.clone())],
+                None,
+                None,
+                &[],
+                min_y,
+                section_count,
+            )
+            .expect("profile-aware Native fixture should be writable");
+            if let Err(error) = full_chunk_from_nbt_native_with_bounds(&root, min_y, section_count) {
+                panic!("valid Native heightmap fixture failed for min_y={min_y} height={}: {error}", section_count * 16);
+            }
+
+            let mut absent_entities = root.clone();
+            absent_entities.remove("Entities");
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &absent_entities, min_y, section_count,
+            ).is_ok(), "absent Entities is a valid empty state");
+            let mut native_defaults = root.clone();
+            native_defaults.remove("LastUpdate");
+            native_defaults.remove("InhabitedTime");
+            native_defaults.remove("isLightOn");
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &native_defaults, min_y, section_count,
+            ).is_ok(), "missing Native time/light hints follow the bytecode zero/false defaults");
+            let mut lowercase_empty_entities = root.clone();
+            lowercase_empty_entities.put_list("entities", Vec::new());
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &lowercase_empty_entities, min_y, section_count,
+            ).is_ok(), "Native lowercase empty entities list is valid");
+            let mut with_entity = root.clone();
+            with_entity.put_list("Entities", vec![Tag::Compound(Compound::new())]);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &with_entity, min_y, section_count,
+            ).is_err(), "non-empty Entities must not be discarded");
+            let mut with_native_entity = root.clone();
+            with_native_entity.put_list("entities", vec![Tag::Compound(Compound::new())]);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &with_native_entity, min_y, section_count,
+            ).is_err(), "non-empty Native entities must not be discarded");
+            let mut malformed_entities = root.clone();
+            malformed_entities.put_int("Entities", 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &malformed_entities, min_y, section_count,
+            ).is_err(), "wrong Entities type must fail closed");
+            let mut future_field = root.clone();
+            future_field.put_int("future_field", 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &future_field, min_y, section_count,
+            ).is_err(), "unmodeled root fields must fail closed");
+            let mut correct_y_pos = root.clone();
+            correct_y_pos.put_int("yPos", min_y >> 4);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &correct_y_pos, min_y, section_count,
+            ).is_ok(), "Native yPos matching the selected profile is retained by derivation");
+            let mut wrong_y_pos = root.clone();
+            wrong_y_pos.put_int("yPos", (min_y >> 4) + 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &wrong_y_pos, min_y, section_count,
+            ).is_err(), "Native yPos must match the selected dimension profile");
+            let mut inhabited = root.clone();
+            inhabited.put_long("InhabitedTime", 1);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &inhabited, min_y, section_count,
+            ).is_err(), "non-zero InhabitedTime is not retained");
+            let mut lit = root.clone();
+            lit.put_bool("isLightOn", true);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &lit, min_y, section_count,
+            ).is_err(), "true isLightOn is not retained");
+
+            let mut common_empty_structures = root.clone();
+            common_empty_structures.put_string("Status", "minecraft:full");
+            let mut structures = Compound::new();
+            structures.put_compound("starts", Compound::new());
+            structures.put_compound("References", Compound::new());
+            common_empty_structures.put_compound("structures", structures.clone());
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &common_empty_structures, min_y, section_count,
+            ).is_ok(), "empty Native starts/references compounds must remain loadable");
+
+            let mut has_structure_data = common_empty_structures.clone();
+            let mut structures_with_start = structures;
+            let mut starts = Compound::new();
+            starts.put_int("example", 1);
+            structures_with_start.put_compound("starts", starts);
+            has_structure_data.put_compound("structures", structures_with_start);
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &has_structure_data, min_y, section_count,
+            ).is_err(), "structure data must not be discarded");
+
+            let mut proto = root.clone();
+            proto.put_string("Status", "features");
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &proto, min_y, section_count,
+            ).is_err(), "non-full Native chunks must not be promoted");
+
+            let mut malformed = root;
+            let mut maps = malformed.get_compound("Heightmaps").unwrap().clone();
+            maps.put_long_array("WORLD_SURFACE", packed[..36].to_vec());
+            malformed.put_compound("Heightmaps", maps);
+            assert!(
+                full_chunk_from_nbt_native_with_bounds(&malformed, min_y, section_count).is_err(),
+                "short packed heightmap must fail for profile min_y={min_y} height={}",
+                section_count * 16,
+            );
+        }
     }
 
     #[test]

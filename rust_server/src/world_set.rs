@@ -6,6 +6,7 @@
 //! loaded and saved explicitly by key and are not exposed as a live player
 //! world yet.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
@@ -13,11 +14,218 @@ use crate::block_interaction::BlockWorld;
 use crate::storage::{DimensionKey, NativeDimensionRegionStorage};
 use crate::worldgen::WorldChunk;
 
+fn registered_block_count() -> usize {
+    crate::block_interaction::block_registry().len()
+}
+
+fn validate_chunk_block_ids(chunk: &WorldChunk) -> Result<(), String> {
+    let block_count = registered_block_count();
+    for (section_index, section) in chunk.sections.iter().enumerate() {
+        for (block_index, &block_id) in section.blocks.iter().enumerate() {
+            if block_id as usize >= block_count {
+                return Err(format!(
+                    "Native Nether chunk ({},{}) section {} block {} has unregistered block ID {}; registered IDs are 0..{}",
+                    chunk.x, chunk.z, section_index, block_index, block_id, block_count
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct WorldSet {
     legacy_overworld: BlockWorld,
-    nether_chunks: Option<NativeDimensionRegionStorage>,
+    nether_runtime: Option<NetherRuntime>,
     nether_last_save: Option<std::time::Instant>,
     nether_last_autosave_attempt: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetherWorldgenKind {
+    NativeNoiseFill26_3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetherChunkRequest {
+    Ready,
+    Generate(NetherChunkGenerationJob),
+}
+
+/// A deterministic generation request safe to execute without the WorldSet lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetherChunkGenerationJob {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub seed: u64,
+    pub worldgen: NetherWorldgenKind,
+}
+
+impl NetherChunkGenerationJob {
+    pub fn generate(self) -> WorldChunk {
+        match self.worldgen {
+            NetherWorldgenKind::NativeNoiseFill26_3 => {
+                crate::worldgen::generate_nether_chunk(self.chunk_x, self.chunk_z, self.seed)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum NetherEntityState {
+    Mob(crate::mob_spawn::Mob),
+    DroppedItem(crate::inventory::DroppedItem),
+}
+
+impl NetherEntityState {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Mob(mob) => mob.id,
+            Self::DroppedItem(item) => item.entity_id,
+        }
+    }
+}
+
+struct NetherRuntime {
+    seed: u64,
+    profile: crate::terrain::DimensionProfile,
+    worldgen: NetherWorldgenKind,
+    storage: NativeDimensionRegionStorage,
+    chunks: BTreeMap<(i32, i32), WorldChunk>,
+    external_chunks: BTreeSet<(i32, i32)>,
+    dirty_chunks: BTreeSet<(i32, i32)>,
+    block_ticks: crate::block_ticks::BlockTicks,
+    fluid_ticks: crate::fluid_dynamics::FluidRuntime,
+    entities: BTreeMap<u32, NetherEntityState>,
+}
+
+impl NetherRuntime {
+    fn new(storage: NativeDimensionRegionStorage, seed: u64) -> Self {
+        let mut fluid_ticks = crate::fluid_dynamics::FluidRuntime::new();
+        fluid_ticks.fast_lava = true;
+        Self {
+            seed,
+            profile: crate::terrain::DimensionProfile::THE_NETHER,
+            worldgen: NetherWorldgenKind::NativeNoiseFill26_3,
+            storage,
+            chunks: BTreeMap::new(),
+            external_chunks: BTreeSet::new(),
+            dirty_chunks: BTreeSet::new(),
+            block_ticks: crate::block_ticks::BlockTicks::new(),
+            fluid_ticks,
+            entities: BTreeMap::new(),
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        !self.dirty_chunks.is_empty()
+            || self.storage.is_dirty()
+            || self.block_ticks.pending() != 0
+            || self.fluid_ticks.pending() != 0
+            || !self.entities.is_empty()
+    }
+
+    fn load_chunk(&mut self, cx: i32, cz: i32) -> Result<Option<(WorldChunk, bool)>, String> {
+        if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+            return Ok(Some((chunk.clone(), self.external_chunks.contains(&(cx, cz)))));
+        }
+        let Some((chunk, external)) = self.storage.load_chunk_checked_with_source(cx, cz)? else {
+            return Ok(None);
+        };
+        if (chunk.x, chunk.z, chunk.seed) != (cx, cz, self.seed) {
+            return Err(format!(
+                "Native Nether chunk identity mismatch at ({cx},{cz}): got ({},{},{})",
+                chunk.x, chunk.z, chunk.seed
+            ));
+        }
+        self.chunks.insert((cx, cz), chunk.clone());
+        if external { self.external_chunks.insert((cx, cz)); }
+        Ok(Some((chunk, external)))
+    }
+
+    fn publish_if_missing(&mut self, chunk: WorldChunk) -> Result<bool, String> {
+        if chunk.seed != self.seed {
+            return Err("invalid generated Nether chunk identity".into());
+        }
+        validate_chunk_block_ids(&chunk)?;
+        WorldChunk::from_full_chunk_nbt_with_profile(
+            &chunk.to_full_chunk_nbt(), chunk.seed, self.profile,
+        ).map_err(|error| format!("validate generated Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
+        let key = (chunk.x, chunk.z);
+        if self.chunks.contains_key(&key) { return Ok(false); }
+        self.chunks.insert(key, chunk);
+        self.dirty_chunks.insert(key);
+        Ok(true)
+    }
+
+    fn store_chunk(&mut self, chunk: WorldChunk) -> Result<(), String> {
+        if chunk.seed != self.seed {
+            return Err("Native Nether chunk seed does not match its runtime".into());
+        }
+        validate_chunk_block_ids(&chunk)?;
+        WorldChunk::from_full_chunk_nbt_with_profile(
+            &chunk.to_full_chunk_nbt(), chunk.seed, self.profile,
+        ).map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
+        let key = (chunk.x, chunk.z);
+        self.chunks.insert(key, chunk);
+        self.external_chunks.remove(&key);
+        self.dirty_chunks.insert(key);
+        Ok(())
+    }
+
+    fn set_block(&mut self, pos: crate::block_interaction::Pos, id: u32) -> Result<bool, String> {
+        if id as usize >= registered_block_count() {
+            return Err(format!("Nether block ID {id} is not registered"));
+        }
+        if pos.1 < self.profile.min_y || pos.1 >= self.profile.max_y() {
+            return Err(format!("Nether block y={} is outside {}..{}", pos.1, self.profile.min_y, self.profile.max_y()));
+        }
+        let key = (pos.0 >> 4, pos.2 >> 4);
+        let chunk = self.chunks.get_mut(&key)
+            .ok_or_else(|| format!("Nether chunk ({},{}) is not loaded", key.0, key.1))?;
+        let section_index = ((pos.1 - self.profile.min_y) / 16) as usize;
+        let section = chunk.sections.get_mut(section_index)
+            .ok_or_else(|| format!("Nether section {section_index} is missing in chunk ({},{})", key.0, key.1))?;
+        let (x, y, z) = ((pos.0 & 15) as usize, ((pos.1 - self.profile.min_y) & 15) as usize, (pos.2 & 15) as usize);
+        if section.get(x, y, z) == id { return Ok(false); }
+        if chunk.block_entities.iter().any(|block_entity| (block_entity.x, block_entity.y, block_entity.z) == pos) {
+            return Err(format!("Nether block entity at {pos:?} has no implemented lifecycle; refusing block replacement"));
+        }
+        section.set(x, y, z, id);
+        chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(
+            &chunk.sections, self.profile.min_y, &HashMap::new(),
+        );
+        self.dirty_chunks.insert(key);
+        Ok(true)
+    }
+
+    fn block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        if pos.1 < self.profile.min_y || pos.1 >= self.profile.max_y() { return None; }
+        let key = (pos.0 >> 4, pos.2 >> 4);
+        let chunk = self.chunks.get(&key)?;
+        let section = chunk.sections.get(((pos.1 - self.profile.min_y) / 16) as usize)?;
+        Some(section.get((pos.0 & 15) as usize, ((pos.1 - self.profile.min_y) & 15) as usize, (pos.2 & 15) as usize))
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        if self.entities.iter().any(|(key, entity)| *key != entity.id()) {
+            return Err("Native Nether runtime entity key mismatch".into());
+        }
+        if !self.entities.is_empty() {
+            return Err("Native Nether entity persistence is unsupported; refusing to save and lose dimension entities".into());
+        }
+        if self.block_ticks.pending() != 0 || self.fluid_ticks.pending() != 0 {
+            return Err("Native Nether scheduled tick persistence is unsupported; refusing to save and lose pending ticks".into());
+        }
+        let dirty: Vec<_> = self.dirty_chunks.iter().copied().collect();
+        for key in dirty {
+            let chunk = self.chunks.get(&key)
+                .ok_or_else(|| format!("dirty Nether chunk {key:?} is missing from runtime"))?;
+            self.storage.save_chunk(chunk)?;
+        }
+        self.storage.flush()?;
+        self.dirty_chunks.clear();
+        Ok(())
+    }
 }
 
 impl WorldSet {
@@ -25,16 +233,16 @@ impl WorldSet {
     /// its root `WorldStorage`. Test-only in-memory worlds have no storage root
     /// and consequently cannot access persistent dimension chunks.
     pub fn from_legacy_overworld(legacy_overworld: BlockWorld) -> Self {
-        let nether_chunks = legacy_overworld.storage.as_ref().map(|storage| {
-            NativeDimensionRegionStorage::new(
+        let nether_runtime = legacy_overworld.storage.as_ref().map(|storage| {
+            NetherRuntime::new(NativeDimensionRegionStorage::new(
                 storage.root(),
                 DimensionKey::TheNether,
                 legacy_overworld.seed,
-            )
+            ), legacy_overworld.seed)
         });
         Self {
             legacy_overworld,
-            nether_chunks,
+            nether_runtime,
             nether_last_save: None,
             nether_last_autosave_attempt: None,
         }
@@ -52,15 +260,15 @@ impl WorldSet {
     /// against the replacement's root and seed; no data is migrated.
     #[cfg(test)]
     pub fn replace_legacy_overworld(&mut self, legacy_overworld: BlockWorld) -> Result<(), String> {
-        if self.nether_chunks.as_ref().is_some_and(NativeDimensionRegionStorage::is_dirty) {
+        if self.nether_runtime.as_ref().is_some_and(NetherRuntime::is_dirty) {
             return Err("cannot replace legacy Overworld while Native Nether region changes are pending".into());
         }
-        self.nether_chunks = legacy_overworld.storage.as_ref().map(|storage| {
-            NativeDimensionRegionStorage::new(
+        self.nether_runtime = legacy_overworld.storage.as_ref().map(|storage| {
+            NetherRuntime::new(NativeDimensionRegionStorage::new(
                 storage.root(),
                 DimensionKey::TheNether,
                 legacy_overworld.seed,
-            )
+            ), legacy_overworld.seed)
         });
         self.legacy_overworld = legacy_overworld;
         self.nether_last_save = None;
@@ -70,8 +278,8 @@ impl WorldSet {
 
     pub fn native_region_root(&self, dimension: DimensionKey) -> Result<&Path, String> {
         match dimension {
-            DimensionKey::TheNether => self.nether_chunks.as_ref()
-                .map(NativeDimensionRegionStorage::region_root)
+            DimensionKey::TheNether => self.nether_runtime.as_ref()
+                .map(|runtime| runtime.storage.region_root())
                 .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".into()),
             DimensionKey::Overworld => Err(
                 "Native Overworld storage is unavailable: this server still uses the legacy root region/ layout".into(),
@@ -86,9 +294,9 @@ impl WorldSet {
         chunk_z: i32,
     ) -> Result<Option<(WorldChunk, bool)>, String> {
         match dimension {
-            DimensionKey::TheNether => self.nether_chunks.as_mut()
+            DimensionKey::TheNether => self.nether_runtime.as_mut()
                 .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
-                .load_chunk_checked_with_source(chunk_x, chunk_z),
+                .load_chunk(chunk_x, chunk_z),
             DimensionKey::Overworld => Err(
                 "Native Overworld chunk access is unavailable: refusing fallback to legacy root region/".into(),
             ),
@@ -107,23 +315,110 @@ impl WorldSet {
 
     pub fn save_chunk(&mut self, dimension: DimensionKey, chunk: &WorldChunk) -> Result<(), String> {
         match dimension {
-            DimensionKey::TheNether => {
-                // Validate geometry/state against the Native Nether profile
-                // before staging any region bytes; current generation itself
-                // remains a separate feature slice.
-                WorldChunk::from_full_chunk_nbt_with_profile(
-                    &chunk.to_full_chunk_nbt(),
-                    chunk.seed,
-                    crate::terrain::DimensionProfile::THE_NETHER,
-                ).map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
-                self.nether_chunks.as_mut()
-                    .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
-                    .save_chunk(chunk)
-            }
+            DimensionKey::TheNether => self.nether_runtime.as_mut()
+                .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
+                .store_chunk(chunk.clone()),
             DimensionKey::Overworld => Err(
                 "Native Overworld chunk writes are unavailable: refusing fallback to legacy root region/".into(),
             ),
         }
+    }
+
+    /// Read or request a Nether chunk. Generation is always returned as a job
+    /// so callers can run its CPU work outside the WorldSet mutex.
+    pub fn request_nether_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<NetherChunkRequest, String> {
+        if chunk_x.checked_mul(16).is_none() || chunk_z.checked_mul(16).is_none() {
+            return Err(format!("Nether chunk coordinates ({chunk_x},{chunk_z}) overflow block coordinates"));
+        }
+        let runtime = self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?;
+        if runtime.load_chunk(chunk_x, chunk_z)?.is_some() {
+            Ok(NetherChunkRequest::Ready)
+        } else {
+            Ok(NetherChunkRequest::Generate(NetherChunkGenerationJob {
+                chunk_x, chunk_z, seed: runtime.seed, worldgen: runtime.worldgen,
+            }))
+        }
+    }
+
+    /// Idempotent publish point for work generated outside the global lock.
+    /// It never replaces a chunk another request has already published or edited.
+    pub fn publish_nether_chunk_if_missing(&mut self, chunk: WorldChunk) -> Result<bool, String> {
+        self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
+            .publish_if_missing(chunk)
+    }
+
+    pub fn nether_block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.nether_runtime.as_ref()?.block(pos)
+    }
+
+    pub fn set_nether_block(&mut self, pos: crate::block_interaction::Pos, id: u32) -> Result<bool, String> {
+        self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
+            .set_block(pos, id)
+    }
+
+    pub fn track_nether_mob(&mut self, mob: crate::mob_spawn::Mob) -> Result<(), String> {
+        let runtime = self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?;
+        if runtime.entities.contains_key(&mob.id) {
+            return Err(format!("duplicate Nether entity id {}", mob.id));
+        }
+        runtime.entities.insert(mob.id, NetherEntityState::Mob(mob));
+        Ok(())
+    }
+
+    pub fn track_nether_dropped_item(&mut self, item: crate::inventory::DroppedItem) -> Result<(), String> {
+        let runtime = self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?;
+        if runtime.entities.contains_key(&item.entity_id) {
+            return Err(format!("duplicate Nether entity id {}", item.entity_id));
+        }
+        runtime.entities.insert(item.entity_id, NetherEntityState::DroppedItem(item));
+        Ok(())
+    }
+
+    /// Runtime-only scheduling seam. Saving is fail-closed while a queue is
+    /// nonempty because this slice does not yet serialize queues into chunk NBT.
+    pub fn schedule_nether_block_tick(
+        &mut self,
+        block_id: u32,
+        pos: crate::block_interaction::Pos,
+        delay: u32,
+        priority: crate::block_ticks::TickPriority,
+    ) -> Result<(), String> {
+        let runtime = self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?;
+        runtime.block_ticks.schedule_block(block_id, pos, delay, priority);
+        Ok(())
+    }
+
+    pub fn schedule_nether_fluid_tick(
+        &mut self,
+        pos: crate::block_interaction::Pos,
+        kind: crate::fluids::FluidKind,
+        delay: u32,
+    ) -> Result<bool, String> {
+        let runtime = self.nether_runtime.as_mut()
+            .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?;
+        Ok(runtime.fluid_ticks.schedule(pos, kind, delay))
+    }
+
+    pub fn nether_runtime_is_dirty(&self) -> bool {
+        self.nether_runtime.as_ref().is_some_and(NetherRuntime::is_dirty)
+    }
+
+    /// Flush only the Nether runtime. Root playerdata and legacy sidecars are
+    /// owned by the Overworld and are not written by this entry point.
+    pub fn save_nether_runtime(&mut self) -> Result<(), String> {
+        let Some(runtime) = self.nether_runtime.as_mut() else {
+            return Err("Native Nether storage is unavailable for an in-memory world".into());
+        };
+        runtime.save()?;
+        self.nether_last_save = Some(std::time::Instant::now());
+        self.nether_last_autosave_attempt = None;
+        Ok(())
     }
 
     /// Save the existing root world exactly once, then attempt the independent
@@ -131,7 +426,7 @@ impl WorldSet {
     /// state is retained by its storage backend when its flush fails.
     pub fn save_world(&mut self) -> Result<(), String> {
         let overworld = self.legacy_overworld.save_world();
-        let nether = self.nether_chunks.as_mut().map_or(Ok(()), |storage| storage.flush());
+        let nether = self.nether_runtime.as_mut().map_or(Ok(()), NetherRuntime::save);
         if nether.is_ok() {
             self.nether_last_save = Some(std::time::Instant::now());
             self.nether_last_autosave_attempt = None;
@@ -150,14 +445,14 @@ impl WorldSet {
     /// interval and retry delay as the legacy BlockWorld path.
     pub fn maybe_autosave(&mut self, now: std::time::Instant) -> Result<bool, String> {
         let overworld = self.legacy_overworld.maybe_autosave(now);
-        let nether = match self.nether_chunks.as_mut() {
+        let nether = match self.nether_runtime.as_mut() {
             None => Ok(false),
-            Some(storage) if !storage.is_dirty() => {
+            Some(runtime) if !runtime.is_dirty() => {
                 self.nether_last_save = None;
                 self.nether_last_autosave_attempt = None;
                 Ok(false)
             }
-            Some(storage) => {
+            Some(runtime) => {
                 let due = match self.nether_last_save {
                     Some(last) => now.duration_since(last).as_secs() >= 300,
                     None => {
@@ -174,7 +469,7 @@ impl WorldSet {
                     Ok(false)
                 } else {
                     self.nether_last_autosave_attempt = Some(now);
-                    match storage.flush() {
+                    match runtime.save() {
                         Ok(()) => {
                             self.nether_last_save = Some(now);
                             self.nether_last_autosave_attempt = None;
@@ -380,7 +675,7 @@ mod tests {
         assert!(!worlds.maybe_autosave(baseline + std::time::Duration::from_secs(299)).unwrap());
         assert!(worlds.maybe_autosave(baseline + std::time::Duration::from_secs(300)).unwrap(),
             "WorldSet autosave must flush Nether even when Overworld is clean");
-        assert!(!worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        assert!(!worlds.nether_runtime.as_ref().unwrap().is_dirty());
         drop(worlds);
 
         let mut reopened = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
@@ -404,14 +699,14 @@ mod tests {
         let attempt = baseline + std::time::Duration::from_secs(300);
         let error = worlds.maybe_autosave(attempt).expect_err("directory at region path must fail installation");
         assert!(error.contains("Native Nether autosave failed"), "unexpected error: {error}");
-        assert!(worlds.nether_chunks.as_ref().unwrap().is_dirty(), "failed flush retains dirty region");
+        assert!(worlds.nether_runtime.as_ref().unwrap().is_dirty(), "failed flush retains dirty region");
         assert!(!worlds.maybe_autosave(attempt + std::time::Duration::from_secs(299)).unwrap(),
             "failed save is rate limited");
 
         std::fs::remove_dir(&blocked_region).unwrap();
         assert!(worlds.maybe_autosave(attempt + std::time::Duration::from_secs(300)).unwrap(),
             "pending Nether data retries after the bounded delay");
-        assert!(!worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        assert!(!worlds.nether_runtime.as_ref().unwrap().is_dirty());
         assert!(blocked_region.is_file());
         remove_test_dir_safely(&root);
     }
@@ -427,10 +722,122 @@ mod tests {
         let error = worlds.replace_legacy_overworld(BlockWorld::with_storage(42, &replacement_root))
             .expect_err("replacement must not discard dirty Nether state");
         assert!(error.contains("pending"));
-        assert!(worlds.nether_chunks.as_ref().unwrap().is_dirty());
+        assert!(worlds.nether_runtime.as_ref().unwrap().is_dirty());
         worlds.save_world().expect("retained Nether work can still be saved");
         assert!(root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").is_file());
         remove_test_dir_safely(&root);
         remove_test_dir_safely(&replacement_root);
+    }
+
+    #[test]
+    fn late_generation_publish_does_not_overwrite_a_newer_nether_block_edit() {
+        let root = test_dir("publish_race");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let job = match worlds.request_nether_chunk(1, -1).unwrap() {
+            NetherChunkRequest::Generate(job) => job,
+            NetherChunkRequest::Ready => panic!("empty Nether storage must return a generation job"),
+        };
+        let generated = job.generate();
+        assert!(worlds.publish_nether_chunk_if_missing(generated.clone()).unwrap());
+        assert!(worlds.set_nether_block((17, 100, -15), crate::worldgen::SAND).unwrap());
+        assert!(!worlds.publish_nether_chunk_if_missing(generated).unwrap(),
+            "a second stale job cannot replace the published/edited chunk");
+        assert_eq!(worlds.nether_block((17, 100, -15)), Some(crate::worldgen::SAND));
+        worlds.save_nether_runtime().unwrap();
+        let mut reopened = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert_eq!(reopened.load_chunk_checked(DimensionKey::TheNether, 1, -1).unwrap()
+            .unwrap().sections[6].get(1, 4, 1), crate::worldgen::SAND);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn unpersistable_nether_tick_or_entity_state_blocks_save_without_dropping_chunks() {
+        let root = test_dir("fail_closed_runtime_state");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let generated = crate::worldgen::generate_nether_chunk(0, 0, 42);
+        worlds.publish_nether_chunk_if_missing(generated).unwrap();
+        worlds.set_nether_block((2, 100, 2), crate::worldgen::SAND).unwrap();
+        worlds.schedule_nether_block_tick(
+            crate::worldgen::block_id("minecraft:stone").unwrap(),
+            (2, 100, 2), 20, crate::block_ticks::TickPriority::Normal,
+        ).unwrap();
+        let error = worlds.save_nether_runtime().expect_err("pending tick must not be silently lost");
+        assert!(error.contains("scheduled tick persistence is unsupported"));
+        assert!(worlds.nether_runtime_is_dirty());
+        assert!(!root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").exists());
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn invalid_nether_block_id_edit_is_rejected_without_dirtying_or_rewriting() {
+        let root = test_dir("invalid_block_edit");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        worlds.save_chunk(DimensionKey::TheNether, &nether_chunk(0, 0, crate::worldgen::SAND)).unwrap();
+        worlds.save_nether_runtime().unwrap();
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let before = std::fs::read(&region).unwrap();
+        let original_block = worlds.nether_block((1, 100, 2));
+        assert_eq!(original_block, Some(crate::worldgen::SAND));
+
+        let error = worlds.set_nether_block((1, 100, 2), u32::MAX)
+            .expect_err("unregistered block IDs must be rejected before mutation");
+        assert!(error.contains("not registered"));
+        assert_eq!(worlds.nether_block((1, 100, 2)), original_block);
+        assert!(!worlds.nether_runtime_is_dirty());
+        worlds.save_nether_runtime().unwrap();
+        assert_eq!(std::fs::read(&region).unwrap(), before);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn invalid_nether_chunk_input_is_rejected_before_encoding_or_replacing_saved_data() {
+        let root = test_dir("invalid_block_chunk");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let original = nether_chunk(0, 0, crate::worldgen::SAND);
+        worlds.save_chunk(DimensionKey::TheNether, &original).unwrap();
+        worlds.save_nether_runtime().unwrap();
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let before = std::fs::read(&region).unwrap();
+
+        let mut invalid = nether_chunk(0, 0, crate::worldgen::DEEPSLATE);
+        invalid.sections[0].blocks[0] = u32::MAX;
+        let error = worlds.save_chunk(DimensionKey::TheNether, &invalid)
+            .expect_err("invalid raw palette ID must fail before NBT fallback to air");
+        assert!(error.contains("unregistered block ID"));
+        assert_eq!(worlds.nether_block((1, 100, 2)), Some(crate::worldgen::SAND));
+        assert!(!worlds.nether_runtime_is_dirty());
+        assert_eq!(std::fs::read(&region).unwrap(), before);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_block_entity_position_rejects_replacement_without_changing_saved_bytes() {
+        let root = test_dir("block_entity_guard");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut chunk = nether_chunk(0, 0, crate::worldgen::SAND);
+        let mut data = crate::nbt::Compound::new();
+        data.put_string("custom_name", "protected chest");
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 1, y: 100, z: 1, id: "minecraft:chest".into(), data: data.clone(),
+        });
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        worlds.save_chunk(DimensionKey::TheNether, &chunk).unwrap();
+        worlds.save_nether_runtime().unwrap();
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        let before = std::fs::read(&region).unwrap();
+
+        let error = worlds.set_nether_block((1, 100, 1), crate::worldgen::SAND)
+            .expect_err("block-entity lifecycle is not implemented for Nether replacement");
+        assert!(error.contains("block entity"));
+        assert_eq!(worlds.nether_block((1, 100, 1)), Some(crate::worldgen::AIR));
+        assert_eq!(worlds.nether_runtime.as_ref().unwrap().chunks[&(0, 0)].block_entities[0].data, data);
+        assert!(!worlds.nether_runtime_is_dirty());
+        worlds.save_nether_runtime().unwrap();
+        assert_eq!(std::fs::read(&region).unwrap(), before, "rejected edit must not rewrite chunk NBT");
+        remove_test_dir_safely(&root);
     }
 }

@@ -1143,10 +1143,36 @@ impl WorldChunk {
         seed: u64,
         profile: DimensionProfile,
     ) -> Result<WorldChunk, String> {
+        Self::from_full_chunk_nbt_with_profile_mode(c, seed, profile, false)
+    }
+
+    /// Strict decoder for Native dimension region files. The legacy
+    /// `WorldStorage` reader intentionally retains its historical fallback
+    /// behavior; Native chunks must not silently replace malformed cells.
+    pub fn from_full_chunk_nbt_native_with_profile(
+        c: &Compound,
+        seed: u64,
+        profile: DimensionProfile,
+    ) -> Result<WorldChunk, String> {
+        Self::from_full_chunk_nbt_with_profile_mode(c, seed, profile, true)
+    }
+
+    fn from_full_chunk_nbt_with_profile_mode(
+        c: &Compound,
+        seed: u64,
+        profile: DimensionProfile,
+        strict_native: bool,
+    ) -> Result<WorldChunk, String> {
         use crate::chunk_status::HeightmapType;
-        let nbt = crate::chunk_nbt::full_chunk_from_nbt_with_bounds(
-            c, profile.min_y, profile.sections() as usize,
-        )?;
+        let nbt = if strict_native {
+            crate::chunk_nbt::full_chunk_from_nbt_native_with_bounds(
+                c, profile.min_y, profile.sections() as usize,
+            )?
+        } else {
+            crate::chunk_nbt::full_chunk_from_nbt_with_bounds(
+                c, profile.min_y, profile.sections() as usize,
+            )?
+        };
         let min_section_y = profile.min_y / 16;
         let section_count = profile.sections() as usize;
         let mut sections: Vec<Option<WorldSection>> = vec![None; section_count];
@@ -1161,23 +1187,34 @@ impl WorldChunk {
             let block_ids: Vec<u32> = blocks
                 .entries
                 .iter()
-                .map(|n| block_id(n).ok_or_else(|| format!("unknown block {n}")))
+                .map(|n| {
+                    if strict_native && (n.contains('[') || n.contains(']')) {
+                        return Err(format!(
+                            "Native block state {n} has properties that this chunk model cannot preserve"
+                        ));
+                    }
+                    block_id(n).ok_or_else(|| format!("unknown block {n}"))
+                })
                 .collect::<Result<_, _>>()?;
-            let biome_ids: Vec<u32> = biomes
-                .entries
-                .iter()
-                .map(|n| crate::biome_registry::id(n))
-                .collect();
-            let mapped = blocks
-                .values
-                .iter()
-                .map(|&i| block_ids.get(i as usize).copied().unwrap_or(AIR))
-                .collect::<Vec<u32>>();
-            let mapped_biomes = biomes
-                .values
-                .iter()
-                .map(|&i| biome_ids.get(i as usize).copied().unwrap_or(BIOME_PLAINS))
-                .collect::<Vec<u32>>();
+            let biome_ids: Vec<u32> = biomes.entries.iter().map(|name| {
+                if strict_native {
+                    (0..crate::biome_registry::count()).find_map(|id| {
+                        (crate::biome_registry::name(id as u32) == name).then_some(id as u32)
+                    }).ok_or_else(|| format!("unknown Native biome {name}"))
+                } else {
+                    Ok(crate::biome_registry::id(name))
+                }
+            }).collect::<Result<_, String>>()?;
+            let mapped = blocks.values.iter().map(|&index| {
+                block_ids.get(index as usize).copied().ok_or_else(|| {
+                    format!("Native block palette index {index} outside {} entries", block_ids.len())
+                })
+            }).collect::<Result<Vec<u32>, _>>()?;
+            let mapped_biomes = biomes.values.iter().map(|&index| {
+                biome_ids.get(index as usize).copied().ok_or_else(|| {
+                    format!("Native biome palette index {index} outside {} entries", biome_ids.len())
+                })
+            }).collect::<Result<Vec<u32>, _>>()?;
             sections[si as usize] = Some(WorldSection {
                 y: (si as i32 + min_section_y) as i8,
                 blocks: mapped,

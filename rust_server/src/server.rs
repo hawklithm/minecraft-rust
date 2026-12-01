@@ -230,6 +230,46 @@ impl ServerState {
         }))
     }
 
+    /// Load or generate one Nether chunk through the production WorldSet.
+    /// Disk lookup and publication use the world mutex, while CPU generation
+    /// runs after releasing it so concurrent Overworld work is not serialized.
+    pub fn prepare_nether_chunk(&self, chunk_x: i32, chunk_z: i32) -> Result<(), String> {
+        let request = {
+            let mut worlds = self.world.lock().unwrap_or_else(|error| error.into_inner());
+            worlds.request_nether_chunk(chunk_x, chunk_z)?
+        };
+        if let crate::world_set::NetherChunkRequest::Generate(job) = request {
+            let generated = job.generate();
+            self.world.lock().unwrap_or_else(|error| error.into_inner())
+                .publish_nether_chunk_if_missing(generated)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_nether_block(
+        &self,
+        pos: crate::block_interaction::Pos,
+        state_id: u32,
+    ) -> Result<bool, String> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner())
+            .set_nether_block(pos, state_id)
+    }
+
+    pub fn nether_block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner())
+            .nether_block(pos)
+    }
+
+    pub fn save_nether_runtime(&self) -> Result<(), String> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner())
+            .save_nether_runtime()
+    }
+
+    pub fn save_worlds(&self) -> Result<(), String> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner())
+            .save_world()
+    }
+
     pub fn player_count(&self) -> usize {
         self.players_mutex.lock().map(|v| v.len()).unwrap_or(0)
     }
@@ -583,6 +623,28 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn persisted_test_state(root: &std::path::Path) -> Arc<ServerState> {
+        std::fs::create_dir_all(root).unwrap();
+        let mut properties = BTreeMap::new();
+        properties.insert("level-seed".to_string(), "42".to_string());
+        ServerState::build_with_world_directory(
+            properties,
+            root.join("server.properties"),
+            root.to_path_buf(),
+            Err("test registry snapshot unavailable".into()),
+            false,
+            false,
+        ).expect("construct production ServerState against the test world root")
+    }
+
+    fn worldset_test_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_server_nether_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ))
+    }
+
     #[test]
     fn level_seed_property_matches_vanilla_numeric_and_string_forms() {
         assert_eq!(parse_level_seed(Some("42")), 42);
@@ -623,6 +685,119 @@ mod tests {
         assert!(json.contains(r#""protocol":777"#));
         assert!(json.contains(r#""max":20"#));
         assert!(json.contains(r#""enforcesSecureChat":true"#));
+    }
+
+    #[test]
+    fn server_state_nether_runtime_generation_cold_reopens_without_duplicate_playerdata() {
+        const CHILD_ENV: &str = "RE_MINECRAFT_SERVER_NETHER_RUNTIME_ROOT_20261202";
+        const CX: i32 = 3;
+        const CZ: i32 = -2;
+        const POS: crate::block_interaction::Pos = (48, 100, -30);
+        if let Some(root) = std::env::var_os(CHILD_ENV) {
+            let root = std::fs::canonicalize(root).expect("parent world root exists");
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert!(root.starts_with(&temp));
+            assert!(root.file_name().and_then(|s| s.to_str()).unwrap().starts_with("re_minecraft_server_nether_cold_"));
+            let state = persisted_test_state(&root);
+            state.prepare_nether_chunk(CX, CZ).expect("load Nether chunk through production ServerState API");
+            assert_eq!(state.nether_block(POS), Some(crate::worldgen::SAND));
+            {
+                let mut worlds = state.world.lock().unwrap();
+                worlds.legacy_overworld_mut().try_get_or_generate(CX, CZ).unwrap();
+                assert_eq!(worlds.legacy_overworld().block(POS), Some(crate::worldgen::DEEPSLATE));
+            }
+            assert!(root.join("playerdata/WorldSetPlayer.dat").is_file());
+            assert!(!root.join("dimensions/minecraft/the_nether/playerdata").exists());
+            assert!(!root.join("dimensions/minecraft/the_nether/level.dat").exists());
+            assert!(!root.join("dimensions/minecraft/the_nether/data").exists());
+            return;
+        }
+
+        let root = worldset_test_dir("cold");
+        let state = persisted_test_state(&root);
+        {
+            let mut worlds = state.world.lock().unwrap();
+            let overworld = worlds.legacy_overworld_mut();
+            overworld.try_get_or_generate(CX, CZ).unwrap();
+            assert!(overworld.set_block(POS, crate::worldgen::DEEPSLATE));
+            overworld.storage.as_mut().unwrap()
+                .save_player("WorldSetPlayer", &crate::storage::StoredPlayer::default()).unwrap();
+        }
+        state.save_worlds().expect("save legacy root once before Nether mutation");
+        let player_path = root.join("playerdata/WorldSetPlayer.dat");
+        let player_bytes = std::fs::read(&player_path).unwrap();
+
+        state.prepare_nether_chunk(CX, CZ).expect("generate Nether chunk through production ServerState API");
+        assert!(state.set_nether_block(POS, crate::worldgen::SAND).unwrap());
+        state.save_nether_runtime().expect("flush only the Nether Native region backend");
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.-1.mca");
+        assert!(region.is_file());
+        assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes);
+        assert!(!root.join("dimensions/minecraft/the_nether/playerdata").exists());
+        assert!(!root.join("dimensions/minecraft/the_nether/level.dat").exists());
+        assert!(!root.join("dimensions/minecraft/the_nether/data").exists());
+        let mut player_files = std::fs::read_dir(root.join("playerdata")).unwrap()
+            .map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        player_files.sort();
+        assert_eq!(player_files, vec![player_path.clone()], "playerdata has one root owner");
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("server_state_nether_runtime_generation_cold_reopens_without_duplicate_playerdata")
+            .arg("--nocapture")
+            .env(CHILD_ENV, &root)
+            .output().expect("launch cold-reopen child process");
+        assert!(output.status.success(), "production ServerState cold reopen failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        assert!(resolved.file_name().and_then(|s| s.to_str()).unwrap().starts_with("re_minecraft_server_nether_cold_"));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn server_state_nether_runtime_bad_region_fails_closed_without_generation_or_rewrite() {
+        let root = worldset_test_dir("bad_region");
+        let region_dir = root.join("dimensions/minecraft/the_nether/region");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        let path = region_dir.join("r.0.0.mca");
+        let original = [0x80, 0x00, 0xFF];
+        std::fs::write(&path, original).unwrap();
+        let state = persisted_test_state(&root);
+        let error = state.prepare_nether_chunk(0, 0).expect_err("corrupt Native region must reject request");
+        assert!(error.contains("region"), "unexpected error: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "bad source bytes remain untouched");
+        assert_eq!(state.nether_block((1, 64, 1)), None, "failed load must not generate or publish a replacement");
+        assert!(!state.world.lock().unwrap().nether_runtime_is_dirty());
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn server_state_nether_runtime_save_failure_keeps_dirty_chunk_for_retry() {
+        let root = worldset_test_dir("save_retry");
+        let state = persisted_test_state(&root);
+        state.prepare_nether_chunk(0, 0).expect("generate Nether chunk");
+        assert!(state.set_nether_block((2, 100, 2), crate::worldgen::SAND).unwrap());
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        std::fs::create_dir_all(&region).unwrap();
+        let error = state.save_nether_runtime().expect_err("directory collision must fail region installation");
+        assert!(error.contains("install region"), "unexpected error: {error}");
+        assert!(state.world.lock().unwrap().nether_runtime_is_dirty(), "failed flush must retain runtime/storage dirty state");
+        std::fs::remove_dir(&region).unwrap();
+        state.save_nether_runtime().expect("retry after removing test blocker");
+        assert!(region.is_file());
+        assert!(!state.world.lock().unwrap().nether_runtime_is_dirty());
+        let loaded = state.world.lock().unwrap()
+            .load_chunk_checked(crate::storage::DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        assert_eq!(loaded.sections[6].get(2, 4, 2), crate::worldgen::SAND);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 }
 

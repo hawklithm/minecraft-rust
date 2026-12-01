@@ -318,7 +318,7 @@ impl NativeDimensionRegionStorage {
         })? else { return Ok(None) };
         let compound = chunk_nbt::chunk_from_bytes(&raw)
             .map_err(|error| format!("decode {dimension} chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
-        let chunk = WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.seed, self.profile)
+        let chunk = WorldChunk::from_full_chunk_nbt_native_with_profile(&compound, self.seed, self.profile)
             .map_err(|error| format!("decode {dimension} chunk ({chunk_x},{chunk_z}): {error}"))?;
         self.chunks_loaded += 1;
         Ok(Some((chunk, external)))
@@ -402,7 +402,7 @@ fn load_region_checked_at(
         if (nbt_x, nbt_z) != (chunk_x, chunk_z) {
             return Err(format!("region {} header slot ({local_x},{local_z}) contains chunk NBT ({nbt_x},{nbt_z}); expected ({chunk_x},{chunk_z}); refusing legacy/misindexed region", path.display()));
         }
-        WorldChunk::from_full_chunk_nbt_with_profile(&compound, seed, profile)
+        WorldChunk::from_full_chunk_nbt_native_with_profile(&compound, seed, profile)
             .map_err(|error| format!("validate chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display()))?;
     }
     Ok(rf)
@@ -3182,6 +3182,216 @@ mod tests {
         assert_eq!(std::fs::read(&nether_region_path).unwrap(), nether_region_before);
         assert_eq!(std::fs::read(&ow_region_path).unwrap(), ow_region_before);
         remove_test_dir_safely(&canonical_dir);
+    }
+
+    #[test]
+    fn native_dimension_loader_rejects_corrupt_palette_and_block_entities_without_rewriting_source() {
+        use crate::nbt::Tag;
+
+        fn corrupt(kind: &str) -> Compound {
+            let mut root = nether_marker_chunk(0, 0, 42, crate::worldgen::AIR).to_full_chunk_nbt();
+            match kind {
+                "unknown_block_name" => {
+                    let mut sections = match root.remove("sections").unwrap() {
+                        Tag::List(sections) => sections,
+                        _ => unreachable!(),
+                    };
+                    let mut section = match sections.remove(0) {
+                        Tag::Compound(section) => section,
+                        _ => unreachable!(),
+                    };
+                    let mut states = section.get_compound("block_states").unwrap().clone();
+                    states.put_list("palette", vec![Tag::String("minecraft:not_registered".into())]);
+                    states.remove("data");
+                    section.put_compound("block_states", states);
+                    sections.insert(0, Tag::Compound(section));
+                    root.put_list("sections", sections);
+                }
+                "block_state_property_loss" => {
+                    let mut sections = match root.remove("sections").unwrap() {
+                        Tag::List(sections) => sections,
+                        _ => unreachable!(),
+                    };
+                    let mut section = match sections.remove(0) {
+                        Tag::Compound(section) => section,
+                        _ => unreachable!(),
+                    };
+                    let mut states = section.get_compound("block_states").unwrap().clone();
+                    states.put_list("palette", vec![Tag::String(
+                        "minecraft:chest[facing=east,type=single,waterlogged=false]".into(),
+                    )]);
+                    states.remove("data");
+                    section.put_compound("block_states", states);
+                    sections.insert(0, Tag::Compound(section));
+                    root.put_list("sections", sections);
+                }
+                "unknown_biome_name" => {
+                    let mut sections = match root.remove("sections").unwrap() {
+                        Tag::List(sections) => sections,
+                        _ => unreachable!(),
+                    };
+                    let mut section = match sections.remove(0) {
+                        Tag::Compound(section) => section,
+                        _ => unreachable!(),
+                    };
+                    let mut biomes = section.get_compound("biomes").unwrap().clone();
+                    biomes.put_list("palette", vec![Tag::String("minecraft:not_registered".into())]);
+                    biomes.remove("data");
+                    section.put_compound("biomes", biomes);
+                    sections.insert(0, Tag::Compound(section));
+                    root.put_list("sections", sections);
+                }
+                "palette_index" => {
+                    let mut sections = match root.remove("sections").unwrap() {
+                        Tag::List(sections) => sections,
+                        _ => unreachable!(),
+                    };
+                    let mut section = match sections.remove(0) {
+                        Tag::Compound(section) => section,
+                        _ => unreachable!(),
+                    };
+                    let mut states = section.get_compound("block_states").unwrap().clone();
+                    states.put_list("palette", vec![
+                        Tag::String("minecraft:air".into()),
+                        Tag::String("minecraft:stone".into()),
+                    ]);
+                    states.put_long_array("data", vec![0x2222_2222_2222_2222u64 as i64; 256]);
+                    section.put_compound("block_states", states);
+                    sections.insert(0, Tag::Compound(section));
+                    root.put_list("sections", sections);
+                }
+                "section_outside_profile" => {
+                    let mut sections = match root.remove("sections").unwrap() {
+                        Tag::List(sections) => sections,
+                        _ => unreachable!(),
+                    };
+                    let mut section = match sections.remove(0) {
+                        Tag::Compound(section) => section,
+                        _ => unreachable!(),
+                    };
+                    section.put_byte("Y", -1);
+                    sections.insert(0, Tag::Compound(section));
+                    root.put_list("sections", sections);
+                }
+                "malformed_block_entity" => {
+                    root.put_list("block_entities", vec![Tag::Int(7)]);
+                }
+                "missing_block_entity_id" => {
+                    let mut be = Compound::new();
+                    be.put_int("x", 1).put_int("y", 64).put_int("z", 1);
+                    root.put_list("block_entities", vec![Tag::Compound(be)]);
+                }
+                "missing_block_entity_coordinates" => {
+                    let mut be = Compound::new();
+                    be.put_string("id", "minecraft:chest").put_int("x", 1).put_int("z", 1);
+                    root.put_list("block_entities", vec![Tag::Compound(be)]);
+                }
+                "block_entity_outside_chunk" => {
+                    let mut be = Compound::new();
+                    be.put_string("id", "minecraft:chest")
+                        .put_int("x", 16).put_int("y", 64).put_int("z", 1);
+                    root.put_list("block_entities", vec![Tag::Compound(be)]);
+                }
+                "block_entity_outside_profile" => {
+                    let mut be = Compound::new();
+                    be.put_string("id", "minecraft:chest")
+                        .put_int("x", 1).put_int("y", -1).put_int("z", 1);
+                    root.put_list("block_entities", vec![Tag::Compound(be)]);
+                }
+                "missing_data_version" => { root.remove(chunk_nbt::DATA_VERSION_TAG); }
+                "wrong_data_version" => { root.put_int(chunk_nbt::DATA_VERSION_TAG, chunk_nbt::DATA_VERSION_26_3 - 1); }
+                "wrong_data_version_type" => { root.put_string(chunk_nbt::DATA_VERSION_TAG, "5023"); }
+                "non_full_status" => { root.put_string("Status", "features"); }
+                "non_empty_structures" => {
+                    let mut structures = root.get_compound("structures").unwrap().clone();
+                    let mut starts = Compound::new();
+                    starts.put_int("example", 1);
+                    structures.put_compound("starts", starts);
+                    root.put_compound("structures", structures);
+                }
+                "non_empty_entities" => {
+                    root.put_list("Entities", vec![Tag::Compound(Compound::new())]);
+                }
+                "non_empty_native_entities" => {
+                    root.put_list("entities", vec![Tag::Compound(Compound::new())]);
+                }
+                "wrong_entities_type" => { root.put_int("Entities", 1); }
+                "wrong_native_entities_type" => { root.put_int("entities", 1); }
+                "unknown_root_field" => { root.put_int("future_field", 1); }
+                "wrong_y_pos" => { root.put_int("yPos", 1); }
+                "nonzero_inhabited_time" => { root.put_long("InhabitedTime", 1); }
+                "light_on_true" => { root.put_bool("isLightOn", true); }
+                "short_heightmap" => {
+                    let mut maps = root.get_compound("Heightmaps").unwrap().clone();
+                    maps.put_long_array("WORLD_SURFACE", vec![0; 36]);
+                    root.put_compound("Heightmaps", maps);
+                }
+                "wrong_heightmap_type" => {
+                    let mut maps = root.get_compound("Heightmaps").unwrap().clone();
+                    maps.put_int("WORLD_SURFACE", 0);
+                    root.put_compound("Heightmaps", maps);
+                }
+                "heightmap_value_exceeds_profile" => {
+                    let mut values = vec![0u32; 256];
+                    values[0] = 257;
+                    let mut maps = root.get_compound("Heightmaps").unwrap().clone();
+                    maps.put_long_array("WORLD_SURFACE", chunk_nbt::pack_values_to_longs(&values, 9));
+                    root.put_compound("Heightmaps", maps);
+                }
+                _ => unreachable!(),
+            }
+            root
+        }
+
+        for kind in [
+            "unknown_block_name",
+            "block_state_property_loss",
+            "unknown_biome_name",
+            "palette_index",
+            "section_outside_profile",
+            "malformed_block_entity",
+            "missing_block_entity_id",
+            "missing_block_entity_coordinates",
+            "block_entity_outside_chunk",
+            "block_entity_outside_profile",
+            "missing_data_version",
+            "wrong_data_version",
+            "wrong_data_version_type",
+            "non_full_status",
+            "non_empty_structures",
+            "non_empty_entities",
+            "non_empty_native_entities",
+            "wrong_entities_type",
+            "wrong_native_entities_type",
+            "unknown_root_field",
+            "wrong_y_pos",
+            "nonzero_inhabited_time",
+            "light_on_true",
+            "short_heightmap",
+            "wrong_heightmap_type",
+            "heightmap_value_exceeds_profile",
+        ] {
+            let root = temp_dir(&format!("native_strict_{kind}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let region_root = root.join("dimensions/minecraft/the_nether/region");
+            std::fs::create_dir_all(&region_root).unwrap();
+            let mut region = RegionFile::new(crate::anvil::VERSION_DEFLATE);
+            region.write_chunk(
+                ChunkPos2D { x: 0, z: 0 },
+                &chunk_nbt::chunk_bytes(&corrupt(kind)),
+            ).unwrap();
+            let path = region_root.join("r.0.0.mca");
+            let bytes = region.to_file_bytes_checked().unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
+            assert!(storage.load_chunk_checked(0, 0).is_err(), "{kind} must be rejected");
+            assert_eq!(storage.chunks_loaded, 0, "{kind} must not be exposed as a loaded chunk");
+            assert!(!storage.is_dirty(), "{kind} must not create dirty state");
+            assert!(storage.regions.is_empty(), "failed validation must not cache the region");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{kind} must not rewrite its source region");
+            remove_test_dir_safely(&root);
+        }
     }
 
     #[test]
