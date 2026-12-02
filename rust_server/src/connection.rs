@@ -46,6 +46,70 @@ fn e153_slow_duration(elapsed: std::time::Duration) -> bool {
     elapsed >= std::time::Duration::from_millis(250)
 }
 
+/// Movement classification currently has no authoritative player pose.
+/// Airborne body-water samples are ambiguous between swimming and falling, so
+/// skip their water-dependent accounting until a swim pose is modeled.
+fn movement_kind_for_water_sample(
+    sample: Option<crate::block_interaction::PlayerWaterSample>,
+    on_ground: bool,
+    sprinting: bool,
+    is_passenger: bool,
+    sleeping: bool,
+    shift_key_down: bool,
+) -> Option<crate::food::MovementKind> {
+    // Native ServerPlayer#checkMovementStatistics returns for passengers.
+    // Sleeping players also skip movement statistics. Shift is only an input
+    // bit here, not a resolved pose; do not apply the standing box while
+    // crouch may be active.
+    if is_passenger || sleeping || shift_key_down {
+        return None;
+    }
+    let sample = sample?;
+    if sample.body_in_water && !on_ground {
+        return None;
+    }
+    Some(if sample.eye_in_water {
+        crate::food::MovementKind::UnderWater
+    } else if sample.body_in_water {
+        crate::food::MovementKind::InWater
+    } else if !on_ground {
+        crate::food::MovementKind::Airborne
+    } else if sprinting {
+        crate::food::MovementKind::Sprinting
+    } else {
+        crate::food::MovementKind::Walking
+    })
+}
+
+#[cfg(test)]
+mod player_water_movement_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_water_sample_skips_movement_exhaustion_classification() {
+        assert_eq!(movement_kind_for_water_sample(None, false, true, false, false, false), None);
+        assert_eq!(movement_kind_for_water_sample(None, true, false, false, false, false), None);
+    }
+
+    #[test]
+    fn only_known_grounded_water_samples_are_classified() {
+        let sample = crate::block_interaction::PlayerWaterSample {
+            body_in_water: true,
+            eye_in_water: false,
+        };
+        assert_eq!(movement_kind_for_water_sample(Some(sample), false, false, false, false, false), None,
+            "airborne body-water does not prove the vanilla swimming pose");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, false, false),
+            Some(crate::food::MovementKind::InWater));
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, true, false, false), None,
+            "native movement statistics skip passengers");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, false, true), None,
+            "held shift leaves the resolved player pose unknown");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, true, false), None,
+            "native sleeping movement skips statistics");
+    }
+}
+
 /// Packet-level `SB_ATTACK` preflight used directly by the connection handler.
 /// 26.3 returns for an effective `PIERCING_WEAPON` before `Player#attack`; the
 /// server keeps that stack out of ordinary damage until the complete STAB path
@@ -2906,45 +2970,23 @@ async fn configuration_stage(
                         let previous = player.reported.unwrap_or_else(|| p.clone());
                         let (dx, dy, dz) =
                             (p.x - previous.x, p.y - previous.y, p.z - previous.z);
-                        // `ServerPlayer#checkMovementStatistics`: classify the move and
-                        // apply the matching coefficient.  Previously only the sprinting
-                        // branch existed, so swimming cost nothing at all.
-                        let feet = (
-                            p.x.floor() as i32,
-                            p.y.floor() as i32,
-                            p.z.floor() as i32,
-                        );
-                        let in_water = world
-                            .fluid_occupancy_state(feet)
-                            .map(|state| state.kind == crate::fluids::FluidKind::Water)
-                            .unwrap_or(false);
-                        let eye = (
-                            feet.0,
-                            (p.y + 1.62).floor() as i32,
-                            feet.2,
-                        );
-                        let eye_in_water = world
-                            .fluid_occupancy_state(eye)
-                            .map(|state| state.kind == crate::fluids::FluidKind::Water)
-                            .unwrap_or(false);
-                        let kind = if in_water && !on_ground {
-                            // `isSwimming()`: in water and moving without support.
-                            crate::food::MovementKind::Swimming
-                        } else if eye_in_water {
-                            crate::food::MovementKind::UnderWater
-                        } else if in_water {
-                            crate::food::MovementKind::InWater
-                        } else if !on_ground {
-                            crate::food::MovementKind::Airborne
-                        } else if player.sprinting {
-                            crate::food::MovementKind::Sprinting
+                        // Apply only movement branches whose pose/fluid sample is known;
+                        // airborne body-water is skipped until swimming pose is modeled.
+                        let is_passenger = world.cart_ridden_by(player_key).is_some();
+                        let sleeping = world.sleeping_pos.contains_key(&player_key);
+                        let shift_key_down = world.player_shift_key_down(player_key);
+                        let water_sample = if is_passenger || sleeping || shift_key_down {
+                            None
                         } else {
-                            crate::food::MovementKind::Walking
+                            world.sample_player_water(p.x, p.y, p.z, p.y + 1.62)
                         };
-                        let exhaustion =
-                            crate::food::movement_exhaustion(kind, dx, dy, dz);
-                        if exhaustion > 0.0 {
-                            world.cause_exhaustion(player_key, exhaustion);
+                        if let Some(kind) = movement_kind_for_water_sample(
+                            water_sample, on_ground, player.sprinting, is_passenger, sleeping, shift_key_down,
+                        ) {
+                            let exhaustion = crate::food::movement_exhaustion(kind, dx, dy, dz);
+                            if exhaustion > 0.0 {
+                                world.cause_exhaustion(player_key, exhaustion);
+                            }
                         }
                         player.report(p.clone(), on_ground);
                         let previous_pos = world.players.get(&player_key).copied();

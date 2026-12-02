@@ -1350,6 +1350,13 @@ pub struct BlockWorld {
     next_container_id: u32,
 }
 
+/// Water interaction state for the currently modeled standing player pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlayerWaterSample {
+    pub body_in_water: bool,
+    pub eye_in_water: bool,
+}
+
 impl BlockWorld {
     pub fn min_y(&self) -> i32 { self.worldgen_plan.profile().min_y }
     pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
@@ -10441,6 +10448,152 @@ impl BlockWorld {
         })
     }
 
+    /// Sample the modeled standing-player fluid interaction box without
+    /// loading chunks. `None` means some required block or surface neighbor is
+    /// unavailable, so callers must skip water-dependent movement accounting.
+    /// The current player model has no authoritative pose; dimensions and the
+    /// supplied eye height therefore represent standing only.
+    pub(crate) fn sample_player_water(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        eye_y: f64,
+    ) -> Option<PlayerWaterSample> {
+        const HALF_WIDTH: f64 = 0.3;
+        const PLAYER_HEIGHT: f64 = 1.8;
+        const DEFLATE: f64 = 0.001;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !eye_y.is_finite() {
+            return None;
+        }
+        let min_x = x - HALF_WIDTH + DEFLATE;
+        let max_x = x + HALF_WIDTH - DEFLATE;
+        let min_y = y + DEFLATE;
+        let max_y = y + PLAYER_HEIGHT - DEFLATE;
+        let min_z = z - HALF_WIDTH + DEFLATE;
+        let max_z = z + HALF_WIDTH - DEFLATE;
+        let floor_i32 = |value: f64| -> Option<i32> {
+            (value >= i32::MIN as f64 && value < i32::MAX as f64)
+                .then(|| value.floor() as i32)
+        };
+        let ceil_last_i32 = |value: f64| -> Option<i32> {
+            (value > i32::MIN as f64 && value <= i32::MAX as f64)
+                .then(|| value.ceil() as i32 - 1)
+        };
+        let (x0, x1) = (floor_i32(min_x)?, ceil_last_i32(max_x)?);
+        let (y0, y1) = (floor_i32(min_y)?, ceil_last_i32(max_y)?);
+        let (z0, z1) = (floor_i32(min_z)?, ceil_last_i32(max_z)?);
+
+        // Native EntityFluidInteraction.hasFluidAndLoaded checks a one-block
+        // horizontal margin (but not a vertical margin) without chunk loads.
+        let (loaded_x0, loaded_x1) = (x0.checked_sub(1)? >> 4, x1.checked_add(1)? >> 4);
+        let (loaded_z0, loaded_z1) = (z0.checked_sub(1)? >> 4, z1.checked_add(1)? >> 4);
+        for cx in loaded_x0..=loaded_x1 {
+            for cz in loaded_z0..=loaded_z1 {
+                self.chunks.get(&(cx, cz))?;
+            }
+        }
+
+        // Validate the complete box before reading overlays, so an unloaded
+        // portion cannot be mistaken for dry air by the ordinary world query.
+        for bx in x0..=x1 {
+            for by in y0..=y1 {
+                for bz in z0..=z1 {
+                    self.block((bx, by, bz))?;
+                }
+            }
+        }
+
+        let mut body_in_water = false;
+        for bx in x0..=x1 {
+            for by in y0..=y1 {
+                for bz in z0..=z1 {
+                    let pos = (bx, by, bz);
+                    let Some(fluid) = self.fluid_occupancy_state(pos)
+                        .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
+                    else { continue };
+                    let own_height = crate::fluids::own_height(fluid.get_amount()) as f64;
+                    let body_min = min_y - by as f64;
+                    let body_max = max_y - by as f64;
+                    let mut fluid_top = own_height;
+                    if body_min >= own_height {
+                        let above = (bx, by + 1, bz);
+                        self.block(above)?;
+                        if self.fluid_occupancy_state(above)
+                            .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
+                        {
+                            fluid_top = 1.0;
+                        }
+                    }
+                    if fluid_top >= body_min && body_max > 0.0 {
+                        body_in_water = true;
+                    }
+                }
+            }
+        }
+
+        let eye_x = floor_i32(x)?;
+        let eye_z = floor_i32(z)?;
+        let eye_cell_y = floor_i32(eye_y)?;
+        // The native scan floors the AABB bounds, then checks eyeY against
+        // every scanned fluid cell inclusively. At an integer eyeY, the fluid
+        // cell immediately below its floored BlockPos can still contain the eye.
+        let first_eye_cell_y = if eye_y == eye_cell_y as f64 {
+            eye_cell_y.checked_sub(1)?
+        } else {
+            eye_cell_y
+        };
+        let mut eye_in_water = false;
+        let mut eye_unknown = false;
+        for by in first_eye_cell_y..=eye_cell_y {
+            if by < y0 || by > y1 {
+                continue;
+            }
+            let pos = (eye_x, by, eye_z);
+            self.block(pos)?;
+            let Some(fluid) = self.fluid_occupancy_state(pos)
+                .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
+            else { continue };
+            let local_eye_y = eye_y - by as f64;
+            if local_eye_y < 0.0 {
+                continue;
+            }
+            let own_height = crate::fluids::own_height(fluid.get_amount()) as f64;
+            // EntityFluidInteraction uses eyeY <= blockY + getHeightForCamera.
+            if local_eye_y <= own_height {
+                eye_in_water = true;
+                break;
+            }
+            if local_eye_y > 1.0 {
+                continue;
+            }
+            let above = (eye_x, by + 1, eye_z);
+            let Some(above_block) = self.block(above) else { return None };
+            if self.fluid_occupancy_state(above)
+                .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
+            {
+                eye_in_water = local_eye_y <= 1.0;
+                if eye_in_water { break; }
+            } else if fluid.source {
+                // Native getHeightForCamera extends a source over a sturdy
+                // lower face. Only stone and air are exact in this model.
+                match above_block {
+                    crate::worldgen::AIR => {}
+                    crate::worldgen::STONE => {
+                        eye_in_water = true;
+                        break;
+                    }
+                    _ => eye_unknown = true,
+                }
+            }
+        }
+        if !eye_in_water && eye_unknown {
+            return None;
+        }
+
+        Some(PlayerWaterSample { body_in_water, eye_in_water })
+    }
+
     /// Write a fluid
 /// state (block id + LEVEL/FALLING) without notifications.
     pub fn set_fluid_raw(&mut self, pos: Pos, state: crate::fluid_dynamics::FluidState) -> bool {
@@ -19036,6 +19189,93 @@ mod tests {
             "the player movement water query must see waterlogged occupancy");
         assert!(world.fluid_state((9, 65, 8)).is_none(),
             "waterlogged occupancy must not enter fluid block scheduling");
+    }
+
+    #[test]
+    fn player_water_sample_detects_waterlogged_fluid_across_aabb_cells_without_ticks() {
+        let mut world = BlockWorld::new(99705);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let wet_pos = (9, 64, 8);
+        assert!(world.set_block((8, 64, 8), crate::worldgen::AIR));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+        let props = [("facing", "north"), ("waterlogged", "false")];
+        assert!(world.set_block_with_props(wet_pos, sign, &props));
+        let player = (8.75, 63.2, 8.5);
+
+        let dry = world.sample_player_water(player.0, player.1, player.2, player.1 + 1.62)
+            .expect("loaded dry sample");
+        assert!(!dry.body_in_water && !dry.eye_in_water);
+
+        assert!(world.set_block_with_props(wet_pos, sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let wet = world.sample_player_water(player.0, player.1, player.2, player.1 + 1.62)
+            .expect("loaded waterlogged sample");
+        assert!(wet.body_in_water, "player AABB overlaps x=9 although the feet cell is x=8");
+        assert!(!wet.eye_in_water, "eye remains in the dry neighboring cell x=8");
+        assert!(world.fluid_state(wet_pos).is_none(), "occupancy must not enter liquid-block state");
+        assert!(!world.fluid.has_scheduled_tick(wet_pos, crate::fluids::FluidKind::Water),
+            "read-only occupancy sampling must not schedule a fluid tick");
+    }
+
+    #[test]
+    fn player_water_eye_uses_eighth_ninth_surface_and_same_water_above() {
+        let mut world = BlockWorld::new(99706);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let pos = (8, 64, 8);
+        assert!(world.set_block_with_props(pos, sign, &[("facing", "north"), ("waterlogged", "true")]));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+
+        let below = world.sample_player_water(8.5, 63.26, 8.5, 63.26 + 1.62)
+            .expect("eye below source surface");
+        assert!(below.eye_in_water, "8/9 source surface is above local eye height 0.88");
+
+        let source_top = crate::fluids::own_height(8) as f64;
+        let exactly_at_source_top = world.sample_player_water(8.5, 63.0, 8.5, 64.0 + source_top)
+            .expect("eye at source fluid top");
+        assert!(exactly_at_source_top.eye_in_water, "Native compares eyeY <= fluidTop");
+
+        let above_without_extension = world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62);
+        assert_eq!(above_without_extension, Some(PlayerWaterSample { body_in_water: true, eye_in_water: false }),
+            "air above is known non-sturdy, so the camera surface remains 8/9");
+
+        let exactly_at_cell_top = world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("integer eyeY checks the fluid cell immediately below");
+        assert!(!exactly_at_cell_top.eye_in_water,
+            "floor(eyeY) is the upper cell, but the lower source only reaches 8/9");
+
+        assert!(world.set_block_with_props((8, 65, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let extended = world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62)
+            .expect("same source above extends camera height");
+        assert!(extended.eye_in_water, "same water above extends FluidState height to 1.0");
+        assert!(world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("integer eye at extended fluid top").eye_in_water,
+            "same fluid above includes eyeY exactly at cell top");
+
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::STONE));
+        let sturdy = world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("known stone lower face");
+        assert!(sturdy.eye_in_water, "known sturdy lower face extends source camera height to 1.0, inclusive");
+    }
+
+    #[test]
+    fn player_water_sample_fails_closed_for_unknown_face_or_unloaded_aabb() {
+        let mut world = BlockWorld::new(99707);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        assert!(world.set_block_with_props((8, 64, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let unknown_face = block_registry().id_of("oak_slab").expect("oak slab") as u32;
+        assert!(world.set_block_with_props((8, 65, 8), unknown_face, &[("type", "bottom"), ("waterlogged", "false")]));
+        assert_eq!(world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62), None,
+            "unsupported face-sturdiness states must not guess camera height");
+
+        let loaded_chunks = world.chunks.len();
+        assert_eq!(world.sample_player_water(14.8, 63.0, 8.5, 64.62), None,
+            "Native's one-block expanded x/z chunk gate makes the sample unknown near an unloaded neighbor");
+        assert_eq!(world.chunks.len(), loaded_chunks, "sampling must not generate or load chunks");
+        assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water),
+            "unknown sampling must leave the fluid scheduler untouched");
     }
 
     #[test]
