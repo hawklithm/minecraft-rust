@@ -641,6 +641,7 @@ pub struct GameConnection {
     peer_addr: Option<std::net::SocketAddr>,
     pending: Vec<u8>,
     read_pos: usize,
+    partial_frame: Option<PartialFrameRead>,
     enc: Option<Cfb8>,
     dec: Option<Cfb8>,
     compressed: bool,
@@ -654,6 +655,15 @@ pub struct GameConnection {
     play_reader_stop: Option<tokio::sync::watch::Sender<bool>>,
     play_reader_task: Option<tokio::task::JoinHandle<()>>,
     play_reader_failure: Option<tokio::sync::watch::Receiver<Option<String>>>,
+}
+
+struct PartialFrameRead {
+    encrypted: bool,
+    prefix: Vec<u8>,
+    total: Option<usize>,
+    body: Vec<u8>,
+    rate_checked: bool,
+    rate_exceeded: bool,
 }
 
 const PLAY_PACKET_QUEUE_CAPACITY: usize = 8192;
@@ -674,6 +684,47 @@ fn read_play_varint(bytes: &[u8], offset: &mut usize) -> Result<u32, std::io::Er
         if byte & 0x80 == 0 { return Ok(value); }
     }
     Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "packet varint exceeds five bytes"))
+}
+
+fn unpack_packet_frame(
+    frame: &[u8],
+    compressed: bool,
+    threshold: i32,
+) -> Result<(u32, Vec<u8>), std::io::Error> {
+    let inner = if compressed {
+        let mut offset = 0usize;
+        let length = read_play_varint(frame, &mut offset)? as usize;
+        if length > MAX_DECOMPRESSED_PACKET_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "decompressed packet exceeds 8 MiB limit"));
+        }
+        if length == 0 {
+            frame[offset..].to_vec()
+        } else if length < threshold.max(0) as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "nonzero compressed packet length is below compression threshold",
+            ));
+        } else {
+            use std::io::Read;
+            let decoder = flate2::read::ZlibDecoder::new(&frame[offset..]);
+            let mut limited = decoder.take((length + 1) as u64);
+            let mut output = Vec::with_capacity(length.min(64 * 1024));
+            limited.read_to_end(&mut output)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if output.len() != length {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "compressed frame length mismatch"));
+            }
+            output
+        }
+    } else {
+        frame.to_vec()
+    };
+    if inner.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty packet frame"));
+    }
+    let mut offset = 0usize;
+    let id = read_play_varint(&inner, &mut offset)?;
+    Ok((id, inner[offset..].to_vec()))
 }
 
 struct QueuedPlayPacket {
@@ -742,40 +793,7 @@ impl PlayPacketReader {
     }
 
     fn unpack_frame(&self, frame: &[u8]) -> Result<(u32, Vec<u8>), std::io::Error> {
-            let data = if self.compressed {
-            let mut offset = 0usize;
-            let length = read_play_varint(frame, &mut offset)? as usize;
-            if length > MAX_DECOMPRESSED_PACKET_BYTES {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "decompressed packet exceeds 8 MiB limit"));
-            }
-            if length == 0 {
-                frame[offset..].to_vec()
-            } else if length < self.threshold.max(0) as usize {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "nonzero compressed packet length is below compression threshold",
-                ));
-            } else {
-                use std::io::Read;
-                let decoder = flate2::read::ZlibDecoder::new(&frame[offset..]);
-                let mut limited = decoder.take((length + 1) as u64);
-                let mut output = Vec::with_capacity(length.min(64 * 1024));
-                limited.read_to_end(&mut output)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                if output.len() != length {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "compressed frame length mismatch"));
-                }
-                output
-            }
-        } else {
-            frame.to_vec()
-        };
-        if data.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty play frame"));
-        }
-        let mut offset = 0usize;
-        let id = read_play_varint(&data, &mut offset)?;
-        Ok((id, data[offset..].to_vec()))
+        unpack_packet_frame(frame, self.compressed, self.threshold)
     }
 
     async fn next_packet(&mut self) -> Result<(u32, Vec<u8>), std::io::Error> {
@@ -838,6 +856,7 @@ impl GameConnection {
             peer_addr,
             pending: Vec::new(),
             read_pos: 0,
+            partial_frame: None,
             enc: None,
             dec: None,
             compressed: false,
@@ -887,6 +906,9 @@ impl GameConnection {
     ) -> Result<(), std::io::Error> {
         if self.play_packets.is_some() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "play reader already started"));
+        }
+        if self.partial_frame.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "phase handoff attempted mid-frame"));
         }
         let stream = self.reader.take().ok_or_else(|| std::io::Error::new(
             std::io::ErrorKind::NotConnected, "connection reader unavailable"))?;
@@ -1146,116 +1168,110 @@ impl GameConnection {
 
     /// Read one plain (unencrypted) framed packet.
     async fn read_packet_plain(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
-        let mut prefix = Vec::new();
-        let total = loop {
-            let b = self.read_exact_n(1).await?;
-            prefix.push(b[0]);
-            if b[0] & 0x80 == 0 {
-                break Self::frame_length(&prefix)?;
+        self.read_packet_incremental(false).await
+    }
+
+    async fn read_packet_incremental(
+        &mut self,
+        encrypted: bool,
+    ) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
+        if encrypted != self.dec.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "connection phase changed mid-frame"));
+        }
+        if let Some(frame) = self.partial_frame.as_ref() {
+            if frame.encrypted != encrypted {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "connection phase changed mid-frame"));
             }
-            if prefix.len() >= 3 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "frame length wider than 21 bits",
-                ));
+        } else {
+            self.partial_frame = Some(PartialFrameRead {
+                encrypted,
+                prefix: Vec::with_capacity(3),
+                total: None,
+                body: Vec::new(),
+                rate_checked: false,
+                rate_exceeded: false,
+            });
+        }
+
+        loop {
+            let needs_header = self.partial_frame.as_ref().unwrap().total.is_none();
+            if needs_header {
+                let mut byte = self.read_exact_n(1).await?;
+                if encrypted {
+                    self.dec.as_mut().ok_or_else(|| std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "missing decryptor"))?.process(&mut byte);
+                }
+                self.partial_frame.as_mut().unwrap().prefix.push(byte[0]);
+                if byte[0] & 0x80 == 0 {
+                    let length = Self::frame_length(&self.partial_frame.as_ref().unwrap().prefix);
+                    match length {
+                        Ok(total) => self.partial_frame.as_mut().unwrap().total = Some(total as usize),
+                        Err(error) => { self.partial_frame = None; return Err(error); }
+                    }
+                } else if self.partial_frame.as_ref().unwrap().prefix.len() >= 3 {
+                    self.partial_frame = None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "frame length wider than 21 bits",
+                    ));
+                }
+                continue;
             }
-        };
-        // rate limit (RateKickingConnection): drop + kick when exceeded
-        if self.rate_limit > 0 {
-            let now = std::time::Instant::now();
-            if now.duration_since(self.second_started) >= std::time::Duration::from_secs(1) {
-                self.second_started = now;
-                self.pkts_this_second = 0;
+
+            if !encrypted && !self.partial_frame.as_ref().unwrap().rate_checked {
+                let rate_exceeded = if self.rate_limit > 0 {
+                    let now = std::time::Instant::now();
+                    if now.duration_since(self.second_started) >= std::time::Duration::from_secs(1) {
+                        self.second_started = now;
+                        self.pkts_this_second = 0;
+                    }
+                    self.pkts_this_second = self.pkts_this_second.saturating_add(1);
+                    self.pkts_this_second > self.rate_limit
+                } else { false };
+                let frame = self.partial_frame.as_mut().unwrap();
+                frame.rate_checked = true;
+                frame.rate_exceeded = rate_exceeded;
             }
-            self.pkts_this_second += 1;
-            if self.pkts_this_second > self.rate_limit {
+            if self.partial_frame.as_ref().unwrap().rate_exceeded {
                 self.kick("multiplayer.disconnect.packet_flood").await?;
+                self.partial_frame = None;
                 return Ok(None);
             }
+
+            let (total, have) = {
+                let frame = self.partial_frame.as_ref().unwrap();
+                (frame.total.unwrap(), frame.body.len())
+            };
+            if have < total {
+                let mut bytes = self.read_exact_n((total - have).min(4096)).await?;
+                if encrypted {
+                    self.dec.as_mut().ok_or_else(|| std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "missing decryptor"))?.process(&mut bytes);
+                }
+                self.partial_frame.as_mut().unwrap().body.extend_from_slice(&bytes);
+                continue;
+            }
+
+            let body = std::mem::take(&mut self.partial_frame.as_mut().unwrap().body);
+            self.partial_frame = None;
+            let packet = self.unpack_frame(&body)?;
+            return Ok(Some(packet));
         }
-        let rest = self.read_exact_n(total as usize).await?;
-        // `rest` is the frame with the outer length varint already stripped.
-        let (pid, payload) = self.unpack_frame(&rest)?;
-        self.compact();
-        Ok(Some((pid, payload)))
     }
 
     /// Split a frame (already outer-length-stripped) into (packet_id, data).
     ///  - uncompressed: frame = `[varint id][data]`.
-    ///  - compressed:   frame = `[varint uncompressed_len][data]` where data is
-    ///    zlib(varint id + data) only when uncompressed_len > threshold, else the
-    ///    raw `[varint id + data]`. When uncompressed_len == 0 there is no payload.
+    ///  - compressed: frame = `[varint uncompressed_len][data]`; zero length
+    ///    marks raw data, otherwise data is zlib-compressed at or above threshold.
     fn unpack_frame(&mut self, buf: &[u8]) -> Result<(u32, Vec<u8>), std::io::Error> {
-        if self.compressed {
-            let mut off = 0usize;
-            let uncompressed_len = p::read_varint(buf, &mut off) as usize;
-            // Vanilla `CompressionDecoder`: `dataLength == 0` means the frame is
-            // **not compressed** (writers emit 0 for anything below the
-            // threshold) — the rest of the frame is the raw `[varint id][data]`.
-            // E90: the old code treated 0 as "empty payload" and dropped every
-            // connection that legitimately sent a small packet.
-            let decompressed = if uncompressed_len == 0 {
-                buf[off..].to_vec()
-            } else if uncompressed_len > self.threshold as usize {
-                p::zlib_inflate(&buf[off..])
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-            } else {
-                // Below the threshold but non-zero: vanilla rejects this
-                // ("Badly compressed packet"); stay tolerant and take it raw.
-                buf[off..].to_vec()
-            };
-            if decompressed.is_empty() {
-                // Malformed/truncated compressed frame. Vanilla drops the
-                // connection here; never index an empty varint buffer.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "empty compressed payload",
-                ));
-            }
-            let mut off2 = 0usize;
-            let pid = p::read_varint(&decompressed, &mut off2);
-            Ok((pid, decompressed[off2..].to_vec()))
-        } else {
-            let mut off = 0usize;
-            let pid = p::read_varint(buf, &mut off);
-            Ok((pid, buf[off..].to_vec()))
-        }
+        unpack_packet_frame(buf, self.compressed, self.threshold)
     }
 
     /// Read one encrypted framed packet (post-login). In vanilla the whole stream
     /// (length varint included) is encrypted with a single persistent CFB8 cipher,
     /// so we decrypt byte-by-byte on the same instance to keep feedback state.
     async fn read_packet_encrypted(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
-        let mut prefix = Vec::new();
-        let total = loop {
-            let mut b = [0u8; 1];
-            if self.read_stream(&mut b).await? == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
-            }
-            self.dec.as_mut().expect("no dec").process(&mut b);
-            prefix.push(b[0]);
-            if b[0] & 0x80 == 0 {
-                break Self::frame_length(&prefix)?;
-            }
-            if prefix.len() >= 3 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "frame length wider than 21 bits",
-                ));
-            }
-        };
-        let mut body = vec![0u8; total as usize];
-        let mut read = 0;
-        while read < body.len() {
-            let count = self.read_stream(&mut body[read..]).await?;
-            if count == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
-            }
-            read += count;
-        }
-        self.dec.as_mut().expect("no dec").process(&mut body);
-        let (pid, payload) = self.unpack_frame(&body)?;
-        Ok(Some((pid, payload)))
+        self.read_packet_incremental(true).await
     }
 
     async fn kick(&mut self, reason_key: &str) -> Result<(), std::io::Error> {
@@ -12707,6 +12723,169 @@ mod shutdown_socket_tests {
             let error = read.await.unwrap().unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         }
+    }
+
+    #[tokio::test]
+    async fn configuration_plain_frame_survives_timeouts_in_prefix_and_body() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let payload = vec![0x39; 10_000];
+        let wire = frame(77, &payload);
+
+        peer.write_all(&wire[..1]).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), conn.read_packet_plain())
+            .await.is_err());
+        assert_eq!(conn.partial_frame.as_ref().unwrap().prefix.len(), 1);
+
+        peer.write_all(&wire[1..4098]).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), conn.read_packet_plain())
+            .await.is_err());
+        assert_eq!(conn.partial_frame.as_ref().unwrap().body.len(), 4096);
+
+        peer.write_all(&wire[4098..]).await.unwrap();
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((77, payload)));
+        assert!(conn.partial_frame.is_none());
+    }
+
+    #[tokio::test]
+    async fn configuration_encrypted_frame_keeps_cfb_state_across_timeouts() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let key = [0x63; 16];
+        conn.dec = Some(Cfb8::new_decryptor(&key));
+        let payload = vec![0x71; 10_000];
+        let mut wire = frame(78, &payload);
+        let mut client_cipher = Cfb8::new_encryptor(&key);
+        client_cipher.process(&mut wire);
+
+        peer.write_all(&wire[..1]).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), conn.read_packet_encrypted())
+            .await.is_err());
+        assert_eq!(conn.partial_frame.as_ref().unwrap().prefix.len(), 1);
+
+        peer.write_all(&wire[1..4098]).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), conn.read_packet_encrypted())
+            .await.is_err());
+        assert_eq!(conn.partial_frame.as_ref().unwrap().body.len(), 4096);
+
+        peer.write_all(&wire[4098..]).await.unwrap();
+        assert_eq!(conn.read_packet_encrypted().await.unwrap(), Some((78, payload)));
+        assert!(conn.partial_frame.is_none());
+    }
+
+    #[tokio::test]
+    async fn completed_configuration_frame_hands_buffered_next_packet_to_play_reader() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let large_unknown_config = frame(99, &[0x44; 6000]);
+        let finish_configuration = frame(3, &[]);
+        let play_packet = frame(44, b"play");
+        let mut wire = large_unknown_config;
+        wire.extend_from_slice(&finish_configuration);
+        wire.extend_from_slice(&play_packet);
+        peer.write_all(&wire).await.unwrap();
+
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((99, vec![0x44; 6000])));
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((3, Vec::new())));
+        assert!(conn.partial_frame.is_none());
+        assert!(conn.pending.len() > conn.read_pos, "next PLAY packet should remain buffered at phase handoff");
+
+        let (keepalive, pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(keepalive, pending, latency, Arc::new(|| 15_050)).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn)).await.unwrap().unwrap(),
+            Some((44, b"play".to_vec())),
+        );
+        conn.stop_play_reader().await;
+    }
+
+    #[tokio::test]
+    async fn configuration_compressed_decoder_matches_native_threshold_and_cap() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        peer.write_all(&compressed_frame(77, &[0x31; 255])).await.unwrap();
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((77, vec![0x31; 255])));
+        let large_payload = vec![0x5A; 3 * 1024 * 1024];
+        let large = compressed_frame(78, &large_payload);
+        assert!(large.len() < MAX_PROTOCOL_FRAME_BYTES);
+        peer.write_all(&large).await.unwrap();
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((78, large_payload)));
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        let oversized_declaration = {
+            let mut payload = Vec::new();
+            p::write_varint(&mut payload, (MAX_DECOMPRESSED_PACKET_BYTES + 1) as u32);
+            payload.extend_from_slice(&p::zlib_deflate(b"small").unwrap());
+            let mut packet = Vec::new();
+            p::write_varint(&mut packet, payload.len() as u32);
+            packet.extend_from_slice(&payload);
+            packet
+        };
+        peer.write_all(&oversized_declaration).await.unwrap();
+        assert!(conn.read_packet_plain().await.unwrap_err().to_string().contains("8 MiB"));
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        peer.write_all(&compressed_frame(79, &[0x22; 254])).await.unwrap();
+        assert!(conn.read_packet_plain().await.unwrap_err().to_string().contains("below compression threshold"));
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        let mut bad_content = Vec::new();
+        p::write_varint(&mut bad_content, 256);
+        let mut actual_inner = Vec::new();
+        p::write_varint(&mut actual_inner, 82);
+        actual_inner.extend_from_slice(b"short");
+        bad_content.extend_from_slice(&p::zlib_deflate(&actual_inner).unwrap());
+        let mut bad_packet = Vec::new();
+        p::write_varint(&mut bad_packet, bad_content.len() as u32);
+        bad_packet.extend_from_slice(&bad_content);
+        peer.write_all(&bad_packet).await.unwrap();
+        assert!(conn.read_packet_plain().await.unwrap_err().to_string().contains("length mismatch"));
+
+        assert!(unpack_packet_frame(&[0x80], true, 256).is_err(), "truncated compressed header varint fails closed");
+        assert!(unpack_packet_frame(&[0, 0x80], true, 256).is_err(), "truncated packet id varint fails closed");
+    }
+
+    #[tokio::test]
+    async fn configuration_encrypted_compressed_frame_uses_the_shared_decoder() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let key = [0x29; 16];
+        conn.dec = Some(Cfb8::new_decryptor(&key));
+        conn.compressed = true;
+        conn.threshold = 256;
+        let mut wire = compressed_frame(81, &[0x6B; 255]);
+        let mut cipher = Cfb8::new_encryptor(&key);
+        cipher.process(&mut wire);
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(conn.read_packet_encrypted().await.unwrap(), Some((81, vec![0x6B; 255])));
+    }
+
+    #[tokio::test]
+    async fn plain_rate_limit_is_counted_once_when_a_fragmented_frame_times_out() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 1);
+        let payload = vec![0x2A; 5000];
+        let first = frame(88, &payload);
+        peer.write_all(&first[..4098]).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), conn.read_packet_plain())
+            .await.is_err());
+        assert!(conn.partial_frame.as_ref().unwrap().rate_checked);
+        peer.write_all(&first[4098..]).await.unwrap();
+        assert_eq!(conn.read_packet_plain().await.unwrap(), Some((88, payload)));
+
+        peer.write_all(&frame(89, b"second")).await.unwrap();
+        assert!(conn.read_packet_plain().await.unwrap().is_none(), "second frame still trips the configured rate limit");
     }
 
     #[tokio::test]
