@@ -1315,6 +1315,20 @@ mod tests {
     fn rain_clear_fire_extinguishes_burning_mobs(){
         let mut w = flat_world();
         add_mob(&mut w, 2006, "zombie", 8.0, 62.0, 8.0);
+        // `flat_world` writes block states directly, so its synthetic column
+        // has no propagated sky light and the generated terrain above y=66
+        // may still occlude it. Make x=8,z=8 a real open column above the
+        // y=61 floor and initialize its direct sky light for feet/head checks.
+        let sky_top = w.max_y();
+        for y in 62..sky_top {
+            assert!(w.set_block_raw((8, y, 8), crate::worldgen::AIR));
+        }
+        {
+            let chunk = w.get_or_generate(0, 0);
+            for y in 62..sky_top {
+                chunk.set_sky_light(8, y, 8, 15);
+            }
+        }
         let mut ai = MobAi::new(41);
         ai.brains.insert(2006, MobBrain {
             fire_ticks: SUNBURN_FIRE_TICKS,

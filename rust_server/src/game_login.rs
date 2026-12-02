@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(&common[off..off + 3], &[0, 0, 0]); // isDebug, isFlat, no death pos
         off += 3;
         assert_eq!(p::read_varint(&common, &mut off), 0); // portal cooldown
-        assert_eq!(p::read_varint(&common, &mut off), 64); // sea level
+        assert_eq!(p::read_varint(&common, &mut off), 63); // 26.3 overworld noise_settings.sea_level
         assert_eq!(off, common.len());
 
         let respawn = encode_respawn(42, 0, None, 0, SpawnMetadata::default());

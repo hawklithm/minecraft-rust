@@ -2617,8 +2617,8 @@ mod tests {
     }
 
     fn external_test_payload(x: i32, z: i32) -> Vec<u8> {
-        let chunk = generate_chunk(x, z, 42);
-        external_payload(&chunk)
+        let chunk = external_sized_world_chunk(x, z, 0x91E1_0DA5);
+        chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt())
     }
 
     fn nether_marker_chunk(x: i32, z: i32, seed: u64, marker: u32) -> WorldChunk {
@@ -2733,59 +2733,105 @@ mod tests {
     }
 
     fn external_payload(chunk: &WorldChunk) -> Vec<u8> {
-        let mut nbt = chunk.to_full_chunk_nbt();
-        // Deterministic high-entropy padding forces the compressed record past
-        // the one MiB inline threshold while staying under the NBT parser quota.
-        let mut state = 0x91E1_0DA5u32;
-        let padding = (0..1_100_000)
-            .map(|_| {
+        let mut chunk = chunk.clone();
+        add_external_test_chest(&mut chunk, 0x91E1_0DA5);
+        chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt())
+    }
+
+    fn add_external_test_chest(chunk: &mut WorldChunk, seed: u32) {
+        // Keep the high-entropy bytes in a modeled Native item component inside
+        // a chest's Items list, rather than adding an unknown chunk-root field.
+        // Each item component stays below component_core's per-compound NBT
+        // node quota while the aggregate payload still crosses the Anvil limit.
+        const TOTAL_PAYLOAD_BYTES: usize = 1_100_000;
+        const PAYLOAD_BYTES_PER_ITEM: usize = 48_000;
+        let mut state = seed;
+        let mut items = Vec::new();
+        let mut remaining = TOTAL_PAYLOAD_BYTES;
+        let mut slot = 0i8;
+        while remaining > 0 {
+            let payload_len = remaining.min(PAYLOAD_BYTES_PER_ITEM);
+            let payload: Vec<i8> = (0..payload_len)
+                .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (state >> 24) as u8 as i8
             })
             .collect();
-        nbt.put_byte_array("external_test_padding", padding);
-        chunk_nbt::chunk_bytes(&nbt)
+            assert!(payload.len() < 65_536, "each custom_data array must stay below the component NBT quota");
+            let mut custom_data = Compound::new();
+            custom_data.put_byte_array("external_test_payload", payload);
+            let mut components = Compound::new();
+            components.put_compound("minecraft:custom_data", custom_data);
+            let mut item = Compound::new();
+            item.put_byte("Slot", slot)
+                .put_string("id", "minecraft:stone")
+                .put_int("count", 1)
+                .put_compound("components", components);
+            items.push(Tag::Compound(item));
+            remaining -= payload_len;
+            slot += 1;
+        }
+        let mut data = Compound::new();
+        data.put_list("Items", items);
+
+        let (x, y, z) = (chunk.x * 16 + 1, 64_i32, chunk.z * 16 + 1);
+        let chest_id = crate::worldgen::block_id("chest").expect("registered chest block");
+        let section_y = y.div_euclid(16) as i8;
+        let section = chunk.sections.iter_mut()
+            .find(|section| section.y == section_y)
+            .expect("chest coordinate must be inside a chunk section");
+        section.set((x & 15) as usize, y.rem_euclid(16) as usize, (z & 15) as usize, chest_id);
+        chunk.heightmaps = crate::worldgen::compute_heightmaps(&chunk.sections);
+        chunk.block_entities.retain(|be| (be.x, be.y, be.z) != (x, y, z));
+        chunk.block_entities.insert(0, crate::feature_placement::BlockEntity {
+            x, y, z, id: "minecraft:chest".into(), data,
+        });
+        assert_external_test_chunk_size(chunk);
+    }
+
+    fn external_test_payload_bytes(chunk: &WorldChunk) -> Option<Vec<&[i8]>> {
+        let Tag::List(items) = chunk.block_entities.first()?.data.get("Items")? else {
+            return None;
+        };
+        let mut payloads = Vec::with_capacity(items.len());
+        for entry in items {
+            let Tag::Compound(item) = entry else { return None };
+            let payload = item.get_compound("components")?
+                .get_compound("minecraft:custom_data")?
+                .get_byte_array("external_test_payload")?
+                .as_slice();
+            payloads.push(payload);
+        }
+        Some(payloads)
+    }
+
+    fn external_test_payload_len(chunk: &WorldChunk) -> usize {
+        external_test_payload_bytes(chunk).expect("test chest payloads")
+            .iter().map(|payload| payload.len()).sum()
+    }
+
+    fn assert_external_test_chunk_size(chunk: &WorldChunk) {
+        let payload = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
+        let slot = chunk_slot(chunk.x, chunk.z);
+        let mut region = RegionFile::new(crate::anvil::VERSION_DEFLATE);
+        region.write_chunk(slot, &payload).expect("oversized Native chest fixture");
+        assert_eq!(region.has_external_chunk(slot), Ok(true),
+            "legal item custom_data must produce an external-sized chunk");
+        let compressed = &region.external[&(slot.x, slot.z)];
+        let sectors_needed = (5 + compressed.len()).div_ceil(crate::anvil::SECTOR_BYTES);
+        assert!(sectors_needed >= crate::anvil::EXTERNAL_CHUNK_THRESHOLD,
+            "compressed chest fixture must exceed the inline threshold: {sectors_needed} sectors");
     }
 
     fn external_sized_world_chunk(x: i32, z: i32, seed: u32) -> WorldChunk {
         let mut chunk = generate_chunk(x, z, 42);
-        let mut state = seed;
-        let padding = (0..1_100_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8 as i8
-            })
-            .collect();
-        let mut data = Compound::new();
-        data.put_byte_array("external_test_padding", padding);
-        chunk.block_entities.push(crate::feature_placement::BlockEntity {
-            x: x * 16 + 1,
-            y: 64,
-            z: z * 16 + 1,
-            id: "minecraft:chest".into(),
-            data,
-        });
+        add_external_test_chest(&mut chunk, seed);
         chunk
     }
 
     fn external_sized_nether_chunk(x: i32, z: i32, seed: u32) -> WorldChunk {
         let mut chunk = nether_marker_chunk(x, z, 42, crate::worldgen::SAND);
-        let mut state = seed;
-        let padding = (0..1_100_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8 as i8
-            })
-            .collect();
-        let mut data = Compound::new();
-        data.put_byte_array("external_test_padding", padding);
-        chunk.block_entities.push(crate::feature_placement::BlockEntity {
-            x: x * 16 + 1,
-            y: 64,
-            z: z * 16 + 1,
-            id: "minecraft:chest".into(),
-            data,
-        });
+        add_external_test_chest(&mut chunk, seed);
         chunk
     }
 
@@ -2802,6 +2848,9 @@ mod tests {
         file.write_chunk(slot, payload).expect("external record fixture");
         assert_eq!(file.has_external_chunk(slot), Ok(true));
         let compressed = file.external[&(slot.x, slot.z)].clone();
+        let sectors_needed = (5 + compressed.len()).div_ceil(crate::anvil::SECTOR_BYTES);
+        assert!(sectors_needed >= crate::anvil::EXTERNAL_CHUNK_THRESHOLD,
+            "compressed fixture must exceed the inline sector threshold: {sectors_needed} sectors");
         let region_path = storage.region_path(region);
         std::fs::write(&region_path, file.to_file_bytes()).unwrap();
         let external_path = region_dir(storage.root())
@@ -3511,7 +3560,7 @@ mod tests {
         let (loaded, external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
         assert!(external);
         assert_eq!((loaded.x, loaded.z), (2, 3));
-        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        assert_eq!(external_test_payload_len(&loaded), 1_100_000);
         drop(reopened);
         remove_test_dir_safely(&dir);
     }
@@ -3534,8 +3583,8 @@ mod tests {
             assert_eq!((loaded.x, loaded.z), (2, 3));
             let expected = external_sized_world_chunk(2, 3, 0xC01D_2026);
             assert_eq!(
-                loaded.block_entities[0].data.get_byte_array("external_test_padding"),
-                expected.block_entities[0].data.get_byte_array("external_test_padding")
+                external_test_payload_bytes(&loaded),
+                external_test_payload_bytes(&expected)
             );
             let sidecar = region_dir(&canonical_root)
                 .join(crate::anvil::external_chunk_path(2, 3));
@@ -3586,7 +3635,7 @@ mod tests {
                 .unwrap().expect("Nether chunk exists after cold process start");
             assert!(was_external, "load must follow Nether's external chunk stub");
             assert_eq!(loaded.sections[6].get(1, 4, 2), crate::worldgen::SAND);
-            assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+            assert_eq!(external_test_payload_len(&loaded), 1_100_000);
             let sidecar = nether.region_root().join(crate::anvil::external_chunk_path(0, 0));
             assert!(std::fs::metadata(sidecar).unwrap().len() > 0);
 
@@ -3683,8 +3732,11 @@ mod tests {
                         _ => unreachable!(),
                     };
                     let mut states = section.get_compound("block_states").unwrap().clone();
+                    let invalid = "minecraft:chest[facing=up,type=single,waterlogged=false]";
+                    assert!(crate::state_props::parse_native_state_name(invalid).is_err(),
+                        "fixture must use a genuinely invalid chest property value");
                     states.put_list("palette", vec![Tag::String(
-                        "minecraft:chest[facing=east,type=single,waterlogged=false]".into(),
+                        invalid.into(),
                     )]);
                     states.remove("data");
                     section.put_compound("block_states", states);
@@ -3849,7 +3901,12 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
 
             let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
-            assert!(storage.load_chunk_checked(0, 0).is_err(), "{kind} must be rejected");
+            let load_result = storage.load_chunk_checked(0, 0);
+            assert!(load_result.is_err(), "{kind} must be rejected");
+            if kind == "block_state_property_loss" {
+                let error = load_result.unwrap_err();
+                assert!(error.contains("invalid properties in Native block state"), "{error}");
+            }
             assert_eq!(storage.chunks_loaded, 0, "{kind} must not be exposed as a loaded chunk");
             assert!(!storage.is_dirty(), "{kind} must not create dirty state");
             assert!(storage.regions.is_empty(), "failed validation must not cache the region");
@@ -4062,7 +4119,7 @@ mod tests {
         let (loaded, was_external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
         assert!(was_external);
         assert_eq!((loaded.x, loaded.z), (2, 3));
-        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        assert_eq!(external_test_payload_len(&loaded), 1_100_000);
         drop(reopened);
         remove_test_dir_safely(&dir);
     }
@@ -4173,8 +4230,8 @@ mod tests {
         assert!(was_external);
         assert_eq!((visible.x, visible.z), (2, 3));
         assert_eq!(
-            visible.block_entities[0].data.get_byte_array("external_test_padding"),
-            replacement.block_entities[0].data.get_byte_array("external_test_padding"),
+            external_test_payload_bytes(&visible),
+            external_test_payload_bytes(&replacement),
             "the still-old mca header exposes the newly replaced sidecar payload"
         );
         drop(reopened_before_retry);
@@ -4185,7 +4242,7 @@ mod tests {
         let mut reopened = WorldStorage::open(&dir);
         let (loaded, was_external) = reopened.load_chunk_checked_with_source(2, 3).unwrap().unwrap();
         assert!(was_external);
-        assert_eq!(loaded.block_entities[0].data.get_byte_array("external_test_padding").unwrap().len(), 1_100_000);
+        assert_eq!(external_test_payload_len(&loaded), 1_100_000);
         drop(reopened);
         remove_test_dir_safely(&dir);
     }
@@ -4221,8 +4278,8 @@ mod tests {
             assert!(was_external);
             assert_eq!((loaded.x, loaded.z), (x, 3));
             assert_eq!(
-                loaded.block_entities[0].data.get_byte_array("external_test_padding"),
-                expected.block_entities[0].data.get_byte_array("external_test_padding")
+                external_test_payload_bytes(&loaded),
+                external_test_payload_bytes(expected)
             );
         }
         drop(reopened);
