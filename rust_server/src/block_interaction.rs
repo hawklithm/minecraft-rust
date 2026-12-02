@@ -1191,6 +1191,8 @@ pub struct BlockWorld {
     pub player_uuids: std::collections::BTreeMap<u64, [u8; 16]>,
     /// Active World-map ownership, paired with ServerState's session token.
     player_session_tokens: std::collections::BTreeMap<u64, u64>,
+    /// Dimension committed from the same admitted player snapshot as the token.
+    player_dimensions: std::collections::BTreeMap<u64, crate::storage::DimensionKey>,
     /// E127: selected offer index in the open trade window (SB 52).
     pub selected_trades: std::collections::BTreeMap<u64, u32>,
     /// E127: RCON `trade <id> <profession>` override.
@@ -1401,6 +1403,7 @@ impl BlockWorld {
             tame_states: std::collections::BTreeMap::new(),
             player_uuids: std::collections::BTreeMap::new(),
             player_session_tokens: std::collections::BTreeMap::new(),
+            player_dimensions: std::collections::BTreeMap::new(),
             selected_trades: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
@@ -1669,6 +1672,7 @@ impl BlockWorld {
         if self.player_session_tokens.contains_key(&key)
             || self.inventories.contains_key(&key)
             || self.vitals.contains_key(&key)
+            || self.player_dimensions.contains_key(&key)
         {
             return Err("runtime player key is already present in World".to_string());
         }
@@ -1688,6 +1692,7 @@ impl BlockWorld {
         self.player_session_tokens.insert(key, token);
         self.player_names.insert(key, name.to_owned());
         self.player_uuids.insert(key, uuid);
+        self.player_dimensions.insert(key, prepared.dimension);
         self.inventories.insert(key, inventory);
         self.vitals.insert(key, vitals);
         self.player_active_effects.insert(key, active_effects);
@@ -1736,6 +1741,7 @@ impl BlockWorld {
         self.bed_respawn.remove(&key);
         self.player_names.remove(&key);
         self.player_uuids.remove(&key);
+        self.player_dimensions.remove(&key);
         self.recipe_book_known.remove(&key);
         self.recipe_book_highlight.remove(&key);
         self.recipe_book_settings.remove(&key);
@@ -5353,11 +5359,22 @@ impl BlockWorld {
 
     pub fn save_player_state(&mut self, key: u64) -> Result<(), String> {
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
+        let active_session = self.player_session_tokens.contains_key(&key);
+        let dimension = if active_session {
+            self.player_dimensions.get(&key).copied()
+                .ok_or_else(|| "active player session is missing its committed dimension".to_string())?
+        } else {
+            crate::storage::DimensionKey::Overworld
+        };
+        let player_uuid = self.player_uuids.get(&key).copied();
+        if active_session && player_uuid.is_none() {
+            return Err("active player session is missing its authenticated UUID".to_string());
+        }
         let Some(name) = self.player_names.get(&key).cloned() else {
-            return Ok(());
+            return if active_session { Err("active player session is missing its name".to_string()) } else { Ok(()) };
         };
         let Some(inventory) = self.inventories.get(&key).cloned() else {
-            return Ok(());
+            return if active_session { Err("active player session is missing its inventory".to_string()) } else { Ok(()) };
         };
         let vitals = self.vitals.get(&key).copied().unwrap_or_default();
         let (pos, rotation, last_death) = self.stored_pose(key);
@@ -5365,7 +5382,7 @@ impl BlockWorld {
             (pos.0, pos.1, pos.2, *yaw, *pitch, false)
         });
         let stored = crate::storage::StoredPlayer {
-            dimension: crate::storage::DimensionKey::Overworld,
+            dimension,
             inventory,
             vitals,
             active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
@@ -5377,11 +5394,6 @@ impl BlockWorld {
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
         };
-        let active_session = self.player_session_tokens.contains_key(&key);
-        let player_uuid = self.player_uuids.get(&key).copied();
-        if active_session && player_uuid.is_none() {
-            return Err("active player session is missing its authenticated UUID".to_string());
-        }
         let legacy_advancement_uuid = if active_session { None } else {
             Some(crate::crypt::offline_player_uuid(&name))
         };
@@ -7926,8 +7938,19 @@ impl BlockWorld {
                 if active_session && player_uuid.is_none() {
                     return Err("active player session is missing its authenticated UUID".to_string());
                 }
+                let dimension = if active_session {
+                    self.player_dimensions.get(&key).copied()
+                        .ok_or_else(|| "online UUID player is missing its committed dimension".to_string())?
+                } else {
+                    crate::storage::DimensionKey::Overworld
+                };
+                if dimension != crate::storage::DimensionKey::Overworld {
+                    return Err(format!(
+                        "saving players in {dimension:?} is not supported by the active world session"
+                    ));
+                }
                 let stored = crate::storage::StoredPlayer {
-                        dimension: crate::storage::DimensionKey::Overworld,
+                        dimension,
                         inventory: inv.clone(),
                         vitals,
                         active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
@@ -22042,6 +22065,17 @@ mod runtime_save_error_tests {
 mod player_session_admission_tests {
     use super::*;
 
+    fn uuid_player_files(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let files = std::fs::read_dir(root.join("playerdata")).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        let primary = files.iter().find(|path| path.extension().is_some_and(|ext| ext == "dat"))
+            .expect("UUID player primary file").clone();
+        let backup = files.iter().find(|path| path.extension().is_some_and(|ext| ext == "dat_old"))
+            .expect("UUID player backup file").clone();
+        (primary, backup)
+    }
+
     #[test]
     fn nether_player_dimension_is_rejected_before_session_maps_are_published() {
         let dir = std::env::temp_dir().join(format!(
@@ -22067,6 +22101,115 @@ mod player_session_admission_tests {
     }
 
     #[test]
+    fn non_session_uuid_player_save_paths_keep_the_overworld_compatibility_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_non_session_uuid_save_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let uuid = crate::crypt::offline_player_uuid("NonSessionUuidSave");
+        let key = 0xA11C_E001;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.register_player_name(key, "NonSessionUuidSave");
+            world.player_uuids.insert(key, uuid);
+            world.join_inventory(key);
+            assert!(!world.player_session_tokens.contains_key(&key));
+            assert!(!world.player_dimensions.contains_key(&key));
+
+            world.save_player_state(key).expect("direct non-session UUID save defaults to Overworld");
+            let saved = world.storage.as_mut().unwrap().load_player_uuid_checked(&uuid)
+                .unwrap().expect("direct save writes the UUID file");
+            assert_eq!(saved.dimension, crate::storage::DimensionKey::Overworld);
+
+            world.save_world().expect("full save uses the same non-session Overworld default");
+            assert!(!world.player_dimensions.contains_key(&key), "compatibility must not invent session state");
+        }
+
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert!(canonical_dir.starts_with(&canonical_temp));
+        let mut storage = crate::storage::WorldStorage::open(&canonical_dir);
+        let reopened = storage.load_player_uuid_checked(&uuid).unwrap()
+            .expect("full save preserves the same UUID player file");
+        assert_eq!(reopened.dimension, crate::storage::DimensionKey::Overworld);
+        drop(storage);
+        std::fs::remove_dir_all(canonical_dir).unwrap();
+    }
+
+    #[test]
+    fn full_world_save_uses_committed_player_dimension_and_uuid_cold_reopens() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_full_save_player_dimension_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let uuid = crate::crypt::offline_player_uuid("FullSaveDimensionPlayer");
+        let key = 0xF011_5A7E;
+        let primary_before_save;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            {
+                let storage = world.storage.as_mut().unwrap();
+                let initial = crate::storage::StoredPlayer::default();
+                storage.save_player_uuid(&uuid, &initial).unwrap();
+                storage.save_player_uuid(&uuid, &initial).unwrap();
+            }
+            let (primary_before, _) = uuid_player_files(&dir);
+            primary_before_save = std::fs::read(primary_before).unwrap();
+            let prepared = world.prepare_player_session_state(uuid, "FullSaveDimensionPlayer").unwrap();
+            world.commit_player_session_state(key, 801, "FullSaveDimensionPlayer", uuid, prepared).unwrap();
+            world.join_player_entity(key);
+            world.set_player_pos(key, (12.5, 72.0, -8.5));
+            assert_eq!(world.player_dimensions.get(&key), Some(&crate::storage::DimensionKey::Overworld));
+            world.save_world().expect("production full save persists the committed session dimension");
+        }
+
+        let mut storage = crate::storage::WorldStorage::open(&dir);
+        let reopened = storage.load_player_uuid_checked(&uuid).unwrap()
+            .expect("the UUID player written by save_world must survive cold reopen");
+        assert_eq!(reopened.dimension, crate::storage::DimensionKey::Overworld);
+        assert_eq!(reopened.pos, Some((12.5, 72.0, -8.5)));
+        let (primary, backup) = uuid_player_files(&dir);
+        assert!(primary.is_file());
+        assert!(backup.is_file());
+        assert_eq!(std::fs::read(backup).unwrap(), primary_before_save,
+            "save_world rotates the genuine pre-existing UUID primary into dat_old");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_world_save_without_committed_player_dimension_preserves_uuid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_full_save_missing_player_dimension_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let uuid = crate::crypt::offline_player_uuid("MissingFullSaveDimensionPlayer");
+        let key = 0xF011_5A7F;
+        let mut world = BlockWorld::with_storage(42, &dir);
+        {
+            let storage = world.storage.as_mut().unwrap();
+            storage.save_player_uuid(&uuid, &crate::storage::StoredPlayer::default()).unwrap();
+            storage.save_player_uuid(&uuid, &crate::storage::StoredPlayer::default()).unwrap();
+        }
+        let (primary, backup) = uuid_player_files(&dir);
+        let primary_before = std::fs::read(&primary).unwrap();
+        let backup_before = std::fs::read(&backup).unwrap();
+        let prepared = world.prepare_player_session_state(uuid, "MissingFullSaveDimensionPlayer").unwrap();
+        world.commit_player_session_state(key, 802, "MissingFullSaveDimensionPlayer", uuid, prepared).unwrap();
+        world.player_dimensions.remove(&key);
+
+        let error = world.save_world().expect_err("full save must fail closed without the committed dimension");
+        assert!(error.contains("missing its committed dimension"), "{error}");
+        assert_eq!(std::fs::read(&primary).unwrap(), primary_before);
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_before);
+        drop(world);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn playerdata_prepare_is_isolated_until_token_owned_commit_and_leave() {
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_player_session_{}_{}",
@@ -22084,6 +22227,7 @@ mod player_session_admission_tests {
         assert!(!world.player_session_tokens.contains_key(&key));
 
         world.commit_player_session_state(key, 71, "AdmissionPlayer", uuid, prepared).unwrap();
+        assert_eq!(world.player_dimensions.get(&key), Some(&crate::storage::DimensionKey::Overworld));
         world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
         world.join_player_entity(key);
         world.set_player_pos(key, (4.5, 70.0, -2.5));
@@ -22096,6 +22240,9 @@ mod player_session_admission_tests {
         world.player_rot.insert(key, (45.0, 10.0));
         world.restored_pose.insert(key, ((4.5, 70.0, -2.5), (45.0, 10.0)));
         assert_eq!(world.player_session_tokens.get(&key), Some(&71));
+        let committed_dimension = world.player_dimensions.remove(&key).expect("active session dimension");
+        assert!(world.save_player_state(key).is_err(), "an active UUID session cannot save without its committed dimension");
+        world.player_dimensions.insert(key, committed_dimension);
         assert!(world.leave_player_session(key, 70, true).is_none(), "stale token cannot clean the owner");
         assert!(world.inventories.contains_key(&key));
         assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 1,
@@ -22107,6 +22254,7 @@ mod player_session_admission_tests {
         assert!(!world.vitals.contains_key(&key));
         assert!(!world.player_entity_ids.contains_key(&key));
         assert!(!world.player_session_tokens.contains_key(&key));
+        assert!(!world.player_dimensions.contains_key(&key));
         assert!(!world.use_item_remaining.contains_key(&key));
         assert!(!world.use_item_snapshot.contains_key(&key));
         assert!(!world.item_cooldowns.contains_key(&key));
@@ -22127,7 +22275,16 @@ mod player_session_admission_tests {
         assert!(!world.use_item_remaining.contains_key(&renamed_key), "reconnect does not resume an old use action");
         assert!(!world.item_cooldowns.contains_key(&renamed_key), "non-persistent cooldowns do not cross player instances");
         assert_eq!(world.player_session_tokens.get(&renamed_key), Some(&72));
+        assert_eq!(world.player_dimensions.get(&renamed_key), Some(&crate::storage::DimensionKey::Overworld));
         world.leave_player_session(renamed_key, 72, true).expect("replacement cleanup");
+        drop(world);
+
+        let mut cold_reopen = BlockWorld::with_storage(42, &dir);
+        let restored = cold_reopen.prepare_player_session_state(uuid, "AdmissionPlayerRenamed").unwrap();
+        assert_eq!(restored.dimension, crate::storage::DimensionKey::Overworld);
+        assert_eq!(restored.stored.pos, Some((4.5, 70.0, -2.5)));
+        assert_eq!(restored.stats.value("minecraft:used", "minecraft:apple"), 1);
+        drop(cold_reopen);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

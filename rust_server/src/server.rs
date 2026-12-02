@@ -481,6 +481,13 @@ impl ServerState {
                 self.player_bypasses_limit(&lease.uuid),
             )
             .map_err(PlayerActivationError::Admission)?;
+        let dimension = lease.prepared_dimension()
+            .ok_or(PlayerActivationError::Admission(crate::session::AdmissionFailure::DimensionNotPrepared))?;
+        if dimension != crate::storage::DimensionKey::Overworld {
+            return Err(PlayerActivationError::Admission(
+                crate::session::AdmissionFailure::UnsupportedPlayerDimension,
+            ));
+        }
         let mut world = self.world.lock().unwrap_or_else(|error| error.into_inner());
         let committed = commit_world(&mut world).map_err(PlayerActivationError::World)?;
         admission
@@ -488,6 +495,16 @@ impl ServerState {
             .expect("validated admission cannot change while its mutex is held");
         online.push(profile.clone());
         Ok(committed)
+    }
+
+    /// Return the dimension only while this exact connection token owns the
+    /// active UUID and runtime key.
+    pub fn player_session_dimension(
+        &self,
+        lease: &crate::session::PlayerSessionLease,
+    ) -> Option<crate::storage::DimensionKey> {
+        self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner())
+            .dimension_for(lease)
     }
 
     /// Token-own the complete World cleanup, online-list removal and done
@@ -693,6 +710,140 @@ mod tests {
             false,
             None,
         ).expect("construct production ServerState against the test world root")
+    }
+
+    fn player_session_test_state(root: &std::path::Path) -> Arc<ServerState> {
+        std::fs::create_dir_all(root).unwrap();
+        let properties = BTreeMap::from([
+            ("level-seed".to_string(), "42".to_string()),
+            ("white-list".to_string(), "false".to_string()),
+        ]);
+        let mut state = ServerState::build_with_world_directory(
+            properties,
+            root.join("server.properties"),
+            root.to_path_buf(),
+            Err("test registry snapshot unavailable".into()),
+            false,
+            false,
+            None,
+        ).expect("construct isolated player-session test ServerState");
+        let server = Arc::get_mut(&mut state).expect("test state has one owner before use");
+        let access = crate::server_access::ServerAccess::load(root, false);
+        server.operator_player_limit_bypass = access.operator_access().bypasses_player_limit;
+        server.access_directory = root.to_path_buf();
+        server.access = std::sync::RwLock::new(access);
+        state
+    }
+
+    #[test]
+    fn prepared_overworld_dimension_is_session_owned_saved_and_cold_reopened() {
+        let root = worldset_test_dir("session_dimension_cold_reopen");
+        let state = player_session_test_state(&root);
+        let uuid = [0xA7; 16];
+        let runtime_key = 0xD1_6D;
+        let profile = GameProfile { uuid, name: "DimensionSession".into() };
+
+        let mut first = state.new_player_session(uuid, runtime_key);
+        let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+        first.bind_prepared_dimension(prepared.dimension).unwrap();
+        let first_token = first.token;
+        let player_name = profile.name.clone();
+        state.activate_player_session(
+            &first,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(runtime_key, first_token, &player_name, uuid, prepared),
+        ).unwrap();
+        assert_eq!(state.player_session_dimension(&first), Some(crate::storage::DimensionKey::Overworld));
+        state.world.lock().unwrap().set_player_pos(runtime_key, (4.5, 70.0, -2.5));
+
+        let first_cleanup = state.finish_player_session(&first, |world, active| {
+            assert!(active);
+            Some(world.leave_player_session(runtime_key, first.token, true)
+                .expect("owning lease removes the committed player"))
+        }).expect("first lease owns its runtime key").expect("active session was removed");
+        assert!(first_cleanup.save_error.is_none());
+        assert_eq!(state.player_session_dimension(&first), None);
+
+        let mut replacement = state.new_player_session(uuid, runtime_key);
+        let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+        replacement.bind_prepared_dimension(prepared.dimension).unwrap();
+        let replacement_token = replacement.token;
+        let player_name = profile.name.clone();
+        state.activate_player_session(
+            &replacement,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(runtime_key, replacement_token, &player_name, uuid, prepared),
+        ).unwrap();
+        state.world.lock().unwrap().set_player_pos(runtime_key, (9.5, 72.0, 3.5));
+
+        let mut stale_cleanup_called = false;
+        assert_eq!(state.finish_player_session(&first, |_, _| {
+            stale_cleanup_called = true;
+            Some(())
+        }), None);
+        assert!(!stale_cleanup_called, "stale token cannot enter World cleanup or save");
+        assert_eq!(state.player_session_dimension(&first), None);
+        assert_eq!(state.player_session_dimension(&replacement), Some(crate::storage::DimensionKey::Overworld));
+        assert_eq!(state.player_count(), 1);
+
+        let replacement_cleanup = state.finish_player_session(&replacement, |world, active| {
+            assert!(active);
+            Some(world.leave_player_session(runtime_key, replacement.token, true)
+                .expect("replacement owns the runtime player"))
+        }).expect("replacement lease owns the key").expect("replacement session removed");
+        assert!(replacement_cleanup.save_error.is_none());
+        drop(state);
+
+        let reopened = player_session_test_state(&root);
+        let restored = reopened.world.lock().unwrap()
+            .prepare_player_session_state(uuid, &profile.name).unwrap();
+        assert_eq!(restored.dimension, crate::storage::DimensionKey::Overworld);
+        drop(reopened);
+        let mut cold_storage = crate::storage::WorldStorage::open(&root);
+        let restored = cold_storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(restored.dimension, crate::storage::DimensionKey::Overworld);
+        assert_eq!(restored.pos, Some((9.5, 72.0, 3.5)));
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp), "test cleanup escaped temp: {}", resolved.display());
+        let name = resolved.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn final_player_activation_rejects_unprepared_or_non_overworld_dimension_before_commit() {
+        let root = worldset_test_dir("session_dimension_final_gate");
+        let state = player_session_test_state(&root);
+        let uuid = [0xA8; 16];
+        let profile = GameProfile { uuid, name: "DimensionGate".into() };
+        let peer = "127.0.0.1:25565".parse().unwrap();
+
+        let mut unprepared = state.new_player_session(uuid, 0xD1_6E);
+        let mut invoked = false;
+        assert_eq!(state.activate_player_session(&unprepared, &profile, peer, |_| {
+            invoked = true;
+            Ok(())
+        }), Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::DimensionNotPrepared)));
+        assert!(!invoked);
+
+        unprepared.bind_prepared_dimension(crate::storage::DimensionKey::TheNether).unwrap();
+        assert_eq!(state.activate_player_session(&unprepared, &profile, peer, |_| {
+            invoked = true;
+            Ok(())
+        }), Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::UnsupportedPlayerDimension)));
+        assert!(!invoked, "unsupported dimensions must fail before World commit");
+        assert_eq!(state.player_count(), 0);
+        assert_eq!(state.player_session_dimension(&unprepared), None);
+        drop(state);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        let name = resolved.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]

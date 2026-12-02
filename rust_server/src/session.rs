@@ -526,6 +526,7 @@ mod tests {
         let uuid = [7; 16];
         let mut registry = AdmissionRegistry::default();
         let mut lease = registry.new_lease(uuid, 41);
+        lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
         registry.validate_activation(&lease, 0, 2, false).unwrap();
         registry.activate(&lease).unwrap();
 
@@ -557,17 +558,21 @@ mod tests {
         let uuid = [0x53; 16];
         let mut registry = AdmissionRegistry::default();
         let mut active = registry.new_lease(uuid, 53);
+        active.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
         registry.activate(&active).unwrap();
         assert!(registry.request_disconnect(uuid, SessionKickReason::Whitelist));
         assert_eq!(active.take_kick(), Some(SessionKickReason::Whitelist));
 
         assert!(registry.release(&active));
         let mut replacement = registry.new_lease(uuid, 53);
+        replacement.bind_prepared_dimension(crate::storage::DimensionKey::TheNether).unwrap();
         registry.activate(&replacement).unwrap();
         assert!(!registry.request_disconnect([0x54; 16], SessionKickReason::Whitelist));
         assert_eq!(replacement.take_kick(), None);
         assert!(!registry.release(&active), "a stale listener cannot clean the replacement");
         assert!(registry.is_active(&replacement));
+        assert_eq!(registry.dimension_for(&active), None);
+        assert_eq!(registry.dimension_for(&replacement), Some(crate::storage::DimensionKey::TheNether));
     }
 
     #[test]
@@ -576,6 +581,9 @@ mod tests {
         let mut first = registry.new_lease([1; 16], 10);
         let mut second_same_uuid = registry.new_lease([1; 16], 11);
         let mut second_same_key = registry.new_lease([2; 16], 10);
+        for lease in [&mut first, &mut second_same_uuid, &mut second_same_key] {
+            lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
+        }
         registry.validate_activation(&second_same_key, 0, 2, false).unwrap();
         registry.validate_activation(&first, 0, 1, false).unwrap();
         registry.activate(&first).unwrap();
@@ -597,12 +605,33 @@ mod tests {
         first.signal_done();
 
         let mut replacement = registry.new_lease([3; 16], 10);
+        replacement.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
         registry.validate_activation(&replacement, 0, 1, false).unwrap();
         registry.activate(&replacement).unwrap();
         assert!(!registry.release(&first), "stale token cannot release the new key owner");
         assert!(registry.is_active(&replacement));
         assert!(registry.release(&replacement));
         replacement.signal_done();
+    }
+
+    #[test]
+    fn activation_requires_one_immutable_prepared_dimension() {
+        let mut registry = AdmissionRegistry::default();
+        let mut lease = registry.new_lease([0xA1; 16], 91);
+        assert_eq!(
+            registry.validate_activation(&lease, 0, 10, false),
+            Err(AdmissionFailure::DimensionNotPrepared),
+        );
+        assert_eq!(registry.activate(&lease), Err(AdmissionFailure::DimensionNotPrepared));
+
+        lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
+        lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
+        assert!(lease.bind_prepared_dimension(crate::storage::DimensionKey::TheNether).is_err());
+        registry.validate_activation(&lease, 0, 10, false).unwrap();
+        registry.activate(&lease).unwrap();
+        assert_eq!(registry.dimension_for(&lease), Some(crate::storage::DimensionKey::Overworld));
+        assert!(lease.bind_prepared_dimension(crate::storage::DimensionKey::TheNether).is_err());
+        assert_eq!(registry.dimension_for(&lease), Some(crate::storage::DimensionKey::Overworld));
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -617,6 +646,8 @@ pub enum AdmissionFailure {
     DuplicateUuid,
     RuntimeKeyOccupied,
     StaleSession,
+    DimensionNotPrepared,
+    UnsupportedPlayerDimension,
 }
 
 struct RuntimeKeyOwner {
@@ -626,6 +657,7 @@ struct RuntimeKeyOwner {
 
 struct ActivePlayerSession {
     token: u64,
+    dimension: crate::storage::DimensionKey,
     kick_tx: watch::Sender<Option<SessionKickReason>>,
     done_tx: watch::Sender<bool>,
 }
@@ -637,12 +669,31 @@ pub struct PlayerSessionLease {
     pub uuid: [u8; 16],
     pub runtime_key: u64,
     pub token: u64,
+    prepared_dimension: Option<crate::storage::DimensionKey>,
     kick_tx: watch::Sender<Option<SessionKickReason>>,
     kick_rx: watch::Receiver<Option<SessionKickReason>>,
     done_tx: watch::Sender<bool>,
 }
 
 impl PlayerSessionLease {
+    pub(crate) fn bind_prepared_dimension(
+        &mut self,
+        dimension: crate::storage::DimensionKey,
+    ) -> Result<(), String> {
+        match self.prepared_dimension {
+            None => {
+                self.prepared_dimension = Some(dimension);
+                Ok(())
+            }
+            Some(bound) if bound == dimension => Ok(()),
+            Some(_) => Err("player session dimension was already bound differently".into()),
+        }
+    }
+
+    pub(crate) fn prepared_dimension(&self) -> Option<crate::storage::DimensionKey> {
+        self.prepared_dimension
+    }
+
     pub fn take_kick(&mut self) -> Option<SessionKickReason> {
         self.kick_rx.borrow_and_update().as_ref().copied()
     }
@@ -679,7 +730,9 @@ impl AdmissionRegistry {
         self.next_token = self.next_token.checked_add(1).expect("player session token exhausted");
         let (kick_tx, kick_rx) = watch::channel(None);
         let (done_tx, _done_rx) = watch::channel(false);
-        PlayerSessionLease { uuid, runtime_key, token, kick_tx, kick_rx, done_tx }
+        PlayerSessionLease {
+            uuid, runtime_key, token, prepared_dimension: None, kick_tx, kick_rx, done_tx,
+        }
     }
 
     /// Native canPlayerLogin runs before duplicate disconnect. This method
@@ -729,6 +782,9 @@ impl AdmissionRegistry {
         if self.runtime_keys.contains_key(&lease.runtime_key) {
             return Err(AdmissionFailure::RuntimeKeyOccupied);
         }
+        if lease.prepared_dimension.is_none() {
+            return Err(AdmissionFailure::DimensionNotPrepared);
+        }
         Ok(())
     }
 
@@ -745,9 +801,13 @@ impl AdmissionRegistry {
         if self.runtime_keys.contains_key(&lease.runtime_key) {
             return Err(AdmissionFailure::RuntimeKeyOccupied);
         }
+        let Some(dimension) = lease.prepared_dimension else {
+            return Err(AdmissionFailure::DimensionNotPrepared);
+        };
         self.runtime_keys.insert(lease.runtime_key, RuntimeKeyOwner { uuid: lease.uuid, token: lease.token });
         self.active_by_uuid.insert(lease.uuid, ActivePlayerSession {
             token: lease.token,
+            dimension,
             kick_tx: lease.kick_tx.clone(),
             done_tx: lease.done_tx.clone(),
         });
@@ -761,6 +821,15 @@ impl AdmissionRegistry {
 
     pub fn is_active(&self, lease: &PlayerSessionLease) -> bool {
         self.active_by_uuid.get(&lease.uuid).is_some_and(|session| session.token == lease.token)
+    }
+
+    pub fn dimension_for(&self, lease: &PlayerSessionLease) -> Option<crate::storage::DimensionKey> {
+        if !self.owns_runtime_key(lease) {
+            return None;
+        }
+        self.active_by_uuid.get(&lease.uuid)
+            .filter(|session| session.token == lease.token)
+            .map(|session| session.dimension)
     }
 
     /// Remove only state owned by this connection token. Returns whether the

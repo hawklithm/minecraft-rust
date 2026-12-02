@@ -1549,6 +1549,11 @@ async fn configuration_stage(
         conn.write_packet_plain(CONFIG_CB_DISCONNECT, &payload).await?;
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
     }
+    if let Err(error) = lease.bind_prepared_dimension(prepared.dimension) {
+        let payload = crate::game_packets_extra::encode_disconnect(&error);
+        conn.write_packet_plain(CONFIG_CB_DISCONNECT, &payload).await?;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+    }
     let mut prepared_player = Some(prepared);
     // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
     // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
@@ -2233,13 +2238,17 @@ async fn configuration_stage(
                         initial
                     }
                     Err(crate::server::PlayerActivationError::Admission(error)) => {
-                        let reason = match error {
-                            crate::session::AdmissionFailure::ServerFull => "multiplayer.disconnect.server_full",
+                        let packet = match error {
+                            crate::session::AdmissionFailure::ServerFull =>
+                                crate::game_packets_extra::encode_translatable_disconnect("multiplayer.disconnect.server_full"),
                             crate::session::AdmissionFailure::DuplicateUuid
                             | crate::session::AdmissionFailure::RuntimeKeyOccupied
-                            | crate::session::AdmissionFailure::StaleSession => "multiplayer.disconnect.duplicate_login",
+                            | crate::session::AdmissionFailure::StaleSession =>
+                                crate::game_packets_extra::encode_translatable_disconnect("multiplayer.disconnect.duplicate_login"),
+                            crate::session::AdmissionFailure::DimensionNotPrepared
+                            | crate::session::AdmissionFailure::UnsupportedPlayerDimension =>
+                                crate::game_packets_extra::encode_disconnect("Player dimension is not available for this session."),
                         };
-                        let packet = crate::game_packets_extra::encode_translatable_disconnect(reason);
                         let _ = conn.write_packet_plain(CB_DISCONNECT, &packet).await;
                         break;
                     }
@@ -11375,6 +11384,7 @@ mod whitelist_runtime_command_tests {
         let uuid = [0x81; 16];
         let profile = crate::server::GameProfile { uuid, name: "WhitelistTarget".into() };
         let mut lease = state.new_player_session(uuid, 8123);
+        lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
         std::fs::write(dir.join("whitelist.json"), r#"[{"uuid":"81818181-8181-8181-8181-818181818181","name":"WhitelistTarget"}]"#).unwrap();
         assert_eq!(run_command(&state, "whitelist reload extra"), "Usage: whitelist <on|off|list|reload>");
         assert!(state.whitelist_names().is_empty(), "extra token must not reload whitelist.json");
@@ -11426,6 +11436,7 @@ mod whitelist_runtime_command_tests {
         let uuid = [0x82; 16];
         let profile = crate::server::GameProfile { uuid, name: "StillOnline".into() };
         let mut lease = state.new_player_session(uuid, 8124);
+        lease.bind_prepared_dimension(crate::storage::DimensionKey::Overworld).unwrap();
         state.activate_player_session(
             &lease,
             &profile,
