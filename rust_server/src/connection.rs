@@ -5859,10 +5859,14 @@ pub(crate) fn apply_world_simulation_step(
         let payload = crate::block_interaction::encode_block_update_state(*pos, world.state_at(*pos));
         world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
     }
+    let entity_started = std::time::Instant::now();
     queue_spawn_outcome(world, &step.spawns);
     queue_ai_outcome(world, &step.ai);
     queue_projectile_outcome(world, &step.projectiles);
     queue_minecart_outcome(world, &step.minecarts);
+    world.sim_phase_timings.entity_packet_us = world
+        .sim_phase_timings.entity_packet_us
+        .saturating_add(entity_started.elapsed().as_micros() as u64);
     queue_block_updates(world, &step.redstone.block_updates);
     for (entity_id, dy) in &step.item_moves {
         if (dy * 4096.0).round().abs() < 1.0 {
@@ -5904,6 +5908,7 @@ pub(crate) fn apply_world_simulation_step(
         let payload = crate::worldclock::encode_game_event(event, param);
         world.broadcast(CB_GAME_EVENT, payload);
     }
+    let light_started = std::time::Instant::now();
     for (cx, cz, data) in world.take_light_updates() {
         let mut payload = Vec::new();
         crate::protocol::write_varint(&mut payload, cx as u32);
@@ -5911,6 +5916,9 @@ pub(crate) fn apply_world_simulation_step(
         crate::chunk_packet::write_light_data(&mut payload, &data);
         world.broadcast(CB_LIGHT_UPDATE, payload);
     }
+    world.sim_phase_timings.light_us = world
+        .sim_phase_timings.light_us
+        .saturating_add(light_started.elapsed().as_micros() as u64);
     if world.take_player_latency_update_due() {
         let latencies: Vec<([u8; 16], u32)> = world
             .player_entity_ids
@@ -6011,16 +6019,26 @@ pub async fn run_world_ticker(
                     world.broadcast(CB_SET_TIME, payload);
                 }
                 let log_entries = world.broadcast_log.len();
+                let timings = world.sim_phase_timings;
                 drop(world);
                 if trace {
                     eprintln!(
-                        "[world-ticker] lock_wait_us={} sim_us={} autosave_us={} steps={} dropped_backlog={} log_entries={}",
+                        "[world-ticker] lock_wait_us={} sim_us={} autosave_us={} steps={} dropped_backlog={} log_entries={} preflight_us={} world_us={} vitals_us={} gravity_us={} block_ticks_us={} random_ticks_us={} snapshot_us={} entity_packet_us={} light_us={}",
                         lock_wait.as_micros(),
                         sim.as_micros(),
                         autosave.as_micros(),
                         batch.steps.len(),
                         batch.dropped_backlog,
                         log_entries,
+                        timings.preflight_us,
+                        timings.world_us,
+                        timings.vitals_us,
+                        timings.gravity_us,
+                        timings.block_ticks_us,
+                        timings.random_ticks_us,
+                        timings.snapshot_us,
+                        timings.entity_packet_us,
+                        timings.light_us,
                     );
                 }
             }

@@ -100,6 +100,31 @@ pub fn emission_for_block(id: u32) -> u8 {
     table.get(id as usize).copied().unwrap_or(0)
 }
 
+fn state_emission(block_id: u32, state_id: u32) -> u8 {
+    if crate::block_states::block_of_state(state_id) != Some(block_id) {
+        return emission_for_block(block_id);
+    }
+    let property = |name: &str, default: u8| {
+        crate::state_props::state_value(state_id, name)
+            .and_then(|value| value.parse::<u8>().ok())
+            .unwrap_or(default)
+    };
+    let name = crate::worldgen::block_name(block_id);
+    let path = name.strip_prefix("minecraft:").unwrap_or(&name);
+    crate::lighting::LIGHTING
+        .emission(
+            path,
+            crate::state_props::state_value(state_id, "lit") == Some("true"),
+            property("level", 15),
+            property("candles", 1),
+            crate::state_props::state_value(state_id, "dead") == Some("true"),
+            property("pickles", 1),
+            property("charge", 0),
+        )
+        .unwrap_or_else(|| emission_for_block(block_id))
+        .min(crate::lighting::MAX_LIGHT_LEVEL)
+}
+
 /// Vanilla `LightEngine.getOpacity(state) = max(1, getLightDampening())`.
 pub fn opacity_for_block(id: u32) -> u8 {
     let table = OPACITY_TABLE.get_or_init(build_opacity_table);
@@ -113,6 +138,19 @@ fn optical_for_state(state_id: u32) -> Option<optical_state_data::NativeOptical>
 
 pub(super) fn same_state_optics(a: u32, b: u32) -> bool {
     optical_for_state(a) == optical_for_state(b)
+        && state_emission(
+            crate::block_states::block_of_state(a).unwrap_or(0),
+            a,
+        ) == state_emission(crate::block_states::block_of_state(b).unwrap_or(0), b)
+}
+
+fn opacity_for_state(block_id: u32, state_id: u32) -> u8 {
+    if crate::block_states::block_of_state(state_id) != Some(block_id) {
+        return opacity_for_block(block_id);
+    }
+    optical_for_state(state_id)
+        .map(|optical| optical.light_dampening.max(crate::lighting::MIN_OPACITY))
+        .unwrap_or_else(|| opacity_for_block(block_id))
 }
 
 /// Solve the block-light field for one chunk.  Returns `CELLS` nibbles
@@ -139,8 +177,12 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
         let sy = gy % SECTION_HEIGHT;
         for z in 0..WIDTH {
             for x in 0..WIDTH {
-                let id = section.blocks[(sy << 8) | (z << 4) | x];
-                let emission = emission_for_block(id);
+                let cell = (sy << 8) | (z << 4) | x;
+                let id = section.blocks[cell];
+                let state = section.state_ids.get(cell).copied()
+                    .filter(|state| crate::block_states::block_of_state(*state) == Some(id))
+                    .unwrap_or_else(|| crate::block_states::state_of(id));
+                let emission = state_emission(id, state);
                 if emission > 0 {
                     let idx = cell_index(x, gy, z);
                     light[idx] = emission;
@@ -166,9 +208,13 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
             let gy = idx >> 8;
             let mut visit = |nx: usize, ny: usize, nz: usize, light: &mut Vec<u8>, buckets: &mut Vec<Vec<usize>>| {
                 let nidx = cell_index(nx, ny, nz);
-                let nid = sections[ny / SECTION_HEIGHT].blocks
-                    [((ny % SECTION_HEIGHT) << 8) | (nz << 4) | nx];
-                let opacity = opacity_for_block(nid);
+                let cell = ((ny % SECTION_HEIGHT) << 8) | (nz << 4) | nx;
+                let section = &sections[ny / SECTION_HEIGHT];
+                let nid = section.blocks[cell];
+                let state = section.state_ids.get(cell).copied()
+                    .filter(|state| crate::block_states::block_of_state(*state) == Some(nid))
+                    .unwrap_or_else(|| crate::block_states::state_of(nid));
+                let opacity = opacity_for_state(nid, state);
                 let new_level = (level as u8).saturating_sub(opacity);
                 if new_level > light[nidx] {
                     light[nidx] = new_level;
@@ -302,6 +348,7 @@ pub(crate) fn solve_region_with_timing(
 
     let input_started = measure.then(std::time::Instant::now);
     let mut ids = vec![crate::worldgen::AIR; REGION_CELLS];
+    let mut states = vec![crate::block_states::state_of(crate::worldgen::AIR); REGION_CELLS];
     let mut light = vec![0u8; REGION_CELLS];
     for &pos in &coords {
         let chunk = &chunks[&pos];
@@ -314,6 +361,8 @@ pub(crate) fn solve_region_with_timing(
                 for lx in 0..WIDTH {
                     ids[region_index(ox + lx, gy, oz + lz)] =
                         section.blocks[(sy << 8) | (lz << 4) | lx];
+                    states[region_index(ox + lx, gy, oz + lz)] =
+                        section.state_ids[(sy << 8) | (lz << 4) | lx];
                 }
             }
         }
@@ -324,7 +373,12 @@ pub(crate) fn solve_region_with_timing(
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
     let source_started = measure.then(std::time::Instant::now);
     for (i, &id) in ids.iter().enumerate() {
-        let emission = emission_for_block(id);
+        let state = if crate::block_states::block_of_state(states[i]) == Some(id) {
+            states[i]
+        } else {
+            crate::block_states::state_of(id)
+        };
+        let emission = state_emission(id, state);
         if emission > 0 {
             light[i] = emission;
             buckets[emission as usize].push(i);
@@ -346,7 +400,12 @@ pub(crate) fn solve_region_with_timing(
             let mut visit = |nx: usize, ny: usize, nz: usize,
                              light: &mut Vec<u8>, buckets: &mut Vec<Vec<usize>>| {
                 let nidx = region_index(nx, ny, nz);
-                let opacity = opacity_for_block(ids[nidx]);
+                let state = if crate::block_states::block_of_state(states[nidx]) == Some(ids[nidx]) {
+                    states[nidx]
+                } else {
+                    crate::block_states::state_of(ids[nidx])
+                };
+                let opacity = opacity_for_state(ids[nidx], state);
                 let new_level = (level as u8).saturating_sub(opacity);
                 if new_level > light[nidx] {
                     light[nidx] = new_level;

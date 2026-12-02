@@ -930,6 +930,20 @@ pub struct WorldSimulationBatch {
     pub dropped_backlog: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SimulationPhaseTimings {
+    pub preflight_us: u64,
+    pub world_us: u64,
+    pub vitals_us: u64,
+    pub gravity_us: u64,
+    pub block_ticks_us: u64,
+    pub random_ticks_us: u64,
+    pub snapshot_us: u64,
+    pub entity_packet_us: u64,
+    pub light_us: u64,
+    pub steps: u32,
+}
+
 impl WorldSimulationBatch {
     pub fn len(&self) -> usize { self.steps.len() }
     pub fn is_empty(&self) -> bool { self.steps.is_empty() }
@@ -1183,6 +1197,8 @@ pub struct BlockWorld {
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
     last_world_tick: Option<std::time::Instant>,
+    /// Latest per-wake phase breakdown for diagnostics (`MC_TICK_TRACE`).
+    pub sim_phase_timings: SimulationPhaseTimings,
     /// `/tick` 的服务端 tick rate manager：原生 `ServerTickRateManager` 的
     /// tickrate / frozen / stepping / sprinting 状态。默认 20 TPS、不冻结。
     pub tick_rate: f32,
@@ -1439,6 +1455,7 @@ impl BlockWorld {
             sleep_counter: std::collections::BTreeMap::new(),
             bed_respawn: std::collections::BTreeMap::new(),
             last_world_tick: None,
+            sim_phase_timings: SimulationPhaseTimings::default(),
             tick_rate: 20.0,
             tick_frozen: false,
             tick_steps_remaining: 0,
@@ -3030,6 +3047,7 @@ impl BlockWorld {
         F: FnMut(&mut BlockWorld, &WorldSimulationStep),
     {
         const MAX_CATCH_UP: u32 = 4;
+        self.sim_phase_timings = SimulationPhaseTimings::default();
 
         let Some(mut last) = self.last_world_tick else {
             self.last_world_tick = Some(now);
@@ -3071,20 +3089,42 @@ impl BlockWorld {
             && (batch.steps.len() as u32) < budget
         {
             let step_time = last + step_duration;
+            let phase_started = std::time::Instant::now();
             let mut step = self.tick_simulation_step_before_world();
+            self.sim_phase_timings.preflight_us = self.sim_phase_timings.preflight_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             let advanced = self.tick_world_at_budget(step_time, Some(1));
+            self.sim_phase_timings.world_us = self.sim_phase_timings.world_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
             debug_assert_eq!(advanced, 1, "preflighted simulation step must advance world clock");
             if sprinting && self.tick_sprint_remaining > 0 {
                 self.tick_sprint_remaining -= 1;
             }
+            let phase_started = std::time::Instant::now();
             step.vitals_advanced = self.tick_vitals_step();
+            self.sim_phase_timings.vitals_us = self.sim_phase_timings.vitals_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.gravity_updates = self.tick_gravity_step();
+            self.sim_phase_timings.gravity_us = self.sim_phase_timings.gravity_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.scheduled_block_updates = self.tick_block_ticks();
+            self.sim_phase_timings.block_ticks_us = self.sim_phase_timings.block_ticks_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.random_tick_updates = self.tick_random_ticks();
+            self.sim_phase_timings.random_ticks_us = self.sim_phase_timings.random_ticks_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
             step.game_time = self.clock.game_time;
             self.align_simulation_clocks(step_time);
             // Serialize this step's world state before the next step mutates it.
+            let phase_started = std::time::Instant::now();
             on_step(self, &step);
+            self.sim_phase_timings.snapshot_us = self.sim_phase_timings.snapshot_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            self.sim_phase_timings.steps = self.sim_phase_timings.steps.saturating_add(1);
             batch.steps.push(step);
             last = step_time;
         }
@@ -3527,14 +3567,22 @@ impl BlockWorld {
         }
         for (pos, block_id, state) in lit_updates {
             let old_state = self.state_at(pos);
-            if state == crate::block_states::state_of(block_id) {
+            if crate::block_states::block_of_state(state) == Some(block_id) {
+                // Furnace LIT is part of the persisted native block state,
+                // not a transient overlay. This also keeps block-light
+                // source scans and cold chunk reloads on the same state.
                 self.states.remove(&pos);
-            } else {
-                self.states.insert(pos, state);
+                let _ = self.set_chunk_state_exact(pos, state);
             }
-            self.note_light_state_change(pos, old_state, state);
-            self.prop_broadcast.push((pos, state));
-            self.notify_block_change(pos);
+            let effective_state = self.state_at(pos);
+            if effective_state != old_state {
+                // `set_chunk_state_exact` compares against the palette. If a
+                // pre-existing sidecar override already equalled `state`, the
+                // effective optical transition still needs to be invalidated.
+                self.note_light_state_change(pos, old_state, effective_state);
+                self.prop_broadcast.push((pos, effective_state));
+                self.notify_block_change(pos);
+            }
         }
         // The queue must not grow without bound (property packets are UI
         // feedback only; dropping them does not change state).
@@ -8563,6 +8611,7 @@ impl BlockWorld {
         if !(self.min_y()..self.max_y()).contains(&y) {
             return false;
         }
+        let previous_state = self.state_at(pos);
         if !self.set_block_raw(pos, id) {
             return false;
         }
@@ -8571,7 +8620,11 @@ impl BlockWorld {
         // here so commands/placements that request a plain block still reset
         // its properties, even when its block ID did not change.
         self.states.remove(&pos);
-        self.set_chunk_state_exact(pos, crate::block_states::state_of(id));
+        let default_state = crate::block_states::state_of(id);
+        self.set_chunk_state_exact(pos, default_state);
+        if previous_state != default_state {
+            self.note_light_state_change(pos, previous_state, default_state);
+        }
         self.notify_block_change(pos);
         // E95: a block change schedules a `canSurvive` check for this cell and
         // the cell above next tick (vanilla `neighborChanged` ->
@@ -8644,7 +8697,10 @@ impl BlockWorld {
             self.states.remove(&pos);
             self.crops.register_native_age(pos, stage);
         } else if state != default {
-            self.states.insert(pos, state);
+            if !self.set_chunk_state_exact(pos, state) {
+                return false;
+            }
+            self.states.remove(&pos);
         }
         self.refresh_heightmap_column(pos.0, pos.2);
         // E98: tell the wire what was actually
@@ -9454,6 +9510,61 @@ impl BlockWorld {
         }
     }
 
+    fn solve_block_light_for_chunk(
+        &self,
+        center: (i32, i32),
+        measure: bool,
+    ) -> (
+        Option<Vec<((i32, i32), Vec<u8>)>>,
+        crate::light_engine::LightPerfTimes,
+    ) {
+        let region = sky_region_chunk_positions(center).filter(|positions| {
+            positions.iter().all(|pos| self.chunks.contains_key(pos))
+        });
+        let positions = region.clone().unwrap_or_else(|| vec![center]);
+        let has_state_overrides = self.states.keys().any(|&(x, _, z)| {
+            positions.contains(&(x >> 4, z >> 4))
+        });
+        if !has_state_overrides {
+            if region.is_some() {
+                return crate::light_engine::solve_region_with_timing(center, &self.chunks, measure);
+            }
+            return self.chunks.get(&center).map_or_else(
+                || (None, crate::light_engine::LightPerfTimes::default()),
+                |chunk| {
+                    let (field, mut times) = crate::light_engine::solve_with_timing(&chunk.sections, measure);
+                    times.local_count = 1;
+                    (Some(vec![(center, field)]), times)
+                },
+            );
+        }
+
+        let mut chunks = std::collections::HashMap::with_capacity(positions.len());
+        for &pos in &positions {
+            let Some(chunk) = self.chunks.get(&pos) else {
+                return (None, crate::light_engine::LightPerfTimes::default());
+            };
+            chunks.insert(pos, chunk.clone());
+        }
+        for (&(x, y, z), &state) in &self.states {
+            let chunk_pos = (x >> 4, z >> 4);
+            let Some(chunk) = chunks.get_mut(&chunk_pos) else { continue };
+            let Some(id) = self.block((x, y, z)) else { continue };
+            if crate::block_states::block_of_state(state) != Some(id) {
+                continue;
+            }
+            let _ = chunk.set_state_in_section((x & 15) as usize, y, (z & 15) as usize, state);
+        }
+        if region.is_some() {
+            crate::light_engine::solve_region_with_timing(center, &chunks, measure)
+        } else {
+            let chunk = &chunks[&center];
+            let (field, mut times) = crate::light_engine::solve_with_timing(&chunk.sections, measure);
+            times.local_count = 1;
+            (Some(vec![(center, field)]), times)
+        }
+    }
+
     ///
 /// E95 (M4-3): advance the generic `LevelTicks<BlockPos>` queue by one game
     /// tick, run `canSurvive` on everything that came due and remove the blocks
@@ -10000,6 +10111,8 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
+        // Same-ID raw updates do not change optical properties or require a light solve.
+        let previous_state = self.state_at(pos);
         // Preserve same-block Native/runtime state (for example a fluid level
         // update), but invalidate block-specific overlays and crop ages when
         // the actual block type changes. Read the previous ID from the same
@@ -10061,8 +10174,9 @@ impl BlockWorld {
         // E91: a placed/removed emitter or an opaque block changes the
         // chunk's light
 // field. Recompute once per tick, not per write.
-        self.light_dirty.insert((cx, cz));
-        self.mark_sky_dirty_neighborhood(cx, cz);
+        if previous_id != id {
+            self.note_light_state_change(pos, previous_state, crate::block_states::state_of(id));
+        }
         self.refresh_heightmap_column(x, z);
         true
     }
@@ -10085,7 +10199,7 @@ impl BlockWorld {
         let mut sky_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let block_solve_started = trace_light.then(std::time::Instant::now);
         for &(cx, cz) in &dirty {
-            let (region_results, region_times) = crate::light_engine::solve_region_with_timing((cx, cz), &self.chunks, trace_light);
+            let (region_results, region_times) = self.solve_block_light_for_chunk((cx, cz), trace_light);
             light_perf.accumulate(region_times);
             if let Some(results) = region_results {
                 for (pos, field) in results { block_solved.insert(pos, field); }
@@ -12368,6 +12482,119 @@ mod tests {
             native_fluid_ticks: Some(Vec::new()),
             native_structures: None,
         }
+    }
+
+    #[test]
+    fn same_id_lit_reset_updates_light_packet_and_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_same_id_lamp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let pos = (8, 80, 8);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let lit = crate::state_props::state_id(lamp, &[("lit", "true")]).unwrap();
+        let default = crate::block_states::state_of(lamp);
+        let mut world = BlockWorld::with_storage(42, &dir);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block(pos, lamp));
+        assert!(world.set_block_with_props(pos, lamp, &[("lit", "true")]));
+        assert_eq!(world.state_at(pos), lit);
+        world.register_broadcast_listener(1);
+
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 15, "lit state must emit block light");
+        assert!(world.take_broadcast(1).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LIGHT_UPDATE
+        }), "lighting the lamp must emit a CB 49 update");
+
+        assert!(world.set_block(pos, lamp));
+        assert_eq!(world.state_at(pos), default, "same-ID set resets to default LIT=false");
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 0, "reset lamp must stop emitting light");
+        assert!(world.take_broadcast(1).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LIGHT_UPDATE
+        }), "same-ID optical state reset must emit a CB 49 update");
+
+        world.save_world().expect("persist the reset default lamp state and light");
+        drop(world);
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(pos), default, "cold reopen must retain the reset state");
+        assert_eq!(reopened.block_light_at(pos), 0, "cold reopen must retain the unlit field");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn furnace_tick_lit_state_updates_light_packet_and_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_furnace_lit_light_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let pos = (8, 80, 8);
+        let furnace_block = crate::worldgen::block_id("furnace").unwrap();
+        let lit = crate::state_props::state_id(
+            furnace_block,
+            &[("facing", "north"), ("lit", "true")],
+        ).unwrap();
+        let mut world = BlockWorld::with_storage(43, &dir);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block_with_props(
+            pos,
+            furnace_block,
+            &[("facing", "north"), ("lit", "false")],
+        ));
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.burn_time = 20;
+        runtime.burn_duration = 100;
+        world.furnaces.insert(fkey, runtime);
+        world.register_broadcast_listener(1);
+
+        world.tick_all_furnaces();
+        assert_eq!(world.state_at(pos), lit, "furnace tick must commit LIT=true");
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 13, "lit furnace emits its state-specific light");
+        let packets = world.take_broadcast(1);
+        assert!(packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_BLOCK_UPDATE),
+            "furnace LIT transition must broadcast a block-state update");
+        assert!(packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_LIGHT_UPDATE),
+            "furnace emission must broadcast a light update");
+
+        world.save_world().expect("persist furnace palette state and block light");
+        drop(world);
+        let mut reopened = BlockWorld::with_storage(43, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(pos), lit, "cold reopen must retain furnace LIT=true");
+        assert_eq!(reopened.block_light_at(pos), 13, "cold reopen must retain furnace light");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_light_respects_boundary_occluder_and_uses_direct_path_after_removal() {
+        let mut world = BlockWorld::new(44);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                world.insert_chunk(cx, cz, empty_light_chunk(cx, cz), true);
+            }
+        }
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let stone = crate::worldgen::block_id("stone").unwrap();
+        assert!(world.set_block_with_props((13, 80, 8), lamp, &[("lit", "true")]));
+        assert!(world.set_block((15, 80, 8), stone));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 8)), 0,
+            "stone opacity 15 must block the direct path into the occluding cell");
+        assert_eq!(world.block_light_at((16, 80, 8)), 10,
+            "light can physically travel around a one-cell obstacle through adjacent air");
+
+        assert!(world.set_block((15, 80, 8), crate::worldgen::AIR));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((16, 80, 8)), 12,
+            "removing the occluder opens the shorter direct path into the adjacent chunk");
     }
 
     #[test]
