@@ -42,6 +42,19 @@ fn e153_trace(event: &str, detail: impl std::fmt::Display) {
     }
 }
 
+fn e153_slow_duration(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_millis(250)
+}
+
+#[cfg(test)]
+mod e153_timing_diagnostic_tests {
+    #[test]
+    fn slow_loop_diagnostic_uses_a_quarter_second_threshold() {
+        assert!(!super::e153_slow_duration(std::time::Duration::from_millis(249)));
+        assert!(super::e153_slow_duration(std::time::Duration::from_millis(250)));
+    }
+}
+
 #[cfg(test)]
 mod player_dimension_configuration_preflight_tests {
     use super::*;
@@ -412,6 +425,29 @@ fn keepalive_packet_for_phase(game_entered: bool, challenge: i64) -> (u32, Vec<u
     (packet_id, crate::game_packets_extra::encode_keep_alive(challenge))
 }
 
+fn accept_play_keepalive(
+    state: &std::sync::Mutex<crate::session::KeepAliveState>,
+    trace_pending: &std::sync::Mutex<Option<i64>>,
+    latency_update: &std::sync::atomic::AtomicI32,
+    now_ms: i64,
+    challenge: i64,
+) -> Result<(i32, Option<i64>), &'static str> {
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    if state.pending_timed_out(now_ms)
+        || !matches!(state.tick(now_ms, false), crate::session::KeepAliveTick::Wait)
+    {
+        return Err("disconnect.timeout");
+    }
+    match state.receive(now_ms, challenge, false) {
+        crate::session::KeepAliveResponse::Accepted(latency) => {
+            let sent = trace_pending.lock().unwrap_or_else(|error| error.into_inner()).take();
+            latency_update.store(latency, std::sync::atomic::Ordering::Release);
+            Ok((latency, sent))
+        }
+        _ => Err("keep-alive challenge mismatch"),
+    }
+}
+
 #[cfg(test)]
 mod player_latency_update_tests {
     use super::*;
@@ -600,7 +636,9 @@ mod player_abilities_request_tests {
 }
 
 pub struct GameConnection {
-    stream: TcpStream,
+    reader: Option<tokio::net::tcp::OwnedReadHalf>,
+    stream: tokio::net::tcp::OwnedWriteHalf,
+    peer_addr: Option<std::net::SocketAddr>,
     pending: Vec<u8>,
     read_pos: usize,
     enc: Option<Cfb8>,
@@ -612,11 +650,167 @@ pub struct GameConnection {
     second_started: std::time::Instant,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     cleanup_error: Option<String>,
+    play_packets: Option<tokio::sync::mpsc::Receiver<QueuedPlayPacket>>,
+    play_reader_stop: Option<tokio::sync::watch::Sender<bool>>,
+    play_reader_task: Option<tokio::task::JoinHandle<()>>,
+    play_reader_failure: Option<tokio::sync::watch::Receiver<Option<String>>>,
+}
+
+const PLAY_PACKET_QUEUE_CAPACITY: usize = 8192;
+const PLAY_PACKET_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROTOCOL_FRAME_BYTES: usize = (1 << 21) - 1;
+const MAX_DECOMPRESSED_PACKET_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_play_varint(bytes: &[u8], offset: &mut usize) -> Result<u32, std::io::Error> {
+    let mut value = 0u32;
+    for index in 0..5 {
+        let byte = *bytes.get(*offset).ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "truncated packet varint"))?;
+        *offset += 1;
+        if index == 4 && byte & 0xF0 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "packet varint overflow"));
+        }
+        value |= ((byte & 0x7F) as u32) << (7 * index);
+        if byte & 0x80 == 0 { return Ok(value); }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "packet varint exceeds five bytes"))
+}
+
+struct QueuedPlayPacket {
+    packet: (u32, Vec<u8>),
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for QueuedPlayPacket {
+    fn drop(&mut self) {
+        self.queued_bytes.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl QueuedPlayPacket {
+    fn into_packet(mut self) -> (u32, Vec<u8>) {
+        std::mem::replace(&mut self.packet, (0, Vec::new()))
+    }
+}
+
+struct PlayPacketReader {
+    stream: tokio::net::tcp::OwnedReadHalf,
+    pending: Vec<u8>,
+    read_pos: usize,
+    dec: Option<Cfb8>,
+    compressed: bool,
+    threshold: i32,
+    rate_limit: u32,
+    packets_this_second: u32,
+    second_started: std::time::Instant,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl PlayPacketReader {
+    async fn read_more(&mut self) -> Result<(), std::io::Error> {
+        let mut bytes = [0u8; 4096];
+        let count = if let Some(shutdown) = self.shutdown_rx.as_mut() {
+            if *shutdown.borrow() { return Err(GameConnection::shutdown_error()); }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Err(GameConnection::shutdown_error()),
+                result = self.stream.read(&mut bytes) => result?,
+            }
+        } else {
+            self.stream.read(&mut bytes).await?
+        };
+        if count == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        self.pending.extend_from_slice(&bytes[..count]);
+        Ok(())
+    }
+
+    async fn read_exact_n(&mut self, count: usize) -> Result<Vec<u8>, std::io::Error> {
+        while self.pending.len().saturating_sub(self.read_pos) < count {
+            self.read_more().await?;
+        }
+        let end = self.read_pos + count;
+        let bytes = self.pending[self.read_pos..end].to_vec();
+        self.read_pos = end;
+        if self.read_pos > 4096 || self.read_pos * 2 >= self.pending.len() {
+            self.pending.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        Ok(bytes)
+    }
+
+    fn unpack_frame(&self, frame: &[u8]) -> Result<(u32, Vec<u8>), std::io::Error> {
+            let data = if self.compressed {
+            let mut offset = 0usize;
+            let length = read_play_varint(frame, &mut offset)? as usize;
+            if length > MAX_DECOMPRESSED_PACKET_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "decompressed packet exceeds 8 MiB limit"));
+            }
+            if length == 0 {
+                frame[offset..].to_vec()
+            } else if length < self.threshold.max(0) as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "nonzero compressed packet length is below compression threshold",
+                ));
+            } else {
+                use std::io::Read;
+                let decoder = flate2::read::ZlibDecoder::new(&frame[offset..]);
+                let mut limited = decoder.take((length + 1) as u64);
+                let mut output = Vec::with_capacity(length.min(64 * 1024));
+                limited.read_to_end(&mut output)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                if output.len() != length {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "compressed frame length mismatch"));
+                }
+                output
+            }
+        } else {
+            frame.to_vec()
+        };
+        if data.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty play frame"));
+        }
+        let mut offset = 0usize;
+        let id = read_play_varint(&data, &mut offset)?;
+        Ok((id, data[offset..].to_vec()))
+    }
+
+    async fn next_packet(&mut self) -> Result<(u32, Vec<u8>), std::io::Error> {
+        let mut prefix = Vec::with_capacity(3);
+        let length = loop {
+            let mut byte = self.read_exact_n(1).await?;
+            if let Some(cipher) = self.dec.as_mut() { cipher.process(&mut byte); }
+            let value = byte[0];
+            prefix.push(value);
+            if value & 0x80 == 0 { break GameConnection::frame_length(&prefix)?; }
+            if prefix.len() >= 3 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame length wider than 21 bits"));
+            }
+        };
+        let mut frame = self.read_exact_n(length as usize).await?;
+        if let Some(cipher) = self.dec.as_mut() { cipher.process(&mut frame); }
+        if self.rate_limit > 0 {
+            let now = std::time::Instant::now();
+            if now.duration_since(self.second_started) >= std::time::Duration::from_secs(1) {
+                self.second_started = now;
+                self.packets_this_second = 0;
+            }
+            self.packets_this_second = self.packets_this_second.saturating_add(1);
+            if self.packets_this_second > self.rate_limit {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "multiplayer.disconnect.packet_flood"));
+            }
+        }
+        self.unpack_frame(&frame)
+    }
 }
 
 impl GameConnection {
     pub(crate) fn peer_addr(&self) -> Result<std::net::SocketAddr, std::io::Error> {
-        self.stream.peer_addr()
+        self.peer_addr.ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::NotConnected, "peer address unavailable"))
     }
 
     pub fn new(stream: TcpStream, rate_limit: u32) -> Self {
@@ -636,8 +830,12 @@ impl GameConnection {
         rate_limit: u32,
         shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Self {
+        let peer_addr = stream.peer_addr().ok();
+        let (reader, stream) = stream.into_split();
         Self {
+            reader: Some(reader),
             stream,
+            peer_addr,
             pending: Vec::new(),
             read_pos: 0,
             enc: None,
@@ -649,6 +847,10 @@ impl GameConnection {
             second_started: std::time::Instant::now(),
             shutdown_rx,
             cleanup_error: None,
+            play_packets: None,
+            play_reader_stop: None,
+            play_reader_task: None,
+            play_reader_failure: None,
         }
     }
 
@@ -662,17 +864,154 @@ impl GameConnection {
             .is_some_and(|receiver| *receiver.borrow())
     }
 
+    fn start_play_reader(
+        &mut self,
+        keep_alive: Arc<std::sync::Mutex<crate::session::KeepAliveState>>,
+        trace_pending: Arc<std::sync::Mutex<Option<i64>>>,
+        latency_update: Arc<std::sync::atomic::AtomicI32>,
+    ) -> Result<(), std::io::Error> {
+        self.start_play_reader_with_clock(
+            keep_alive,
+            trace_pending,
+            latency_update,
+            Arc::new(keepalive_now_ms),
+        )
+    }
+
+    fn start_play_reader_with_clock(
+        &mut self,
+        keep_alive: Arc<std::sync::Mutex<crate::session::KeepAliveState>>,
+        trace_pending: Arc<std::sync::Mutex<Option<i64>>>,
+        latency_update: Arc<std::sync::atomic::AtomicI32>,
+        clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Result<(), std::io::Error> {
+        if self.play_packets.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "play reader already started"));
+        }
+        let stream = self.reader.take().ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::NotConnected, "connection reader unavailable"))?;
+        let reader = PlayPacketReader {
+            stream,
+            pending: std::mem::take(&mut self.pending),
+            read_pos: self.read_pos,
+            dec: self.dec.take(),
+            compressed: self.compressed,
+            threshold: self.threshold,
+            rate_limit: self.rate_limit,
+            packets_this_second: self.pkts_this_second,
+            second_started: self.second_started,
+            shutdown_rx: self.shutdown_rx.clone(),
+        };
+        self.read_pos = 0;
+        let (tx, rx) = tokio::sync::mpsc::channel(PLAY_PACKET_QUEUE_CAPACITY);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let (failure_tx, failure_rx) = tokio::sync::watch::channel(None::<String>);
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let budget = queued_bytes.clone();
+        let reader_clock = clock_ms.clone();
+        self.play_packets = Some(rx);
+        self.play_reader_stop = Some(stop_tx);
+        self.play_reader_failure = Some(failure_rx);
+        self.play_reader_task = Some(tokio::spawn(async move {
+            let mut reader = reader;
+            let mut deadline_watchdog = tokio::time::interval(std::time::Duration::from_millis(50));
+            deadline_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Keep this exact frame future alive across watchdog wakes. Dropping
+            // it mid-prefix/body would lose parser bytes and CFB8 position.
+            let mut next_packet = Box::pin(reader.next_packet());
+            loop {
+                let packet = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    result = &mut next_packet => match result {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = failure_tx.send(Some(message.clone()));
+                            e153_trace("play_reader_failed", format!("reason={message}"));
+                            break;
+                        }
+                    },
+                    _ = deadline_watchdog.tick() => {
+                        let now_ms = reader_clock();
+                        let timed_out = keep_alive.lock().unwrap_or_else(|error| error.into_inner())
+                            .pending_timed_out(now_ms);
+                        if timed_out {
+                            let _ = failure_tx.send(Some("disconnect.timeout".into()));
+                            e153_trace("keepalive_timeout", format!(
+                                "mono_ms={} branch=reader_deadline phase=play", now_ms));
+                            break;
+                        }
+                        continue;
+                    },
+                };
+                drop(next_packet);
+                let (id, payload) = packet;
+                let size = payload.len().saturating_add(std::mem::size_of::<u32>());
+                let current = budget.load(std::sync::atomic::Ordering::Acquire);
+                if tx.capacity() == 0 || current.saturating_add(size) > PLAY_PACKET_QUEUE_BYTES {
+                    let _ = failure_tx.send(Some("play packet queue limit exceeded".into()));
+                    e153_trace("play_reader_overload", format!(
+                        "queued_packets_or_bytes={} queued_bytes={} next_packet_bytes={} max_bytes={}",
+                        PLAY_PACKET_QUEUE_CAPACITY - tx.capacity(), current, size, PLAY_PACKET_QUEUE_BYTES));
+                    break;
+                }
+                if id == SB_KEEP_ALIVE {
+                    let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
+                        let _ = failure_tx.send(Some("malformed play keep-alive".into()));
+                        e153_trace("keepalive_response", format!(
+                            "mono_ms={} result=malformed phase=play payload_len={}", keepalive_now_ms(), payload.len()));
+                        break;
+                    };
+                    let now_ms = reader_clock();
+                    match accept_play_keepalive(&keep_alive, &trace_pending, &latency_update, now_ms, challenge) {
+                        Ok((_latency, sent)) => {
+                            e153_trace("keepalive_response", format!(
+                                "mono_ms={} result=accepted phase=play rtt_ms={:?}", now_ms,
+                                sent.map(|value| now_ms.saturating_sub(value))));
+                        }
+                        Err(reason) => {
+                            let _ = failure_tx.send(Some(reason.into()));
+                            e153_trace("keepalive_timeout", format!(
+                                "mono_ms={} branch=reader_deadline_or_mismatch phase=play challenge_ms={}", now_ms, challenge));
+                            break;
+                        }
+                    }
+                    next_packet = Box::pin(reader.next_packet());
+                    continue;
+                }
+                budget.fetch_add(size, std::sync::atomic::Ordering::AcqRel);
+                let queued = QueuedPlayPacket { packet: (id, payload), queued_bytes: budget.clone(), bytes: size };
+                if let Err(error) = tx.try_send(queued) {
+                    drop(error.into_inner());
+                    let _ = failure_tx.send(Some("play packet queue full".into()));
+                    e153_trace("play_reader_overload", format!("queue_capacity={}", PLAY_PACKET_QUEUE_CAPACITY));
+                    break;
+                }
+                next_packet = Box::pin(reader.next_packet());
+            }
+        }));
+        e153_trace("play_reader_started", format!(
+            "queue_capacity={} queue_bytes={}", PLAY_PACKET_QUEUE_CAPACITY, PLAY_PACKET_QUEUE_BYTES));
+        Ok(())
+    }
+
+    async fn stop_play_reader(&mut self) {
+        if let Some(stop) = self.play_reader_stop.take() { stop.send_replace(true); }
+        if let Some(task) = self.play_reader_task.take() { let _ = task.await; }
+    }
+
     async fn read_stream(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
         if self.is_shutdown() {
             return Err(Self::shutdown_error());
         }
         let Some(receiver) = self.shutdown_rx.as_mut() else {
-            return self.stream.read(buf).await;
+            return self.reader.as_mut().expect("connection reader already transferred").read(buf).await;
         };
         tokio::select! {
             biased;
             _ = receiver.changed() => Err(Self::shutdown_error()),
-            result = self.stream.read(buf) => result,
+            result = self.reader.as_mut().expect("connection reader already transferred").read(buf) => result,
         }
     }
 
@@ -981,6 +1320,13 @@ impl GameConnection {
         self.write_all_stream(&out).await?;
         self.flush_stream().await?;
         Ok(())
+    }
+}
+
+impl Drop for GameConnection {
+    fn drop(&mut self) {
+        if let Some(stop) = self.play_reader_stop.take() { stop.send_replace(true); }
+        if let Some(task) = self.play_reader_task.take() { task.abort(); }
     }
 }
 
@@ -1587,12 +1933,19 @@ async fn configuration_stage(
     // as a `teleport_entity` self-correction when the integrated position
     // drifts past the 0.05 tolerance (the server's canonical self-correction).
     let mut last_ka = std::time::Instant::now();
-    let mut keep_alive_state = {
+    let keep_alive_state = Arc::new(std::sync::Mutex::new({
         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::KeepAliveState::new(
             keepalive_now_ms(), world.player_latency_ms(player_key) as i32,
         )
-    };
+    }));
+    // Diagnostic-only mirror of the outstanding challenge. The protocol state
+    // remains authoritative; this value is used solely to explain timeout
+    // branches when MC_E153_TRACE is enabled.
+    let trace_keepalive = std::env::var_os("MC_E153_TRACE").is_some();
+    let trace_pending_keepalive = Arc::new(std::sync::Mutex::new(None::<i64>));
+    let latency_update = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let mut previous_loop_start = trace_keepalive.then(std::time::Instant::now);
     let mut game_entered = false;
     let mut player_entity_id: Option<u32> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
@@ -1622,6 +1975,19 @@ async fn configuration_stage(
     // client-load timeout even though the protocol phase is already PLAY.
     let mut movement_session = crate::session::MovementSessionState::new();
     loop {
+        if let Some(previous) = previous_loop_start {
+            let loop_start = std::time::Instant::now();
+            let gap = loop_start.duration_since(previous);
+            let gap_ms = gap.as_millis();
+            if e153_slow_duration(gap) {
+                e153_trace(
+                    "connection_loop_slow",
+                    format!("mono_ms={} gap_ms={} threshold_ms=250 phase={}",
+                        keepalive_now_ms(), gap_ms, if game_entered { "play" } else { "configuration" }),
+                );
+            }
+            previous_loop_start = Some(loop_start);
+        }
         if let Some(kick_reason) = lease.take_kick() {
             let reason_key = match kick_reason {
                 crate::session::SessionKickReason::DuplicateLogin => "multiplayer.disconnect.duplicate_login",
@@ -1634,14 +2000,47 @@ async fn configuration_stage(
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
-        match keep_alive_state.tick(keepalive_now_ms(), false) {
+        let received_latency = latency_update.swap(-1, std::sync::atomic::Ordering::AcqRel);
+        if received_latency >= 0 {
+            state.world.lock().unwrap_or_else(|e| e.into_inner())
+                .set_player_latency_ms(player_key, received_latency as u32);
+        }
+        let keepalive_tick_ms = keepalive_now_ms();
+        let keepalive_tick = keep_alive_state.lock().unwrap_or_else(|e| e.into_inner())
+            .tick(keepalive_tick_ms, false);
+        match keepalive_tick {
             crate::session::KeepAliveTick::Send(challenge) => {
+                *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner()) = Some(challenge);
+                let send_started = trace_keepalive.then(std::time::Instant::now);
                 let (packet_id, payload) = keepalive_packet_for_phase(game_entered, challenge);
                 if conn.write_packet_plain(packet_id, &payload).await.is_err() {
+                    e153_trace("keepalive_send", format!(
+                        "mono_ms={} challenge_ms={} result=write_failed write_ms={:?} phase={}",
+                        keepalive_now_ms(), challenge,
+                        send_started.map(|started| started.elapsed().as_millis()),
+                        if game_entered { "play" } else { "configuration" }));
                     break;
                 }
+                e153_trace(
+                    "keepalive_send",
+                    format!("mono_ms={} challenge_ms={} result=sent write_ms={:?} phase={} interval_ms={}",
+                        keepalive_now_ms(), challenge,
+                        send_started.map(|started| started.elapsed().as_millis()),
+                        if game_entered { "play" } else { "configuration" },
+                        crate::session::KeepAliveState::INTERVAL_MS),
+                );
             }
             crate::session::KeepAliveTick::Disconnect => {
+                let pending = *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner());
+                let pending_age_ms = pending
+                    .map(|sent| keepalive_tick_ms.saturating_sub(sent));
+                e153_trace(
+                    "keepalive_timeout",
+                    format!("mono_ms={} branch=tick_pending pending={} pending_age_ms={:?} threshold_ms={} phase={}",
+                        keepalive_tick_ms, pending.is_some(), pending_age_ms,
+                        crate::session::KeepAliveState::INTERVAL_MS,
+                        if game_entered { "play" } else { "configuration" }),
+                );
                 let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
                 let packet_id = if game_entered { CB_DISCONNECT } else { CONFIG_CB_DISCONNECT };
                 let _ = conn.write_packet_plain(packet_id, &reason).await;
@@ -1654,6 +2053,7 @@ async fn configuration_stage(
             // 20 TPS tick clock.
             if last_ka.elapsed().as_millis() >= 50 {
                 last_ka = std::time::Instant::now();
+                let world_tick_started = trace_keepalive.then(std::time::Instant::now);
                 movement_session.tick();
                 // E150: 补发进入视图的既有实体要在本 tick 的实体/掉落物更新之前处理，
                 // 让重入时序稳定；精确 chunk watcher 由上一轮 chunk 同步发布。
@@ -2181,6 +2581,16 @@ async fn configuration_stage(
                 sync_menu_slot_changes(conn, &state, player_key).await;
                 sync_furnace_data(conn, &state, player_key).await;
                 sync_brewing_data(conn, &state, player_key).await;
+                if let Some(started) = world_tick_started {
+                    let elapsed = started.elapsed();
+                    let elapsed_ms = elapsed.as_millis();
+                    if e153_slow_duration(elapsed) {
+                        e153_trace(
+                            "world_tick_slow",
+                            format!("mono_ms={} elapsed_ms={} threshold_ms=250", keepalive_now_ms(), elapsed_ms),
+                        );
+                    }
+                }
             }
         }
         // wait for a client packet with a short timeout to keep the tick loop
@@ -2193,20 +2603,43 @@ async fn configuration_stage(
         {
             Ok(Ok(Some((CONFIG_SB_KEEP_ALIVE, payload)))) if !game_entered => {
                 let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
+                    e153_trace("keepalive_response", format!(
+                        "mono_ms={} result=malformed phase=configuration payload_len={}",
+                        keepalive_now_ms(), payload.len()));
                     break;
                 };
                 let now_ms = keepalive_now_ms();
-                match keep_alive_state.receive(now_ms, challenge, false) {
+                let pending = *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner());
+                let matched_pending = pending == Some(challenge);
+                let response = keep_alive_state.lock().unwrap_or_else(|e| e.into_inner())
+                    .receive(now_ms, challenge, false);
+                match response {
                     crate::session::KeepAliveResponse::Accepted(latency) => {
+                        let rtt_ms = pending
+                            .map(|sent| now_ms.saturating_sub(sent));
+                        *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        e153_trace("keepalive_response", format!(
+                            "mono_ms={} result=accepted phase=configuration matched_pending={} rtt_ms={:?}",
+                            now_ms, matched_pending, rtt_ms));
                         state.world.lock().unwrap_or_else(|e| e.into_inner())
                             .set_player_latency_ms(player_key, latency as u32);
                     }
                     crate::session::KeepAliveResponse::Disconnect => {
+                        let pending_age_ms = pending
+                            .map(|sent| now_ms.saturating_sub(sent));
+                        e153_trace("keepalive_timeout", format!(
+                            "mono_ms={} branch=response_mismatch phase=configuration matched_pending={} pending={} pending_age_ms={:?} payload_len={}",
+                            now_ms, matched_pending, pending.is_some(),
+                            pending_age_ms, payload.len()));
                         let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
                         let _ = conn.write_packet_plain(CONFIG_CB_DISCONNECT, &reason).await;
                         break;
                     }
-                    crate::session::KeepAliveResponse::IgnoredOwner => {}
+                    crate::session::KeepAliveResponse::IgnoredOwner => {
+                        e153_trace("keepalive_response", format!(
+                            "mono_ms={} result=ignored_owner phase=configuration payload_len={}",
+                            now_ms, payload.len()));
+                    }
                 }
             }
             Ok(Ok(Some((3, payload)))) if !game_entered && payload.is_empty() => {
@@ -2596,25 +3029,54 @@ async fn configuration_stage(
                         .await;
                 }
                 game_entered = true;
-                keep_alive_state.reset_phase(keepalive_now_ms());
+                keep_alive_state.lock().unwrap_or_else(|e| e.into_inner()).reset_phase(keepalive_now_ms());
+                *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                conn.start_play_reader(
+                    keep_alive_state.clone(),
+                    trace_pending_keepalive.clone(),
+                    latency_update.clone(),
+                )?;
             }
             Ok(Ok(Some((3, _)))) if !game_entered => break,
             Ok(Ok(Some((SB_KEEP_ALIVE, payload)))) if game_entered => {
                 let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
+                    e153_trace("keepalive_response", format!(
+                        "mono_ms={} result=malformed phase=play payload_len={}",
+                        keepalive_now_ms(), payload.len()));
                     break;
                 };
                 let now_ms = keepalive_now_ms();
-                match keep_alive_state.receive(now_ms, challenge, false) {
+                let pending = *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner());
+                let matched_pending = pending == Some(challenge);
+                let response = keep_alive_state.lock().unwrap_or_else(|e| e.into_inner())
+                    .receive(now_ms, challenge, false);
+                match response {
                     crate::session::KeepAliveResponse::Accepted(latency) => {
+                        let rtt_ms = pending
+                            .map(|sent| now_ms.saturating_sub(sent));
+                        *trace_pending_keepalive.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        e153_trace("keepalive_response", format!(
+                            "mono_ms={} result=accepted phase=play matched_pending={} rtt_ms={:?}",
+                            now_ms, matched_pending, rtt_ms));
                         state.world.lock().unwrap_or_else(|e| e.into_inner())
                             .set_player_latency_ms(player_key, latency as u32);
                     }
                     crate::session::KeepAliveResponse::Disconnect => {
+                        let pending_age_ms = pending
+                            .map(|sent| now_ms.saturating_sub(sent));
+                        e153_trace("keepalive_timeout", format!(
+                            "mono_ms={} branch=response_mismatch phase=play matched_pending={} pending={} pending_age_ms={:?} payload_len={}",
+                            now_ms, matched_pending, pending.is_some(),
+                            pending_age_ms, payload.len()));
                         let reason = crate::game_packets_extra::encode_translatable_disconnect("disconnect.timeout");
                         let _ = conn.write_packet_plain(CB_DISCONNECT, &reason).await;
                         break;
                     }
-                    crate::session::KeepAliveResponse::IgnoredOwner => {}
+                    crate::session::KeepAliveResponse::IgnoredOwner => {
+                        e153_trace("keepalive_response", format!(
+                            "mono_ms={} result=ignored_owner phase=play payload_len={}",
+                            now_ms, payload.len()));
+                    }
                 }
             }
             Ok(Ok(Some((pid, payload)))) if game_entered && (SB_MOVE_PLAYER_POS..=SB_MOVE_PLAYER_STATUS_ONLY).contains(&pid) => {
@@ -4404,6 +4866,7 @@ async fn configuration_stage(
             Err(_) => {} // tick timeout -> advance the 20 TPS clock
         }
     }
+    conn.stop_play_reader().await;
     Ok(())
 }
 
@@ -7104,7 +7567,27 @@ fn decode_move_player(
 }
 
 async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
-    if conn.enc.is_some() {
+    if conn.play_packets.is_some() {
+        if let Some(failure) = conn.play_reader_failure.as_ref()
+            .and_then(|failure| failure.borrow().clone())
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, failure));
+        }
+        let packets = conn.play_packets.as_mut().expect("play receiver checked");
+        let failure = conn.play_reader_failure.as_mut().expect("play failure watcher checked");
+        tokio::select! {
+            biased;
+            changed = failure.changed() => {
+                if changed.is_ok() {
+                    if let Some(message) = failure.borrow().clone() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, message));
+                    }
+                }
+                Ok(packets.recv().await.map(QueuedPlayPacket::into_packet))
+            }
+            packet = packets.recv() => Ok(packet.map(QueuedPlayPacket::into_packet)),
+        }
+    } else if conn.enc.is_some() {
         conn.read_packet_encrypted().await
     } else {
         conn.read_packet_plain().await
@@ -11968,6 +12451,239 @@ mod shutdown_socket_tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (server, client)
+    }
+
+    fn frame(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        p::write_varint(&mut body, id);
+        body.extend_from_slice(payload);
+        let mut framed = Vec::new();
+        p::write_varint(&mut framed, body.len() as u32);
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    fn compressed_frame(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        p::write_varint(&mut inner, id);
+        inner.extend_from_slice(payload);
+        let mut compressed = Vec::new();
+        p::write_varint(&mut compressed, inner.len() as u32);
+        compressed.extend_from_slice(&p::zlib_deflate(&inner).unwrap());
+        let mut framed = Vec::new();
+        p::write_varint(&mut framed, compressed.len() as u32);
+        framed.extend_from_slice(&compressed);
+        framed
+    }
+
+    fn clock(value: Arc<std::sync::atomic::AtomicI64>) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        Arc::new(move || value.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn keepalive_fixture() -> (
+        Arc<std::sync::Mutex<crate::session::KeepAliveState>>,
+        Arc<std::sync::Mutex<Option<i64>>>,
+        Arc<std::sync::atomic::AtomicI32>,
+    ) {
+        let mut state = crate::session::KeepAliveState::new(0, 60);
+        assert_eq!(state.tick(15_000, false), crate::session::KeepAliveTick::Send(15_000));
+        (
+            Arc::new(std::sync::Mutex::new(state)),
+            Arc::new(std::sync::Mutex::new(Some(15_000))),
+            Arc::new(std::sync::atomic::AtomicI32::new(-1)),
+        )
+    }
+
+    #[tokio::test]
+    async fn play_reader_acknowledges_keepalive_during_consumer_stall_and_keeps_fifo() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(15_050));
+        conn.start_play_reader_with_clock(
+            keepalive.clone(), trace_pending.clone(), latency.clone(), clock(now),
+        ).unwrap();
+        let mut bytes = frame(44, b"first");
+        bytes.extend(frame(45, b"second"));
+        bytes.extend(frame(SB_KEEP_ALIVE, &15_000i64.to_be_bytes()));
+        peer.write_all(&bytes).await.unwrap();
+        // Models a world tick blocking the packet consumer while the independent
+        // reader continues to consume and validate the reply.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(latency.load(std::sync::atomic::Ordering::Acquire), 57);
+        assert_eq!(*trace_pending.lock().unwrap(), None);
+        assert_eq!(keepalive.lock().unwrap().tick(15_051, false), crate::session::KeepAliveTick::Wait);
+        assert_eq!(read_one(&mut conn).await.unwrap(), Some((44, b"first".to_vec())));
+        assert_eq!(read_one(&mut conn).await.unwrap(), Some((45, b"second".to_vec())));
+        conn.stop_play_reader().await;
+    }
+
+    #[tokio::test]
+    async fn play_reader_keeps_fragmented_encrypted_compressed_frames_in_cfb_order() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let key = [0x5Au8; 16];
+        conn.dec = Some(Cfb8::new_decryptor(&key));
+        conn.compressed = true;
+        conn.threshold = 1;
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency,
+            Arc::new(|| 15_050),
+        ).unwrap();
+
+        let payload = vec![0xA5; 512];
+        let mut inner = Vec::new();
+        p::write_varint(&mut inner, 77);
+        inner.extend_from_slice(&payload);
+        let compressed = p::zlib_deflate(&inner).unwrap();
+        let mut content = Vec::new();
+        p::write_varint(&mut content, inner.len() as u32);
+        content.extend_from_slice(&compressed);
+        let mut framed = Vec::new();
+        p::write_varint(&mut framed, content.len() as u32);
+        framed.extend_from_slice(&content);
+        let mut cipher = Cfb8::new_encryptor(&key);
+        cipher.process(&mut framed);
+        for part in framed.chunks(3) {
+            peer.write_all(part).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn)).await.unwrap().unwrap(),
+            Some((77, payload)),
+        );
+        conn.stop_play_reader().await;
+    }
+
+    #[tokio::test]
+    async fn play_reader_accepts_threshold_and_large_decompressed_packets_with_native_cap() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+
+        // Inner packet id (one byte) + payload is exactly the negotiated threshold.
+        let at_threshold = compressed_frame(77, &[0x31; 255]);
+        assert!(at_threshold.len() < MAX_PROTOCOL_FRAME_BYTES);
+        peer.write_all(&at_threshold).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn)).await.unwrap().unwrap(),
+            Some((77, vec![0x31; 255])),
+        );
+
+        // The wire frame stays below the 21-bit outer limit while zlib expands
+        // its inner packet beyond 2 MiB, which Native permits up to 8 MiB.
+        let large_payload = vec![0x5A; 3 * 1024 * 1024];
+        let large_frame = compressed_frame(78, &large_payload);
+        assert!(large_frame.len() < MAX_PROTOCOL_FRAME_BYTES);
+        peer.write_all(&large_frame).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_one(&mut conn)).await.unwrap().unwrap(),
+            Some((78, large_payload)),
+        );
+        conn.stop_play_reader().await;
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 256;
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+        let below_threshold = compressed_frame(79, &[0x22; 254]);
+        peer.write_all(&below_threshold).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn))
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("below compression threshold"));
+        conn.stop_play_reader().await;
+
+        // An announced expanded packet above Native's 8 MiB decoder limit is
+        // rejected before inflate, even if the compressed bytes are tiny.
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.compressed = true;
+        conn.threshold = 0;
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+        let mut content = Vec::new();
+        p::write_varint(&mut content, (MAX_DECOMPRESSED_PACKET_BYTES + 1) as u32);
+        content.extend_from_slice(&p::zlib_deflate(b"small").unwrap());
+        let mut oversized = Vec::new();
+        p::write_varint(&mut oversized, content.len() as u32);
+        oversized.extend_from_slice(&content);
+        peer.write_all(&oversized).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn))
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("8 MiB"));
+        conn.stop_play_reader().await;
+    }
+
+    #[tokio::test]
+    async fn play_reader_deadline_and_mismatch_fail_closed_and_flood_is_bounded() {
+        let (stream, _peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(29_999));
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, clock(now.clone()),
+        ).unwrap();
+        now.store(30_000, std::sync::atomic::Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        let error = read_one(&mut conn).await.unwrap_err();
+        assert!(error.to_string().contains("disconnect.timeout"));
+        conn.stop_play_reader().await;
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+        peer.write_all(&frame(SB_KEEP_ALIVE, &14_999i64.to_be_bytes())).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn))
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("mismatch"));
+        conn.stop_play_reader().await;
+
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+        let packet = frame(44, b"x");
+        let mut flood = Vec::with_capacity(packet.len() * (PLAY_PACKET_QUEUE_CAPACITY + 1));
+        for _ in 0..=PLAY_PACKET_QUEUE_CAPACITY { flood.extend_from_slice(&packet); }
+        peer.write_all(&flood).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn))
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("queue"));
+        conn.stop_play_reader().await;
+    }
+
+    #[tokio::test]
+    async fn play_reader_shutdown_is_joined_and_does_not_leave_a_read_task() {
+        let (stream, _peer) = connected_pair().await;
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let mut conn = GameConnection::new_with_shutdown(stream, 0, receiver);
+        let (keepalive, trace_pending, latency) = keepalive_fixture();
+        conn.start_play_reader_with_clock(
+            keepalive, trace_pending, latency, Arc::new(|| 15_050),
+        ).unwrap();
+        shutdown.send_replace(true);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), read_one(&mut conn))
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("server shutdown"));
+        conn.stop_play_reader().await;
+        assert!(conn.play_reader_task.is_none());
     }
 
     #[tokio::test]

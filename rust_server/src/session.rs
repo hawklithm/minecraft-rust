@@ -59,6 +59,13 @@ impl KeepAliveState {
 
     pub fn latency_ms(&self) -> i32 { self.latency_ms }
 
+    /// True only when an outstanding challenge has reached the Native timeout
+    /// deadline. Unlike `tick`, this never creates or advances a challenge.
+    pub fn pending_timed_out(&self, now_ms: i64) -> bool {
+        self.pending_challenge.is_some()
+            && now_ms.wrapping_sub(self.keep_alive_time_ms) >= Self::INTERVAL_MS
+    }
+
     pub fn tick(&mut self, now_ms: i64, owner_exempt: bool) -> KeepAliveTick {
         if owner_exempt || now_ms.wrapping_sub(self.keep_alive_time_ms) < Self::INTERVAL_MS {
             return KeepAliveTick::Wait;
@@ -432,6 +439,16 @@ mod tests {
         assert_eq!(s.tick(45_039, false), KeepAliveTick::Wait);
         assert_eq!(s.tick(45_040, false), KeepAliveTick::Disconnect,
             "a second interval with an unanswered challenge disconnects");
+    }
+
+    #[test]
+    fn pending_keepalive_deadline_is_read_only_and_does_not_create_a_challenge() {
+        let mut state = KeepAliveState::new(0, 0);
+        assert!(!state.pending_timed_out(15_000));
+        assert_eq!(state.tick(15_000, false), KeepAliveTick::Send(15_000));
+        assert!(!state.pending_timed_out(29_999));
+        assert!(state.pending_timed_out(30_000));
+        assert_eq!(state.tick(30_000, false), KeepAliveTick::Disconnect);
     }
 
     #[test]
