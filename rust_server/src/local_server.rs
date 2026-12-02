@@ -1,4 +1,5 @@
 use crate::{food::Difficulty, server::ServerState, vitals::GameMode};
+use futures_util::FutureExt;
 use rand::Rng;
 use std::{
     collections::BTreeMap,
@@ -7,9 +8,26 @@ use std::{
     fs::{File, OpenOptions},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+static RETAINED_LOCAL_SERVER_STATES: OnceLock<Mutex<Vec<Arc<ServerState>>>> = OnceLock::new();
+
+fn retain_local_server_state(state: &Arc<ServerState>) {
+    let retained = RETAINED_LOCAL_SERVER_STATES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut retained = retained.lock().unwrap_or_else(|error| error.into_inner());
+    if !retained.iter().any(|existing| Arc::ptr_eq(existing, state)) {
+        retained.push(state.clone());
+    }
+}
+
+fn release_local_server_state(state: &Arc<ServerState>) {
+    if let Some(retained) = RETAINED_LOCAL_SERVER_STATES.get() {
+        retained.lock().unwrap_or_else(|error| error.into_inner())
+            .retain(|existing| !Arc::ptr_eq(existing, state));
+    }
+}
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -99,6 +117,8 @@ pub struct LocalServerHandle {
     retry_available: bool,
     #[cfg(test)]
     test_save_failures: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_runner_panic: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     test_state: Option<Arc<ServerState>>,
 }
@@ -244,11 +264,21 @@ impl LocalServerHandle {
         #[cfg(test)]
         let task_save_failures = test_save_failures.clone();
         #[cfg(test)]
+        let test_runner_panic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let task_runner_panic = test_runner_panic.clone();
+        #[cfg(test)]
         let test_state = Some(state.clone());
         #[cfg(not(test))]
         let task_save_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(not(test))]
+        let task_runner_panic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Keep the world lock independently of both the handle and runner task.
+        // Only a completed save or an explicitly confirmed force-stop releases it.
+        retain_local_server_state(&state);
         let task = tokio::spawn(run_local_server(
             listener, state, shutdown, command_receiver, event_sender, task_save_failures,
+            task_runner_panic,
         ));
         Ok(Self {
             address,
@@ -259,6 +289,8 @@ impl LocalServerHandle {
             retry_available: false,
             #[cfg(test)]
             test_save_failures,
+            #[cfg(test)]
+            test_runner_panic,
             #[cfg(test)]
             test_state,
         })
@@ -351,7 +383,9 @@ impl LocalServerHandle {
                     { self.test_state.take(); }
                     let result = match joined {
                         Ok(result) => result,
-                        Err(error) => Err(LocalServerError::Task(error.to_string())),
+                        Err(error) => Err(LocalServerError::Task(format!(
+                            "runner stranded: task exited unexpectedly ({error}); connection join/save status is unknown and world lock is retained",
+                        ))),
                     };
                     if matches!(&result, Err(LocalServerError::ForcedWithoutSaving)) {
                         return LocalServerEvent::StoppedWithoutSaving;
@@ -365,6 +399,11 @@ impl LocalServerHandle {
     #[cfg(test)]
     fn inject_save_failures(&self, count: usize) {
         self.test_save_failures.store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_runner_panic(&self, phase: usize) {
+        self.test_runner_panic.store(phase, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -760,6 +799,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_player_stop_command_runs_runner_drain_and_cold_saves_world() {
+        let world_dir = temp_world("player_stop_command");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let state = server.test_state.as_ref().expect("test runner state").clone();
+        let pos = (8, 300, 8);
+        let uuid = [0xF2; 16];
+        let runtime_key = 0xD2_6D;
+        let profile = crate::server::GameProfile { uuid, name: "DrainRecovery".into() };
+        let mut lease = state.new_player_session(uuid, runtime_key);
+        let prepared = state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .prepare_player_session_state(uuid, &profile.name).unwrap();
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token = lease.token;
+        let player_name = profile.name.clone();
+        state.activate_player_session(
+            &lease,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(runtime_key, token, &player_name, uuid, prepared),
+        ).unwrap();
+        let diamond = crate::block_interaction::item_id_of("diamond").unwrap() as u32;
+        let oak_log = crate::block_interaction::item_id_of("oak_log").unwrap() as u32;
+        let stick = crate::block_interaction::item_id_of("stick").unwrap() as u32;
+        {
+            let mut worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            let world = worlds.legacy_overworld_mut();
+            assert!(world.set_block(pos, crate::worldgen::STONE));
+            world.set_player_pos(runtime_key, (8.5, 70.0, 8.5));
+            let inventory = world.inventories.get_mut(&runtime_key).expect("committed inventory");
+            for slot in 0..crate::inventory::SLOT_COUNT {
+                inventory.set_slot(slot, crate::inventory::Stack::of(diamond, 64));
+            }
+            let crafting = world.crafting.entry(runtime_key).or_default();
+            crafting.set_slot(crate::crafting::GRID_MENU_FIRST, crate::inventory::Stack::of(oak_log, 2));
+            crafting.carried = crate::inventory::Stack::of(stick, 3);
+        }
+        // Simulate a connection task that panicked after activation: its lease
+        // drops without the normal finish_player_session cleanup.
+        drop(lease);
+        server.inject_save_failures(1);
+
+        assert_eq!(crate::connection::run_command(&state, "stop"),
+            "Stopping the server after draining connected players");
+        let event = tokio::time::timeout(Duration::from_secs(10), server.next_event())
+            .await.expect("player stop command did not drive the local runner to recover");
+        assert!(matches!(event, LocalServerEvent::ShutdownAttemptFailed { attempt: 1, .. }),
+            "the injected first save failure must leave recovery retryable, got {event:?}");
+        assert!(state.is_draining());
+        assert_eq!(state.player_count(), 0,
+            "the token-owned active session is detached only after its UUID snapshot is captured");
+        {
+            let worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(worlds.legacy_overworld().dropped_items.values()
+                .map(|item| item.stack.count).sum::<u32>(), 5,
+                "the full inventory routes the two grid items and cursor to persisted drops once");
+        }
+        let event = tokio::time::timeout(Duration::from_secs(10), server.shutdown_attempt())
+            .await.expect("retrying a recovered session save did not stop the runner");
+        assert!(matches!(event, LocalServerEvent::Stopped(Ok(()))),
+            "player stop must complete through the runner-owned recovery and retry path, got {event:?}");
+        assert!(matches!(state.pre_login_admission([0xF1; 16]),
+            Err(crate::session::AdmissionFailure::ServerStopping)));
+
+        let mut storage = WorldStorage::try_open_with_seed(&world_dir, 8675309).unwrap();
+        storage.component_context = std::sync::Arc::new(crate::inventory::native_component_context());
+        let cold = storage.load_chunk_checked(0, 0).unwrap().expect("saved spawn chunk");
+        assert_eq!(cold.block_at(pos.0 as usize, pos.1, pos.2 as usize), crate::worldgen::STONE);
+        let player = storage.load_player_uuid_checked(&uuid).unwrap().expect("recovered UUID playerdata");
+        assert_eq!(player.pos, Some((8.5, 70.0, 8.5)));
+        assert_eq!(player.inventory.slot(0), crate::inventory::Stack::of(diamond, 64));
+        let dropped = WorldStorage::load_dropped_items_checked(&world_dir, storage.component_context.as_ref())
+            .unwrap();
+        assert_eq!(dropped.iter().map(|item| item.stack.count).sum::<u32>(), 5,
+            "cold reopen retains the full-inventory crafting grid and cursor overflow");
+        drop(storage);
+        drop(state);
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn inner_runner_panic_joins_then_saves_and_releases_world_lock() {
+        let world_dir = temp_world("inner_runner_panic");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let state = server.test_state.as_ref().expect("test runner state").clone();
+        let pos = (9, 300, 9);
+        state.world.lock().unwrap().legacy_overworld_mut()
+            .set_block(pos, crate::worldgen::STONE);
+        server.inject_runner_panic(1);
+        server.request_shutdown().unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(10), server.next_event())
+            .await.expect("caught runner-loop panic did not finish its bounded shutdown");
+        match event {
+            LocalServerEvent::Stopped(Err(LocalServerError::Task(error))) => {
+                assert!(error.contains("shutdown save completed successfully"));
+                assert!(error.contains("runner event loop panicked"));
+            }
+            other => panic!("runner panic must be reported after a confirmed save, got {other:?}"),
+        }
+        assert!(state.is_draining());
+        let mut storage = WorldStorage::try_open_with_seed(&world_dir, 8675309).unwrap();
+        let cold = storage.load_chunk_checked(0, 0).unwrap().expect("saved spawn chunk");
+        assert_eq!(cold.block_at(pos.0 as usize, pos.1, pos.2 as usize), crate::worldgen::STONE);
+        drop(storage);
+        drop(state);
+
+        // The registry owner is released only after save confirmation.
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut reopened).await;
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn outer_runner_panic_stays_stranded_and_retains_lock_after_handle_drop() {
+        let world_dir = temp_world("outer_runner_panic_stranded");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let state = server.test_state.as_ref().expect("test runner state").clone();
+        let retained_state = state.clone();
+        let uuid = [0xF5; 16];
+        let runtime_key = 0xF5_6D;
+        let profile = crate::server::GameProfile { uuid, name: "StrandedRunner".into() };
+        let mut lease = state.new_player_session(uuid, runtime_key);
+        let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token = lease.token;
+        let name = profile.name.clone();
+        state.activate_player_session(
+            &lease,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(runtime_key, token, &name, uuid, prepared),
+        ).unwrap();
+        drop(lease);
+
+        server.inject_runner_panic(2);
+        let event = tokio::time::timeout(Duration::from_secs(10), server.shutdown_attempt())
+            .await.expect("stranded supervisor did not report its terminal failure");
+        match event {
+            LocalServerEvent::Stopped(Err(LocalServerError::Task(error))) => {
+                assert!(error.contains("runner stranded"), "must not report ordinary save success: {error}");
+                assert!(error.contains("world lock retained"));
+            }
+            other => panic!("outer supervisor panic must fail closed as stranded, got {other:?}"),
+        }
+        assert_eq!(state.player_count(), 1, "no after-join recovery may run before connection joins are confirmed");
+        assert!(server.force_stop().is_err(), "ordinary force-stop is unavailable for a stranded runner");
+        drop(server);
+        drop(state);
+        assert!(matches!(
+            LocalServerHandle::start(config(world_dir.clone())).await,
+            Err(LocalServerError::WorldAlreadyRunning(_)),
+        ), "the independent owner retains the lock after the handle disappears");
+
+        // Test-only release avoids leaking this intentionally stranded owner to
+        // unrelated tests; production has no automatic stranded-state release.
+        release_local_server_state(&retained_state);
+        drop(retained_state);
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_force_stop_releases_owner_only_after_confirmed_abandonment() {
+        let world_dir = temp_world("force_stop_owner_release");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        server.inject_save_failures(1);
+        assert!(matches!(server.shutdown_attempt().await,
+            LocalServerEvent::ShutdownAttemptFailed { attempt: 1, .. }));
+        server.force_stop().unwrap();
+        assert!(matches!(server.next_event().await, LocalServerEvent::StoppedWithoutSaving));
+
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut reopened).await;
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
     async fn failed_shutdown_save_retains_lock_and_dirty_world_for_retry() {
         let world_dir = temp_world("retryable_shutdown");
         let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
@@ -778,6 +993,11 @@ mod tests {
             }
             event => panic!("expected nonterminal save failure, got {event:?}"),
         }
+        let state = server.test_state.as_ref().expect("test runner state");
+        assert!(state.is_draining(), "a parked failed-save runner remains quiesced");
+        assert!(matches!(state.pre_login_admission([0xE1; 16]),
+            Err(crate::session::AdmissionFailure::ServerStopping)),
+            "local shutdown must reject login attempts throughout save retry");
         assert!(matches!(
             LocalServerHandle::start(config(world_dir.clone())).await,
             Err(LocalServerError::WorldAlreadyRunning(_)),
@@ -886,9 +1106,29 @@ async fn run_local_server(
     listener: TcpListener,
     state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
+    commands: mpsc::UnboundedReceiver<LocalServerCommand>,
+    events: mpsc::UnboundedSender<LocalServerEvent>,
+    save_failures: Arc<std::sync::atomic::AtomicUsize>,
+    panic_injection: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(), LocalServerError> {
+    match std::panic::AssertUnwindSafe(run_local_server_supervisor(
+        listener, state, shutdown, commands, events, save_failures, panic_injection,
+    )).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(LocalServerError::Task(
+            "runner stranded: supervisor panicked before connection join/save confirmation; world lock retained".into(),
+        )),
+    }
+}
+
+async fn run_local_server_supervisor(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    shutdown: watch::Sender<bool>,
     mut commands: mpsc::UnboundedReceiver<LocalServerCommand>,
     events: mpsc::UnboundedSender<LocalServerEvent>,
     save_failures: Arc<std::sync::atomic::AtomicUsize>,
+    panic_injection: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<(), LocalServerError> {
     let mut connections = JoinSet::new();
     let mut task_errors = Vec::new();
@@ -898,11 +1138,122 @@ async fn run_local_server(
     );
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let loop_result = std::panic::AssertUnwindSafe(run_local_accept_tick_loop(
+        &listener, &state, &shutdown, &mut commands, &mut connections, &mut task_errors,
+        &mut ticks, &panic_injection,
+    )).catch_unwind().await;
+    if loop_result.is_err() {
+        task_errors.push("runner event loop panicked; shutdown recovery will continue".into());
+    }
+
+    // Test-only outer-supervisor panic models the boundary where JoinSet
+    // ownership is no longer known. The outer catch returns stranded without
+    // joining connections or invoking after-join recovery.
+    if panic_injection.compare_exchange(2, 0, std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst).is_ok() {
+        panic!("injected outer local-server supervisor panic");
+    }
+
+    state.begin_draining();
+    state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown.send_replace(true);
+    drop(listener);
+
+    let graceful_joined = tokio::time::timeout(
+        Duration::from_secs(10), join_local_connections(&mut connections, &mut task_errors),
+    ).await.is_ok();
+    if !graceful_joined {
+        connections.abort_all();
+        let aborted_joined = tokio::time::timeout(
+            Duration::from_secs(2), join_local_connections(&mut connections, &mut task_errors),
+        ).await.is_ok();
+        if !aborted_joined {
+            // No player recovery or save is safe until every connection task
+            // is confirmed joined. The independent registry keeps the lock.
+            return Err(LocalServerError::Task(
+                "runner stranded: connection tasks did not join after shutdown/abort; world lock retained".into(),
+            ));
+        }
+    }
+
+    let mut attempt = 1u64;
+    loop {
+        let save_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let recovery_result = state.recover_draining_player_sessions_after_join();
+            let injected_failure = save_failures.fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| (remaining > 0).then(|| remaining - 1),
+            ).is_ok();
+            match recovery_result {
+                Err(error) => Err(format!("draining player recovery failed: {error}")),
+                Ok(()) if injected_failure => Err("injected transient save I/O failure".to_string()),
+                Ok(()) => state.world.lock().unwrap_or_else(|error| error.into_inner())
+                    .save_world(),
+            }
+        })).unwrap_or_else(|_| Err(
+            "panic during recovery/final-save attempt; state and world lock retained for retry".into(),
+        ));
+        match save_result {
+            Ok(()) => {
+                release_local_server_state(&state);
+                break;
+            }
+            Err(error) => {
+                let _ = events.send(LocalServerEvent::ShutdownAttemptFailed { attempt, error });
+                loop {
+                    match commands.recv().await {
+                        Some(LocalServerCommand::RetrySave) => {
+                            attempt = attempt.saturating_add(1);
+                            break;
+                        }
+                        Some(LocalServerCommand::ForceStop) => {
+                            release_local_server_state(&state);
+                            return Err(LocalServerError::ForcedWithoutSaving);
+                        }
+                        Some(LocalServerCommand::BeginShutdown) => {}
+                        None => {
+                            eprintln!("local server shutdown save failed after its handle was dropped; retaining world lock and retrying in one second");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            attempt = attempt.saturating_add(1);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+    }
+    if !task_errors.is_empty() {
+        // Save was confirmed, so the lock may be released even though the
+        // runner reports the recovered event-loop/connection fault.
+        return Err(LocalServerError::Task(format!(
+            "shutdown save completed successfully; connection/accept errors: {}",
+            task_errors.join("; "),
+        )));
+    }
+    Ok(())
+}
+
+async fn run_local_accept_tick_loop(
+    listener: &TcpListener,
+    state: &Arc<ServerState>,
+    shutdown: &watch::Sender<bool>,
+    commands: &mut mpsc::UnboundedReceiver<LocalServerCommand>,
+    connections: &mut JoinSet<Result<(), String>>,
+    task_errors: &mut Vec<String>,
+    ticks: &mut tokio::time::Interval,
+    panic_injection: &std::sync::atomic::AtomicUsize,
+) {
     loop {
         tokio::select! {
             command = commands.recv() => {
+                if panic_injection.compare_exchange(1, 0, std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst).is_ok() {
+                    panic!("injected local-server event-loop panic");
+                }
                 match command {
                     Some(LocalServerCommand::BeginShutdown) | None => {
+                        state.begin_draining();
                         shutdown.send_replace(true);
                         break;
                     }
@@ -927,81 +1278,44 @@ async fn run_local_server(
                 }
                 Err(error) => {
                     task_errors.push(format!("accept: {error}"));
-                    // Repeated accept failures otherwise spin at full CPU.
-                    // Stop admission, drain owned connections and report it
-                    // after the final save attempt.
+                    state.begin_draining();
                     break;
                 }
             },
             joined = connections.join_next(), if !connections.is_empty() => {
                 if let Some(result) = joined {
-                    match result {
-                        Ok(Ok(())) => {},
-                        Ok(Err(error)) => task_errors.push(error),
-                        Err(error) => task_errors.push(format!("connection task: {error}")),
-                    }
+                    record_local_connection_result(result, task_errors);
                 }
             }
             _ = ticks.tick() => {
+                if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                    state.begin_draining();
+                    shutdown.send_replace(true);
+                    break;
+                }
                 let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
                 world.tick_world_at(Instant::now());
             }
         }
     }
+}
 
-    state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-    shutdown.send_replace(true);
-    drop(listener);
+async fn join_local_connections(
+    connections: &mut JoinSet<Result<(), String>>,
+    task_errors: &mut Vec<String>,
+) {
     while let Some(result) = connections.join_next().await {
-        match result {
-            Ok(Ok(())) => {},
-            Ok(Err(error)) => task_errors.push(error),
-            Err(error) => task_errors.push(format!("connection task: {error}")),
-        }
+        record_local_connection_result(result, task_errors);
     }
-    let mut attempt = 1u64;
-    loop {
-        let injected_failure = save_failures.fetch_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |remaining| (remaining > 0).then(|| remaining - 1),
-        ).is_ok();
-        let save_result = if injected_failure {
-            Err("injected transient save I/O failure".to_string())
-        } else {
-            state.world.lock().unwrap_or_else(|error| error.into_inner())
-                .save_world()
-        };
-        match save_result {
-            Ok(()) => break,
-            Err(error) => {
-                let _ = events.send(LocalServerEvent::ShutdownAttemptFailed { attempt, error });
-                loop {
-                    match commands.recv().await {
-                        Some(LocalServerCommand::RetrySave) => {
-                            attempt = attempt.saturating_add(1);
-                            break;
-                        }
-                        Some(LocalServerCommand::ForceStop) => {
-                            return Err(LocalServerError::ForcedWithoutSaving);
-                        }
-                        Some(LocalServerCommand::BeginShutdown) => {}
-                        None => {
-                            eprintln!("local server shutdown save failed after its handle was dropped; retaining world lock and retrying in one second");
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            attempt = attempt.saturating_add(1);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+}
+
+fn record_local_connection_result(
+    result: Result<Result<(), String>, tokio::task::JoinError>,
+    task_errors: &mut Vec<String>,
+) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => task_errors.push(error),
+        Err(error) => task_errors.push(format!("connection task: {error}")),
     }
-    if !task_errors.is_empty() {
-        return Err(LocalServerError::Task(format!(
-            "shutdown save completed successfully; connection/accept errors: {}",
-            task_errors.join("; "),
-        )));
-    }
-    Ok(())
 }

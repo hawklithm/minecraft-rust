@@ -115,6 +115,8 @@ fn print_help() {
 }
 
 pub async fn run_dedicated() {
+    use tokio::io::AsyncBufReadExt;
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_cli(&args);
     if cli.help {
@@ -242,7 +244,12 @@ pub async fn run_dedicated() {
         "Done ({:.3}s)! For help, type \"help\"",
         elapsed.as_secs_f64()
     );
-    tokio::spawn(run_game_listener(listener, state.clone()));
+    let (game_shutdown_tx, game_shutdown_rx) = tokio::sync::watch::channel(false);
+    let game_listener = tokio::spawn(run_game_listener(
+        listener,
+        state.clone(),
+        game_shutdown_rx,
+    ));
     if state.properties.get("enable-rcon").map(|v| v == "true").unwrap_or(false) {
         // R07.0: vanilla 26.3 runs RCON on a dedicated OS thread — both
         // `RconThread` (listener) and `RconClient` (per connection) extend
@@ -272,8 +279,26 @@ pub async fn run_dedicated() {
     if state.properties.get("management-server-enabled").map(|v| v == "true").unwrap_or(false) {
         tokio::spawn(management::serve_management(state.clone()));
     }
-    // --- console loop @ 20 TPS (SharedConstants.TICKS_PER_SECOND) ---
-    run_console_loop(state).await;
+    // Keep the same stdin reader across the running and save-recovery phases;
+    // dropping `Lines<Stdin>` after stop can discard already-buffered retries.
+    let stdin = tokio::io::stdin();
+    let mut console = tokio::io::BufReader::new(stdin).lines();
+    run_console_loop(state.clone(), &mut console).await;
+
+    // A console, RCON, or management stop command closes admission atomically.
+    // Repeat it here for compatibility with callers that only set the legacy
+    // stop flag, then interrupt and join every accepted game connection.
+    state.begin_draining();
+    state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    game_shutdown_tx.send_replace(true);
+    await_game_listener_drain(state.clone(), game_listener.await).await;
+
+    if let Err(error) = run_final_save_loop(&state, &mut console).await {
+        eprintln!("Dedicated server stopped without a confirmed final save: {error}");
+        return;
+    }
+    println!("Stopping the server...");
+    println!("Server stopped.");
 }
 
 fn acquire_dedicated_world_lock(
@@ -296,28 +321,84 @@ fn generate_secret() -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-async fn run_game_listener(listener: tokio::net::TcpListener, state: Arc<ServerState>) {
+async fn run_game_listener(
+    listener: tokio::net::TcpListener,
+    state: Arc<ServerState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut connections = tokio::task::JoinSet::new();
+    let mut errors = Vec::new();
     loop {
-        match listener.accept().await {
-            Ok((stream, addr)) => {
-                let _ = stream.set_nodelay(true); // TCP_NODELAY (ServerConnectionListener L75)
-                let rl = state
-                    .properties
-                    .get("rate-limit")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let conn = connection::GameConnection::new(stream, rl);
-                let st = state.clone();
-                tokio::spawn(async move {
-                    connection::handle_connection(conn, st).await;
-                });
-                let _ = addr;
+        if *shutdown.borrow_and_update() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() { break; }
             }
-            Err(e) => {
-                eprintln!("accept: {}", e);
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => {
+                    let _ = stream.set_nodelay(true); // TCP_NODELAY (ServerConnectionListener L75)
+                    let rate_limit = state.properties.get("rate-limit")
+                        .and_then(|value| value.parse().ok()).unwrap_or(0);
+                    let connection_shutdown = shutdown.clone();
+                    let handler_shutdown = connection_shutdown.clone();
+                    let connection = connection::GameConnection::new_with_shutdown(
+                        stream, rate_limit, connection_shutdown,
+                    );
+                    let connection_state = state.clone();
+                    connections.spawn(async move {
+                        connection::handle_connection_with_shutdown(
+                            connection, connection_state, handler_shutdown,
+                        ).await
+                    });
+                }
+                Err(error) => errors.push(format!("accept: {error}")),
+            },
+            joined = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = joined {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => errors.push(error),
+                        Err(error) => errors.push(format!("connection task: {error}")),
+                    }
+                }
             }
         }
     }
+    while let Some(result) = connections.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(error),
+            Err(error) => errors.push(format!("connection task: {error}")),
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+/// Do not recover player sessions or save after the listener failed to prove a
+/// complete drain. A panicked listener may have dropped its JoinSet and aborted
+/// connection cleanup, so retain `state` (and its world lock) fail-closed.
+async fn await_game_listener_drain(
+    state: Arc<ServerState>,
+    listener_result: Result<Result<(), String>, tokio::task::JoinError>,
+) {
+    match listener_result {
+        Ok(Ok(())) => return,
+        // `run_game_listener` returns only after its JoinSet is empty. Its
+        // aggregated connection/accept errors still have a completed join
+        // barrier, so session recovery may reconcile any remaining state.
+        Ok(Err(error)) => {
+            eprintln!("Game connection drain completed with reported errors; attempting checked player recovery before final save: {error}");
+            return;
+        }
+        Err(error) => {
+            eprintln!("Dedicated shutdown is fail-closed; player recovery and final save were not attempted, and the server retains its world lock because the listener task ended before proving its JoinSet was drained: {error}");
+        }
+    }
+    let _state = state;
+    std::future::pending::<()>().await;
 }
 
 /// Resolve the configured `server-ip`; an empty value retains Java's
@@ -500,10 +581,14 @@ mod bind_address_tests {
     }
 }
 
-async fn run_console_loop(state: Arc<ServerState>) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+async fn run_console_loop<R>(
+    state: Arc<ServerState>,
+    console: &mut tokio::io::Lines<R>,
+)
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
     let tick = std::time::Duration::from_millis(50); // MILLIS_PER_TICK
-    let mut console = BufReader::new(tokio::io::stdin()).lines();
     let mut console_eof = false;
     loop {
         if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -515,7 +600,7 @@ async fn run_console_loop(state: Arc<ServerState>) {
             continue;
         }
         tokio::select! {
-            line = console.next_line() => match line {
+            line = console.next_line(), if !console_eof => match line {
                 Ok(Some(l)) if !l.trim().is_empty() => {
                     let cmd = l.trim().to_string();
                     let out = connection::run_command(&state, &cmd);
@@ -529,21 +614,220 @@ async fn run_console_loop(state: Arc<ServerState>) {
                 _ => { console_eof = true; } // EOF / error: stop reading console
             },
             _ = tokio::time::sleep(tick) => {
+                if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 // drain queued commands (from RCON/management injection)
-                if let Ok(mut q) = state.console_commands.lock() {
-                    while let Some(cmd) = q.pop_front() {
-                        println!("[RCON] {}", cmd);
-                        let out = connection::run_command(&state, &cmd);
-                        if !out.is_empty() {
-                            println!("{}", out);
-                        }
+                let queued = {
+                    let mut queue = state.console_commands.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.drain(..).collect::<Vec<_>>()
+                };
+                for command in queued {
+                    if command == connection::DEDICATED_FINAL_SAVE_RETRY {
+                        state.console_commands.lock().unwrap_or_else(|error| error.into_inner())
+                            .push_front(command);
+                        break;
+                    }
+                    println!("[RCON] {command}");
+                    let response = connection::run_command(&state, &command);
+                    if !response.is_empty() { println!("{response}"); }
+                    if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
                     }
                 }
             }
         }
     }
-    println!("Stopping the server...");
-    println!("Server stopped.");
+}
+
+async fn run_final_save_loop<R>(
+    state: &Arc<ServerState>,
+    console: &mut tokio::io::Lines<R>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut console_eof = false;
+    let mut attempt = 1u64;
+    loop {
+        match final_save_attempt(state) {
+            Ok(()) => return Ok(()),
+            Err(FinalSaveAttemptError::PlayerRecovery(error)) => {
+                eprintln!("Final player recovery attempt {attempt} failed; no world save was attempted, and the server remains draining and owns the world lock: {error}");
+                eprintln!("Repair the session state and issue `stop` again to retry recovery and the final save.");
+                wait_for_final_save_retry(state, console, &mut console_eof).await;
+                attempt = attempt.saturating_add(1);
+            }
+            Err(FinalSaveAttemptError::WorldSave(error)) => {
+                eprintln!("Final world save attempt {attempt} failed; the server remains draining and owns the world lock: {error}");
+                eprintln!("Repair the storage problem and issue `stop` again to retry the final save.");
+                wait_for_final_save_retry(state, console, &mut console_eof).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FinalSaveAttemptError {
+    PlayerRecovery(String),
+    WorldSave(String),
+}
+
+/// Recover token-owned sessions only after the listener has joined every
+/// connection task; never save a world snapshot that omits an unrecovered
+/// online player or menu-owned item.
+fn final_save_attempt(state: &Arc<ServerState>) -> Result<(), FinalSaveAttemptError> {
+    state.recover_draining_player_sessions_after_join()
+        .map_err(FinalSaveAttemptError::PlayerRecovery)?;
+    state.world.lock().unwrap_or_else(|error| error.into_inner())
+        .save_world()
+        .map_err(FinalSaveAttemptError::WorldSave)
+}
+
+async fn wait_for_final_save_retry<R>(
+    state: &Arc<ServerState>,
+    console: &mut tokio::io::Lines<R>,
+    console_eof: &mut bool,
+)
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    loop {
+        let mut retry_requested = false;
+        {
+            let mut commands = state.console_commands.lock().unwrap_or_else(|error| error.into_inner());
+            while let Some(command) = commands.pop_front() {
+                if command == connection::DEDICATED_FINAL_SAVE_RETRY {
+                    retry_requested = true;
+                } else {
+                    eprintln!("Rejected queued command during dedicated save recovery: {command}");
+                }
+            }
+        }
+        if retry_requested {
+            return;
+        }
+        if *console_eof {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        tokio::select! {
+            line = console.next_line() => match line {
+                Ok(Some(line)) if !line.trim().is_empty() => {
+                    let response = connection::run_command(state, line.trim());
+                    if !response.is_empty() { println!("{response}"); }
+                }
+                _ => *console_eof = true,
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod final_save_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn player_recovery_error_prevents_world_save_and_retry_recovers_before_saving() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_dedicated_recovery_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let world_dir = root.join("world");
+        let state = ServerState::try_new_with_properties_path_at_world(
+            BTreeMap::from([
+                ("level-seed".to_string(), "42".to_string()),
+                ("white-list".to_string(), "false".to_string()),
+            ]),
+            root.join("server.properties"),
+            world_dir.clone(),
+        ).expect("construct an isolated dedicated world");
+        state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .save_world().expect("write a baseline world before injecting inconsistency");
+        let level_path = world_dir.join("level.dat");
+        let level_before = std::fs::read(&level_path).expect("baseline level.dat");
+
+        state.begin_draining();
+        state.players_mutex.lock().unwrap_or_else(|error| error.into_inner()).push(
+            crate::server::GameProfile { uuid: [0xA7; 16], name: "OrphanProbe".into() },
+        );
+        let recovery_error = final_save_attempt(&state)
+            .expect_err("unowned online profile must fail closed before world save");
+        assert!(matches!(recovery_error, FinalSaveAttemptError::PlayerRecovery(_)),
+            "recovery failure must be distinguished from storage failure: {recovery_error:?}");
+        assert_eq!(std::fs::read(&level_path).unwrap(), level_before,
+            "world save must not run after player recovery fails");
+        assert!(acquire_dedicated_world_lock(&world_dir).unwrap_err().contains("already open"),
+            "recovery failure keeps the dedicated world lock owned");
+
+        state.players_mutex.lock().unwrap_or_else(|error| error.into_inner()).clear();
+        final_save_attempt(&state).expect("retry after correcting the inconsistent test profile");
+
+        drop(state);
+        let name = world_dir.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(root.join(format!(".{name}.rust-local-server.lock")));
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_task_join_error_keeps_lock_and_never_reaches_final_save() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_dedicated_listener_join_error_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let world_dir = root.join("world");
+        let state = ServerState::try_new_with_properties_path_at_world(
+            BTreeMap::from([("level-seed".to_string(), "42".to_string())]),
+            root.join("server.properties"),
+            world_dir.clone(),
+        ).expect("construct isolated dedicated world");
+        state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .save_world().expect("write baseline world");
+        state.begin_draining();
+        let level_path = world_dir.join("level.dat");
+        let sentinel = b"do not overwrite after an unverified listener join".to_vec();
+        std::fs::write(&level_path, &sentinel).unwrap();
+
+        let join_error = tokio::spawn(async { panic!("injected listener task panic") })
+            .await.expect_err("injected task must yield JoinError");
+        assert!(join_error.is_panic());
+        let parked = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            await_game_listener_drain(state.clone(), Err(join_error)),
+        ).await;
+        assert!(parked.is_err(), "unverified listener task must remain fail-closed");
+        assert_eq!(std::fs::read(&level_path).unwrap(), sentinel,
+            "neither recovery nor final save may rewrite the world after listener JoinError");
+        assert!(acquire_dedicated_world_lock(&world_dir).unwrap_err().contains("already open"),
+            "the parked shutdown retains the world lock");
+
+        // An ordinary listener result is returned only after run_game_listener
+        // drains its JoinSet. Even when it reports a completed child error, the
+        // checked recovery/final-save path remains available.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_game_listener_drain(state.clone(), Ok(Err("joined connection error".into()))),
+        ).await.expect("a completed listener Err must not park");
+        final_save_attempt(&state).expect("completed JoinSet allows checked recovery and save");
+        assert_ne!(std::fs::read(&level_path).unwrap(), sentinel,
+            "the explicitly completed listener path reaches final save");
+
+        drop(state);
+        let name = world_dir.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(root.join(format!(".{name}.rust-local-server.lock")));
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
 }
 
 /// `rust_server --bundler <server.jar>` — replicates net.minecraft.bundler.Main.

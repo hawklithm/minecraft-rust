@@ -319,6 +319,10 @@ async fn pre_login_admission(
             send_login_admission_disconnect(conn, "multiplayer.disconnect.server_full").await?;
             return Ok(false);
         }
+        Err(crate::session::AdmissionFailure::ServerStopping) => {
+            send_login_admission_disconnect(conn, "multiplayer.disconnect.server_shutdown").await?;
+            return Ok(false);
+        }
         Err(_) => {
             send_login_admission_disconnect(conn, "multiplayer.disconnect.duplicate_login").await?;
             return Ok(false);
@@ -2241,6 +2245,8 @@ async fn configuration_stage(
                         let packet = match error {
                             crate::session::AdmissionFailure::ServerFull =>
                                 crate::game_packets_extra::encode_translatable_disconnect("multiplayer.disconnect.server_full"),
+                            crate::session::AdmissionFailure::ServerStopping =>
+                                crate::game_packets_extra::encode_translatable_disconnect("multiplayer.disconnect.server_shutdown"),
                             crate::session::AdmissionFailure::DuplicateUuid
                             | crate::session::AdmissionFailure::RuntimeKeyOccupied
                             | crate::session::AdmissionFailure::StaleSession =>
@@ -4372,10 +4378,6 @@ async fn configuration_stage(
                         CommandSource::Player { uuid: player_uuid, name: player_name },
                         &command,
                     );
-                    {
-                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        w.session_counters.chat_commands_executed += 1;
-                    }
                     if let Some(reply) = reply {
                         let answer = crate::client_info::encode_system_chat(&reply, false);
                         let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &answer).await;
@@ -7298,30 +7300,77 @@ fn dispatch_command(
     source: CommandSource<'_>,
     command: &str,
 ) -> Option<String> {
-    match source {
-        CommandSource::Trusted => Some(run_command_unchecked(state, command)),
+    let player = match source {
+        CommandSource::Trusted => None,
         CommandSource::Player { uuid, name } => {
             if !player_command_allowed(state.player_operator_level(&uuid), command) {
                 return Some("You do not have permission to use this command".to_owned());
             }
-            if command.split_whitespace().next() == Some("say") {
-                let message = command.trim_start().strip_prefix("say").unwrap().trim();
-                if message.is_empty() {
-                    return Some("Usage: say <message>".to_owned());
-                }
-                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                queue_chat_packet(
-                    &mut world,
-                    CB_DISGUISED_CHAT,
-                    crate::chat_input::encode_announcement(message, name),
-                    true,
-                );
-                None
-            } else {
-                Some(run_command_unchecked(state, command))
-            }
+            Some((uuid, name))
         }
+    };
+
+    // Stop is the drain's linearization point and must not hold a shared
+    // command guard while waiting for the exclusive gate in begin_draining.
+    if is_stop_command(command) {
+        if player.is_some() {
+            // Count the player request under the shared guard, then release it
+            // before begin_draining obtains the exclusive command gate.
+            let _command_guard = match state.try_command_guard() {
+                Ok(guard) => guard,
+                Err(crate::session::AdmissionFailure::ServerStopping) => {
+                    return Some("Server is stopping; commands are unavailable until the final save succeeds".into());
+                }
+                Err(_) => return Some("Command admission failed".into()),
+            };
+            state.world.lock().unwrap_or_else(|error| error.into_inner())
+                .session_counters.chat_commands_executed += 1;
+        }
+        if state.is_draining() {
+            return Some("Server is stopping; commands are unavailable until the final save succeeds".into());
+        }
+        state.begin_draining();
+        state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+        return Some("Stopping the server after draining connected players".into());
     }
+
+    // Hold this for the complete command, including world waits/mutations.
+    // This makes begin_draining wait for every command that passed admission.
+    let _command_guard = match state.try_command_guard() {
+        Ok(guard) => guard,
+        Err(crate::session::AdmissionFailure::ServerStopping) => {
+            return Some("Server is stopping; commands are unavailable until the final save succeeds".into());
+        }
+        Err(_) => return Some("Command admission failed".into()),
+    };
+
+    if player.is_some() {
+        state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .session_counters.chat_commands_executed += 1;
+    }
+
+    match player {
+        None => Some(run_command_unchecked(state, command)),
+        Some((_uuid, name)) if command.split_whitespace().next() == Some("say") => {
+            let message = command.trim_start().strip_prefix("say").unwrap().trim();
+            if message.is_empty() {
+                return Some("Usage: say <message>".to_owned());
+            }
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            queue_chat_packet(
+                &mut world,
+                CB_DISGUISED_CHAT,
+                crate::chat_input::encode_announcement(message, name),
+                true,
+            );
+            None
+        }
+        Some(_) => Some(run_command_unchecked(state, command)),
+    }
+}
+
+fn is_stop_command(command: &str) -> bool {
+    command.split_whitespace().next() == Some("stop")
 }
 
 #[cfg(test)]
@@ -7427,6 +7476,38 @@ mod dispatch_player_command_tests {
         // The old trusted entry keeps its established management semantics.
         assert_eq!(run_command(&state, "give stone 3"), "Gave stone x3 to 1 player(s)");
         assert_eq!(state.world.lock().unwrap().inventories[&1].slot(0).count(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn draining_command_gate_rejects_player_console_and_trusted_mutations() {
+        let (state, dir) = state_with_ops();
+        let admin = [0x33; 16];
+        let game_time = state.world.lock().unwrap().clock.game_time;
+        state.begin_draining();
+
+        assert_eq!(
+            run_command(&state, "time set 800"),
+            "Server is stopping; commands are unavailable until the final save succeeds",
+            "RCON/management/console share the guarded trusted command entry",
+        );
+        assert_eq!(state.world.lock().unwrap().clock.game_time, game_time,
+            "a trusted mutation rejected during drain must not change the world");
+        assert_eq!(
+            dispatch_command(&state, CommandSource::Player { uuid: admin, name: "Admin" }, "say too late")
+                .as_deref(),
+            Some("Server is stopping; commands are unavailable until the final save succeeds"),
+            "player commands use the same drain guard after permission checks",
+        );
+        assert!(state.world.lock().unwrap().broadcast_log.is_empty(),
+            "a rejected player command must not broadcast");
+        assert_eq!(state.world.lock().unwrap().session_counters.chat_commands_executed, 0,
+            "a packet arriving after the drain gate cannot perform its post-dispatch world write");
+
+        assert_eq!(run_command(&state, "stop"), "Final save retry requested");
+        assert_eq!(state.console_commands.lock().unwrap().pop_front().as_deref(),
+            Some(DEDICATED_FINAL_SAVE_RETRY),
+            "only the trusted stop entry can request a final-save retry while draining");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7831,7 +7912,14 @@ mod dispatch_player_command_tests {
     }
 }
 
+pub(crate) const DEDICATED_FINAL_SAVE_RETRY: &str = "\0dedicated_final_save_retry";
+
 pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
+    if is_stop_command(cmd) && state.is_draining() {
+        state.console_commands.lock().unwrap_or_else(|error| error.into_inner())
+            .push_back(DEDICATED_FINAL_SAVE_RETRY.to_string());
+        return "Final save retry requested".into();
+    }
     dispatch_command(state, CommandSource::Trusted, cmd).unwrap_or_default()
 }
 
@@ -7906,25 +7994,10 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             format!("[Server] {}", msg)
         }
         "stop" => {
-            // E65: `MinecraftServer.stopServer` saves everything before the
-            // shutdown, so a restart keeps every dug block.
-            let saved = {
-                let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                w.save_world()
-            };
-            match saved {
-                Ok(()) => {
-                    println!("[world] saved before shutdown");
-                    state.stop_requested
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    "Stopping the server".into()
-                }
-                Err(e) => {
-                    let message = format!("Stop cancelled; the server is still running because the world save failed: {e}");
-                    eprintln!("[world] {message}");
-                    message
-                }
-            }
+            // All command entrypoints route this before acquiring the shared
+            // command guard. Keep this branch defensive in case a future
+            // internal caller bypasses dispatch_command.
+            "Stop must be handled by the command dispatcher".into()
         }
         // E65: `setblock <x> <y> <z> <block>` / `getblock <x> <y> <z>` —
         // the vanilla `SetBlockCommand` / `DataCommands.getBlock` surface,
@@ -11039,7 +11112,7 @@ mod r07_chunk_generation_tests {
     }
 
     #[test]
-    fn stop_stays_running_when_detached_player_save_fails_then_retries_cleanly() {
+    fn stop_drains_admission_and_queues_retry_without_claiming_a_save() {
         let root = std::env::temp_dir().join(format!(
             "re_minecraft_stop_retry_{}_{}",
             std::process::id(),
@@ -11079,15 +11152,23 @@ mod r07_chunk_generation_tests {
         }).expect("lease owns its runtime player").expect("active player was removed");
         assert!(cleanup.save_error.is_some(), "injected UUID file failure must leave a retryable snapshot");
 
-        let failed = run_command(&state, "stop");
-        assert!(failed.contains("server is still running"), "stop must report the failed save: {failed}");
-        assert!(!state.stop_requested.load(std::sync::atomic::Ordering::SeqCst),
-            "a failed stop save must not end the console/server loop");
+        let requested = run_command(&state, "stop");
+        assert_eq!(requested, "Stopping the server after draining connected players");
+        assert!(state.is_draining(), "stop closes admission before listener drain begins");
+        assert!(state.stop_requested.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(std::fs::read(&playerdata).unwrap(), b"injected I/O blocker",
+            "stop request must not claim to save or overwrite the blocked player component file");
+        assert!(matches!(state.pre_login_admission([0xC7; 16]),
+            Err(crate::session::AdmissionFailure::ServerStopping)),
+            "new login admission is rejected after stop linearizes");
 
         std::fs::remove_file(&playerdata).unwrap();
         let retried = run_command(&state, "stop");
-        assert_eq!(retried, "Stopping the server");
-        assert!(state.stop_requested.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(retried, "Final save retry requested");
+        assert_eq!(state.console_commands.lock().unwrap().pop_front().as_deref(),
+            Some(DEDICATED_FINAL_SAVE_RETRY),
+            "a repeated stop during SaveFailed queues the authoritative runner retry");
+        state.world.lock().unwrap().save_world().expect("final retry saves the retained player snapshot");
 
         let mut storage = crate::storage::WorldStorage::open(&root);
         assert!(storage.load_player_uuid_checked(&uuid).unwrap().is_some(),

@@ -16,6 +16,7 @@
 //! 靠"未知包静默丢弃"蒙混，一旦有状态依赖就会卡住。
 
 use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::watch;
 
 /// Native `ServerCommonPacketListenerImpl` keep-alive lifecycle.
@@ -643,6 +644,7 @@ pub enum SessionKickReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionFailure {
     ServerFull,
+    ServerStopping,
     DuplicateUuid,
     RuntimeKeyOccupied,
     StaleSession,
@@ -660,6 +662,81 @@ struct ActivePlayerSession {
     dimension: crate::storage::DimensionKey,
     kick_tx: watch::Sender<Option<SessionKickReason>>,
     done_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrainingPlayerSession {
+    pub uuid: [u8; 16],
+    pub runtime_key: u64,
+    pub token: u64,
+    pub dimension: crate::storage::DimensionKey,
+}
+
+#[derive(Default)]
+struct CommandGateState {
+    readers: usize,
+    waiting_writers: usize,
+    writer_active: bool,
+}
+
+/// Writer-preferring, owned read/write gate. Guards own an Arc so the gate
+/// can live inside AdmissionRegistry while callers release its outer mutex.
+pub(crate) struct CommandGate {
+    state: Mutex<CommandGateState>,
+    changed: Condvar,
+}
+
+impl CommandGate {
+    fn new() -> Self {
+        Self { state: Mutex::new(CommandGateState::default()), changed: Condvar::new() }
+    }
+
+    pub(crate) fn read(self: &Arc<Self>) -> CommandReadGuard {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.writer_active || state.waiting_writers != 0 {
+            state = self.changed.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        state.readers += 1;
+        CommandReadGuard { gate: self.clone() }
+    }
+
+    pub(crate) fn write(self: &Arc<Self>) -> CommandWriteGuard {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.waiting_writers += 1;
+        self.changed.notify_all();
+        while state.writer_active || state.readers != 0 {
+            state = self.changed.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        state.waiting_writers -= 1;
+        state.writer_active = true;
+        CommandWriteGuard { gate: self.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_writer_pending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.waiting_writers == 0 {
+            state = self.changed.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+pub(crate) struct CommandReadGuard { gate: Arc<CommandGate> }
+impl Drop for CommandReadGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.readers -= 1;
+        if state.readers == 0 { self.gate.changed.notify_all(); }
+    }
+}
+
+pub(crate) struct CommandWriteGuard { gate: Arc<CommandGate> }
+impl Drop for CommandWriteGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.writer_active = false;
+        self.gate.changed.notify_all();
+    }
 }
 
 /// Per-connection ownership used while legacy World maps are still keyed by
@@ -710,15 +787,100 @@ pub struct AdmissionRegistry {
     next_token: u64,
     runtime_keys: HashMap<u64, RuntimeKeyOwner>,
     active_by_uuid: HashMap<[u8; 16], ActivePlayerSession>,
+    draining: bool,
+    command_gate: Arc<CommandGate>,
 }
 
 impl Default for AdmissionRegistry {
     fn default() -> Self {
-        Self { next_token: 1, runtime_keys: HashMap::new(), active_by_uuid: HashMap::new() }
+        Self {
+            next_token: 1,
+            runtime_keys: HashMap::new(),
+            active_by_uuid: HashMap::new(),
+            draining: false,
+            command_gate: Arc::new(CommandGate::new()),
+        }
     }
 }
 
 impl AdmissionRegistry {
+    /// Shutdown admission gate. ServerState serializes these accesses with
+    /// pre-login and final activation through the same mutex.
+    pub fn set_draining(&mut self, draining: bool) { self.draining = draining; }
+    pub fn is_draining(&self) -> bool { self.draining }
+
+    pub(crate) fn command_gate(&self) -> Arc<CommandGate> { self.command_gate.clone() }
+
+    /// Return only a bijective snapshot of active UUID sessions and their
+    /// runtime-key owners. Recovery must not guess when either map disagrees.
+    pub(crate) fn draining_player_sessions(&self) -> Result<Vec<DrainingPlayerSession>, String> {
+        if !self.draining {
+            return Err("cannot recover player sessions before admission is draining".into());
+        }
+        if self.runtime_keys.len() != self.active_by_uuid.len() {
+            return Err(format!(
+                "draining session registry mismatch: {} runtime owners for {} active UUIDs",
+                self.runtime_keys.len(), self.active_by_uuid.len(),
+            ));
+        }
+
+        let mut sessions = Vec::with_capacity(self.active_by_uuid.len());
+        for (uuid, active) in &self.active_by_uuid {
+            let owners: Vec<_> = self.runtime_keys.iter().filter_map(|(key, owner)| {
+                (owner.uuid == *uuid && owner.token == active.token).then_some(*key)
+            }).collect();
+            let [runtime_key] = owners.as_slice() else {
+                return Err(format!(
+                    "active UUID {} has {} matching runtime owners during drain recovery",
+                    crate::server::uuid_hex(uuid), owners.len(),
+                ));
+            };
+            sessions.push(DrainingPlayerSession {
+                uuid: *uuid,
+                runtime_key: *runtime_key,
+                token: active.token,
+                dimension: active.dimension,
+            });
+        }
+        for (runtime_key, owner) in &self.runtime_keys {
+            if !self.active_by_uuid.get(&owner.uuid)
+                .is_some_and(|active| active.token == owner.token)
+            {
+                return Err(format!(
+                    "runtime key {runtime_key} has no matching active UUID during drain recovery"
+                ));
+            }
+        }
+        sessions.sort_by_key(|session| session.runtime_key);
+        Ok(sessions)
+    }
+
+    /// Release one session already cleaned by the World owner. The token and
+    /// draining state are revalidated before signaling its completion channel.
+    pub(crate) fn release_draining_player_session(
+        &mut self,
+        session: DrainingPlayerSession,
+    ) -> Result<(), String> {
+        if !self.draining {
+            return Err("cannot release a player session outside drain recovery".into());
+        }
+        if !self.runtime_keys.get(&session.runtime_key)
+            .is_some_and(|owner| owner.uuid == session.uuid && owner.token == session.token)
+        {
+            return Err("runtime owner changed during drain recovery".into());
+        }
+        if !self.active_by_uuid.get(&session.uuid)
+            .is_some_and(|active| active.token == session.token && active.dimension == session.dimension)
+        {
+            return Err("active session changed during drain recovery".into());
+        }
+        self.runtime_keys.remove(&session.runtime_key);
+        let active = self.active_by_uuid.remove(&session.uuid)
+            .ok_or("active session disappeared during drain recovery")?;
+        active.done_tx.send_replace(true);
+        Ok(())
+    }
+
     /// Allocate connection-local identity/channels only. Shared runtime-key
     /// ownership begins in `activate`, alongside final admission and World commit.
     pub fn new_lease(
