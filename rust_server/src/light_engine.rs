@@ -25,10 +25,11 @@
 //!
 //! ## Bounded approximation (documented, same class as the sky-light model)
 //!
-//! The solver is **per chunk**: propagation stops at the chunk's X/Z border
-//! and at the world's Y border, because this world model has no
-//! `LightChunkGetter` / neighbouring light storage.  Cross-border light seams
-//! are therefore possible, exactly like the existing sky-light boundary.  The
+//! Generation uses the **per chunk** solver because neighboring chunks do
+//! not exist yet. Runtime block light uses a loaded-neighborhood window and
+//! treats unloaded chunks as propagation barriers; chunk insertion triggers
+//! a fresh solve for the newly connected loaded neighborhood. Sky light has a
+//! separate region/local policy. The
 //! `shapeOccludes` face-shape test is also omitted: our block model has no
 //! voxel shapes, so a solid cell is treated as fully opaque (dampening 15).
 //! Emission kinds that need a block entity are resolved from their default
@@ -100,10 +101,33 @@ pub fn emission_for_block(id: u32) -> u8 {
     table.get(id as usize).copied().unwrap_or(0)
 }
 
-fn state_emission(block_id: u32, state_id: u32) -> u8 {
-    if crate::block_states::block_of_state(state_id) != Some(block_id) {
-        return emission_for_block(block_id);
-    }
+fn state_owner_table() -> &'static [u32] {
+    static OWNERS: OnceLock<Vec<u32>> = OnceLock::new();
+    OWNERS.get_or_init(|| {
+        let total = crate::block_states_data::STATE_COUNT
+            .iter()
+            .map(|count| (*count as usize).max(1))
+            .sum::<usize>();
+        let mut owners = vec![u32::MAX; total];
+        let mut base = 0usize;
+        for (block_id, count) in crate::block_states_data::STATE_COUNT.iter().enumerate() {
+            let count = (*count as usize).max(1);
+            owners[base..base + count].fill(block_id as u32);
+            base += count;
+        }
+        owners
+    })
+}
+
+#[inline]
+fn fast_block_of_state(state_id: u32) -> Option<u32> {
+    state_owner_table()
+        .get(state_id as usize)
+        .copied()
+        .filter(|&block_id| block_id != u32::MAX)
+}
+
+fn state_emission_for_valid_state(block_id: u32, state_id: u32) -> u8 {
     let property = |name: &str, default: u8| {
         crate::state_props::state_value(state_id, name)
             .and_then(|value| value.parse::<u8>().ok())
@@ -125,6 +149,27 @@ fn state_emission(block_id: u32, state_id: u32) -> u8 {
         .min(crate::lighting::MAX_LIGHT_LEVEL)
 }
 
+fn state_emission(block_id: u32, state_id: u32) -> u8 {
+    if fast_block_of_state(state_id) != Some(block_id) {
+        return emission_for_block(block_id);
+    }
+    state_emission_for_valid_state(block_id, state_id)
+}
+
+#[inline]
+fn state_emission_cached(block_id: u32, state_id: u32, cache: &mut [u8]) -> u8 {
+    if fast_block_of_state(state_id) != Some(block_id) {
+        return emission_for_block(block_id);
+    }
+    let Some(slot) = cache.get_mut(state_id as usize) else {
+        return emission_for_block(block_id);
+    };
+    if *slot == u8::MAX {
+        *slot = state_emission_for_valid_state(block_id, state_id);
+    }
+    *slot
+}
+
 /// Vanilla `LightEngine.getOpacity(state) = max(1, getLightDampening())`.
 pub fn opacity_for_block(id: u32) -> u8 {
     let table = OPACITY_TABLE.get_or_init(build_opacity_table);
@@ -139,13 +184,13 @@ fn optical_for_state(state_id: u32) -> Option<optical_state_data::NativeOptical>
 pub(super) fn same_state_optics(a: u32, b: u32) -> bool {
     optical_for_state(a) == optical_for_state(b)
         && state_emission(
-            crate::block_states::block_of_state(a).unwrap_or(0),
+            fast_block_of_state(a).unwrap_or(0),
             a,
-        ) == state_emission(crate::block_states::block_of_state(b).unwrap_or(0), b)
+        ) == state_emission(fast_block_of_state(b).unwrap_or(0), b)
 }
 
 fn opacity_for_state(block_id: u32, state_id: u32) -> u8 {
-    if crate::block_states::block_of_state(state_id) != Some(block_id) {
+    if fast_block_of_state(state_id) != Some(block_id) {
         return opacity_for_block(block_id);
     }
     optical_for_state(state_id)
@@ -169,6 +214,7 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
     let mut light = vec![0u8; CELLS];
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
     let mut times = LightPerfTimes::default();
+    let mut emission_cache = vec![u8::MAX; state_owner_table().len()];
 
     // 1. `propagateLightSources`: every emitting block starts at its emission.
     let source_started = measure.then(std::time::Instant::now);
@@ -180,9 +226,9 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
                 let cell = (sy << 8) | (z << 4) | x;
                 let id = section.blocks[cell];
                 let state = section.state_ids.get(cell).copied()
-                    .filter(|state| crate::block_states::block_of_state(*state) == Some(id))
+                    .filter(|state| fast_block_of_state(*state) == Some(id))
                     .unwrap_or_else(|| crate::block_states::state_of(id));
-                let emission = state_emission(id, state);
+                let emission = state_emission_cached(id, state, &mut emission_cache);
                 if emission > 0 {
                     let idx = cell_index(x, gy, z);
                     light[idx] = emission;
@@ -212,7 +258,7 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
                 let section = &sections[ny / SECTION_HEIGHT];
                 let nid = section.blocks[cell];
                 let state = section.state_ids.get(cell).copied()
-                    .filter(|state| crate::block_states::block_of_state(*state) == Some(nid))
+                    .filter(|state| fast_block_of_state(*state) == Some(nid))
                     .unwrap_or_else(|| crate::block_states::state_of(nid));
                 let opacity = opacity_for_state(nid, state);
                 let new_level = (level as u8).saturating_sub(opacity);
@@ -309,18 +355,195 @@ fn region_index(x: usize, y: usize, z: usize) -> usize {
     (y * REGION_WIDTH + z) * REGION_WIDTH + x
 }
 
-/// Solve the block-light field of a **3x3 chunk region** at once, so light
-/// crosses chunk borders instead of being cut off at them (E91's documented
-/// limitation).  Returns solved fields in the per-chunk `cell_index` layout
-/// for each of the nine chunks, or `None` when any neighbour is not loaded
-/// (the caller then falls back to `solve()`).
+// Runtime computes a 3x3 output neighborhood with a one-chunk source halo.
+// At least 17 blocks separate an output edge from any source outside this
+// 5x5 input window, while level-15 light reaches at most 14 blocks.
+const BLOCK_WINDOW_CHUNKS: usize = 5;
+const BLOCK_WINDOW_WIDTH: usize = BLOCK_WINDOW_CHUNKS * WIDTH;
+const BLOCK_WINDOW_CELLS: usize = BLOCK_WINDOW_WIDTH * BLOCK_WINDOW_WIDTH * WORLD_CELLS_Y;
+
+#[inline]
+fn block_window_index(x: usize, y: usize, z: usize) -> usize {
+    (y * BLOCK_WINDOW_WIDTH + z) * BLOCK_WINDOW_WIDTH + x
+}
+
+/// Solve exact block-light fields for the loaded chunks within one chunk of
+/// `center`. Missing chunks are hard boundaries: light cannot enter or pass
+/// through them. The 5x5 input halo ensures sources outside the window cannot
+/// affect any returned (inner 3x3) field because opacity is at least one.
+///
+/// Runtime state overlays are applied while building the solver snapshot, so
+/// this path does not clone full chunks. Only loaded output chunks are
+/// returned; callers can apply their deltas and persist them independently.
+pub(crate) fn solve_loaded_block_neighborhood_with_timing(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    overlays: &std::collections::HashMap<(i32, i32), Vec<((i32, i32, i32), u32)>>,
+    measure: bool,
+) -> (Option<Vec<((i32, i32), Vec<u8>)>>, LightPerfTimes) {
+    let mut times = LightPerfTimes::default();
+    let mut positions = Vec::with_capacity(BLOCK_WINDOW_CHUNKS * BLOCK_WINDOW_CHUNKS);
+    let mut loaded = vec![false; BLOCK_WINDOW_CHUNKS * BLOCK_WINDOW_CHUNKS];
+    let mut loaded_count = 0usize;
+    let mut center_chunk = None;
+    let mut center_has_overlay = false;
+    for dz in -2..=2i32 {
+        for dx in -2..=2i32 {
+            let pos = center.0.checked_add(dx).zip(center.1.checked_add(dz));
+            let pos = pos.filter(|&(cx, cz)| chunk_block_origin((cx, cz)).is_some());
+            let slot = positions.len();
+            let is_loaded = pos.is_some_and(|p| chunks.contains_key(&p));
+            positions.push(pos);
+            loaded[slot] = is_loaded;
+            if is_loaded {
+                loaded_count += 1;
+                if dx == 0 && dz == 0 {
+                    let p = pos.expect("loaded position is present");
+                    center_chunk = chunks.get(&p);
+                    center_has_overlay = overlays.get(&p).is_some_and(|states| !states.is_empty());
+                }
+            }
+        }
+    }
+    let Some(center_chunk) = center_chunk else { return (None, times) };
+    if loaded_count == 1 && !center_has_overlay {
+        let (field, mut local_times) = solve_with_timing(&center_chunk.sections, measure);
+        local_times.local_count = 1;
+        return (Some(vec![(center, field)]), local_times);
+    }
+
+    let input_started = measure.then(std::time::Instant::now);
+    let mut ids = vec![crate::worldgen::AIR; BLOCK_WINDOW_CELLS];
+    let mut states = vec![crate::block_states::state_of(crate::worldgen::AIR); BLOCK_WINDOW_CELLS];
+    let mut light = vec![0u8; BLOCK_WINDOW_CELLS];
+    for (slot, pos) in positions.iter().enumerate() {
+        if !loaded[slot] { continue; }
+        let pos = pos.expect("loaded position is present");
+        let chunk = &chunks[&pos];
+        let chunk_x = slot % BLOCK_WINDOW_CHUNKS;
+        let chunk_z = slot / BLOCK_WINDOW_CHUNKS;
+        let ox = chunk_x * WIDTH;
+        let oz = chunk_z * WIDTH;
+        for gy in 0..WORLD_CELLS_Y {
+            let section = &chunk.sections[gy / SECTION_HEIGHT];
+            let sy = gy % SECTION_HEIGHT;
+            for lz in 0..WIDTH {
+                for lx in 0..WIDTH {
+                    let cell = (sy << 8) | (lz << 4) | lx;
+                    let index = block_window_index(ox + lx, gy, oz + lz);
+                    ids[index] = section.blocks[cell];
+                    states[index] = section.state_ids.get(cell).copied()
+                        .filter(|state| fast_block_of_state(*state) == Some(ids[index]))
+                        .unwrap_or_else(|| crate::block_states::state_of(ids[index]));
+                }
+            }
+        }
+        if let Some(chunk_overlays) = overlays.get(&pos) {
+            for &((x, y, z), state) in chunk_overlays {
+                let yi = y - chunk.min_y();
+                if yi < 0 || yi >= WORLD_CELLS_Y as i32 { continue; }
+                let index = block_window_index(
+                    ox + (x & 15) as usize,
+                    yi as usize,
+                    oz + (z & 15) as usize,
+                );
+                if fast_block_of_state(state) == Some(ids[index]) {
+                    states[index] = state;
+                }
+            }
+        }
+    }
+    times.region_input_us = input_started.map_or(0, |started| started.elapsed().as_micros());
+
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
+    let source_started = measure.then(std::time::Instant::now);
+    let mut emission_cache = vec![u8::MAX; state_owner_table().len()];
+    for (slot, is_loaded) in loaded.iter().copied().enumerate() {
+        if !is_loaded { continue; }
+        let ox = (slot % BLOCK_WINDOW_CHUNKS) * WIDTH;
+        let oz = (slot / BLOCK_WINDOW_CHUNKS) * WIDTH;
+        for gy in 0..WORLD_CELLS_Y {
+            for lz in 0..WIDTH {
+                for lx in 0..WIDTH {
+                    let index = block_window_index(ox + lx, gy, oz + lz);
+                    let emission = state_emission_cached(ids[index], states[index], &mut emission_cache);
+                    if emission > 0 {
+                        light[index] = emission;
+                        buckets[emission as usize].push(index);
+                        if measure { times.emitter_count += 1; }
+                    }
+                }
+            }
+        }
+    }
+    times.source_scan_us = source_started.map_or(0, |started| started.elapsed().as_micros());
+
+    let bfs_started = measure.then(std::time::Instant::now);
+    for level in (1..=15usize).rev() {
+        let queue = std::mem::take(&mut buckets[level]);
+        for index in queue {
+            if light[index] != level as u8 { continue; }
+            let x = index % BLOCK_WINDOW_WIDTH;
+            let rest = index / BLOCK_WINDOW_WIDTH;
+            let z = rest % BLOCK_WINDOW_WIDTH;
+            let gy = rest / BLOCK_WINDOW_WIDTH;
+            let mut visit = |nx: usize, ny: usize, nz: usize,
+                             light: &mut Vec<u8>, buckets: &mut Vec<Vec<usize>>| {
+                let chunk_slot = (nz / WIDTH) * BLOCK_WINDOW_CHUNKS + (nx / WIDTH);
+                if !loaded[chunk_slot] { return; }
+                let neighbor = block_window_index(nx, ny, nz);
+                let opacity = opacity_for_state(ids[neighbor], states[neighbor]);
+                let new_level = (level as u8).saturating_sub(opacity);
+                if new_level > light[neighbor] {
+                    light[neighbor] = new_level;
+                    if new_level > 1 { buckets[new_level as usize].push(neighbor); }
+                }
+            };
+            if x > 0 { visit(x - 1, gy, z, &mut light, &mut buckets); }
+            if x + 1 < BLOCK_WINDOW_WIDTH { visit(x + 1, gy, z, &mut light, &mut buckets); }
+            if z > 0 { visit(x, gy, z - 1, &mut light, &mut buckets); }
+            if z + 1 < BLOCK_WINDOW_WIDTH { visit(x, gy, z + 1, &mut light, &mut buckets); }
+            if gy > 0 { visit(x, gy - 1, z, &mut light, &mut buckets); }
+            if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
+        }
+    }
+    times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
+
+    let materialize_started = measure.then(std::time::Instant::now);
+    let mut output = Vec::with_capacity(9);
+    for chunk_z in 1..=3 {
+        for chunk_x in 1..=3 {
+            let slot = chunk_z * BLOCK_WINDOW_CHUNKS + chunk_x;
+            if !loaded[slot] { continue; }
+            let pos = positions[slot].expect("loaded output position is present");
+            let mut field = vec![0u8; CELLS];
+            for gy in 0..WORLD_CELLS_Y {
+                for lz in 0..WIDTH {
+                    for lx in 0..WIDTH {
+                        field[cell_index(lx, gy, lz)] = light[
+                            block_window_index(chunk_x * WIDTH + lx, gy, chunk_z * WIDTH + lz)
+                        ];
+                    }
+                }
+            }
+            output.push((pos, field));
+        }
+    }
+    times.field_materialize_us = materialize_started.map_or(0, |started| started.elapsed().as_micros());
+    times.region_count = 1;
+    (Some(output), times)
+}
+
+/// Solve the block-light field of a **complete 3x3 chunk region**. This strict
+/// helper remains useful for isolated solver tests; runtime uses
+/// `solve_loaded_block_neighborhood_with_timing`, which accepts sparse loaded
+/// neighbors and only returns fields with a complete influence halo.
 ///
 /// Evidence: `BlockLightEngine.propagateIncrease` walks all six directions;
 /// `LayerLightEngine` operates on a section grid spanning neighbouring chunks,
 /// so a single-chunk solver can only ever be a bounded approximation.
-/// Generation still uses `recompute()` (neighbours are not generated yet);
-/// the runtime `BlockWorld::take_light_updates` uses this once the 3x3 view
-/// is loaded.  The chunk SHA stayed `949d5924…` because light lives in the
+/// Generation still uses `recompute()` (neighbours are not generated yet).
+/// The chunk SHA stayed `949d5924…` because light lives in the
 /// light-data tail, not in the section buffer.
 pub fn solve_region(
     center: (i32, i32),
@@ -372,13 +595,14 @@ pub(crate) fn solve_region_with_timing(
     // Same level-descending bucket BFS as `solve`, but over the whole region.
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
     let source_started = measure.then(std::time::Instant::now);
+    let mut emission_cache = vec![u8::MAX; state_owner_table().len()];
     for (i, &id) in ids.iter().enumerate() {
-        let state = if crate::block_states::block_of_state(states[i]) == Some(id) {
+        let state = if fast_block_of_state(states[i]) == Some(id) {
             states[i]
         } else {
             crate::block_states::state_of(id)
         };
-        let emission = state_emission(id, state);
+        let emission = state_emission_cached(id, state, &mut emission_cache);
         if emission > 0 {
             light[i] = emission;
             buckets[emission as usize].push(i);
@@ -400,7 +624,7 @@ pub(crate) fn solve_region_with_timing(
             let mut visit = |nx: usize, ny: usize, nz: usize,
                              light: &mut Vec<u8>, buckets: &mut Vec<Vec<usize>>| {
                 let nidx = region_index(nx, ny, nz);
-                let state = if crate::block_states::block_of_state(states[nidx]) == Some(ids[nidx]) {
+                let state = if fast_block_of_state(states[nidx]) == Some(ids[nidx]) {
                     states[nidx]
                 } else {
                     crate::block_states::state_of(ids[nidx])
@@ -839,6 +1063,43 @@ mod tests {
         assert_eq!(emission_for_block(worldgen::WATER), 0);
         // LitOnly kinds default to unlit, exactly like a freshly placed furnace.
         assert_eq!(emission_for_block(worldgen::block_id("minecraft:furnace").unwrap()), 0);
+    }
+
+    #[test]
+    fn fast_state_owner_and_cached_emission_match_checked_lookup() {
+        let owners = state_owner_table();
+        for (state_id, &owner) in owners.iter().enumerate() {
+            assert_ne!(owner, u32::MAX, "state owner table has no gaps at {state_id}");
+            assert_eq!(fast_block_of_state(state_id as u32), Some(owner));
+            assert_eq!(crate::block_states::block_of_state(state_id as u32), Some(owner));
+        }
+        let past_end = owners.len() as u32;
+        assert_eq!(fast_block_of_state(past_end), None);
+        assert_eq!(crate::block_states::block_of_state(past_end), None);
+        assert_eq!(fast_block_of_state(u32::MAX), None);
+        assert_eq!(crate::block_states::block_of_state(u32::MAX), None);
+
+        let furnace = worldgen::block_id("furnace").unwrap();
+        let unlit = crate::state_props::state_id(furnace, &[("lit", "false")]).unwrap();
+        let lit = crate::state_props::state_id(furnace, &[("lit", "true")]).unwrap();
+        assert_eq!(fast_block_of_state(unlit), Some(furnace));
+        assert_eq!(fast_block_of_state(lit), Some(furnace));
+        let mut cache = vec![u8::MAX; owners.len()];
+        assert_eq!(state_emission_cached(furnace, unlit, &mut cache), 0);
+        assert_eq!(state_emission_cached(furnace, lit, &mut cache), 13);
+        assert_eq!(state_emission_cached(furnace, lit, &mut cache), 13);
+
+        let lamp = worldgen::block_id("redstone_lamp").unwrap();
+        assert_eq!(
+            state_emission_cached(lamp, lit, &mut cache),
+            emission_for_block(lamp),
+            "a state owned by another block must use the block fallback"
+        );
+        assert_eq!(
+            state_emission_cached(lamp, past_end, &mut cache),
+            emission_for_block(lamp),
+            "an out-of-range state must use the block fallback"
+        );
     }
 
     #[test]

@@ -7898,6 +7898,10 @@ impl BlockWorld {
     /// Insert a loaded or generated chunk and restore its block-entity state.
     fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk, dirty_on_insert: bool) {
         self.chunks.insert((cx, cz), chunk);
+        // Re-solve this center's loaded 3x3 output neighborhood. A newly
+        // loaded source chunk can affect adjacent persisted light fields even
+        // when the inserted chunk itself is not otherwise dirty.
+        self.light_dirty.insert((cx, cz));
         self.mark_sky_dirty_neighborhood(cx, cz);
         self.register_native_crop_states(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
@@ -9513,56 +9517,15 @@ impl BlockWorld {
     fn solve_block_light_for_chunk(
         &self,
         center: (i32, i32),
+        overlays: &std::collections::HashMap<(i32, i32), Vec<(Pos, u32)>>,
         measure: bool,
     ) -> (
         Option<Vec<((i32, i32), Vec<u8>)>>,
         crate::light_engine::LightPerfTimes,
     ) {
-        let region = sky_region_chunk_positions(center).filter(|positions| {
-            positions.iter().all(|pos| self.chunks.contains_key(pos))
-        });
-        let positions = region.clone().unwrap_or_else(|| vec![center]);
-        let has_state_overrides = self.states.keys().any(|&(x, _, z)| {
-            positions.contains(&(x >> 4, z >> 4))
-        });
-        if !has_state_overrides {
-            if region.is_some() {
-                return crate::light_engine::solve_region_with_timing(center, &self.chunks, measure);
-            }
-            return self.chunks.get(&center).map_or_else(
-                || (None, crate::light_engine::LightPerfTimes::default()),
-                |chunk| {
-                    let (field, mut times) = crate::light_engine::solve_with_timing(&chunk.sections, measure);
-                    times.local_count = 1;
-                    (Some(vec![(center, field)]), times)
-                },
-            );
-        }
-
-        let mut chunks = std::collections::HashMap::with_capacity(positions.len());
-        for &pos in &positions {
-            let Some(chunk) = self.chunks.get(&pos) else {
-                return (None, crate::light_engine::LightPerfTimes::default());
-            };
-            chunks.insert(pos, chunk.clone());
-        }
-        for (&(x, y, z), &state) in &self.states {
-            let chunk_pos = (x >> 4, z >> 4);
-            let Some(chunk) = chunks.get_mut(&chunk_pos) else { continue };
-            let Some(id) = self.block((x, y, z)) else { continue };
-            if crate::block_states::block_of_state(state) != Some(id) {
-                continue;
-            }
-            let _ = chunk.set_state_in_section((x & 15) as usize, y, (z & 15) as usize, state);
-        }
-        if region.is_some() {
-            crate::light_engine::solve_region_with_timing(center, &chunks, measure)
-        } else {
-            let chunk = &chunks[&center];
-            let (field, mut times) = crate::light_engine::solve_with_timing(&chunk.sections, measure);
-            times.local_count = 1;
-            (Some(vec![(center, field)]), times)
-        }
+        crate::light_engine::solve_loaded_block_neighborhood_with_timing(
+            center, &self.chunks, overlays, measure,
+        )
     }
 
     ///
@@ -10198,8 +10161,27 @@ impl BlockWorld {
         let mut block_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let mut sky_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let block_solve_started = trace_light.then(std::time::Instant::now);
+        let mut block_state_overlays = std::collections::HashMap::<(i32, i32), Vec<(Pos, u32)>>::new();
+        if !dirty.is_empty() {
+            for (&pos, &state) in &self.states {
+                if self.block(pos).is_some_and(|id| crate::block_states::block_of_state(state) == Some(id)) {
+                    block_state_overlays.entry((pos.0 >> 4, pos.2 >> 4)).or_default().push((pos, state));
+                }
+            }
+        }
         for &(cx, cz) in &dirty {
-            let (region_results, region_times) = self.solve_block_light_for_chunk((cx, cz), trace_light);
+            // A previous 5x5 solve may have covered only this center but not
+            // all of its neighbors. Skip only when every loaded output of
+            // this dirty source center has already been solved.
+            let outputs_covered = sky_region_chunk_positions((cx, cz)).is_some_and(|positions| {
+                positions.into_iter()
+                    .filter(|pos| self.chunks.contains_key(pos))
+                    .all(|pos| block_solved.contains_key(&pos))
+            });
+            if outputs_covered { continue; }
+            let (region_results, region_times) = self.solve_block_light_for_chunk(
+                (cx, cz), &block_state_overlays, trace_light,
+            );
             light_perf.accumulate(region_times);
             if let Some(results) = region_results {
                 for (pos, field) in results { block_solved.insert(pos, field); }
@@ -12484,6 +12466,21 @@ mod tests {
         }
     }
 
+    fn broadcast_has_light_update_for(
+        packets: &[(u32, Vec<u8>)],
+        expected_chunk: (i32, i32),
+    ) -> bool {
+        packets.iter().any(|(packet_id, payload)| {
+            if *packet_id != crate::game_packets_data::CB_LIGHT_UPDATE { return false; }
+            let mut offset = 0usize;
+            let chunk = (
+                crate::protocol::read_varint(payload, &mut offset) as i32,
+                crate::protocol::read_varint(payload, &mut offset) as i32,
+            );
+            chunk == expected_chunk
+        })
+    }
+
     #[test]
     fn same_id_lit_reset_updates_light_packet_and_cold_reopen() {
         let dir = std::env::temp_dir().join(format!(
@@ -12576,13 +12573,11 @@ mod tests {
     #[test]
     fn block_light_respects_boundary_occluder_and_uses_direct_path_after_removal() {
         let mut world = BlockWorld::new(44);
-        for cz in -1..=1 {
-            for cx in -1..=1 {
-                world.insert_chunk(cx, cz, empty_light_chunk(cx, cz), true);
-            }
-        }
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
         let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
         let stone = crate::worldgen::block_id("stone").unwrap();
+        world.register_broadcast_listener(1);
         assert!(world.set_block_with_props((13, 80, 8), lamp, &[("lit", "true")]));
         assert!(world.set_block((15, 80, 8), stone));
         crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
@@ -12595,6 +12590,78 @@ mod tests {
         crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
         assert_eq!(world.block_light_at((16, 80, 8)), 12,
             "removing the occluder opens the shorter direct path into the adjacent chunk");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (1, 0)),
+            "removing the occluder must broadcast the neighboring chunk's light delta");
+    }
+
+    #[test]
+    fn sparse_chunk_edge_light_survives_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_sparse_edge_light_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let source = (15, 80, 8);
+        let target = (16, 80, 8);
+        let mut world = BlockWorld::with_storage(47, &dir);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
+        assert!(world.set_block_with_props(source, lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(target), 14, "loaded east neighbor receives edge light");
+        world.save_world().expect("save sparse cross-chunk light fields");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(47, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert!(reopened.try_chunk_generation_job_if_missing(1, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(source), crate::state_props::state_id(lamp, &[("lit", "true")]).unwrap());
+        assert_eq!(reopened.block_light_at(target), 14,
+            "cold reopen must preserve edge light in the neighboring chunk");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_light_missing_chunk_blocks_diagonal_corner_until_neighbor_loads() {
+        let mut world = BlockWorld::new(45);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 1, empty_light_chunk(1, 1), true);
+        world.register_broadcast_listener(1);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        assert!(world.set_block_with_props((16, 80, 16), lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 15)), 0,
+            "diagonal chunks cannot exchange light through the two missing orthogonal chunks");
+        let _ = world.take_broadcast(1);
+
+        // Loading (1,0) opens one valid two-step path: the source reaches
+        // (16,80,15) in that chunk, then the center chunk at (15,80,15).
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 15)), 13,
+            "loading the orthogonal chunk must relight the already-loaded center");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (0, 0)),
+            "neighbor loading must broadcast the changed center light field");
+    }
+
+    #[test]
+    fn block_light_overlapping_dirty_centers_still_update_outer_neighbor() {
+        let mut world = BlockWorld::new(46);
+        for cx in 0..=2 {
+            world.insert_chunk(cx, 0, empty_light_chunk(cx, 0), true);
+        }
+        world.register_broadcast_listener(1);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        assert!(world.set_block_with_props((15, 80, 8), lamp, &[("lit", "true")]));
+        assert!(world.set_block_with_props((31, 80, 8), lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+
+        assert_eq!(world.block_light_at((32, 80, 8)), 14,
+            "the second dirty source must update the outer chunk beyond the first window");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (2, 0)),
+            "outer neighbor light must be emitted through CB 49");
     }
 
     #[test]
