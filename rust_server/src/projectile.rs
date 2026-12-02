@@ -138,6 +138,43 @@ pub struct ProjectileOutcome {
     pub player_hits: Vec<PlayerArrowHit>,
 }
 
+/// Native `Player.aiStep` asks `Level#getEntities` for entities intersecting
+/// the walking player's bounding box inflated by (1.0, 0.5, 1.0). The pinned
+/// 26.3 entity dimensions are player 0.6x1.8 and arrow 0.5x0.5. Entity queries
+/// use strict AABB intersection, so touching exactly at a boundary is not a
+/// pickup candidate.
+fn arrow_intersects_walking_player_pickup_query(
+    arrow: &Arrow,
+    player: &(f64, f64, f64),
+) -> bool {
+    const PLAYER_HALF_WIDTH: f64 = 0.3;
+    const PLAYER_HEIGHT: f64 = 1.8;
+    const PLAYER_QUERY_XZ_INFLATE: f64 = 1.0;
+    const PLAYER_QUERY_Y_INFLATE: f64 = 0.5;
+    const ARROW_HALF_WIDTH: f64 = 0.25;
+    const ARROW_HEIGHT: f64 = 0.5;
+
+    let player_query_min = (
+        player.0 - PLAYER_HALF_WIDTH - PLAYER_QUERY_XZ_INFLATE,
+        player.1 - PLAYER_QUERY_Y_INFLATE,
+        player.2 - PLAYER_HALF_WIDTH - PLAYER_QUERY_XZ_INFLATE,
+    );
+    let player_query_max = (
+        player.0 + PLAYER_HALF_WIDTH + PLAYER_QUERY_XZ_INFLATE,
+        player.1 + PLAYER_HEIGHT + PLAYER_QUERY_Y_INFLATE,
+        player.2 + PLAYER_HALF_WIDTH + PLAYER_QUERY_XZ_INFLATE,
+    );
+    let arrow_min = (arrow.x - ARROW_HALF_WIDTH, arrow.y, arrow.z - ARROW_HALF_WIDTH);
+    let arrow_max = (arrow.x + ARROW_HALF_WIDTH, arrow.y + ARROW_HEIGHT, arrow.z + ARROW_HALF_WIDTH);
+
+    player_query_min.0 < arrow_max.0
+        && player_query_max.0 > arrow_min.0
+        && player_query_min.1 < arrow_max.1
+        && player_query_max.1 > arrow_min.1
+        && player_query_min.2 < arrow_max.2
+        && player_query_max.2 > arrow_min.2
+}
+
 impl ProjectileOutcome {
     pub fn merge(&mut self, other: ProjectileOutcome) {
         self.spawned.extend(other.spawned);
@@ -481,10 +518,18 @@ impl BlockWorld {
             let not_spectator = vitals.map_or(true, |v| {
                 v.game_mode != crate::vitals::GameMode::Spectator
             });
-            let dx = (arrow.x - pos.0).abs();
-            let dz = (arrow.z - pos.2).abs();
-            let y_ok = arrow.y >= pos.1 - 0.5 && arrow.y <= pos.1 + 2.0;
-            alive && not_spectator && dx <= 1.0 && dz <= 1.0 && y_ok
+            // Native passenger queries use the union of player and vehicle
+            // AABBs. Keep the existing passenger approximation until vehicle
+            // dimensions/pose are modeled; ordinary walking uses the exact query.
+            let in_pickup_query = if self.cart_ridden_by(*key).is_some() {
+                (arrow.x - pos.0).abs() <= 1.0
+                    && (arrow.z - pos.2).abs() <= 1.0
+                    && arrow.y >= pos.1 - 0.5
+                    && arrow.y <= pos.1 + 2.0
+            } else {
+                arrow_intersects_walking_player_pickup_query(arrow, pos)
+            };
+            alive && not_spectator && in_pickup_query
         };
         if arrow.pickup == ArrowPickup::CreativeOnly {
             // Native `tryPickup(CREATIVE_ONLY)` only returns hasInfiniteMaterials;
@@ -864,6 +909,55 @@ mod tests {
         w.players.insert(key, pos);
         w.join_vitals(key);
         w.join_player_entity(key)
+    }
+
+    fn grounded_arrow_is_collected_at(player_pos: (f64, f64, f64), arrow_pos: (f64, f64, f64)) -> bool {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 44, player_pos);
+        let id = w.shoot_arrow(None, arrow_pos, (0.0, 0.0, 0.0));
+        w.tick_projectiles(); // spawn only
+        let arrow = w.projectiles.get_mut(&id).unwrap();
+        arrow.in_ground = true;
+        arrow.x = arrow_pos.0;
+        arrow.y = arrow_pos.1;
+        arrow.z = arrow_pos.2;
+        w.tick_projectiles().removed.contains(&id)
+    }
+
+    #[test]
+    fn grounded_arrow_pickup_matches_native_walking_player_aabb_query_boundaries() {
+        for (label, player, arrow, expected) in [
+            ("inside +x", (0.0, 100.0, 0.0), (1.549, 100.0, 0.0), true),
+            ("exact +x edge", (0.0, 100.0, 0.0), (1.55, 100.0, 0.0), false),
+            ("outside +x", (0.0, 100.0, 0.0), (1.551, 100.0, 0.0), false),
+            ("inside -z", (0.0, 100.0, 0.0), (0.0, 100.0, -1.549), true),
+            ("exact -z edge", (0.0, 100.0, 0.0), (0.0, 100.0, -1.55), false),
+            ("inside lower y", (0.0, 100.0, 0.0), (0.0, 99.001, 0.0), true),
+            ("exact lower y edge", (0.0, 100.0, 0.0), (0.0, 99.0, 0.0), false),
+            ("inside upper y", (0.0, 100.0, 0.0), (0.0, 102.299, 0.0), true),
+            ("exact upper y edge", (0.0, 100.0, 0.0), (0.0, 102.3, 0.0), false),
+            ("negative x/z inside", (-10.5, 100.0, -20.5), (-12.049, 100.0, -22.049), true),
+            ("negative x/z outside", (-10.5, 100.0, -20.5), (-12.051, 100.0, -22.051), false),
+        ] {
+            assert_eq!(grounded_arrow_is_collected_at(player, arrow), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn grounded_arrow_pickup_keeps_the_existing_rider_approximation() {
+        let mut w = air_world();
+        spawn_test_player(&mut w, 44, (0.0, 100.0, 0.0));
+        let cart = w.spawn_minecart((0, 100, 0), 0.0, 0.0);
+        assert_eq!(w.seat_minecart(cart, 44), Some(true));
+        let id = w.shoot_arrow(None, (0.0, 100.0, 0.0), (0.0, 0.0, 0.0));
+        w.tick_projectiles();
+        w.projectiles.get_mut(&id).unwrap().in_ground = true;
+
+        // Native uses the player/vehicle AABB union. This currently retains the
+        // old proximity fallback for riders because vehicle query geometry is
+        // outside this walking-player slice.
+        assert!(w.tick_projectiles().removed.contains(&id));
+        assert_eq!(w.inventories[&44].total_items(), 1);
     }
 
     #[test]
