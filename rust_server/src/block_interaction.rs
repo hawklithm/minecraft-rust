@@ -793,6 +793,18 @@ pub struct BroadcastEntry {
     pub only: Option<u64>,
 }
 
+/// A listener exceeded the shared broadcast log budget. The connection must
+/// close instead of skipping unread packets and continuing its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastReadError {
+    Overflowed,
+}
+
+/// Shared-log limits are payload bytes plus an independent bound on entry
+/// metadata. A listener that blocks either budget is failed closed.
+pub const MAX_BROADCAST_LOG_ENTRIES: usize = 8192;
+pub const MAX_BROADCAST_LOG_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), bool)> {
     let mut off = 0usize;
     let entity = read_varint(payload, &mut off) as i32;
@@ -1274,6 +1286,13 @@ pub struct BlockWorld {
     pub broadcast_log: Vec<crate::block_interaction::BroadcastEntry>,
     /// E145: 每个连接的广播游标（index into `broadcast_log`）。
     pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
+    /// Payload bytes retained by `broadcast_log`; kept in sync on append,
+    /// prefix trim, idle reclaim, and fail-closed overflow eviction.
+    broadcast_log_payload_bytes: usize,
+    /// Sticky until listener cleanup. A key in this set must never read from
+    /// the log again, even though its cursor was removed to unblock healthy
+    /// listeners and reclaim the prefix.
+    overflowed_broadcast_listeners: std::collections::BTreeSet<u64>,
     /// E156: exact per-connection chunk tracking sets used by both chunk
     /// streaming and entity/block visibility. Reverse index makes a chunk's
     /// watcher set explicit, like `ServerChunkCache` tracking.
@@ -1469,6 +1488,8 @@ impl BlockWorld {
             minecarts: std::collections::BTreeMap::new(),
             broadcast_log: Vec::new(),
             broadcast_cursors: std::collections::BTreeMap::new(),
+            broadcast_log_payload_bytes: 0,
+            overflowed_broadcast_listeners: std::collections::BTreeSet::new(),
             player_tracked_chunks: std::collections::BTreeMap::new(),
             chunk_tracking_players: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
@@ -2995,7 +3016,19 @@ impl BlockWorld {
     /// Non-frozen sprint is currently bounded to at most four steps per normal
     /// tick-rate cadence; Native's cadence-free sprint scheduling is not yet
     /// reproduced by this API.
-    pub fn tick_simulation_at(&mut self, now: std::time::Instant) -> WorldSimulationBatch {
+    ///
+    /// `on_step` runs immediately after each step while that step's block/entity
+    /// state is still current, before the next step mutates it. Production
+    /// tickers use this to build the per-step packet snapshot in order; unit
+    /// tests use the closure-free wrapper below.
+    pub fn tick_simulation_at_with<F>(
+        &mut self,
+        now: std::time::Instant,
+        mut on_step: F,
+    ) -> WorldSimulationBatch
+    where
+        F: FnMut(&mut BlockWorld, &WorldSimulationStep),
+    {
         const MAX_CATCH_UP: u32 = 4;
 
         let Some(mut last) = self.last_world_tick else {
@@ -3050,6 +3083,8 @@ impl BlockWorld {
             step.random_tick_updates = self.tick_random_ticks();
             step.game_time = self.clock.game_time;
             self.align_simulation_clocks(step_time);
+            // Serialize this step's world state before the next step mutates it.
+            on_step(self, &step);
             batch.steps.push(step);
             last = step_time;
         }
@@ -3071,6 +3106,12 @@ impl BlockWorld {
             self.last_world_tick = Some(last);
         }
         batch
+    }
+
+    /// Test/compat wrapper for callers that do not need per-step packet
+    /// serialization. Production runners must use `tick_simulation_at_with`.
+    pub fn tick_simulation_at(&mut self, now: std::time::Instant) -> WorldSimulationBatch {
+        self.tick_simulation_at_with(now, |_, _| {})
     }
 
     fn align_simulation_clocks(&mut self, now: std::time::Instant) {
@@ -3095,16 +3136,6 @@ impl BlockWorld {
         step.spawns = self.tick_spawns(self.difficulty != crate::food::Difficulty::Peaceful);
         step.ai = self.tick_ai();
         step.projectiles = self.tick_projectiles();
-        for hit in &step.projectiles.hits {
-            if hit.spectral {
-                self.apply_spectral_arrow_glowing_to_mob(hit.victim);
-            }
-        }
-        for hit in &step.projectiles.player_hits {
-            if hit.spectral {
-                self.apply_spectral_arrow_glowing_to_player(hit.victim_key);
-            }
-        }
         step.minecarts = self.tick_minecarts_one_simulation_step();
         self.sync_minecart_riders();
         step.redstone = self.tick_redstone();
@@ -5629,6 +5660,13 @@ impl BlockWorld {
         }
         self.pending_damage = rest;
         mine
+    }
+
+    /// Drain every queued damage event. The unique world ticker uses this to
+    /// build the per-step player-directed combat/death snapshot without one
+    /// connection stealing another connection's queue.
+    pub fn take_all_damage_events(&mut self) -> Vec<PendingDamage> {
+        std::mem::take(&mut self.pending_damage)
     }
 
     pub fn tick_vitals_at(&mut self, now: std::time::Instant) -> bool {
@@ -8657,12 +8695,16 @@ impl BlockWorld {
 
     /// 新连接加入：从日志末尾开始收看（不回放历史包）。
     pub fn register_broadcast_listener(&mut self, key: u64) {
+        if self.overflowed_broadcast_listeners.contains(&key) {
+            return;
+        }
         let len = self.broadcast_log.len();
         self.broadcast_cursors.insert(key, len);
     }
 
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
+        self.overflowed_broadcast_listeners.remove(&key);
         if let Some(chunks) = self.player_tracked_chunks.remove(&key) {
             for chunk in chunks {
                 if let Some(players) = self.chunk_tracking_players.get_mut(&chunk) {
@@ -8792,7 +8834,7 @@ impl BlockWorld {
         if packet_id == crate::game_packets_data::CB_REMOVE_ENTITIES {
             self.forget_removed_entities(&payload);
         }
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: None,
@@ -8804,7 +8846,7 @@ impl BlockWorld {
 
     /// E150：只发给一个连接的包（进入视图时补发 CB 1 / 离开时 CB 73）。
     pub fn send_to(&mut self, key: u64, packet_id: u32, payload: Vec<u8>) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: None,
@@ -8817,7 +8859,7 @@ impl BlockWorld {
     /// E150：方块更新按接收者 chunk 视图过滤（距离不设上限）。
     /// 依据 `ServerChunkCache.blockChanged` —— 只有跟踪该区块的玩家收到 CB 9。
     pub fn broadcast_block(&mut self, packet_id: u32, payload: Vec<u8>, pos: Pos) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some((pos.0 as f64, pos.1 as f64, pos.2 as f64)),
@@ -8842,7 +8884,7 @@ impl BlockWorld {
             let entity_id = read_varint(&payload, &mut off);
             self.mark_entity_seen(entity_id, origin, range);
         }
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
@@ -8862,7 +8904,7 @@ impl BlockWorld {
         range: f64,
         except: Option<u64>,
     ) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
@@ -8872,9 +8914,199 @@ impl BlockWorld {
         });
     }
 
-    /// 取走本连接游标之后的包，并推进游标。E146：实体包按接收者位置过滤；
-    /// E149：再按接收者的 chunk 视图（`ChunkMap.isChunkTracked`）过滤。
+    fn append_broadcast(&mut self, mut entry: BroadcastEntry) {
+        if self.broadcast_cursors.is_empty() {
+            self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
+            return;
+        }
+
+        if self.broadcast_cursors.keys().all(|key| !Self::entry_may_reach_listener(&entry, *key)) {
+            return;
+        }
+
+        // Payloads are retained for every listener until the slowest cursor
+        // advances. Normalize oversized spare capacity before charging the
+        // shared budget; then account for the capacity actually retained.
+        entry.payload.shrink_to_fit();
+        let payload_bytes = entry.payload.capacity();
+        if payload_bytes > MAX_BROADCAST_LOG_PAYLOAD_BYTES {
+            let recipients: Vec<u64> = self.broadcast_cursors.keys().copied()
+                .filter(|key| Self::entry_may_reach_listener(&entry, *key))
+                .collect();
+            for key in recipients {
+                self.fail_broadcast_listener(key);
+            }
+            return;
+        }
+
+        loop {
+            if self.broadcast_log.len() < MAX_BROADCAST_LOG_ENTRIES
+                && self.broadcast_log_payload_bytes.saturating_add(payload_bytes)
+                    <= MAX_BROADCAST_LOG_PAYLOAD_BYTES
+            {
+                break;
+            }
+
+            // Compact the whole retained window before evicting a listener.
+            // This can remove interleaved entries only when every live listener
+            // has consumed them or packet metadata proves they cannot receive
+            // them. Position/chunk/range visibility is deliberately unknown.
+            let listeners: Vec<u64> = self.broadcast_cursors.keys().copied().collect();
+            for key in listeners {
+                self.advance_definitely_irrelevant_prefix(key);
+            }
+            self.compact_broadcast_log();
+            if self.broadcast_log.len() < MAX_BROADCAST_LOG_ENTRIES
+                && self.broadcast_log_payload_bytes.saturating_add(payload_bytes)
+                    <= MAX_BROADCAST_LOG_PAYLOAD_BYTES
+            {
+                break;
+            }
+            let Some(key) = self.select_broadcast_overflow_listener() else {
+                break;
+            };
+            self.fail_broadcast_listener(key);
+        }
+
+        if self.broadcast_cursors.is_empty() {
+            // All current listeners failed closed; future listeners begin at
+            // the new tail and must not replay packets from before they joined.
+            self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
+            return;
+        }
+
+        if self.broadcast_cursors.keys().all(|key| !Self::entry_may_reach_listener(&entry, *key)) {
+            return;
+        }
+
+        self.broadcast_log_payload_bytes = self.broadcast_log_payload_bytes.saturating_add(payload_bytes);
+        self.broadcast_log.push(entry);
+    }
+
+    fn entry_may_reach_listener(entry: &BroadcastEntry, key: u64) -> bool {
+        if entry.only.is_some_and(|only| only != key) {
+            return false;
+        }
+        entry.except != Some(key)
+    }
+
+    fn advance_definitely_irrelevant_prefix(&mut self, key: u64) {
+        let Some(mut cursor) = self.broadcast_cursors.get(&key).copied() else {
+            return;
+        };
+        while cursor < self.broadcast_log.len()
+            && !Self::entry_may_reach_listener(&self.broadcast_log[cursor], key)
+        {
+            cursor += 1;
+        }
+        self.broadcast_cursors.insert(key, cursor);
+    }
+
+    fn compact_broadcast_log(&mut self) {
+        if self.broadcast_log.is_empty() {
+            return;
+        }
+        let cursors: Vec<(u64, usize)> = self.broadcast_cursors.iter()
+            .map(|(&key, &cursor)| (key, cursor))
+            .collect();
+        let mut new_cursors: std::collections::BTreeMap<u64, usize> = cursors.iter()
+            .map(|(key, _)| (*key, 0))
+            .collect();
+        let mut compacted = Vec::with_capacity(self.broadcast_log.len());
+        let old_log = std::mem::take(&mut self.broadcast_log);
+        let mut retained_bytes = 0usize;
+
+        for (index, entry) in old_log.into_iter().enumerate() {
+            let can_remove = cursors.iter().all(|(key, cursor)| {
+                *cursor > index || !Self::entry_may_reach_listener(&entry, *key)
+            });
+            if can_remove {
+                continue;
+            }
+            retained_bytes = retained_bytes.saturating_add(entry.payload.capacity());
+            for (key, cursor) in &cursors {
+                if *cursor > index {
+                    *new_cursors.get_mut(key).expect("cursor snapshot key") += 1;
+                }
+            }
+            compacted.push(entry);
+        }
+
+        self.broadcast_log = compacted;
+        self.broadcast_log_payload_bytes = retained_bytes;
+        for (key, cursor) in new_cursors {
+            self.broadcast_cursors.insert(key, cursor);
+        }
+    }
+
+    fn select_broadcast_overflow_listener(&self) -> Option<u64> {
+        let listeners: Vec<(u64, usize)> = self.broadcast_cursors.iter()
+            .map(|(&key, &cursor)| (key, cursor))
+            .collect();
+        let mut exclusive: std::collections::BTreeMap<u64, (usize, usize)> = listeners.iter()
+            .map(|(key, _)| (*key, (0, 0)))
+            .collect();
+        for (index, entry) in self.broadcast_log.iter().enumerate() {
+            let blockers: Vec<u64> = listeners.iter()
+                .filter_map(|(key, cursor)| {
+                    (*cursor <= index && Self::entry_may_reach_listener(entry, *key)).then_some(*key)
+                })
+                .collect();
+            if blockers.len() == 1 {
+                let (bytes, count) = exclusive.get_mut(&blockers[0]).expect("live listener score");
+                *bytes = bytes.saturating_add(entry.payload.capacity());
+                *count = count.saturating_add(1);
+            }
+        }
+        if let Some((&key, _score)) = exclusive.iter()
+            .filter(|(_, score)| score.0 > 0 || score.1 > 0)
+            .max_by_key(|(_, score)| (score.0, score.1))
+        {
+            return Some(key);
+        }
+        // If every retained packet is shared by multiple stalled listeners,
+        // evict one of the earliest cursors, then recompute after compaction.
+        listeners.into_iter().min_by_key(|(key, cursor)| (*cursor, *key)).map(|(key, _)| key)
+    }
+
+    fn fail_broadcast_listener(&mut self, key: u64) {
+        if self.broadcast_cursors.remove(&key).is_some() {
+            self.overflowed_broadcast_listeners.insert(key);
+        }
+        self.trim_broadcast();
+    }
+
+    /// True while a connection key is sticky-failed due to missed broadcast
+    /// data. Cleanup removes this marker before the same runtime key can join.
+    pub fn broadcast_listener_overflowed(&self, key: u64) -> bool {
+        self.overflowed_broadcast_listeners.contains(&key)
+    }
+
+    /// Checked production API. An overflowed listener cannot skip to the tail.
+    pub fn take_broadcast_checked(
+        &mut self,
+        key: u64,
+    ) -> Result<Vec<(u32, Vec<u8>)>, BroadcastReadError> {
+        if self.overflowed_broadcast_listeners.contains(&key) {
+            return Err(BroadcastReadError::Overflowed);
+        }
+        Ok(self.take_broadcast_inner(key))
+    }
+
+    /// Compatibility helper for existing tests/tools. It panics on an
+    /// overflowed key so callers cannot accidentally hide data loss.
     pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
+        assert!(
+            !self.overflowed_broadcast_listeners.contains(&key),
+            "overflowed broadcast listener must fail closed via take_broadcast_checked"
+        );
+        self.take_broadcast_inner(key)
+    }
+
+    /// Drain packets and advance the cursor, preserving visibility filtering.
+    fn take_broadcast_inner(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
         let cursor = self
             .broadcast_cursors
             .get(&key)
@@ -8920,18 +9152,31 @@ impl BlockWorld {
         out
     }
 
+    /// Drop the whole broadcast log when nobody is subscribed. The unique
+    /// world ticker calls this every tick so an empty dedicated server does not
+    /// accumulate entity/block packets for players that do not exist.
+    pub fn reclaim_broadcast_if_idle(&mut self) {
+        if self.broadcast_cursors.is_empty() {
+            self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
+        }
+    }
+
     /// 所有游标都越过的前缀可以丢弃。
     fn trim_broadcast(&mut self) {
         let Some(&min) = self.broadcast_cursors.values().min() else {
             if self.broadcast_cursors.is_empty() {
                 self.broadcast_log.clear();
+                self.broadcast_log_payload_bytes = 0;
             }
             return;
         };
         if min == 0 {
             return;
         }
+        let removed_bytes: usize = self.broadcast_log.iter().take(min).map(|entry| entry.payload.capacity()).sum();
         self.broadcast_log.drain(..min);
+        self.broadcast_log_payload_bytes = self.broadcast_log_payload_bytes.saturating_sub(removed_bytes);
         for cursor in self.broadcast_cursors.values_mut() {
             *cursor -= min;
         }
@@ -22816,6 +23061,210 @@ mod broadcast_tests {
         assert_eq!(w.broadcast_log.len(), 1);
         assert_eq!(w.take_broadcast(1), vec![(9, vec![7])]);
         assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn entry_limit_fails_only_the_listener_blocking_reclamation() {
+        let mut w = BlockWorld::new(39);
+        w.register_broadcast_listener(1); // deliberately stalled
+        w.register_broadcast_listener(2); // drains every packet
+        for id in 0..MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.broadcast(9, id.to_be_bytes().to_vec());
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert_eq!(w.broadcast_log.len(), MAX_BROADCAST_LOG_ENTRIES);
+        w.broadcast(9, b"after-limit".to_vec());
+
+        assert!(w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, b"after-limit".to_vec())]);
+        assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn payload_byte_limit_accepts_exact_boundary_then_fails_the_stalled_listener() {
+        let mut w = BlockWorld::new(40);
+        w.register_broadcast_listener(1); // deliberately stalled
+        w.register_broadcast_listener(2);
+        let boundary = vec![0x5A; MAX_BROADCAST_LOG_PAYLOAD_BYTES];
+        w.broadcast(9, boundary.clone());
+        assert_eq!(w.broadcast_log_payload_bytes, MAX_BROADCAST_LOG_PAYLOAD_BYTES);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, boundary)]);
+
+        w.broadcast(10, vec![1]);
+        assert!(w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(10, vec![1])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn individually_oversized_packet_fails_all_current_listeners() {
+        let mut w = BlockWorld::new(41);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.broadcast(9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+        for key in [1, 2] {
+            assert!(w.broadcast_listener_overflowed(key));
+            assert_eq!(w.take_broadcast_checked(key), Err(BroadcastReadError::Overflowed));
+        }
+    }
+
+    #[test]
+    fn oversized_targeted_packet_fails_only_its_live_recipient() {
+        let mut w = BlockWorld::new(44);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.send_to(2, 9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        w.broadcast(10, vec![7]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![7])]);
+        assert_eq!(w.take_broadcast_checked(2), Err(BroadcastReadError::Overflowed));
+
+        let mut absent = BlockWorld::new(45);
+        absent.register_broadcast_listener(1);
+        absent.send_to(99, 9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert!(!absent.broadcast_listener_overflowed(1));
+        absent.broadcast(10, vec![8]);
+        assert_eq!(absent.take_broadcast_checked(1).unwrap(), vec![(10, vec![8])]);
+    }
+
+    #[test]
+    fn floods_definitely_irrelevant_to_a_listener_do_not_evict_it() {
+        let mut w = BlockWorld::new(46);
+        w.register_broadcast_listener(1); // floods are only for listener 2
+        w.register_broadcast_listener(2);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), Vec::new());
+        w.broadcast(10, vec![1]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![1])]);
+        assert_eq!(w.take_broadcast_checked(2), Err(BroadcastReadError::Overflowed));
+
+        let mut excepted = BlockWorld::new(47);
+        excepted.register_broadcast_listener(1);
+        excepted.register_broadcast_listener(2);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            excepted.broadcast_entity_except(9, id.to_be_bytes().to_vec(), (0.0, 0.0, 0.0), 64.0, Some(1));
+        }
+        assert!(!excepted.broadcast_listener_overflowed(1));
+        assert!(excepted.broadcast_listener_overflowed(2));
+        excepted.broadcast(10, vec![2]);
+        assert_eq!(excepted.take_broadcast_checked(1).unwrap(), vec![(10, vec![2])]);
+    }
+
+    #[test]
+    fn compaction_removes_interleaved_entries_consumed_or_irrelevant_to_everyone() {
+        let mut w = BlockWorld::new(49);
+        w.register_broadcast_listener(1); // leaves the shared packet unread
+        w.register_broadcast_listener(2); // drains its own packets
+        w.broadcast(1, vec![0xAA]);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xAA])]);
+        for id in 0..=(MAX_BROADCAST_LOG_ENTRIES + 2) as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xAA])]);
+        assert!(w.broadcast_log.is_empty());
+
+        let mut excepted = BlockWorld::new(50);
+        excepted.register_broadcast_listener(1);
+        excepted.register_broadcast_listener(2);
+        excepted.broadcast(1, vec![0xBB]);
+        assert_eq!(excepted.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xBB])]);
+        for id in 0..=(MAX_BROADCAST_LOG_ENTRIES + 2) as u32 {
+            excepted.broadcast_entity_except(9, id.to_be_bytes().to_vec(), (0.0, 0.0, 0.0), 64.0, Some(1));
+            assert_eq!(excepted.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert!(!excepted.broadcast_listener_overflowed(1));
+        assert!(!excepted.broadcast_listener_overflowed(2));
+        assert_eq!(excepted.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xBB])]);
+        assert!(excepted.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn few_shared_packets_do_not_make_the_lightly_lagging_listener_lose_to_flood() {
+        let mut w = BlockWorld::new(51);
+        w.register_broadcast_listener(1); // one unread shared packet
+        w.register_broadcast_listener(2);
+        w.broadcast(1, vec![0xCC]);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xCC])]);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+        }
+
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xCC])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+        assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn listeners_consuming_at_the_same_rate_do_not_overflow() {
+        let mut w = BlockWorld::new(52);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        for id in 0..(MAX_BROADCAST_LOG_ENTRIES as u32 + 100) {
+            let payload = id.to_be_bytes().to_vec();
+            w.broadcast(9, payload.clone());
+            assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(9, payload.clone())]);
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, payload)]);
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn payload_capacity_is_shrunk_and_capacity_is_charged_to_the_budget() {
+        let mut w = BlockWorld::new(48);
+        w.register_broadcast_listener(1);
+        let mut payload = Vec::with_capacity(MAX_BROADCAST_LOG_PAYLOAD_BYTES * 2);
+        payload.push(1);
+        w.broadcast(9, payload);
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert_eq!(w.broadcast_log_payload_bytes, w.broadcast_log[0].payload.capacity());
+        assert!(w.broadcast_log_payload_bytes <= MAX_BROADCAST_LOG_PAYLOAD_BYTES);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(9, vec![1])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn overflow_marker_is_sticky_until_cleanup_then_same_key_can_rejoin() {
+        let mut w = BlockWorld::new(42);
+        w.register_broadcast_listener(1);
+        w.broadcast(9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+
+        w.register_broadcast_listener(1);
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        w.drop_broadcast_listener(1);
+        w.register_broadcast_listener(1);
+        assert!(!w.broadcast_listener_overflowed(1));
+        w.broadcast(10, vec![7]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![7])]);
+    }
+
+    #[test]
+    fn no_listeners_never_accumulate_broadcast_payloads() {
+        let mut w = BlockWorld::new(43);
+        w.broadcast(9, vec![1; 1024]);
+        w.send_to(99, 10, vec![2; 2048]);
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
     }
 
     #[test]
