@@ -501,6 +501,33 @@ pub fn full_chunk_to_nbt_with_native_tick_lists_and_bounds(
     Ok(c)
 }
 
+/// Profile-aware writer that keeps the chunk's opaque Native structure data.
+/// `None` uses the historical empty structures compound for generated chunks.
+pub fn full_chunk_to_nbt_with_native_tick_lists_and_bounds_and_structures(
+    x: i32,
+    z: i32,
+    status: &str,
+    last_update: i64,
+    inhabited_time: i64,
+    sections: &[(i8, Compound)],
+    heightmaps: &[(String, Vec<i64>)],
+    block_ticks: Option<&[Tag]>,
+    fluid_ticks: Option<&[Tag]>,
+    post_processing: &[(i32, i32, i32)],
+    min_y: i32,
+    section_count: usize,
+    structures: Option<&Compound>,
+) -> Result<Compound, String> {
+    let mut chunk = full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+        x, z, status, last_update, inhabited_time, sections, heightmaps,
+        block_ticks, fluid_ticks, post_processing, min_y, section_count,
+    )?;
+    if let Some(structures) = structures {
+        chunk.put("structures", Tag::Compound(structures.clone()));
+    }
+    Ok(chunk)
+}
+
 /// Full chunk read (parse() inverse).
 pub struct ChunkNbt {
     pub x: i32,
@@ -518,6 +545,8 @@ pub struct ChunkNbt {
     pub block_ticks: Option<Vec<Tag>>,
     pub fluid_ticks: Option<Vec<Tag>>,
     pub post_processing: Vec<(i32,i32,i32)>,
+    /// Opaque chunk structure starts/references, retained for safe save-back.
+    pub structures: Option<Compound>,
 }
 
 fn optional_tick_list(c: &Compound, name: &str) -> Result<Option<Vec<Tag>>, String> {
@@ -626,24 +655,10 @@ fn full_chunk_from_nbt_with_bounds_mode(
             }
         }
 
-        // Structure starts/references are not represented in WorldChunk.
-        // Native writes these as a compound with empty `starts` and
-        // `References` compounds for chunks with no structure data. Preserve
-        // that common empty shape, but reject any payload that would be lost.
-        let structures = match c.get("structures") {
-            Some(Tag::Compound(structures)) => structures,
+        match c.get("structures") {
+            Some(Tag::Compound(_)) => {}
             Some(_) => return Err("Native structures is not a compound".into()),
             None => return Err("Native chunk is missing structures".into()),
-        };
-        for (key, value) in structures.iter() {
-            match key.as_str() {
-                "starts" | "References" => match value {
-                    Tag::Compound(entries) if entries.is_empty() => {}
-                    Tag::Compound(_) => return Err(format!("Native structures.{key} is non-empty and cannot be preserved")),
-                    _ => return Err(format!("Native structures.{key} is not a compound")),
-                },
-                _ => return Err(format!("unknown Native structures field {key}")),
-            }
         }
     }
     let get_i32 = |n: &str| match c.get(n) { Some(Tag::Int(i)) => *i, _ => 0 };
@@ -789,6 +804,10 @@ fn full_chunk_from_nbt_with_bounds_mode(
         block_ticks,
         fluid_ticks,
         post_processing,
+        structures: match c.get("structures") {
+            Some(Tag::Compound(structures)) => Some(structures.clone()),
+            _ => None,
+        },
     })
 }
 
@@ -829,6 +848,14 @@ pub fn chunk_bytes(c: &Compound) -> Vec<u8> {
 
 pub fn chunk_from_bytes(buf: &[u8]) -> Result<Compound, nbt::NbtError> {
     let (_name, c) = nbt::from_bytes_utf16(buf)?;
+    Ok(c)
+}
+
+/// Parse source bytes for strict Native chunk loading. Only the root
+/// `structures` subtree receives wire-faithful list handling; the legacy
+/// parser above retains its historical logical mixed-list behavior.
+pub fn chunk_from_bytes_native(buf: &[u8]) -> Result<Compound, nbt::NbtError> {
+    let (_name, c) = nbt::from_bytes_native_chunk_utf16(buf)?;
     Ok(c)
 }
 
@@ -1280,10 +1307,18 @@ mod tests {
             let mut starts = Compound::new();
             starts.put_int("example", 1);
             structures_with_start.put_compound("starts", starts);
-            has_structure_data.put_compound("structures", structures_with_start);
-            assert!(full_chunk_from_nbt_native_with_bounds(
+            has_structure_data.put_compound("structures", structures_with_start.clone());
+            let decoded = full_chunk_from_nbt_native_with_bounds(
                 &has_structure_data, min_y, section_count,
-            ).is_err(), "structure data must not be discarded");
+            ).expect("opaque Native structures compound is accepted");
+            assert_eq!(decoded.structures.as_ref(), Some(&structures_with_start),
+                "non-empty and unknown structure fields must be retained exactly");
+
+            let mut malformed_structures = common_empty_structures.clone();
+            malformed_structures.put_string("structures", "not-a-compound");
+            assert!(full_chunk_from_nbt_native_with_bounds(
+                &malformed_structures, min_y, section_count,
+            ).is_err(), "wrong Native structures type must fail closed");
 
             let mut proto = root.clone();
             proto.put_string("Status", "features");

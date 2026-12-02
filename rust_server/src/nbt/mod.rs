@@ -51,6 +51,8 @@ pub enum Tag {
     /// An unpaired Java UTF16 string cannot be stored in Rust String.
     String16(Vec<u16>),
     List(Vec<Tag>),
+    /// A wire-faithful list used only for opaque Native chunk structures.
+    NativeList(NativeList),
     Compound(Compound),
     IntArray(Vec<i32>),
     LongArray(Vec<i64>),
@@ -67,7 +69,7 @@ impl Tag {
             Tag::Double(_) => TAG_DOUBLE,
             Tag::ByteArray(_) => TAG_BYTE_ARRAY,
             Tag::String(_) | Tag::String16(_) => TAG_STRING,
-            Tag::List(_) => TAG_LIST,
+            Tag::List(_) | Tag::NativeList(_) => TAG_LIST,
             Tag::Compound(_) => TAG_COMPOUND,
             Tag::IntArray(_) => TAG_INT_ARRAY,
             Tag::LongArray(_) => TAG_LONG_ARRAY,
@@ -85,6 +87,33 @@ pub enum NbtError {
     InvalidUtf16,
     StringTooLong,
     InvalidValue,
+}
+
+/// An NBT list whose declared element type must survive even when it is empty.
+/// Native structure payloads use this form so parsing and writing do not
+/// normalize typed empty lists or the project's legacy mixed-list wrappers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeList {
+    element_type: u8,
+    items: Vec<Tag>,
+}
+
+impl NativeList {
+    pub fn new(element_type: u8, items: Vec<Tag>) -> Result<Self, NbtError> {
+        if element_type > TAG_LONG_ARRAY {
+            return Err(NbtError::BadType(element_type));
+        }
+        if items.len() > i32::MAX as usize
+            || (element_type == TAG_END && !items.is_empty())
+            || items.iter().any(|item| item.type_id() != element_type)
+        {
+            return Err(NbtError::InvalidValue);
+        }
+        Ok(Self { element_type, items })
+    }
+
+    pub fn element_type(&self) -> u8 { self.element_type }
+    pub fn items(&self) -> &Vec<Tag> { &self.items }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +220,13 @@ fn write_tag_payload_mode(tag:&Tag,out:&mut Vec<u8>,file:bool){
                 }else{write_tag_payload_mode(tag,out,file);}
             }
         }
+        Tag::NativeList(list) => {
+            out.push(list.element_type);
+            out.extend_from_slice(&(list.items.len() as i32).to_be_bytes());
+            for item in &list.items {
+                write_tag_payload_mode(item, out, file);
+            }
+        }
         Tag::Compound(c) => write_compound_mode(c,out,file),
         Tag::IntArray(v) => {
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
@@ -235,6 +271,13 @@ pub fn to_bytes_unnamed(root: &Compound) -> Vec<u8> {
 // Decoding
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    Legacy,
+    NativeChunk,
+    NativeStructures,
+}
+
 fn read_tag(
     buf: &[u8],
     off: &mut usize,
@@ -242,6 +285,18 @@ fn read_tag(
     depth: u32,
     used: &mut u64,
     quota: u64,
+) -> Result<Tag, NbtError> {
+    read_tag_mode(buf, off, ty, depth, used, quota, ParseMode::Legacy)
+}
+
+fn read_tag_mode(
+    buf: &[u8],
+    off: &mut usize,
+    ty: u8,
+    depth: u32,
+    used: &mut u64,
+    quota: u64,
+    mode: ParseMode,
 ) -> Result<Tag, NbtError> {
     if *off > buf.len() {
         return Err(NbtError::Eof);
@@ -339,13 +394,17 @@ fn read_tag(
             }
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                let tag=read_tag(buf, off, elem, depth + 1, used, quota)?;
-                let tag=if elem==TAG_COMPOUND{match tag{
+                let tag=read_tag_mode(buf, off, elem, depth + 1, used, quota, mode)?;
+                let tag=if mode != ParseMode::NativeStructures && elem==TAG_COMPOUND{match tag{
                     Tag::Compound(mut c)if c.len()==1&&c.contains("")=>c.remove("").expect("existing empty key"),
                     other=>other,
                 }}else{tag};items.push(tag);
             }
-            Ok(Tag::List(items))
+            if mode == ParseMode::NativeStructures {
+                Ok(Tag::NativeList(NativeList::new(elem, items)?))
+            } else {
+                Ok(Tag::List(items))
+            }
         }
         TAG_COMPOUND => {
             let mut c = Compound::new();
@@ -361,7 +420,14 @@ fn read_tag(
                 }
                 let name=read_java_utf16(buf,off)?;
                 *used+=name.len()as u64*2;if *used>quota{return Err(NbtError::QuotaExceeded);}
-                let v = read_tag(buf, off, t, depth + 1, used, quota)?;
+                let child_mode = if mode == ParseMode::NativeChunk && depth == 0
+                    && name.as_slice() == &[115, 116, 114, 117, 99, 116, 117, 114, 101, 115]
+                {
+                    ParseMode::NativeStructures
+                } else {
+                    mode
+                };
+                let v = read_tag_mode(buf, off, t, depth + 1, used, quota, child_mode)?;
                 c.put_utf16(&name, v);
             }
             Ok(Tag::Compound(c))
@@ -413,10 +479,23 @@ fn read_tag(
 
 /// Read a named root compound.
 pub fn from_bytes_utf16(buf:&[u8])->Result<(Vec<u16>,Compound),NbtError>{
+    from_bytes_utf16_mode(buf, ParseMode::Legacy)
+}
+
+/// Read a named Native chunk root while retaining exact list semantics under
+/// the root `structures` compound only.
+pub fn from_bytes_native_chunk_utf16(buf: &[u8]) -> Result<(Vec<u16>, Compound), NbtError> {
+    from_bytes_utf16_mode(buf, ParseMode::NativeChunk)
+}
+
+fn from_bytes_utf16_mode(
+    buf: &[u8],
+    mode: ParseMode,
+) -> Result<(Vec<u16>, Compound), NbtError> {
     let Some(&kind)=buf.first()else{return Err(NbtError::Eof)};
     if kind!=TAG_COMPOUND{return Err(NbtError::BadType(kind));}
     let mut off=1;let name=read_java_utf16(buf,&mut off)?;let mut used=0;
-    match read_tag(buf,&mut off,TAG_COMPOUND,0,&mut used,DEFAULT_QUOTA)?{
+    match read_tag_mode(buf,&mut off,TAG_COMPOUND,0,&mut used,DEFAULT_QUOTA,mode)?{
         Tag::Compound(root)=>Ok((name,root)),_=>Err(NbtError::InvalidValue),
     }
 }
@@ -468,6 +547,76 @@ mod tests {
         let (name, back) = from_bytes(&bytes).unwrap();
         assert_eq!(name, "root");
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn native_chunk_parser_preserves_structures_lists_only_in_opt_in_mode() {
+        let mut literal_empty_key = Compound::new();
+        literal_empty_key.put_string("", "keep-literal-empty-key");
+
+        let empty_compounds = Tag::NativeList(
+            NativeList::new(TAG_COMPOUND, Vec::new()).unwrap(),
+        );
+        let empty_strings = Tag::NativeList(
+            NativeList::new(TAG_STRING, Vec::new()).unwrap(),
+        );
+        let nested_empty = Tag::NativeList(NativeList::new(
+            TAG_LIST,
+            vec![Tag::NativeList(NativeList::new(TAG_COMPOUND, Vec::new()).unwrap())],
+        ).unwrap());
+        let literal_compounds = Tag::NativeList(NativeList::new(
+            TAG_COMPOUND,
+            vec![Tag::Compound(literal_empty_key.clone())],
+        ).unwrap());
+
+        let mut structures = Compound::new();
+        structures.put("empty_compounds", empty_compounds.clone());
+        structures.put("empty_strings", empty_strings.clone());
+        structures.put("nested_empty", nested_empty.clone());
+        structures.put("literal_compounds", literal_compounds.clone());
+
+        let mut root = Compound::new();
+        root.put_compound("structures", structures.clone());
+        root.put("outside_empty", Tag::List(Vec::new()));
+        root.put_list("legacy_mixed", vec![Tag::String("old".into()), Tag::Int(3)]);
+        let bytes = to_bytes(&root, "");
+
+        let (_, native) = from_bytes_native_chunk_utf16(&bytes).unwrap();
+        assert_eq!(native.get_compound("structures"), Some(&structures));
+        assert!(matches!(native.get("outside_empty"), Some(Tag::List(values)) if values.is_empty()),
+            "the opt-in mode is limited to the root structures subtree");
+        assert!(matches!(native.get("legacy_mixed"), Some(Tag::List(values))
+            if values == &vec![Tag::String("old".into()), Tag::Int(3)]),
+            "ordinary fields keep the existing mixed-list wrapper semantics");
+        assert_eq!(to_bytes(&native, ""), bytes, "Native structures bytes must round-trip exactly");
+        assert_eq!(to_bytes_checked(&native, "").unwrap(), bytes,
+            "checked file serialization must retain NativeList element ids too");
+        let mut network = Vec::new();
+        write_nbt_network_checked(&mut network, &empty_compounds).unwrap();
+        assert_eq!(network, [TAG_LIST, TAG_COMPOUND, 0, 0, 0, 0]);
+
+        let (_, legacy) = from_bytes_utf16(&bytes).unwrap();
+        let legacy_structures = legacy.get_compound("structures").unwrap();
+        assert!(matches!(legacy_structures.get("empty_compounds"), Some(Tag::List(items)) if items.is_empty()),
+            "the default parser keeps its historical list representation");
+        assert!(matches!(legacy_structures.get("literal_compounds"),
+            Some(Tag::List(items)) if items == &vec![Tag::String("keep-literal-empty-key".into())]),
+            "the default parser retains its historical wrapper unwrapping behavior");
+        assert_eq!(legacy.get_list("legacy_mixed").unwrap().len(), 2);
+
+        assert_eq!(NativeList::new(13, Vec::new()), Err(NbtError::BadType(13)));
+        assert_eq!(NativeList::new(TAG_STRING, vec![Tag::Int(1)]), Err(NbtError::InvalidValue));
+
+        let mut malformed = vec![TAG_COMPOUND];
+        write_java_utf(&mut malformed, "");
+        malformed.push(TAG_COMPOUND);
+        write_java_utf(&mut malformed, "structures");
+        malformed.push(TAG_LIST);
+        write_java_utf(&mut malformed, "bad_type");
+        malformed.push(13);
+        malformed.extend_from_slice(&0i32.to_be_bytes());
+        malformed.extend_from_slice(&[TAG_END, TAG_END]);
+        assert_eq!(from_bytes_native_chunk_utf16(&malformed), Err(NbtError::BadType(13)));
     }
 
     #[test]

@@ -583,6 +583,7 @@ mod tests {
             native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
+            native_structures: None,
         }
     }
 

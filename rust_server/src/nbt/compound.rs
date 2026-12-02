@@ -89,7 +89,11 @@ impl Compound {
         match self.entries.get(n) { Some(Tag::Compound(v)) => Some(v), _ => None }
     }
     pub fn get_list(&self, n: &str) -> Option<&Vec<Tag>> {
-        match self.entries.get(n) { Some(Tag::List(v)) => Some(v), _ => None }
+        match self.entries.get(n) {
+            Some(Tag::List(v)) => Some(v),
+            Some(Tag::NativeList(v)) => Some(v.items()),
+            _ => None,
+        }
     }
     pub fn get_byte_array(&self, n: &str) -> Option<&Vec<i8>> {
         match self.entries.get(n) { Some(Tag::ByteArray(v)) => Some(v), _ => None }

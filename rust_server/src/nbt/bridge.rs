@@ -93,6 +93,22 @@ fn payload_len(tag: &Tag, depth: u32, size: &mut usize) -> Result<(), NbtError> 
             }
             Ok(())
         }
+        Tag::NativeList(list) => {
+            let kind = list.element_type();
+            let values = list.items();
+            if kind > TAG_LONG_ARRAY
+                || values.len() > i32::MAX as usize
+                || (kind == TAG_END && !values.is_empty())
+                || values.iter().any(|value| value.type_id() != kind)
+            {
+                return Err(NbtError::InvalidValue);
+            }
+            add(size, 5)?;
+            for value in values {
+                payload_len(value, depth + 1, size)?;
+            }
+            Ok(())
+        }
     }
 }
 /// A generic network tag. Validate shape/string/depth/encoded-byte bounds before

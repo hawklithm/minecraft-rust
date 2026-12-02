@@ -22,6 +22,12 @@ pub fn to_snbt(tag: &Tag) -> String {
             "[{}]",
             items.iter().map(to_snbt).collect::<Vec<_>>().join(",")
         ),
+        // SNBT cannot express the declared element type of an empty list;
+        // this is a diagnostic rendering only, not a lossless representation.
+        Tag::NativeList(items) => format!(
+            "[{}]",
+            items.items().iter().map(to_snbt).collect::<Vec<_>>().join(",")
+        ),
         Tag::Compound(c) => {
             let body: Vec<String> = c
                 .iter_utf16()

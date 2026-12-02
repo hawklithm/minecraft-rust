@@ -320,7 +320,7 @@ impl NativeDimensionRegionStorage {
         let Some((_version, raw)) = file.read_chunk_checked(slot).map_err(|error| {
             format!("read {dimension} chunk ({chunk_x},{chunk_z}) in {}: {error}", path.display())
         })? else { return Ok(None) };
-        let compound = chunk_nbt::chunk_from_bytes(&raw)
+        let compound = chunk_nbt::chunk_from_bytes_native(&raw)
             .map_err(|error| format!("decode {dimension} chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
         let chunk = WorldChunk::from_full_chunk_nbt_native_with_profile(&compound, self.seed, self.profile)
             .map_err(|error| format!("decode {dimension} chunk ({chunk_x},{chunk_z}): {error}"))?;
@@ -336,7 +336,10 @@ impl NativeDimensionRegionStorage {
     pub fn save_chunk(&mut self, chunk: &WorldChunk) -> Result<(), String> {
         let region = region_of(chunk.x, chunk.z);
         let slot = chunk_slot(chunk.x, chunk.z);
-        let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
+        let mut native_nbt = chunk.to_full_chunk_nbt();
+        native_nbt.put_string("Status", "minecraft:full");
+        native_nbt.put_int("yPos", self.profile.min_y / 16);
+        let raw = chunk_nbt::chunk_bytes(&native_nbt);
         self.region_mut(region)?.write_chunk(slot, &raw)?;
         self.dirty.insert(region, ());
         self.chunks_saved += 1;
@@ -2568,6 +2571,7 @@ mod tests {
             native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
+            native_structures: None,
         }
     }
 
@@ -3697,13 +3701,8 @@ mod tests {
                 "wrong_data_version" => { root.put_int(chunk_nbt::DATA_VERSION_TAG, chunk_nbt::DATA_VERSION_26_3 - 1); }
                 "wrong_data_version_type" => { root.put_string(chunk_nbt::DATA_VERSION_TAG, "5023"); }
                 "non_full_status" => { root.put_string("Status", "features"); }
-                "non_empty_structures" => {
-                    let mut structures = root.get_compound("structures").unwrap().clone();
-                    let mut starts = Compound::new();
-                    starts.put_int("example", 1);
-                    structures.put_compound("starts", starts);
-                    root.put_compound("structures", structures);
-                }
+                "wrong_status_type" => { root.put_int("Status", 9); }
+                "wrong_structures_type" => { root.put_string("structures", "not-a-compound"); }
                 "non_empty_entities" => {
                     root.put_list("Entities", vec![Tag::Compound(Compound::new())]);
                 }
@@ -3714,6 +3713,7 @@ mod tests {
                 "wrong_native_entities_type" => { root.put_int("entities", 1); }
                 "unknown_root_field" => { root.put_int("future_field", 1); }
                 "wrong_y_pos" => { root.put_int("yPos", 1); }
+                "wrong_y_pos_type" => { root.put_string("yPos", "0"); }
                 "wrong_inhabited_time_type" => { root.put_int("InhabitedTime", 1); }
                 "wrong_light_on_type" => { root.put_int("isLightOn", 1); }
                 "short_heightmap" => {
@@ -3753,13 +3753,15 @@ mod tests {
             "wrong_data_version",
             "wrong_data_version_type",
             "non_full_status",
-            "non_empty_structures",
+            "wrong_status_type",
+            "wrong_structures_type",
             "non_empty_entities",
             "non_empty_native_entities",
             "wrong_entities_type",
             "wrong_native_entities_type",
             "unknown_root_field",
             "wrong_y_pos",
+            "wrong_y_pos_type",
             "wrong_inhabited_time_type",
             "wrong_light_on_type",
             "short_heightmap",
@@ -3787,6 +3789,149 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{kind} must not rewrite its source region");
             remove_test_dir_safely(&root);
         }
+    }
+
+    #[test]
+    fn native_storage_canonicalizes_default_y_pos_and_status_for_each_profile() {
+        let root = temp_dir("native_chunk_ypos_status");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(canonical_root, canonical_temp);
+        assert!(canonical_root.starts_with(&canonical_temp));
+
+        for (dimension, chunk, expected_y_pos) in [
+            (
+                DimensionKey::Overworld,
+                generate_chunk(0, 0, 42),
+                crate::terrain::DimensionProfile::OVERWORLD.min_y / 16,
+            ),
+            (
+                DimensionKey::TheNether,
+                nether_marker_chunk(0, 0, 42, AIR),
+                crate::terrain::DimensionProfile::THE_NETHER.min_y / 16,
+            ),
+        ] {
+            let initial_nbt = chunk.to_full_chunk_nbt();
+            assert_eq!(initial_nbt.get_int("yPos"), None, "fixture should exercise Native's yPos default");
+            assert_eq!(initial_nbt.get_string("Status"), Some("full"));
+
+            let region_root = dimension.region_root(&canonical_root);
+            std::fs::create_dir_all(&region_root).unwrap();
+            let mut region = RegionFile::new(crate::anvil::DEFAULT_VERSION);
+            region.write_chunk(
+                chunk_slot(0, 0),
+                &chunk_nbt::chunk_bytes(&initial_nbt),
+            ).unwrap();
+            let path = region_root.join("r.0.0.mca");
+            std::fs::write(&path, region.to_file_bytes_checked().unwrap()).unwrap();
+
+            let mut storage = NativeDimensionRegionStorage::new(&canonical_root, dimension, 42);
+            let loaded = storage.load_chunk_checked(0, 0).unwrap()
+                .expect("missing yPos uses the selected Native profile default");
+            storage.save_chunk(&loaded).unwrap();
+            storage.flush().unwrap();
+            drop(storage);
+
+            let mut file = std::fs::File::open(&path).unwrap();
+            let saved_region = RegionFile::from_reader_checked(&mut file, crate::anvil::DEFAULT_VERSION).unwrap();
+            let (_, saved_raw) = saved_region.read_chunk_checked(chunk_slot(0, 0)).unwrap().unwrap();
+            let saved_nbt = chunk_nbt::chunk_from_bytes_native(&saved_raw).unwrap();
+            assert_eq!(saved_nbt.get_int("yPos"), Some(expected_y_pos), "{dimension:?}");
+            assert_eq!(saved_nbt.get_string("Status"), Some("minecraft:full"), "{dimension:?}");
+
+            let mut reopened = NativeDimensionRegionStorage::new(&canonical_root, dimension, 42);
+            assert!(reopened.load_chunk_checked(0, 0).unwrap().is_some(), "{dimension:?} cold reopen");
+        }
+        remove_test_dir_safely(&canonical_root);
+    }
+
+    #[test]
+    fn legacy_world_storage_keeps_its_chunk_status_and_missing_y_pos_shape() {
+        let root = temp_dir("legacy_chunk_ypos_status");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let mut storage = WorldStorage::open(&canonical_root);
+        storage.save_chunk(&generate_chunk(0, 0, 42)).unwrap();
+        storage.flush().unwrap();
+
+        let path = canonical_root.join("region/r.0.0.mca");
+        let mut file = std::fs::File::open(path).unwrap();
+        let region = RegionFile::from_reader_checked(&mut file, crate::anvil::DEFAULT_VERSION).unwrap();
+        let (_, raw) = region.read_chunk_checked(chunk_slot(0, 0)).unwrap().unwrap();
+        let chunk = chunk_nbt::chunk_from_bytes(&raw).unwrap();
+        assert_eq!(chunk.get_string("Status"), Some("full"));
+        assert_eq!(chunk.get_int("yPos"), None);
+        remove_test_dir_safely(&canonical_root);
+    }
+
+    #[test]
+    fn native_structures_survive_storage_edit_save_and_cold_reopen() {
+        use crate::nbt::{NativeList, Tag};
+
+        let dir = temp_dir("native_structures_cold_reopen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(root, canonical_temp);
+        assert!(root.starts_with(&canonical_temp));
+
+        let mut structures = Compound::new();
+        let mut start = Compound::new();
+        start.put_string("id", "minecraft:fortress");
+        start.put_int_array("BB", vec![0, 20, 0, 20, 60, 20]);
+        let mut child = Compound::new();
+        child.put_string("id", "minecraft:bridge");
+        child.put_string("future_child_field", "preserve exactly");
+        start.put("Children", Tag::NativeList(
+            NativeList::new(crate::nbt::TAG_COMPOUND, vec![Tag::Compound(child)]).unwrap(),
+        ));
+        start.put("empty_future_children", Tag::NativeList(
+            NativeList::new(crate::nbt::TAG_COMPOUND, Vec::new()).unwrap(),
+        ));
+        let mut literal_empty_key = Compound::new();
+        literal_empty_key.put_string("", "literal" );
+        start.put("literal_empty_key_child", Tag::NativeList(
+            NativeList::new(crate::nbt::TAG_COMPOUND, vec![Tag::Compound(literal_empty_key)]).unwrap(),
+        ));
+        let mut starts = Compound::new();
+        starts.put_compound("minecraft:fortress", start);
+        let mut references = Compound::new();
+        references.put_long_array("minecraft:fortress", vec![0x1234_5678, -9]);
+        let mut opaque_future = Compound::new();
+        opaque_future.put_byte_array("opaque", vec![0, 1, 127, -1]);
+        opaque_future.put("typed_empty_strings", Tag::NativeList(
+            NativeList::new(crate::nbt::TAG_STRING, Vec::new()).unwrap(),
+        ));
+        structures.put_compound("starts", starts);
+        structures.put_compound("References", references);
+        structures.put_compound("future_native_field", opaque_future);
+
+        let netherrack = crate::blocks::BlockRegistry::builtin()
+            .id_of("netherrack")
+            .expect("registered netherrack block") as u32;
+        let mut chunk = nether_marker_chunk(0, 0, 42, netherrack);
+        chunk.native_structures = Some(structures.clone());
+        {
+            let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
+            storage.save_chunk(&chunk).unwrap();
+            storage.flush().unwrap();
+        }
+
+        let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
+        let mut loaded = storage.load_chunk_checked(0, 0).unwrap().unwrap();
+        assert_eq!(loaded.native_structures.as_ref(), Some(&structures));
+        loaded.set_block_in_section(2, 100, 3, crate::worldgen::SAND);
+        storage.save_chunk(&loaded).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        let mut reopened = NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
+        let cold = reopened.load_chunk_checked(0, 0).unwrap().unwrap();
+        assert_eq!(cold.native_structures.as_ref(), Some(&structures));
+        assert_eq!(cold.sections[6].get(2, 4, 3), crate::worldgen::SAND);
+        drop(reopened);
+        remove_test_dir_safely(&root);
     }
 
     #[test]

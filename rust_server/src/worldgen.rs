@@ -569,6 +569,8 @@ pub struct WorldChunk {
     pub native_light_on: bool,
     pub native_block_ticks: Option<Vec<crate::nbt::Tag>>,
     pub native_fluid_ticks: Option<Vec<crate::nbt::Tag>>,
+    /// Opaque Native structure starts/references retained across block edits.
+    pub native_structures: Option<Compound>,
 }
 
 /// Build a full chunk at `(chunk_x, chunk_z)` with the given seed.
@@ -744,6 +746,7 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         native_light_on: false,
         native_block_ticks: Some(Vec::new()),
         native_fluid_ticks: Some(Vec::new()),
+        native_structures: None,
     }
 }
 
@@ -788,6 +791,7 @@ pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk 
         native_light_on: false,
         native_block_ticks: Some(Vec::new()),
         native_fluid_ticks: Some(Vec::new()),
+        native_structures: None,
     }
 }
 
@@ -1087,7 +1091,7 @@ fn generate_chunk_from_densities(
         x: chunk_x, z: chunk_z, seed, sections, heightmaps, block_entities,
         generated_fluid_postprocess, native_last_update: 0,
         native_inhabited_time: 0, native_light_on: false,
-        native_block_ticks: Some(Vec::new()), native_fluid_ticks: Some(Vec::new()),
+        native_block_ticks: Some(Vec::new()), native_fluid_ticks: Some(Vec::new()), native_structures: None,
     }
 }
 
@@ -1339,7 +1343,7 @@ impl WorldChunk {
     pub fn to_full_chunk_nbt(&self) -> Compound {
         let min_y = self.min_y();
         let section_count = self.sections.len();
-        let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists_and_bounds(
+        let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists_and_bounds_and_structures(
             self.x,
             self.z,
             "full",
@@ -1352,6 +1356,7 @@ impl WorldChunk {
             &self.generated_fluid_postprocess,
             min_y,
             section_count,
+            self.native_structures.as_ref(),
         ).expect("WorldChunk post-processing marker outside its section bounds");
         c.put_bool("isLightOn", self.native_light_on);
         c.put("block_entities",
@@ -1504,6 +1509,7 @@ impl WorldChunk {
             native_light_on: strict_native && nbt.light_on,
             native_block_ticks: nbt.block_ticks,
             native_fluid_ticks: nbt.fluid_ticks,
+            native_structures: nbt.structures,
         })
     }
 
@@ -2112,6 +2118,7 @@ mod tests {
             native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
+        native_structures: None,
         };
         let before: Vec<i32> = HeightmapType::ALL.iter()
             .map(|kind| packed_height(&chunk, *kind, 0, 0)).collect();
@@ -2307,6 +2314,50 @@ mod tests {
         let legacy_nbt = legacy.to_full_chunk_nbt();
         assert_eq!(legacy_nbt.get_long("InhabitedTime"), Some(0));
         assert_eq!(legacy_nbt.get_bool("isLightOn"), Some(false));
+    }
+
+    #[test]
+    fn native_structures_are_opaque_across_edit_and_legacy_stays_tolerant() {
+        let mut structures = Compound::new();
+        let mut starts = Compound::new();
+        let mut fortress = Compound::new();
+        fortress.put_string("id", "minecraft:fortress");
+        fortress.put_int_array("BB", vec![0, 20, 0, 20, 60, 20]);
+        let mut child = Compound::new();
+        child.put_string("id", "minecraft:bridge");
+        fortress.put_list("Children", vec![Tag::Compound(child)]);
+        starts.put_compound("minecraft:fortress", fortress);
+        let mut references = Compound::new();
+        references.put_long_array("minecraft:fortress", vec![0x1234_5678]);
+        let mut future = Compound::new();
+        future.put_string("vendor_marker", "keep-me");
+        structures.put_compound("starts", starts);
+        structures.put_compound("References", references);
+        structures.put_compound("future_native_field", future);
+
+        let mut generated = generate_nether_chunk(0, 0, 42);
+        generated.native_structures = Some(structures.clone());
+        let input = generated.to_full_chunk_nbt();
+        let mut loaded = WorldChunk::from_full_chunk_nbt_native_with_profile(
+            &input, 42, crate::terrain::DimensionProfile::THE_NETHER,
+        ).unwrap();
+        assert_eq!(loaded.native_structures.as_ref(), Some(&structures));
+        loaded.set_block_in_section(2, 100, 3, SAND);
+        let saved = loaded.to_full_chunk_nbt();
+        assert_eq!(saved.get_compound("structures"), Some(&structures));
+
+        // Legacy decoding keeps its prior tolerant behavior for a bad optional
+        // structures value; only the strict Native path rejects it.
+        let mut malformed = generate_flat_chunk(0, 0, 42).to_full_chunk_nbt();
+        malformed.put_string("structures", "not-a-compound");
+        let strict_error = WorldChunk::from_full_chunk_nbt_native_with_profile(
+            &malformed, 42, crate::terrain::DimensionProfile::OVERWORLD,
+        ).unwrap_err();
+        assert!(strict_error.contains("Native structures is not a compound"));
+        let legacy = WorldChunk::from_full_chunk_nbt_with_profile(
+            &malformed, 42, crate::terrain::DimensionProfile::OVERWORLD,
+        ).unwrap();
+        assert_eq!(legacy.native_structures, None);
     }
 
     // E104: the state overlay path must be byte-identical when unused, and must

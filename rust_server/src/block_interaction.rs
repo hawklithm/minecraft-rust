@@ -11427,6 +11427,7 @@ mod tests {
             native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
+            native_structures: None,
         }
     }
 
@@ -13512,6 +13513,7 @@ mod tests {
             native_light_on: false,
             native_block_ticks: Some(Vec::new()),
             native_fluid_ticks: Some(Vec::new()),
+            native_structures: None,
         };
         let restored = BlockWorld::container_items_from_chunk(&chunk);
         assert_eq!(restored.len(), 1);
@@ -13563,7 +13565,7 @@ mod tests {
             stack.set_repair_cost(cost);stack.set_custom_name(crate::inventory::ItemName::from_anvil_request(name).unwrap());slots[index]=stack;
         }
         world.block_entities.set_slots(pos,&slots);
-        let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}],generated_fluid_postprocess:Vec::new(),native_last_update:0,native_inhabited_time:0,native_light_on:false,native_block_ticks:Some(Vec::new()),native_fluid_ticks:Some(Vec::new())};
+        let mut chunk=crate::worldgen::WorldChunk{x:0,z:0,seed:42,sections:Vec::new(),heightmaps:Vec::new(),block_entities:vec![crate::feature_placement::BlockEntity{x:pos.0,y:pos.1,z:pos.2,id:"minecraft:chest".into(),data:crate::nbt::Compound::new()}],generated_fluid_postprocess:Vec::new(),native_last_update:0,native_inhabited_time:0,native_light_on:false,native_block_ticks:Some(Vec::new()),native_fluid_ticks:Some(Vec::new()),native_structures:None};
         world.embed_container_items(&mut chunk).unwrap();
         let bytes=crate::nbt::to_bytes(&chunk.block_entities[0].data,"");
         let(_,restored)=crate::nbt::from_bytes(&bytes).unwrap();chunk.block_entities[0].data=restored;
