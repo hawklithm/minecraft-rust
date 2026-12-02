@@ -2915,8 +2915,8 @@ async fn configuration_stage(
                             p.z.floor() as i32,
                         );
                         let in_water = world
-                            .fluid_kind_at(feet)
-                            .map(|k| k == crate::fluids::FluidKind::Water)
+                            .fluid_occupancy_state(feet)
+                            .map(|state| state.kind == crate::fluids::FluidKind::Water)
                             .unwrap_or(false);
                         let eye = (
                             feet.0,
@@ -2924,8 +2924,8 @@ async fn configuration_stage(
                             feet.2,
                         );
                         let eye_in_water = world
-                            .fluid_kind_at(eye)
-                            .map(|k| k == crate::fluids::FluidKind::Water)
+                            .fluid_occupancy_state(eye)
+                            .map(|state| state.kind == crate::fluids::FluidKind::Water)
                             .unwrap_or(false);
                         let kind = if in_water && !on_ground {
                             // `isSwimming()`: in water and moving without support.

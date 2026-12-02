@@ -6282,13 +6282,13 @@ impl BlockWorld {
                             }
                             let pos = (x, y, z);
                             let Some(state) = self
-                                .fluid_state(pos)
+                                .fluid_occupancy_state(pos)
                                 .filter(|state| state.kind == kind)
                             else {
                                 continue;
                             };
                             let above = self
-                                .fluid_state((x, y + 1, z))
+                                .fluid_occupancy_state((x, y + 1, z))
                                 .is_some_and(|above| above.kind == kind);
                             let surface = y as f64
                                 + f64::from(crate::fluids::fluid_height(
@@ -9854,8 +9854,10 @@ impl BlockWorld {
     }
 
     /// `SpreadingSnowyBlock.canStayAlive`: a one-layer snow cover is allowed;
-    /// full fluids and a fully occluding block above kill grass. The opacity
-    /// table uses this server's documented solid-shape approximation.
+    /// full fluids and a fully occluding block above kill grass. State-aware
+    /// light dampening is used, but `LightEngine.getLightDampeningInto` can
+    /// raise it to 16 when two face shapes merge; this model lacks that merged-
+    /// face occlusion calculation, so nontrivial shapes remain approximate.
     fn grass_can_stay_alive(&self, pos: Pos) -> bool {
         let above = (pos.0, pos.1 + 1, pos.2);
         let Some(above_id) = self.block(above) else { return false };
@@ -9864,19 +9866,21 @@ impl BlockWorld {
         {
             return true;
         }
-        if self.fluid_state(above).is_some_and(|fluid| {
+        if self.fluid_occupancy_state(above).is_some_and(|fluid| {
             fluid.get_amount() >= crate::fluids::SOURCE_AMOUNT
         }) {
             return false;
         }
-        crate::light_engine::opacity_for_block(above_id) < crate::lighting::MAX_LIGHT_LEVEL
+        crate::light_engine::opacity_for_state(above_id, self.state_at(above))
+            < crate::lighting::MAX_LIGHT_LEVEL
     }
 
     /// `SpreadingSnowyBlock.canPropagate`: dirt must stay alive, and any water
     /// fluid above it blocks spread (including non-source water).
     fn grass_can_propagate(&self, pos: Pos) -> bool {
         self.grass_can_stay_alive(pos)
-            && self.fluid_kind_at((pos.0, pos.1 + 1, pos.2))
+            && self.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
+                .map(|fluid| fluid.kind)
                 != Some(crate::fluids::FluidKind::Water)
     }
 
@@ -10377,6 +10381,17 @@ impl BlockWorld {
         )
     }
 
+    /// Fluid occupancy exposed by `BlockState#getFluidState` for read-only
+    /// entity and gameplay queries. Keep `fluid_state` restricted to actual
+    /// liquid block cells so the fluid scheduler never treats waterlogged
+    /// solids as replaceable fluid blocks.
+    pub fn fluid_occupancy_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState> {
+        self.fluid_state(pos).or_else(|| {
+            (crate::state_props::state_value(self.state_at(pos), "waterlogged") == Some("true"))
+                .then(|| crate::fluid_dynamics::FluidState::source(crate::fluids::FluidKind::Water))
+        })
+    }
+
     /// Write a fluid
 /// state (block id + LEVEL/FALLING) without notifications.
     pub fn set_fluid_raw(&mut self, pos: Pos, state: crate::fluid_dynamics::FluidState) -> bool {
@@ -10661,8 +10676,8 @@ impl BlockWorld {
         self.surface_height(pos) <= pos.1
     }
 
-    /// Fluid kind at a
-/// cell (`Level#getFluidState` reduced to the two fluids).
+    /// Fluid kind stored as a liquid block cell. State-level occupancy queries
+    /// (including waterlogged solids) use `fluid_occupancy_state` instead.
     pub fn fluid_kind_at(&self, pos: Pos) -> Option<crate::fluids::FluidKind> {
         self.fluid_state(pos).map(|s| s.kind)
     }
@@ -18967,6 +18982,11 @@ mod tests {
             (9, 65, 8), slab, &[("type", "bottom"), ("waterlogged", "true")],
         ));
         assert!(world.player_aabb_contains_liquid((9.5, 65.3, 8.5)));
+        assert_eq!(world.fluid_occupancy_state((9, 65, 8)).map(|state| state.kind),
+            Some(crate::fluids::FluidKind::Water),
+            "the player movement water query must see waterlogged occupancy");
+        assert!(world.fluid_state((9, 65, 8)).is_none(),
+            "waterlogged occupancy must not enter fluid block scheduling");
     }
 
     #[test]
@@ -19442,6 +19462,45 @@ mod tests {
             after_ground.vx
         );
         assert!((after_ground.pos.0 - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dropped_item_uses_waterlogged_fluid_surface_and_vanilla_overlap_threshold() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let mut dry = BlockWorld::new(10101);
+        let mut wet = BlockWorld::new(10101);
+        let mut above_surface = BlockWorld::new(10101);
+        for world in [&mut dry, &mut wet, &mut above_surface] {
+            world.get_or_generate(0, 0);
+        }
+        assert!(dry.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        for world in [&mut wet, &mut above_surface] {
+            assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+                ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+            ]));
+        }
+
+        for (world, id, y) in [(&mut dry, 800, 64.7), (&mut wet, 801, 64.7), (&mut above_surface, 802, 64.8)] {
+            let mut item = DroppedItem::new(id, (0.5, y, 0.5), apple, 1);
+            item.vy = 0.0;
+            world.dropped_items.insert(id, item);
+            world.step_items();
+        }
+        let dry_item = &dry.dropped_items[&800];
+        let wet_item = &wet.dropped_items[&801];
+        let high_item = &above_surface.dropped_items[&802];
+        assert!(wet_item.pos.1 > 64.7 && wet_item.vy > 0.0,
+            "the item overlaps the waterlogged source surface by >0.1 and receives water buoyancy");
+        assert!(dry_item.vy < 0.0, "dry stairs do not produce fluid buoyancy");
+        assert!(high_item.vy < 0.0,
+            "the item only overlaps the 8/9 water surface by <0.1, below ItemEntity's threshold");
+        assert!(wet.fluid_state((0, 64, 0)).is_none(), "waterlogged stairs remain outside fluid ticking");
+        assert_eq!(crate::state_props::state_value(wet.state_at((0, 64, 0)), "waterlogged"), Some("true"));
     }
 
     /// E389: ground friction comes from the block below — ice/slime decay
@@ -23829,6 +23888,45 @@ mod broadcast_tests {
         w.set_block(snow_capped, grass);
         w.set_block((snow_capped.0, snow_capped.1 + 1, snow_capped.2), snow);
         assert!(w.grass_can_stay_alive(snow_capped), "one snow layer does not smother grass");
+    }
+
+    #[test]
+    fn grass_dies_under_a_waterlogged_block_with_full_source_fluid() {
+        let mut w = BlockWorld::new(1661);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let sign = crate::worldgen::block_id("oak_wall_sign").expect("oak wall sign");
+        let pos = (8, 120, 8);
+        w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        w.set_block((pos.0, pos.1 + 1, pos.2 + 1), crate::worldgen::STONE);
+        w.set_block(pos, grass);
+        assert!(w.set_block_with_props((pos.0, pos.1 + 1, pos.2), sign, &[
+            ("facing", "north"), ("waterlogged", "false"),
+        ]));
+        assert!(crate::light_engine::opacity_for_state(sign, w.state_at((pos.0, pos.1 + 1, pos.2)))
+            < crate::lighting::MAX_LIGHT_LEVEL,
+            "the dry sign fixture must not independently smother grass");
+        assert!(w.grass_can_stay_alive(pos), "dry sign does not smother grass");
+        w.random_tick_other(pos, grass);
+        assert_eq!(w.block(pos), Some(grass), "dry sign must not wilt grass during its real tick");
+
+        assert!(w.set_block_with_props((pos.0, pos.1 + 1, pos.2), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+        assert_eq!(w.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2)).map(|state| state.kind),
+            Some(crate::fluids::FluidKind::Water));
+        assert!(!w.grass_can_stay_alive(pos),
+            "vanilla checks the full source FluidState before block opacity");
+        assert!(!w.grass_can_propagate(pos));
+        let changes = w.random_tick_other(pos, grass);
+        let dirt = crate::worldgen::block_id("dirt").expect("dirt");
+        assert_eq!(w.block(pos), Some(dirt), "the actual grass random tick must revert to dirt");
+        assert!(changes.iter().any(|(changed, state)| *changed == pos
+            && *state == crate::block_states::state_of(dirt)));
+        assert!(!w.fluid.has_scheduled_tick((pos.0, pos.1 + 1, pos.2), crate::fluids::FluidKind::Water),
+            "waterlogged occupancy must not enqueue a liquid-block tick");
+        assert!(w.fluid_state((pos.0, pos.1 + 1, pos.2)).is_none(),
+            "waterlogged occupancy must not become a fluid-tick cell");
     }
 
     #[test]

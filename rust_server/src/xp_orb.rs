@@ -553,7 +553,7 @@ fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &Experienc
     let eye_height = entity_type.eye_height.unwrap_or(entity_type.height * 0.85) as f64;
     let eye_y = orb.y + eye_height;
     let pos = (orb.x.floor() as i32, eye_y.floor() as i32, orb.z.floor() as i32);
-    let Some(fluid) = world.fluid_state(pos) else {
+    let Some(fluid) = world.fluid_occupancy_state(pos) else {
         return false;
     };
     if fluid.kind != crate::fluids::FluidKind::Water {
@@ -561,7 +561,8 @@ fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &Experienc
     }
     // FlowingFluid#getHeight: the fluid reaches the top of the cell when the
     // same fluid occupies the block above; otherwise use amount / 9.
-    let height = if world.fluid_kind_at((pos.0, pos.1 + 1, pos.2))
+    let height = if world.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
+        .map(|above| above.kind)
         == Some(crate::fluids::FluidKind::Water)
     {
         1.0
@@ -1117,6 +1118,36 @@ mod tests {
             eye_is_in_water(&world, &extended_source),
             "same water above raises the source fluid surface to the cell top"
         );
+    }
+
+    #[test]
+    fn experience_orb_eye_samples_waterlogged_stair_fluid_height() {
+        let mut world = crate::block_interaction::BlockWorld::new(0);
+        world.get_or_generate(0, 0);
+        let mut dry_world = crate::block_interaction::BlockWorld::new(0);
+        dry_world.get_or_generate(0, 0);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let pos = (0, 64, 0);
+        assert!(dry_world.set_block_with_props(pos, stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        assert!(world.set_block_with_props(pos, stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+
+        let eye_below_source_surface = ExperienceOrb::new(92, (0.5, 64.3, 0.5), 1);
+        let eye_above_source_surface = ExperienceOrb::new(93, (0.5, 64.5, 0.5), 1);
+        assert!(!eye_is_in_water(&dry_world, &eye_below_source_surface), "dry stair has no fluid state");
+        assert!(eye_is_in_water(&world, &eye_below_source_surface));
+        assert!(!eye_is_in_water(&world, &eye_above_source_surface),
+            "source water in a waterlogged stair has 8/9 height without same fluid above");
+        assert!(world.fluid_state(pos).is_none(), "the fluid tick map remains separate");
+
+        assert!(world.set_block_with_props((0, 65, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        assert!(eye_is_in_water(&world, &eye_above_source_surface),
+            "same water above extends the lower source surface to the cell top");
     }
 
     #[test]

@@ -189,7 +189,7 @@ pub(super) fn same_state_optics(a: u32, b: u32) -> bool {
         ) == state_emission(fast_block_of_state(b).unwrap_or(0), b)
 }
 
-fn opacity_for_state(block_id: u32, state_id: u32) -> u8 {
+pub(crate) fn opacity_for_state(block_id: u32, state_id: u32) -> u8 {
     if fast_block_of_state(state_id) != Some(block_id) {
         return opacity_for_block(block_id);
     }
