@@ -46,6 +46,33 @@ fn e153_slow_duration(elapsed: std::time::Duration) -> bool {
     elapsed >= std::time::Duration::from_millis(250)
 }
 
+/// Packet-level `SB_ATTACK` preflight used directly by the connection handler.
+/// 26.3 returns for an effective `PIERCING_WEAPON` before `Player#attack`; the
+/// server keeps that stack out of ordinary damage until the complete STAB path
+/// is modeled. The Rust handler currently has no native target/range admission
+/// stage, so this only preserves the no-side-effect return after a target ID is
+/// present; it does not claim to implement that admission check.
+fn sb_attack_piercing_gate(
+    world: &crate::block_interaction::BlockWorld,
+    player_key: u64,
+    payload: &[u8],
+) -> (Option<u32>, bool) {
+    let target = if payload.is_empty() {
+        None
+    } else {
+        let mut offset = 0;
+        Some(crate::protocol::read_varint(payload, &mut offset))
+    };
+    let piercing = target.is_some()
+        && world.inventories.get(&player_key).is_some_and(|inventory| {
+            matches!(
+                inventory.held().effective_value(component_core::component_ids::PIERCING_WEAPON),
+                Some(component_core::Value::PiercingWeapon(_))
+            )
+        });
+    (target, piercing)
+}
+
 #[cfg(test)]
 mod e153_timing_diagnostic_tests {
     #[test]
@@ -3202,12 +3229,15 @@ async fn configuration_stage(
             // `interact`(SB 23) 只剩右键交互语义。
             Ok(Ok(Some((SB_ATTACK, payload)))) if game_entered => {
                 let Some(player_entity_id) = player_entity_id else { continue };
-                let mut off = 0usize;
-                let target = if payload.is_empty() {
-                    None
-                } else {
-                    Some(crate::protocol::read_varint(&payload, &mut off))
+                let (target, piercing_attack) = {
+                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    sb_attack_piercing_gate(&w, player_key, &payload)
                 };
+                if piercing_attack {
+                    // The pinned listener returns here: do not destroy a
+                    // minecart, reset attack strength, hurt a mob, or swing.
+                    continue;
+                }
                 if let Some(target) = target {
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
@@ -5037,6 +5067,74 @@ mod player_teleport_intent_tests {
             pitch: 10.0,
         }), crate::session::TeleportAckResult::Stale);
         assert_eq!(session.pending_teleport().unwrap().target, second.target);
+    }
+}
+
+#[cfg(test)]
+mod piercing_sb_attack_gate_tests {
+    use super::sb_attack_piercing_gate;
+    use crate::block_interaction::BlockWorld;
+    use crate::inventory::{PlayerInventory, Stack};
+    use component_core::{component_ids::PIERCING_WEAPON, Patch, Value};
+
+    fn packet_target(id: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, id);
+        payload
+    }
+
+    #[test]
+    fn sb_attack_packet_preflight_gates_all_spears_and_leaves_regular_items_on_existing_path() {
+        let player_key = 0x55;
+        let payload = packet_target(77);
+        let mut world = BlockWorld::new(1);
+        let mut inventory = PlayerInventory::new();
+        for item in 1447..=1453 {
+            inventory.set_slot(0, Stack::of(item, 1));
+            world.inventories.insert(player_key, inventory.clone());
+            assert_eq!(
+                sb_attack_piercing_gate(&world, player_key, &payload),
+                (Some(77), true),
+                "native spear item {item} must short-circuit ordinary SB_ATTACK damage"
+            );
+        }
+
+        inventory.set_slot(0, Stack::of(1, 1));
+        world.inventories.insert(player_key, inventory);
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &[]), (None, false));
+    }
+
+    #[test]
+    fn sb_attack_gate_uses_effective_component_override_and_removal() {
+        let player_key = 0x55;
+        let payload = packet_target(77);
+        let item = 1450;
+        let native = component_core::prototypes::item(item)
+            .and_then(|patch| patch.added_value(PIERCING_WEAPON))
+            .expect("iron spear prototype must define PIERCING_WEAPON");
+        let Value::PiercingWeapon(mut override_value) = native.clone() else {
+            panic!("PIERCING_WEAPON must use its typed value");
+        };
+        // A real per-stack override still follows the native component branch;
+        // detection depends on effective presence, not on the prototype ID.
+        override_value.dismounts = !override_value.dismounts;
+        let mut override_patch = Patch::default();
+        override_patch.set(PIERCING_WEAPON, Value::PiercingWeapon(override_value));
+        let overridden = Stack::with_patch(item, 1, override_patch);
+        let mut world = BlockWorld::new(1);
+        let mut inventory = PlayerInventory::new();
+        inventory.set_slot(0, overridden);
+        world.inventories.insert(player_key, inventory.clone());
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), true));
+
+        // Removing the prototype component restores the ordinary SB_ATTACK path.
+        let mut removal_patch = Patch::default();
+        removal_patch.remove(PIERCING_WEAPON);
+        let removed = Stack::with_patch(item, 1, removal_patch);
+        inventory.set_slot(0, removed);
+        world.inventories.insert(player_key, inventory);
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
     }
 }
 
