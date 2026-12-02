@@ -1012,6 +1012,9 @@ pub struct BlockWorld {
     /// keyed by connection
 /// id (uuid-derived) so a disconnect drops its entry.
     pub players: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    /// Last SB_PLAYER_INPUT shift bit for each live player connection. This is
+    /// input state only; it does not by itself establish a resolved entity pose.
+    player_shift_key_down: std::collections::BTreeSet<u64>,
     /// 原生 `LivingEntity.sleepingPos` / `Player.sleepCounter`（26.3）。
     /// `Some(head_pos)` 即正在睡觉；计数器每 tick +1，封顶 100，
     /// 达到 100 才算 deep sleeper（可跳过夜晚）。
@@ -1376,6 +1379,7 @@ impl BlockWorld {
             mob_death_ticks: std::collections::BTreeMap::new(),
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
+            player_shift_key_down: std::collections::BTreeSet::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
             player_teleport_rng: std::collections::BTreeMap::new(),
             player_teleport_intents: std::collections::BTreeMap::new(),
@@ -1871,6 +1875,7 @@ impl BlockWorld {
         {
             return Err("runtime player key is already present in World".to_string());
         }
+        self.player_shift_key_down.remove(&key);
         let crate::storage::StoredPlayer {
             dimension: _,
             inventory,
@@ -1945,6 +1950,7 @@ impl BlockWorld {
             }
         } else { None };
         self.remove_player_pos(key);
+        self.player_shift_key_down.remove(&key);
         self.leave_inventory(key);
         self.player_rot.remove(&key);
         self.restored_pose.remove(&key);
@@ -5649,6 +5655,7 @@ impl BlockWorld {
         if !self.vitals.contains_key(&key) {
             return false;
         }
+        self.player_shift_key_down.remove(&key);
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
         self.clear_player_teleport_runtime(key);
@@ -5694,6 +5701,20 @@ impl BlockWorld {
 
     pub fn set_player_rot(&mut self, key: u64, yaw: f32, pitch: f32) {
         self.player_rot.insert(key, (yaw, pitch));
+    }
+
+    /// Update the input bit received from SB_PLAYER_INPUT. This is deliberately
+    /// separate from pose and collision state until those are modeled.
+    pub fn set_player_shift_key_down(&mut self, key: u64, down: bool) {
+        if down {
+            self.player_shift_key_down.insert(key);
+        } else {
+            self.player_shift_key_down.remove(&key);
+        }
+    }
+
+    pub fn player_shift_key_down(&self, key: u64) -> bool {
+        self.player_shift_key_down.contains(&key)
     }
 
     pub fn take_damage_events(&mut self, key: u64) -> Vec<PendingDamage> {
@@ -24096,6 +24117,30 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod player_shift_input_tests {
+    use super::*;
+
+    #[test]
+    fn shift_input_is_session_runtime_state_and_clears_on_respawn_and_disconnect() {
+        let mut world = BlockWorld::new(42);
+        let key = 0x5151;
+        let token = 71;
+        let uuid = [0x51; 16];
+        let prepared = world.prepare_player_session_state(uuid, "ShiftInput").unwrap();
+        world.commit_player_session_state(key, token, "ShiftInput", uuid, prepared).unwrap();
+
+        world.set_player_shift_key_down(key, true);
+        assert!(world.player_shift_key_down(key));
+        assert!(world.respawn_player(key));
+        assert!(!world.player_shift_key_down(key), "respawn replaces the input-bearing entity");
+
+        world.set_player_shift_key_down(key, true);
+        world.leave_player_session(key, token, false).expect("disconnect cleanup owns the session");
+        assert!(!world.player_shift_key_down(key), "disconnect cannot leave a stale held key");
     }
 }
 

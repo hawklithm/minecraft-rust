@@ -1962,6 +1962,42 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     result
 }
 
+/// Consume the one-byte 26.3 `Input` flags from SB_PLAYER_INPUT. The shift bit
+/// is retained as input state for every player; it is not itself a pose update.
+fn handle_player_input_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+    payload: &[u8],
+    client_loaded: bool,
+) -> Result<(), std::io::Error> {
+    if payload.len() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid SB_PLAYER_INPUT payload length",
+        ));
+    }
+    let shift = payload[0] & 0x20 != 0;
+    if client_loaded {
+        world.set_player_shift_key_down(player_key, shift);
+    }
+    if shift {
+        if let Some(cart) = world.cart_ridden_by(player_key) {
+            world.dismount_minecart(cart, player_key);
+            if let Some(pos) = world.minecart_pos(cart) {
+                world.set_player_pos(player_key, pos);
+                let pkt = crate::game_packets_extra::encode_set_passengers(cart, &[]);
+                world.broadcast_entity(
+                    crate::game_packets_data::CB_SET_PASSENGERS,
+                    pkt,
+                    pos,
+                    entity_range(crate::minecart::minecart_entity_type_id()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ServerConfigurationPacketListenerImpl.startConfiguration (L65-78) approximation.
 async fn configuration_stage(
     conn: &mut GameConnection,
@@ -3913,30 +3949,17 @@ async fn configuration_stage(
                     sync_menu(conn, &state, player_key).await;
                 }
             }
-            // E151: serverbound `player_input` (SB 43) = `[u8 flags]`；
-            // `shift`(0x20) 按下时下车（vanilla `handlePlayerInput`）。
+            // Serverbound `player_input` (SB 43) is the 26.3 one-byte Input
+            // flags record; retain shift presses and releases independently
+            // of the existing minecart stopRiding behavior.
             Ok(Ok(Some((SB_PLAYER_INPUT, payload)))) if game_entered => {
-                let shift = payload.first().map(|f| f & 0x20 != 0).unwrap_or(false);
-                if shift {
-                    let cart = {
-                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        w.cart_ridden_by(player_key)
-                    };
-                    if let Some(cart) = cart {
-                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        w.dismount_minecart(cart, player_key);
-                        if let Some(pos) = w.minecart_pos(cart) {
-                            w.set_player_pos(player_key, pos);
-                            let pkt = crate::game_packets_extra::encode_set_passengers(cart, &[]);
-                            w.broadcast_entity(
-                                crate::game_packets_data::CB_SET_PASSENGERS,
-                                pkt,
-                                pos,
-                                entity_range(crate::minecart::minecart_entity_type_id()),
-                            );
-                        }
-                    }
-                }
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                handle_player_input_payload(
+                    &mut world,
+                    player_key,
+                    &payload,
+                    movement_session.has_client_loaded(),
+                )?;
             }
             // E77: serverbound `player_command` (SB 37) =
             // `[varint entityId][varint Action][varint data]`。
@@ -12157,6 +12180,108 @@ mod r07_chunk_generation_tests {
         assert_eq!(packet, (crate::game_packets_data::SB_PLAYER_INPUT, vec![0x20]));
         release.send(()).unwrap();
         job.take().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sb43_player_input_retains_shift_press_release_and_minecart_dismount() {
+        let (mut client, mut conn) = socket_pair().await;
+        let key = 7;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_pos(key, (1.0, 64.0, 1.0));
+
+        // `Input$1` in pinned 26.3 writes one byte: shift=0x20, sprint=0x40.
+        // Go through the production frame reader before the same handler used
+        // by the live SB_PLAYER_INPUT branch.
+        for (flags, expected_shift) in [(0x20, true), (0x40, false)] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = tokio::time::timeout(
+                std::time::Duration::from_millis(100), conn.read_packet_plain(),
+            ).await.unwrap().unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected_shift);
+            assert_eq!(world.cart_ridden_by(key), None, "unmounted input only updates the key state");
+        }
+
+        let cart_id = 900;
+        world.register_broadcast_listener(key);
+        world.minecarts.insert(cart_id, crate::minecart::Cart {
+            id: cart_id,
+            x: 1.0, y: 64.0, z: 1.0,
+            vx: 0.0, vz: 0.0, y_rot: 0.0, x_rot: 0.0, age: 0,
+            rider: Some(key), vy: 0.0, on_ground: true,
+        });
+        for (flags, expected_shift, expected_rider) in [
+            (0x00, false, Some(key)),
+            (0x20, true, None),
+        ] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected_shift);
+            assert_eq!(world.minecart_rider(cart_id), expected_rider);
+        }
+        assert_eq!(world.players[&key], (1.0, 64.0, 1.0));
+        assert!(world.take_broadcast(key).iter().any(|(packet_id, _)| {
+            *packet_id == crate::game_packets_data::CB_SET_PASSENGERS
+        }), "shift press must preserve the passenger update when dismounting");
+
+        let before = world.player_shift_key_down(key);
+        assert!(handle_player_input_payload(&mut world, key, &[], true).is_err());
+        assert!(handle_player_input_payload(&mut world, key, &[0x20, 0], true).is_err());
+        assert_eq!(world.player_shift_key_down(key), before, "malformed input cannot mutate retained state");
+    }
+
+    #[tokio::test]
+    async fn sb43_shift_state_ignores_press_and_release_until_client_loaded() {
+        let (mut client, mut conn) = socket_pair().await;
+        let key = 8;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_shift_key_down(key, true);
+        let cart_id = 901;
+        world.set_player_pos(key, (1.0, 64.0, 1.0));
+        world.minecarts.insert(cart_id, crate::minecart::Cart {
+            id: cart_id,
+            x: 1.0, y: 64.0, z: 1.0,
+            vx: 0.0, vz: 0.0, y_rot: 0.0, x_rot: 0.0, age: 0,
+            rider: Some(key), vy: 0.0, on_ground: true,
+        });
+
+        for flags in [0x00, 0x20] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, false).unwrap();
+            assert!(world.player_shift_key_down(key), "unloaded input does not change retained shift state");
+            assert_eq!(world.minecart_rider(cart_id), if flags == 0x00 { Some(key) } else { None },
+                "loaded gating does not alter the prior shift-to-dismount behavior");
+        }
+
+        for (flags, expected) in [(0x00, false), (0x20, true)] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected,
+                "input updates after the client-loaded gate opens");
+        }
     }
 
     #[tokio::test]
