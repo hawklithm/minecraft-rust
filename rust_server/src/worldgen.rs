@@ -560,6 +560,11 @@ impl WorldSection {
         Ok(())
     }
 
+    /// Native biome palette for the 64 4x4x4 cells in this section.
+    fn biome_wire_palette(&self) -> SectionPalette {
+        make_biome_wire_palette(&self.biomes)
+    }
+
     /// Non-air block count and fluid count (`LevelChunkSection.write`).
     pub fn counts(&self) -> (u16, u16) {
         let mut non_empty = 0u16;
@@ -1215,6 +1220,25 @@ fn unique_ids(values: &[u32]) -> Vec<u32> {
     ids
 }
 
+fn make_biome_wire_palette(values: &[u32]) -> SectionPalette {
+    let ids = unique_ids(values);
+    // Match the complete palette builder's fail-fast validation for unknown
+    // Native biome ids without materializing NBT names that the wire omits.
+    for id in &ids {
+        let _ = crate::biome_registry::name(*id);
+    }
+    let indices = values
+        .iter()
+        .map(|value| ids.binary_search(value).expect("palette id missing") as u32)
+        .collect();
+    SectionPalette {
+        bits: chunk_nbt::biome_palette_bits(ids.len()),
+        entry_ids: ids,
+        values: indices,
+        entry_count: values.len(),
+    }
+}
+
 fn make_palettes<F>(values: &[u32], ids: &[u32], name: F, is_biome: bool) -> (PaletteData, SectionPalette)
 where
     F: Fn(u32) -> String,
@@ -1255,6 +1279,17 @@ impl WorldChunk {
             section.validate_state_ids()?;
         }
         Ok(())
+    }
+
+    /// Concatenated Native biome palette bytes for CB 13. This deliberately
+    /// skips block palettes and section counts; the palette encoding is shared
+    /// with the biome half of CB 46.
+    pub fn biome_data_buffer(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for section in &self.sections {
+            crate::chunk_packet::write_section_palette(&mut buf, &section.biome_wire_palette());
+        }
+        buf
     }
 
     pub fn min_y(&self) -> i32 {
@@ -1652,13 +1687,7 @@ impl WorldChunk {
             ids.dedup();
             let (_, blocks) = make_palettes(&states, &ids, |_| String::new(), false);
             let (non_empty, fluids) = section.counts();
-            let biome_ids = unique_ids(&section.biomes);
-            let (_, biomes) = make_palettes(
-                &section.biomes,
-                &biome_ids,
-                |id| crate::biome_registry::name(id).to_string(),
-                true,
-            );
+            let biomes = section.biome_wire_palette();
             chunk_packet::write_section(&mut buf, non_empty, fluids, &blocks, &biomes);
         }
         buf
@@ -2456,6 +2485,45 @@ mod tests {
             c.level_chunk_payload_with(|_, _, _| None),
             c.level_chunk_payload()
         );
+    }
+
+    #[test]
+    fn biome_data_buffer_matches_full_palette_oracle_for_empty_multi_and_negative_chunks() {
+        let plains = crate::biome_registry::id("plains");
+        let desert = crate::biome_registry::id("desert");
+        let forest = crate::biome_registry::id("forest");
+        let ocean = crate::biome_registry::id("ocean");
+        let palette_ids = [plains, desert, forest, ocean];
+
+        let mut varied = chunk();
+        varied.sections[0].biomes.fill(plains);
+        for (index, biome) in varied.sections[1].biomes.iter_mut().enumerate() {
+            *biome = palette_ids[index % palette_ids.len()];
+        }
+        assert!(unique_ids(&varied.sections[1].biomes).len() > 1);
+
+        let mut negative = generate_flat_chunk(-1, -1, 42);
+        let empty_section = negative.sections.iter().position(|section| {
+            section.blocks.iter().all(|&block| block == AIR)
+        }).expect("flat chunk has an empty block section");
+        for (index, biome) in negative.sections[empty_section].biomes.iter_mut().enumerate() {
+            *biome = palette_ids[index % palette_ids.len()];
+        }
+        assert!(unique_ids(&negative.sections[empty_section].biomes).len() > 1);
+
+        for chunk in [&varied, &negative] {
+            // This is the previous production CB 13 implementation retained as
+            // an oracle: `section_palettes` builds the complete block+biome pair.
+            let mut full_palette_reference = Vec::new();
+            for section_index in 0..chunk.sections.len() {
+                let (_, _, _, _, _, biomes) = chunk.section_palettes(section_index);
+                chunk_packet::write_section_palette(&mut full_palette_reference, &biomes);
+            }
+            let cb46_before = chunk.chunk_data_buffer();
+            assert_eq!(chunk.biome_data_buffer(), full_palette_reference);
+            assert_eq!(chunk.chunk_data_buffer(), cb46_before,
+                "building CB 13 biome bytes must not change the CB 46 section data");
+        }
     }
 
     #[test]

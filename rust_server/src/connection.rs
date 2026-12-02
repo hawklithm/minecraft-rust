@@ -4779,11 +4779,7 @@ fn chunks_biomes_payload(
     for &(cx, cz) in keys {
         world.try_get_or_generate(cx, cz)?;
         let Some(chunk) = world.chunk(cx, cz) else { continue };
-        let mut buf = Vec::new();
-        for si in 0..chunk.sections.len() {
-            let (_, _, _, _, _, biomes) = chunk.section_palettes(si);
-            crate::chunk_packet::write_section_palette(&mut buf, &biomes);
-        }
+        let buf = chunk.biome_data_buffer();
         entries.push((cx, cz, buf));
     }
     Ok(crate::game_packets_extra::encode_chunks_biomes(&entries))
