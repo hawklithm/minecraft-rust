@@ -132,6 +132,9 @@
 //!
 //!    random.
 
+#[path = "grass_can_stay_data.rs"]
+mod grass_can_stay_data;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -9698,12 +9701,18 @@ impl BlockWorld {
             "grass_block" => {
                 let Some(dirt) = crate::worldgen::block_id("dirt") else { return Vec::new() };
                 let Some(grass) = crate::worldgen::block_id("grass_block") else { return Vec::new() };
-                if !self.grass_can_stay_alive(pos) {
-                    return if self.set_block(pos, dirt) {
-                        vec![(pos, crate::block_states::state_of(dirt))]
-                    } else {
-                        Vec::new()
-                    };
+                match self.grass_can_stay_alive(pos) {
+                    Some(false) => {
+                        return if self.set_block(pos, dirt) {
+                            vec![(pos, crate::block_states::state_of(dirt))]
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                    Some(true) => {}
+                    // The upper chunk or native state is not known. Vanilla's
+                    // decision cannot be reproduced, so leave this tick untouched.
+                    None => return Vec::new(),
                 }
                 if self.raw_brightness((x, y + 1, z)) < 9 {
                     return Vec::new();
@@ -9717,7 +9726,10 @@ impl BlockWorld {
                         y + (self.crops.next_u32() % 5) as i32 - 3,
                         z + (self.crops.next_u32() % 3) as i32 - 1,
                     );
-                    if self.block(target) != Some(dirt) || !self.grass_can_propagate(target) {
+                    if self.block(target) != Some(dirt)
+                        || self.grass_native_state_at(target, dirt).is_none()
+                        || self.grass_can_propagate(target) != Some(true)
+                    {
                         continue;
                     }
                     let above = (target.0, target.1 + 1, target.2);
@@ -9853,35 +9865,72 @@ impl BlockWorld {
         }
     }
 
-    /// `SpreadingSnowyBlock.canStayAlive`: a one-layer snow cover is allowed;
-    /// full fluids and a fully occluding block above kill grass. State-aware
-    /// light dampening is used, but `LightEngine.getLightDampeningInto` can
-    /// raise it to 16 when two face shapes merge; this model lacks that merged-
-    /// face occlusion calculation, so nontrivial shapes remain approximate.
-    fn grass_can_stay_alive(&self, pos: Pos) -> bool {
+    /// Pinned 26.3 `SpreadingSnowyBlock.canStayAlive` decisions exported for
+    /// both grass `snowy` states and every Native upper block state. Unknown
+    /// world or registry data stays unknown and must not cause an edit.
+    fn grass_can_stay_alive(&self, pos: Pos) -> Option<bool> {
+        let current = self.block(pos)?;
+        if block_name_of(current) != "grass_block" {
+            return None;
+        }
+        let grass_state = self.grass_native_state_at(pos, current)?;
+        self.grass_state_can_stay_at(grass_state, pos)
+    }
+
+    /// Unlike `state_at`, which deliberately falls back to a block's default
+    /// state for malformed palettes, this proof path rejects an absent or
+    /// mismatched Native/overlay state instead of guessing.
+    fn grass_native_state_at(&self, pos: Pos, expected_block: u32) -> Option<u32> {
+        if let Some(&state) = self.states.get(&pos) {
+            return (crate::block_states::block_of_state(state) == Some(expected_block))
+                .then_some(state);
+        }
+        let (x, y, z) = pos;
+        let chunk = self.chunks.get(&(x >> 4, z >> 4))?;
+        let yi = y.checked_sub(chunk.min_y())?;
+        if yi < 0 {
+            return None;
+        }
+        let section = chunk.sections.get(usize::try_from(yi / 16).ok()?)?;
+        let state = section.get_state((x & 15) as usize, (yi & 15) as usize, (z & 15) as usize);
+        (crate::block_states::block_of_state(state) == Some(expected_block)).then_some(state)
+    }
+
+    /// Native `canPropagate` receives the default grass state while testing a
+    /// dirt target; randomTick's `canStayAlive` check above uses current state.
+    fn grass_state_can_stay_at(&self, grass_state: u32, pos: Pos) -> Option<bool> {
+        let grass = crate::worldgen::block_id("grass_block")?;
+        if crate::block_states::block_of_state(grass_state) != Some(grass) {
+            return None;
+        }
         let above = (pos.0, pos.1 + 1, pos.2);
-        let Some(above_id) = self.block(above) else { return false };
+        let above_id = self.block(above)?;
+        let above_state = self.grass_native_state_at(above, above_id)?;
         if block_name_of(above_id) == "snow"
-            && crate::state_props::state_value(self.state_at(above), "layers") == Some("1")
+            && crate::state_props::state_value(above_state, "layers") == Some("1")
         {
-            return true;
+            return Some(true);
         }
         if self.fluid_occupancy_state(above).is_some_and(|fluid| {
             fluid.get_amount() >= crate::fluids::SOURCE_AMOUNT
         }) {
-            return false;
+            return Some(false);
         }
-        crate::light_engine::opacity_for_state(above_id, self.state_at(above))
-            < crate::lighting::MAX_LIGHT_LEVEL
+        grass_can_stay_data::decision(grass_state, above_state)
     }
 
-    /// `SpreadingSnowyBlock.canPropagate`: dirt must stay alive, and any water
-    /// fluid above it blocks spread (including non-source water).
-    fn grass_can_propagate(&self, pos: Pos) -> bool {
-        self.grass_can_stay_alive(pos)
-            && self.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
-                .map(|fluid| fluid.kind)
-                != Some(crate::fluids::FluidKind::Water)
+    /// `randomTick` passes the default grass state into native `canPropagate`,
+    /// independently of the current snowy property used by `canStayAlive`.
+    /// Dirt must stay alive, and any water fluid above it blocks spread.
+    fn grass_can_propagate(&self, pos: Pos) -> Option<bool> {
+        let grass = crate::worldgen::block_id("grass_block")?;
+        let grass_state = crate::block_states::state_of(grass);
+        if !self.grass_state_can_stay_at(grass_state, pos)? {
+            return Some(false);
+        }
+        Some(self.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
+            .map(|fluid| fluid.kind)
+            != Some(crate::fluids::FluidKind::Water))
     }
 
     /// Approximate TreeGrower/TreeFeature for single saplings. Vanilla checks
@@ -23879,7 +23928,7 @@ mod broadcast_tests {
         w.set_block((covered.0, covered.1 - 1, covered.2), stone);
         w.set_block(covered, grass);
         w.set_block((covered.0, covered.1 + 1, covered.2), stone);
-        assert!(!w.grass_can_stay_alive(covered));
+        assert_eq!(w.grass_can_stay_alive(covered), Some(false));
         let changes = w.random_tick_other(covered, grass);
         assert_eq!(w.block(covered), Some(dirt));
         assert!(changes.iter().any(|(pos, state)| *pos == covered && *state == crate::block_states::state_of(dirt)));
@@ -23887,7 +23936,7 @@ mod broadcast_tests {
         w.set_block((snow_capped.0, snow_capped.1 - 1, snow_capped.2), dirt);
         w.set_block(snow_capped, grass);
         w.set_block((snow_capped.0, snow_capped.1 + 1, snow_capped.2), snow);
-        assert!(w.grass_can_stay_alive(snow_capped), "one snow layer does not smother grass");
+        assert_eq!(w.grass_can_stay_alive(snow_capped), Some(true), "one snow layer does not smother grass");
     }
 
     #[test]
@@ -23906,7 +23955,7 @@ mod broadcast_tests {
         assert!(crate::light_engine::opacity_for_state(sign, w.state_at((pos.0, pos.1 + 1, pos.2)))
             < crate::lighting::MAX_LIGHT_LEVEL,
             "the dry sign fixture must not independently smother grass");
-        assert!(w.grass_can_stay_alive(pos), "dry sign does not smother grass");
+        assert_eq!(w.grass_can_stay_alive(pos), Some(true), "dry sign does not smother grass");
         w.random_tick_other(pos, grass);
         assert_eq!(w.block(pos), Some(grass), "dry sign must not wilt grass during its real tick");
 
@@ -23915,9 +23964,9 @@ mod broadcast_tests {
         ]));
         assert_eq!(w.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2)).map(|state| state.kind),
             Some(crate::fluids::FluidKind::Water));
-        assert!(!w.grass_can_stay_alive(pos),
+        assert_eq!(w.grass_can_stay_alive(pos), Some(false),
             "vanilla checks the full source FluidState before block opacity");
-        assert!(!w.grass_can_propagate(pos));
+        assert_eq!(w.grass_can_propagate(pos), Some(false));
         let changes = w.random_tick_other(pos, grass);
         let dirt = crate::worldgen::block_id("dirt").expect("dirt");
         assert_eq!(w.block(pos), Some(dirt), "the actual grass random tick must revert to dirt");
@@ -23930,6 +23979,98 @@ mod broadcast_tests {
     }
 
     #[test]
+    fn grass_random_tick_uses_native_can_stay_fixture_states_and_unknown_is_noop() {
+        let fixtures: &[(&str, &[(&str, &str)], bool)] = &[
+            ("oak_stairs", &[
+                ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+            ], false),
+            ("oak_slab", &[("type", "bottom"), ("waterlogged", "false")], false),
+            ("air", &[], true),
+            ("oak_wall_sign", &[("facing", "north"), ("waterlogged", "false")], true),
+            ("oak_wall_sign", &[("facing", "north"), ("waterlogged", "true")], false),
+        ];
+        for (index, (above_name, props, should_survive)) in fixtures.iter().enumerate() {
+            let mut w = BlockWorld::new(0x6a55 + index as u64);
+            w.get_or_generate(0, 0);
+            let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+            let above_id = crate::worldgen::block_id(above_name).expect("fixture block");
+            let pos = (8, 120, 8);
+            let above = (pos.0, pos.1 + 1, pos.2);
+            // Keep the four random spread candidates from changing the fixture;
+            // only the upper state under test can affect this assertion.
+            for dy in -3..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let p = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                        if p != pos && p != above {
+                            w.set_block(p, crate::worldgen::STONE);
+                        }
+                    }
+                }
+            }
+            w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+            w.set_block(pos, grass);
+            if props.is_empty() {
+                w.set_block(above, above_id);
+            } else {
+                assert!(w.set_block_with_props(above, above_id, props), "fixture properties must resolve");
+                assert_eq!(crate::block_states::block_of_state(w.state_at(above)), Some(above_id),
+                    "fixture must retain the requested Native state");
+            }
+
+            let grass_state = w.state_at(pos);
+            assert_eq!(w.grass_can_stay_alive(pos), Some(*should_survive), "{above_name} {props:?}");
+            let changes = w.random_tick_other(pos, grass);
+            assert_eq!(w.block(pos) == Some(grass), *should_survive, "random tick: {above_name} {props:?}");
+            if !should_survive {
+                assert!(changes.iter().any(|(changed, _)| *changed == pos),
+                    "dead grass must publish its dirt transition");
+            }
+            assert_eq!(crate::block_states::block_of_state(grass_state), Some(grass));
+        }
+
+        // Exercise current snowy=true survival through the production
+        // random-tick handler. The data-module test separately checks both
+        // exported table rows directly; propagation itself uses default grass.
+        let mut snowy = BlockWorld::new(0x6a65);
+        snowy.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("stairs");
+        let pos = (8, 120, 8);
+        snowy.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        assert!(snowy.set_block_with_props(pos, grass, &[("snowy", "true")]));
+        assert_eq!(snowy.state_at(pos), 8, "fixture selects Native snowy=true grass row");
+        assert!(snowy.set_block_with_props((pos.0, pos.1 + 1, pos.2), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        snowy.random_tick_other(pos, grass);
+        assert_eq!(snowy.block(pos), Some(crate::worldgen::block_id("dirt").expect("dirt")),
+            "the snowy=true row must retain its pinned state-aware occlusion decision");
+
+        let mut w = BlockWorld::new(0x6a66);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let pos = (8, w.max_y() - 1, 8);
+        w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        w.set_block(pos, grass);
+        assert_eq!(w.block((pos.0, pos.1 + 1, pos.2)), None, "upper state is outside the loaded world");
+        assert_eq!(w.grass_can_stay_alive(pos), None);
+        assert!(w.random_tick_other(pos, grass).is_empty(), "unknown upper state must not publish changes");
+        assert_eq!(w.block(pos), Some(grass), "unknown must not wilt grass");
+
+        let mut malformed = BlockWorld::new(0x6a67);
+        malformed.get_or_generate(0, 0);
+        malformed.set_block((8, 119, 8), crate::worldgen::STONE);
+        malformed.set_block((8, 121, 8), crate::worldgen::STONE);
+        malformed.set_block((8, 120, 8), grass);
+        malformed.states.insert((8, 120, 8), u32::MAX);
+        assert_eq!(malformed.grass_can_stay_alive((8, 120, 8)), None,
+            "a corrupt state overlay must not be hidden by state_at's default fallback");
+        assert!(malformed.random_tick_other((8, 120, 8), grass).is_empty());
+        assert_eq!(malformed.block((8, 120, 8)), Some(grass));
+    }
+
+    #[test]
     fn grass_random_tick_uses_vertical_spread_and_sets_snowy_property() {
         let mut w = BlockWorld::new(167);
         w.get_or_generate(0, 0);
@@ -23939,7 +24080,8 @@ mod broadcast_tests {
         let source = (8, 120, 8);
         let target = (9, 120, 8);
         w.set_block((8, 119, 8), crate::worldgen::STONE);
-        w.set_block(source, grass);
+        assert!(w.set_block_with_props(source, grass, &[("snowy", "true")]));
+        assert_eq!(w.state_at(source), 8, "random tick starts with snowy=true state");
         for dy in -3..=1 {
             for dz in -1..=1 {
                 for dx in -1..=1 {
@@ -23951,7 +24093,7 @@ mod broadcast_tests {
             }
         }
         w.set_block((target.0, target.1 + 1, target.2), snow);
-        assert!(w.grass_can_propagate(target));
+        assert_eq!(w.grass_can_propagate(target), Some(true));
 
         for _ in 0..512 {
             w.random_tick_other(source, grass);
